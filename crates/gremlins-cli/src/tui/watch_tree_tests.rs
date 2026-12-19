@@ -105,6 +105,147 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
 }
 
 #[test]
+fn live_siblings_keep_exact_selection_and_follow_ownership() {
+    use stage_tree::RowKey;
+    let (mut app, mut live) = fixture();
+    let selected_conversation = app.selected_target.clone();
+    for source in ["run.branch.1.left", "run.branch.1.right"] {
+        let mut boundary = frame(
+            "review",
+            json!({"type":"stage_boundary", "stage":"review",
+            "stage_run_id":"same", "stage_type":"agent", "active":true}),
+        );
+        boundary["corr_id"] = json!(format!("r:{source}:s:review:x:same"));
+        app.observe_lifecycle_frame(&boundary);
+    }
+    for source in ["run.branch.1.left", "run.branch.1.right"] {
+        move_watch_cursor(&mut app, 1);
+        assert_eq!(
+            app.watch_target(),
+            Some(Target::invocation(source, "review", "same"))
+        );
+        assert_eq!(app.selected_target, selected_conversation);
+        let text = rendered(&app, &mut live);
+        assert!(
+            text.contains(&format!("stage: {source} review same")),
+            "{text}"
+        );
+    }
+    app.on_run_started("run.branch.1.left".into(), "branch".into(), String::new());
+    assert!(!app.watch_tree.as_ref().unwrap().rows.iter().any(
+        |row| matches!(&row.key, RowKey::Live { source, .. } if source == "run.branch.1.left")
+    ));
+    app.open_watch_follow("run.branch.1.left".into());
+    move_watch_cursor(&mut app, 1);
+    assert_eq!(
+        app.watch_target(),
+        Some(Target::invocation("run.branch.1.left", "review", "same"))
+    );
+
+    // An unlisted source can be followed with its existing live identity.
+    let mut boundary = frame(
+        "review",
+        json!({"type":"stage_boundary", "stage":"review",
+        "stage_run_id":"same", "stage_type":"agent", "active":true}),
+    );
+    boundary["corr_id"] = json!("r:orphan:s:review:x:same");
+    app.observe_lifecycle_frame(&boundary);
+    app.open_watch_follow("orphan".into());
+    move_watch_cursor(&mut app, 1);
+    assert_eq!(
+        app.watch_target(),
+        Some(Target::invocation("orphan", "review", "same"))
+    );
+    rendered(&app, &mut live);
+    let leaf_line = live
+        .backend()
+        .buffer()
+        .content
+        .chunks(120)
+        .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
+        .find(|line| line.contains("▶ orphan review same"))
+        .expect("orphan leaf is visible");
+    let metrics = leaf_line.split_once("orphan review same").unwrap().1;
+    assert!(!metrics.trim().is_empty(), "metric columns are visible");
+    assert!(
+        metrics.split_whitespace().all(|value| value == "-"),
+        "{leaf_line}"
+    );
+    boundary["event"]["active"] = json!(false);
+    app.observe_lifecycle_frame(&boundary);
+    assert_eq!(app.watch_target(), Some(Target::from_run("orphan")));
+    assert_eq!(app.watch_tree.as_ref().unwrap().cursor, RowKey::Root);
+}
+
+#[test]
+fn live_selection_reconciles_while_definition_is_loading() {
+    use stage_tree::{RowKey, Status};
+    let (mut app, mut live) = fixture();
+    let boundary = frame(
+        "publish",
+        json!({"type":"stage_boundary", "stage":"publish",
+        "stage_run_id":"inv", "stage_type":"agent", "active":true}),
+    );
+    // Lifecycle identities arrive before the followed definition result.
+    app.observe_lifecycle_frame(&boundary);
+    move_watch_cursor(&mut app, 1);
+    let target = Target::invocation("run", "publish", "inv");
+    assert_eq!(app.watch_target(), Some(target.clone()));
+    assert!(matches!(
+        app.watch_tree.as_ref().unwrap().cursor,
+        RowKey::Live { .. }
+    ));
+    app.apply_watch_definition(
+        true,
+        "run",
+        Ok(Box::new(
+            StaticDefinition::deserialize_owned(&definition_bytes()).unwrap(),
+        )),
+        store_queries::WatchHistory {
+            tries: None,
+            statuses: vec![(
+                RowKey::Execution {
+                    path: "publish".into(),
+                    stage_run_id: "inv".into(),
+                },
+                Status::Running,
+            )]
+            .into(),
+        },
+    );
+    assert_eq!(app.watch_target(), Some(target.clone()));
+    assert_eq!(
+        app.watch_tree.as_ref().unwrap().cursor,
+        RowKey::Stage("publish".into())
+    );
+    assert!(!app
+        .watch_tree
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .any(|row| matches!(row.key, RowKey::Live { .. })));
+
+    // Reopening with an unreadable definition retains the same live identity.
+    app.open_watch_follow("run".into());
+    move_watch_cursor(&mut app, 1);
+    app.apply_watch_definition(
+        true,
+        "run",
+        Err("definition unavailable".into()),
+        Default::default(),
+    );
+    assert_eq!(app.watch_target(), Some(target));
+    let text = rendered(&app, &mut live);
+    assert!(text.contains("stream error"), "{text}");
+    assert!(text.contains("▶ run publish inv"), "{text}");
+    let mut ended = boundary;
+    ended["event"]["active"] = json!(false);
+    app.observe_lifecycle_frame(&ended);
+    assert_eq!(app.watch_tree.as_ref().unwrap().cursor, RowKey::Root);
+}
+
+#[test]
 fn saved_definition_and_store_result_ownership() {
     const CHILD: &str = "GREMLINS_WATCH_TREE_CHILD";
     if std::env::var_os(CHILD).is_none() {

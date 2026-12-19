@@ -582,8 +582,12 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
                 | gremlins::events::EventKind::RunRemoved {}
         )
     {
+        let count = app.live_executions.len();
         app.live_executions
             .retain(|_, execution| Some(execution.run_id.as_str()) != frame.target.run());
+        if app.live_executions.len() != count {
+            app.reconcile_watch_live();
+        }
         app.ensure_watch_selection();
         app.observe_lifecycle_frame(value);
         app.conversations.set_execution(frame.target.clone(), None);
@@ -957,7 +961,11 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             selector,
             executions,
         } => {
+            let count = app.live_executions.len();
             if watch_seeds.apply(&mut app.live_executions, request, &selector, executions) {
+                if app.live_executions.len() != count {
+                    app.reconcile_watch_live();
+                }
                 app.ensure_watch_selection();
             }
         }
@@ -1042,8 +1050,7 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
         return;
     };
     close_watch_follow(app, live_area, session, watch_follow_handle);
-    app.watch_following = Some(id.clone());
-    app.watch_tree = Some(stage_tree::StageTree::new(id.clone()));
+    app.open_watch_follow(id.clone());
     if let Some(view) = live_area.runs_view_mut() {
         view.watch_pending = true;
         view.watch_execution = execution.clone();

@@ -1785,11 +1785,7 @@ impl RunsView {
                     .add_modifier(Modifier::BOLD),
             ),
         ];
-        let selected = ctx.watch_tree.and_then(|tree| match &tree.cursor {
-            crate::tui::stage_tree::RowKey::Stage(path)
-            | crate::tui::stage_tree::RowKey::Child(path) => Some(path.as_str()),
-            _ => None,
-        });
+        let selected = ctx.watch_tree.and_then(|tree| tree.selected_label());
         header_spans.push(Span::styled(
             "  stage: ",
             Style::default().fg(DEFAULT_THEME.subtle),

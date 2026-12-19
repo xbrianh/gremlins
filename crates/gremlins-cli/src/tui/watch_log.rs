@@ -31,6 +31,10 @@ impl Selection {
         body_height: usize,
         cancelled: Arc<AtomicBool>,
     ) -> Result<(LogFollow, Vec<String>), String> {
+        let source = match &self.row {
+            RowKey::Live { source, .. } => source.as_str(),
+            _ => self.run.as_str(),
+        };
         let (filter, exact_run) = match &self.row {
             // Typed filters keep stage names with `:` or `\\` correctly escaped.
             // Exact-run admission happens during the streaming scan, before the
@@ -54,9 +58,12 @@ impl Selection {
                 true,
             ),
             RowKey::Child(id) => (CorrId::new().with_run(id.as_str()), false),
-            RowKey::Execution { path, stage_run_id } => (
+            RowKey::Execution { path, stage_run_id }
+            | RowKey::Live {
+                path, stage_run_id, ..
+            } => (
                 CorrId::new()
-                    .with_run(self.run.as_str())
+                    .with_run(source)
                     .with_stage(path.as_str())
                     .with_stage_run_id(stage_run_id.as_str()),
                 true,
@@ -74,7 +81,7 @@ impl Selection {
             }
         };
         LogFollow::start_watch_cancellable(
-            &self.run,
+            source,
             body_height,
             Some(filter),
             exact_run,
@@ -441,6 +448,53 @@ mod tests {
                 .start(2010)
                 .unwrap();
             assert_eq!(lines, vec![odd]);
+
+            // Live-only rows read the source's log, not the followed parent's,
+            // and admit only that source's exact invocation before tailing.
+            let source = "R.branch-a";
+            let invocation = |run: &str, stage: &str, attempt: &str, text: &str| {
+                serde_json::to_string(
+                    &LogRecord::decode(
+                        &json!({"ts":1,"seq":1,
+                            "corr_id":CorrId::new().with_run(run).with_stage(stage)
+                                .with_stage_run_id(attempt).to_string(),
+                            "event":{"type":"log_line","level":"info","line":text}})
+                        .to_string(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            };
+            let own = invocation(source, "build:debug\\x", "attempt", "branch-a-output");
+            let source_dir = gremlins::config::state_root().join("R.branch-a-0001");
+            fs::create_dir_all(&source_dir).unwrap();
+            fs::write(source_dir.join("state.json"), r#"{"id":"R.branch-a"}"#).unwrap();
+            let mut source_records = vec![own.clone()];
+            source_records.extend(
+                (0..WATCH_STREAM_MAX_LINES).map(|_| {
+                    invocation("R.branch-b", "build:debug\\x", "attempt", "branch-b-output")
+                }),
+            );
+            source_records.push(invocation(
+                source,
+                "build:debug\\x",
+                "other",
+                "other-attempt",
+            ));
+            source_records.push(invocation(source, "publish", "attempt", "other-stage"));
+            fs::write(
+                source_dir.join("log"),
+                format!("{}\n", source_records.join("\n")),
+            )
+            .unwrap();
+            let (_, lines) = selection(RowKey::Live {
+                source: source.into(),
+                path: "build:debug\\x".into(),
+                stage_run_id: "attempt".into(),
+            })
+            .start(2010)
+            .unwrap();
+            assert_eq!(lines, vec![own]);
         });
     }
 

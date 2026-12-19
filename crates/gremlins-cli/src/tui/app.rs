@@ -19,21 +19,12 @@ use crate::tui::completion::CompletionState;
 use crate::tui::input_buffer::InputBuffer;
 
 /// Find the nearest listed run using the bus's dot-only hierarchy rule.
-fn nearest_listed_run(
-    id: &str,
-    listed: &HashMap<&str, usize>,
-    include_self: bool,
-) -> Option<usize> {
+fn nearest_listed_run(id: &str, listed: impl Fn(&str) -> bool, include_self: bool) -> Option<&str> {
     let exact = include_self.then_some(id);
     exact
         .into_iter()
         .chain(id.rmatch_indices('.').map(|(boundary, _)| &id[..boundary]))
-        .find_map(|ancestor| {
-            listed
-                .get(ancestor)
-                .copied()
-                .filter(|_| CorrId::is_self_or_descendant(id, ancestor))
-        })
+        .find(|ancestor| listed(ancestor) && CorrId::is_self_or_descendant(id, ancestor))
 }
 
 fn watch_run_preorder(ids: &[String]) -> Vec<&String> {
@@ -45,7 +36,8 @@ fn watch_run_preorder(ids: &[String]) -> Vec<&String> {
     let mut children = vec![Vec::new(); ids.len()];
     let mut roots = Vec::new();
     for (index, id) in ids.iter().enumerate() {
-        let parent = nearest_listed_run(id, &listed, false);
+        let parent = nearest_listed_run(id, |ancestor| listed.contains_key(ancestor), false)
+            .map(|parent| listed[parent]);
         if let Some(parent) = parent {
             children[parent].push(index);
         } else {
@@ -235,13 +227,17 @@ impl App {
 
     /// Install a new session identity, retiring the previous session's ownership.
     pub fn set_chat_run_id(&mut self, run_id: String) {
-        if self.chat_run_id.as_deref() != Some(&run_id) {
+        let changed = self.chat_run_id.as_deref() != Some(&run_id);
+        if changed {
             self.background.reset();
             self.retained_chat_usage = None;
         }
         self.conversations
             .set_session_chat_target(Target::from_run(run_id.clone()));
         self.chat_run_id = Some(run_id);
+        if changed {
+            self.reconcile_watch_live();
+        }
     }
 
     /// Install an authoritative enqueue identity without retiring the acknowledged turn.
@@ -272,6 +268,7 @@ impl App {
         }
         self.chat_run_id = Some(run_id);
         self.conversations.migrate_session_chat_target(new);
+        self.reconcile_watch_live();
     }
 
     pub fn set_conversation_status(&mut self, target: Target, status: ConversationStatus) {
@@ -360,13 +357,18 @@ impl App {
         let retained = (self.chat_run_id.as_deref() == Some(id))
             .then_some(self.retained_chat_usage.as_ref())
             .flatten();
+        let count = self.active_runs.len();
         self.active_runs.entry(id.to_owned()).or_insert_with(|| {
             let mut run = ActiveRun::default();
             if let Some(usage) = retained {
                 run.merge_usage(usage);
             }
             run
-        })
+        });
+        if self.active_runs.len() != count {
+            self.reconcile_watch_live();
+        }
+        self.active_runs.get_mut(id).expect("run was inserted")
     }
 
     /// Insert or merge a typed persisted run listing.
@@ -442,6 +444,7 @@ impl App {
                     last_prompt_tokens: None,
                     last_cached_input_tokens: None,
                 });
+                self.reconcile_watch_live();
             }
         }
         self.ensure_watch_selection();
@@ -464,6 +467,8 @@ impl App {
 
     /// Remove a run from the watch table entirely (the gremlin was rm'd).
     pub fn on_run_removed(&mut self, id: &str) {
+        let listed_count = self.active_runs.len();
+        let live_count = self.live_executions.len();
         if let Some(run) = self.active_runs.remove(id) {
             if self.chat_run_id.as_deref() == Some(id) {
                 self.retained_chat_usage = Some(gremlins::executor::gremlin::RunUsage {
@@ -486,6 +491,9 @@ impl App {
         if self.watch_following.as_deref() == Some(id) {
             self.watch_following = None;
             self.watch_follow_error = None;
+        }
+        if self.active_runs.len() != listed_count || self.live_executions.len() != live_count {
+            self.reconcile_watch_live();
         }
         self.ensure_watch_selection();
     }
@@ -538,6 +546,7 @@ impl App {
                     last_cached_input_tokens,
                     ..Default::default()
                 });
+                self.reconcile_watch_live();
                 self.ensure_watch_selection();
             }
         }
@@ -564,7 +573,11 @@ impl App {
 
     /// Apply valid live lifecycle boundaries immediately.
     pub fn observe_lifecycle_frame(&mut self, frame: &serde_json::Value) {
+        let count = self.live_executions.len();
         if lifecycle::apply_boundary(&mut self.live_executions, frame) {
+            if self.live_executions.len() != count {
+                self.reconcile_watch_live();
+            }
             self.ensure_watch_selection();
         }
     }
@@ -600,16 +613,11 @@ impl App {
             let running = |s: &str| s != "running";
             running(ra).cmp(&running(rb)).then_with(|| a.cmp(b))
         });
-        let listed: HashMap<&str, usize> = ids
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (id.as_str(), index))
-            .collect();
         let mut grouped: HashMap<&str, Vec<String>> = HashMap::new();
         let mut orphans = Vec::new();
         for (key, execution) in &self.live_executions {
-            if let Some(index) = nearest_listed_run(&execution.run_id, &listed, true) {
-                grouped.entry(&ids[index]).or_default().push(key.clone());
+            if let Some(owner) = self.live_owner(&execution.run_id) {
+                grouped.entry(owner).or_default().push(key.clone());
             } else {
                 orphans.push(key.clone());
             }
@@ -626,12 +634,57 @@ impl App {
         rows
     }
 
+    fn live_owner<'a>(&self, source: &'a str) -> Option<&'a str> {
+        nearest_listed_run(
+            source,
+            |id| self.active_runs.contains_key(id) || self.chat_run_id.as_deref() == Some(id),
+            true,
+        )
+    }
+
+    fn live_tree_targets(&self, run_id: &str) -> Vec<Target> {
+        self.live_executions
+            .values()
+            .filter(|execution| match self.live_owner(&execution.run_id) {
+                Some(owner) => owner == run_id,
+                None => execution.run_id == run_id,
+            })
+            .map(|execution| execution.target())
+            .collect()
+    }
+
+    pub(super) fn open_watch_follow(&mut self, id: String) {
+        self.watch_tree = Some(super::stage_tree::StageTree::new(id.clone()));
+        self.watch_following = Some(id);
+        self.watch_follow_error = None;
+        self.reconcile_watch_live();
+    }
+
+    pub(super) fn reconcile_watch_live(&mut self) {
+        let Some(run_id) = self.watch_following.as_deref() else {
+            return;
+        };
+        let targets = self.live_tree_targets(run_id);
+        if let Some(tree) = &mut self.watch_tree {
+            if tree.run_id == run_id {
+                tree.reconcile_live(targets);
+            }
+        }
+    }
+
     pub fn watch_target(&self) -> Option<Target> {
         if let Some(run_id) = &self.watch_following {
             let tree = self.watch_tree.as_ref()?;
-            return (tree.run_id == *run_id)
-                .then(|| tree.cursor_target())
-                .flatten();
+            if tree.run_id != *run_id {
+                return None;
+            }
+            let target = tree.cursor_target()?;
+            if matches!(tree.cursor, super::stage_tree::RowKey::Live { .. })
+                && !self.live_tree_targets(run_id).contains(&target)
+            {
+                return None;
+            }
+            return Some(target);
         }
         let key = self.watch_selection.as_deref()?;
         if let Some(execution) = self.live_executions.get(key) {
