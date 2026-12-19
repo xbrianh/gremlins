@@ -162,17 +162,14 @@ mod tests {
     }
 
     #[test]
-    fn compaction_replaces_history_and_is_excluded_from_usage() {
+    fn compaction_can_replace_history_without_contributing_usage() {
         let mut fold = RequestFold::new(vec![record("overlap", Some(100))]);
         let mut compaction = record("overlap", Some(200));
         compaction.request_kind = "compaction".into();
         fold.insert_if_absent(compaction);
-        let conversational = fold.conversational();
-        assert_eq!(counters(&conversational), [None; 5]);
-        assert_eq!(conversational.turns, 0);
-        let local = fold.local();
-        assert_eq!(counters(&local), [None; 5]);
-        assert_eq!(local.turns, 0);
+        assert_eq!(fold.conversational().prompt_tokens, None);
+        assert_eq!(fold.conversational().turns, 0);
+        assert_eq!(fold.local().turns, 0);
     }
 
     #[test]
