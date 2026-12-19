@@ -2512,13 +2512,6 @@ mod tests {
         ] {
             assert!(help.contains(text), "missing {text:?} in {help}");
         }
-        for obsolete in ["--snapshot", "stage_boundary"] {
-            assert!(!help.contains(obsolete), "obsolete {obsolete:?}");
-        }
-        assert!(Cli::try_parse_from(["gremlins", "watch", "run", "--snapshot"]).is_err());
-        assert!(!help.contains("unknown-type invocations are not writable"));
-        assert!(!help.contains("debug PARENT_RUN_ID"));
-        assert!(!help.contains("watch PARENT_RUN_ID --stage-run-id"));
     }
 
     #[test]

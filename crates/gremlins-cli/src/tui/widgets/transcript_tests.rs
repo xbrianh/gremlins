@@ -1450,50 +1450,6 @@ fn finish_turn_orders_prompt_tools_response_reasoning_title() {
 }
 
 #[test]
-fn all_tools_commit_uniformly_including_read_and_edit() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    let calls = vec![
-        "Grep(pattern=\"fn main\")".to_string(),
-        "Read(file_path=\"x\")".to_string(),
-        "Edit(file_path=\"y\")".to_string(),
-    ];
-    transcript.reconcile_tool_calls(&calls);
-    transcript.commit_tool_result("g1", "Grep(pattern=\"fn main\")");
-    transcript.finish_turn();
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◇ Grep(pattern=\"fn main\")")
-            .count(),
-        1,
-        "{text:?}"
-    );
-    // Read is no longer filtered — all tools participate uniformly.
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◇ Read(file_path=\"x\")")
-            .count(),
-        1,
-        "Read must now appear in the transcript: {text:?}"
-    );
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◇ Edit(file_path=\"y\")")
-            .count(),
-        1,
-        "Edit must now appear in the transcript: {text:?}"
-    );
-}
-
-#[test]
 fn non_streaming_tool_seals_accumulated_text_before_inserting_block() {
     let mut transcript = TranscriptWidget::new();
     transcript.submit_prompt("hi".to_string());

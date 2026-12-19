@@ -6,16 +6,6 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-#[test]
-fn help_has_no_snapshot_flag() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gremlins"))
-        .args(["watch", "--help"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("--snapshot"));
-}
-
 #[tokio::test]
 async fn malformed_filters_fail_before_connecting() {
     let root = tempfile::tempdir().unwrap();

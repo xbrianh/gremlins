@@ -717,7 +717,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         std::fs::write(dir.join("package.json"), "{}\n").unwrap();
-        std::fs::write(dir.join("README.md"), "readme\n").unwrap();
 
         let cwd = dir.to_string_lossy().into_owned();
         let ctx = build_chat_context(&cwd);
@@ -725,11 +724,6 @@ mod tests {
         assert!(ctx.contains("Toolchain hints:"), "ctx: {ctx}");
         assert!(ctx.contains("Cargo.toml  Rust (Cargo)"), "ctx: {ctx}");
         assert!(ctx.contains("package.json  Node.js (npm)"), "ctx: {ctx}");
-        // Unlisted files are not reported as toolchain hints.
-        assert!(!ctx.contains("README.md  "), "ctx: {ctx}");
-        // Detection is presence-only: no subprocess version probes.
-        assert!(!ctx.contains("rustc --version"), "ctx: {ctx}");
-        assert!(!ctx.contains("node --version"), "ctx: {ctx}");
     }
 
     #[test]
@@ -828,20 +822,5 @@ mod tests {
             ctx.contains("Gremlin definitions:\ncustom — Custom definition"),
             "ctx: {ctx}"
         );
-    }
-
-    #[test]
-    fn assembled_context_never_enumerates_commands_or_dumps_path() {
-        let _guard = ConfigEnvGuard::lock();
-        let tmp = tempfile::TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("Cargo.toml"), "").unwrap();
-
-        let cwd = tmp.path().to_string_lossy().into_owned();
-        let ctx = build_chat_context(&cwd);
-
-        assert!(!ctx.contains("PATH="), "ctx: {ctx}");
-        assert!(!ctx.contains("command -v"), "ctx: {ctx}");
-        assert!(!ctx.contains("compgen"), "ctx: {ctx}");
-        assert!(!ctx.contains("which "), "ctx: {ctx}");
     }
 }

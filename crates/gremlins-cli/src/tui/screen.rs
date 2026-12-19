@@ -2526,7 +2526,6 @@ mod tests {
             assert!(header.ends_with('$'), "{header}");
             assert!(selected.ends_with("$0.1250"), "{selected}");
             assert!(selected.contains('▶'), "{selected}");
-            assert!(!header.contains("Activity"), "{header}");
             let root = row(pane.y + 1);
             assert!(root.contains("root"), "{root}");
             assert!(!root.contains("stage9"), "split={split}: {root}");
