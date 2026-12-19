@@ -1061,11 +1061,10 @@ async fn websearch_fetches_url() {
     let c = ctx(&dir);
     let (url, server) = spawn_http_server("hello from local server\n".into(), true);
     let args = serde_json::json!({ "url": url }).to_string();
-    let out = websearch_invoke(&c, &args, "tool-test-id", &mut ToolStatus::Succeeded)
-        .await
-        .unwrap();
+    let out = websearch_invoke(&c, &args, "tool-test-id").await;
+    assert_eq!(out.status, ToolStatus::Succeeded);
     server.join().unwrap();
-    assert_eq!(out, "hello from local server");
+    assert_eq!(out.text, "hello from local server");
 }
 
 #[tokio::test]
@@ -1076,9 +1075,9 @@ async fn websearch_preserves_curl_diagnostics() {
     // Bind and immediately release a port so the connection is refused.
     let url = format!("http://127.0.0.1:{}/", unused_local_port());
     let args = serde_json::json!({ "url": url, "timeout": 5 }).to_string();
-    let out = websearch_invoke(&c, &args, "tool-test-id", &mut ToolStatus::Succeeded)
-        .await
-        .unwrap_err();
+    let out = websearch_invoke(&c, &args, "tool-test-id").await;
+    assert_eq!(out.status, ToolStatus::Failed);
+    let out = out.text;
     assert!(out.starts_with("[exit"), "got: {out:?}");
     assert!(out.contains("curl:"), "got: {out:?}");
     assert!(out.contains("Failed to connect"), "got: {out:?}");
@@ -1095,9 +1094,9 @@ async fn websearch_oversized_response_kept_within_cap() {
     let (url, server) = spawn_http_server(body, false);
     let cap = 64;
     let args = serde_json::json!({ "url": url, "timeout": 5 }).to_string();
-    let out = websearch_invoke_with_cap(&c, &args, cap, "tool-test-id", &mut ToolStatus::Succeeded)
-        .await
-        .unwrap();
+    let out = websearch_invoke_with_cap(&c, &args, cap, "tool-test-id").await;
+    assert_eq!(out.status, ToolStatus::Succeeded);
+    let out = out.text;
     server.join().unwrap();
     assert!(out.starts_with("[truncated at 64 bytes]\n"), "got: {out:?}");
     assert!(out.contains("0123456789"), "got: {out:?}");

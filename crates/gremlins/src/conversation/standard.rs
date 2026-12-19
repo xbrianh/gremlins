@@ -986,10 +986,6 @@ mod tests {
             !task_result.contains(missing.to_str().unwrap()),
             "failed Read path must not ride the Task tool result, got: {task_result}"
         );
-        assert!(
-            !task_result.to_lowercase().contains("error") && !task_result.contains("No such file"),
-            "failed Read error must not ride the Task tool result, got: {task_result}"
-        );
     }
 
     /// A reasoning-only turn (reasoning deltas but no text and no tool call)

@@ -45,13 +45,7 @@ impl ToolHandler for WebSearchTool {
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        let mut status = ToolStatus::Succeeded;
-        let mut outcome =
-            ToolOutcome::from(websearch_invoke(ctx, args_json, id, &mut status).await);
-        if status == ToolStatus::TimedOut {
-            outcome.status = status;
-        }
-        outcome
+        websearch_invoke(ctx, args_json, id).await
     }
 }
 
@@ -123,10 +117,9 @@ pub(crate) async fn websearch_invoke(
     ctx: &AgentLoopRuntime,
     args_json: &str,
     id: &str,
-    status: &mut ToolStatus,
-) -> Result<String, String> {
+) -> ToolOutcome {
     let cap = ctx.limits.max_tool_output_bytes;
-    websearch_invoke_with_cap(ctx, args_json, cap, id, status).await
+    websearch_invoke_with_cap(ctx, args_json, cap, id).await
 }
 
 pub(crate) async fn websearch_invoke_with_cap(
@@ -134,8 +127,19 @@ pub(crate) async fn websearch_invoke_with_cap(
     args_json: &str,
     cap: u64,
     id: &str,
-    tool_status: &mut ToolStatus,
-) -> Result<String, String> {
+) -> ToolOutcome {
+    match try_websearch_invoke_with_cap(ctx, args_json, cap, id).await {
+        Ok(outcome) => outcome,
+        Err(text) => Err(text).into(),
+    }
+}
+
+async fn try_websearch_invoke_with_cap(
+    ctx: &AgentLoopRuntime,
+    args_json: &str,
+    cap: u64,
+    id: &str,
+) -> Result<ToolOutcome, String> {
     let args = parse_args(args_json)?;
     let url = req_str(&args, "url")?;
     let call = format_tool_call_parts("WebSearch", &args);
@@ -254,8 +258,10 @@ pub(crate) async fn websearch_invoke_with_cap(
     let capped = match tokio::time::timeout(Duration::from_secs(timeout_secs), read_all).await {
         Err(_) => {
             // `process_group_guard` fires as this function returns.
-            *tool_status = ToolStatus::TimedOut;
-            return Err("[timeout]".into());
+            return Ok(ToolOutcome {
+                text: "[timeout]".into(),
+                status: ToolStatus::TimedOut,
+            });
         }
         Ok(capped) => capped,
     };
@@ -280,5 +286,5 @@ pub(crate) async fn websearch_invoke_with_cap(
     if let Some(limit) = data_limit {
         combined.truncate(limit);
     }
-    format_websearch_output(combined, &marker, capped, status)
+    Ok(format_websearch_output(combined, &marker, capped, status).into())
 }

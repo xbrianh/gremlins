@@ -18,7 +18,8 @@ pub(crate) struct GrepTool;
 
 #[async_trait]
 impl ToolHandler for GrepTool {
-    fn evidence_target(&self, args: &serde_json::Value) -> Option<String> {
+    fn evidence_target(&self, args_json: &str) -> Option<String> {
+        let args: serde_json::Value = serde_json::from_str(args_json).ok()?;
         Some(
             args.get("path")
                 .and_then(|value| value.as_str())

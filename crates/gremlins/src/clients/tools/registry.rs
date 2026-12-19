@@ -23,7 +23,7 @@ pub(crate) trait ToolHandler: Send + Sync {
     ) -> ToolOutcome;
 
     /// Target observed by this call, retained as evidence when it succeeds.
-    fn evidence_target(&self, _args: &serde_json::Value) -> Option<String> {
+    fn evidence_target(&self, _args_json: &str) -> Option<String> {
         None
     }
 

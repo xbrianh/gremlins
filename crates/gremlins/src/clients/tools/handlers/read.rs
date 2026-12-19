@@ -13,7 +13,8 @@ pub(crate) struct ReadTool;
 
 #[async_trait]
 impl ToolHandler for ReadTool {
-    fn evidence_target(&self, args: &serde_json::Value) -> Option<String> {
+    fn evidence_target(&self, args_json: &str) -> Option<String> {
+        let args: serde_json::Value = serde_json::from_str(args_json).ok()?;
         args.get("file_path")
             .and_then(|value| value.as_str())
             .map(str::to_owned)

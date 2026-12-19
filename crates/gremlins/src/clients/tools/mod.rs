@@ -29,9 +29,8 @@ mod tests;
 
 /// Ask the handler what this call observed without coupling the loop to tools.
 pub(crate) fn evidence_target(name: &str, args_json: &str) -> Option<String> {
-    let args = serde_json::from_str(args_json).ok()?;
     defaults::global_registry()
         .handlers
         .get(name)?
-        .evidence_target(&args)
+        .evidence_target(args_json)
 }

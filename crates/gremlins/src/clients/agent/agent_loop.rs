@@ -588,11 +588,13 @@ impl LoopState {
         let Some(target) = tools::evidence_target(&job.name, &job.args) else {
             return;
         };
-        let entry = format!("{}: {target}\n{}", job.name, outcome.text);
         let separator = if self.evidence.is_empty() { "" } else { "\n\n" };
-        if self.evidence.len() + separator.len() + entry.len() <= 8_000 {
-            self.evidence.push_str(separator);
-            self.evidence.push_str(&entry);
+        let parts = [separator, &job.name, ": ", &target, "\n", &outcome.text];
+        let bytes: usize = parts.iter().map(|part| part.len()).sum();
+        if bytes <= 8_000 - self.evidence.len() {
+            for part in parts {
+                self.evidence.push_str(part);
+            }
         }
     }
 
