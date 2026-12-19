@@ -173,18 +173,6 @@ impl Conversations {
         self.retire_session_chat_turn();
     }
 
-    /// Fail target-scoped commands whose error carries no request ID.
-    pub fn fail_pending(&mut self, target: &Target, reason: &str) -> Vec<Receipt> {
-        let ids: Vec<_> = self
-            .pending
-            .iter()
-            .filter_map(|(&id, pending)| (&pending.target == target).then_some(id))
-            .collect();
-        ids.into_iter()
-            .filter_map(|id| self.finish(id, Err(reason.to_owned())))
-            .collect()
-    }
-
     pub fn finish(&mut self, id: u64, result: Result<(), String>) -> Option<Receipt> {
         let pending = self.pending.remove(&id)?;
         Some(Receipt {
@@ -317,9 +305,8 @@ mod tests {
         ));
         state.set_execution(session_chat(), Some(execution(2)));
         let session_chat_id = correction(&mut state, &session_chat(), &text, &execution(2));
-        let receipts = state.fail_pending(&stage(), "busy");
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[0].result, Err("busy".into()));
+        let receipt = state.finish(id, Err("busy".into())).unwrap();
+        assert_eq!(receipt.result, Err("busy".into()));
         assert!(state.finish(id, Ok(())).is_none());
         correction(&mut state, &stage(), &text, &execution(1));
         assert!(state.finish(session_chat_id, Ok(())).is_some());

@@ -412,16 +412,6 @@ const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
     .union(Options::ENABLE_TASKLISTS);
 
-/// Render `markdown` into styled lines using `base` as the default style.
-///
-/// `rule_width` is the display width available for thematic breaks.
-/// Callers pass the transcript's content width (usually `width - 1` for
-/// the one-cell margin).
-#[allow(dead_code)] // Available to callers that do not preserve prompt newlines.
-pub fn render(markdown: &str, base: Style, rule_width: u16) -> Vec<Line<'static>> {
-    render_with(markdown, base, rule_width, false)
-}
-
 /// Render `markdown` into styled lines treating a `SoftBreak` (a single
 /// newline) as a hard line break everywhere, so literal newlines in the
 /// source are preserved.
@@ -436,16 +426,7 @@ pub fn render_preserving_breaks(
     base: Style,
     rule_width: u16,
 ) -> Vec<Line<'static>> {
-    render_with(markdown, base, rule_width, true)
-}
-
-fn render_with(
-    markdown: &str,
-    base: Style,
-    rule_width: u16,
-    soft_break_hard: bool,
-) -> Vec<Line<'static>> {
-    render_lines::<false>(markdown, base, rule_width, soft_break_hard)
+    render_lines::<false>(markdown, base, rule_width, true)
         .into_iter()
         .map(|mapped| mapped.line)
         .collect()
@@ -1216,7 +1197,10 @@ fn syntect_theme() -> &'static syntect::highlighting::Theme {
 /// Render markdown with a default (unstyled) base style.
 #[cfg(test)]
 fn render_default(markdown: &str) -> Vec<Line<'static>> {
-    render(markdown, Style::default(), 40)
+    render_response(markdown, Style::default(), 40)
+        .into_iter()
+        .map(|mapped| mapped.line)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1280,37 +1264,32 @@ mod tests {
 
     #[test]
     fn code_block_preserves_blank_lines() {
-        for render in [render, render_preserving_breaks] {
-            for language in ["rust", ""] {
-                let markdown =
-                    format!("before\n\n```{language}\n    let x = 1;\n\nx\n```\n\nafter");
-                let lines = render(&markdown, Style::default().bg(Color::Blue), 8);
-                assert_eq!(
-                    text_of(&lines),
-                    vec!["before", "", "│     let x = 1;", "│ ", "│ x", "", "after"]
-                );
-                for line in &lines[2..5] {
-                    assert_eq!(line.spans[0].content, "│ ");
-                    assert_eq!(line.spans[0].style.fg, Some(DEFAULT_THEME.subtle));
-                    assert!(line.spans.iter().all(|span| span.style.bg.is_none()));
-                }
+        for language in ["rust", ""] {
+            let markdown = format!("before\n\n```{language}\n    let x = 1;\n\nx\n```\n\nafter");
+            let lines = render_preserving_breaks(&markdown, Style::default().bg(Color::Blue), 8);
+            assert_eq!(
+                text_of(&lines),
+                vec!["before", "", "│     let x = 1;", "│ ", "│ x", "", "after"]
+            );
+            for line in &lines[2..5] {
+                assert_eq!(line.spans[0].content, "│ ");
+                assert_eq!(line.spans[0].style.fg, Some(DEFAULT_THEME.subtle));
+                assert!(line.spans.iter().all(|span| span.style.bg.is_none()));
             }
         }
     }
 
     #[test]
     fn indented_code_uses_plain_foreground_without_a_gutter() {
-        for render in [render, render_preserving_breaks] {
-            let lines = render(
-                "    first\n\n      second\n",
-                Style::default().bg(Color::Blue),
-                8,
-            );
-            assert_eq!(text_of(&lines), vec!["first", "", "  second"]);
-            for span in lines.iter().flat_map(|line| &line.spans) {
-                assert_eq!(span.style.fg, Some(DEFAULT_THEME.code_fg));
-                assert_eq!(span.style.bg, None);
-            }
+        let lines = render_preserving_breaks(
+            "    first\n\n      second\n",
+            Style::default().bg(Color::Blue),
+            8,
+        );
+        assert_eq!(text_of(&lines), vec!["first", "", "  second"]);
+        for span in lines.iter().flat_map(|line| &line.spans) {
+            assert_eq!(span.style.fg, Some(DEFAULT_THEME.code_fg));
+            assert_eq!(span.style.bg, None);
         }
     }
 

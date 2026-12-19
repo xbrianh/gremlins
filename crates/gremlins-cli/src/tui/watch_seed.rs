@@ -62,7 +62,7 @@ impl Seed {
     }
 
     fn observe(&mut self, execution: &LiveExecution) {
-        if !self.finished && super::watch_target_matches(&self.selector, &execution.target()) {
+        if !self.finished && self.selector.selects(&execution.target()) {
             self.seen.insert(execution.key());
         }
     }
@@ -83,9 +83,7 @@ impl Seed {
         }
         for execution in executions {
             let key = execution.key();
-            if super::watch_target_matches(selector, &execution.target())
-                && !self.seen.contains(&key)
-            {
+            if selector.selects(&execution.target()) && !self.seen.contains(&key) {
                 live_executions.insert(key, execution);
             }
         }

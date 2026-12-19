@@ -95,7 +95,6 @@ impl LineBuffer {
     }
 
     /// Remove the line at `index`, returning it.
-    #[allow(dead_code)]
     pub fn remove(&mut self, index: usize) -> Line<'static> {
         self.lines.remove(index)
     }

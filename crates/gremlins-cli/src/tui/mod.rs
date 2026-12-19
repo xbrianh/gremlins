@@ -1,4 +1,3 @@
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod app;
 mod background;
 pub mod buffer;
@@ -22,7 +21,6 @@ use session_chat_events::{
 pub mod input_buffer;
 pub mod markdown;
 pub mod motif;
-#[cfg_attr(not(test), allow(dead_code))]
 mod protocol;
 mod render_context;
 pub mod screen;
@@ -538,11 +536,7 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
 /// Raw event identity does not require a start frame, stage type, or nonce.
 fn watch_frame_target(value: &serde_json::Value) -> Option<Target> {
     let record = gremlins::log_record::LogRecord::from_value(value).ok()?;
-    protocol::watch_target_from_record(&record)
-}
-
-fn watch_target_matches(selector: &Target, event: &Target) -> bool {
-    selector.selects(event)
+    Target::project(&record.corr_id)
 }
 
 fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
@@ -597,10 +591,10 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
         return;
     }
     // Reject sibling content before updating invocation lifecycle or rendering.
-    let identity = protocol::watch_target_from_record(&record);
+    let identity = Target::project(&record.corr_id);
     if identity
         .as_ref()
-        .is_some_and(|event| !watch_target_matches(&frame.target, event))
+        .is_some_and(|event| !frame.target.selects(event))
     {
         return;
     }
@@ -618,7 +612,7 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
     };
     let mut targets = vec![identity.clone()];
     for selector in [&frame.target, &app.selected_target] {
-        if watch_target_matches(selector, &identity) && !targets.contains(selector) {
+        if selector.selects(&identity) && !targets.contains(selector) {
             targets.push(selector.clone());
         }
     }
@@ -684,7 +678,7 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
     let invocation = if value["_passive_watch"] == true {
         record
             .as_ref()
-            .and_then(protocol::watch_target_from_record)
+            .and_then(|record| Target::project(&record.corr_id))
             .unwrap_or_else(|| target.clone())
     } else {
         target.clone()
@@ -3091,7 +3085,7 @@ mod attachment_tests {
             ("r:run:s:review:x:a", "r:run:s:review", false),
         ] {
             assert_eq!(
-                watch_target_matches(&target(selector), &target(event)),
+                target(selector).selects(&target(event)),
                 expected,
                 "{selector} vs {event}"
             );

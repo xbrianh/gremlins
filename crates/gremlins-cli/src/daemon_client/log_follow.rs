@@ -277,16 +277,6 @@ impl LogFollow {
         filter: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::parse(id, filter)?;
-        Self::with_filter(id, tail, format, filter, admit_all)
-    }
-
-    fn with_filter(
-        id: &str,
-        tail: Option<usize>,
-        format: Format,
-        filter: LogFilter,
-        record_admission: fn(&LogRecord) -> bool,
-    ) -> Result<(Self, Vec<String>), String> {
         let gremlin = Gremlin::from(id)
             .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
         let mut follow = Self {
@@ -296,7 +286,7 @@ impl LogFollow {
             tail,
             format,
             filter,
-            record_admission,
+            record_admission: admit_all,
             watch: None,
             cancelled: Arc::default(),
             #[cfg(test)]
@@ -309,26 +299,6 @@ impl LogFollow {
     /// Watch searches backward until it has enough formatted output rows.
     /// `enough` receives cached admitted JSON records in chronological order,
     /// on row/boundary progress, or geometric byte growth without row progress.
-    #[cfg(test)]
-    pub fn start_watch(
-        id: &str,
-        height: usize,
-        filter: Option<CorrId>,
-        exact_run: bool,
-        predicate: fn(&LogRecord) -> bool,
-        enough: fn(&[String], usize) -> bool,
-    ) -> Result<(Self, Vec<String>), String> {
-        Self::start_watch_cancellable(
-            id,
-            height,
-            filter,
-            exact_run,
-            predicate,
-            enough,
-            Arc::default(),
-        )
-    }
-
     pub fn start_watch_cancellable(
         id: &str,
         height: usize,
@@ -412,28 +382,18 @@ impl LogFollow {
                 self.follower = Some(follower);
                 Ok(lines)
             }
-            Ok(blob) if self.tail.is_none() => {
-                let (follower, lines) =
-                    LineFollower::tail(blob, usize::MAX).map_err(|error| error.to_string())?;
-                self.follower = Some(follower);
-                let mut rendered = Vec::new();
-                for line in lines {
-                    self.emit(&line, |line| rendered.push(line));
-                }
-                Ok(rendered)
-            }
             Ok(blob) => {
                 // Rendered tails cannot use raw-record counts: one record can
                 // produce many lines or none. Scan once, retaining only the tail.
-                let tail = self.tail.expect("unbounded tail handled above");
+                let tail = self.tail;
                 let mut lines = VecDeque::new();
                 let follower = LineFollower::scan(blob, |record| {
                     // Still scan to EOF so subsequent ticks see only new records.
-                    if tail == 0 {
+                    if tail == Some(0) {
                         return;
                     }
                     self.emit(&record, |line| {
-                        if lines.len() == tail {
+                        if tail == Some(lines.len()) {
                             lines.pop_front();
                         }
                         lines.push_back(line);
@@ -1160,8 +1120,16 @@ mod tests {
                 .map(|n| correlated_log("P", "a", &format!("row {n}")))
                 .collect();
             fs::write(dir.join("log"), format!("{}\n", records.join("\n"))).unwrap();
-            let (mut follow, initial) =
-                LogFollow::start_watch("P", 1, None, false, admit, enough).unwrap();
+            let (mut follow, initial) = LogFollow::start_watch_cancellable(
+                "P",
+                1,
+                None,
+                false,
+                admit,
+                enough,
+                Arc::default(),
+            )
+            .unwrap();
             assert_eq!(initial, rendered_records(&records, Format::Json, "P"));
             assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
             let probes = PROBES.load(Ordering::SeqCst);
@@ -1191,8 +1159,16 @@ mod tests {
             .to_string();
             let count = 20_000;
             fs::write(dir.join("log"), format!("{}\n", record).repeat(count)).unwrap();
-            let (_, initial) =
-                LogFollow::start_watch("P", 1, None, false, admit_all, enough).unwrap();
+            let (_, initial) = LogFollow::start_watch_cancellable(
+                "P",
+                1,
+                None,
+                false,
+                admit_all,
+                enough,
+                Arc::default(),
+            )
+            .unwrap();
             assert_eq!(initial.len(), count);
             assert!(REPLAYED.load(Ordering::SeqCst) < count * 4);
         });
@@ -1204,8 +1180,16 @@ mod tests {
             let dir = gremlins::config::state_root().join("P-0001");
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
-            let (mut follow, _) =
-                LogFollow::start_watch("P", 1, None, false, admit_all, |_, _| false).unwrap();
+            let (mut follow, _) = LogFollow::start_watch_cancellable(
+                "P",
+                1,
+                None,
+                false,
+                admit_all,
+                |_, _| false,
+                Arc::default(),
+            )
+            .unwrap();
             let (entered, opening) = std::sync::mpsc::channel();
             let (release, wait) = std::sync::mpsc::channel();
             follow.gate_retry_for_test(entered, wait);
@@ -1234,8 +1218,16 @@ mod tests {
             let record = correlated_log("P", "a", &"x".repeat(20_000));
             let path = dir.join("log");
             fs::write(&path, &record).unwrap();
-            let (mut follow, initial) =
-                LogFollow::start_watch("P", 0, None, false, admit_all, |_, _| true).unwrap();
+            let (mut follow, initial) = LogFollow::start_watch_cancellable(
+                "P",
+                0,
+                None,
+                false,
+                admit_all,
+                |_, _| true,
+                Arc::default(),
+            )
+            .unwrap();
             assert!(initial.is_empty());
             let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
             writeln!(writer).unwrap();

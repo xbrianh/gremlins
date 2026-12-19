@@ -4,7 +4,7 @@ use super::{
     transport::ReplyEnvelope,
     DaemonSession, Execution, SessionEvent, SessionRequest,
 };
-use gremlins::events::{CorrId, EventKind};
+use gremlins::events::EventKind;
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -369,50 +369,6 @@ async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_r
     assert_eq!(f.raw().await["epoch"], 2);
     f.session.close().await;
     assert!(reader.is_closed());
-}
-
-#[tokio::test]
-async fn subscription_handshake_cancellation_ordering_and_errors() {
-    let mut f = Fixture::new();
-    let id = f
-        .session
-        .open_watch_async(json!("watch"), CorrId::new().with_run("run"));
-    let opening = bounded(f.opens.recv()).await.unwrap();
-    bounded(f.session.close_subscription(id)).await;
-    assert!(opening.reply.is_closed());
-    assert!(!f.session.subscriptions.lock().unwrap().contains_key(&id));
-    f.no_events();
-
-    let id = f
-        .session
-        .open_watch_async(json!("watch"), CorrId::new().with_run("run"));
-    let opening = bounded(f.opens.recv()).await.unwrap();
-    let (tx, rx) = mpsc::channel(2);
-    tx.send(json!({"ts":1, "seq":1, "corr_id":"r:run", "event":{"type":"stream_chunk", "text":"hello"}}))
-        .await
-        .unwrap();
-    opening
-        .reply
-        .send(Ok((rx, tokio::spawn(std::future::pending()))))
-        .unwrap();
-    assert!(matches!(bounded(f.events.recv()).await.unwrap(),
-        SessionEvent::SubscriptionOpened { id: actual, tag, result: Ok(()) } if actual == id && tag == json!("watch")));
-    assert!(matches!(bounded(f.events.recv()).await.unwrap(),
-        SessionEvent::Subscription { id: actual, .. } if actual == id));
-    bounded(f.session.close_subscription(id)).await;
-    let failed = f
-        .session
-        .open_watch_async(json!("bad"), CorrId::new().with_run("run"));
-    bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .reply
-        .send(Err("denied".into()))
-        .unwrap();
-    assert!(matches!(bounded(f.events.recv()).await.unwrap(),
-        SessionEvent::SubscriptionOpened { id, tag, result: Err(error) } if id == failed && tag == json!("bad") && error == "denied"));
-    f.session.close().await;
-    f.no_events();
 }
 
 #[tokio::test]

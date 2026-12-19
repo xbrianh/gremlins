@@ -148,9 +148,7 @@ fn latest_attempt_summary(gremlin_id: &str, state_root: &Path) -> Option<String>
             continue;
         }
         let suffix = &name[prefix.len()..];
-        // Match both 4-digit attempt suffixes (legacy: gremlin-abc123-0001)
-        // and 4-hex-digit ID suffixes (persistent: qa-ab12 where the dir is
-        // qa-ab12-0001).
+        // Attempt directories end in a four-digit decimal attempt number.
         if suffix.len() != 4 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }

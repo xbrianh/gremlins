@@ -713,42 +713,6 @@ impl<B: Backend> LiveArea<B> {
         self.input_bar_mut().reset_scroll();
     }
 
-    /// Flush the reasoning partial buffer (if any) into a completed
-    /// reasoning line.
-    #[allow(dead_code)]
-    pub fn flush_reasoning(&mut self) {
-        self.reasoning_mut().flush();
-    }
-
-    /// Append reasoning text (may be a partial chunk). When the title is empty
-    /// (i.e. before the first `TurnComplete` of the turn) this establishes the
-    /// `clanking` placeholder title so the live band shows its header
-    /// immediately instead of waiting for `TurnComplete`. An existing stats
-    /// title is left intact so the latest completed agent-loop turn's numbers
-    /// stay visible throughout the next agent-loop turn's reasoning.
-    #[allow(dead_code)]
-    pub fn push_reasoning_text(&mut self, text: &str) {
-        let reasoning = self.reasoning_mut();
-        if reasoning.title_is_empty() {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
-        }
-        reasoning.push_text(text);
-    }
-
-    /// Replace the reasoning stream's title row with the live
-    /// token/cache stats string.
-    #[allow(dead_code)]
-    pub fn set_reasoning_title(&mut self, title: &str) {
-        self.reasoning_mut().set_title(title);
-    }
-
-    /// Append a live tool-output chunk to the transcript's tool stream keyed
-    /// by tool-call id.
-    #[allow(dead_code)]
-    pub fn push_tool_output_chunk(&mut self, id: &str, call: &str, text: &str) {
-        self.transcript_mut().push_tool_output_chunk(id, call, text);
-    }
-
     /// Clear the embedded tool streams at a turn boundary.
     pub fn clear_tool_output(&mut self) {
         self.transcript_mut().clear_tool_output();
@@ -762,77 +726,10 @@ impl<B: Backend> LiveArea<B> {
         self.transcript_mut().push_tool_line(name);
     }
 
-    /// Append streaming response text.
-    #[allow(dead_code)]
-    pub fn push_response(&mut self, text: &str) {
-        self.transcript_mut().push_response(text);
-    }
-
-    /// Replace the entire response text (used for Done reconciliation).
-    #[allow(dead_code)]
-    pub fn replace_response(&mut self, text: &str) {
-        self.transcript_mut().replace_response(text);
-    }
-
-    /// Reconcile the current turn's streamed response against the
-    /// authoritative full text from `TurnComplete`.
-    #[allow(dead_code)]
-    pub fn reconcile_response(&mut self, text: &str) {
-        self.transcript_mut().reconcile_response(text);
-    }
-
-    /// Unpin the current turn and clear its draft state. The live reasoning
-    /// band is replaced with a fresh title-less stream so it collapses and its
-    /// body is discarded; after the transcript has rebuilt the response and
-    /// reconciled pending tool results, the band's title line is committed as
-    /// the final FIFO line of the finished turn.
-    #[allow(dead_code)]
-    pub fn finish_turn(&mut self) {
-        let stream = std::mem::replace(&mut self.scene.reasoning, new_reasoning_band());
-        let had_turn = self.transcript_mut().has_current_turn();
-        self.transcript_mut().finish_turn();
-        if had_turn {
-            self.transcript_mut().commit_reasoning_title(stream);
-        }
-    }
-
-    /// Whether the current turn has any content.
-    #[allow(dead_code)]
-    pub fn has_current_turn(&self) -> bool {
-        self.scene.transcript.has_current_turn()
-    }
-
-    /// Whether the current turn's streaming response is empty.
-    #[allow(dead_code)]
-    pub fn response_is_empty(&self) -> bool {
-        self.scene.transcript.response_is_empty()
-    }
-
     /// Borrow the current turn's streaming response text.
     #[cfg(test)]
     pub fn response_text(&self) -> &str {
         self.scene.transcript.response_accumulator()
-    }
-
-    /// Finish the current turn's response at `Done` time.
-    ///
-    /// `text` is the authoritative final model text (the `Done` tool's
-    /// summary when nothing was streamed, otherwise the streamed response).
-    /// `summary` is the `Done` tool's `summary` argument, appended to the
-    /// response so it is displayed as part of the finished turn.
-    ///
-    /// The summary is skipped when it is empty or when it already equals the
-    /// text now on screen (e.g. the fallback above used it as the response
-    /// body), so it is never duplicated.
-    #[allow(dead_code)]
-    pub fn finish_response(&mut self, text: &str, summary: &str) {
-        if self.response_is_empty() && !text.is_empty() {
-            self.replace_response(text);
-        }
-        if !summary.is_empty() && summary != text {
-            self.push_response("\n\n");
-            self.push_response(summary);
-        }
     }
 
     /// Discard the current turn without committing it to the transcript.
@@ -2681,9 +2578,11 @@ mod tests {
             let other = Target::from_run("other");
             sync_app_state(&mut live, &app);
             live.submit_prompt("prompt".into());
-            live.push_response("partial response");
-            live.set_reasoning_title("thinking");
-            live.push_reasoning_text("live reasoning");
+            live.with_target_transcript(&old, |transcript, reasoning| {
+                transcript.push_response("partial response");
+                reasoning.set_title("thinking");
+                reasoning.push_text("live reasoning");
+            });
             identity_draft(&mut app, "next draft", 4);
             app.active_request = true;
             app.chat_model = Some("model".into());
@@ -2712,7 +2611,7 @@ mod tests {
             assert!(app.active_request);
             assert_eq!(app.chat_model.as_deref(), Some("model"));
             assert_eq!(live.response_text(), "partial response");
-            assert!(live.has_current_turn());
+            assert!(live.target_has_current_turn(&new));
             assert_eq!(live.scene.reasoning.title(), Some("thinking"));
             assert!(!live.scene.reasoning.is_empty());
             live.migrate_target(&new, new.clone());
@@ -3013,10 +2912,14 @@ mod tests {
         let mut app = App::new();
         let stage = Target::invocation("pipeline", "review", "original");
         live.submit_prompt("session_chat prompt".into());
-        live.replace_response("session_chat response");
+        live.with_target_transcript(&app.selected_target, |transcript, _| {
+            transcript.push_response("session_chat response");
+        });
         select_conversation(&mut live, &mut app, stage.clone());
         live.submit_prompt("stage prompt".into());
-        live.replace_response("stage response");
+        live.with_target_transcript(&app.selected_target, |transcript, _| {
+            transcript.push_response("stage response");
+        });
 
         live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
             transcript.push_transcript_block(vec!["session_chat background update".into()]);
@@ -3120,11 +3023,13 @@ mod tests {
             live.push_transcript_line(format!("transcript line {i}"));
         }
         for i in 0..20 {
-            live.push_tool_output_chunk(
-                "t1",
-                "Bash(command=\"live\")",
-                &format!("tool live {i}\n"),
-            );
+            live.with_target_transcript(&app.selected_target, |transcript, _| {
+                transcript.push_tool_output_chunk(
+                    "t1",
+                    "Bash(command=\"live\")",
+                    &format!("tool live {i}\n"),
+                );
+            });
         }
 
         compose(&mut live, &app, None).unwrap();
@@ -3177,13 +3082,17 @@ mod tests {
         };
         let mut words = Vec::new();
         let mut answer = String::from("**");
-        live_area.push_response("**");
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response("**");
+        });
         for i in 0..100 {
             let word = format!("word{i:03}");
             let chunk = format!("{word} ");
             words.push(word);
             answer.push_str(&chunk);
-            live_area.push_response(&chunk);
+            live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+                transcript.push_response(&chunk);
+            });
             compose(&mut live_area, &app, None).unwrap();
         }
         assert_words(&live_area, &words, "streamed response before completion");
@@ -3213,7 +3122,9 @@ mod tests {
                 format!("{word} ")
             };
             answer.push_str(&chunk);
-            live_area.push_response(&chunk);
+            live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+                transcript.push_response(&chunk);
+            });
             words.push(word);
             compose(&mut live_area, &app, None).unwrap();
             assert_words(&live_area, &words, "continued streaming");
@@ -3221,21 +3132,32 @@ mod tests {
 
         words.push("word110".to_string());
         answer.push_str("word110");
-        live_area.reconcile_response(&answer);
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.reconcile_response(&answer);
+        });
         compose(&mut live_area, &app, None).unwrap();
         assert_words(&live_area, &words, "authoritative full-text reconciliation");
 
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-        live_area.set_reasoning_title("clanking · ↑100 · ↓111");
-        live_area.finish_turn();
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.push_text("thinking\n");
+            reasoning.flush();
+            reasoning.set_title("clanking · ↑100 · ↓111");
+        });
+        super::super::render_execution_frame(
+            &mut live_area,
+            &app.session_chat_target(),
+            &serde_json::json!({"event": {"type": "done", "text": answer, "summary": ""}}),
+        );
         compose(&mut live_area, &app, None).unwrap();
         assert_words(&live_area, &words, "finished with reasoning stats");
 
         live_area.submit_prompt("next?".to_string());
         compose(&mut live_area, &app, None).unwrap();
         assert_words(&live_area, &words, "next prompt");
-        live_area.push_response("word111");
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response("word111");
+        });
         words.push("word111".to_string());
         compose(&mut live_area, &app, None).unwrap();
         assert_words(&live_area, &words, "first word of next response");
@@ -3318,20 +3240,29 @@ mod tests {
         );
 
         live_area.submit_prompt("hi".to_string());
-        live_area.push_reasoning_text("thinking...");
-        live_area.flush_reasoning();
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.push_text("thinking...");
+            reasoning.flush();
+        });
         compose(&mut live_area, &app, None).unwrap();
 
-        live_area.push_reasoning_text("The user just said hi.");
-        live_area.flush_reasoning();
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.push_text("The user just said hi.");
+            reasoning.flush();
+        });
         compose(&mut live_area, &app, None).unwrap();
 
-        live_area.push_reasoning_text("I should respond briefly.");
-        live_area.flush_reasoning();
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.push_text("I should respond briefly.");
+            reasoning.flush();
+        });
         live_area.push_tool("Done");
         compose(&mut live_area, &app, None).unwrap();
 
-        live_area.replace_response("Greeted the user; no task was requested yet.");
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response("Greeted the user; no task was requested yet.");
+        });
         compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
@@ -3348,10 +3279,13 @@ mod tests {
     #[test]
     fn compose_renders_prompt_reasoning_tool_response_in_order() {
         let (mut live_area, app) = prompted_chat_test_area();
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-        live_area.push_tool_output_chunk("t1", "Bash(command=\"run\")", "running a tool\n");
-        live_area.replace_response("answer");
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.push_text("thinking\n");
+            reasoning.flush();
+            transcript.push_tool_output_chunk("t1", "Bash(command=\"run\")", "running a tool\n");
+            transcript.push_response("answer");
+        });
 
         compose(&mut live_area, &app, None).unwrap();
 
@@ -3385,22 +3319,29 @@ mod tests {
     #[test]
     fn finish_turn_commits_reasoning_cases() {
         let (mut live_area, app) = prompted_chat_test_area();
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-        live_area.replace_response("answer");
-        live_area.finish_turn();
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.push_text("thinking\n");
+            reasoning.flush();
+            transcript.push_response("answer");
+        });
+        super::super::render_execution_frame(
+            &mut live_area,
+            &app.session_chat_target(),
+            &serde_json::json!({"event": {"type": "done", "text": "answer", "summary": ""}}),
+        );
 
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
         let prompt = lines.iter().position(|l| l.contains("▍» hi"));
-        let header = lines.iter().position(|l| l.contains("◈ clanking"));
+        let header = lines.iter().position(|l| l.contains("◈ clawnked"));
         let reasoning = lines.iter().position(|l| l.contains("    thinking"));
         let response = lines.iter().position(|l| l.contains("answer"));
         assert_eq!(
-            visible.matches("◈ clanking").count(),
+            visible.matches("◈ clawnked").count(),
             1,
-            "exactly one committed reasoning header should carry clanking.\nBuffer:\n{visible}"
+            "exactly one committed reasoning header should carry clawnked.\nBuffer:\n{visible}"
         );
         assert!(
             reasoning.is_none(),
@@ -3408,21 +3349,32 @@ mod tests {
         );
         let (Some(prompt), Some(header), Some(response)) = (prompt, header, response) else {
             panic!(
-                "prompt, clanking header, and response should all be visible.\nBuffer:\n{visible}"
+                "prompt, clawnked header, and response should all be visible.\nBuffer:\n{visible}"
             );
         };
         assert!(
             prompt < response && response < header,
-            "committed order must be prompt → response → clanking header.\nBuffer:\n{visible}"
+            "committed order must be prompt → response → clawnked header.\nBuffer:\n{visible}"
         );
     }
 
     #[test]
     fn reasoning_placeholder_title_gives_way_to_turn_complete_stats() {
         let (mut live_area, mut app) = prompted_chat_test_area();
-        app.set_chat_run_id("another-chat".into());
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
+        app.conversations.begin_session_chat_turn("turn".into());
+        super::super::session_chat_events::apply_session_chat_event(
+            &mut app,
+            &mut live_area,
+            &mut Default::default(),
+            serde_json::from_value(
+                serde_json::json!({"type":"reasoning_chunk","text":"thinking\n"}),
+            )
+            .unwrap(),
+            Some("turn".into()),
+            None,
+            None,
+        )
+        .unwrap();
 
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
@@ -3440,7 +3392,36 @@ mod tests {
             "the placeholder header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
         );
 
-        live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
+        super::super::session_chat_events::apply_session_chat_event(
+            &mut app,
+            &mut live_area,
+            &mut Default::default(),
+            serde_json::from_value(serde_json::json!(
+                {
+                    "type": "turn_complete",
+                    "turn": 1,
+                    "text": "",
+                    "tool_calls": [],
+                    "stats": {
+                        "turn": 1,
+                        "prompt_tokens": 100,
+                        "completion_tokens": 50,
+                        "reasoning_tokens": 30,
+                        "cached_input_tokens": 40
+                    },
+                    "totals": {
+                        "turns": 1,
+                        "prompt_tokens": 100,
+                        "cached_input_tokens": 0
+                    }
+                }
+            ))
+            .unwrap(),
+            Some("turn".into()),
+            None,
+            None,
+        )
+        .unwrap();
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3457,10 +3438,50 @@ mod tests {
     #[test]
     fn fresh_reasoning_after_stats_keeps_stats_title() {
         let (mut live_area, mut app) = prompted_chat_test_area();
-        app.set_chat_run_id("another-chat".into());
-        live_area.push_reasoning_text("first turn thinking\n");
-        live_area.flush_reasoning();
-        live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
+        app.conversations.begin_session_chat_turn("turn".into());
+        super::super::session_chat_events::apply_session_chat_event(
+            &mut app,
+            &mut live_area,
+            &mut Default::default(),
+            serde_json::from_value(
+                serde_json::json!({"type":"reasoning_chunk","text":"first turn thinking\n"}),
+            )
+            .unwrap(),
+            Some("turn".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        super::super::session_chat_events::apply_session_chat_event(
+            &mut app,
+            &mut live_area,
+            &mut Default::default(),
+            serde_json::from_value(serde_json::json!(
+                {
+                    "type": "turn_complete",
+                    "turn": 1,
+                    "text": "",
+                    "tool_calls": [],
+                    "stats": {
+                        "turn": 1,
+                        "prompt_tokens": 100,
+                        "completion_tokens": 50,
+                        "reasoning_tokens": 30,
+                        "cached_input_tokens": 40
+                    },
+                    "totals": {
+                        "turns": 1,
+                        "prompt_tokens": 100,
+                        "cached_input_tokens": 0
+                    }
+                }
+            ))
+            .unwrap(),
+            Some("turn".into()),
+            None,
+            None,
+        )
+        .unwrap();
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3472,8 +3493,19 @@ mod tests {
         // turn's stats header. The header stays sticky: the latest completed
         // agent-loop turn's numbers remain visible until the next
         // `TurnComplete` overwrites them.
-        live_area.push_reasoning_text("second turn thinking\n");
-        live_area.flush_reasoning();
+        super::super::session_chat_events::apply_session_chat_event(
+            &mut app,
+            &mut live_area,
+            &mut Default::default(),
+            serde_json::from_value(
+                serde_json::json!({"type":"reasoning_chunk","text":"second turn thinking\n"}),
+            )
+            .unwrap(),
+            Some("turn".into()),
+            None,
+            None,
+        )
+        .unwrap();
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3494,8 +3526,11 @@ mod tests {
     #[test]
     fn clear_transcript_clears_embedded_reasoning() {
         let (mut live_area, app) = prompted_chat_test_area();
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.push_text("thinking\n");
+            reasoning.flush();
+        });
         live_area.clear_transcript();
 
         compose(&mut live_area, &app, None).unwrap();
@@ -3510,9 +3545,12 @@ mod tests {
     #[test]
     fn clear_current_turn_clears_embedded_reasoning_and_truncates_fifo() {
         let (mut live_area, app) = prompted_chat_test_area();
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-        live_area.replace_response("partial answer");
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.push_text("thinking\n");
+            reasoning.flush();
+            transcript.push_response("partial answer");
+        });
         live_area.clear_current_turn();
 
         compose(&mut live_area, &app, None).unwrap();
@@ -3539,10 +3577,15 @@ mod tests {
             live_area.push_transcript_line(format!("completed line {i}"));
         }
         live_area.submit_prompt("hi".to_string());
-        for i in 0..6 {
-            live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
-        }
-        live_area.replace_response("answer");
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            for i in 0..6 {
+                reasoning.push_text(&format!("reasoning line {i}\n"));
+            }
+        });
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response("answer");
+        });
 
         compose(&mut live_area, &app, None).unwrap();
 
@@ -3574,10 +3617,12 @@ mod tests {
         // The stats title is sticky: streaming the next agent-loop turn's
         // reasoning leaves it in place, so the short-band layout math still
         // has a header row.
-        live_area.set_reasoning_title("turn 1 stats");
-        for i in 0..6 {
-            live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
-        }
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title("turn 1 stats");
+            for i in 0..6 {
+                reasoning.push_text(&format!("reasoning line {i}\n"));
+            }
+        });
 
         compose(&mut live_area, &app, None).unwrap();
 
@@ -3613,7 +3658,9 @@ mod tests {
         let (mut live_area, app) = chat_test_area(cols, rows);
         live_area.push_transcript_line("some transcript line".to_string());
         live_area.submit_prompt("hi".to_string());
-        live_area.replace_response("a response");
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response("a response");
+        });
 
         compose(&mut live_area, &app, None).unwrap();
 
@@ -3637,12 +3684,14 @@ mod tests {
     fn submit_prompt_clears_live_reasoning_widget() {
         let cols: u16 = 80;
         let rows: u16 = 24;
-        let mut live_area = new_live(cols, rows);
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         // First turn: reasoning ends WITHOUT a trailing newline, so the
         // final fragment sits in the reasoning widget as a live partial.
         live_area.submit_prompt("first".to_string());
-        live_area.push_reasoning_text("thinking without a newline");
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.push_text("thinking without a newline");
+        });
 
         // Submitting the next prompt resets the live region so the prior
         // turn's reasoning never becomes part of the next turn's transcript.
@@ -3691,7 +3740,9 @@ mod tests {
 
         live.push_transcript_line("some transcript line".to_string());
         live.submit_prompt("hi".to_string());
-        live.replace_response("a response");
+        live.with_target_transcript(&app.selected_target, |transcript, _| {
+            transcript.push_response("a response");
+        });
 
         app.screen = Screen::Runs;
         live.show_runs();
@@ -4272,44 +4323,6 @@ mod tests {
     }
 
     #[test]
-    fn finish_response_cases() {
-        for (case, streamed, response, summary, expected) in [
-            (
-                "appends_distinct_summary_once",
-                Some("streamed response"),
-                "streamed response",
-                "answered the question",
-                "streamed response\n\nanswered the question",
-            ),
-            (
-                "fallback_does_not_duplicate_summary",
-                None,
-                "did the thing",
-                "did the thing",
-                "did the thing",
-            ),
-            (
-                "ignores_empty_summary",
-                Some("streamed response"),
-                "streamed response",
-                "",
-                "streamed response",
-            ),
-        ] {
-            let mut live = new_live(80, 24);
-            if let Some(streamed) = streamed {
-                live.push_response(streamed);
-            }
-
-            // Without streamed text, the summary becomes the response body
-            // and must not be appended a second time.
-            live.finish_response(response, summary);
-
-            assert_eq!(live.response_text(), expected, "{case}");
-        }
-    }
-
-    #[test]
     fn reasoning_band_trims_to_five_rows() {
         let cols: u16 = 80;
         let rows: u16 = 24;
@@ -4318,9 +4331,12 @@ mod tests {
         live_area.submit_prompt("hi".to_string());
         // The bottom reasoning band caps at 5 rows; only the newest 5
         // lines stay visible even when no other widget contests the space.
-        for i in 0..8 {
-            live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
-        }
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            for i in 0..8 {
+                reasoning.push_text(&format!("reasoning line {i}\n"));
+            }
+        });
 
         compose(&mut live_area, &app, None).unwrap();
 
@@ -4343,9 +4359,12 @@ mod tests {
     fn response_wins_and_shrinks_reasoning_while_tools_stay_in_transcript() {
         let (mut live_area, app) = prompted_chat_test_area();
         // Plenty of reasoning content and tool lines, then a tall response.
-        for i in 0..10 {
-            live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
-        }
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            for i in 0..10 {
+                reasoning.push_text(&format!("reasoning line {i}\n"));
+            }
+        });
         for i in 0..10 {
             live_area.push_tool(&format!("tool-{i}"));
         }
@@ -4353,7 +4372,9 @@ mod tests {
             .map(|i| format!("response line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        live_area.replace_response(&body);
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response(&body);
+        });
 
         compose(&mut live_area, &app, None).unwrap();
 
@@ -4396,7 +4417,9 @@ mod tests {
         let (mut live_area, app) = chat_test_area(cols, rows);
 
         live_area.submit_prompt("hi".to_string());
-        live_area.replace_response("answer");
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response("answer");
+        });
 
         compose(&mut live_area, &app, None).unwrap();
 
@@ -4428,8 +4451,11 @@ mod tests {
 
         live_area.push_transcript_line("banner".to_string());
         live_area.submit_prompt("hi".to_string());
-        live_area.push_reasoning_text("thinking...");
-        live_area.flush_reasoning();
+        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.push_text("thinking...");
+            reasoning.flush();
+        });
         live_area.push_tool("Done");
         live_area.push_tool("grep");
 
@@ -4438,12 +4464,17 @@ mod tests {
             .map(|i| format!("response line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        live_area.replace_response(&body);
-        live_area.finish_response(&body, "final summary line");
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response(&body);
+        });
 
         // Turn end: commit the transcript response. Tool lines are now part
         // of the transcript FIFO and overflow with it.
-        live_area.finish_turn();
+        super::super::render_execution_frame(
+            &mut live_area,
+            &app.session_chat_target(),
+            &serde_json::json!({"event": {"type": "done", "text": body, "summary": "final summary line"}}),
+        );
         live_area.push_transcript_line("42 tokens".to_string());
 
         compose(&mut live_area, &app, None).unwrap();
@@ -4475,7 +4506,7 @@ mod tests {
             .find("final summary line")
             .expect("summary present");
         let title = combined
-            .find("◈ clanking")
+            .find("◈ clawnked")
             .expect("reasoning title present");
         let tokens = combined
             .find("42 tokens")

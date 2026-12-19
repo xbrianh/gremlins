@@ -642,7 +642,8 @@ fn committed_stream_tail_indents_wrapped_body_rows_and_title_starts_at_column_ze
     let mut transcript = TranscriptWidget::new();
     transcript.last_width = 11;
 
-    let mut tool = StreamingWidget::tool(10).with_title("TITLE");
+    let mut tool = StreamingWidget::tool(10);
+    tool.set_title("TITLE");
     tool.push_text("abcdefghijklmnopqrstuvwxyz\n");
     transcript.commit_tool_stream_block(tool);
 
@@ -660,7 +661,8 @@ fn committed_empty_tool_stream_keeps_call_title() {
     let mut transcript = TranscriptWidget::new();
     transcript.last_width = 20;
 
-    let tool = StreamingWidget::tool(10).with_title("grep foo");
+    let mut tool = StreamingWidget::tool(10);
+    tool.set_title("grep foo");
     transcript.commit_tool_stream_block(tool);
 
     let rows = transcript_rows(&transcript);
@@ -1061,18 +1063,15 @@ fn tool_slot_cases() {
             live.push_text(&chunk);
         }
         if let Some(rows) = trim {
-            if !clear {
-                assert_eq!(live.desired_rows(80), 8, "{name}");
-            }
             live.trim_to(rows, 80);
-            assert_eq!(live.desired_rows(80), rows, "{name}");
+            assert_eq!(live.desired_height(80, &input_ctx("", 0)), rows, "{name}");
         }
         if clear {
             live.clear();
             assert!(live.is_empty(), "{name}");
-            assert_eq!(live.desired_rows(80), 0, "{name}");
+            assert_eq!(live.desired_height(80, &input_ctx("", 0)), 0, "{name}");
             live.push_text("fresh\n");
-            assert_eq!(live.desired_rows(80), 1, "{name}");
+            assert_eq!(live.desired_height(80, &input_ctx("", 0)), 1, "{name}");
         }
         let lines: Vec<String> = live
             .rendered_lines()

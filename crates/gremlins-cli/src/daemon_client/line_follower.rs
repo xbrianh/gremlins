@@ -21,35 +21,6 @@ impl<R: Read + Seek> LineFollower<R> {
         }
     }
 
-    /// Read the last `n` complete lines, retaining any trailing fragment.
-    pub fn tail(mut blob: R, n: usize) -> io::Result<(Self, Vec<String>)> {
-        let end = blob.seek(SeekFrom::End(0))?;
-        let mut cursor = end;
-        let mut remaining = n;
-        let mut start = 0;
-        let mut chunk = [0; 8192];
-        'scan: while cursor > 0 {
-            let len = cursor.min(chunk.len() as u64) as usize;
-            cursor -= len as u64;
-            blob.seek(SeekFrom::Start(cursor))?;
-            blob.read_exact(&mut chunk[..len])?;
-            for i in (0..len).rev() {
-                if chunk[i] == b'\n' {
-                    if remaining == 0 {
-                        start = cursor + i as u64 + 1;
-                        break 'scan;
-                    }
-                    remaining -= 1;
-                }
-            }
-        }
-        let mut follower = Self::new(blob);
-        follower.pos = start;
-        // Leave bytes appended since the backward scan for the next read.
-        let lines = follower.read_bytes(end - start)?;
-        Ok((follower, lines))
-    }
-
     /// Scan Watch history backwards without a total byte limit. Each callback
     /// receives one block's completed records, newest first, without accumulation.
     /// An initial empty callback may decline history; the trailing fragment is
@@ -476,29 +447,6 @@ mod tests {
     }
 
     #[test]
-    fn tail_then_follow() {
-        for (limit, expected) in [
-            (0, vec![]),
-            (3, (8..=10).map(|n| n.to_string()).collect()),
-            (20, (1..=10).map(|n| n.to_string()).collect()),
-        ] {
-            let (_dir, mut writer, reader) = fixture();
-            for n in 1..=10 {
-                writeln!(writer, "{n}").unwrap();
-            }
-            let (mut follower, lines) = LineFollower::tail(reader, limit).unwrap();
-            assert_eq!(lines, expected);
-            writeln!(writer, "11\n12").unwrap();
-            assert_eq!(
-                follower.read_new().unwrap(),
-                vec!["11".to_string(), "12".to_string()]
-            );
-            assert_eq!(follower.position(), writer.stream_position().unwrap());
-            assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
-        }
-    }
-
-    #[test]
     fn scan_visits_lines_and_retains_fragment_for_follow() {
         let (_dir, mut writer, reader) = fixture();
         writer.write_all(b"one\ntwo\nfrag").unwrap();
@@ -521,61 +469,6 @@ mod tests {
         assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
         writer.write_all(b"def\n").unwrap();
         assert_eq!(follower.read_new().unwrap(), vec!["abcdef".to_string()]);
-    }
-
-    #[test]
-    fn tail_defers_concurrent_append_until_next_read() {
-        struct AppendOnRead {
-            inner: io::Cursor<Vec<u8>>,
-            append: Option<&'static [u8]>,
-        }
-
-        impl Read for AppendOnRead {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                if let Some(bytes) = self.append.take() {
-                    self.inner.get_mut().extend_from_slice(bytes);
-                }
-                self.inner.read(buf)
-            }
-        }
-
-        impl Seek for AppendOnRead {
-            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-                self.inner.seek(pos)
-            }
-        }
-
-        let initial = b"one\ntwo\nfrag";
-        let appended = b"ment\nthree\n";
-        let reader = AppendOnRead {
-            inner: io::Cursor::new(initial.to_vec()),
-            // Append after tail captures EOF, when the backward scan reads.
-            append: Some(appended),
-        };
-        let (mut follower, lines) = LineFollower::tail(reader, 1).unwrap();
-        assert_eq!(lines, ["two"]);
-        assert_eq!(follower.position(), initial.len() as u64);
-        assert_eq!(
-            follower.read_new().unwrap(),
-            vec!["fragment".to_string(), "three".to_string()]
-        );
-        assert_eq!(follower.position(), (initial.len() + appended.len()) as u64);
-        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn tail_crosses_chunks_and_decodes_lossily() {
-        let (_dir, mut writer, reader) = fixture();
-        let long = "x".repeat(20_000);
-        writeln!(writer, "ignored\n{long}").unwrap();
-        writer.write_all(b"invalid \xff\nfragment").unwrap();
-        let (mut follower, lines) = LineFollower::tail(reader, 2).unwrap();
-        assert_eq!(lines, [long, "invalid \u{fffd}".into()]);
-        writer.write_all(b" done\n").unwrap();
-        assert_eq!(
-            follower.read_new().unwrap(),
-            vec!["fragment done".to_string()]
-        );
     }
 
     #[test]

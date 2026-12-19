@@ -126,15 +126,6 @@ impl StreamingWidget {
         self
     }
 
-    /// Configure the title row at construction time. An empty title renders
-    /// no row. Set the prefix with [`with_title_prefix`](Self::with_title_prefix)
-    /// before or after this; ordering between the two is irrelevant.
-    #[allow(dead_code)]
-    pub fn with_title(mut self, title: &str) -> Self {
-        self.set_title(title);
-        self
-    }
-
     /// Configure the left margin reserved before the title row and every
     /// streamed body line.
     pub fn with_left_margin(mut self, margin: u16) -> Self {
@@ -398,16 +389,6 @@ impl StreamingWidget {
             self.partial.clear();
         }
         hidden
-    }
-
-    /// Desired stream height, uncapped: the full wrapped height of the
-    /// remaining live tail minus the wrapped rows already scrolled off.
-    /// Logical lines are measured at the body width (outer width minus the
-    /// reserved body gutter).
-    #[allow(dead_code)] // Keep uncapped measurement available to callers.
-    pub fn desired_rows(&self, width: u16) -> u16 {
-        self.normalize_scroll(self.body_width(width));
-        self.measured_rows(width)
     }
 
     fn measured_rows(&self, width: u16) -> u16 {
