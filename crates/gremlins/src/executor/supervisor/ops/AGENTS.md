@@ -50,6 +50,19 @@ The inspection ops (`handle_status`, `handle_artifact`, `handle_snapshot`) use `
 present a unified view across live and persisted gremlins. The store resolver
 is imported directly from `supervisor/store.rs`, not re-exported by ops.
 
+## Manual compaction
+
+Each attempt tries eligible server compaction first, then a local handoff on the
+same messages if the server is skipped or unsuccessful. The summary replaces the
+whole committed history, including short chats; no recent-turn tail is retained.
+
+`handle_compact` accepts `Result<CompactionReport, CompactionFailure>` from the
+conversation. Persist only `Ok` reports. Reinsert the parked gremlin on both
+paths. Only the exact local reason `nothing to compact` maps to an `ok` no-op;
+all other failures become error responses via `CompactionFailure::Display`,
+which includes both the server decision and local failure reason. Reports retain
+`server_decision` for the TUI's local-fallback explanation.
+
 ## Key invariants
 
 - **Controls mutate; queries inspect.** Control ops change `RunRegistry` and

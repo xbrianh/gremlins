@@ -140,6 +140,7 @@ impl Backend for InterruptBackend {
         }
         conversation.finalize(1, "interrupted execution checkpoint", &[], None);
         Ok(CompletedRun {
+            finish_reason: None,
             conversation: Some(params.prepopulated_conversation),
             ..serde_json::from_value(json!({"exit_code": 0, "text_result": "checkpoint"})).unwrap()
         })

@@ -340,23 +340,29 @@ pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::Task
     })
 }
 
+#[derive(Debug)]
+pub(crate) struct NakedResponse {
+    pub text: String,
+    pub finish_reason: Option<rig_core::completion::FinishReason>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
 /// A single-turn completion run with no tools and no system prompt.
 ///
 /// The caller supplies the full message history, the assistant text trigger
 /// (the next user message that requests the completion), the preamble that
-/// carries the system instructions, and an optional output-token ceiling.
+/// carries the system instructions. The model spec sets the output-token ceiling.
 /// The agent loop contributes its normal retry, backoff, timeout, and
 /// cancellation behavior.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_naked(
     spec: &str,
     messages: Vec<rig_core::completion::Message>,
     prompt: &str,
     preamble: String,
-    max_tokens: Option<u64>,
     corr_id: &CorrId,
     limits: &crate::config::RunLimits,
-) -> Result<String, ClientError> {
+) -> Result<NakedResponse, ClientError> {
     let task_model = resolve_model(spec)
         .await
         .map_err(|e| ClientError::Runtime { message: e })?;
@@ -390,7 +396,7 @@ pub(crate) async fn run_naked(
         tool_mode: crate::clients::tools::tool_specs::ToolMode::NoTools,
         classify_error: None,
         temperature: task_model.temperature,
-        max_tokens,
+        max_tokens: task_model.max_tokens,
         preserve_reasoning_in_history: task_model.preserve_reasoning.unwrap_or(false),
         preamble: Some(preamble),
         single_turn: true,
@@ -407,12 +413,48 @@ pub(crate) async fn run_naked(
     )
     .await?;
 
-    Ok(completed.text_result.unwrap_or_default())
+    Ok(NakedResponse {
+        text: completed.text_result.unwrap_or_default(),
+        finish_reason: completed.finish_reason,
+        input_tokens: completed.token_usage.as_ref().and_then(|u| u.prompt_tokens),
+        output_tokens: completed
+            .token_usage
+            .as_ref()
+            .and_then(|u| u.completion_tokens),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn naked_response_preserves_usage_and_model_token_ceiling() {
+        use crate::clients::agent::scripted::{usage, ScriptedBackend, ScriptedModel};
+        use rig_core::test_utils::MockStreamEvent;
+
+        let model = ScriptedModel::from_turns(
+            "naked-transport",
+            [vec![MockStreamEvent::text("summary"), usage(120)]],
+        );
+        let spec = "openai/naked-response-transport?max_tokens=37";
+        install_test_backend(spec, Arc::new(ScriptedBackend(model.clone())));
+        let response = run_naked(
+            spec,
+            vec![],
+            "summarize",
+            "system".into(),
+            &CorrId::new(),
+            &crate::config::RunLimits::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.text, "summary");
+        assert_eq!(response.input_tokens, Some(120));
+        assert_eq!(response.output_tokens, Some(12));
+        assert_eq!(model.requests()[0].max_tokens, Some(37));
+    }
 
     #[test]
     fn unknown_provider_rejected() {

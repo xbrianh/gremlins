@@ -142,6 +142,8 @@ pub struct CompactionResult {
 pub struct CompletedRun {
     pub exit_code: i32,
     pub text_result: Option<String>,
+    #[serde(skip)]
+    pub finish_reason: Option<rig_core::completion::FinishReason>,
     /// The `Done` tool's `summary` argument, preserved distinctly from
     /// `text_result` so the chat TUI can append it at turn end.
     pub summary: Option<String>,
@@ -172,6 +174,7 @@ impl Clone for CompletedRun {
         Self {
             exit_code: self.exit_code,
             text_result: self.text_result.clone(),
+            finish_reason: self.finish_reason.clone(),
             summary: self.summary.clone(),
             cost_usd: self.cost_usd,
             token_usage: self.token_usage.clone(),

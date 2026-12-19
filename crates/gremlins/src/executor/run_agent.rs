@@ -730,6 +730,7 @@ mod tests {
             &Ok(crate::clients::protocol::CompletedRun {
                 exit_code: 0,
                 text_result: None,
+                finish_reason: None,
                 summary: None,
                 cost_usd: None,
                 token_usage: Some(UsageStats {
@@ -805,6 +806,7 @@ mod tests {
                 &Ok(crate::clients::protocol::CompletedRun {
                     exit_code: 0,
                     text_result: None,
+                    finish_reason: None,
                     summary: None,
                     cost_usd: None,
                     token_usage: Some(UsageStats {

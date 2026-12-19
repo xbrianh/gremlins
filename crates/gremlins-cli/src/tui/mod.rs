@@ -2424,6 +2424,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                                 continue;
                                             }
                                         };
+                                        if op == "compact" {
+                                            show_compacting(live_area, &display_input);
+                                        }
                                         client.request_async(serde_json::json!({"kind":"socket","op":op,
                                             "target":app.selected_target.to_string()}), operation);
                                     }
@@ -2845,6 +2848,10 @@ fn format_log_end(end: crate::daemon_client::End) -> String {
     }
 }
 
+fn show_compacting<B: ratatui::backend::Backend>(live: &mut screen::LiveArea<B>, input: &str) {
+    live.push_transcript_block(vec![format!("> {input}"), "compacting…".to_owned()]);
+}
+
 fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
         let msg = resp
@@ -2855,6 +2862,39 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     }
 
     match op {
+        "compact" => {
+            if resp["compacted"] == false {
+                return vec![resp["reason"]
+                    .as_str()
+                    .unwrap_or("nothing to compact")
+                    .to_owned()];
+            }
+            let strategy = resp["strategy"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_lowercase();
+            let mut lines = vec![format!(
+                "compacted {} messages ({strategy})",
+                resp["messages_compacted"]
+            )];
+            if strategy == "local" {
+                let decision = &resp["server_decision"];
+                let reason = match decision.as_str() {
+                    Some("Applied") => "applied".to_owned(),
+                    _ => {
+                        if let Some(reason) = decision["Skipped"].as_str() {
+                            format!("skipped: {reason}")
+                        } else if let Some(reason) = decision["Failed"].as_str() {
+                            format!("failed: {reason}")
+                        } else {
+                            "unknown".to_owned()
+                        }
+                    }
+                };
+                lines.push(format!("server compaction {reason}"));
+            }
+            lines
+        }
         "config" => match resp.get("text").and_then(|v| v.as_str()) {
             Some(text) => text.lines().map(String::from).collect(),
             None => vec!["error: invalid config response: missing text".to_string()],
@@ -3876,6 +3916,66 @@ mod tests {
         let resp = serde_json::json!({ "id": "gr-1", "content": "line one\nline two\n" });
         let lines = format_socket_response("artifact", &resp);
         assert_eq!(lines, vec!["line one", "line two", ""]);
+    }
+
+    #[test]
+    fn compact_feedback_is_visible_before_a_reply() {
+        use super::{screen::LiveArea, show_compacting};
+        use ratatui::backend::TestBackend;
+        let mut app = App::new();
+        let mut live = LiveArea::with_backend(TestBackend::new(100, 24), 100, 24);
+        let target = app.session_chat_target();
+        screen_app::select_conversation(&mut live, &mut app, target);
+        show_compacting(&mut live, "/compact");
+        screen_app::compose(&mut live, &app, None).unwrap();
+        let buffer = live.backend().buffer();
+        let frame = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(frame.contains("> /compact"), "{frame}");
+        assert!(frame.contains("compacting…"), "{frame}");
+    }
+
+    #[test]
+    fn format_compact_responses_are_readable() {
+        use serde_json::json;
+        let mut report = json!({"type":"ok", "compacted":true,
+            "strategy":"Server", "server_decision":"Applied",
+            "messages_compacted":12, "messages_kept":4});
+        assert_eq!(
+            format_socket_response("compact", &report),
+            ["compacted 12 messages (server)"]
+        );
+        report["strategy"] = json!("Local");
+        report["server_decision"] = json!({"Skipped":"backend does not support compaction"});
+        assert_eq!(
+            format_socket_response("compact", &report),
+            [
+                "compacted 12 messages (local)",
+                "server compaction skipped: backend does not support compaction",
+            ]
+        );
+        report["server_decision"] = json!({"Failed":"no block"});
+        assert_eq!(
+            format_socket_response("compact", &report),
+            [
+                "compacted 12 messages (local)",
+                "server compaction failed: no block",
+            ]
+        );
+        assert_eq!(
+            format_socket_response(
+                "compact",
+                &json!({"type":"ok", "compacted":false,
+            "reason":"nothing to compact"})
+            ),
+            ["nothing to compact"]
+        );
     }
 
     #[test]

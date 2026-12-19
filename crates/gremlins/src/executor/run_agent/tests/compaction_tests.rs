@@ -96,12 +96,14 @@ async fn chat_auto_compaction_policy_survives_clone_but_not_subagents() {
                 temperature: None,
                 max_tokens: Some(128),
             });
-            // More than KEEP_RECENT messages, with valid alternating turns.
+            conversation.install_task_prompt("original task");
             for _ in 0..16 {
                 conversation.set_next_prompt("question");
                 conversation.record_turn("answer", &[], &[], Some(100), None);
             }
             conversation.set_next_prompt("next question");
+            let mut history = conversation.messages();
+            assert_eq!(history.pop(), Some(Message::user("next question")));
             let script = conversation.render_turn(false, None).await.unwrap();
             let summary = crate::clients::compaction::compaction_block_as_message(
                 &CompactionBlock {
@@ -112,11 +114,21 @@ async fn chat_auto_compaction_policy_survives_clone_but_not_subagents() {
                 },
                 backend.model(),
             );
-            assert_eq!(
-                json(&script.messages[0]) == json(&summary),
-                should_compact,
-                "env={env:?}, {name}: rendered summary"
-            );
+            if should_compact {
+                assert_eq!(
+                    script.messages,
+                    vec![summary, Message::user("original task")],
+                    "env={env:?}, {name}: summary replaces the full transcript"
+                );
+                assert_eq!(
+                    script.next_user_prompt,
+                    Message::user("next question"),
+                    "env={env:?}, {name}: task reminder precedes the pending question"
+                );
+            } else {
+                assert_eq!(script.messages, history, "env={env:?}, {name}: history");
+                assert_eq!(script.next_user_prompt, Message::user("next question"));
+            }
         }
     }
 }

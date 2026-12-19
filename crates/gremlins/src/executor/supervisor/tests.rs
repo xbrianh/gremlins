@@ -1021,6 +1021,154 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
     teardown_session(&session_task).await;
 }
 
+struct CompactTestBackend {
+    model: String,
+    scripted: crate::clients::agent::scripted::ScriptedBackend,
+}
+
+#[async_trait::async_trait]
+impl crate::clients::backend::Backend for CompactTestBackend {
+    async fn run(
+        &self,
+        params: crate::clients::backend::RunParams,
+        interactive: crate::clients::InteractiveSession,
+    ) -> Result<crate::clients::protocol::CompletedRun, crate::clients::backend::ClientError> {
+        self.scripted.run(params, interactive).await
+    }
+
+    fn name(&self) -> &'static str {
+        "anthropic"
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
+        Some(Default::default())
+    }
+
+    fn build_model(
+        &self,
+        spec: &str,
+    ) -> Option<rig_core::driver::DynModel<rig_core::operation::Completion>> {
+        self.scripted.build_model(spec)
+    }
+}
+
+async fn compact_short_chat(summary: &str, succeeds: bool) {
+    use crate::clients::agent::scripted::{named_mock, scripted_turn, ScriptedBackend};
+    use crate::clients::client::install_test_backend;
+    use crate::executor::chat_conversation::{
+        conversation_uri, persist_chat_conversation_turn, read_chat_conversation,
+    };
+    use rig_core::completion::Message;
+    use rig_core::test_utils::MockStreamEvent;
+
+    let sandbox = Sandbox::new();
+    let model_name = format!("compact-{}", uuid::Uuid::new_v4());
+    let uri = model(&format!("anthropic/{model_name}"));
+    let scripted = named_mock(
+        &model_name,
+        [scripted_turn([MockStreamEvent::text(summary)])],
+    );
+    let transport = scripted.transport.clone();
+    install_test_backend(
+        &uri.to_string(),
+        Arc::new(CompactTestBackend {
+            model: model_name,
+            scripted: ScriptedBackend(scripted),
+        }),
+    );
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let (_, session) = create_session(&registry).await;
+    let gremlin = create_chat_gremlin(
+        "chat-compact-short",
+        &uri,
+        "helpful",
+        sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    let original = vec![
+        Message::user("short question"),
+        Message::assistant("short answer"),
+    ];
+    let store = gremlin.state.store_handle();
+    persist_chat_conversation_turn(store.as_ref(), 1, &original[..1])
+        .await
+        .unwrap();
+    persist_chat_conversation_turn(store.as_ref(), 2, &original[1..])
+        .await
+        .unwrap();
+    let before = [
+        store.content(&conversation_uri(1), None).await.unwrap(),
+        store.content(&conversation_uri(2), None).await.unwrap(),
+    ];
+    let id = gremlin.id.to_string();
+    let gremlin = registry
+        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
+        .await;
+    session.add_chat_id(&id).await;
+    session.reinsert_gremlin(&id, gremlin).await;
+
+    let response = handle_compact(&Value::Null, &session).await;
+    if succeeds {
+        assert_eq!(response["type"], "ok", "{response}");
+        assert_eq!(response["strategy"], "Local");
+        assert_eq!(
+            response["server_decision"]["Skipped"],
+            "backend provider=anthropic does not support compaction"
+        );
+        assert_eq!(response["messages_compacted"], 2);
+        assert_eq!(response["messages_kept"], 0);
+        assert_eq!(
+            read_chat_conversation(store.as_ref(), None).await,
+            vec![Message::assistant(summary)]
+        );
+        assert_eq!(
+            read_chat_conversation(store.as_ref(), Some(1)).await,
+            vec![Message::assistant(summary)]
+        );
+        let cleared: Value =
+            serde_json::from_str(&store.content(&conversation_uri(2), None).await.unwrap())
+                .unwrap();
+        assert_eq!(cleared["messages"], serde_json::json!([]));
+    } else {
+        assert_eq!(response["type"], "error", "{response}");
+        assert_eq!(response["message"], "compaction failed: empty summary; server skipped: backend provider=anthropic does not support compaction");
+        assert_eq!(read_chat_conversation(store.as_ref(), None).await, original);
+        for (turn, bytes) in before.iter().enumerate() {
+            assert_eq!(
+                store
+                    .content(&conversation_uri(turn + 1), None)
+                    .await
+                    .unwrap(),
+                *bytes
+            );
+        }
+    }
+    assert_eq!(transport.requests().len(), 1);
+    // Both outcomes must return ownership to the parked session.
+    let gremlin = session
+        .take_gremlin(&id)
+        .await
+        .expect("compaction must reinsert gremlin");
+    session.reinsert_gremlin(&id, gremlin).await;
+    teardown_session(&session).await;
+}
+
+#[tokio::test]
+async fn handle_compact_short_chat_persists_summary_only() {
+    compact_short_chat("short chat handoff", true).await;
+}
+
+#[tokio::test]
+async fn handle_compact_short_chat_local_failure_reports_both_reasons() {
+    compact_short_chat("   ", false).await;
+}
+
 #[tokio::test]
 async fn handle_compact_id_in_ids_but_not_gremlins_errors() {
     let (actor_tx, _shutdown) = spawn_test_actor().await;

@@ -57,6 +57,7 @@ pub(super) async fn consume_stream_events(
     let mut reasoning_items: Vec<Reasoning> = Vec::new();
     let mut tool_calls = Vec::new();
     let origin: Option<Origin>;
+    let finish_reason;
 
     let usage = loop {
         let item = tokio::select! {
@@ -129,6 +130,7 @@ pub(super) async fn consume_stream_events(
                     |msg| state.hook_debug(msg),
                     |msg| state.hook_warn(msg),
                 );
+                finish_reason = partial.finish_reason();
                 origin = Some(partial.origin);
                 break partial.usage;
             }
@@ -196,6 +198,7 @@ pub(super) async fn consume_stream_events(
         reasoning_items,
         tool_calls,
         turn_usage: Some(usage),
+        finish_reason,
         first_token,
         last_token,
         origin,

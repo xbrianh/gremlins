@@ -1,8 +1,4 @@
-//! Cut-point helpers, compaction orchestration state, and the on-demand
-//! `CompactionReport` return type.
-//!
-//! Cut-point functions operate purely on [`Message`] slices — they have no
-//! dependency on [`Backend`] or any Anthropic-specific type.
+//! Compaction reports and local handoff-summary generation.
 //!
 //! Local compaction is a pure message transform here: it truncates tool
 //! results, extracts file operations, builds a preamble, and delegates the
@@ -16,62 +12,6 @@ use serde::Serialize;
 use crate::clients::protocol::CompactionBlock;
 use crate::events::CorrId;
 
-/// Compute a cut index so `to_compact = &history[..cut]` and
-/// `kept = &history[cut..]`. The cut lands on a completed-turn boundary:
-/// `keep_recent` whole user/assistant exchanges are kept verbatim and
-/// `to_compact` never ends in an unanswered tool call.
-pub(crate) fn compaction_cut_index(history: &[Message], keep_recent: usize) -> usize {
-    let mut cut = history.len();
-    let mut kept_turns = 0;
-    while cut > 0 && kept_turns < keep_recent {
-        // Skip trailing user tool_result messages belonging to the
-        // preceding turn.
-        while cut > 0 && is_user_tool_result(&history[cut - 1]) {
-            cut -= 1;
-        }
-        // Step back over this turn's user opener and its assistant/tool
-        // messages to the previous completed-turn boundary.
-        cut = previous_turn_boundary(history, cut);
-        kept_turns += 1;
-    }
-    cut
-}
-
-/// Walk backward from `cut` (exclusive) to the start of the preceding
-/// completed user+assistant turn, skipping assistant/tool messages.
-fn previous_turn_boundary(history: &[Message], mut cut: usize) -> usize {
-    // Step back over a chain of (assistant, user tool_result) pairs until
-    // we hit a user message that is NOT a tool result (the turn opener).
-    loop {
-        // Skip the assistant message.
-        if cut > 0 && matches!(history[cut - 1], Message::Assistant(_)) {
-            cut -= 1;
-        } else {
-            break;
-        }
-        // Skip any user tool_result messages after the assistant.
-        while cut > 0 && is_user_tool_result(&history[cut - 1]) {
-            cut -= 1;
-        }
-    }
-    // Step back over the user opener.
-    if cut > 0 && matches!(history[cut - 1], Message::User { .. }) {
-        cut -= 1;
-    }
-    cut
-}
-
-/// Tool results belong to the preceding call, even when accompanied by
-/// continuation text or operator instructions.
-fn is_user_tool_result(msg: &Message) -> bool {
-    match msg {
-        Message::User { content } => content
-            .iter()
-            .any(|c| matches!(c, UserContent::ToolResult(_))),
-        _ => false,
-    }
-}
-
 // ── Compaction report ────────────────────────────────────────────────
 
 /// Which compaction strategy was used.
@@ -81,11 +21,59 @@ pub(crate) enum CompactionStrategy {
     Local,
 }
 
+/// Why server compaction was not used, or whether it succeeded.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) enum ServerDecision {
+    Skipped(String),
+    Failed(String),
+    Applied,
+}
+
+impl std::fmt::Display for ServerDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Skipped(reason) => write!(f, "skipped: {reason}"),
+            Self::Failed(reason) => write!(f, "failed: {reason}"),
+            Self::Applied => f.write_str("applied"),
+        }
+    }
+}
+
+/// A failed compaction attempt leaves the original history intact.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct CompactionFailure {
+    pub server_decision: ServerDecision,
+    pub local_reason: String,
+}
+
+impl CompactionFailure {
+    fn local(reason: impl Into<String>) -> Self {
+        Self {
+            server_decision: ServerDecision::Skipped("local summary".into()),
+            local_reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CompactionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "compaction failed: {}; server {}",
+            self.local_reason, self.server_decision
+        )
+    }
+}
+
+impl std::error::Error for CompactionFailure {}
+
 /// Result of an on-demand compaction call.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CompactionReport {
     /// Which strategy was used.
     pub strategy: CompactionStrategy,
+    /// Server outcome, including the reason for local fallback.
+    pub server_decision: ServerDecision,
     /// How many messages were replaced.
     pub messages_compacted: usize,
     /// How many messages were kept verbatim.
@@ -102,22 +90,23 @@ pub(crate) struct CompactionReport {
 
 /// Default instructions for local compaction when none are configured.
 const DEFAULT_LOCAL_COMPACTION_PROMPT: &str = "\
-Summarize the conversation above. Preserve:
-- Key decisions and the reasoning behind them
-- Entity names, field names, and data structures agreed upon
-- File paths that were created or modified
-- Rejected approaches and why
-- The user's latest open request or question
-Write a single concise paragraph. Do not call any tools.";
-
-/// Output token budget for the local compaction completion.
-pub(crate) const LOCAL_COMPACTION_MAX_TOKENS: u64 = 2048;
+Create a self-contained handoff for an assistant continuing this conversation.
+Preserve the user's current task, constraints, and latest open request; completed
+work and its results; key decisions and rejected approaches with the reasons for
+those decisions; relevant file paths, entity names, and interfaces; and concrete
+next steps and unresolved issues. Preserve concrete facts learned from files read
+or changed, including what changed and why, not just a list of paths. Include
+errors encountered, their causes when known, and how they were resolved or what
+remains unresolved. Distinguish completed work from planned work. Preserve
+important details from the latest tool results and operator instructions.
+Do not continue the task, answer open questions, or call tools. Return only the
+handoff summary.";
 
 /// The user-turn trigger that asks the model to produce the summary. The
 /// conversation history is supplied separately, so this is deliberately a
 /// short, fixed instruction rather than the full summarization prompt (which
 /// rides in the preamble).
-const LOCAL_COMPACTION_PROMPT: &str = "Summarize the conversation above.";
+const LOCAL_COMPACTION_PROMPT: &str = "Write the continuation handoff for the conversation above.";
 
 /// Maximum characters for a single tool-result text block in the
 /// summarization request. Beyond this, the content is truncated with a
@@ -191,15 +180,17 @@ fn format_file_ops(read_files: &[String], modified_files: &[String]) -> String {
 
 /// Prepare a local summarization request copy: remove reasoning and truncate
 /// tool results without changing the original conversation.
-fn truncate_for_summarization(messages: &[Message]) -> Vec<Message> {
+fn truncate_for_summarization(messages: &[Message], protected_suffix: usize) -> Vec<Message> {
+    let protected_start = messages.len().saturating_sub(protected_suffix);
     messages
         .iter()
-        .filter_map(|msg| match msg {
+        .enumerate()
+        .filter_map(|(index, msg)| match msg {
             Message::User { content } => Some(Message::User {
                 content: content
                     .iter()
                     .map(|c| match c {
-                        UserContent::ToolResult(tr) => {
+                        UserContent::ToolResult(tr) if index < protected_start => {
                             UserContent::ToolResult(rig_core::completion::message::ToolResult {
                                 content: truncate_tool_result_content(&tr.content),
                                 ..tr.clone()
@@ -259,23 +250,23 @@ fn truncate_tool_result_content(
 
 /// Build the local-compaction request and hand it to
 /// [`crate::clients::run_naked`]. Returns the summary text with token
-/// counts, or `None` on failure.
+/// counts, or a structured failure without changing the source messages.
 ///
 /// `system_prompt` is the conversation's active system prompt — it is
 /// prepended to the summarization instructions in the preamble so the
 /// model has context about its role and constraints.
 ///
-/// Token counts are `None` for now: `run_naked` returns only the assistant
-/// text. A follow-up can return a richer struct if callers want the
-/// compaction call's own usage.
+/// `protected_suffix` trailing messages keep their tool results untruncated,
+/// so an in-flight turn's final pending message is summarized in full.
 pub(crate) async fn run_local_compaction(
     spec: &str,
     to_compact: &[Message],
+    protected_suffix: usize,
     instructions: Option<&str>,
     system_prompt: Option<&str>,
     corr_id: &CorrId,
     limits: &crate::config::RunLimits,
-) -> Option<(Message, Option<u64>, Option<u64>)> {
+) -> Result<(Message, Option<u64>, Option<u64>), CompactionFailure> {
     let summarization_instructions = instructions.unwrap_or(DEFAULT_LOCAL_COMPACTION_PROMPT);
 
     let preamble = match system_prompt {
@@ -285,7 +276,7 @@ pub(crate) async fn run_local_compaction(
         _ => summarization_instructions.to_string(),
     };
 
-    let truncated = truncate_for_summarization(to_compact);
+    let truncated = truncate_for_summarization(to_compact, protected_suffix);
 
     // Defense-in-depth: the coarse prompt-size ceiling is re-checked here so
     // a pathological `to_compact` that slips past the truncation floor cannot
@@ -300,40 +291,36 @@ pub(crate) async fn run_local_compaction(
             .sum::<u64>();
     let limit = limits.max_prompt_bytes;
     if actual > limit {
-        log::warn!(
-            "Local compaction request {actual} bytes exceeds configured limit of {limit} bytes"
-        );
-        return None;
+        return Err(CompactionFailure::local(format!(
+            "request {actual} bytes exceeds configured limit of {limit} bytes"
+        )));
     }
 
-    let summary_text = match crate::clients::run_naked(
+    let response = match crate::clients::run_naked(
         spec,
         truncated,
         LOCAL_COMPACTION_PROMPT,
         preamble,
-        Some(LOCAL_COMPACTION_MAX_TOKENS),
         corr_id,
         limits,
     )
     .await
     {
-        Ok(text) => text,
+        Ok(response) => response,
         Err(e) => {
-            log::warn!("Local compaction failed: {e}");
-            return None;
+            return Err(CompactionFailure::local(format!("request failed: {e}")));
         }
     };
 
-    if summary_text.is_empty() {
-        return None;
+    if matches!(
+        response.finish_reason,
+        Some(rig_core::completion::FinishReason::Length)
+    ) {
+        return Err(CompactionFailure::local("local summary was truncated"));
     }
-
-    // The agent loop's done-decision guarantees a completed stream, but a
-    // completion can still end at the token cap mid-word. Reject those rather
-    // than injecting a truncated summary into the durable history.
-    if summary_looks_truncated(&summary_text) {
-        log::warn!("Local compaction produced a truncated summary; discarding");
-        return None;
+    let summary_text = response.text;
+    if summary_text.trim().is_empty() {
+        return Err(CompactionFailure::local("empty summary"));
     }
 
     let (read_files, modified_files) = extract_file_ops(to_compact);
@@ -344,46 +331,14 @@ pub(crate) async fn run_local_compaction(
         rig_core::completion::message::Text::new(enriched),
     )]));
 
-    Some((msg, None, None))
-}
-
-// ── Defensive failure checks ─────────────────────────────────────────
-
-/// Check whether the summary text looks truncated (terminated mid-word
-/// or at an unnatural boundary). Only flags explicit truncation markers
-/// and mid-word endings — open-ended text finishing with a period,
-/// quote, backtick, or colon is treated as valid.
-fn summary_looks_truncated(text: &str) -> bool {
-    let trimmed = text.trim_end();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Common truncation markers.
-    if trimmed.ends_with('…') || trimmed.ends_with("...") {
-        return true;
-    }
-    // Mid-word ending: the final byte is an alphanumeric continuation
-    // character (letter, digit, or underscore) with no preceding
-    // sentence-final punctuation nearby. A summary that trails off in
-    // the middle of a word is almost certainly truncated.
-    !trimmed.ends_with('.')
-        && !trimmed.ends_with('?')
-        && !trimmed.ends_with('!')
-        && !trimmed.ends_with('"')
-        && !trimmed.ends_with('`')
-        && !trimmed.ends_with(':')
-        && !trimmed.ends_with(';')
-        && !trimmed.ends_with(')')
-        && !trimmed.ends_with(']')
-        && !trimmed.ends_with('}')
-        && !trimmed.ends_with('\'')
+    Ok((msg, response.input_tokens, response.output_tokens))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::clients::{
-        agent::scripted::{scripted_turn, Scripted},
+        agent::scripted::Scripted,
         backend::{Backend, ClientError, RunParams},
         protocol::CompletedRun,
         InteractiveSession,
@@ -428,10 +383,15 @@ mod tests {
             .with_turn(7)
             .with_turn_token("caller-turn");
         let spec = format!("model://anthropic/{}", corr_id.run().unwrap());
-        let backend = std::sync::Arc::new(Scripted::new([scripted_turn([MockStreamEvent::text(
-            "A complete local summary.",
-        )])]));
-        crate::clients::client::install_test_backend(&spec, backend);
+        let backend = std::sync::Arc::new(Scripted::new([vec![
+            MockStreamEvent::text("A complete local handoff without terminal punctuation"),
+            MockStreamEvent::final_response(
+                rig_core::completion::Usage::new()
+                    .input_tokens(123)
+                    .output_tokens(45),
+            ),
+        ]]));
+        crate::clients::client::install_test_backend(&spec, backend.clone());
         let run_prefix = CorrId::new().with_run(corr_id.run().unwrap());
         let mut subscriptions =
             [run_prefix.clone(), run_prefix.with_stage("implement")].map(|prefix| {
@@ -440,11 +400,12 @@ mod tests {
                     .unwrap()
             });
         let history = [Message::user("Summarize this history.")];
-        tokio::time::timeout(
+        let (_, input_tokens, output_tokens) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             run_local_compaction(
                 &spec,
                 &history,
+                0,
                 None,
                 None,
                 &corr_id,
@@ -454,6 +415,12 @@ mod tests {
         .await
         .expect("real local compaction must finish")
         .expect("real local compaction must succeed");
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(format!("{:?}", requests[0].chat_history)
+            .contains("Preserve concrete facts learned from files read"));
+        assert_eq!(input_tokens, Some(123));
+        assert_eq!(output_tokens, Some(45));
         for (_subscription, receiver) in &mut subscriptions {
             let mut usage = std::iter::from_fn(|| receiver.try_recv().ok())
                 .filter(|event| matches!(event.kind(), EventKind::ModelCallUsage { .. }))
@@ -461,6 +428,39 @@ mod tests {
             assert!(usage.peek().is_some(), "missing run/stage usage");
             assert!(usage.all(|event| event.corr_id() == &corr_id));
         }
+    }
+
+    #[tokio::test]
+    async fn local_compaction_rejects_length_finish_even_with_sentence_punctuation() {
+        use rig_core::completion::FinishReason;
+        let corr_id = CorrId::new().with_run(uuid::Uuid::new_v4().to_string());
+        let spec = format!("model://anthropic/{}", corr_id.run().unwrap());
+        let mut final_event = MockStreamEvent::final_response_with_default_usage();
+        if let MockStreamEvent::FinalResponse(ref mut finish) = final_event {
+            finish.reason = Some(FinishReason::Length);
+        } else {
+            panic!("expected final response fixture");
+        }
+        let backend = std::sync::Arc::new(Scripted::new([vec![
+            MockStreamEvent::text("This looks like a complete sentence."),
+            final_event,
+        ]]));
+        crate::clients::client::install_test_backend(&spec, backend);
+        let history = vec![Message::user("Retain this original history.")];
+        let original = history.clone();
+        let failure = run_local_compaction(
+            &spec,
+            &history,
+            0,
+            None,
+            None,
+            &corr_id,
+            &crate::config::RunLimits::default(),
+        )
+        .await
+        .expect_err("length-limited summary must not replace history");
+        assert!(failure.local_reason.contains("truncated"));
+        assert_eq!(history, original);
     }
 
     /// Build a simple user message with one text block.
@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn summarization_preserves_plain_messages() {
         let history = paired_history(2);
-        assert_eq!(truncate_for_summarization(&history), history);
+        assert_eq!(truncate_for_summarization(&history, 0), history);
     }
 
     #[test]
@@ -532,7 +532,7 @@ mod tests {
         ];
         let original = history.clone();
 
-        let prepared = truncate_for_summarization(&history);
+        let prepared = truncate_for_summarization(&history, 0);
         let mut expected_turn = turn;
         expected_turn.content = vec![visible, call_block];
         let expected = vec![
@@ -554,62 +554,18 @@ mod tests {
     }
 
     #[test]
-    fn cut_keep_recent_zero_returns_full_length() {
-        // keep_recent=0 means keep nothing — compact everything
-        let h = paired_history(5);
-        assert_eq!(compaction_cut_index(&h, 0), h.len());
-    }
-
-    #[test]
-    fn cut_fewer_than_keep_recent_returns_zero() {
-        let h = paired_history(3);
-        assert_eq!(compaction_cut_index(&h, 10), 0);
-    }
-
-    #[test]
-    fn cut_more_than_keep_recent() {
-        let h = paired_history(20);
-        let cut = compaction_cut_index(&h, 10);
-        assert!(cut > 0, "cut should be > 0 for 20 pairs with keep 10");
-        assert!(cut < h.len(), "cut should be inside the history");
-    }
-
-    #[test]
-    fn cut_preserves_repeated_tool_calls_with_mixed_continuations() {
-        use crate::clients::conversation::PendingPrompt;
-        use rig_core::completion::message::{ToolCall, ToolFunction, ToolName};
-
-        let mut history = paired_history(2);
-        let turn_start = history.len();
-        history.push(user_msg("Read the files."));
-        for id in ["call-1", "call-2"] {
-            let call = ToolCall::from_wire(
-                id,
-                ToolFunction::new(
-                    ToolName::new("Read").unwrap(),
-                    serde_json::json!({"file_path": "a.rs"}),
-                ),
-            );
-            history.push(Message::Assistant(AssistantMessage::new(vec![
-                AssistantContent::ToolCall(call.clone()),
-            ])));
-            let mut pending = PendingPrompt::after_tools(vec![Message::tool_result(
-                call.id,
-                call.function.name,
-                "file contents",
-            )]);
-            pending.inject_operator("Keep going.");
-            history.push(pending.for_request());
-
-            // A trailing mixed result must stay with its call too.
-            assert_eq!(compaction_cut_index(&history, 1), turn_start);
-        }
-        history.push(asst_msg("The files have been read."));
-        assert_eq!(compaction_cut_index(&history, 1), turn_start);
-
-        history.extend(paired_history(1));
-        assert_eq!(compaction_cut_index(&history, 1), history.len() - 2);
-        assert_eq!(compaction_cut_index(&history, 2), turn_start);
+    fn summarization_preserves_protected_pending_tool_result() {
+        use rig_core::completion::message::ToolName;
+        let result = Message::tool_result(
+            rig_core::completion::message::CallId::from_wire("call-1"),
+            ToolName::new("Read").unwrap(),
+            "x".repeat(TOOL_RESULT_MAX_CHARS + 37),
+        );
+        let history = vec![result.clone(), result];
+        let prepared = truncate_for_summarization(&history, 1);
+        assert_ne!(prepared[0], history[0]);
+        assert_eq!(prepared[1], history[1]);
+        assert_eq!(truncate_for_summarization(&history, usize::MAX), history);
     }
 
     /// Build a history with `pairs` user→assistant exchanges.

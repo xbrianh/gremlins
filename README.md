@@ -1175,6 +1175,28 @@ over the file setting. Automatic compaction is off for chat unless that
 environment variable is explicitly set; chat's subagents still use the configured
 threshold.
 
+Use `/compact` in an idle TUI chat to compact manually, independently of the
+automatic threshold. The command immediately echoes `/compact` and shows
+`compacting…`, then reports `compacted <n> messages (<strategy>)`.
+Local fallback adds a second line explaining the server decision
+(skipped or failed, with its reason). A failed
+local summary is an error, not `nothing to compact`; history remains unchanged.
+Every attempt tries eligible server compaction first, with the original resolved
+request context and the provider's default summary instructions. If it is skipped,
+returns no block, or fails, a local handoff summarizes the same conversation.
+Manual compaction replaces the whole committed history with only the summary,
+even for a short chat. Automatic compaction includes pending tool results, then
+keeps the current run's task verbatim after the summary and continues with pending
+text and operator notes. Empty and summary-only chats have nothing to compact.
+Automatic compaction stops for the conversation after failure or when the first
+post-compaction request still exceeds the threshold; manual compaction remains available.
+
+Manual smoke test: run `/compact` on a short idle chat and expect immediate
+feedback and a readable summary. Repeat without another user turn and expect
+`nothing to compact`. Try a local-only backend and confirm the server-decision
+line; try during an active turn and confirm a visible rejection. After success,
+continue the chat and verify the handoff preserves the context.
+
 The separate hard `max-prompt-bytes` limit (default 1.5 MiB,
 `GREMLINS_MAX_PROMPT_BYTES`) still applies. Exceeding it fails the request with
 `PromptTooLarge` rather than silently dropping earlier turns. These limits use

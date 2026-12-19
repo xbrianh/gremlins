@@ -23,6 +23,24 @@ impl PendingPrompt {
         self.0.clone().unwrap_or_else(Self::continuation)
     }
 
+    /// Separate unseen results without changing the pending prompt.
+    pub(crate) fn split_tool_results(&self) -> (Option<Message>, Self) {
+        let Some(Message::User { content }) = &self.0 else {
+            return (None, self.clone());
+        };
+        let (results, text): (Vec<_>, Vec<_>) = content
+            .iter()
+            .cloned()
+            .partition(|block| matches!(block, UserContent::ToolResult(_)));
+        if results.is_empty() {
+            return (None, self.clone());
+        }
+        (
+            Some(Message::User { content: results }),
+            Self::new(Message::User { content: text }),
+        )
+    }
+
     pub(crate) fn messages_from(&self, history: &[Message], start: usize) -> Vec<Message> {
         let mut messages = history.get(start..).unwrap_or_default().to_vec();
         if start <= history.len() {
@@ -260,6 +278,16 @@ pub(crate) trait Conversation: Send + Sync {
     /// Replace the pending user prompt (used to begin a freshly-forked child
     /// or set a continuation/reminder prompt).
     fn set_next_prompt(&mut self, prompt: &str);
+
+    /// Install this run's task, independently of subsequent continuations.
+    fn install_task_prompt(&mut self, prompt: &str) {
+        self.set_next_prompt(prompt);
+    }
+
+    /// Results absorbed by compaction still belong in the assessment transcript.
+    fn take_compacted_tool_results(&mut self) -> Option<Message> {
+        None
+    }
 
     /// Inject operator text from an interactive `Inject` command.
     fn inject_operator(&mut self, text: &str);

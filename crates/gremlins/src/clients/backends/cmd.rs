@@ -540,6 +540,7 @@ impl CmdBackend {
             CompletedRun {
                 exit_code: status.code().unwrap_or(1),
                 text_result: state.result_text,
+                finish_reason: None,
                 summary: None,
                 cost_usd: state.cost_usd,
                 token_usage: None,
@@ -567,6 +568,7 @@ impl CmdBackend {
             CompletedRun {
                 exit_code: status.code().unwrap_or(1),
                 text_result: Some(text),
+                finish_reason: None,
                 summary: None,
                 cost_usd: None,
                 token_usage: None,
