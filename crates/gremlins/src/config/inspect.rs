@@ -1,13 +1,22 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use serde::Serialize;
 
 use super::{
     merge_task_models, profile_name, resolve_model_reference, resolve_tui_chat_model,
-    BackoffSection, CompactionSection, Config, ConfigError, LandscapeSection, PathsSection,
-    SkillOverride,
+    BackoffSection, CompactionSection, Config, ConfigError, LandscapeSection, SkillOverride,
 };
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct EffectivePaths {
+    state_root: PathBuf,
+    work_root: PathBuf,
+    config_root: PathBuf,
+    project_root: PathBuf,
+    overlay_dir: PathBuf,
+}
 
 /// The inspection document is separate from the input schema: model selections
 /// are resolved, while the remaining sections retain their settings format.
@@ -22,8 +31,7 @@ struct InspectedSettings {
     unselected_profiles: Vec<String>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     skill_overrides: IndexMap<String, SkillOverride>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    paths: Option<PathsSection>,
+    paths: EffectivePaths,
     max_tool_output_bytes: u64,
     compaction: CompactionSection,
     max_prompt_bytes: u64,
@@ -74,8 +82,15 @@ impl Config {
         overlay: &Path,
         project_root: &Path,
     ) -> Result<String, ConfigError> {
-        let (config, paths) =
-            Self::load_for_overlay_with_snapshot(overlay, |file| file.daemon.paths.clone())?;
+        let config = Self::load_for_overlay(overlay)?;
+        let overrides = Some(config.path_overrides());
+        let paths = EffectivePaths {
+            state_root: super::resolve_state_root(overrides),
+            work_root: super::resolve_work_root(overrides),
+            config_root: super::resolve_user_config_root(overrides),
+            project_root: project_root.into(),
+            overlay_dir: overlay.into(),
+        };
         let chat = resolve_tui_chat_model(&config, project_root)
             .map_err(ConfigError::Profile)?
             .map(|(source, model, task_models, profile)| InspectedChat {
@@ -129,7 +144,7 @@ impl Config {
             runs: (!runs.is_empty()).then_some(runs),
             unselected_profiles,
             skill_overrides: config.skill_overrides,
-            paths: paths.filter(|paths| !paths.is_empty()),
+            paths,
             max_tool_output_bytes: limits.max_tool_output_bytes,
             compaction: CompactionSection {
                 threshold_tokens: Some(limits.compaction_threshold_tokens),

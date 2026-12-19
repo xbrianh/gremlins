@@ -77,7 +77,7 @@ mod tests {
              runs:\n  model: chatgpt/run-model\n  profile: simple\n  task-models:\n    Scout: chatgpt/run-scout\n    Implement: chatgpt/heavy\n  model-by-stage:\n    review-*: chatgpt/reviewer\n  default-model-by-stage:\n    review-final: chatgpt/final-reviewer\n    plan: chatgpt/chat-model\n\
              unselected-profiles:\n- heavy\n\
              skill-overrides:\n  review: name-only\n\
-             paths:\n  work-root: /work/gremlins\n\
+             paths:\n  state-root: {}\n  work-root: {}\n  config-root: {}\n  project-root: {}\n  overlay-dir: {}\n\
              max-tool-output-bytes: 300000\n\
              compaction:\n  threshold-tokens: 150000\n\
              max-prompt-bytes: 5678\n\
@@ -85,6 +85,11 @@ mod tests {
              \x20\x20timeout-retry:\n  - 5.0\n  - 15.0\n  - 30.0\n",
             sandbox.join("config/settings.yaml").display(),
             overlay.join("settings.yaml").display(),
+            sandbox.join("state").display(),
+            sandbox.join("work").display(),
+            sandbox.join("config").display(),
+            project.display(),
+            overlay.display(),
         );
         assert_eq!(response, ok_response(json!({"text": expected})));
     }

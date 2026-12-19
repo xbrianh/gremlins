@@ -64,16 +64,6 @@ struct PathsSection {
     overlay_dir: Option<StrictString>,
 }
 
-impl PathsSection {
-    fn is_empty(&self) -> bool {
-        self.state_root.is_none()
-            && self.work_root.is_none()
-            && self.config_root.is_none()
-            && self.project_root.is_none()
-            && self.overlay_dir.is_none()
-    }
-}
-
 impl From<PathsSection> for PathOverrides {
     fn from(paths: PathsSection) -> Self {
         PathOverrides {
@@ -487,13 +477,6 @@ impl Config {
     /// Load user settings and then the selected overlay's `settings.yaml`.
     /// Project settings cannot redirect paths. Missing project settings are optional.
     pub fn load_for_overlay(overlay: &Path) -> Result<Self, ConfigError> {
-        Self::load_for_overlay_with_snapshot(overlay, |_| ()).map(|(config, ())| config)
-    }
-
-    fn load_for_overlay_with_snapshot<T>(
-        overlay: &Path,
-        snapshot: impl FnOnce(&ConfigFile) -> T,
-    ) -> Result<(Self, T), ConfigError> {
         let user_path = resolve_user_config_root(None).join("settings.yaml");
         let mut file = Self::load_user_file(&user_path)?;
         let user = Self::from_file(file.clone())?;
@@ -501,7 +484,7 @@ impl Config {
         let content = match std::fs::read_to_string(&project_path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((user, snapshot(&file)));
+                return Ok(user);
             }
             Err(error) => return Err(ConfigError::Io(error).at_path(&project_path)),
         };
@@ -519,9 +502,7 @@ impl Config {
         let project: ProjectConfigFile = serde_yaml::from_value(value)
             .map_err(|error| ConfigError::Yaml(error).at_path(&project_path))?;
         file.project.merge_project(project);
-        let snapshot = snapshot(&file);
-        let config = Self::from_file(file).map_err(|error| error.at_path(&project_path))?;
-        Ok((config, snapshot))
+        Self::from_file(file).map_err(|error| error.at_path(&project_path))
     }
 
     fn from_file(file: ConfigFile) -> Result<Self, ConfigError> {

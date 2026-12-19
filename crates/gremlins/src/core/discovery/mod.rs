@@ -127,6 +127,7 @@ pub fn resolve_definition_path(
         || is_markdown
         || candidate.components().count() > 1
     {
+        let candidate = base_dir.join(candidate);
         let resolved = candidate.canonicalize().unwrap_or(candidate);
         if !resolved.is_file() {
             return Err(DiscoveryError::File { path: resolved });
@@ -250,6 +251,16 @@ mod tests {
     }
 
     #[test]
+    fn relative_path_uses_requesting_project() {
+        let (_env, project) = setup_dirs();
+        let expected = write_markdown(&project.path().join(".gremlins"), "demo");
+        assert_eq!(
+            resolve_definition_path(".gremlins/demo.gremlin.md", project.path().into()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn test_resolve_definition_path_missing() {
         let (_env, project) = setup_dirs();
         let err = resolve_definition_path("nope.json", project.path().to_path_buf()).unwrap_err();
@@ -288,6 +299,18 @@ mod tests {
         )
         .unwrap();
         crate::config::init_global().unwrap();
+
+        let owner = crate::definition::StaticDefinition::overlay_for;
+        assert_eq!(owner(&preferred), overlay.canonicalize().unwrap());
+        let found = resolve_definition_name("extra", project.path().into()).unwrap();
+        assert_eq!(owner(&found), fallback.canonicalize().unwrap());
+        let other = sandbox.join("other/.gremlins");
+        let explicit = write_markdown(&other, "demo");
+        fs::write(other.join("settings.yaml"), "paths: {}").unwrap();
+        assert!(matches!(
+            crate::config::Config::load_for_overlay(&owner(&explicit)),
+            Err(crate::config::ConfigError::ProjectDaemonKey { .. })
+        ));
 
         assert_eq!(
             list_definitions(project.path().to_path_buf()),

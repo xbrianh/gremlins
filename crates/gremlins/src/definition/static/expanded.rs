@@ -45,7 +45,15 @@ const MISSING_DEFAULT_MODEL: &str = "gremlin definition is missing a default mod
 impl StaticDefinition {
     /// The project overlay that owns this definition, including configured overlay paths.
     pub fn overlay_for(path: &Path) -> PathBuf {
-        overlay_for(path)
+        // Recipe lookup may use a shared overlay, but settings belong to the definition.
+        let root = project_root_for(path);
+        let configured = config::project_overlay_dir(&root);
+        let configured = configured.canonicalize().unwrap_or(configured);
+        if path.starts_with(&configured) {
+            configured
+        } else {
+            root.join(config::OVERLAY_DIRNAME)
+        }
     }
 
     /// Load an authored Markdown `<name>.gremlin.md` definition or an expanded JSON bundle.
