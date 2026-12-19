@@ -1485,7 +1485,6 @@ mod tests {
         assert_eq!(app.selected_target, initial);
         assert_eq!(app.input.text(), "x");
         let chat = app.session_chat_target();
-        assert_eq!(chat.label(), "chat");
         assert!(!app.is_session_chat(&initial));
         assert!(matches!(
             app.conversations.submit(&chat, &app.input),

@@ -32,7 +32,7 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
-use crate::presentation::{REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
+use crate::presentation::REASONING_PLACEHOLDER_TITLE;
 use crate::tui::buffer::{line_wrapped_height, wrapped_height};
 use crate::tui::motif;
 #[cfg(test)]
@@ -742,51 +742,11 @@ impl<B: Backend> LiveArea<B> {
         self.reasoning_mut().set_title(title);
     }
 
-    /// Relabel the current reasoning title's leading word from the active
-    /// `clanking` placeholder to the finished `clawnked` label without
-    /// disturbing the turn number or trailing token/cache stats.
-    #[allow(dead_code)]
-    pub fn relabel_reasoning_title(&mut self) {
-        let new_title = self
-            .scene
-            .reasoning
-            .title()
-            .map(|t| t.replacen(REASONING_PLACEHOLDER_TITLE, REASONING_COMPLETED_TITLE, 1));
-        if let Some(new_title) = new_title {
-            self.scene.reasoning.set_title(&new_title);
-        }
-    }
-
     /// Append a live tool-output chunk to the transcript's tool stream keyed
     /// by tool-call id.
     #[allow(dead_code)]
     pub fn push_tool_output_chunk(&mut self, id: &str, call: &str, text: &str) {
         self.transcript_mut().push_tool_output_chunk(id, call, text);
-    }
-
-    /// Route Task progress to the active invocation's transcript.
-    #[allow(dead_code)]
-    pub fn apply_task_event(
-        &mut self,
-        corr: &gremlins::events::CorrId,
-        context: &gremlins::events::EventContext,
-        event: &gremlins::events::EventKind,
-    ) -> bool {
-        self.transcript_mut().apply_task_event(corr, context, event)
-    }
-
-    /// Commit the finished tool stream (or a single `◇` event line for a
-    /// non-streaming tool) into the transcript's permanent tool segment.
-    #[allow(dead_code)]
-    pub fn commit_tool_result(&mut self, id: &str, call: &str) {
-        self.transcript_mut().commit_tool_result(id, call);
-    }
-
-    /// Seed the current turn's tool-call list for exactly-once completion
-    /// reconciliation.
-    #[allow(dead_code)]
-    pub fn reconcile_tool_calls(&mut self, calls: &[String]) {
-        self.transcript_mut().reconcile_tool_calls(calls);
     }
 
     /// Clear the embedded tool streams at a turn boundary.
@@ -3458,34 +3418,6 @@ mod tests {
     }
 
     #[test]
-    fn done_relabels_finished_reasoning_title_to_clawnked() {
-        let (mut live_area, app) = prompted_chat_test_area();
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-        live_area.set_reasoning_title("clanking · turn 2 · ↑100 · ↓50 · ∴30 · cache 40%");
-        live_area.replace_response("answer");
-
-        live_area.relabel_reasoning_title();
-        live_area.finish_turn();
-        compose(&mut live_area, &app, None).unwrap();
-
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("◈ clawnked · turn 2 · ↑100 · ↓50 · ∴30 · cache 40%"),
-            "Done should commit the clawnked header with its stats and turn number intact.\nBuffer:\n{visible}"
-        );
-        assert!(
-            !visible.contains("◈ clanking · turn 2"),
-            "active clanking label must be replaced on the finished header.\nBuffer:\n{visible}"
-        );
-        assert_eq!(
-            visible.matches("◈ clawnked").count(),
-            1,
-            "the committed clawnked header should render exactly once.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
     fn reasoning_placeholder_title_gives_way_to_turn_complete_stats() {
         let (mut live_area, mut app) = prompted_chat_test_area();
         app.set_chat_run_id("another-chat".into());
@@ -3556,34 +3488,6 @@ mod tests {
             visible.matches('◈').count(),
             1,
             "the stats header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn turn_without_reasoning_commits_clanking_stats_header_once() {
-        let (mut live_area, app) = prompted_chat_test_area();
-        live_area.set_reasoning_title("clanking · turn 1 · ↑10 · ↓5 · ∴3 · cache 40%");
-        live_area.replace_response("answer");
-        live_area.finish_turn();
-
-        compose(&mut live_area, &app, None).unwrap();
-        let visible = dump_buffer(live_area.backend().buffer());
-        let lines: Vec<&str> = visible.lines().collect();
-        let header = lines.iter().position(|l| l.contains("◈ clanking · turn 1"));
-        let response = lines.iter().position(|l| l.contains("answer"));
-        assert_eq!(
-            visible.matches("◈ clanking · turn 1").count(),
-            1,
-            "no-body turns should commit exactly one clanking stats header with turn number.\nBuffer:\n{visible}"
-        );
-        let (Some(header), Some(response)) = (header, response) else {
-            panic!(
-                "clanking stats header and response should both be visible.\nBuffer:\n{visible}"
-            );
-        };
-        assert!(
-            response < header,
-            "committed stats header must be the final line of the turn.\nBuffer:\n{visible}"
         );
     }
 

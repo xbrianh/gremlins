@@ -63,16 +63,6 @@ impl Target {
             event.matches_prefix(self)
         }
     }
-
-    /// Short label for display in the info bar.
-    #[allow(dead_code)] // Retained as part of the app-facing Target interface.
-    pub fn label(&self) -> String {
-        let run = self.run().unwrap_or_default();
-        match self.invocation_parts() {
-            Some((stage, id)) => format!("{run}:{}:{id}", stage.unwrap_or_default()),
-            None => run.to_owned(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -83,23 +73,19 @@ mod target_tests {
     fn invocation_parts_and_labels_preserve_optional_stage() {
         let aggregate = Target::from_run("run");
         assert_eq!(aggregate.invocation_parts(), None);
-        assert_eq!(aggregate.label(), "run");
 
         let stage_only = Target::project(&"r:run:s:review".parse().unwrap()).unwrap();
         assert_eq!(stage_only.invocation_parts(), None);
-        assert_eq!(stage_only.label(), "run");
 
         let invocation = Target::invocation("run", "review", "attempt");
         assert_eq!(
             invocation.invocation_parts(),
             Some((Some("review"), "attempt"))
         );
-        assert_eq!(invocation.label(), "run:review:attempt");
 
         let unnamed = Target::invocation("run", "", "attempt");
         assert_eq!(unnamed.stage(), None);
         assert_eq!(unnamed.invocation_parts(), Some((None, "attempt")));
-        assert_eq!(unnamed.label(), "run::attempt");
     }
 }
 
