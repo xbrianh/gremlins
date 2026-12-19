@@ -1588,8 +1588,11 @@ async fn land(id: &str) -> Result<(), String> {
     let cwd =
         std::env::current_dir().map_err(|e| format!("failed to get current directory: {e}"))?;
 
+    let scripts = gremlin
+        .materialize_scripts()
+        .map_err(|e| format!("gremlin {id}: land: {e}"))?;
     let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.extend(system_env(id, project_root, worktree));
+    env.extend(system_env(id, project_root, worktree, scripts.path()));
     for (k, v) in &prepared.substitution_env {
         env.insert(k.clone(), v.clone());
     }
@@ -1602,8 +1605,9 @@ async fn land(id: &str) -> Result<(), String> {
         None,
         None,
     )
-    .await
-    .map_err(|e| format!("gremlin {id}: land: {e}"))?;
+    .await;
+    drop(scripts);
+    let result = result.map_err(|e| format!("gremlin {id}: land: {e}"))?;
 
     {
         use std::io::Write;

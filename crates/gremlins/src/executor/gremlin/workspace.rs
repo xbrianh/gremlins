@@ -230,7 +230,14 @@ impl Gremlin {
     async fn run_clean_cmds(&self, cmds: &[String]) {
         let subst_vars = self.resolve_clean_artifacts(cmds).await;
         let (substituted, substitution_env) = Self::substitute_clean_commands(cmds, &subst_vars);
-        let env = self.clean_command_env();
+        let scripts = match self.materialize_scripts() {
+            Ok(scripts) => scripts,
+            Err(error) => {
+                log::warn!("clean: could not write scripts (continuing teardown): {error}");
+                return;
+            }
+        };
+        let env = self.clean_command_env(scripts.path());
         self.execute_clean_commands(&substituted, &env, &substitution_env)
             .await;
     }
@@ -307,12 +314,13 @@ impl Gremlin {
         (substituted, substitution_env)
     }
 
-    fn clean_command_env(&self) -> HashMap<String, String> {
+    fn clean_command_env(&self, bin: &Path) -> HashMap<String, String> {
         // Build env with system vars.
         let system = system_env(
             self.id.as_str(),
             &self.project_root,
             self.workdir.as_ref().map(|w| w.path()),
+            bin,
         );
         let mut env: HashMap<String, String> = if self.env.is_empty() {
             self.runtime_config.base_process_env.clone()

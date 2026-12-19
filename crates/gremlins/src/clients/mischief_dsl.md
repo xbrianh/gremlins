@@ -13,8 +13,13 @@ Agents see pipelines as `name — description`.
 `gremlins validate <name>` validates and prints the expanded stage tree.
 `gremlins bundle <name>` prints expanded JSON; a run stores it as
 `definition.json`. A `.json` file can also be launched by path. Expanded JSON is
-machine output, not something to write by hand. Prompt files are captured at
-launch; scripts are not, so resumed runs use the current scripts.
+machine output, not something to write by hand. Like prompt files, scripts under
+the overlay's `bin/` are saved at launch. At runtime, saved scripts are
+materialized into a temporary directory exposed as `${GREMLINS_BIN}`; do not
+hard-code a project or state-directory script path. Resume and `gremlins land`
+use the run's own saved copy, not later overlay edits. To fix a script in a
+stopped run, edit the file under `bin/` in the run's state directory, then
+resume. The project's scripts are unaffected.
 
 ## Header and settings
 
@@ -257,7 +262,7 @@ git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD > {base_sha}
 ```
 
 ```env
-export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+export PATH="${GREMLINS_BIN}:${PATH}"
 ```
 ````
 
@@ -389,10 +394,12 @@ git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
 | `GREMLINS_GREMLIN_ID` | Current run ID |
 | `GREMLIN_WORKDIR` | Per-gremlin isolated worktree |
 | `GREMLINS_PROJECT_ROOT` | Project root (parent of `.gremlins/`) |
+| `GREMLINS_BIN` | Temporary directory containing captured scripts, available in bootstrap, stages, and land; removed when execution ends |
 | `GREMLIN_FORK_WORKDIR` | Isolated worktree for a parallel fork child |
 
-Use declared artifact bindings for file exchange and the worktree for disposable
-installs.
+Use `export PATH="${GREMLINS_BIN}:${PATH}"` to invoke captured scripts by name.
+Do not persist the temporary path. Use declared artifact bindings for file
+exchange and the worktree for disposable installs.
 
 Model references are `provider/model` (for example `openai/gpt-4o`), concrete
 model URIs, or `profile/name` settings profiles, resolved at launch. Header

@@ -57,6 +57,7 @@ impl Gremlin {
             config,
         )?;
 
+        super::scripts::save_scripts(&definition_path, state.store_ref())?;
         let runtime_config = RuntimeConfig::snapshot(settings, model_override);
 
         write_launch_snapshot(
@@ -82,6 +83,7 @@ impl Gremlin {
             project_root: project_root.to_path_buf(),
             state,
             env: HashMap::new(),
+            scripts: None,
             loop_iter: "1".to_string(),
             stage_inputs: stage_inputs.clone(),
             runtime_config,

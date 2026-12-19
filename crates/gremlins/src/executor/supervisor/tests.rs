@@ -150,7 +150,11 @@ fn parallel_runtime_keys_classifies_markers_relative_to_target() {
 #[test]
 fn resolve_chat_env_prefers_request_env() {
     let request = serde_json::json!({
-        "env": {"GREMLINS_CHAT_ENV": "from-tui", "ignored": 42}
+        "env": {
+            "GREMLINS_CHAT_ENV": "from-tui",
+            "GREMLINS_BIN": "/stale/tui/gremlins",
+            "ignored": 42
+        }
     });
     let base = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
 
@@ -160,6 +164,7 @@ fn resolve_chat_env_prefers_request_env() {
         resolved.get("GREMLINS_CHAT_ENV").map(String::as_str),
         Some("from-tui")
     );
+    assert!(!resolved.contains_key("GREMLINS_BIN"));
     assert!(!resolved.contains_key("ignored"));
     assert!(!resolved.contains_key("PATH"));
 }
@@ -167,11 +172,18 @@ fn resolve_chat_env_prefers_request_env() {
 #[test]
 fn resolve_chat_env_falls_back_to_base_snapshot() {
     let request = serde_json::json!({});
-    let base = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
+    let base = HashMap::from([
+        ("PATH".to_string(), "/usr/bin".to_string()),
+        (
+            "GREMLINS_BIN".to_string(),
+            "/stale/daemon/gremlins".to_string(),
+        ),
+    ]);
 
     let resolved = resolve_chat_env(&request, &base);
 
-    assert_eq!(resolved, base);
+    assert_eq!(resolved.get("PATH").map(String::as_str), Some("/usr/bin"));
+    assert!(!resolved.contains_key("GREMLINS_BIN"));
 }
 
 #[test]

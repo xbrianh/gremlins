@@ -573,6 +573,7 @@ impl<'a> ParallelGroup<'a> {
     ) -> Result<Gremlin, RunError> {
         let registry = &self.registry;
         let mut child = Gremlin::from(child_id)?;
+        child.scripts = gremlin.scripts.clone();
         // Successful terminal runs normally have no cursor. Do not
         // initialize runtime or relaunch during publication recovery.
         if completed || (child.is_finished() && child.exit_code() == Some(0)) {
@@ -606,6 +607,7 @@ impl<'a> ParallelGroup<'a> {
         {
             child.definition_path = Some(child.state.state_dir().join("definition.json"));
         }
+        child.scripts = gremlin.scripts.clone();
         child.init_runtime(None).await?;
         if child
             .state

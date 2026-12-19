@@ -20,6 +20,7 @@ use crate::artifacts::uri::Uri;
 use crate::config;
 
 mod backend;
+mod blob_names;
 pub mod contracts;
 use contracts::{Checkout, Collision, MissingArtifact, StateError, StateStore};
 
@@ -30,6 +31,8 @@ mod filesystem;
 mod streams;
 pub use fields::{default_for, field_names, now_stamp};
 mod scoping;
+#[cfg(test)]
+use blob_names::validate_blob_name;
 pub(crate) use durable::attempt_dir_path;
 #[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
@@ -40,8 +43,6 @@ pub use durable::{
 };
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
-#[cfg(test)]
-use filesystem::validate_blob_name;
 pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::{resolve_state_file, FileSystemStateStore};
 use scoping::delegate;
@@ -1943,6 +1944,19 @@ mod tests {
                 self.1.lock().unwrap().get(name).cloned().ok_or_else(|| {
                     StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))
                 })
+            }
+            fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError> {
+                super::blob_names::validate_blob_name(prefix)?;
+                let mut names: Vec<_> = self
+                    .1
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .filter(|name| name.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                names.sort();
+                Ok(names)
             }
             fn exists(&self, name: &str) -> bool {
                 name == "state.json" || self.1.lock().unwrap().contains_key(name)

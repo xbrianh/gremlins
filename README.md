@@ -433,7 +433,7 @@ before the first marker becomes documentation that no model sees.
   stages/
     review-change.gremlin.md    # recipe: invoked with @use
   prompts/                       # shared prompt files
-  bin/                           # supporting scripts, on PATH
+  bin/                           # supporting scripts, captured with the definition
 ```
 
 The part before `.gremlin.md` is the definition name. Discovery searches the
@@ -445,9 +445,14 @@ kinds. A definition can also be launched by path.
 
 `gremlins bundle` prints expanded JSON, and a run stores that expanded snapshot
 as `definition.json`. A `.json` file can also be launched by path; expanded JSON
-is machine output, not the authoring format. Prompt files are read at launch
-and captured in the snapshot. Scripts are not captured: resumed runs use the
-current scripts.
+is machine output, not the authoring format. Like prompt files, scripts under
+the overlay's `bin/` are saved at launch. Each execution materializes the saved
+scripts into a temporary directory exposed as `${GREMLINS_BIN}`. Use that
+variable instead of a project or state-directory path; the directory is removed
+when the last run handle is dropped. Resume and `gremlins land` use the run's
+own saved copy, not later edits to the overlay's `bin/`. To fix a script in a
+stopped run, edit the file under `bin/` in that run's state directory, then
+resume. The project's scripts are unaffected.
 
 ### Project settings
 
@@ -613,7 +618,7 @@ git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD > {base_sha}
 ```
 
 ```env
-export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+export PATH="${GREMLINS_BIN}:${PATH}"
 ```
 ````
 
@@ -946,7 +951,10 @@ When a gremlin bails and halts, you have three recovery options:
 **`gremlins resume <id>`** — Re-spawn the bailed gremlin from the stage where it
 bailed. Use this when the cause has been fixed externally (e.g., a code review
 fix has been merged, or a merge conflict has been resolved). The gremlin will
-restart from the bailed stage with the current worktree state. After an explicit
+restart from the bailed stage with the current worktree state, but its captured
+scripts are restored from the run's saved `bin/` blobs. To fix a script, edit
+its file under `bin/` in the run's state directory, then resume; the project's
+scripts are unaffected. After an explicit
 `resume --model` replacement, resume without `--model` reuses that frozen model
 selection, not current settings or changed profile definitions. Runs without an
 explicit replacement retain existing launch-time resolution behavior.
@@ -1291,6 +1299,7 @@ These are set by the launcher or executor and should not be set manually:
 | `GREMLINS_GREMLIN_ID` | Launcher | The current gremlin's unique ID. Stages and state bookkeeping no-op without it. |
 | `GREMLIN_WORKDIR` | Executor | The gremlin's workspace directory. Always created by the harness before any stage runs. Referenced in the agent stage's system prompt preamble. |
 | `GREMLINS_BOOTSTRAP_CWD` | Launcher | The original cwd captured at launch time. |
+| `GREMLINS_BIN` | Executor / land | Temporary directory containing the run's captured scripts. Available to bootstrap, stages, and land commands; do not persist this path. Use `export PATH="${GREMLINS_BIN}:${PATH}"` to invoke scripts by name. |
 
 ## What can a gremlin do to my machine?
 

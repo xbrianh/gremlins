@@ -51,10 +51,12 @@ impl Gremlin {
 
         let definition = self.load_runtime_definition(resume_cursor.as_ref())?;
         self.runtime_config.resolved_model_selection = definition.resolved_model_selection.clone();
+        let scripts = self.materialize_scripts()?;
         let env = self
-            .resolve_runtime_inputs(&definition, resume_cursor.is_none())
+            .resolve_runtime_inputs(&definition, resume_cursor.is_none(), scripts.path())
             .await?;
 
+        self.scripts = Some(scripts);
         self.install_runtime(definition, loop_iter, resume_cursor, resume_from, env);
         Ok(())
     }
@@ -129,6 +131,7 @@ impl Gremlin {
         &self,
         definition: &StaticDefinition,
         register_inputs: bool,
+        bin: &std::path::Path,
     ) -> Result<HashMap<String, String>, RunError> {
         if register_inputs {
             register_stage_inputs(
@@ -146,6 +149,7 @@ impl Gremlin {
             self.workdir.as_ref().map(|w| w.path()),
             &self.runtime_config.base_process_env,
             &self.stage_inputs,
+            bin,
         )?;
         Ok(env)
     }

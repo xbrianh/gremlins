@@ -167,8 +167,22 @@ impl StateStore for MemoryStore {
             .cloned()
             .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))
     }
+    fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError> {
+        super::blob_names::validate_blob_name(prefix)?;
+        let mut names: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .blobs
+            .keys()
+            .filter(|name| name.starts_with(prefix))
+            .cloned()
+            .collect();
+        names.sort();
+        Ok(names)
+    }
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
-        super::filesystem::validate_blob_name(name)?;
+        super::blob_names::validate_blob_name(name)?;
         let mut data = self.0.lock().unwrap();
         if !data.stream_writers.insert(name.to_owned()) {
             return Err(StateError::Other("stream already has a live writer".into()));
@@ -186,7 +200,7 @@ impl StateStore for MemoryStore {
         name: &str,
         range: std::ops::Range<u64>,
     ) -> Result<StreamChunk, StateError> {
-        super::filesystem::validate_blob_name(name)?;
+        super::blob_names::validate_blob_name(name)?;
         let data = self.0.lock().unwrap();
         let bytes = data
             .blobs

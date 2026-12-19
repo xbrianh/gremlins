@@ -1,4 +1,5 @@
 //! Filesystem-backed state storage and attempt lifecycle.
+use super::blob_names::validate_blob_name;
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{
     CancellationToken, Checkout, Collision, MissingArtifact, StateError, StateStore, StreamChunk,
@@ -406,6 +407,14 @@ impl StateStore for FileSystemStateStore {
         Ok(std::fs::read(self.root.path().join(name))?)
     }
 
+    fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError> {
+        validate_blob_name(prefix)?;
+        let mut names = Vec::new();
+        collect_blob_names(self.root.path(), "", prefix, &mut names)?;
+        names.sort();
+        Ok(names)
+    }
+
     fn exists(&self, name: &str) -> bool {
         if validate_blob_name(name).is_err() {
             return false;
@@ -422,7 +431,7 @@ impl StateStore for FileSystemStateStore {
             .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
         std::fs::create_dir_all(parent)?;
         let (mut file, _cleanup, tmp) = loop {
-            let tmp = parent.join(format!(".blob_{}.tmp", rand_hex(16)));
+            let tmp = parent.join(format!(".blob_..{}.tmp", rand_hex(16)));
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -841,6 +850,10 @@ impl StateStore for FileSystemStateStore {
         self.seed_fork_registry_keys(&child_store, &child_ad, keys)
             .await?;
 
+        for name in self.list_blobs("bin/")? {
+            child_store.publish_blob_if_absent(&name, &self.read_blob(&name)?)?;
+        }
+
         // Carry the hermetic definition snapshot into the new attempt so
         // `init_runtime`, `land`, and teardown can keep reading it through
         // the store even when the original source file has since moved.
@@ -1021,20 +1034,40 @@ impl StateStore for FileSystemStateStore {
     }
 }
 
-pub(super) fn validate_blob_name(name: &str) -> Result<(), StateError> {
-    if name.contains("..")
-        || name.starts_with('/')
-        || name.contains('\0')
-        || Path::new(name).components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::Prefix(_) | std::path::Component::RootDir
-            )
-        })
-    {
-        return Err(StateError::Other(format!(
-            "invalid blob name {name:?}: traversal or absolute path rejected"
-        )));
+fn is_publish_temp_blob(basename: &str) -> bool {
+    basename.starts_with(".blob_..") && basename.ends_with(".tmp")
+}
+
+fn collect_blob_names(
+    root: &Path,
+    directory: &str,
+    prefix: &str,
+    names: &mut Vec<String>,
+) -> Result<(), StateError> {
+    let entries = match std::fs::read_dir(root.join(directory)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let name = format!("{directory}{file_name}");
+        if is_publish_temp_blob(file_name) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            let nested = format!("{name}/");
+            if nested.starts_with(prefix) || prefix.starts_with(&nested) {
+                collect_blob_names(root, &nested, prefix, names)?;
+            }
+        } else if kind.is_file() && name.starts_with(prefix) {
+            names.push(name);
+        }
     }
     Ok(())
 }

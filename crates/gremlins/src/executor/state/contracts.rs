@@ -338,6 +338,11 @@ pub trait StateStore: Send + Sync + Debug {
     /// A missing blob is an `Io` error of kind `NotFound`.
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
 
+    /// List store-relative blob names starting with `prefix`, sorted lexicographically.
+    /// Includes nested blobs, excludes publication temporary files, and returns an
+    /// empty list when nothing matches. An empty prefix lists all blobs.
+    fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>;
+
     /// Check whether a named blob exists without creating it.
     fn exists(&self, name: &str) -> bool;
 
