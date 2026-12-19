@@ -308,10 +308,7 @@ async fn run_stage_scoped(
     let result = match stage {
         ExecutorStage::Agent { .. } => {
             let client = client.expect("agent selection was resolved");
-            if client
-                .as_ref()
-                .is_ok_and(|resolved| resolved.client.provider() != "cmd")
-            {
+            if client.is_ok() {
                 gremlin.ensure_accounting()?;
             }
             crate::executor::run_agent::run_agent_with_client(
@@ -635,8 +632,8 @@ impl Gremlin {
         self.state
             .store_ref()
             .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
-        // Replay an interrupted native projection even when this run only uses
-        // command/exec stages and never starts a native accounting collector.
+        // Replay an interrupted projection even when this run only uses exec
+        // stages and never starts an accounting collector.
         state::usage_journal::recover(self.state.store_handle()).await?;
         self.init_runtime(resume_from).await?;
         if let Some(cursor) = &self.resume_cursor {

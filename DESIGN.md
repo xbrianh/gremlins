@@ -67,7 +67,8 @@ Each stage is one of two kinds:
   commands, talk to `gh`, manage worktrees, parse JSON, wait on CI. They do not
   invoke a model. Examples: `exec`, `loop`, `parallel`, `sequence`.
 - **Agentic stages** invoke the agent loop in `clients/agent_loop.rs` through a
-  backend provider (`openai`, `xai`, `openrouter`, `cmd`). They receive a prompt
+  backend provider (`openai`, `chatgpt`, `xai`, `openrouter`, `anthropic`,
+  `azure-openai`, `copilot`). They receive a prompt
   assembled from definition-declared prompt files, run to completion, and produce
   an artifact on disk (a markdown file, a commit, a PR comment). Examples:
   `plan`, `implement`, `judge`, `review-one`, `address-plan`,
@@ -683,8 +684,7 @@ Per-gremlin cost is dominated by two things:
   reads from the worktree. Bounded by §3 — small prompts, scoped agents.
 - **Number of stages × per-stage volume.** Bounded by the Markdown definition.
 
-We measure cost per run via `cost_usd` reported by the backend (from
-subprocess output for `cmd:` backends, or computed by API backends) and
+We measure cost per run via `cost_usd` reported by the backend and
 token usage accumulated in `state.json`. That number is the unit we
 optimize against.
 

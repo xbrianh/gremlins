@@ -118,13 +118,9 @@ async fn resolve_input(
             let message = if target.stage_run_id() == Some(stage_run_id)
                 && !target.end_signal().is_ended()
             {
-                if target.accepts_commands() {
-                    "execution input is unavailable: input registration is not ready (execution may be preparing)"
-                } else {
-                    "execution input is unavailable: execution/backend does not support input"
-                }
+                "execution input is unavailable: input registration is not ready (execution may be preparing)"
             } else {
-                "execution input is unavailable or stale: no matching live input registration (execution may be preparing or backend may not support input)"
+                "execution input is unavailable or stale: no matching live input registration (execution may be preparing)"
             };
             error(message)
         })?;

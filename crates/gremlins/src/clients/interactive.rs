@@ -96,7 +96,6 @@ impl InteractiveHandle {
 pub(crate) struct DebugTarget {
     nonce: u64,
     stage_run_id: Option<String>,
-    commands_supported: bool,
     end_signal: EndSignal,
 }
 
@@ -112,10 +111,6 @@ impl DebugTarget {
 
     pub(crate) fn end_signal(&self) -> EndSignal {
         self.end_signal.clone()
-    }
-
-    pub(crate) fn accepts_commands(&self) -> bool {
-        self.commands_supported
     }
 }
 
@@ -151,7 +146,6 @@ impl InteractiveSessionFactory {
     pub(crate) fn next_session_for_stage(
         &mut self,
         stage_run_id: &str,
-        accepts_commands: bool,
         cancel: Option<&CancelToken>,
     ) -> InteractiveSession {
         self.handle.target().end_signal.signal();
@@ -162,7 +156,6 @@ impl InteractiveSessionFactory {
         let target = DebugTarget {
             nonce: self.next_nonce,
             stage_run_id: Some(stage_run_id.to_owned()),
-            commands_supported: accepts_commands,
             end_signal: lifetime.end.clone(),
         };
         self.next_nonce = self.next_nonce.wrapping_add(1);
@@ -203,7 +196,6 @@ impl InteractiveSession {
         &mut self,
         registry: &InputRegistry,
         identity: ExecutionIdentity,
-        accepts_commands: bool,
         cancel: Option<&CancelToken>,
     ) {
         assert!(
@@ -211,9 +203,6 @@ impl InteractiveSession {
             "execution input already bound"
         );
         self.input_identity = Some(identity.clone());
-        if !accepts_commands {
-            return;
-        }
         let alias = self
             .target
             .stage_run_id

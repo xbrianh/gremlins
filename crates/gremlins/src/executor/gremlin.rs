@@ -501,20 +501,15 @@ impl Gremlin {
         Ok(())
     }
 
-    /// Bind a pipeline session to the stage run ID with resolved capabilities.
+    /// Bind a pipeline session to the stage run ID.
     pub(crate) fn next_pipeline_interactive_session(
         &mut self,
         stage_run_id: &str,
-        accepts_commands: bool,
     ) -> InteractiveSession {
         self.interactive_sessions
             .as_mut()
             .map_or_else(InteractiveSession::unattached, |sessions| {
-                sessions.next_session_for_stage(
-                    stage_run_id,
-                    accepts_commands,
-                    self.cancel_token.as_deref(),
-                )
+                sessions.next_session_for_stage(stage_run_id, self.cancel_token.as_deref())
             })
     }
 

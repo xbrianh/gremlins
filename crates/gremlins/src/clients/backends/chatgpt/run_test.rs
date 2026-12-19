@@ -86,7 +86,6 @@ async fn run(backend: &dyn Backend, cwd: &Path) {
     .await
     .expect("timed out waiting for Responses run")
     .unwrap();
-    assert_eq!(completed.exit_code, 0);
     assert_eq!(completed.text_result.as_deref(), Some("Hello from ChatGPT"));
 }
 

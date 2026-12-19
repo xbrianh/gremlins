@@ -1567,14 +1567,16 @@ mod tests {
     async fn parallel_group_model_beats_profile_stage_model() {
         let selected = "openai/parallel-group-model-beats-profile";
         let rejected = "openai/parallel-group-rejected-profile";
-        for (spec, exit_code) in [(selected, 0), (rejected, 1)] {
+        for (spec, succeeds) in [(selected, true), (rejected, false)] {
             crate::clients::client::install_test_backend(
                 &model(spec).to_string(),
                 std::sync::Arc::new(crate::test_support::ClosureBackend::new(spec, move |_| {
-                    Ok(
-                        serde_json::from_value(serde_json::json!({"exit_code": exit_code}))
-                            .unwrap(),
-                    )
+                    if !succeeds {
+                        return Err(crate::clients::error::ClientError::Runtime {
+                            message: "rejected profile model".into(),
+                        });
+                    }
+                    Ok(serde_json::from_value(serde_json::json!({})).unwrap())
                 })),
             );
         }

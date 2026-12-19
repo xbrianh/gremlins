@@ -16,8 +16,8 @@ fn bound_session(
     id: &ExecutionIdentity,
     cancel: Option<&CancelToken>,
 ) -> InteractiveSession {
-    let mut session = factory.next_session_for_stage(&id.stage_run_id, true, cancel);
-    session.bind_input(registry, id.clone(), true, cancel);
+    let mut session = factory.next_session_for_stage(&id.stage_run_id, cancel);
+    session.bind_input(registry, id.clone(), cancel);
     session
 }
 
@@ -67,28 +67,19 @@ fn cross_factory_handles_route_by_exact_identity() {
 
 #[test]
 fn nonaccepting_binding_cases() {
-    for (name, accepts, ended, cancelled) in [
-        (
-            "readonly_binding_records_identity_without_accepting_input",
-            false,
-            false,
-            None,
-        ),
+    for (name, ended, cancelled) in [
         (
             "ended_execution_never_publishes_accepting_input",
-            true,
             true,
             None,
         ),
         (
             "cancellation_during_backend_selection_before_session",
-            true,
             false,
             Some(true),
         ),
         (
             "cancellation_during_backend_selection_after_session",
-            true,
             false,
             Some(false),
         ),
@@ -100,7 +91,7 @@ fn nonaccepting_binding_cases() {
             cancel.cancel();
         }
         let token = cancelled.map(|_| cancel.as_ref());
-        let mut session = factory.next_session_for_stage("a-1", accepts, token);
+        let mut session = factory.next_session_for_stage("a-1", token);
         if ended {
             session.lifetime.end();
         }
@@ -110,7 +101,7 @@ fn nonaccepting_binding_cases() {
         if cancelled.is_some() {
             assert!(handle.input_sender(&id).is_none(), "{name}: before binding");
         }
-        session.bind_input(&registry, id.clone(), accepts, token);
+        session.bind_input(&registry, id.clone(), token);
         if !ended {
             assert_eq!(session.input_identity.as_ref(), Some(&id), "{name}");
         }
@@ -128,11 +119,11 @@ fn late_bind_after_factory_drop_never_publishes_accepting_input() {
     let (mut factory, handle) = InteractiveSessionFactory::new();
     handle.set_input_registry(registry.clone());
     let id = identity("A", "a-1");
-    let mut session = factory.next_session_for_stage("a-1", true, None);
+    let mut session = factory.next_session_for_stage("a-1", None);
     drop(factory);
 
     assert!(session.lifetime.end.is_ended());
-    session.bind_input(&registry, id.clone(), true, None);
+    session.bind_input(&registry, id.clone(), None);
     assert!(handle.input_sender(&id).is_none());
     assert!(matches!(
         session.try_recv_input(),
@@ -247,7 +238,7 @@ async fn paused_next_input_ends(name: &str, drop_factory: bool) {
             drop(factory);
             None
         } else {
-            Some(factory.next_session_for_stage("a-2", true, None))
+            Some(factory.next_session_for_stage("a-2", None))
         };
         assert!(
             tokio::time::timeout(Duration::from_secs(1), next)
@@ -284,7 +275,7 @@ async fn stream_wait_wakes_on_cancel_replacement_and_teardown() {
         match ending {
             0 => cancel.cancel(),
             1 => {
-                let _successor = factory.next_session_for_stage("a-2", true, None);
+                let _successor = factory.next_session_for_stage("a-2", None);
             }
             _ => drop(factory),
         }

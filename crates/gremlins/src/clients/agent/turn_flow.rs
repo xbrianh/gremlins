@@ -59,7 +59,6 @@ fn completed_run(
     finish_reason: Option<rig_core::completion::FinishReason>,
 ) -> CompletedRun {
     CompletedRun {
-        exit_code: 0,
         text_result: text,
         finish_reason,
         summary,

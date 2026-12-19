@@ -150,7 +150,7 @@ impl Client {
     /// resolves a credential and mints an HTTP client).
     ///
     /// The error is a `String` rather than a [`ClientError`] because every
-    /// failure here is a configuration mistake (unknown provider, bad command,
+    /// failure here is a configuration mistake (unknown provider,
     /// missing key) rather than a runtime condition — callers surface it as
     /// [`ClientError::Runtime`] at the [`Client::run`] boundary.
     pub fn get_or_build_backend(&self) -> Result<Arc<dyn Backend>, String> {
@@ -172,7 +172,6 @@ impl Client {
             "openai" => "https://api.openai.com/v1",
             "xai" => "https://api.x.ai/v1",
             "openrouter" => "https://openrouter.ai/api/v1",
-            "cmd" => "(shell)",
             _ => "(unknown)",
         };
         log::info!(
@@ -267,17 +266,11 @@ impl Eq for Client {}
 /// `task-models` entry.
 ///
 /// This is the cheap, settings-free check run at definition load. It parses
-/// the spec with [`ModelURI::parse`], rejects the `cmd` provider (Task
-/// overrides must be a model backend, not a shell command), and rejects any
-/// provider absent from [`backends::registry`]. It deliberately performs no
+/// the spec with [`ModelURI::parse`] and rejects any provider absent from
+/// [`backends::registry`]. It deliberately performs no
 /// backend or credential resolution so loading a definition stays lazy.
 pub(crate) fn validate_task_model_spec(spec: &str) -> Result<ModelURI, String> {
     let uri = ModelURI::parse(spec)?;
-    if uri.provider() == "cmd" {
-        return Err(format!(
-            "task-model spec {spec:?} names the command backend, which cannot run task overrides"
-        ));
-    }
     if !is_known_provider(uri.provider()) {
         return Err(format!(
             "task-model spec {spec:?} names unknown provider '{}'",
@@ -294,7 +287,7 @@ pub(crate) fn validate_task_model_spec(spec: &str) -> Result<ModelURI, String> {
 /// [`Backend::resolved_params`]. The returned [`TaskModel`] carries the target
 /// provider's own request options, so a cross-provider override never inherits
 /// the parent model's `temperature`/`max_tokens`/`extra`. Every failure —
-/// malformed spec, unknown provider, `cmd`, and backend-build failure — is
+/// malformed spec, unknown provider, and backend-build failure — is
 /// returned as an `Err` with a reason instead of a silent fallback.
 pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::TaskModel, String> {
     let uri = validate_task_model_spec(spec)?;
@@ -450,16 +443,10 @@ mod tests {
         assert!(resolve_model("fake/model").await.is_err());
     }
 
-    #[tokio::test]
-    async fn resolve_model_returns_err_for_cmd() {
-        assert!(resolve_model("cmd/true").await.is_err());
-    }
-
     #[test]
-    fn validate_task_model_spec_rejects_malformed_unknown_and_cmd() {
+    fn validate_task_model_spec_rejects_malformed_and_unknown() {
         assert!(validate_task_model_spec("no-slash").is_err());
         assert!(validate_task_model_spec("fake/model").is_err());
-        assert!(validate_task_model_spec("cmd/true").is_err());
     }
 
     #[test]
@@ -482,17 +469,6 @@ mod tests {
         assert!(Client::new("openai/x".into(), "gpt".into(), IndexMap::new()).is_err());
 
         let err = Client::new(
-            "cmd".into(),
-            "true".into(),
-            IndexMap::from([("x".to_string(), "1".to_string())]),
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("command backend does not accept params"),
-            "{err:?}"
-        );
-
-        let err = Client::new(
             "openai".into(),
             "gpt-4o".into(),
             IndexMap::from([("bad-key".to_string(), "1".to_string())]),
@@ -504,8 +480,6 @@ mod tests {
         // `Client::new` ever runs the provider allowlist check.
         let err = Client::new("profile".into(), "foo".into(), IndexMap::new()).unwrap_err();
         assert!(err.contains("reserved profile-reference prefix"), "{err:?}");
-
-        assert!(Client::new("cmd".into(), "echo hi?y=1".into(), IndexMap::new()).is_ok());
     }
 
     #[test]
@@ -531,13 +505,12 @@ mod tests {
     }
 
     #[test]
-    fn known_providers_are_the_seven_backends() {
+    fn known_providers_are_registered_backends() {
         for p in [
             "copilot",
             "openai",
             "xai",
             "openrouter",
-            "cmd",
             "azure-openai",
             "anthropic",
         ] {

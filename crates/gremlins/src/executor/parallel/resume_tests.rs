@@ -422,15 +422,20 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
         .read_field("cursor")
         .is_some());
 
-    for (spec, exit_code) in [
-        ("openai/parallel-resume-selected", 0),
-        ("openai/parallel-resume-rejected", 1),
+    for (spec, succeeds) in [
+        ("openai/parallel-resume-selected", true),
+        ("openai/parallel-resume-rejected", false),
     ] {
         let model = crate::model_uri::ModelURI::parse(spec).unwrap();
         crate::clients::client::install_test_backend(
             &model.to_string(),
             std::sync::Arc::new(crate::test_support::ClosureBackend::new(spec, move |_| {
-                Ok(serde_json::from_value(serde_json::json!({"exit_code": exit_code})).unwrap())
+                if !succeeds {
+                    return Err(crate::clients::error::ClientError::Runtime {
+                        message: "rejected resume model".into(),
+                    });
+                }
+                Ok(serde_json::from_value(serde_json::json!({})).unwrap())
             })),
         );
     }

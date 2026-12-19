@@ -21,6 +21,7 @@ pub use crate::usage_record::{UsageRecord, UsageRecordKind};
 impl ModelCallUsage {
     /// Build a stage aggregate without inventing absent token counters.
     /// Failed runs journal an empty, unreported row to commit failure accounting.
+    #[allow(dead_code)]
     pub(crate) fn stage_aggregate(
         stage_run_id: &str,
         provider: &str,

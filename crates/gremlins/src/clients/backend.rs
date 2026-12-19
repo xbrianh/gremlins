@@ -176,19 +176,10 @@ pub trait Backend: Send + Sync {
     ) -> Result<CompletedRun, ClientError>;
 
     /// The model this backend instance was built for.
-    ///
-    /// The [`CmdBackend`](super::backends::cmd::CmdBackend) returns the
-    /// empty string — it has no single model; the command *is* the model
-    /// and varies per run.
     fn model(&self) -> &str;
 
     fn name(&self) -> &'static str {
         "unknown"
-    }
-
-    /// Whether a running execution can receive interactive commands.
-    fn accepts_commands(&self) -> bool {
-        true
     }
 
     /// Reap all child processes for a given gremlin ID.

@@ -126,10 +126,6 @@ impl ModelURI {
     /// profile reference can never be misparsed as a literal
     /// `provider/model` spec.
     ///
-    /// `cmd` is stub-only and verbatim: everything after `cmd/` is the shell
-    /// command, including any `?`, `&`, or `/`. The command backend never has
-    /// params, and `model://cmd/...` is rejected.
-    ///
     /// The `model:` single-slash spelling is rejected.
     pub fn parse(s: &str) -> Result<Self, String> {
         if let Some(rest) = s.strip_prefix("model://") {
@@ -152,11 +148,6 @@ impl ModelURI {
                 "invalid client specifier {original:?}: provider must not be empty"
             ));
         }
-        if provider == "cmd" {
-            return Err(format!(
-                "invalid client specifier {original:?}: the command backend is stub-only; use 'cmd/<command>'"
-            ));
-        }
         let (model, params) = Self::split_model_params(rest, original)?;
         let extra_params = Self::parse_params(params, original)?;
         Self::from_parts(provider.to_string(), model.to_string(), extra_params)
@@ -172,16 +163,6 @@ impl ModelURI {
             return Err(format!(
                 "invalid client specifier {s:?}: provider must not be empty"
             ));
-        }
-        if provider == "cmd" {
-            if rest.is_empty() {
-                return Err(format!(
-                    "invalid client specifier {s:?}: model must not be empty"
-                ));
-            }
-            // `cmd` never parses params; the entire remainder is the shell
-            // command, including any `?`, `&`, or `/`.
-            return Self::from_parts(provider.to_string(), rest.to_string(), IndexMap::new());
         }
         let (model, params) = Self::split_model_params(rest, s)?;
         let extra_params = Self::parse_params(params, s)?;
@@ -252,23 +233,6 @@ impl ModelURI {
                 "invalid client specifier {full:?}: 'profile' is a reserved profile-reference prefix and cannot be used as a provider"
             ));
         }
-        if provider == "cmd" {
-            if model.is_empty() {
-                return Err(format!(
-                    "invalid client specifier {full:?}: model must not be empty"
-                ));
-            }
-            if !extra_params.is_empty() {
-                return Err(format!(
-                    "invalid client specifier {full:?}: the command backend does not accept params"
-                ));
-            }
-            return Ok(Self {
-                provider,
-                model,
-                extra_params,
-            });
-        }
         if model.is_empty() {
             return Err(format!(
                 "invalid client specifier {full:?}: model must not be empty"
@@ -320,12 +284,8 @@ pub(crate) fn provider_and_model(spec: &str) -> Option<(String, String)> {
 }
 
 impl fmt::Display for ModelURI {
-    /// Renders the canonical form: `model://provider/model[?params]`, or
-    /// `cmd/<command>` for the command backend.
+    /// Renders the canonical form: `model://provider/model[?params]`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.provider == "cmd" {
-            return write!(f, "cmd/{}", self.model);
-        }
         write!(f, "model://{}/{}", self.provider, self.model)?;
         if !self.extra_params.is_empty() {
             write!(f, "?{}", render_params(&self.extra_params))?;
@@ -366,7 +326,6 @@ mod tests {
                 ("openrouter", "some/model:free"),
             ),
             ("model://openai/gpt-4o?foo=bar", ("openai", "gpt-4o")),
-            ("cmd/echo hello:world=foo", ("cmd", "echo hello:world=foo")),
         ] {
             assert_eq!(
                 provider_and_model(spec),
@@ -385,7 +344,6 @@ mod tests {
             "/model",
             "openai/",
             "openai/gpt-4o?reasoning=high,bad",
-            "model://cmd/true",
         ] {
             assert_eq!(provider_and_model(spec), None, "{spec:?}");
         }
@@ -416,14 +374,6 @@ mod tests {
         assert_eq!(uri.extra_params().get("reasoning").unwrap(), "high");
     }
 
-    #[test]
-    fn model_uri_parse_cmd_keeps_rest_verbatim() {
-        let uri = ModelURI::parse("cmd/echo hello?world=foo&bar/baz").unwrap();
-        assert_eq!(uri.provider(), "cmd");
-        assert_eq!(uri.model(), "echo hello?world=foo&bar/baz");
-        assert!(uri.extra_params().is_empty());
-    }
-
     const LEGACY_COLON_SPEC: &str = concat!("openai", ":", "gpt-4o");
 
     #[test]
@@ -442,7 +392,6 @@ mod tests {
             ),
             ("openai/gpt-4o?bad-suffix", "invalid client params"),
             ("openai/gpt-4o?", "invalid client params"),
-            ("model://cmd/true", "command backend is stub-only"),
         ] {
             let err = ModelURI::parse(bad).unwrap_err();
             assert!(err.contains(expected), "{bad:?} -> {err:?}");
@@ -554,13 +503,6 @@ mod tests {
             assert_eq!(uri.provider(), provider, "{spec:?}");
             assert_eq!(uri.model(), model, "{spec:?}");
         }
-    }
-
-    #[test]
-    fn cmd_has_no_params_and_no_canonical_form() {
-        let uri = ModelURI::parse("cmd/echo hello?x=1").unwrap();
-        assert_eq!(uri.to_string(), "cmd/echo hello?x=1");
-        assert!(ModelURI::parse("model://cmd/echo hello").is_err());
     }
 
     #[test]

@@ -119,7 +119,6 @@ async fn run(backend: &dyn Backend, cwd: &Path, selector: Option<TaskModelSelect
     .await
     .expect("routing run timed out")
     .unwrap();
-    assert_eq!(completed.exit_code, 0);
     assert_eq!(completed.text_result.as_deref(), Some(SUMMARY));
 }
 

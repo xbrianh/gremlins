@@ -75,7 +75,7 @@ fn writer_with_status(agent: bool, ready: &Path, release: &Path, status: i32) ->
                             message: format!("writer failed with status {status}"),
                         });
                     }
-                    Ok(serde_json::from_value(serde_json::json!({"exit_code": 0})).unwrap())
+                    Ok(serde_json::from_value(serde_json::json!({})).unwrap())
                 },
             )),
         );
@@ -344,7 +344,7 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
             Arc::new(ClosureBackend::new(model.model().to_owned(), |params| {
                 let dir = params.artifact_dir.as_ref().unwrap();
                 std::fs::write(dir.join("one.txt"), "one").unwrap();
-                Ok(serde_json::from_value(serde_json::json!({"exit_code": 0})).unwrap())
+                Ok(serde_json::from_value(serde_json::json!({})).unwrap())
             })),
         );
         AgentBuilder::new("writer")
@@ -399,11 +399,10 @@ async fn missing_required_agent_output_does_not_publish_sibling_or_advance_leaf(
     missing_required_output_does_not_publish_sibling(true).await;
 }
 
-// Exercise Ok(CompletedRun) with a nonzero status, not CmdBackend's Err path.
-struct CompletedStatusBackend(std::sync::atomic::AtomicI32);
+struct FailedOnceBackend(std::sync::atomic::AtomicBool);
 
 #[async_trait::async_trait]
-impl crate::clients::backend::Backend for CompletedStatusBackend {
+impl crate::clients::backend::Backend for FailedOnceBackend {
     async fn run(
         &self,
         params: crate::clients::backend::RunParams,
@@ -412,30 +411,26 @@ impl crate::clients::backend::Backend for CompletedStatusBackend {
         let dir = params.artifact_dir.unwrap();
         std::fs::write(dir.join("one.txt"), "one").unwrap();
         std::fs::write(dir.join("two.txt"), "two").unwrap();
-        Ok(serde_json::from_value(serde_json::json!({
-            "exit_code": self.0.swap(0, std::sync::atomic::Ordering::SeqCst)
-        }))
-        .unwrap())
+        if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ClientError::Runtime {
+                message: "agent failed".into(),
+            });
+        }
+        Ok(serde_json::from_value(serde_json::json!({})).unwrap())
     }
 
     fn model(&self) -> &str {
-        "completed-status"
-    }
-
-    fn accepts_commands(&self) -> bool {
-        false
+        "failed-once"
     }
 }
 
 #[tokio::test]
-async fn completed_nonzero_agent_keeps_outputs_private_and_allows_retry() {
+async fn failed_agent_keeps_outputs_private_and_allows_retry() {
     let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
-    let model = ModelURI::parse("cmd/completed-status-regression").unwrap();
+    let model = ModelURI::parse("openai/failed-agent-regression").unwrap();
     crate::clients::client::install_test_backend(
         &model.to_string(),
-        std::sync::Arc::new(CompletedStatusBackend(std::sync::atomic::AtomicI32::new(
-            23,
-        ))),
+        std::sync::Arc::new(FailedOnceBackend(std::sync::atomic::AtomicBool::new(true))),
     );
     let mut definition = crate::definition::StaticDefinition::from_builder(
         crate::builders::definition::DefinitionBuilder::new("cursor-test", model.clone()).stage(

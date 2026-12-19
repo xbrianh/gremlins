@@ -1856,6 +1856,9 @@ async fn validate(
     let prepared = prepare_launch(definition, raw_args, cli_model)
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(model) = prepared.built_definition.default_model() {
+        gremlins::clients::client::Client::from_uri(model.clone())?;
+    }
     {
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();

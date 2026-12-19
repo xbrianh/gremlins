@@ -1,5 +1,5 @@
-//! A concrete, production [`Conversation`] implementation for shell-backed
-//! models.
+//! A concrete [`Conversation`] implementation for single-turn completions,
+//! such as summaries.
 //!
 //! [`NakedConversation`] tracks flat message history. It is purpose-built for
 //! single-turn use via [`run_naked`] — no tool layer, no multi-turn loops, no
@@ -12,13 +12,10 @@ use rig_core::completion::Message;
 use super::conversation::message_text_byte_len;
 use super::conversation::{Conversation, PendingPrompt, RunArtifact, TurnScript, TurnScriptError};
 
-/// A minimal [`Conversation`] implementation for shell-backed models.
+/// A minimal [`Conversation`] implementation for single-turn completions.
 ///
-/// It owns the same durable [`Message`] history and pending-prompt state as
-/// the test stub, but lives in the production `clients/` surface so the
-/// `cmd` backend (whose model is a shell command) can participate in the
-/// agent-loop transcript machinery without depending on
-/// `crate::conversation`.
+/// Owns durable [`Message`] history and pending-prompt state without
+/// depending on `crate::conversation`.
 pub(crate) struct NakedConversation {
     limits: crate::config::RunLimits,
     history: Vec<rig_core::completion::Message>,

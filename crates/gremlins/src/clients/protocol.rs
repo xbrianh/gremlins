@@ -140,7 +140,6 @@ pub struct CompactionResult {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CompletedRun {
-    pub exit_code: i32,
     pub text_result: Option<String>,
     #[serde(skip)]
     pub finish_reason: Option<rig_core::completion::FinishReason>,
@@ -161,7 +160,6 @@ pub struct CompletedRun {
 
 impl CompletedRun {
     /// The agent loop's final durable message transcript.
-    /// `None` for non-agent backends (e.g. `cmd`, `exec`).
     pub fn messages(&self) -> Option<Vec<Message>> {
         self.conversation.as_ref().map(|conv| conv.messages())
     }
@@ -172,7 +170,6 @@ impl CompletedRun {
 impl Clone for CompletedRun {
     fn clone(&self) -> Self {
         Self {
-            exit_code: self.exit_code,
             text_result: self.text_result.clone(),
             finish_reason: self.finish_reason.clone(),
             summary: self.summary.clone(),

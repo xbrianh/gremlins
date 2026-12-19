@@ -1057,7 +1057,7 @@ pub(crate) async fn run_agent_loop_nested(
         log::info!("task: end");
     }
     terminal.finish(match &result {
-        Ok(completed) if completed.exit_code == 0 => crate::events::TaskOutcome::Succeeded,
+        Ok(_) => crate::events::TaskOutcome::Succeeded,
         Err(ClientError::Cancelled) => crate::events::TaskOutcome::Cancelled,
         _ => crate::events::TaskOutcome::Failed,
     });
@@ -1965,8 +1965,7 @@ mod tests {
         ]);
         let mut opts = loop_opts(None);
         opts.preserve_reasoning_in_history = preserve;
-        let result = fixture.run_with_opts("read then finish", opts).await;
-        assert_eq!(result.exit_code, 0);
+        let _result = fixture.run_with_opts("read then finish", opts).await;
         let requests = fixture.model.requests();
         assert_eq!(requests.len(), 2);
         first_matching!(requests[1].chat_history.iter().map(|m| m.as_ref()).collect::<Vec<_>>(),
@@ -2179,7 +2178,7 @@ mod tests {
             .with_stage_run_id("invocation-execution");
         let (_subscription, mut rx) = subscribe_run(&run);
         let (mut sessions, _) = InteractiveSessionFactory::new();
-        let current_target = sessions.next_session_for_stage("current", true, None);
+        let current_target = sessions.next_session_for_stage("current", None);
         assert_ne!(
             current_target.snapshot().stage_run_id(),
             route.stage_run_id()
@@ -2217,7 +2216,7 @@ mod tests {
             saw_retry =
                 matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("retry:"));
         }
-        let successor = sessions.next_session_for_stage("successor", true, None);
+        let successor = sessions.next_session_for_stage("successor", None);
         assert_ne!(successor.snapshot().stage_run_id(), route.stage_run_id());
         assert_text(&advance_loop(handle, 3).await.unwrap(), "after retry");
         assert_eq!(fixture.model.requests().len(), 3);
@@ -2433,7 +2432,6 @@ mod tests {
         let result = fixture
             .finish_tools("write", [write_call("c1", &target, "hello")], "wrote it")
             .await;
-        assert_eq!(result.exit_code, 0);
         assert_text(&result, "wrote it");
         assert_file(&target, "hello");
         let events = drain_kinds(&mut bus_rx);

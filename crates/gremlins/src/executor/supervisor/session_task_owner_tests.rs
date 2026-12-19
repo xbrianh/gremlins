@@ -146,9 +146,6 @@ async fn nested_stage_input_requires_exact_path() {
         fn model(&self) -> &str {
             "nested-input-test"
         }
-        fn accepts_commands(&self) -> bool {
-            true
-        }
     }
 
     let model = format!(

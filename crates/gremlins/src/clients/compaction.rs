@@ -184,7 +184,7 @@ mod prompt_cache_tests {
     #[test]
     fn resolver_supports_exactly_chatgpt_openai_and_xai() {
         let mut supported = vec![];
-        for entry in backends::registry().into_iter().filter(|e| e.name != "cmd") {
+        for entry in backends::registry() {
             let supports_cache = matches!(entry.name, "chatgpt" | "openai" | "xai");
             if supports_cache {
                 supported.push(entry.name);
@@ -234,7 +234,7 @@ mod prompt_cache_tests {
         }
         supported.sort_unstable();
         assert_eq!(supported, ["chatgpt", "openai", "xai"]);
-        for provider in ["", "unknown", "cmd"] {
+        for provider in ["", "unknown"] {
             let mut context = context(provider, Some(json!({"prompt_cache_key": "explicit"})));
             context.resolve_prompt_cache_key("conversation-key");
             assert!(context.prompt_cache_key.is_none());
