@@ -49,10 +49,7 @@ BASE_REF={base_ref} && SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify 
 ```
 
 ```launch
-# Build the drag config JSON file. The `path` field is left unset
-# — detect-target sets it after the feature is implemented.
-# Written directly into artifacts/; GREMLINS_DRAG_CLI_CONFIG points
-# to the artifact path so agents and gremlins-drag pick it up.
+# Build the drag config JSON file with bootstrap overrides.
 DRAG_CONFIG_SRC={drag-config} DRAG_MODEL={drag-model} DRAG_ESTIMATES={estimates-per-survey} DRAG_P={p} DRAG_SKIP_MAINT={skip-maintainability} drag-bootstrap-config {resolved_drag_config}
 ```
 
@@ -63,11 +60,10 @@ THE_ENV="${GREMLINS_PROJECT_ROOT}/.gremlins/env"
 if [ -f "$THE_ENV" ]; then
     source "$THE_ENV"
 fi
-export PREFIX="${GREMLINS_STATE_DIR}/install"
+# Keep `make install` in this worktree's gitignored target/ so it won't
+# overwrite binaries in /usr/local or interfere with concurrent runs.
+export PREFIX="${GREMLIN_WORKDIR}/target/install"
 export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
-export GREMLINS_DRAG_CLI_CONFIG="$GREMLINS_STATE_DIR/artifacts/drag_config.json"
-# GREMLINS_DRAG_CLI_CONFIG is frozen at bootstrap.  Targets are
-# passed on the gremlins-drag CLI by each drag stage.
 
 ```
 
@@ -134,13 +130,14 @@ printf "%s" "$TARGET" > "{target}"
 # @exec drag-baseline
 
 ```config
+inputs.drag_config: artifact://drag_config.json
 inputs.target: content("artifact://drag/target.txt")
 outputs.drag_baseline: artifact://drag/baseline-report.json
 outputs.drag_score: artifact://drag/drag_best.txt
 ```
 
 ```run
-gremlins-drag "{target}" > {drag_baseline}
+GREMLINS_DRAG_CLI_CONFIG= gremlins-drag --config "{drag_config}" "{target}" > {drag_baseline}
 ```
 
 ```run
@@ -152,11 +149,12 @@ echo "baseline drag sum = $DRAG"
 # @exec drag-explain
 
 ```config
+inputs.drag_config: artifact://drag_config.json
 outputs.explain: artifact://drag/explain.txt
 ```
 
 ```run
-gremlins-drag --explain > {explain}
+GREMLINS_DRAG_CLI_CONFIG= gremlins-drag --config "{drag_config}" --explain > {explain}
 ```
 
 # @agent drag-plan
@@ -395,13 +393,14 @@ options.artifact_ns: drag/
 ## @exec drag-after
 
 ```config
+inputs.drag_config: artifact://drag_config.json
 inputs.target: content("artifact://drag/target.txt")
 outputs.drag_after_report: artifact://drag/after-report.json
 outputs.drag_after: artifact://drag/drag_after.txt
 ```
 
 ```run
-gremlins-drag "{target}" > {drag_after_report}
+GREMLINS_DRAG_CLI_CONFIG= gremlins-drag --config "{drag_config}" "{target}" > {drag_after_report}
 ```
 
 ```run

@@ -386,10 +386,13 @@ git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
 
 | Runtime variable | Meaning |
 |---|---|
+| `GREMLINS_GREMLIN_ID` | Current run ID |
 | `GREMLIN_WORKDIR` | Per-gremlin isolated worktree |
 | `GREMLINS_PROJECT_ROOT` | Project root (parent of `.gremlins/`) |
-| `GREMLINS_STATE_DIR` | Per-run state directory |
 | `GREMLIN_FORK_WORKDIR` | Isolated worktree for a parallel fork child |
+
+Use declared artifact bindings for file exchange and the worktree for disposable
+installs.
 
 Model references are `provider/model` (for example `openai/gpt-4o`), concrete
 model URIs, or `profile/name` settings profiles, resolved at launch. Header

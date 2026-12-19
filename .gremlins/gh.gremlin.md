@@ -31,7 +31,9 @@ THE_ENV="${GREMLINS_PROJECT_ROOT}/.gremlins/env"
 if [ -f "$THE_ENV" ]; then
     source "$THE_ENV"
 fi
-export PREFIX="${GREMLINS_STATE_DIR}/install"
+# Keep `make install` in this worktree's gitignored target/ so it won't
+# overwrite binaries in /usr/local or interfere with concurrent runs.
+export PREFIX="${GREMLIN_WORKDIR}/target/install"
 export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
 
 ```

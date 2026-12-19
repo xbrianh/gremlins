@@ -18,7 +18,6 @@ parallelism and ensures consistent flags.
 | `make fmt` | `cargo fmt --all`. | Format only. |
 | `make fmt-check` | `cargo fmt --all -- --check`. | CI format gate. |
 | `make clippy` | `cargo clippy -q --workspace --all-targets --all-features -- -D warnings -A deprecated`. | Lint gate. |
-| `make install` | `cargo install --path crates/gremlins-cli`. | System-wide install. |
 | `make test-overlay-tools` | `bats .gremlins/bin/tests/`. | After editing overlay scripts. |
 
 ### Running tests

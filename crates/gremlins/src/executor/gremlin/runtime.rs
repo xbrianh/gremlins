@@ -158,13 +158,11 @@ impl Gremlin {
             .await;
         }
 
-        let state_dir = self.state.state_dir();
         let env = resolve_env(
             bootstrap_script(&definition.bootstrap),
             self.id.as_str(),
             &self.project_root,
             self.workdir.as_ref().map(|w| w.path()),
-            &state_dir,
             &self.runtime_config.base_process_env,
             &self.stage_inputs,
         )?;

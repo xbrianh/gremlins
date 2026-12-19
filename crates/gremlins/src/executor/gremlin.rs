@@ -20,9 +20,10 @@
 //! `clean` — never pays for the runtime.
 //!
 //! The environment rules are the subtle part and live in [`resolve_env`]: the
-//! five `GREMLIN*` system variables are seeded into the base environment
-//! *before* any `bootstrap.env` script is sourced (so the script can read
-//! them, e.g. to point `VIRTUAL_ENV` at the workspace), then re-asserted
+//! `GREMLIN*` system variables for the run ID, project root and workdir are
+//! seeded into the base environment *before* any `bootstrap.env` script is
+//! sourced (so the script can read them, e.g. to point `VIRTUAL_ENV` at the
+//! workspace), then re-asserted
 //! on top afterwards — a script can shape the environment but can never
 //! redirect the harness's own paths.
 
@@ -804,7 +805,7 @@ pub fn framework_subs(stage_name: &str, cwd: &str, model: &str) -> HashMap<Strin
     ])
 }
 
-/// The five harness-owned system variables, built from a gremlin's paths.
+/// Harness-owned system variables for the run ID, project root and workdir.
 ///
 /// These are both *seeded into* the base the bootstrap script is sourced
 /// against and *re-asserted* on top of the result, so the script can read
@@ -813,7 +814,6 @@ pub fn system_env(
     gremlin_id: &str,
     project_root: &Path,
     workdir: Option<&Path>,
-    state_dir: &Path,
 ) -> HashMap<String, String> {
     let workdir_path = workdir
         .map(|path| path.to_string_lossy().into_owned())
@@ -826,32 +826,29 @@ pub fn system_env(
         project_root.to_string_lossy().into_owned(),
     );
     vars.insert("GREMLIN_WORKDIR".to_string(), workdir_path);
-    vars.insert(
-        "GREMLINS_STATE_DIR".to_string(),
-        state_dir.to_string_lossy().into_owned(),
-    );
     vars
 }
 
 /// Resolve the process environment a gremlin's stages and bootstrap inherit.
 ///
 /// The system variables are seeded into the base *before* the bootstrap script
-/// is sourced, so the script can read them (e.g. to point `VIRTUAL_ENV` at the
+/// is sourced, so the script can read them (e.g. to place `VIRTUAL_ENV` in the
+/// worktree). Use declared artifact bindings for file exchange and the worktree
+/// for disposable installs.
+///
 /// The source values (`stage_inputs`) are also seeded as `GREMLINS_SOURCE_<KEY>`
 /// variables, with non-alphanumeric characters replaced by underscores, so a
 /// bootstrap script can read launch parameters without depending on artifact
 /// files that `launch_cmds` hasn't created yet.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_env(
     bootstrap_env: Option<&str>,
     gremlin_id: &str,
     project_root: &Path,
     workdir: Option<&Path>,
-    state_dir: &Path,
     base_env: &HashMap<String, String>,
     stage_inputs: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, RunError> {
-    let system = system_env(gremlin_id, project_root, workdir, state_dir);
+    let system = system_env(gremlin_id, project_root, workdir);
 
     let mut base: HashMap<String, String> = base_env.clone();
     base.extend(system.clone());
@@ -1119,7 +1116,6 @@ mod tests {
                 std::fs::create_dir_all(&project_root).unwrap();
             }
             let workdir = dir.path().join("wd");
-            let state_dir = dir.path().join("state");
             let base_env: HashMap<String, String> = std::env::vars().collect();
             let stage_inputs = if name == "injects_source_vars" {
                 HashMap::from([
@@ -1135,7 +1131,6 @@ mod tests {
                 "gr-test",
                 &project_root,
                 has_workdir.then_some(workdir.as_path()),
-                &state_dir,
                 &base_env,
                 &stage_inputs,
             );
@@ -1153,7 +1148,6 @@ mod tests {
                         ("GREMLINS_GREMLIN_ID", "gr-test".into()),
                         ("GREMLINS_PROJECT_ROOT", project_root.to_string_lossy()),
                         ("GREMLIN_WORKDIR", "".into()),
-                        ("GREMLINS_STATE_DIR", state_dir.to_string_lossy()),
                     ] {
                         assert_eq!(env[key], expected, "{name}: {key}");
                     }
