@@ -21,14 +21,14 @@ fn repository_markdown_pipelines_load() {
         let path = root.join(".gremlins").join(format!("{name}.gremlin.md"));
         StaticDefinition::from_source_file(
             &path,
-            Some("cmd/true"),
+            Some("openai/true"),
             &crate::config::Config::default(),
         )
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     }
 }
 
-const HEADER: &str = "---\ndescription: A working definition\nmodel: cmd/true\n---\n";
+const HEADER: &str = "---\ndescription: A working definition\nmodel: openai/true\n---\n";
 
 #[test]
 fn markdown_representative_definition() {
@@ -36,7 +36,7 @@ fn markdown_representative_definition() {
     let source = r#"---
 name: demo
 description: Exercise the complete built-in stage tree
-model: cmd/true
+model: openai/true
 arguments.brief: filepath, string? = Write a report
 arguments.issue: string?
 require-one-of[]: brief, issue
@@ -119,7 +119,7 @@ printf clean
     assert_eq!(
         expanded,
         json!({
-            "name":"demo", "default_model":"cmd/true",
+            "name":"demo", "default_model":"openai/true",
             "bootstrap":{
                 "source":{
                     "brief":{"type":["filepath","string"],"optional":true,"default":"Write a report"},
@@ -149,7 +149,7 @@ printf clean
         StaticDefinition::from_source_file(&path, None, &crate::config::Config::default()).unwrap();
     let snapshot = definition.to_expanded_json();
     assert_eq!(snapshot["name"], "demo");
-    assert_eq!(snapshot["default_model"], "cmd/true");
+    assert_eq!(snapshot["default_model"], "model://openai/true");
     assert_eq!(
         snapshot["bootstrap"],
         json!({
@@ -204,7 +204,7 @@ fn markdown_bind_validation_reports_binding_location() {
         ),
     ] {
         let source = format!(
-            "---\ndescription: Bind validation\nmodel: cmd/true\narguments.brief: filepath?\narguments.issue: string?\narguments.review_notes: string?\n{bindings}\n"
+            "---\ndescription: Bind validation\nmodel: openai/true\narguments.brief: filepath?\narguments.issue: string?\narguments.review_notes: string?\n{bindings}\n"
         );
         let (path, _) = write(&sandbox, &source);
         let error = StaticDefinition::from_source_file(&path, None, &crate::config::Config::default())
@@ -223,7 +223,7 @@ fn markdown_header_task_model_profile() {
     let sandbox = Sandbox::with_config(Some(
         "model-profiles:\n  reviewer:\n    model: openai/reviewer\n",
     ));
-    let (path, _) = write(&sandbox, "---\ndescription: Review\nmodel: cmd/true\ntask-models.Scout: profile/reviewer\n---\nReview the work.");
+    let (path, _) = write(&sandbox, "---\ndescription: Review\nmodel: openai/true\ntask-models.Scout: profile/reviewer\n---\nReview the work.");
     let definition =
         StaticDefinition::from_source_file(&path, None, &crate::config::Config::load().unwrap())
             .unwrap();
@@ -248,7 +248,7 @@ fn markdown_description_and_prose() {
     );
     let definition = StaticDefinition::from_source_file(
         &path,
-        Some("cmd/true"),
+        Some("openai/true"),
         &crate::config::Config::default(),
     )
     .unwrap();

@@ -377,7 +377,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
     let _sandbox = Sandbox::new();
     let store = create("gr-snapshot", json!({}));
     let saved = json!({
-        "name": "saved", "default_model": "cmd/true",
+        "name": "saved", "default_model": "openai/true",
         "stages": [
             {"name": "inspect", "type": "sequence", "body": [
                 {"name": "plan", "type": "exec", "options": {"cmds": ["true"]}},

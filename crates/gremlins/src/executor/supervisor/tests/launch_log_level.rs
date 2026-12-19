@@ -28,7 +28,7 @@ async fn launch_rejects_failed_options_write_before_registration() {
     let id = "gr-launch-persist-error";
     let gremlin = create_chat_gremlin(
         id,
-        &crate::model_uri::ModelURI::parse("cmd/true").unwrap(),
+        &crate::model_uri::ModelURI::parse("openai/true").unwrap(),
         "helpful",
         &sandbox.join("project"),
         &HashMap::new(),

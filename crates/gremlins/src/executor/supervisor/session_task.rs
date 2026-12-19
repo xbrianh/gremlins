@@ -1284,7 +1284,7 @@ mod retirement_tests {
     async fn missing_run_retirement_preserves_finished_state() {
         let _sandbox = crate::test_support::Sandbox::new();
         let root = tempfile::tempdir().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::chat::create_chat_gremlin(
             "retirement-finished",
             &model,

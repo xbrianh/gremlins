@@ -149,12 +149,12 @@ fn publication_contract_for_filesystem_and_memory() {
 
 #[test]
 fn snapshot_metadata_contract_for_filesystem_and_memory() {
-    let legacy = b" \n{\"default_model\":\"cmd/parent\"} \n";
+    let legacy = b" \n{\"default_model\":\"openai/parent\"} \n";
     let selection = serde_json::json!({
-        "requested": "profile/snapshot", "model": "cmd/resolved"
+        "requested": "profile/snapshot", "model": "openai/resolved"
     });
     let valid = serde_json::to_vec(&serde_json::json!({
-        "default_model": "cmd/resolved", "resolved_model_selection": selection
+        "default_model": "openai/resolved", "resolved_model_selection": selection
     }))
     .unwrap();
     let mut valid_entries = Vec::new();
@@ -195,7 +195,7 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0]["attempt"], 1);
         assert_eq!(history[0]["requested_selection"], "profile/parent");
-        assert_eq!(history[0]["resolved_selection"], "cmd/parent");
+        assert_eq!(history[0]["resolved_selection"], "openai/parent");
         assert_eq!(history[0]["predecessor"], Value::Null);
         assert_eq!(history[1]["attempt"], 2);
         assert_eq!(history[1]["requested_selection"], "profile/child");

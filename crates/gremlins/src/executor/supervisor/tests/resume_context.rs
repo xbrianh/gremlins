@@ -63,7 +63,7 @@ pub(super) fn initial_cursor(dir: &Path, name: &str) -> Value {
     let definition = crate::definition::StaticDefinition::from_expanded_bytes(
         &fs::read(dir.join("definition.json")).unwrap(),
         None,
-        Some("cmd/true"),
+        Some("openai/true"),
     )
     .unwrap();
     let stage = definition
@@ -84,7 +84,7 @@ pub(super) fn stopped(dir: &Path) {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn project_settings_are_isolated_and_reloaded_before_resume() {
-    let sandbox = Sandbox::with_config(Some("default-model: cmd/true\n"));
+    let sandbox = Sandbox::with_config(Some("default-model: openai/true\n"));
     let suffix = state::token_hex(8);
     let specs: Vec<_> = ["first", "second", "updated"]
         .into_iter()
@@ -122,7 +122,7 @@ async fn project_settings_are_isolated_and_reloaded_before_resume() {
         .unwrap();
         let id = launch(&registry, &path, None).await;
         let user_config = crate::config::global_config().unwrap();
-        assert_eq!(user_config.default_model(), Some("cmd/true"));
+        assert_eq!(user_config.default_model(), Some("openai/true"));
         assert!(!user_config.default_model_by_stage().0.contains_key("run"));
         let dir = Gremlin::from(&id).unwrap().state.state_dir();
         runs.push((id, dir, overlay));
@@ -168,12 +168,12 @@ async fn child_context(explicit: bool) {
             ]}]
     });
     if explicit {
-        enclosing["model"] = json!("cmd/echo enclosing");
+        enclosing["model"] = json!("openai/enclosing");
     }
     let path = source(
         &sandbox,
         json!({
-            "default_model": "cmd/true",
+            "default_model": "openai/true",
             "default_task_models": {"Scout": "openai/default-scout"},
             "stages": [enclosing,
                 {"name": "outside", "type": "exec", "options": {"cmds": ["true"]}}]
@@ -201,11 +201,11 @@ async fn child_context(explicit: bool) {
         "openai/parallel-implement"
     );
     stopped(&child_dir);
-    resume(&registry, &child_id, Some("cmd/echo replacement")).await;
+    resume(&registry, &child_id, Some("openai/replacement")).await;
     let mut expected = before;
-    expected["default_model"] = json!("cmd/echo replacement");
+    expected["default_model"] = json!("openai/replacement");
     expected["resolved_model_selection"] = json!({
-        "requested": "cmd/echo replacement", "default_model": "cmd/echo replacement",
+        "requested": "openai/replacement", "default_model": "openai/replacement",
         "stage_models_exact": {}, "stage_models_prefix": {}, "task_models": null
     });
     assert_eq!(read_json(child_dir.join("definition.json")), expected);
@@ -222,13 +222,10 @@ async fn child_context(explicit: bool) {
         child_dir,
         "ID resume must not fork"
     );
-    assert_eq!(
-        worker.model_override.as_deref(),
-        Some("cmd/echo replacement")
-    );
+    assert_eq!(worker.model_override.as_deref(), Some("openai/replacement"));
     assert_eq!(
         worker.enclosing_model.as_ref().map(ToString::to_string),
-        explicit.then(|| "cmd/echo enclosing".to_owned())
+        explicit.then(|| "model://openai/enclosing".to_owned())
     );
     let reloaded = read_json(child_dir.join("state.json"));
     assert_eq!(
@@ -250,7 +247,7 @@ async fn child_context(explicit: bool) {
     let selected = worker
         .resolve_client(&branch, worker.enclosing_model.as_ref())
         .unwrap();
-    assert_eq!(selected.to_string(), "cmd/echo replacement");
+    assert_eq!(selected.to_string(), "model://openai/replacement");
     assert!(matches!(
         worker.definition.next_stage().await.unwrap(),
         ExecutorStage::Done
@@ -275,23 +272,23 @@ async fn resume_model_replaces_launch_profile_stage_rules_on_flagless_reload() {
         r#"
 model-profiles:
   launch:
-    model: cmd/true
+    model: openai/true
     model-by-stage:
-      mapped: cmd/echo launch-mapped
-      'prefix*': cmd/echo launch-prefix
+      mapped: openai/launch-mapped
+      'prefix*': openai/launch-prefix
   replacement:
-    model: cmd/echo replacement
+    model: openai/replacement
     model-by-stage:
-      mapped: cmd/echo unwanted
+      mapped: openai/unwanted
 "#,
     ));
     let path = source(
         &sandbox,
-        json!({"default_model": "cmd/true", "stages": [
+        json!({"default_model": "openai/true", "stages": [
             {"name": "mapped", "type": "exec", "options": {"cmds": ["false"]}},
             {"name": "prefix-leaf", "type": "exec", "options": {"cmds": ["true"]}},
             {"name": "fallback", "type": "exec", "options": {"cmds": ["true"]}},
-            {"name": "explicit", "type": "exec", "model": "cmd/echo explicit", "options": {"cmds": ["true"]}}
+            {"name": "explicit", "type": "exec", "model": "openai/explicit", "options": {"cmds": ["true"]}}
         ]}),
     );
     let (registry, _shutdown) = spawn_test_actor().await;
@@ -309,7 +306,7 @@ model-profiles:
     legacy_worker.install_config(crate::config::init_global().unwrap());
     assert_eq!(
         legacy_worker.runtime_config.profile_stage_models_exact["mapped"],
-        "cmd/echo launch-mapped"
+        "openai/launch-mapped"
     );
     legacy["model_selection_profile"] = json!("");
     state::write_state(&dir, legacy.as_object().unwrap()).unwrap();
@@ -331,10 +328,10 @@ model-profiles:
     flagged.install_config(crate::config::init_global().unwrap());
     flagged.init_runtime(None).await.unwrap();
     for expected in [
-        "cmd/echo unwanted",
-        "cmd/echo replacement",
-        "cmd/echo replacement",
-        "cmd/echo replacement",
+        "openai/unwanted",
+        "openai/replacement",
+        "openai/replacement",
+        "openai/replacement",
     ] {
         let stage = flagged.definition.next_stage().await.unwrap();
         flagged
@@ -344,7 +341,9 @@ model-profiles:
             .unwrap();
         assert_eq!(
             flagged.resolve_client(&stage, None).unwrap().to_string(),
-            expected
+            crate::model_uri::ModelURI::parse(expected)
+                .unwrap()
+                .to_string()
         );
     }
     let snapshot = fs::read(dir.join("definition.json")).unwrap();
@@ -353,16 +352,13 @@ model-profiles:
     assert_eq!(fs::read(dir.join("definition.json")).unwrap(), snapshot);
     let mut worker = Gremlin::from(&id).unwrap();
     worker.install_config(crate::config::init_global().unwrap());
-    assert_eq!(
-        worker.model_override.as_deref(),
-        Some("cmd/echo replacement")
-    );
+    assert_eq!(worker.model_override.as_deref(), Some("openai/replacement"));
     worker.init_runtime(None).await.unwrap();
     for expected in [
-        "cmd/echo unwanted",
-        "cmd/echo replacement",
-        "cmd/echo replacement",
-        "cmd/echo replacement",
+        "openai/unwanted",
+        "openai/replacement",
+        "openai/replacement",
+        "openai/replacement",
     ] {
         let stage = worker.definition.next_stage().await.unwrap();
         worker
@@ -372,7 +368,9 @@ model-profiles:
             .unwrap();
         assert_eq!(
             worker.resolve_client(&stage, None).unwrap().to_string(),
-            expected
+            crate::model_uri::ModelURI::parse(expected)
+                .unwrap()
+                .to_string()
         );
     }
 }

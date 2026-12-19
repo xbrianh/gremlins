@@ -17,7 +17,7 @@ async fn markdown_file_launch_and_snapshot_refresh() {
     fs::create_dir_all(&directory).unwrap();
     let output = sandbox.join("executed.txt");
     let source = format!(
-        "---\ndescription: Launch a Markdown gremlin\nmodel: cmd/true\n---\n# @exec execute\n```run\nprintf 'executed' > '{}'\n```\n",
+        "---\ndescription: Launch a Markdown gremlin\nmodel: openai/true\n---\n# @exec execute\n```run\nprintf 'executed' > '{}'\n```\n",
         output.display()
     );
     let definition = directory.join("markdown-launch.gremlin.md");
@@ -44,7 +44,7 @@ async fn markdown_file_launch_and_snapshot_refresh() {
     );
     assert_eq!(status.definition, "markdown-launch");
     let snapshot = read_json(state_dir.join("definition.json"));
-    assert_eq!(snapshot["default_model"], "cmd/true");
+    assert_eq!(snapshot["default_model"], "model://openai/true");
     assert_eq!(snapshot["stages"][0]["name"], "execute");
     fs::write(
         &definition,

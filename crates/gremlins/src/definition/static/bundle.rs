@@ -85,7 +85,7 @@ mod tests {
         let path = overlay.join("demo.gremlin.md");
         fs::write(
             &path,
-            "---\ndescription: Demo\nmodel: cmd/true\n---\n# @use review\n",
+            "---\ndescription: Demo\nmodel: openai/true\n---\n# @use review\n",
         )
         .unwrap();
 

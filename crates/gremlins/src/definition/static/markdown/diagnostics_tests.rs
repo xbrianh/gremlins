@@ -14,7 +14,7 @@ impl Project {
     fn check(&self, body: &str) -> Result<Vec<String>, crate::schemas::error::SchemaError> {
         let path = self.write(
             "local.gremlin.md",
-            &format!("---\ndescription: Test\nmodel: cmd/true\n---\n{body}"),
+            &format!("---\ndescription: Test\nmodel: openai/true\n---\n{body}"),
         );
         let definition = crate::definition::r#static::StaticDefinition::from_source_file(
             &path,

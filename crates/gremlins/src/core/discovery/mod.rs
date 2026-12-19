@@ -273,7 +273,7 @@ mod tests {
         let overlay = project.path().join(".gremlins");
         fs::create_dir_all(&overlay).unwrap();
         let bundle = overlay.join("bundle.json");
-        fs::write(&bundle, r#"{"default_model": "cmd/true", "stages": []}"#).unwrap();
+        fs::write(&bundle, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
 
         let result =
             resolve_definition_path(bundle.to_str().unwrap(), project.path().to_path_buf())

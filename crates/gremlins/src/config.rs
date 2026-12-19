@@ -1629,7 +1629,7 @@ not-a-key: 1"#,
             r#"default-model: "profile/fast"
 model-profiles:
   fast:
-    model: cmd/echo
+    model: openai/echo
   smart:
     model: model://xai/grok-4?reasoning=high
 "#,
@@ -1638,7 +1638,7 @@ model-profiles:
 
         assert_eq!(
             resolve_model_reference("profile/fast", &cfg).unwrap(),
-            "cmd/echo"
+            "openai/echo"
         );
         assert_eq!(
             resolve_model_reference("profile/smart", &cfg).unwrap(),
@@ -1793,7 +1793,7 @@ model-profiles:
     #[test]
     fn test_config_tui_model_loads() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "cmd/default"
+            r#"default-model: "openai/default"
 tui-model: "model://xai/grok-4?reasoning=low""#,
         ));
         let cfg = Config::load().unwrap();
@@ -1809,7 +1809,7 @@ tui-model: "model://xai/grok-4?reasoning=low""#,
 
     #[test]
     fn test_load_tui_model_override_non_utf8_is_ignored() {
-        let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
+        let _sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
         let path = resolve_user_config_root(None).join("tui.json");
         fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
 
@@ -1819,11 +1819,11 @@ tui-model: "model://xai/grok-4?reasoning=low""#,
     #[test]
     fn test_resolve_tui_chat_model_precedence() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "cmd/default"
-tui-model: "cmd/tui"
+            r#"default-model: "openai/default"
+tui-model: "openai/tui"
 model-profiles:
   fast:
-    model: cmd/echo
+    model: openai/echo
 "#,
         ));
         let cfg = Config::load().unwrap();
@@ -1835,17 +1835,17 @@ model-profiles:
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
-        assert_eq!(spec, "cmd/tui");
+        assert_eq!(spec, "openai/tui");
 
         // A written override wins over both settings layers.
-        write_tui_model_override(_sandbox.path(), "cmd/override").unwrap();
+        write_tui_model_override(_sandbox.path(), "openai/override").unwrap();
         let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
             .unwrap()
             .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::Override);
-        assert_eq!(spec, "cmd/override");
+        assert_eq!(spec, "openai/override");
 
         // Clearing the override restores the settings precedence.
         clear_tui_model_override(_sandbox.path()).unwrap();
@@ -1855,12 +1855,12 @@ model-profiles:
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
-        assert_eq!(spec, "cmd/tui");
+        assert_eq!(spec, "openai/tui");
     }
 
     #[test]
     fn test_resolve_tui_chat_model_default_falls_back() {
-        let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
+        let _sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
         let cfg = Config::load().unwrap();
 
         let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
@@ -1869,7 +1869,7 @@ model-profiles:
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::DefaultModel);
-        assert_eq!(spec, "cmd/default");
+        assert_eq!(spec, "openai/default");
     }
 
     #[test]
@@ -1878,20 +1878,20 @@ model-profiles:
             r#"default-model: profile/chat
 model-profiles:
   chat:
-    model: cmd/chat
+    model: openai/chat
     task-models:
       Implement: profile/worker
   worker:
-    model: cmd/worker
+    model: openai/worker
 default-task-models:
-  Implement: cmd/global
+  Implement: openai/global
   Scout: profile/worker
 "#,
         ));
         let mut cfg = Config::load().unwrap();
         let expected = IndexMap::from([
-            ("Implement".to_string(), "cmd/worker".to_string()),
-            ("Scout".to_string(), "cmd/worker".to_string()),
+            ("Implement".to_string(), "openai/worker".to_string()),
+            ("Scout".to_string(), "openai/worker".to_string()),
         ]);
 
         for layer in [
@@ -1915,7 +1915,7 @@ default-task-models:
                 .unwrap();
             assert_eq!(profile.as_deref(), Some("chat"));
             assert_eq!(source, layer);
-            assert_eq!(model, "cmd/chat");
+            assert_eq!(model, "openai/chat");
             assert_eq!(tasks.as_ref(), Some(&expected));
             assert_eq!(cfg.default_model(), Some("profile/chat"));
         }
@@ -1924,10 +1924,10 @@ default-task-models:
     #[test]
     fn test_resolve_tui_chat_model_concrete_uses_global_tasks_at_every_layer() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: cmd/default
+            r#"default-model: openai/default
 model-profiles:
   worker:
-    model: cmd/worker
+    model: openai/worker
 default-task-models:
   Implement: profile/worker
 "#,
@@ -1940,9 +1940,9 @@ default-task-models:
         ] {
             match layer {
                 TuiModelLayer::DefaultModel => {}
-                TuiModelLayer::TuiModel => cfg.tui_model = Some("cmd/default".to_string()),
+                TuiModelLayer::TuiModel => cfg.tui_model = Some("openai/default".to_string()),
                 TuiModelLayer::Override => {
-                    write_tui_model_override(_sandbox.path(), "cmd/default").unwrap()
+                    write_tui_model_override(_sandbox.path(), "openai/default").unwrap()
                 }
             }
             let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
@@ -1950,10 +1950,10 @@ default-task-models:
                 .unwrap();
             assert_eq!(profile, None);
             assert_eq!(source, layer);
-            assert_eq!(model, "cmd/default");
+            assert_eq!(model, "openai/default");
             assert_eq!(
                 tasks.unwrap(),
-                IndexMap::from([("Implement".to_string(), "cmd/worker".to_string())])
+                IndexMap::from([("Implement".to_string(), "openai/worker".to_string())])
             );
         }
     }
@@ -2003,8 +2003,9 @@ default-task-models:
 
     #[test]
     fn test_resolve_tui_chat_model_missing_profile_does_not_fall_back() {
-        let _sandbox =
-            Sandbox::with_config(Some("default-model: cmd/default\ntui-model: cmd/tui\n"));
+        let _sandbox = Sandbox::with_config(Some(
+            "default-model: openai/default\ntui-model: openai/tui\n",
+        ));
         let mut cfg = Config::load().unwrap();
         write_tui_model_override(_sandbox.path(), "profile/missing").unwrap();
         assert_eq!(
@@ -2021,7 +2022,7 @@ default-task-models:
 
     #[test]
     fn test_resolve_tui_chat_model_missing_task_profile_is_an_error() {
-        let _sandbox = Sandbox::with_config(Some("default-model: cmd/default\n"));
+        let _sandbox = Sandbox::with_config(Some("default-model: openai/default\n"));
         let mut cfg = Config::load().unwrap();
         cfg.default_task_models = Some(IndexMap::from([(
             "Implement".to_string(),
@@ -2038,7 +2039,7 @@ default-task-models:
         let _sandbox = Sandbox::with_config(Some(
             r#"model-profiles:
   fast:
-    model: cmd/echo
+    model: openai/echo
 default-model-by-stage:
   chat: profile/fast
   plan-*: profile/fast
@@ -2046,8 +2047,8 @@ default-model-by-stage:
         ));
         let cfg = Config::load().unwrap();
         let (exact, prefix) = cfg.default_model_by_stage();
-        assert_eq!(exact.get("chat").unwrap(), "cmd/echo");
-        assert_eq!(prefix.get("plan-").unwrap(), "cmd/echo");
+        assert_eq!(exact.get("chat").unwrap(), "openai/echo");
+        assert_eq!(prefix.get("plan-").unwrap(), "openai/echo");
     }
 
     #[test]
@@ -2090,21 +2091,21 @@ default-model-by-stage:
             r#"default-model: "profile/fast"
 model-profiles:
   fast:
-    model: cmd/fast
+    model: openai/fast
     model-by-stage:
-      plan: cmd/profile-plan
-      review-*: cmd/profile-review
+      plan: openai/profile-plan
+      review-*: openai/profile-review
   other:
-    model: cmd/other
+    model: openai/other
     model-by-stage:
-      plan: cmd/other-plan
+      plan: openai/other-plan
 "#,
         ));
         let cfg = Config::load().unwrap();
 
         let (exact, prefix) = cfg.profile_model_by_stage();
-        assert_eq!(exact.get("plan").unwrap(), "cmd/profile-plan");
-        assert_eq!(prefix.get("review-").unwrap(), "cmd/profile-review");
+        assert_eq!(exact.get("plan").unwrap(), "openai/profile-plan");
+        assert_eq!(prefix.get("review-").unwrap(), "openai/profile-review");
         assert!(!exact.contains_key("other"));
         assert!(!prefix.contains_key("other-"));
 
@@ -2116,19 +2117,19 @@ model-profiles:
                 .unwrap()
                 .get("plan")
                 .unwrap(),
-            "cmd/profile-plan"
+            "openai/profile-plan"
         );
     }
 
     #[test]
     fn test_config_profile_model_by_stage_ignored_for_concrete_default_model() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "cmd/concrete"
+            r#"default-model: "openai/concrete"
 model-profiles:
   fast:
-    model: cmd/fast
+    model: openai/fast
     model-by-stage:
-      plan: cmd/profile-plan
+      plan: openai/profile-plan
 "#,
         ));
         let cfg = Config::load().unwrap();
@@ -2142,28 +2143,28 @@ model-profiles:
         let _sandbox = Sandbox::with_config(Some(
             r#"model-profiles:
   fast:
-    model: cmd/fast
+    model: openai/fast
     model-by-stage:
-      plan: cmd/fast-plan
-      review-*: cmd/fast-review
+      plan: openai/fast-plan
+      review-*: openai/fast-review
   slow:
-    model: cmd/slow
+    model: openai/slow
     model-by-stage:
-      plan: cmd/slow-plan
+      plan: openai/slow-plan
   cold:
-    model: cmd/cold
+    model: openai/cold
 "#,
         ));
         let cfg = Config::load().unwrap();
 
         // Known profile with model-by-stage.
         let map = cfg.model_by_stage_for_profile("fast").unwrap();
-        assert_eq!(map.get("plan").unwrap(), "cmd/fast-plan");
-        assert_eq!(map.get("review-*").unwrap(), "cmd/fast-review");
+        assert_eq!(map.get("plan").unwrap(), "openai/fast-plan");
+        assert_eq!(map.get("review-*").unwrap(), "openai/fast-review");
 
         // Known profile with different model-by-stage.
         let map2 = cfg.model_by_stage_for_profile("slow").unwrap();
-        assert_eq!(map2.get("plan").unwrap(), "cmd/slow-plan");
+        assert_eq!(map2.get("plan").unwrap(), "openai/slow-plan");
         assert!(map2.get("review-*").is_none());
 
         // Unknown profile returns None.
@@ -2179,11 +2180,11 @@ model-profiles:
             r#"default-model: "profile/fast"
 model-profiles:
   fast:
-    model: cmd/fast
+    model: openai/fast
     model-by-stage:
       plan: "profile/other"
   other:
-    model: cmd/other
+    model: openai/other
 "#,
         ));
         let err = Config::load().unwrap_err();

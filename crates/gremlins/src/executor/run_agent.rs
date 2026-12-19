@@ -1179,7 +1179,7 @@ mod tests {
     async fn agent_lifecycle_logs_use_model_context_without_text_prefixes() {
         let mut fixture = RunFixture::with_state(true, json!({}));
         fixture.backend(
-            "cmd/lifecycle-log-context",
+            "openai/lifecycle-log-context",
             usage_backend(UsageMode::Command(true), CmdOutcome::Success),
         );
         let expected_model = fixture.gremlin.client.to_string();
@@ -1214,7 +1214,8 @@ mod tests {
     #[tokio::test]
     async fn agent_lifecycle_context_uses_resolved_stage_uri_with_params() {
         for selection in ["default", "stage", "profile", "replacement"] {
-            let spec = format!("cmd/lifecycle-{selection}?temperature=0.2,reasoning_effort=high");
+            let spec =
+                format!("openai/lifecycle-{selection}?temperature=0.2,reasoning_effort=high");
             let stage = AgentBuilder::new("review-exact")
                 .prompt("hi")
                 .build()
@@ -1222,7 +1223,7 @@ mod tests {
             let default_spec = if selection == "default" {
                 spec.as_str()
             } else {
-                "cmd/unselected-default"
+                "openai/unselected-default"
             };
             let mut fixture =
                 RunFixture::new(GremlinBuilder::new([stage]).model(default_spec).build());
@@ -1245,11 +1246,11 @@ mod tests {
                     let ExecutorStage::Agent { model, .. } = &mut node else {
                         unreachable!()
                     };
-                    *model = Some(ModelURI::parse("cmd/unselected-declared-pin").unwrap());
+                    *model = Some(ModelURI::parse("openai/unselected-declared-pin").unwrap());
                     fixture.gremlin.runtime_config.resolved_model_selection =
                         Some(ResolvedModelSelection {
                             requested: "profile/lifecycle".into(),
-                            default_model: "cmd/unselected-replacement".into(),
+                            default_model: "openai/unselected-replacement".into(),
                             stage_models_exact: [(node.name().into(), spec.clone())].into(),
                             stage_models_prefix: Default::default(),
                             task_models: None,
@@ -1428,7 +1429,7 @@ mod tests {
 
     #[tokio::test]
     async fn announced_client_survives_selection_changes_before_dispatch() {
-        let spec = "cmd/announced-client?temperature=0.2";
+        let spec = "openai/announced-client?temperature=0.2";
         let stage = AgentBuilder::new("announced").prompt("hi").build().unwrap();
         let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build());
         clear_model_selection(&mut fixture.gremlin);
@@ -1450,7 +1451,7 @@ mod tests {
         // No backend exists for this new selection. Re-resolving at dispatch
         // would fail instead of running the client announced by the boundary.
         fixture.gremlin.runtime_config.profile_stage_models_exact =
-            [(node.name().into(), "cmd/not-the-announced-client".into())].into();
+            [(node.name().into(), "openai/not-the-announced-client".into())].into();
         crate::executor::run::run_chat_stage_with_client(
             &node,
             &mut fixture.gremlin,
@@ -1660,7 +1661,7 @@ mod tests {
             .prompt(CHAT_A)
             .build()
             .unwrap()])
-        .model("cmd/run-agent-old-default")
+        .model("openai/run-agent-old-default")
         .build()
     }
 
@@ -1844,7 +1845,7 @@ mod tests {
         let mut fixture = RunFixture::with_state(true, json!({}));
         clear_model_selection(&mut fixture.gremlin);
         let backend = Arc::new(ChatCancellationBackend::default());
-        fixture.backend("cmd/chat-cancel", backend.clone());
+        fixture.backend(&format!("openai/chat-cancel-{_name}"), backend.clone());
         fixture.run(1).await.unwrap();
         let gremlin = &mut fixture.gremlin;
         let a_json = conversation(gremlin, 1).await;
@@ -1895,7 +1896,7 @@ mod tests {
             .unwrap();
         let mut fixture = RunFixture::new(
             GremlinBuilder::new([stage])
-                .model("cmd/run-agent-old-default")
+                .model("openai/run-agent-old-default")
                 .build(),
         );
         let gremlin = &mut fixture.gremlin;
@@ -1903,15 +1904,16 @@ mod tests {
         gremlin.runtime_config.resolved_model_selection =
             replacement.map(|_| ResolvedModelSelection {
                 requested: "profile/replacement".into(),
-                default_model: "cmd/run-agent-new-default".into(),
-                stage_models_exact: [("review-exact".into(), "cmd/run-agent-new-exact".into())]
+                default_model: "openai/run-agent-new-default".into(),
+                stage_models_exact: [("review-exact".into(), "openai/run-agent-new-exact".into())]
                     .into(),
-                stage_models_prefix: [("review-".into(), "cmd/run-agent-new-prefix".into())].into(),
+                stage_models_prefix: [("review-".into(), "openai/run-agent-new-prefix".into())]
+                    .into(),
                 task_models: None,
             });
         let backend = usage_backend(UsageMode::Capture, CmdOutcome::Success);
-        let spec = format!("cmd/{}", replacement.unwrap_or("old-prepared-model"));
-        install_test_backend(&spec, backend.clone());
+        let spec = format!("openai/{}", replacement.unwrap_or("old-prepared-model"));
+        install_backend(&spec, backend.clone());
         let node = gremlin.definition.next_stage().await.unwrap();
         let invocation = StageInvocation::enter(
             gremlin.id.as_str(),
@@ -1926,7 +1928,7 @@ mod tests {
         if replacement.is_some() {
             let selector = params.task_models.expect("replacement installs a selector");
             let parent = task_model(Scripted::new([]).erase("replacement-parent"));
-            // A cmd fallback's error exposes the selected full spec.
+            // The installed backend cannot build task models; its error exposes the fallback spec.
             let selected = selector.model_for(TaskKind::Implement, &parent).await;
             let error = selected.unwrap_err();
             assert!(error.contains(&spec), "case {name}: {error}");

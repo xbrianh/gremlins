@@ -131,7 +131,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         .build()
         .unwrap();
     let (_sandbox, mut gremlin) = GremlinBuilder::new([stage])
-        .model("cmd/run-agent-old-default")
+        .model("openai/run-agent-old-default")
         .build();
     if chat {
         gremlin.state.patch(

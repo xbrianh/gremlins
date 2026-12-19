@@ -536,7 +536,7 @@ mod tests {
             "## agent",
             "## agent review",
             "## agent: review",
-            "```config\nmodel: cmd/true\n```",
+            "```config\nmodel: openai/true\n```",
             "```\ninputs.brief: value\n```",
             "```toml\ninputs:\n```",
         ]

@@ -548,11 +548,10 @@ mod tests {
 
     #[test]
     fn backend_is_built_once_under_concurrency() {
-        // `cmd` is the one provider whose backend needs no credential, so it is
-        // the only one a unit test can drive end to end. Every racer must come
-        // back with the *same* backend, which is exactly the memoisation a
-        // parallel fan-out relies on.
-        let client = std::sync::Arc::new(Client::parse("cmd/true").unwrap());
+        let mut env = crate::test_support::EnvGuard::lock();
+        env.set("OPENAI_API_KEY", "test-pool-key");
+        // Every racer must receive the same lazily constructed backend.
+        let client = std::sync::Arc::new(Client::parse("openai/pool-concurrency").unwrap());
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let client = std::sync::Arc::clone(&client);

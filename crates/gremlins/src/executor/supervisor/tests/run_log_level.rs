@@ -19,7 +19,7 @@ impl Gate {
         let source = sandbox.join("project/.gremlins/log-policy.json");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, json!({
-            "default_model": "cmd/true",
+            "default_model": "openai/true",
             "stages": [{"name": "gate", "type": "exec", "options": {
                 "cmds": [format!(
                     "printf 'log-policy-ready\\n'; attempts=0; while [ ! -f '{0}' ]; do attempts=$((attempts + 1)); [ \"$attempts\" -lt 600 ] || exit 1; sleep 0.05; done; rm '{0}'",
@@ -243,7 +243,7 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
     fs::write(
         &source,
         json!({
-            "default_model": "cmd/true",
+            "default_model": "openai/true",
             "stages": [{"name": "wait", "type": "exec", "options": {
                 "cmds": ["sleep 60"]
             }}]
@@ -394,7 +394,7 @@ async fn chat_finish_closes_log_and_removes_exact_policy() {
     let id = format!("{parent}.child");
     let gremlin = supervisor::create_chat_gremlin(
         &id,
-        &super::model("cmd/true"),
+        &super::model("openai/true"),
         "helpful",
         &sandbox.join("project"),
         &HashMap::new(),

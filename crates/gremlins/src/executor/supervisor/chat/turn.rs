@@ -582,7 +582,7 @@ mod tests {
     async fn permanent_cancel_retires_run() {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(
             "chat-permanent-cancel",
             &model,
@@ -627,7 +627,7 @@ mod tests {
     async fn redrive_preserves_accounting_and_bus_log_through_teardown() {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(
             "chat-redrive",
             &model,
@@ -731,7 +731,7 @@ mod tests {
     async fn redrive_does_not_resurrect_a_removed_parked_run() {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(
             "chat-removed-redrive",
             &model,
@@ -777,7 +777,7 @@ mod tests {
     async fn spawn_clears_stale_active_invocations_without_a_turn() {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(
             "chat-stale-invocations",
             &model,

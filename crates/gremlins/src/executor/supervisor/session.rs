@@ -590,7 +590,7 @@ mod definition_tests {
     }
 
     fn definition(name: &str) -> Vec<u8> {
-        serde_json::to_vec(&json!({"default_model": "cmd/true", "stages": [
+        serde_json::to_vec(&json!({"default_model": "openai/true", "stages": [
             {"name": name, "type": "exec", "options": {"cmds": ["true"]}}
         ]}))
         .unwrap()

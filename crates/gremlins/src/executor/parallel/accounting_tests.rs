@@ -269,7 +269,7 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     )]);
     let snapshot = json!({
         "name": "test",
-        "default_model": "cmd/true",
+        "default_model": "openai/parallel-accounting-default",
         "stages": [spec.to_json()]
     });
     let (_sandbox, mut gremlin, stage) = fixture(spec).await;

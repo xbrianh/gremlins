@@ -122,7 +122,7 @@ async fn registered_watch(
     let registry = watch_registry();
     let gremlin = super::super::chat::create_chat_gremlin(
         id,
-        &crate::model_uri::ModelURI::parse("cmd/echo").unwrap(),
+        &crate::model_uri::ModelURI::parse("openai/echo").unwrap(),
         "helpful",
         sandbox.path(),
         &Default::default(),

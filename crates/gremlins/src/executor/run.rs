@@ -1393,8 +1393,8 @@ mod tests {
     async fn resolve_task_models_uses_task_maps_not_stage_maps() {
         let (_sandbox, mut gremlin) = stage_fixture([]);
         gremlin.runtime_config = model_maps(&[
-            (GlobalExact, "writer", "cmd/stage-model"),
-            (GlobalPrefix, "wri", "cmd/stage-prefix"),
+            (GlobalExact, "writer", "openai/stage-model"),
+            (GlobalPrefix, "wri", "openai/stage-prefix"),
         ]);
         gremlin.runtime_config.default_task_models =
             Some(IndexMap::from([("Scout".into(), "openai/mini".into())]));
@@ -1442,17 +1442,17 @@ mod tests {
 
     async fn assert_map_precedence(stage: &str, maps: [ModelMap; 2], keys: [&str; 2]) {
         let entries = [
-            (maps[0], keys[0], "cmd/winner"),
-            (maps[1], keys[1], "cmd/loser"),
+            (maps[0], keys[0], "openai/winner"),
+            (maps[1], keys[1], "openai/loser"),
         ];
-        assert_mapped(stage, &entries, "cmd/winner").await;
+        assert_mapped(stage, &entries, "openai/winner").await;
     }
 
     async fn assert_pin_beats_profile(pins: [Option<&str>; 2], expected: &str) {
         assert_resolved(
             "plan",
             pins,
-            model_maps(&[(ProfileExact, "plan", "cmd/profile-plan")]),
+            model_maps(&[(ProfileExact, "plan", "openai/profile-plan")]),
             expected,
         )
         .await;
@@ -1474,7 +1474,7 @@ mod tests {
             b = b.model(model(m));
         }
         let (_sandbox, mut gremlin) = GremlinBuilder::new(vec![b.build().unwrap()])
-            .model("cmd/default")
+            .model("openai/default")
             .random_id()
             .build();
         gremlin.runtime_config = config;
@@ -1487,7 +1487,7 @@ mod tests {
             pins[1].map(model).as_ref(),
         )
         .unwrap();
-        assert_eq!(resolved.to_string(), expected);
+        assert_eq!(resolved, model(expected));
     }
 
     #[tokio::test]
@@ -1496,16 +1496,16 @@ mod tests {
             .prompt("hi")
             .build()
             .unwrap()])
-        .model("cmd/default")
+        .model("openai/default")
         .random_id()
         .build();
         gremlin.runtime_config.resolved_model_selection =
             Some(crate::definition::ResolvedModelSelection {
                 requested: "profile/replacement".into(),
-                default_model: "cmd/default".into(),
+                default_model: "openai/default".into(),
                 stage_models_exact: [
-                    ("pipeline/review".into(), "cmd/cursor".into()),
-                    ("work".into(), "cmd/bare".into()),
+                    ("pipeline/review".into(), "openai/cursor".into()),
+                    ("work".into(), "openai/bare".into()),
                 ]
                 .into(),
                 stage_models_prefix: Default::default(),
@@ -1531,36 +1531,36 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(resolved.to_string(), "cmd/cursor");
+        assert_eq!(resolved.to_string(), "model://openai/cursor");
     }
 
     #[tokio::test]
     async fn resolved_replacement_overrides_all_old_pins() {
         for (name, expected) in [
-            ("review-exact", "cmd/new-exact"),
-            ("review-long-leaf", "cmd/new-long"),
-            ("review-leaf", "cmd/new-prefix"),
-            ("other", "cmd/new-default"),
+            ("review-exact", "openai/new-exact"),
+            ("review-long-leaf", "openai/new-long"),
+            ("review-leaf", "openai/new-prefix"),
+            ("other", "openai/new-default"),
         ] {
             assert_resolved(
                 name,
-                [Some("cmd/old-stage"), Some("cmd/old-enclosing")],
+                [Some("openai/old-stage"), Some("openai/old-enclosing")],
                 RuntimeConfig {
                     resolved_model_selection: Some(crate::definition::ResolvedModelSelection {
                         requested: "profile/replacement".into(),
-                        default_model: "cmd/new-default".into(),
-                        stage_models_exact: [("review-exact".into(), "cmd/new-exact".into())]
+                        default_model: "openai/new-default".into(),
+                        stage_models_exact: [("review-exact".into(), "openai/new-exact".into())]
                             .into(),
                         stage_models_prefix: [
-                            ("review-".into(), "cmd/new-prefix".into()),
-                            ("review-long-".into(), "cmd/new-long".into()),
+                            ("review-".into(), "openai/new-prefix".into()),
+                            ("review-long-".into(), "openai/new-long".into()),
                         ]
                         .into(),
                         task_models: None,
                     }),
                     ..model_maps(&[
-                        (GlobalExact, name, "cmd/old-global"),
-                        (ProfileExact, name, "cmd/old-profile"),
+                        (GlobalExact, name, "openai/old-global"),
+                        (ProfileExact, name, "openai/old-profile"),
                     ])
                 },
                 expected,
@@ -1582,25 +1582,37 @@ mod tests {
     }
 
     async_cases! { assert_pin_beats_profile;
-        resolve_model_spec_stage_model_beats_profile_map => ([Some("cmd/stage"), None], "cmd/stage");
-        resolve_model_spec_enclosing_model_beats_profile_map => ([None, Some("cmd/enclosing")], "cmd/enclosing");
+        resolve_model_spec_stage_model_beats_profile_map => ([Some("openai/stage"), None], "openai/stage");
+        resolve_model_spec_enclosing_model_beats_profile_map => ([None, Some("openai/enclosing")], "openai/enclosing");
     }
 
     async_cases! { assert_mapped;
         resolve_model_spec_falls_back_to_global_map => (
-            "review", &[(GlobalExact, "review", "cmd/global-review")], "cmd/global-review"
+            "review", &[(GlobalExact, "review", "openai/global-review")], "openai/global-review"
         );
-        resolve_model_spec_falls_back_to_definition_default => ("review", &[], "cmd/default");
+        resolve_model_spec_falls_back_to_definition_default => ("review", &[], "openai/default");
     }
 
     // --- agent ---
 
     async fn assert_guard_skips_failing_agent(guard: &str) {
-        let child = agent("writer-inner", "cmd/false", "hi").build().unwrap();
+        let spec = format!("openai/guard-skips-{}", state::token_hex(8));
+        crate::clients::client::install_test_backend(
+            &model(&spec).to_string(),
+            std::sync::Arc::new(crate::test_support::ClosureBackend::new(
+                "guard-skips",
+                |_| {
+                    Err(crate::clients::error::ClientError::Runtime {
+                        message: "guarded agent must not run".into(),
+                    })
+                },
+            )),
+        );
+        let child = agent("writer-inner", &spec, "hi").build().unwrap();
         let stages = [guarded_sequence("writer", 1, guard, child).build().unwrap()];
         let (_sandbox, mut gremlin) = stage_fixture(stages);
         register(&gremlin, "artifact://done.md", "done").await;
-        // cmd/false fails if either spelling misses the registered artifact.
+        // The backend fails if either spelling misses the registered artifact.
         assert!(dispatch_first(&mut gremlin).await.is_ok(), "guard {guard}");
     }
 
@@ -1611,11 +1623,23 @@ mod tests {
 
     #[tokio::test]
     async fn agent_commits_a_produced_bound_artifact() {
+        let spec = "openai/agent-commits-produced-bound-artifact";
+        crate::clients::client::install_test_backend(
+            &model(spec).to_string(),
+            std::sync::Arc::new(crate::test_support::ClosureBackend::new(
+                "bound-artifact",
+                |params| {
+                    std::fs::write(
+                        params.artifact_dir.as_ref().unwrap().join("writer.md"),
+                        "written",
+                    )
+                    .unwrap();
+                    Ok(serde_json::from_value(serde_json::json!({"exit_code": 0})).unwrap())
+                },
+            )),
+        );
         let stages = vec![AgentBuilder::new("writer")
-            // The cmd backend appends --model <model> --add-dir <artifact_dir>
-            // after the command, so $3 is the artifact_dir.
-            // Consume the prompt before exiting so the stdin write cannot race us.
-            .model(model("cmd/sh -c 'cat >/dev/null; touch \"$3\"/writer.md'"))
+            .model(model(spec))
             .output("out?", output("artifact://{name}.md"))
             .prompt("write {out}")
             .build()
@@ -1769,7 +1793,7 @@ mod tests {
         let source = source.replace("{fixture_root}", &sandbox.path().to_string_lossy());
         std::fs::write(
             &path,
-            format!("---\ndescription: Runtime integration\nmodel: cmd/true\n---\n{source}"),
+            format!("---\ndescription: Runtime integration\nmodel: openai/true\n---\n{source}"),
         )
         .unwrap();
         gremlin.definition = Box::new(
@@ -2066,7 +2090,15 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     }
 
     fn missing_output_agent(prompt: &str) -> StageSpec {
-        agent("writer", "cmd/sh -c 'cat >/dev/null'", prompt)
+        let spec = format!("openai/missing-output-{}", state::token_hex(8));
+        crate::clients::client::install_test_backend(
+            &model(&spec).to_string(),
+            std::sync::Arc::new(crate::test_support::ClosureBackend::new(
+                "missing-output",
+                |_| Ok(serde_json::from_value(serde_json::json!({"exit_code": 0})).unwrap()),
+            )),
+        );
+        agent("writer", &spec, prompt)
             .output("out", output("artifact://out.md"))
             .build()
             .unwrap()
@@ -2398,7 +2430,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn create_then_run_end_to_end() {
         let fx = GitSandbox::with_definition(
             r#"{
-                "default_model": "cmd/true",
+                "default_model": "openai/true",
                 "stages": [
                     { "name": "solo", "type": "exec", "options": { "cmds": ["true"] } },
                     { "name": "seq", "type": "sequence", "body": [ { "name": "inner", "type": "exec", "options": { "cmds": ["true"] } } ] }

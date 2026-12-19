@@ -19,16 +19,16 @@ type WriteFailure = Option<&'static str>;
 
 const ID: &str = "gr-resume-model";
 const SOURCE: &str = r#"{
-  "default_model": "cmd/true",
+  "default_model": "openai/true",
   "default_task_models": { "Scout": "openai/original-scout" },
   "stages": [
-    { "name": "pinned", "type": "exec", "model": "cmd/true", "options": { "cmds": ["true"] },
+    { "name": "pinned", "type": "exec", "model": "openai/true", "options": { "cmds": ["true"] },
       "task-models": { "Implement": "openai/original-implement" } },
     { "name": "run", "type": "exec", "options": { "cmds": ["true"] } }
   ]
 }"#;
 
-const REPLACEMENT: &str = "cmd/echo replacement";
+const REPLACEMENT: &str = "openai/replacement";
 
 const REPLACEMENT_PROFILE: &str = r#"
 model-profiles:
@@ -65,7 +65,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         json!({
             "id": ID, "kind": "demo", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
-            "stage": "run", "attempt": "original", "model_override": "cmd/true",
+            "stage": "run", "attempt": "original", "model_override": "openai/true",
             "cursor": super::resume_context::initial_cursor(&dir, "run"),
             "progress_history_complete": true,
             "stage_inputs": {}, "metadata": { "acceptance": "keep" }
@@ -269,10 +269,10 @@ async fn reject_attempt(sandbox: &Sandbox, dir: &Path, request: Value, failure: 
     assert_eq!(actual, before_entries, "unexpected attempt publication");
     assert_eq!(bytes(dir, "finished"), b"original");
     if failure.is_some() {
-        let mut worker = loaded_worker("cmd/true").await;
+        let mut worker = loaded_worker("openai/true").await;
         assert_eq!(worker.state.state_dir(), dir, "original must remain latest");
         assert_eq!(worker.state.read_str("status"), "stopped");
-        assert_selection_resolves(&mut worker, "cmd/true").await;
+        assert_selection_resolves(&mut worker, "openai/true").await;
     }
 }
 
@@ -283,7 +283,7 @@ fn assert_default_model(worker: &Gremlin, model: &str) {
 
 async fn pinned_stage(worker: &mut Gremlin) -> ExecutorStage {
     let pinned = worker.definition.next_stage().await.unwrap();
-    assert_eq!(pinned.model().unwrap().to_string(), "cmd/true");
+    assert_eq!(pinned.model().unwrap().to_string(), "model://openai/true");
     pinned
 }
 
@@ -308,7 +308,7 @@ async fn assert_selection_resolves(worker: &mut Gremlin, concrete: &str) {
     let selection = worker.runtime_config.resolved_model_selection.as_ref();
     let model = selection
         .map(|selection| selection.model_for_stage("pinned"))
-        .unwrap_or("cmd/true");
+        .unwrap_or("openai/true");
     assert_eq!(resolved(worker, &pinned), canonical(model));
     let stage = unpinned_stage(worker, concrete).await;
     assert_eq!(stage.name(), "run");
@@ -353,7 +353,7 @@ async fn resume_model_persists_and_normal_worker_load_ignores_changed_source() {
     assert_eq!(entries(&sandbox).len(), 1, "ordinary resume must not fork");
     assert_selection_resolves(&mut worker, REPLACEMENT).await;
 
-    settings(&sandbox, "default-model: cmd/false\n");
+    settings(&sandbox, "default-model: openai/false\n");
     config::init_global().unwrap();
     retry_unchanged(&sandbox, &dir, &registry, REPLACEMENT).await;
 }
@@ -361,7 +361,7 @@ async fn resume_model_persists_and_normal_worker_load_ignores_changed_source() {
 #[tokio::test]
 async fn resume_padded_raw_model_persists_trimmed_without_losing_internal_spaces() {
     let (sandbox, dir) = seeded_attempt();
-    let registry = resumed(request(" \tcmd/echo replacement \n", None)).await;
+    let registry = resumed(request(" \topenai/replacement \n", None)).await;
     assert_persisted_models(&dir, REPLACEMENT);
     assert_eq!(definition(&dir)["default_model"], REPLACEMENT);
     let mut worker = loaded_worker(REPLACEMENT).await;
@@ -377,11 +377,11 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
     before["bootstrap"] = json!({"env": "exit 37"});
     before["stages"][0]["options"]["extra"] = json!("keep pinned options");
     let snapshot = serde_json::to_vec(&before).unwrap();
-    StaticDefinition::from_expanded_bytes(&snapshot, Some("cmd/true"), None)
+    StaticDefinition::from_expanded_bytes(&snapshot, Some("openai/true"), None)
         .expect("old override must make the default-less baked snapshot valid");
     fs::write(selected_path(&parent), &snapshot).unwrap();
     fs::write(parent.join("definition.json"), &snapshot).unwrap();
-    patch(&parent, |data| data["model"] = json!("cmd/true"));
+    patch(&parent, |data| data["model"] = json!("openai/true"));
     corrupt_source(&sandbox);
     let original = AttemptBytes::read(&parent);
     let expected = selected_definition(before, REPLACEMENT, REPLACEMENT);
@@ -390,7 +390,8 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
 
     let mut worker = Gremlin::from(ID).unwrap();
     let resumed = worker.state.state_dir();
-    assert_persisted_models(&resumed, REPLACEMENT);
+    assert_state_field(&resumed, "model", REPLACEMENT);
+    assert_state_field(&resumed, "model_override", REPLACEMENT);
     assert_state_field(&resumed, "metadata", json!({"acceptance": "keep"}));
     assert_eq!(definition(&resumed), expected);
     assert!(
@@ -421,7 +422,7 @@ async fn resume_stage_expanded_json_without_default_model_preserves_parent_befor
 
 #[tokio::test]
 async fn resume_profile_persists_options_and_full_task_and_stage_mappings() {
-    let sandbox = Sandbox::with_config(Some("default-model: cmd/true\n"));
+    let sandbox = Sandbox::with_config(Some("default-model: openai/true\n"));
     config::init_global().unwrap();
     settings(&sandbox, REPLACEMENT_PROFILE);
     let dir = seed(&sandbox);
@@ -437,7 +438,7 @@ async fn resume_profile_persists_options_and_full_task_and_stage_mappings() {
     assert_persisted_models(&dir, concrete);
     settings(
         &sandbox,
-        "model-profiles:\n  replacement:\n    model: cmd/false\n",
+        "model-profiles:\n  replacement:\n    model: openai/false\n",
     );
     config::init_global().unwrap();
     retry_unchanged(&sandbox, &dir, &registry, concrete).await;
@@ -460,12 +461,12 @@ async fn resume_profile_persists_options_and_full_task_and_stage_mappings() {
 async fn resume_stage_model_changes_only_fork_and_preserves_parent_bytes() {
     let (sandbox, parent) = seeded_attempt();
     let original = AttemptBytes::read(&parent);
-    let _registry = resumed(request("cmd/echo fork", Some("run"))).await;
+    let _registry = resumed(request("openai/fork", Some("run"))).await;
     original.assert_unchanged(&parent);
     assert!(parent.join("finished").exists());
-    let worker = loaded_worker("cmd/echo fork").await;
+    let worker = loaded_worker("openai/fork").await;
     assert_ne!(worker.state.state_dir(), parent);
-    let expected = selected_definition(definition(&parent), "cmd/echo fork", "cmd/echo fork");
+    let expected = selected_definition(definition(&parent), "openai/fork", "openai/fork");
     assert_eq!(definition(&worker.state.state_dir()), expected);
 
     assert_eq!(entries(&sandbox).len(), 2);
@@ -483,7 +484,7 @@ async fn resume_invalid_models_and_unknown_stages_are_side_effect_free() {
     ] {
         reject_models(&sandbox, &dir, model, None).await;
     }
-    let invalid = request("cmd/echo new", Some("missing"));
+    let invalid = request("openai/new", Some("missing"));
     reject_attempt(&sandbox, &dir, invalid, None).await;
 }
 
@@ -501,7 +502,7 @@ async fn resume_ineligible_states_do_not_change_model_or_publish_attempt() {
     let (sandbox, dir) = seeded_attempt();
     for status in ["running", "done", "starting", "unknown"] {
         patch(&dir, |data| data["status"] = json!(status));
-        let invalid = request("cmd/echo new", None);
+        let invalid = request("openai/new", None);
         reject_attempt(&sandbox, &dir, invalid, None).await;
     }
     patch(&dir, |data| {
@@ -509,25 +510,25 @@ async fn resume_ineligible_states_do_not_change_model_or_publish_attempt() {
         data["stage"] = json!("starting");
         data.as_object_mut().unwrap().remove("cursor");
     });
-    let invalid = request("cmd/echo new", None);
+    let invalid = request("openai/new", None);
     reject_attempt(&sandbox, &dir, invalid, None).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn resume_model_state_write_failure_does_not_replace_snapshot_or_start_worker() {
     let (sandbox, dir) = seeded_attempt();
-    reject_models(&sandbox, &dir, "cmd/echo new", Some("metadata")).await;
+    reject_models(&sandbox, &dir, "openai/new", Some("metadata")).await;
     // Journal cleanup happens after the conditional publication commit point.
     let (registry, _shutdown) = spawn_test_actor().await;
     state::set_resume_write_failure(Some("journal-removal"));
-    resume_with(&registry, request("cmd/echo new", None)).await;
+    resume_with(&registry, request("openai/new", None)).await;
     state::set_resume_write_failure(None);
     let committed = bytes(&dir, "definition.json");
-    assert_state_field(&dir, "model_override", "cmd/echo new");
+    assert_state_field(&dir, "model_override", "openai/new");
     let selection = &definition(&dir)["resolved_model_selection"];
-    assert_eq!(selection["requested"], "cmd/echo new");
+    assert_eq!(selection["requested"], "openai/new");
     assert!(dir.join(".resume-model-recovery.json").exists());
-    retry_unchanged(&sandbox, &dir, &registry, "cmd/echo new").await;
+    retry_unchanged(&sandbox, &dir, &registry, "openai/new").await;
     assert!(!dir.join(".resume-model-recovery.json").exists());
     assert_eq!(bytes(&dir, "definition.json"), committed);
 }
@@ -544,7 +545,7 @@ async fn resume_model_missing_or_corrupt_snapshot_never_launches_or_forks() {
             Some(bytes) => fs::write(selected_path(&dir), bytes).unwrap(),
             None => fs::remove_file(selected_path(&dir)).unwrap(),
         }
-        reject_models(&sandbox, &dir, "cmd/echo new", None).await;
+        reject_models(&sandbox, &dir, "openai/new", None).await;
     }
 }
 
@@ -564,22 +565,22 @@ async fn resume_without_model_reloads_settings_without_changing_saved_model_or_s
     let (sandbox, dir) = seeded_attempt();
     let before = bytes(&dir, "definition.json");
     let original_inode = inode(dir.join("definition.json")).unwrap();
-    settings(&sandbox, "default-model: cmd/echo changed-default\n");
+    settings(&sandbox, "default-model: openai/changed-default\n");
     config::clear_global();
     let _registry = resumed(json!({"id": ID})).await;
     assert_eq!(
         config::get_global().unwrap().default_model(),
-        Some("cmd/echo changed-default")
+        Some("openai/changed-default")
     );
     assert_eq!(bytes(&dir, "definition.json"), before);
     assert_eq!(inode(dir.join("definition.json")).unwrap(), original_inode);
-    let _worker = worker_with_override("cmd/true");
+    let _worker = worker_with_override("openai/true");
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn resume_snapshot_publication_failure_preserves_original_loadable_attempt() {
     let (sandbox, dir) = seeded_attempt();
-    let request = request("cmd/echo new", None);
+    let request = request("openai/new", None);
     reject_attempt(&sandbox, &dir, request, Some("snapshot")).await;
 }
 
@@ -597,7 +598,7 @@ async fn resume_persistent_snapshot_replacement_failure_allows_flagless_retry() 
     resume_with(&registry, json!({"id": ID})).await;
     state::set_resume_write_failure(None);
     assert_eq!(bytes(&dir, "definition.json"), original.definition);
-    let _worker = loaded_worker("cmd/true").await;
+    let _worker = loaded_worker("openai/true").await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -612,9 +613,9 @@ async fn resume_completed_run_with_explicit_stage_and_model_is_eligible() {
     let (_sandbox, dir) = seeded_attempt();
     patch(&dir, |data| data["status"] = json!("done"));
     let before = bytes(&dir, "state.json");
-    let _registry = resumed(request("cmd/echo completed", Some("run"))).await;
+    let _registry = resumed(request("openai/completed", Some("run"))).await;
     assert_eq!(bytes(&dir, "state.json"), before);
-    let _worker = worker_with_override("cmd/echo completed");
+    let _worker = worker_with_override("openai/completed");
 }
 
 #[tokio::test]
@@ -643,9 +644,9 @@ async fn resume_bailed_run_can_replace_default_model() {
     patch(&dir, |data| data["status"] = Value::Null);
     let worker = Gremlin::from(ID).unwrap();
     worker.state.record_stage_error("other", "acceptance bail");
-    let _registry = resumed(request("cmd/echo recovered", None)).await;
-    let _worker = worker_with_override("cmd/echo recovered");
-    assert_eq!(definition(&dir)["default_model"], "cmd/echo recovered");
+    let _registry = resumed(request("openai/recovered", None)).await;
+    let _worker = worker_with_override("openai/recovered");
+    assert_eq!(definition(&dir)["default_model"], "openai/recovered");
 }
 
 async fn assert_inherited_diff(gremlin: &Gremlin) {
@@ -679,7 +680,7 @@ async fn launched_inherited_branch(sandbox: &Sandbox) -> (TestRegistry, String) 
     write_json(
         &path,
         &json!({
-            "default_model": "cmd/true",
+            "default_model": "openai/true",
             "stages": [
                 {"name": "produce", "type": "exec",
                  "interpolation": {"outputs": {"diff": "artifact://diff.txt"}},

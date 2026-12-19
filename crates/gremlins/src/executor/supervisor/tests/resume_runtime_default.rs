@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const ID: &str = "gr-resume-runtime-default";
-const CONFIGURED: &str = "cmd/true";
-const REPLACEMENT: &str = "cmd/echo replacement";
+const CONFIGURED: &str = "model://openai/true";
+const REPLACEMENT: &str = "model://openai/replacement";
 
 fn read_json(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
@@ -33,7 +33,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         serde_json::to_vec(&json!({
             "default_task_models": { "Scout": "openai/original-scout" },
             "stages": [
-                { "name": "pinned", "type": "exec", "model": "cmd/true",
+                { "name": "pinned", "type": "exec", "model": "openai/true",
                   "options": { "cmds": ["true"] } },
                 { "name": "run", "type": "exec", "options": { "cmds": ["true"] } }
             ]
@@ -81,7 +81,7 @@ async fn drained(registry: &TestRegistry) {
 }
 
 async fn assert_runtime_default_replaced(stage: Option<&str>) {
-    let sandbox = Sandbox::with_config(Some("default-model: cmd/true\n"));
+    let sandbox = Sandbox::with_config(Some("default-model: openai/true\n"));
     let settings = config::init_global().unwrap();
     let parent = seed(&sandbox);
     assert!(read_json(parent.join("definition.json"))

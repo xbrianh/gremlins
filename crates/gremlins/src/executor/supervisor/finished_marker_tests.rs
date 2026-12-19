@@ -291,7 +291,7 @@ async fn race(stop: bool) {
     let id = format!("marker-race-{}", crate::executor::state::token_hex(8));
     let mut gremlin = create_chat_gremlin(
         &id,
-        &ModelURI::parse("cmd/true").unwrap(),
+        &ModelURI::parse("openai/true").unwrap(),
         "helpful",
         sandbox.path(),
         &Default::default(),
@@ -392,7 +392,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let id = format!("background-marker-{}", crate::executor::state::token_hex(8));
         let mut gremlin = create_chat_gremlin(
             &id,
-            &ModelURI::parse("cmd/true").unwrap(),
+            &ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
             &Default::default(),

@@ -46,7 +46,7 @@ impl GremlinBuilder {
         Self {
             stages: stages.into_iter().collect(),
             land: None,
-            model: "cmd/true".into(),
+            model: "openai/true".into(),
             bootstrap: Bootstrap::default(),
             id: "gr-test".into(),
             env: HashMap::new(),

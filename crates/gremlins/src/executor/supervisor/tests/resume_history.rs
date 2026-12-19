@@ -14,10 +14,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn model(log: &Path, label: &str) -> String {
-    format!(
-        "cmd/sh -c 'cat >/dev/null; echo {label} >> {}; echo done'",
-        log.display()
-    )
+    use std::io::Write;
+    let identity = format!(
+        "resume-history-{}-{label}",
+        log.parent().unwrap().file_name().unwrap().to_string_lossy()
+    );
+    let spec = format!("model://openai/{identity}");
+    let log = log.to_owned();
+    let label = label.to_owned();
+    crate::clients::client::install_test_backend(
+        &spec,
+        std::sync::Arc::new(crate::test_support::ClosureBackend::new(
+            identity,
+            move |_| {
+                let mut file = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                    .unwrap();
+                writeln!(file, "{label}").unwrap();
+                Ok(serde_json::from_value(json!({"exit_code": 0, "text_result": "done"})).unwrap())
+            },
+        )),
+    );
+    spec
 }
 
 fn settings(sandbox: &Sandbox, log: &Path, edited: bool) {
@@ -168,7 +188,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     fs::write(sandbox.join("generation"), "original").unwrap();
     let path = source(
         &sandbox,
-        json!({"default_model": "cmd/true", "stages": [
+        json!({"default_model": "openai/true", "stages": [
             {"name": "outer", "type": "sequence", "body": [
                 recorded_exec(&sandbox, "before", false),
                 {"name": "inner", "type": "sequence", "body": [
@@ -286,7 +306,7 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
     fs::write(sandbox.join("generation"), "original").unwrap();
     let path = source(
         &sandbox,
-        json!({"default_model": "cmd/true", "stages": [
+        json!({"default_model": "openai/true", "stages": [
             {"name": "outer", "type": "sequence", "body": [
                 {"name": "inner", "type": "sequence", "body": [
                     recorded_exec(&sandbox, "target", false)
@@ -351,7 +371,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     };
     let path = source(
         &sandbox,
-        json!({"default_model": "cmd/true", "stages": [
+        json!({"default_model": "openai/true", "stages": [
         {"name": "outer", "type": "sequence", "body": [
             recorded_exec(&sandbox, "before", false), middle,
             recorded_exec(&sandbox, "after", false)]},

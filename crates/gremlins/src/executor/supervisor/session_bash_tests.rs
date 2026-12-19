@@ -66,7 +66,7 @@ async fn session_background_lifecycle() {
         }
         let gremlin = super::super::create_chat_gremlin(
             &id,
-            &ModelURI::parse("cmd/true").unwrap(),
+            &ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
             &Default::default(),

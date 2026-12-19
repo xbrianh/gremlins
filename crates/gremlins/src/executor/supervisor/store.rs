@@ -66,7 +66,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let definition = json!({"default_model": "cmd/true", "stages": [
+        let definition = json!({"default_model": "openai/true", "stages": [
             {"name": "build/a", "type": "exec", "options": {"cmds": ["true"]}},
             {"name": "build/ab", "type": "exec", "options": {"cmds": ["true"]}},
             {"name": "review", "type": "agent", "prompt": ["Review."]}

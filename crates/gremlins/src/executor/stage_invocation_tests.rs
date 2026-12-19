@@ -29,7 +29,7 @@ use crate::{
     definition::{ExecutorStage, StageSpec},
     events::{CorrId, DispatchEvent, EventKind, EventKind::*},
     model_uri::ModelURI,
-    test_support::{assert_contains, position, within, Sandbox, Subscription},
+    test_support::{assert_contains, position, within, ClosureBackend, Sandbox, Subscription},
 };
 use gremlins_magic_bus::HIERARCHY_SEPARATOR;
 use serde_json::{json, to_value, Map, Value};
@@ -708,14 +708,21 @@ async fn chat_input_and_output_use_invocation_identity() {
 }
 #[tokio::test]
 async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() {
-    // A valid model URI whose command cannot be parsed fails during backend construction.
-    let mut fx = Fixture::new(sequence(OUTER, [agent("bad", "cmd/\"")]), false).await;
+    // An unconfigured provider fails during backend construction, before publishing a session.
+    let mut fx = Fixture::new(
+        sequence(
+            OUTER,
+            [agent("bad", "openai/stage-invocation-no-credentials")],
+        ),
+        false,
+    )
+    .await;
     let interactive = fx.pipeline_sessions();
     let before = interactive.target();
     assert_eq!(before.stage_run_id(), None);
     let (result, trace) = fx.dispatch().await;
     trace.nested("bad", "agent");
-    assert_contains(result.unwrap_err(), "failed to parse command");
+    assert_contains(result.unwrap_err(), "no API key for provider 'openai'");
     let after = interactive.target();
     assert_eq!(after.stage_run_id(), None);
     assert_eq!(after.nonce(), before.nonce());
@@ -723,8 +730,15 @@ async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() 
 }
 #[tokio::test]
 async fn missing_output_bail_closes_leaf_and_enclosing_sequence() {
+    let model = ModelURI::parse("openai/stage-invocation-missing-output").unwrap();
+    install_test_backend(
+        &model.to_string(),
+        Arc::new(ClosureBackend::new(model.model().to_owned(), |_| {
+            Ok(serde_json::from_value(json!({"exit_code": 0})).unwrap())
+        })),
+    );
     let writer = built!(Agent::new("writer")
-        .model(ModelURI::parse("cmd/sh -c 'cat >/dev/null'").unwrap())
+        .model(model)
         .output("out", output("artifact://out.md"))
         .prompt("write {out}"));
     let result = Fixture::nested(writer, "writer", "agent").await;
