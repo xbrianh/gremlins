@@ -196,7 +196,7 @@ impl Serialize for StrictString {
 }
 
 /// The `compaction` section of settings.yaml.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompactionSection {
     /// Headless (pipeline) soft trigger in tokens.
@@ -204,33 +204,143 @@ struct CompactionSection {
     threshold_tokens: Option<u64>,
 }
 
-/// Typed structure for settings.yaml deserialization.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// User settings contain both run settings and daemon settings.
+#[derive(Debug, Clone, Default)]
 struct ConfigFile {
-    #[serde(rename = "default-model")]
-    default_model: Option<StrictString>,
-    #[serde(rename = "tui-model")]
-    tui_model: Option<StrictString>,
-    #[serde(rename = "default-model-by-stage")]
-    default_model_by_stage: Option<IndexMap<String, StrictString>>,
-    #[serde(rename = "default-task-models")]
-    default_task_models: Option<IndexMap<String, StrictString>>,
-    #[serde(rename = "model-profiles")]
-    model_profiles: Option<IndexMap<String, ProfileFile>>,
-    paths: Option<PathsSection>,
-    #[serde(rename = "max-tool-output-bytes", default)]
-    max_tool_output_bytes: Option<u64>,
-    #[serde(default)]
-    compaction: Option<CompactionSection>,
-    #[serde(rename = "max-prompt-bytes", default)]
-    max_prompt_bytes: Option<u64>,
-    backoff: Option<BackoffSection>,
-    landscape: Option<LandscapeSection>,
+    project: ProjectConfigFile,
+    daemon: DaemonConfigFile,
+}
+
+// Declare each key once, while retaining direct serde deserialization for
+// user settings so diagnostics keep their field context and YAML locations.
+macro_rules! settings_schemas {
+    (
+        project {
+            $( $(#[$model_attr:meta])* $model:ident: $model_type:ty, )*
+            ;
+            $( $(#[$limit_attr:meta])* $limit:ident: $limit_type:ty, )*
+        }
+        daemon {
+            $( $(#[$daemon_attr:meta])* $daemon:ident: $daemon_type:ty, )*
+        }
+    ) => {
+        #[derive(Debug, Clone, Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ProjectConfigFile {
+            $( $(#[$model_attr])* $model: $model_type, )*
+            $( $(#[$limit_attr])* $limit: $limit_type, )*
+        }
+
+        #[derive(Debug, Clone, Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DaemonConfigFile {
+            $( $(#[$daemon_attr])* $daemon: $daemon_type, )*
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct UserConfigFile {
+            $( $(#[$model_attr])* $model: $model_type, )*
+            $( $(#[$daemon_attr])* $daemon: $daemon_type, )*
+            $( $(#[$limit_attr])* $limit: $limit_type, )*
+        }
+
+        impl<'de> Deserialize<'de> for ConfigFile {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let user = UserConfigFile::deserialize(deserializer)?;
+                Ok(Self {
+                    project: ProjectConfigFile {
+                        $( $model: user.$model, )*
+                        $( $limit: user.$limit, )*
+                    },
+                    daemon: DaemonConfigFile {
+                        $( $daemon: user.$daemon, )*
+                    },
+                })
+            }
+        }
+    };
+}
+
+settings_schemas! {
+    project {
+        #[serde(rename = "default-model")]
+        default_model: Option<StrictString>,
+        #[serde(rename = "tui-model")]
+        tui_model: Option<StrictString>,
+        #[serde(rename = "default-model-by-stage")]
+        default_model_by_stage: Option<IndexMap<String, StrictString>>,
+        #[serde(rename = "default-task-models")]
+        default_task_models: Option<IndexMap<String, StrictString>>,
+        #[serde(rename = "model-profiles")]
+        model_profiles: Option<IndexMap<String, ProfileFile>>,
+        ;
+        #[serde(rename = "max-tool-output-bytes", default)]
+        max_tool_output_bytes: Option<u64>,
+        #[serde(default)]
+        compaction: Option<CompactionSection>,
+        #[serde(rename = "max-prompt-bytes", default)]
+        max_prompt_bytes: Option<u64>,
+        backoff: Option<BackoffSection>,
+        landscape: Option<LandscapeSection>,
+    }
+    daemon {
+        paths: Option<PathsSection>,
+    }
+}
+
+fn merge_settings_map<T>(
+    base: &mut Option<IndexMap<String, T>>,
+    project: Option<IndexMap<String, T>>,
+) {
+    if let Some(project) = project {
+        base.get_or_insert_with(IndexMap::new).extend(project);
+    }
+}
+
+impl ProjectConfigFile {
+    fn merge_project(&mut self, project: ProjectConfigFile) {
+        self.default_model = project
+            .default_model
+            .filter(|s| !s.0.is_empty())
+            .or(self.default_model.take());
+        self.tui_model = project
+            .tui_model
+            .filter(|s| !s.0.is_empty())
+            .or(self.tui_model.take());
+        self.max_tool_output_bytes = project.max_tool_output_bytes.or(self.max_tool_output_bytes);
+        self.max_prompt_bytes = project.max_prompt_bytes.or(self.max_prompt_bytes);
+        merge_settings_map(
+            &mut self.default_model_by_stage,
+            project.default_model_by_stage,
+        );
+        merge_settings_map(&mut self.default_task_models, project.default_task_models);
+        // Profiles are replaced as complete entries, never inherited field by field.
+        merge_settings_map(&mut self.model_profiles, project.model_profiles);
+        if let Some(mut section) = project.backoff {
+            if let Some(base) = self.backoff.take() {
+                section.turn_retry = section.turn_retry.or(base.turn_retry);
+                section.timeout_retry = section.timeout_retry.or(base.timeout_retry);
+            }
+            self.backoff = Some(section);
+        }
+        if let Some(mut section) = project.compaction {
+            if let Some(base) = self.compaction.take() {
+                section.threshold_tokens = section.threshold_tokens.or(base.threshold_tokens);
+            }
+            self.compaction = Some(section);
+        }
+        if let Some(mut section) = project.landscape {
+            if let Some(base) = self.landscape.take() {
+                section.max_tool_tokens = section.max_tool_tokens.or(base.max_tool_tokens);
+            }
+            self.landscape = Some(section);
+        }
+    }
 }
 
 /// The `backoff` section of settings.yaml.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackoffSection {
     #[serde(rename = "turn-retry", default)]
@@ -246,7 +356,7 @@ struct BackoffSection {
 /// ignored) here so an existing settings file degrades instead of failing the
 /// whole config parse — `deny_unknown_fields` still rejects genuinely
 /// misspelled keys.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LandscapeSection {
     /// Preferred key: `max-tool-tokens` under `landscape:`.
@@ -272,7 +382,7 @@ struct LandscapeSection {
 }
 
 /// A single `model-profiles` entry as it appears in `settings.yaml`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileFile {
     model: Option<StrictString>,
@@ -324,40 +434,50 @@ impl Config {
     /// Returns `Config::default()` if the file doesn't exist.
     pub fn load() -> Result<Self, ConfigError> {
         let path = resolve_user_config_root(None).join("settings.yaml");
-        let cfg_file = match parse_yaml_config(&path) {
-            Ok(v) => v,
-            Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                let max_tool_output_bytes = std::env::var("GREMLINS_MAX_TOOL_OUTPUT_BYTES")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES);
-                let compaction_threshold_tokens =
-                    std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS);
-                let max_prompt_bytes = std::env::var("GREMLINS_MAX_PROMPT_BYTES")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(DEFAULT_MAX_PROMPT_BYTES);
-                let max_landscape_tool_tokens = std::env::var("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS")
-                    .ok()
-                    .and_then(|v| v.parse().ok());
-                return Ok(Config {
-                    default_model: env_default_model(),
-                    limits: RunLimits {
-                        max_tool_output_bytes,
-                        compaction_threshold_tokens,
-                        max_prompt_bytes,
-                        max_landscape_tool_tokens,
-                        ..RunLimits::default()
-                    },
-                    ..Config::default()
-                });
-            }
-            Err(e) => return Err(e),
-        };
+        Self::from_file(Self::load_user_file(&path)?)
+    }
 
+    fn load_user_file(path: &Path) -> Result<ConfigFile, ConfigError> {
+        match parse_yaml_config(path) {
+            Ok(file) => Ok(file),
+            Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(ConfigFile::default())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Load user settings and then the selected overlay's `settings.yaml`.
+    /// Project settings cannot redirect paths. Missing project settings are optional.
+    pub fn load_for_overlay(overlay: &Path) -> Result<Self, ConfigError> {
+        let user_path = resolve_user_config_root(None).join("settings.yaml");
+        let mut file = Self::load_user_file(&user_path)?;
+        let user = Self::from_file(file.clone())?;
+        let project_path = overlay.join("settings.yaml");
+        let content = match std::fs::read_to_string(&project_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(user),
+            Err(error) => return Err(ConfigError::Io(error).at_path(&project_path)),
+        };
+        let value: serde_yaml::Value = serde_yaml::from_str(&content)
+            .map_err(|error| ConfigError::Yaml(error).at_path(&project_path))?;
+        if value
+            .as_mapping()
+            .is_some_and(|map| map.contains_key("paths"))
+        {
+            return Err(ConfigError::ProjectDaemonKey {
+                path: project_path,
+                user_path,
+            });
+        }
+        let project: ProjectConfigFile = serde_yaml::from_value(value)
+            .map_err(|error| ConfigError::Yaml(error).at_path(&project_path))?;
+        file.project.merge_project(project);
+        Self::from_file(file).map_err(|error| error.at_path(&project_path))
+    }
+
+    fn from_file(file: ConfigFile) -> Result<Self, ConfigError> {
+        let cfg_file = file.project;
         let default_model = cfg_file
             .default_model
             .map(|s| s.0)
@@ -464,7 +584,11 @@ impl Config {
             }
         };
 
-        let path_overrides = cfg_file.paths.map(PathOverrides::from).unwrap_or_default();
+        let path_overrides = file
+            .daemon
+            .paths
+            .map(PathOverrides::from)
+            .unwrap_or_default();
 
         let backoff = match cfg_file.backoff {
             Some(section) => BackoffConfig::from_section(section)?,
@@ -697,6 +821,23 @@ pub enum ConfigError {
     TaskModels(String),
     #[error("backoff error: {0}")]
     Backoff(String),
+    #[error("{}: `paths` configures the daemon and can't be set per project. Set it in {}.", path.display(), user_path.display())]
+    ProjectDaemonKey { path: PathBuf, user_path: PathBuf },
+    #[error("{}: {source}", path.display())]
+    Path {
+        path: PathBuf,
+        #[source]
+        source: Box<ConfigError>,
+    },
+}
+
+impl ConfigError {
+    fn at_path(self, path: &Path) -> Self {
+        Self::Path {
+            path: path.to_path_buf(),
+            source: Box::new(self),
+        }
+    }
 }
 
 fn parse_yaml_config(path: &Path) -> Result<ConfigFile, ConfigError> {
@@ -1296,6 +1437,142 @@ mod tests {
     // -----------------------------------------------------------------------
     // Config parsing tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_load_for_overlay_merges_settings() {
+        let _sandbox = Sandbox::with_config(Some(
+            r#"default-model: profile/shared
+tui-model: user:tui
+paths:
+  overlay-dir: custom-overlay
+compaction:
+  threshold-tokens: 111
+landscape:
+  max-tool-tokens: 222
+model-profiles:
+  shared:
+    model: user:model
+    task-models:
+      Scout: user:scout
+  retained:
+    model: user:retained
+default-model-by-stage:
+  retained: user:stage
+  selected: profile/shared
+default-task-models:
+  Scout: user:scout
+  Implement: user:implement
+max-prompt-bytes: 1234
+backoff:
+  turn-retry: [1, 2]
+  timeout-retry: [3]
+"#,
+        ));
+        let overlay = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Config::load_for_overlay(overlay.path())
+                .unwrap()
+                .limits
+                .max_prompt_bytes,
+            1234
+        );
+        fs::write(
+            overlay.path().join("settings.yaml"),
+            r#"default-model: ""
+tui-model: ""
+compaction:
+  threshold-tokens: 333
+landscape:
+  max-tool-tokens: 444
+model-profiles:
+  shared:
+    model: project:model
+default-model-by-stage:
+  new: profile/retained
+  retained: project:stage
+default-task-models:
+  Implement: project:implement
+max-tool-output-bytes: 5678
+backoff:
+  timeout-retry: [4, 5]
+"#,
+        )
+        .unwrap();
+        let config = Config::load_for_overlay(overlay.path()).unwrap();
+        assert_eq!(config.default_model(), Some("profile/shared"));
+        assert_eq!(config.tui_model(), Some("user:tui"));
+        assert_eq!(config.model_profiles["shared"].model, "project:model");
+        assert!(config.model_profiles["shared"].task_models.is_none());
+        assert!(config.model_profiles.contains_key("retained"));
+        assert_eq!(config.exact_stage_models["selected"], "project:model");
+        assert_eq!(config.exact_stage_models["retained"], "project:stage");
+        assert_eq!(config.exact_stage_models["new"], "user:retained");
+        assert_eq!(
+            config.path_overrides().overlay_dir.as_deref(),
+            Some(Path::new("custom-overlay"))
+        );
+        assert_eq!(config.limits.compaction_threshold_tokens, 333);
+        assert_eq!(config.limits.max_landscape_tool_tokens, Some(444));
+        std::env::set_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "555");
+        assert_eq!(
+            Config::load_for_overlay(overlay.path())
+                .unwrap()
+                .limits
+                .compaction_threshold_tokens,
+            555
+        );
+        let tasks = config.default_task_models.unwrap();
+        assert_eq!(tasks["Scout"], "user:scout");
+        assert_eq!(tasks["Implement"], "project:implement");
+        assert_eq!(config.limits.max_prompt_bytes, 1234);
+        assert_eq!(config.limits.max_tool_output_bytes, 5678);
+        assert_eq!(config.limits.turn_retry_backoff, [1.0, 2.0]);
+        assert_eq!(config.limits.timeout_retry_backoff, [4.0, 5.0]);
+
+        std::env::set_var("GREMLINS_MAX_PROMPT_BYTES", "9876");
+        fs::write(
+            overlay.path().join("settings.yaml"),
+            "default-model: project:model\ntui-model: project:tui\nmax-prompt-bytes: 4321\n",
+        )
+        .unwrap();
+        let config = Config::load_for_overlay(overlay.path()).unwrap();
+        assert_eq!(config.default_model(), Some("project:model"));
+        assert_eq!(config.tui_model(), Some("project:tui"));
+        assert_eq!(config.limits.max_prompt_bytes, 4321);
+    }
+
+    #[test]
+    fn test_load_for_overlay_rejects_invalid_settings_with_path() {
+        let _sandbox = Sandbox::with_config(Some("default-model: user:model"));
+        let overlay = tempfile::tempdir().unwrap();
+        let path = overlay.path().join("settings.yaml");
+        for content in [
+            "paths: null",
+            "paths: {}",
+            "paths: invalid",
+            "unknown-key: true",
+            "default-model: [",
+            "backoff: {turn-retry: []}",
+        ] {
+            fs::write(&path, content).unwrap();
+            let error = Config::load_for_overlay(overlay.path())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(&format!("{}: ", path.display())),
+                "{error}"
+            );
+            if content.starts_with("paths:") {
+                assert_eq!(
+                    error,
+                    format!(
+                    "{}: `paths` configures the daemon and can't be set per project. Set it in {}.",
+                    path.display(), resolve_user_config_root(None).join("settings.yaml").display()
+                )
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_config_denies_unknown_top_level_key() {

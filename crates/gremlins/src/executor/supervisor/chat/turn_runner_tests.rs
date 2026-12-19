@@ -131,14 +131,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::clients::agent::scripted::{
-    named_mock, reply_turn, request_tool_results, scripted_turn, task_call, ScriptedModel,
+    named_mock, reply_turn, request_tool_results, scripted_turn, task_call, ScriptedBackend,
+    ScriptedModel,
 };
 use crate::clients::backend::{Backend, RunParams};
 use crate::clients::error::ClientError;
 use crate::clients::interactive::InteractiveSession;
 use crate::clients::protocol::CompletedRun;
-
-struct ChatScriptBackend(ScriptedModel);
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
@@ -522,7 +521,7 @@ impl Backend for NoticeBackend {
                 reason: "discard notice turn".into(),
             });
         }
-        ChatScriptBackend(self.script.clone())
+        ScriptedBackend(self.script.clone())
             .run(params, interactive)
             .await
     }
@@ -533,43 +532,6 @@ impl Backend for NoticeBackend {
 
     fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
         Some(Default::default())
-    }
-}
-
-#[async_trait::async_trait]
-impl Backend for ChatScriptBackend {
-    async fn run(
-        &self,
-        params: RunParams,
-        interactive: InteractiveSession,
-    ) -> Result<CompletedRun, ClientError> {
-        use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, RunContext};
-        let prompt = params.prompt.clone();
-        let cancel = params.cancel_token.clone().unwrap();
-        run_agent_loop(
-            self.0.clone().erase(),
-            &prompt,
-            RunContext::from_params(params),
-            cancel,
-            loop_opts(None),
-            interactive,
-        )
-        .await
-    }
-
-    fn model(&self) -> &str {
-        "chat-script"
-    }
-
-    fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
-        Some(Default::default())
-    }
-
-    fn build_model(
-        &self,
-        _: &str,
-    ) -> Option<rig_core::driver::DynModel<rig_core::operation::Completion>> {
-        Some(self.0.clone().erase())
     }
 }
 
@@ -612,7 +574,7 @@ async fn chat_profile_scout_model_is_used_and_reset_on_reused_and_resumed_turns(
     for (spec, script) in [(&parent_spec, &parent), (&scout_spec, &scout)] {
         install_test_backend(
             &crate::model_uri::ModelURI::parse(spec).unwrap().to_string(),
-            Arc::new(ChatScriptBackend(script.clone())),
+            Arc::new(ScriptedBackend(script.clone())),
         );
     }
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -725,7 +687,7 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
         &crate::model_uri::ModelURI::parse(&spec)
             .unwrap()
             .to_string(),
-        Arc::new(ChatScriptBackend(script.clone())),
+        Arc::new(ScriptedBackend(script.clone())),
     );
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
@@ -775,6 +737,75 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     assert!(
         large.contains(&payload),
         "next turn must use the reloaded cap"
+    );
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn chat_turn_uses_request_projects_tui_model() {
+    use crate::executor::supervisor::{
+        chat::handle_chat, rpc::ReplyWriter, run_registry::RunRegistry,
+        session_task::spawn_session_task,
+    };
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = crate::executor::state::token_hex(8);
+    let spec = format!("openai/project-chat-{suffix}");
+    let sandbox = crate::test_support::Sandbox::with_config(Some("tui-model: openai/user-chat\n"));
+    let project = sandbox.join("request-project");
+    std::fs::create_dir_all(project.join(".gremlins")).unwrap();
+    std::fs::write(
+        project.join(".gremlins/settings.yaml"),
+        format!("tui-model: {spec}\n"),
+    )
+    .unwrap();
+    let script = named_mock("project-chat", [reply_turn("project reply", "done")]);
+    crate::clients::client::install_test_backend(
+        &crate::model_uri::ModelURI::parse(&spec)
+            .unwrap()
+            .to_string(),
+        Arc::new(ScriptedBackend(script.clone())),
+    );
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    handle_chat(
+        &json!({"text": "Hello", "turn": "project", "project_root": project}),
+        &writer,
+        &registry,
+        &session,
+    )
+    .await;
+    let reply: serde_json::Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["type"], "ok", "{reply}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while script.requests().is_empty() || !session.is_idle_for_chat().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("project chat turn did not finish");
+    assert_eq!(script.requests().len(), 1);
+    assert_eq!(
+        session.get_chat_model().await.as_deref(),
+        Some(
+            crate::model_uri::ModelURI::parse(&spec)
+                .unwrap()
+                .to_string()
+                .as_str()
+        )
     );
     session.teardown(true).await;
 }

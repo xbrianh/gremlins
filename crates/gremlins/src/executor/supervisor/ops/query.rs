@@ -292,8 +292,8 @@ pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>
 
     let _guard = registry.acquire_id_lock(id).await;
 
-    let cfg = match config::init_global() {
-        Ok(cfg) => cfg,
+    match config::init_global() {
+        Ok(_) => {}
         Err(e) => return error_response(&format!("config init: {e}")),
     };
 
@@ -318,6 +318,12 @@ pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>
             ))
         }
     };
+
+    let cfg =
+        match config::Config::load_for_overlay(&StaticDefinition::overlay_for(&definition_path)) {
+            Ok(cfg) => cfg,
+            Err(error) => return error_response(&error.to_string()),
+        };
 
     let definition = match StaticDefinition::from_source_file(
         &definition_path,

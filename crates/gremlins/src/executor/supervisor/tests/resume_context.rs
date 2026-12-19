@@ -2,6 +2,8 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::{spawn_test_actor, TestRegistry};
+use crate::clients::agent::scripted::{named_mock, reply_turn, ScriptedBackend};
+use crate::clients::client::install_test_backend;
 use crate::definition::ExecutorStage;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state;
@@ -10,6 +12,7 @@ use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) fn read_json(path: impl AsRef<Path>) -> Value {
@@ -76,6 +79,71 @@ pub(super) fn stopped(dir: &Path) {
     let mut data = read_json(dir.join("state.json"));
     data["status"] = json!("stopped");
     state::write_state(dir, data.as_object().unwrap()).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn project_settings_are_isolated_and_reloaded_before_resume() {
+    let sandbox = Sandbox::with_config(Some("default-model: cmd/true\n"));
+    let suffix = state::token_hex(8);
+    let specs: Vec<_> = ["first", "second", "updated"]
+        .into_iter()
+        .map(|name| format!("openai/project-{name}-{suffix}"))
+        .collect();
+    let scripts: Vec<_> = specs
+        .iter()
+        .map(|spec| {
+            let script = named_mock(spec, [reply_turn("ok", "done")]);
+            install_test_backend(
+                &crate::model_uri::ModelURI::parse(spec).unwrap().to_string(),
+                Arc::new(ScriptedBackend(script.clone())),
+            );
+            script
+        })
+        .collect();
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let mut runs = Vec::new();
+    for (name, spec) in ["first", "second"].into_iter().zip(&specs) {
+        let overlay = sandbox.join(format!("{name}/.gremlins"));
+        fs::create_dir_all(&overlay).unwrap();
+        fs::write(
+            overlay.join("settings.yaml"),
+            format!("default-model-by-stage:\n  run: {spec}\n"),
+        )
+        .unwrap();
+        let path = overlay.join("project.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"stages": [
+                {"name": "run", "type": "agent", "prompt": ["Say ok"]}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let id = launch(&registry, &path, None).await;
+        let user_config = crate::config::global_config().unwrap();
+        assert_eq!(user_config.default_model(), Some("cmd/true"));
+        assert!(!user_config.default_model_by_stage().0.contains_key("run"));
+        let dir = Gremlin::from(&id).unwrap().state.state_dir();
+        runs.push((id, dir, overlay));
+    }
+    assert_eq!(scripts[0].requests().len(), 1);
+    assert_eq!(scripts[1].requests().len(), 1);
+    let (id, dir, overlay) = &runs[0];
+    fs::write(
+        overlay.join("settings.yaml"),
+        format!("default-model-by-stage:\n  run: {}\n", specs[2]),
+    )
+    .unwrap();
+    let response = handle_resume(&json!({"id": id, "stage": "run"}), &registry).await;
+    assert_eq!(response["type"], "ok", "{response}");
+    drained(&registry, id).await;
+    assert_eq!(scripts[2].requests().len(), 1);
+    fs::write(overlay.join("settings.yaml"), "paths: {}\n").unwrap();
+    let before = fs::read(dir.join("state.json")).unwrap();
+    let response = handle_resume(&json!({"id": id, "stage": "run"}), &registry).await;
+    assert_eq!(response["type"], "error", "{response}");
+    assert_eq!(fs::read(dir.join("state.json")).unwrap(), before);
 }
 
 fn bytes(dir: &Path) -> (Vec<u8>, Vec<u8>) {

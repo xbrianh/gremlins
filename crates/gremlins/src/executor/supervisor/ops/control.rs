@@ -120,8 +120,8 @@ async fn handle_launch_inner(
         Err(e) => return error_response(&e),
     };
 
-    let cfg = match config::init_global() {
-        Ok(cfg) => cfg,
+    match config::init_global() {
+        Ok(_) => {}
         Err(e) => return error_response(&format!("config init: {e}")),
     };
 
@@ -135,6 +135,12 @@ async fn handle_launch_inner(
         match crate::core::discovery::resolve_definition_path(definition, project_root.clone()) {
             Ok(p) => p,
             Err(e) => return error_response(&format!("definition not found: {e}")),
+        };
+
+    let cfg =
+        match config::Config::load_for_overlay(&StaticDefinition::overlay_for(&definition_path)) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(e) => return error_response(&e.to_string()),
         };
 
     let model_override = request
@@ -613,8 +619,8 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         return error_response(&format!("gremlin {id} is already running"));
     }
 
-    let cfg = match config::init_global() {
-        Ok(cfg) => cfg,
+    match config::init_global() {
+        Ok(_) => {}
         Err(error) => return error_response(&format!("failed to load config: {error}")),
     };
 
@@ -628,6 +634,20 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
             "gremlin {id} is a chat gremlin and cannot be resumed"
         ));
     }
+
+    let definition_path = match gremlin.definition_path.as_ref() {
+        Some(path) => path,
+        None => {
+            return error_response(&format!(
+                "gremlin {id}: no definition path recorded in state"
+            ))
+        }
+    };
+    let cfg =
+        match config::Config::load_for_overlay(&StaticDefinition::overlay_for(definition_path)) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(error) => return error_response(&error.to_string()),
+        };
 
     match gremlin.state.store_ref().recover_resume() {
         Ok(true) => {

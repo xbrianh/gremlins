@@ -108,6 +108,9 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
     };
     match op {
         "launch" => Ok(SessionRequest::Launch {
+            project_root: gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
             definition: payload["definition"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -137,10 +140,17 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
         "stop" => Ok(SessionRequest::Stop { id: id()? }),
         "resume" => Ok(SessionRequest::Resume { id: id()? }),
         "compact" => Ok(SessionRequest::Compact),
-        "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel),
+        "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel {
+            project_root: gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
+        }),
         "model" => Ok(match payload["model"].as_str() {
             Some(model) => SessionRequest::SetModel {
                 model: model.to_owned(),
+                project_root: gremlins::config::project_root()
+                    .to_string_lossy()
+                    .into_owned(),
             },
             None => SessionRequest::Model,
         }),
@@ -3667,7 +3677,7 @@ mod tests {
         ));
         assert!(
             matches!(typed_socket_operation("model", &json!({"model":"test"})),
-            Ok(SessionRequest::SetModel { model }) if model == "test")
+            Ok(SessionRequest::SetModel { model, project_root }) if model == "test" && project_root == gremlins::config::project_root().to_string_lossy())
         );
         assert!(
             matches!(typed_socket_operation("stop", &json!({"id":"run"})),
@@ -3683,7 +3693,7 @@ mod tests {
         ));
         assert!(matches!(
             typed_socket_operation("model", &json!({"clear":true})),
-            Ok(SessionRequest::ClearModel)
+            Ok(SessionRequest::ClearModel { project_root }) if project_root == gremlins::config::project_root().to_string_lossy()
         ));
         assert!(
             matches!(typed_socket_operation("rm", &json!({"id":"run", "purge":true})),
@@ -3701,6 +3711,12 @@ mod tests {
         assert!(matches!(
             typed_socket_operation("config", &json!({})),
             Ok(SessionRequest::Config)
+        ));
+        assert!(matches!(
+            typed_socket_operation("launch", &json!({"definition":"demo", "args":[]})),
+            Ok(SessionRequest::Launch { project_root, definition, args })
+                if project_root == gremlins::config::project_root().to_string_lossy()
+                    && definition == "demo" && args.is_empty()
         ));
         assert!(typed_socket_operation("launch", &json!({"id":"run"})).is_err());
         assert!(typed_socket_operation("stop", &json!({})).is_err());

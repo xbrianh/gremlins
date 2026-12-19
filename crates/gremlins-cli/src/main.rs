@@ -1721,12 +1721,16 @@ async fn prepare_launch(
     parse_stage_inputs(&raw_args).map_err(InvalidInvocation)?;
 
     // Bootstrap the global config so path resolvers work.
-    let settings = config::init_global().map_err(|e| Operational(e.to_string()))?;
+    config::init_global().map_err(|e| Operational(e.to_string()))?;
 
     // Resolve the definition to a definition path.
     let project_root = config::project_root();
     let definition_path = discovery::resolve_definition_path(definition, project_root.clone())
         .map_err(|e| InvalidInvocation(format!("definition not found: {e}")))?;
+
+    let settings =
+        config::Config::load_for_overlay(&StaticDefinition::overlay_for(&definition_path))
+            .map_err(|e| Operational(e.to_string()))?;
 
     // Load the definition just enough to validate --key args against
     // bootstrap.source.

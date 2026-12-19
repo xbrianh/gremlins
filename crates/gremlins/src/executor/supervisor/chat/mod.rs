@@ -183,8 +183,8 @@ pub(crate) async fn handle_chat(
     }
 
     // 1. Init config
-    let cfg = match config::init_global() {
-        Ok(cfg) => cfg,
+    match config::init_global() {
+        Ok(_) => {}
         Err(e) => {
             let resp = error_response(&format!("config init: {e}"));
             let _ = writer.write_json_line(&resp).await;
@@ -193,6 +193,15 @@ pub(crate) async fn handle_chat(
     };
 
     let project_root = project_root.unwrap_or_else(config::project_root);
+    let cfg = match config::Config::load_for_overlay(&config::project_overlay_dir(&project_root)) {
+        Ok(cfg) => Arc::new(cfg),
+        Err(error) => {
+            let _ = writer
+                .write_json_line(&error_response(&error.to_string()))
+                .await;
+            return;
+        }
+    };
 
     // 2. Resolve the chat model through the TUI model resolver:
     //    tui.json -> tui-model -> default-model. The resolver returns a

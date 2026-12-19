@@ -43,6 +43,11 @@ const MISSING_DEFAULT_MODEL: &str = "gremlin definition is missing a default mod
 // ---------------------------------------------------------------------------
 
 impl StaticDefinition {
+    /// The project overlay that owns this definition, including configured overlay paths.
+    pub fn overlay_for(path: &Path) -> PathBuf {
+        overlay_for(path)
+    }
+
     /// Load an authored Markdown `<name>.gremlin.md` definition or an expanded JSON bundle.
     /// Both formats use the same builders and settings-based model resolution.
     pub fn from_source_file(

@@ -4,7 +4,7 @@ use crate::executor::state::contracts::StateStore;
 use crate::executor::supervisor::{handle_resume, run_registry::RunRegistry};
 use serde_json::json;
 
-fn initialize_resume_definition(store: &dyn StateStore) {
+fn initialize_resume_definition(store: &dyn StateStore, source: &std::path::Path) {
     let bytes = serde_json::to_vec(&json!({
         "default_model": "cmd/true",
         "stages": [{"name": "work", "type": "agent", "prompt": ["Do not dispatch."]}]
@@ -15,6 +15,7 @@ fn initialize_resume_definition(store: &dyn StateStore) {
         crate::definition::r#static::StaticDefinition::deserialize_owned(&bytes).unwrap();
     let stage = definition.convert_stage(definition.stages()[0].clone());
     let mut initial = store.state_tree();
+    initial.insert("definition_path".into(), json!(source));
     initial.insert(
         "cursor".into(),
         crate::executor::state::progress::cursor_frame(&stage),
@@ -22,7 +23,7 @@ fn initialize_resume_definition(store: &dyn StateStore) {
     store.write_state(&initial).unwrap();
 }
 
-fn registered_memory() -> (String, MemoryStore, Registration) {
+fn registered_memory(source: &std::path::Path) -> (String, MemoryStore, Registration) {
     let id = format!("gr-boundary-{}", secure_token_hex(8).unwrap());
     let memory = MemoryStore::default();
     memory
@@ -46,7 +47,7 @@ fn registered_memory() -> (String, MemoryStore, Registration) {
     });
     let registration = Registration(id.clone());
     let state = StateData::open(&id).unwrap();
-    initialize_resume_definition(state.store_ref());
+    initialize_resume_definition(state.store_ref(), source);
     memory
         .publish_blob_if_absent("finished", b"original")
         .unwrap();
@@ -64,13 +65,14 @@ impl Drop for ResetFailure {
 // thread executing handle_resume. No provider or worker should be reached.
 #[test]
 fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch() {
-    crate::test_support::with_sandbox(None, |_| {
+    crate::test_support::with_sandbox(None, |sandbox| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let (id, memory, _registration) = registered_memory();
+                let (id, memory, _registration) =
+                    registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
                 let state = StateData::open(&id).unwrap();
                 assert!(
                     !state.state_dir().exists(),
@@ -127,7 +129,7 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
 
 #[test]
 fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
-    crate::test_support::with_sandbox(None, |_| {
+    crate::test_support::with_sandbox(None, |sandbox| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -138,7 +140,8 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     Some(json!({"name": "unknown", "type": "agent", "done": false})),
                     Some(json!({"name": "work", "type": "exec", "done": false})),
                 ] {
-                    let (id, memory, _registration) = registered_memory();
+                    let (id, memory, _registration) =
+                        registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
                     {
                         let mut state = memory.state_tree();
                         match cursor {
@@ -182,7 +185,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
 
 #[test]
 fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
-    crate::test_support::with_sandbox(None, |_| {
+    crate::test_support::with_sandbox(None, |sandbox| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -200,7 +203,10 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     let store =
                         FileSystemStateStore::create(&id, initial.as_object().unwrap(), false)
                             .unwrap();
-                    initialize_resume_definition(&store);
+                    initialize_resume_definition(
+                        &store,
+                        &sandbox.join("project/.gremlins/boundary.gremlin.md"),
+                    );
                     std::fs::write(store.root_dir().join("finished"), b"original").unwrap();
                     let original = store.state_tree();
                     let (shutdown, _receiver) = tokio::sync::watch::channel(false);
@@ -249,7 +255,9 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
 
 #[test]
 fn memory_readers_resolve_committed_revisions_during_publication() {
-    let (id, memory, _registration) = registered_memory();
+    let sandbox = tempfile::tempdir().unwrap();
+    let (id, memory, _registration) =
+        registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
     let state = StateData::open(&id).unwrap();
     let original = state.state_tree();
     let predecessor = original["definition_revision"].as_str().unwrap().to_owned();
@@ -304,7 +312,9 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
 
 #[test]
 fn memory_competition_and_failed_successor_retain_predecessors() {
-    let (id, memory, _registration) = registered_memory();
+    let sandbox = tempfile::tempdir().unwrap();
+    let (id, memory, _registration) =
+        registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
     let state = StateData::open(&id).unwrap();
     let initial = state.state_tree();
     let initial_revision = initial["definition_revision"].as_str().unwrap().to_owned();
