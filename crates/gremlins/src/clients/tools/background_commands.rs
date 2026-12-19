@@ -10,6 +10,7 @@ struct Finished {
     incomplete: Option<String>,
 }
 struct Entry {
+    output_cap: u64,
     control: Option<Arc<Control>>,
     task: Option<Shared<BoxFuture<'static, Result<(), String>>>>,
     text: String,
@@ -127,7 +128,7 @@ impl BackgroundCommands {
     }
 
     pub(crate) async fn output(&self, prefix: &str) -> Result<String, String> {
-        let (id, streams, prefix) = {
+        let (id, streams, prefix, cap) = {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let id = resolve(&entries, prefix)?;
             let entry = &entries[&id];
@@ -139,10 +140,10 @@ impl BackgroundCommands {
             {
                 header.push_str(&format!("[output incomplete: {reason}]\n"));
             }
-            (id, entry.streams.clone(), header)
+            (id, entry.streams.clone(), header, entry.output_cap)
         };
         Ok(super::util::blocking_string(move || {
-            super::command_output::stored_result(&streams, &id, &prefix, None)
+            super::command_output::stored_result(&streams, &id, &prefix, None, cap)
         })
         .await)
     }
@@ -169,10 +170,11 @@ impl BackgroundCommands {
         Ok(format!("background command {id}: {}", state(&entries[&id])))
     }
 
-    pub(super) fn start(&self, command: RunningCommand) {
+    pub(super) fn start(&self, command: RunningCommand, output_cap: u64) {
         command.control().detach();
         let id = command.stream_id().to_owned();
         let entry = Entry {
+            output_cap,
             text: command.command().to_owned(),
             pgid: command.pgid(),
             started: command.started(),

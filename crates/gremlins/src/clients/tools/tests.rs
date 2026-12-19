@@ -82,6 +82,7 @@ fn tmp() -> PathBuf {
 
 fn ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
+        limits: crate::config::RunLimits::default(),
         route: EventRoute::new(
             CorrId::new().with_run("tools-test"),
             EventContext::default(),
@@ -521,7 +522,6 @@ async fn bash_interleaved_stdout_stderr_preserves_observed_order() {
 #[tokio::test]
 async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
     let _env = EnvGuard::lock();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "1024");
     let worktree = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let stores: [Arc<dyn StateStore>; 2] = [
@@ -536,6 +536,7 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
     std::fs::write(worktree.path().join("payload.txt"), &body).unwrap();
     for (index, store) in stores.into_iter().enumerate() {
         let mut c = ctx(worktree.path());
+        c.limits.max_tool_output_bytes = 1024;
         c.command_streams = Some(CommandStreams::new(store.clone()));
         let result = invoke(
             "overcap-tool-id",
@@ -601,7 +602,8 @@ async fn bash_timeout_result_honors_output_cap() {
     let _env = EnvGuard::lock();
     let dir = tmp();
     let c = ctx(&dir);
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "256");
+    let mut c = c;
+    c.limits.max_tool_output_bytes = 256;
     let body = format!(
         "HEAD sentinel\n{}TAIL sentinel\n",
         "filler output\n".repeat(100)
@@ -610,7 +612,6 @@ async fn bash_timeout_result_honors_output_cap() {
     let args =
         serde_json::json!({"command": "cat payload.txt; sleep 10", "timeout": 1}).to_string();
     let out = bash_invoke(&c, &args, "tool-test-id").await.0;
-    std::env::remove_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES");
     assert!(out.len() <= 256, "{out:?}");
     assert!(out.starts_with("[timeout]\n"), "{out}");
     assert!(out.contains(&format!("{} bytes", body.len())), "{out}");
@@ -3083,7 +3084,8 @@ async fn invoke_caps_oversized_read_result() {
     let big = "x".repeat(500);
     std::fs::write(dir.join("big.txt"), &big).unwrap();
     let args = serde_json::json!({"file_path": "big.txt"}).to_string();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "200");
+    let mut c = c;
+    c.limits.max_tool_output_bytes = 200;
     let result = invoke("tool-test-id", "Read", &c, &args).await;
     assert!(
         result.contains("[...truncated at 200 bytes — line too long for offset hint...]"),
@@ -3103,7 +3105,8 @@ async fn invoke_zero_cap_disables_limit() {
     let args =
         serde_json::json!({"command": "i=0; while [ $i -lt 200 ]; do printf x; i=$((i+1)); done"})
             .to_string();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "0");
+    let mut c = c;
+    c.limits.max_tool_output_bytes = 0;
     let result = invoke("tool-test-id", "Bash", &c, &args).await;
     assert!(
         result.contains('x'),
@@ -3125,7 +3128,8 @@ async fn invoke_truncation_respects_byte_boundary_with_multibyte_utf8() {
     // Must not split a multi-byte char mid-codepoint.
     let content = "§".repeat(200);
     std::fs::write(dir.join("utf8.txt"), &content).unwrap();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "100");
+    let mut c = c;
+    c.limits.max_tool_output_bytes = 100;
     let args = serde_json::json!({"file_path": "utf8.txt"}).to_string();
     let result = invoke("tool-test-id", "Read", &c, &args).await;
     assert!(
@@ -3156,7 +3160,8 @@ async fn invoke_cap_smaller_than_marker_stays_within_limit() {
     std::fs::write(dir.join("big.txt"), &big).unwrap();
     let args = serde_json::json!({"file_path": "big.txt"}).to_string();
     // Cap is 5 bytes — every marker is longer than that.
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
+    let mut c = c;
+    c.limits.max_tool_output_bytes = 5;
     let result = invoke("tool-test-id", "Read", &c, &args).await;
     assert!(
         (result.len() as u64) <= 5,
@@ -3175,7 +3180,8 @@ async fn invoke_does_not_cap_done() {
     let c = ctx(&dir);
     let long_summary = "x".repeat(500);
     let args = serde_json::json!({"summary": &long_summary}).to_string();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "10");
+    let mut c = c;
+    c.limits.max_tool_output_bytes = 10;
     let result = invoke("tool-test-id", "Done", &c, &args).await;
     assert!(
         result.starts_with("Done. "),
@@ -3199,7 +3205,8 @@ async fn invoke_does_not_cap_task() {
         ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "go"}).to_string();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "10");
+    let mut c = c;
+    c.limits.max_tool_output_bytes = 10;
     let result = invoke("tool-test-id", "Task", &c, &args).await;
     assert!(
         result.contains('x'),

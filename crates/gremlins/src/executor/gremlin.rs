@@ -169,6 +169,7 @@ pub fn validate_gremlin_id(id: &str) -> Result<GremlinId, String> {
 /// invocations can coexist in one process without reading global state.
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeConfig {
+    pub limits: config::RunLimits,
     /// Explicit resume replacement, already resolved and independent of config.
     pub resolved_model_selection: Option<ResolvedModelSelection>,
     /// Exact-match stage→client mappings from config.
@@ -281,6 +282,7 @@ impl RuntimeConfig {
         let default_task_models = cfg.as_ref().and_then(|c| c.default_task_models().cloned());
         let base_process_env: HashMap<String, String> = std::env::vars().collect();
         Self {
+            limits: cfg.as_ref().map(|c| c.limits().clone()).unwrap_or_default(),
             resolved_model_selection: None,
             stage_models_exact: stage_exact,
             stage_models_prefix: stage_prefix,

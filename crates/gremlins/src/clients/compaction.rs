@@ -642,7 +642,13 @@ mod tests {
         let prefix = older_prefix();
         let mut history = prefix.clone();
         history.extend(retained());
-        let mut conv = StandardConversation::new(NEXT, true, Some(history), Some(backend.clone()));
+        let mut conv = StandardConversation::new(
+            NEXT,
+            true,
+            Some(history),
+            Some(backend.clone()),
+            crate::config::RunLimits::default(),
+        );
         conv.set_request_context(context());
         let report = conv
             .compact(
@@ -683,13 +689,18 @@ mod tests {
             });
             let mut history = older_prefix();
             history.extend(retained());
-            let mut conv =
-                StandardConversation::new(NEXT, true, Some(history), Some(backend.clone()));
+            let mut conv = StandardConversation::new(
+                NEXT,
+                true,
+                Some(history),
+                Some(backend.clone()),
+                crate::config::RunLimits::default(),
+            );
             conv.set_request_context(context());
             conv.set_compaction_threshold_tokens(1);
             conv.record_turn("last answer", &[], &[], Some(2), None);
             let before = conv.committed_history();
-            conv.set_local_summarizer(|_, _, _, _, _| {
+            conv.set_local_summarizer(|_, _, _, _, _, _: &crate::config::RunLimits| {
                 panic!("local compaction must not run without a caller route")
             });
 
@@ -709,7 +720,13 @@ mod tests {
 
     #[test]
     fn children_inherit_backend_until_explicitly_selected() {
-        let parent = StandardConversation::new(NEXT, true, None, Some(backend("anthropic")));
+        let parent = StandardConversation::new(
+            NEXT,
+            true,
+            None,
+            Some(backend("anthropic")),
+            crate::config::RunLimits::default(),
+        );
         for mut child in [parent.fork(), parent.spawn_child("child prompt")] {
             assert_eq!(child.request_provider(), Some("anthropic"));
             assert!(child.request_context().is_none());
@@ -746,8 +763,13 @@ mod tests {
             let selected = backend(selected_provider);
             let mut history = older_prefix();
             history.extend(retained());
-            let mut conv =
-                StandardConversation::new(NEXT, true, Some(history), Some(original.clone()));
+            let mut conv = StandardConversation::new(
+                NEXT,
+                true,
+                Some(history),
+                Some(original.clone()),
+                crate::config::RunLimits::default(),
+            );
             conv.set_request_context(context());
             conv.set_request_backend(Some(selected.clone()));
             assert!(conv.request_context().is_none());
@@ -755,7 +777,7 @@ mod tests {
             let mut resolved = context();
             resolved.provider = context_provider.into();
             conv.set_request_context(resolved);
-            conv.set_local_summarizer(|spec, messages, _, _, _| {
+            conv.set_local_summarizer(|spec, messages, _, _, _, _: &crate::config::RunLimits| {
                 assert!(spec.ends_with("/configured-model-not-effective-model"));
                 assert_eq!(messages, older_prefix());
                 Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), None, None)) })
@@ -787,8 +809,14 @@ mod tests {
         let backend = backend("anthropic");
         let mut history = older_prefix();
         history.extend(retained());
-        let mut conv = StandardConversation::new(NEXT, true, Some(history), Some(backend.clone()));
-        conv.set_local_summarizer(|_, _, _, _, _| {
+        let mut conv = StandardConversation::new(
+            NEXT,
+            true,
+            Some(history),
+            Some(backend.clone()),
+            crate::config::RunLimits::default(),
+        );
+        conv.set_local_summarizer(|_, _, _, _, _, _: &crate::config::RunLimits| {
             Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), None, None)) })
         });
         let report = conv
@@ -813,14 +841,22 @@ mod tests {
         let prefix = older_prefix();
         let mut history = prefix.clone();
         history.extend(retained());
-        let mut conv = StandardConversation::new(NEXT, true, Some(history), Some(backend.clone()));
-        conv.set_local_summarizer(|spec, messages, instructions, system, _| {
-            assert_eq!(spec, "anthropic/configured-model-not-effective-model");
-            assert_eq!(messages, older_prefix());
-            assert_eq!(instructions, Some("instructions"));
-            assert_eq!(system, Some("system"));
-            Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), Some(67), Some(8))) })
-        });
+        let mut conv = StandardConversation::new(
+            NEXT,
+            true,
+            Some(history),
+            Some(backend.clone()),
+            crate::config::RunLimits::default(),
+        );
+        conv.set_local_summarizer(
+            |spec, messages, instructions, system, _, _: &crate::config::RunLimits| {
+                assert_eq!(spec, "anthropic/configured-model-not-effective-model");
+                assert_eq!(messages, older_prefix());
+                assert_eq!(instructions, Some("instructions"));
+                assert_eq!(system, Some("system"));
+                Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), Some(67), Some(8))) })
+            },
+        );
         conv.set_request_context(context());
         let report = conv
             .compact(
@@ -846,8 +882,13 @@ mod tests {
     #[test]
     fn uncompacted_history_still_replays_signed_and_opaque_thinking() {
         let kept = retained();
-        let conv =
-            StandardConversation::new(NEXT, true, Some(kept.clone()), Some(backend("anthropic")));
+        let conv = StandardConversation::new(
+            NEXT,
+            true,
+            Some(kept.clone()),
+            Some(backend("anthropic")),
+            crate::config::RunLimits::default(),
+        );
         assert_eq!(conv.committed_history(), kept);
         let mut signed_control = artifact_roundtrip(conv.committed_history());
         // This control isolates signed replay; plain reasoning is checked in committed history.
@@ -876,8 +917,14 @@ mod tests {
         });
         let mut history = older_prefix();
         history.extend(retained());
-        let mut conv = StandardConversation::new(NEXT, true, Some(history), Some(backend));
-        conv.set_local_summarizer(|spec, messages, _, _, _| {
+        let mut conv = StandardConversation::new(
+            NEXT,
+            true,
+            Some(history),
+            Some(backend),
+            crate::config::RunLimits::default(),
+        );
+        conv.set_local_summarizer(|spec, messages, _, _, _, _: &crate::config::RunLimits| {
             assert_eq!(spec, "openai/configured-model-not-effective-model");
             assert_eq!(messages, older_prefix());
             Box::pin(async { Some((Message::assistant("OTHER SUMMARY"), None, None)) })
@@ -909,7 +956,13 @@ mod tests {
             kept.push(Message::Assistant(AssistantMessage::new(vec![
                 AssistantContent::Reasoning(Reasoning::new("UNSTAMPED REASONING")),
             ])));
-            let mut conv = StandardConversation::new(NEXT, true, None, Some(backend(provider)));
+            let mut conv = StandardConversation::new(
+                NEXT,
+                true,
+                None,
+                Some(backend(provider)),
+                crate::config::RunLimits::default(),
+            );
             let summary = Message::assistant("OTHER SUMMARY");
             conv.commit_compaction(summary.clone(), &kept);
             if provider == "anthropic" {

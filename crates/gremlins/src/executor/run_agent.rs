@@ -343,6 +343,7 @@ pub(crate) async fn run_agent_with_client(
         false,
         verbatim_history,
         Some(backend),
+        gremlin.runtime_config.limits.clone(),
     );
     if is_chat {
         if let Some(chat) = gremlin
@@ -677,6 +678,10 @@ pub(crate) fn done_check_env(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
+
+#[cfg(test)]
+#[path = "run_agent/limits_tests.rs"]
+mod limits_tests;
 
 #[cfg(test)]
 #[path = "run_agent/bail_tests.rs"]

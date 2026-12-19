@@ -274,6 +274,7 @@ pub(crate) async fn run_local_compaction(
     instructions: Option<&str>,
     system_prompt: Option<&str>,
     corr_id: &CorrId,
+    limits: &crate::config::RunLimits,
 ) -> Option<(Message, Option<u64>, Option<u64>)> {
     let summarization_instructions = instructions.unwrap_or(DEFAULT_LOCAL_COMPACTION_PROMPT);
 
@@ -297,7 +298,7 @@ pub(crate) async fn run_local_compaction(
             .iter()
             .map(crate::clients::conversation::message_text_byte_len)
             .sum::<u64>();
-    let limit = crate::config::max_prompt_bytes();
+    let limit = limits.max_prompt_bytes;
     if actual > limit {
         log::warn!(
             "Local compaction request {actual} bytes exceeds configured limit of {limit} bytes"
@@ -312,6 +313,7 @@ pub(crate) async fn run_local_compaction(
         preamble,
         Some(LOCAL_COMPACTION_MAX_TOKENS),
         corr_id,
+        limits,
     )
     .await
     {
@@ -440,7 +442,14 @@ mod tests {
         let history = [Message::user("Summarize this history.")];
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run_local_compaction(&spec, &history, None, None, &corr_id),
+            run_local_compaction(
+                &spec,
+                &history,
+                None,
+                None,
+                &corr_id,
+                &crate::config::RunLimits::default(),
+            ),
         )
         .await
         .expect("real local compaction must finish")

@@ -37,6 +37,7 @@ async fn non_chat_check_sees_current_prompt_text_reasoning_and_done_without_hist
             Message::assistant("old answer"),
         ]),
         None,
+        crate::config::RunLimits::default(),
     )));
     let run = fixture
         .run(
@@ -102,7 +103,13 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
             ]
         })
         .collect();
-    let mut conversation = StandardConversation::new("unused", true, Some(history), Some(backend));
+    let mut conversation = StandardConversation::new(
+        "unused",
+        true,
+        Some(history),
+        Some(backend),
+        crate::config::RunLimits::default(),
+    );
     conversation.set_compaction_threshold_tokens(0);
     let mut fixture = LoopFixture::assessed(12, assessment(check));
     fixture.configure(|ctx| ctx.completion_nudge_budget = 10);
@@ -357,6 +364,7 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
             Message::assistant("earlier answer"),
         ]),
         None,
+        crate::config::RunLimits::default(),
     )));
     let draft_path = fixture.path.join("draft.txt");
     std::fs::write(&draft_path, "draft context").unwrap();

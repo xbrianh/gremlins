@@ -17,6 +17,7 @@ pub(crate) fn new_blank_conversation(
         preserve_reasoning,
         prepopulated_messages,
         None,
+        crate::config::RunLimits::default(),
     ))
 }
 
@@ -25,5 +26,11 @@ pub(crate) fn new_blank_conversation(
 /// conversation is intentionally inert — callers are expected to overwrite
 /// it immediately.
 pub(crate) fn new_blank_for_run_params() -> Box<dyn crate::clients::conversation::Conversation> {
-    Box::new(standard::StandardConversation::new("", false, None, None))
+    Box::new(standard::StandardConversation::new(
+        "",
+        false,
+        None,
+        None,
+        crate::config::RunLimits::default(),
+    ))
 }

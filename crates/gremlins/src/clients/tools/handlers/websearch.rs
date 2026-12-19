@@ -113,7 +113,7 @@ fn format_websearch_output(
 }
 
 pub(crate) async fn websearch_invoke(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> String {
-    let cap = crate::config::max_tool_output_bytes();
+    let cap = ctx.limits.max_tool_output_bytes;
     websearch_invoke_with_cap(ctx, args_json, cap, id).await
 }
 

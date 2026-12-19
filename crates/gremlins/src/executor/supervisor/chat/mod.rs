@@ -280,6 +280,7 @@ pub(crate) async fn handle_chat(
         turn: turn.clone(),
         chat_model: chat_model.clone(),
         task_models,
+        limits: cfg.limits().clone(),
         system_prompt,
         project_root,
         env,

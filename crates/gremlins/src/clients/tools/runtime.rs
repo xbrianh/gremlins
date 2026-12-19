@@ -76,6 +76,7 @@ impl SandboxMode {
 
 #[derive(Clone)]
 pub(crate) struct AgentLoopRuntime {
+    pub(crate) limits: crate::config::RunLimits,
     pub cwd: Option<PathBuf>,
     /// Store-backed command output shared with nested tasks.
     pub(crate) command_streams: Option<super::command_streams::CommandStreams>,

@@ -617,6 +617,11 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         return error_response(&format!("gremlin {id} is already running"));
     }
 
+    let cfg = match config::init_global() {
+        Ok(cfg) => cfg,
+        Err(error) => return error_response(&format!("failed to load config: {error}")),
+    };
+
     let mut gremlin = match Gremlin::from(id) {
         Ok(g) => g,
         Err(e) => return error_response(&format!("gremlin {id}: {e}")),
@@ -638,6 +643,7 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         Ok(false) => {}
         Err(e) => return error_response(&format!("gremlin {id}: failed to recover resume: {e}")),
     }
+    gremlin.runtime_config.limits = cfg.limits().clone();
 
     let expected_state = gremlin.state.state_tree();
     let status = snapshot_str(&expected_state, "status");

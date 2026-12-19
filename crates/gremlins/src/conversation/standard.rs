@@ -24,6 +24,7 @@
 //! `compaction_threshold_tokens`, it runs automatically before the
 //! byte-size gate.
 
+use crate::config::RunLimits;
 use crate::events::CorrId;
 use async_trait::async_trait;
 use rig_core::completion::message::{AssistantContent, Origin, Reasoning, ToolCall};
@@ -51,6 +52,7 @@ type LocalSummarizer = for<'a> fn(
     Option<&'a str>,
     Option<&'a str>,
     &'a CorrId,
+    &'a RunLimits,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = LocalSummary> + Send + 'a>,
 >;
@@ -61,6 +63,7 @@ fn default_local_summarizer<'a>(
     instructions: Option<&'a str>,
     system: Option<&'a str>,
     corr_id: &'a CorrId,
+    limits: &'a RunLimits,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LocalSummary> + Send + 'a>> {
     Box::pin(run_local_compaction(
         spec,
@@ -68,6 +71,7 @@ fn default_local_summarizer<'a>(
         instructions,
         system,
         corr_id,
+        limits,
     ))
 }
 
@@ -100,11 +104,7 @@ pub(crate) struct StandardConversation {
     /// instead of an incremental diff that would leave compacted-away
     /// messages in older per-turn artifacts.
     compacted_prefix: bool,
-    /// The compaction token threshold for auto-compaction in headless runs.
-    /// Initialized from the daemon global [`crate::config::compaction_threshold_tokens`]
-    /// but may be overridden per-conversation (e.g. TUI chat pins it to
-    /// [`u64::MAX`] via request env).
-    compaction_threshold_tokens: u64,
+    limits: RunLimits,
 }
 
 impl StandardConversation {
@@ -113,9 +113,9 @@ impl StandardConversation {
         preserve_reasoning: bool,
         prepopulated_messages: Option<Vec<Message>>,
         backend: Option<Arc<dyn Backend>>,
+        limits: RunLimits,
     ) -> Self {
         let history = prepopulated_messages.unwrap_or_default();
-        let threshold = crate::config::compaction_threshold_tokens();
         Self {
             prompt_cache_key: PromptCacheKey::new(),
             history,
@@ -128,7 +128,7 @@ impl StandardConversation {
             request_context: None,
             local_summarizer: default_local_summarizer,
             compacted_prefix: false,
-            compaction_threshold_tokens: threshold,
+            limits,
         }
     }
 
@@ -153,7 +153,7 @@ impl StandardConversation {
     /// per-conversation rather than a process-wide environment variable, so
     /// headless pipeline runs inside the same daemon still compact.
     pub(crate) fn set_compaction_threshold_tokens(&mut self, threshold: u64) {
-        self.compaction_threshold_tokens = threshold;
+        self.limits.compaction_threshold_tokens = threshold;
     }
 
     /// The loop installs usage attribution with its request context. Restored
@@ -271,8 +271,15 @@ impl StandardConversation {
             return None;
         };
         let spec = format!("{}/{}", backend.name(), backend.model());
-        if let Some((summary_msg, input_tokens, output_tokens)) =
-            (self.local_summarizer)(&spec, &to_compact, instructions, system_prompt, corr_id).await
+        if let Some((summary_msg, input_tokens, output_tokens)) = (self.local_summarizer)(
+            &spec,
+            &to_compact,
+            instructions,
+            system_prompt,
+            corr_id,
+            &self.limits,
+        )
+        .await
         {
             self.commit_compaction(summary_msg, &kept);
             return Some(CompactionReport {
@@ -311,6 +318,10 @@ fn is_thinking_item(item: &serde_json::Value) -> bool {
 
 #[async_trait]
 impl Conversation for StandardConversation {
+    fn limits(&self) -> &RunLimits {
+        &self.limits
+    }
+
     fn prompt_cache_key(&self) -> &str {
         self.prompt_cache_key.as_str()
     }
@@ -325,7 +336,7 @@ impl Conversation for StandardConversation {
             last_prompt_tokens: self.last_prompt_tokens,
             finalized_messages: self.finalized_messages.clone(),
             compacted_prefix: self.compacted_prefix,
-            compaction_threshold_tokens: self.compaction_threshold_tokens,
+            limits: self.limits.clone(),
             backend: self.backend.clone(),
             local_summarizer: self.local_summarizer,
             request_context: self.request_context.clone(),
@@ -397,7 +408,7 @@ impl Conversation for StandardConversation {
 
         // Auto-compact when the previous turn's prompt grew past the
         // configured token threshold, before the byte-size gate below.
-        let threshold = self.compaction_threshold_tokens;
+        let threshold = self.limits.compaction_threshold_tokens;
         if let Some(tokens) = self.last_prompt_tokens {
             if tokens > threshold {
                 log::info!(
@@ -418,7 +429,7 @@ impl Conversation for StandardConversation {
         // Coarse prompt-size gate: sum text byte lengths of all messages
         // (including system prompt) and reject oversized turns before the
         // model ever sees them.
-        let limit = crate::config::max_prompt_bytes();
+        let limit = self.limits.max_prompt_bytes;
         let sys_bytes = combined_system
             .as_ref()
             .map(|s| s.len() as u64)
@@ -517,7 +528,7 @@ impl Conversation for StandardConversation {
             last_prompt_tokens: None,
             finalized_messages: None,
             compacted_prefix: false,
-            compaction_threshold_tokens: self.compaction_threshold_tokens,
+            limits: self.limits.clone(),
             backend: self.backend.clone(),
             local_summarizer: self.local_summarizer,
             request_context: None,
@@ -530,6 +541,7 @@ impl Conversation for StandardConversation {
             self.preserve_reasoning_in_history,
             None,
             self.backend.clone(),
+            self.limits.clone(),
         ))
     }
 
@@ -584,6 +596,7 @@ impl Conversation for StandardConversation {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::RunLimits;
     use rig_core::completion::message::{AssistantContent, AssistantMessage, UserContent};
     use rig_core::completion::Message;
 
@@ -597,13 +610,26 @@ mod tests {
         use super::StandardConversation;
         use crate::clients::conversation::Conversation;
 
-        let mut conversation = StandardConversation::new("private prompt\r\n", false, None, None);
+        let mut conversation = StandardConversation::new(
+            "private prompt\r\n",
+            false,
+            None,
+            None,
+            RunLimits::default(),
+        );
         let key = conversation.prompt_cache_key().to_owned();
         assert_eq!(uuid::Uuid::parse_str(&key).unwrap().get_version_num(), 4);
         assert!(http::HeaderValue::from_str(&key).is_ok());
         assert_ne!(
             key,
-            StandardConversation::new("private prompt\r\n", false, None, None).prompt_cache_key()
+            StandardConversation::new(
+                "private prompt\r\n",
+                false,
+                None,
+                None,
+                RunLimits::default()
+            )
+            .prompt_cache_key()
         );
         assert_eq!(key, conversation.clone_box().prompt_cache_key());
         let fork = conversation.fork();
@@ -625,6 +651,33 @@ mod tests {
         conversation.finalize(2, "finished", &[], None);
         assert_eq!(key, conversation.prompt_cache_key());
         assert_eq!(key, conversation.clone_box().prompt_cache_key());
+    }
+
+    #[tokio::test]
+    async fn copies_inherit_prompt_limit() {
+        use super::StandardConversation;
+        use crate::clients::conversation::{Conversation, TurnScriptError};
+
+        let limits = RunLimits {
+            max_prompt_bytes: 4,
+            ..RunLimits::default()
+        };
+        let conversation = StandardConversation::new("12345", false, None, None, limits);
+        let mut copies = [
+            conversation.clone_box(),
+            conversation.fork(),
+            conversation.spawn_child("12345"),
+        ];
+        for copy in &mut copies {
+            copy.set_next_prompt("12345");
+            assert!(matches!(
+                copy.render_turn(false, None).await,
+                Err(TurnScriptError::TooLarge {
+                    limit: 4,
+                    actual: 5
+                })
+            ));
+        }
     }
 
     fn user_message_text(message: &Message) -> String {

@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -90,17 +89,26 @@ impl Default for BackoffConfig {
     }
 }
 
-/// Effective proactive-compaction threshold from `settings.yaml`.
+/// Effective limits and retry schedules captured for a run.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CompactionConfig {
-    /// Soft token trigger for headless (pipeline) gremlins.
-    pub(crate) threshold_tokens: u64,
+pub(crate) struct RunLimits {
+    pub(crate) max_tool_output_bytes: u64,
+    pub(crate) max_prompt_bytes: u64,
+    pub(crate) compaction_threshold_tokens: u64,
+    pub(crate) max_landscape_tool_tokens: Option<u64>,
+    pub(crate) turn_retry_backoff: Vec<f64>,
+    pub(crate) timeout_retry_backoff: Vec<f64>,
 }
 
-impl Default for CompactionConfig {
+impl Default for RunLimits {
     fn default() -> Self {
         Self {
-            threshold_tokens: DEFAULT_COMPACTION_THRESHOLD_TOKENS,
+            max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+            max_prompt_bytes: DEFAULT_MAX_PROMPT_BYTES,
+            compaction_threshold_tokens: DEFAULT_COMPACTION_THRESHOLD_TOKENS,
+            max_landscape_tool_tokens: None,
+            turn_retry_backoff: DEFAULT_TURN_RETRY_BACKOFF.to_vec(),
+            timeout_retry_backoff: DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec(),
         }
     }
 }
@@ -117,11 +125,7 @@ pub struct Config {
     default_task_models: Option<IndexMap<String, String>>,
     model_profiles: IndexMap<String, ModelProfile>,
     path_overrides: PathOverrides,
-    max_tool_output_bytes: u64,
-    compaction: CompactionConfig,
-    max_prompt_bytes: u64,
-    max_landscape_tool_tokens: Option<u64>,
-    backoff: BackoffConfig,
+    limits: RunLimits,
 }
 
 /// A string newtype that rejects non-string YAML scalars (numbers,
@@ -341,12 +345,13 @@ impl Config {
                     .and_then(|v| v.parse().ok());
                 return Ok(Config {
                     default_model: env_default_model(),
-                    max_tool_output_bytes,
-                    compaction: CompactionConfig {
-                        threshold_tokens: compaction_threshold_tokens,
+                    limits: RunLimits {
+                        max_tool_output_bytes,
+                        compaction_threshold_tokens,
+                        max_prompt_bytes,
+                        max_landscape_tool_tokens,
+                        ..RunLimits::default()
                     },
-                    max_prompt_bytes,
-                    max_landscape_tool_tokens,
                     ..Config::default()
                 });
             }
@@ -475,14 +480,15 @@ impl Config {
             })
             .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES);
 
-        let compaction_threshold_tokens = cfg_file
-            .compaction
-            .as_ref()
-            .and_then(|c| c.threshold_tokens)
+        // Compaction is the exception: the environment overrides settings.yaml.
+        let compaction_threshold_tokens = std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
             .or_else(|| {
-                std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
+                cfg_file
+                    .compaction
+                    .as_ref()
+                    .and_then(|c| c.threshold_tokens)
             })
             .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS);
 
@@ -516,13 +522,14 @@ impl Config {
             default_task_models: task_models,
             model_profiles,
             path_overrides,
-            max_tool_output_bytes,
-            compaction: CompactionConfig {
-                threshold_tokens: compaction_threshold_tokens,
+            limits: RunLimits {
+                max_tool_output_bytes,
+                compaction_threshold_tokens,
+                max_prompt_bytes,
+                max_landscape_tool_tokens,
+                turn_retry_backoff: backoff.turn_retry,
+                timeout_retry_backoff: backoff.timeout_retry,
             },
-            max_prompt_bytes,
-            max_landscape_tool_tokens,
-            backoff,
         })
     }
 
@@ -571,20 +578,8 @@ impl Config {
         &self.path_overrides
     }
 
-    pub fn max_tool_output_bytes(&self) -> u64 {
-        self.max_tool_output_bytes
-    }
-
-    pub fn compaction_threshold_tokens(&self) -> u64 {
-        self.compaction.threshold_tokens
-    }
-
-    pub fn max_prompt_bytes(&self) -> u64 {
-        self.max_prompt_bytes
-    }
-
-    pub fn max_landscape_tool_tokens(&self) -> Option<u64> {
-        self.max_landscape_tool_tokens
+    pub(crate) fn limits(&self) -> &RunLimits {
+        &self.limits
     }
 
     pub fn overlay_dirname(&self) -> &'static str {
@@ -716,9 +711,10 @@ fn parse_yaml_config(path: &Path) -> Result<ConfigFile, ConfigError> {
 
 static GLOBAL_CONFIG: Mutex<Option<Arc<Config>>> = Mutex::new(None);
 
-pub fn init_global() -> Result<(), ConfigError> {
-    *GLOBAL_CONFIG.lock().unwrap() = Some(Arc::new(Config::load()?));
-    Ok(())
+pub fn init_global() -> Result<Arc<Config>, ConfigError> {
+    let cfg = Arc::new(Config::load()?);
+    *GLOBAL_CONFIG.lock().unwrap() = Some(cfg.clone());
+    Ok(cfg)
 }
 
 pub(crate) fn get_global() -> Option<Arc<Config>> {
@@ -738,33 +734,6 @@ pub fn global_config() -> Result<Arc<Config>, ConfigError> {
 
 pub fn clear_global() {
     *GLOBAL_CONFIG.lock().unwrap() = None;
-}
-
-// ---------------------------------------------------------------------------
-// Thread-local test override for max_prompt_bytes
-// ---------------------------------------------------------------------------
-
-thread_local! {
-    static TEST_MAX_PROMPT_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
-    static TEST_COMPACTION_THRESHOLD_TOKENS: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-/// Set a test-local max-prompt-bytes override. Must be called while holding
-/// the [`crate::test_support::EnvGuard`] lock.
-///
-/// Only compiled during `#[cfg(test)]` — callers are guarded by `#[cfg(test)]`.
-#[cfg(test)]
-pub(crate) fn set_test_max_prompt_bytes(value: u64) {
-    TEST_MAX_PROMPT_BYTES.with(|cell| cell.set(Some(value)));
-}
-
-/// Set a test-local compaction-threshold-tokens override. Must be called while
-/// holding the [`crate::test_support::EnvGuard`] lock.
-///
-/// Only compiled during `#[cfg(test)]` — callers are guarded by `#[cfg(test)]`.
-#[cfg(test)]
-pub(crate) fn set_test_compaction_threshold_tokens(value: u64) {
-    TEST_COMPACTION_THRESHOLD_TOKENS.with(|cell| cell.set(Some(value)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,85 +1142,6 @@ pub(crate) const DEFAULT_COMPACTION_THRESHOLD_TOKENS: u64 = 150_000;
 /// Default ceiling for a serialized prompt: 1.5 MiB.
 pub(crate) const DEFAULT_MAX_PROMPT_BYTES: u64 = 1_572_864;
 
-/// GREMLINS_MAX_PROMPT_BYTES — cap a serialized prompt at this many bytes.
-/// Default 1 572 864 (1.5 MiB). Settings.yaml `max-prompt-bytes` takes
-/// precedence over the env var.
-pub(crate) fn max_prompt_bytes() -> u64 {
-    // Test-local override takes highest priority.
-    if let Some(v) = TEST_MAX_PROMPT_BYTES.with(Cell::get) {
-        return v;
-    }
-    get_global()
-        .map(|c| c.max_prompt_bytes())
-        .or_else(|| {
-            std::env::var("GREMLINS_MAX_PROMPT_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or(DEFAULT_MAX_PROMPT_BYTES)
-}
-
-/// GREMLINS_COMPACTION_THRESHOLD_TOKENS — trigger automatic compaction when
-/// the previous turn's prompt token count exceeds this many tokens. Default
-/// 150 000. The env var takes precedence over Settings.yaml
-/// `compaction.threshold-tokens` so the TUI chat gremlin can pin the
-/// threshold to [`u64::MAX`] via its environment.
-pub(crate) fn compaction_threshold_tokens() -> u64 {
-    // Test-local override takes highest priority.
-    if let Some(v) = TEST_COMPACTION_THRESHOLD_TOKENS.with(Cell::get) {
-        return v;
-    }
-    std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .or_else(|| get_global().map(|c| c.compaction_threshold_tokens()))
-        .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS)
-}
-
-/// GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS — default token budget for the
-/// runtime `Landscape` tool when the model omits `token_budget`.
-/// Settings.yaml `landscape.max-tool-tokens` takes precedence over the env
-/// var. Returns `None` when neither is set (no cap).
-pub(crate) fn max_landscape_tool_tokens() -> Option<u64> {
-    get_global()
-        .and_then(|c| c.max_landscape_tool_tokens())
-        .or_else(|| {
-            std::env::var("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
-}
-
-/// GREMLINS_MAX_TOOL_OUTPUT_BYTES — cap tool output at this many bytes.
-/// Default 300 000. 0 means no limit. Settings.yaml `max-tool-output-bytes`
-/// takes precedence over the env var.
-pub(crate) fn max_tool_output_bytes() -> u64 {
-    get_global()
-        .map(|c| c.max_tool_output_bytes())
-        .or_else(|| {
-            std::env::var("GREMLINS_MAX_TOOL_OUTPUT_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES)
-}
-
-/// Effective turn-level retry schedule from the global config, falling back
-/// to the in-code default when the global config is uninitialized.
-pub(crate) fn turn_retry_backoff() -> Vec<f64> {
-    get_global()
-        .map(|c| c.backoff.turn_retry.clone())
-        .unwrap_or_else(|| DEFAULT_TURN_RETRY_BACKOFF.to_vec())
-}
-
-/// Effective idle-timeout retry schedule from the global config, falling back
-/// to the in-code default when the global config is uninitialized.
-pub(crate) fn timeout_retry_backoff() -> Vec<f64> {
-    get_global()
-        .map(|c| c.backoff.timeout_retry.clone())
-        .unwrap_or_else(|| DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec())
-}
-
 /// HOME directory with platform fallback.
 pub(crate) fn home_dir() -> PathBuf {
     std::env::var("HOME")
@@ -1519,8 +1409,8 @@ model-profiles:
   timeout-retry: [7.0, 14.0]"#,
         ));
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.backoff.turn_retry, vec![1.0, 2.5, 5.0]);
-        assert_eq!(cfg.backoff.timeout_retry, vec![7.0, 14.0]);
+        assert_eq!(cfg.limits().turn_retry_backoff, vec![1.0, 2.5, 5.0]);
+        assert_eq!(cfg.limits().timeout_retry_backoff, vec![7.0, 14.0]);
     }
 
     #[test]
@@ -1530,9 +1420,9 @@ model-profiles:
   turn-retry: [1.0, 2.0]"#,
         ));
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.backoff.turn_retry, vec![1.0, 2.0]);
+        assert_eq!(cfg.limits().turn_retry_backoff, vec![1.0, 2.0]);
         assert_eq!(
-            cfg.backoff.timeout_retry,
+            cfg.limits().timeout_retry_backoff,
             DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec()
         );
     }
@@ -2275,27 +2165,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_max_tool_output_bytes_zero_from_env() {
-        let mut env = EnvGuard::lock();
-        env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "0");
-        assert_eq!(max_tool_output_bytes(), 0);
-    }
-
-    #[test]
-    fn test_max_prompt_bytes_from_env() {
-        let mut env = EnvGuard::lock();
-        env.set("GREMLINS_MAX_PROMPT_BYTES", "512");
-        assert_eq!(max_prompt_bytes(), 512);
-    }
-
-    #[test]
-    fn test_compaction_threshold_tokens_from_env() {
-        let mut env = EnvGuard::lock();
-        env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "512");
-        assert_eq!(compaction_threshold_tokens(), 512);
-    }
-
-    #[test]
     fn test_max_prompt_bytes_settings_overrides_env() {
         let mut env = EnvGuard::lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2309,7 +2178,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_PROMPT_BYTES", "999");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_prompt_bytes(), 77777);
+        assert_eq!(cfg.limits().max_prompt_bytes, 77777);
     }
 
     #[test]
@@ -2319,7 +2188,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_PROMPT_BYTES", "4242");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_prompt_bytes(), 4242);
+        assert_eq!(cfg.limits().max_prompt_bytes, 4242);
     }
 
     // --- max-landscape-tool-tokens -----------------------------------------
@@ -2334,7 +2203,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS", "77777");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_landscape_tool_tokens(), Some(77777));
+        assert_eq!(cfg.limits().max_landscape_tool_tokens, Some(77777));
     }
 
     #[test]
@@ -2351,17 +2220,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS", "999");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_landscape_tool_tokens(), Some(55555));
-    }
-
-    #[test]
-    fn test_max_landscape_tool_tokens_from_env_no_global_config() {
-        let mut env = EnvGuard::lock();
-        // No sandbox root, no settings.yaml, no init_global() — the free
-        // function must still read GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS.
-        clear_global();
-        env.set("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS", "512");
-        assert_eq!(max_landscape_tool_tokens(), Some(512));
+        assert_eq!(cfg.limits().max_landscape_tool_tokens, Some(55555));
     }
 
     #[test]
@@ -2371,7 +2230,7 @@ model-profiles:
         // settings.yaml value (77777) must win over the env var (999).
         std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "999");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_tool_output_bytes(), 77777);
+        assert_eq!(cfg.limits().max_tool_output_bytes, 77777);
     }
 
     #[test]
@@ -2382,13 +2241,13 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "4242");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_tool_output_bytes(), 4242);
+        assert_eq!(cfg.limits().max_tool_output_bytes, 4242);
     }
 
     // --- compaction thresholds -----------------------------------------------
 
     #[test]
-    fn test_compaction_threshold_tokens_settings_overrides_env() {
+    fn test_compaction_threshold_tokens_env_overrides_settings() {
         let mut env = EnvGuard::lock();
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("config");
@@ -2401,7 +2260,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "999");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.compaction_threshold_tokens(), 77777);
+        assert_eq!(cfg.limits().compaction_threshold_tokens, 999);
     }
 
     #[test]
@@ -2411,6 +2270,6 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "4242");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.compaction_threshold_tokens(), 4242);
+        assert_eq!(cfg.limits().compaction_threshold_tokens, 4242);
     }
 }

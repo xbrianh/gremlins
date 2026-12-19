@@ -558,13 +558,17 @@ async fn flagless_stage_resume_keeps_defaultless_snapshot_validation() {
 }
 
 #[tokio::test]
-async fn resume_without_model_does_not_read_broken_settings_or_change_snapshot() {
+async fn resume_without_model_reloads_settings_without_changing_saved_model_or_snapshot() {
     let (sandbox, dir) = seeded_attempt();
     let before = bytes(&dir, "definition.json");
     let original_inode = inode(dir.join("definition.json")).unwrap();
-    settings(&sandbox, "model-profiles: [broken");
+    settings(&sandbox, "default-model: cmd/echo changed-default\n");
     config::clear_global();
     let _registry = resumed(json!({"id": ID})).await;
+    assert_eq!(
+        config::get_global().unwrap().default_model(),
+        Some("cmd/echo changed-default")
+    );
     assert_eq!(bytes(&dir, "definition.json"), before);
     assert_eq!(inode(dir.join("definition.json")).unwrap(), original_inode);
     let _worker = worker_with_override("cmd/true");

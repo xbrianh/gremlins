@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime {
     AgentLoopRuntime {
+        limits: crate::config::RunLimits::default(),
         route: EventRoute::new(
             CorrId::new().with_run("bash-running-test"),
             EventContext::default(),
@@ -131,10 +132,9 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
 
 #[tokio::test]
 async fn explicit_background_metadata_honors_five_byte_budget() {
-    let mut env = crate::test_support::EnvGuard::lock();
-    env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
     let commands = BackgroundCommands::for_run("bash-running-test");
-    let ctx = runtime(Some(commands.clone()));
+    let mut ctx = runtime(Some(commands.clone()));
+    ctx.limits.max_tool_output_bytes = 5;
     let (output, code) = bash_invoke(
         &ctx,
         r#"{"command":"sleep 10","run_in_background":true}"#,
@@ -143,6 +143,13 @@ async fn explicit_background_metadata_honors_five_byte_budget() {
     .await;
     assert!(output.len() <= 5, "{output:?}");
     assert_eq!(code, None);
+    ctx.limits.max_tool_output_bytes = 0;
+    let id = commands.list()[0]["id"].as_str().unwrap().to_owned();
+    let output = commands.output(&id).await.unwrap();
+    assert!(
+        output.len() <= 5,
+        "background output must retain its starting cap: {output:?}"
+    );
     commands.stop_all().await;
 }
 

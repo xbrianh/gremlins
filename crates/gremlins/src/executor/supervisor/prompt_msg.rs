@@ -40,6 +40,8 @@ pub(crate) struct PromptMsg {
     pub(crate) chat_model: ModelURI,
     /// Effective delegation models resolved alongside this turn's chat model.
     pub(crate) task_models: Option<indexmap::IndexMap<String, String>>,
+    /// Resource limits reloaded for this turn.
+    pub(crate) limits: crate::config::RunLimits,
     /// The base system prompt for this turn.
     pub(crate) system_prompt: String,
     /// The operator's project root.

@@ -166,6 +166,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
     .unwrap();
     let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
     let runtime = AgentLoopRuntime {
+        limits: Default::default(),
         route: EventRoute::new(
             CorrId::new().with_run(gremlin.id.to_string()),
             EventContext::default(),
@@ -235,6 +236,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
                 turn: Some(token),
                 chat_model: turn_model,
                 task_models: None,
+                limits: Default::default(),
                 system_prompt: String::new(),
                 project_root: sandbox.path().to_path_buf(),
                 env: Default::default(),
@@ -311,6 +313,7 @@ async fn background_notices_follow_wake_delivery() {
     .unwrap();
     let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
     let runtime = AgentLoopRuntime {
+        limits: Default::default(),
         route: EventRoute::new(
             CorrId::new().with_run(gremlin.id.to_string()),
             EventContext::default(),
@@ -678,5 +681,92 @@ async fn chat_profile_scout_model_is_used_and_reset_on_reused_and_resumed_turns(
         );
     }
     assert!(format!("{:?}", scout.requests()[0]).contains("profile scout request"));
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin() {
+    use crate::clients::agent::scripted::read_call;
+    use crate::clients::client::install_test_backend;
+    use crate::executor::supervisor::{
+        chat::handle_chat, rpc::ReplyWriter, run_registry::RunRegistry,
+        session_task::spawn_session_task,
+    };
+    use crate::test_support::Sandbox;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = crate::executor::state::token_hex(8);
+    let spec = format!("openai/chat-limits-{suffix}");
+    let settings = |cap| format!("tui-model: {spec}\nmax-tool-output-bytes: {cap}\n");
+    let sandbox = Sandbox::with_config(Some(&settings(256)));
+    let payload = format!("cap-probe-{}", "x".repeat(1024));
+    let path = sandbox.join("probe.txt");
+    std::fs::write(&path, &payload).unwrap();
+    let script = named_mock(
+        "chat-limits",
+        [
+            scripted_turn([read_call("read-small", &path)]),
+            reply_turn("small complete", "done"),
+            scripted_turn([read_call("read-large", &path)]),
+            reply_turn("large complete", "done"),
+        ],
+    );
+    install_test_backend(
+        &crate::model_uri::ModelURI::parse(&spec)
+            .unwrap()
+            .to_string(),
+        Arc::new(ChatScriptBackend(script.clone())),
+    );
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    let mut chat_id = None;
+    for (index, cap) in [256, 4096].into_iter().enumerate() {
+        // Only the request handler may reload configuration; keep the same live task.
+        std::fs::write(sandbox.join("config/settings.yaml"), settings(cap)).unwrap();
+        handle_chat(
+            &json!({"text": "read probe.txt", "turn": format!("limit-{index}"), "project_root": sandbox.path()}),
+            &writer, &registry, &session,
+        ).await;
+        let reply: serde_json::Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["type"], "ok", "{reply}");
+        let id = reply["chat_run_id"].as_str().unwrap().to_owned();
+        assert_eq!(chat_id.get_or_insert(id.clone()), &id);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while script.requests().len() < (index + 1) * 2 || !session.is_idle_for_chat().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scripted chat turn must finish");
+    }
+    let requests = script.requests();
+    assert_eq!(requests.len(), 4);
+    let small = request_tool_results(&requests[1])
+        .into_iter()
+        .find(|result| result.contains("cap-probe-"))
+        .expect("first turn must receive the Read result");
+    let large = request_tool_results(&requests[3])
+        .into_iter()
+        .rfind(|result| result.contains("cap-probe-"))
+        .expect("second turn must receive the Read result");
+    assert!(small.len() <= 256, "{small}");
+    assert!(!small.contains(&payload), "first turn must truncate");
+    assert!(
+        large.contains(&payload),
+        "next turn must use the reloaded cap"
+    );
     session.teardown(true).await;
 }

@@ -68,6 +68,7 @@ pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Stri
     let cwd = ctx.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let streams = ctx.command_streams.clone();
+    let cap = ctx.limits.max_tool_output_bytes;
     let args_json = args_json.to_string();
     blocking_string(move || {
         read_sync(
@@ -75,6 +76,7 @@ pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Stri
             roots.as_deref(),
             streams.as_ref(),
             &args_json,
+            cap,
         )
     })
     .await
@@ -85,6 +87,7 @@ fn read_sync(
     roots: Option<&[PathBuf]>,
     streams: Option<&CommandStreams>,
     args_json: &str,
+    cap: u64,
 ) -> String {
     let args = match parse_args(args_json) {
         Ok(v) => v,
@@ -116,7 +119,6 @@ fn read_sync(
         .get("limit")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
-    let cap = crate::config::max_tool_output_bytes();
     let page = (|| -> std::io::Result<(String, usize, bool)> {
         // Skip without retaining even a single oversized skipped line.
         let mut skipped = 0;
@@ -278,6 +280,7 @@ mod tests {
                         "file_path": path, "offset": offset, "limit": limit,
                     })
                     .to_string(),
+                    crate::config::RunLimits::default().max_tool_output_bytes,
                 )
             };
             assert_eq!(

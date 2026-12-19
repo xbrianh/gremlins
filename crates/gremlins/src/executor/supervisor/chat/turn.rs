@@ -220,6 +220,7 @@ async fn run_turn(
         turn,
         chat_model,
         task_models,
+        limits,
         system_prompt,
         project_root,
         env,
@@ -367,6 +368,7 @@ async fn run_turn(
     // The request supplies the complete task map, including current global
     // defaults. Do not merge defaults cached when this chat was created.
     gremlin.runtime_config.default_task_models = None;
+    gremlin.runtime_config.limits = limits;
     // Queue this turn's prompt onto the ChatDefinition so `next_stage()` builds
     // the agent stage on demand.
     gremlin

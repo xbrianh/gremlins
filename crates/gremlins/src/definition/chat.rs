@@ -306,6 +306,7 @@ mod tests {
                 false,
                 Some(vec![rig_core::completion::Message::user("previous turn")]),
                 None,
+                crate::config::RunLimits::default(),
             )
             .with_prompt_cache_key(def.prompt_cache_key());
             assert_eq!(

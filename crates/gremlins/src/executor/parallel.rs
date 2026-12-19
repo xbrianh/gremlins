@@ -597,6 +597,7 @@ impl<'a> ParallelGroup<'a> {
                 propagate_selection(&mut child, selection)?;
             }
         }
+        child.runtime_config.limits = gremlin.runtime_config.limits.clone();
         child.runtime_config.registry = Some(registry.clone());
         // Fork snapshots need no external source path, but runtime
         // initialization still requires a display path.

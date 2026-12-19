@@ -992,6 +992,15 @@ the agent loop retries with `schedule[0]`, then `schedule[1]`, and so on
 until the list is exhausted. Present keys replace their default schedule, and
 an omitted section or key falls back to the default.
 
+Six effective limits are snapshotted at launch, at resume start, and at the start
+of every chat turn: the tool-output byte cap (`max-tool-output-bytes`), prompt
+byte cap (`max-prompt-bytes`), compaction token threshold
+(`compaction.threshold-tokens`), Landscape token budget
+(`landscape.max-tool-tokens`), and both retry schedules below. Agent loops,
+conversations, tools, and Task children use that snapshot rather than rereading
+global limits. Settings changes take effect at the next snapshot boundary, not
+mid-run or mid-turn.
+
 ```yaml
 backoff:
   turn-retry: [2.0, 5.0, 10.0, 60.0, 120.0]  # default
@@ -1066,15 +1075,17 @@ relied on in its result when the parent needs it.
 
 ### Prompt size limits
 
-Proactive conversation compaction has been removed: a transcript is now
-replayed verbatim for the whole run, so the only ceiling is the hard
-`max-prompt-bytes` limit (default 1.5 MiB, `GREMLINS_MAX_PROMPT_BYTES`).
-Exceeding it fails the request with `PromptTooLarge` rather than silently
-dropping earlier turns.
+Automatic conversation compaction runs before the next request when the
+**previous request's prompt token count exceeds** the configured threshold.
+Set the threshold with `compaction.threshold-tokens` in `settings.yaml` or
+`GREMLINS_COMPACTION_THRESHOLD_TOKENS`; the environment variable takes precedence
+over the file setting. Automatic compaction is off for chat unless that
+environment variable is explicitly set.
 
-The `compaction:` block in `settings.yaml` (`threshold-tokens`) and the
-`GREMLINS_COMPACTION_THRESHOLD_TOKENS` env var are still parsed and accepted
-but have no effect; they are reserved for the replacement compaction design.
+The separate hard `max-prompt-bytes` limit (default 1.5 MiB,
+`GREMLINS_MAX_PROMPT_BYTES`) still applies. Exceeding it fails the request with
+`PromptTooLarge` rather than silently dropping earlier turns. These limits use
+the snapshot described under [backoff schedules](#settingsyaml-backoff-schedules).
 
 ### Model specifier syntax
 

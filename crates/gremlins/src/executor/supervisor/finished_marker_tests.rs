@@ -412,6 +412,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let store = gremlin.state.store_handle();
         let streams = CommandStreams::new(store.clone());
         let runtime = AgentLoopRuntime {
+            limits: Default::default(),
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
             cwd: Some(sandbox.path().to_path_buf()),
             command_streams: Some(streams.clone()),
