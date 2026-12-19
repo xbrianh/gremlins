@@ -564,7 +564,7 @@ mod tests {
                 &gremlins::definition::r#static::StaticDefinition::deserialize_owned(
                     &serde_json::to_vec(&json!({
                         "name": "tasks",
-                        "default_model": "cmd/true",
+                        "default_model": "openai/true",
                         "stages": [{"name": "inspect:debug\\x", "type": "agent",
                             "prompt": ["inspect"]}]
                     }))

@@ -1780,7 +1780,7 @@ mod tests {
     fn repeated_definition() -> StaticDefinition {
         StaticDefinition::deserialize_owned(
             &serde_json::to_vec(&json!({
-                "name": "repeat", "default_model": "cmd/true",
+                "name": "repeat", "default_model": "openai/true",
                 "stages": [{"name": "loop", "type": "sequence", "max-iterations": 3, "body": [
                     {"name": "work", "type": "agent", "prompt": ["work"]},
                     {"name": "check", "type": "exec", "options": {"cmds": ["true"]}}
@@ -2218,7 +2218,7 @@ mod tests {
     fn definition() -> StaticDefinition {
         StaticDefinition::deserialize_owned(
             &serde_json::to_vec(&json!({
-                "name": "test", "default_model": "cmd/true",
+                "name": "test", "default_model": "openai/true",
                 "stages": [{"name":"outer", "type":"sequence", "body":[
                     {"name":"work", "type":"exec", "options":{"cmds":["true"]}},
                     {"name":"fork", "type":"parallel", "body":[
@@ -2319,7 +2319,7 @@ mod tests {
     fn inspect_plan_investigate_publish_flatten_and_lifecycle() {
         let definition = StaticDefinition::deserialize_owned(
             &serde_json::to_vec(&json!({
-                "name": "test", "default_model": "cmd/true",
+                "name": "test", "default_model": "openai/true",
                 "stages": [
                     {"name":"inspect", "type":"sequence", "body":[
                         {"name":"plan", "type":"agent", "options":{"prompt":"Plan"}},
@@ -2601,7 +2601,7 @@ mod tests {
     fn executor_child_ids_resolve_repeated_groups_via_persisted_tries() {
         let definition = StaticDefinition::deserialize_owned(
             &serde_json::to_vec(&json!({
-                "name": "test", "default_model": "cmd/true",
+                "name": "test", "default_model": "openai/true",
                 "stages": [
                     {"name":"a", "type":"sequence", "body":[
                         {"name":"fork", "type":"parallel", "body":[

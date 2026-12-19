@@ -1237,7 +1237,7 @@ mod tests {
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("demo.json");
-        std::fs::write(&path, r#"{"default_model": "cmd/true", "stages": []}"#).unwrap();
+        std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
         let definition =
             StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
                 .unwrap();

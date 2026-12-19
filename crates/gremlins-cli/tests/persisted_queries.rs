@@ -391,7 +391,7 @@ fn land_uses_committed_revision() {
         "gr-land-fixture",
         json!({"definition_revision": "committed"}),
     );
-    let definition = json!({"default_model": "cmd/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
+    let definition = json!({"default_model": "openai/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
     fs::create_dir(dir.join("definition-revisions")).unwrap();
     fs::write(
         dir.join("definition-revisions/committed.json"),

@@ -40,7 +40,7 @@ fn cumulative_usage() -> RunUsage {
 fn listing(id: &str, usage: RunUsage) -> RunListing {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("home.json");
-    std::fs::write(&path, r#"{"default_model": "cmd/true", "stages": []}"#).unwrap();
+    std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
     let definition =
         StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None).unwrap();
     let gremlin = Gremlin::init(

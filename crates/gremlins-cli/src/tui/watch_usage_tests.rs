@@ -43,7 +43,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self::with_definition(
-            r#"{"default_model": "cmd/true", "stages": [
+            r#"{"default_model": "openai/true", "stages": [
             {"name": "inspect", "type": "sequence", "body": [
                 {"name": "agent", "type": "agent", "prompt": ["Inspect"]},
                 {"name": "shell", "type": "exec", "options": {"cmds": ["true"]}},
@@ -312,7 +312,7 @@ fn execution(path: &str, stage_run_id: &str) -> RowKey {
 
 fn execution_fixture() -> Fixture {
     Fixture::with_definition(
-        r#"{"default_model": "cmd/true", "stages": [
+        r#"{"default_model": "openai/true", "stages": [
             {"name": "loop", "type": "sequence", "max-iterations": 3, "body": [
                 {"name": "work", "type": "agent", "prompt": ["Work"]},
                 {"name": "check", "type": "exec", "options": {"cmds": ["true"]}}]}]}"#,

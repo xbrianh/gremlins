@@ -47,14 +47,14 @@ fn real_startup_and_command_lines_are_persisted_once() {
     fs::create_dir_all(root.path().join("config")).unwrap();
     fs::write(
         root.path().join("config/settings.yaml"),
-        "default-model-by-stage:\n  '*': cmd/true\n",
+        "default-model-by-stage:\n  '*': openai/true\n",
     )
     .unwrap();
     let definition = root.path().join("command.json");
     fs::write(
         &definition,
         r#"{
-        "default_model": "cmd/true",
+        "default_model": "openai/true",
         "stages": [{"name": "produce", "type": "exec", "options": {
             "cmds": ["printf 'daemon-command-first\\ndaemon-command-last\\n'"]
         }}]

@@ -3954,10 +3954,10 @@ mod tests {
 
     #[test]
     fn format_config_response_splits_text_lines() {
-        let resp = serde_json::json!({"text": "project: /repo\n  model: cmd/echo\n"});
+        let resp = serde_json::json!({"text": "project: /repo\n  model: model://openai/echo\n"});
         assert_eq!(
             format_socket_response("config", &resp),
-            vec!["project: /repo", "  model: cmd/echo"]
+            vec!["project: /repo", "  model: model://openai/echo"]
         );
     }
 
@@ -3965,7 +3965,7 @@ mod tests {
     fn format_model_response_shows_resolved_model_and_source() {
         let resp = serde_json::json!({
             "type": "ok",
-            "model": "cmd/echo",
+            "model": "model://openai/echo",
             "source": "tui.json",
             "profile": null,
             "task_models": null,
@@ -3973,7 +3973,7 @@ mod tests {
         let lines = format_socket_response("model", &resp);
         assert_eq!(
             lines,
-            vec!["chat model: cmd/echo (source: tui.json)".to_string()]
+            vec!["chat model: model://openai/echo (source: tui.json)".to_string()]
         );
     }
 

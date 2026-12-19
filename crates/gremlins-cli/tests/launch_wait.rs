@@ -115,7 +115,7 @@ exit {}
     fs::write(
         &path,
         serde_json::to_vec(&json!({
-            "default_model": "cmd/true",
+            "default_model": "openai/true",
             "bootstrap": {"source": {"label": {"type": "string"}}},
             "stages": [stage]
         }))
@@ -337,7 +337,7 @@ async fn project_daemon_settings_fail_before_launch() {
     fs::create_dir(&overlay).unwrap();
     fs::write(
         overlay.join("demo.gremlin.md"),
-        "---\ndefault-model: cmd/true\n---\n# work\n```sh\ntrue\n```\n",
+        "---\ndefault-model: openai/true\n---\n# work\n```sh\ntrue\n```\n",
     )
     .unwrap();
     let settings = overlay.join("settings.yaml");

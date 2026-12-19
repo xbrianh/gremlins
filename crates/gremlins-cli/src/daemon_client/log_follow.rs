@@ -877,7 +877,7 @@ mod tests {
         .unwrap();
         gremlins::executor::state::contracts::StateStore::initialize_definition(
             &gremlins::executor::state::FileSystemStateStore::from_path(dir.clone()),
-            br#"{"default_model":"cmd/true","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
+            br#"{"default_model":"openai/true","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
         ).unwrap();
         let (mut follow, initial) =
             LogFollow::start("gr-follow-test", None, Format::Text, None).unwrap();

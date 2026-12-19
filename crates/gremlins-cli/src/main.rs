@@ -1711,7 +1711,7 @@ async fn prepare_launch(
     // `--model` is a reserved launch option, but the free-form bootstrap-arg
     // list is a trailing var-arg, so clap captures `--model` there once any
     // bootstrap input has been seen. Pull it back out before bootstrap
-    // parsing so `gremlins launch demo --goal text --model cmd/true` works.
+    // parsing so `gremlins launch demo --goal text --model openai/gpt-5` works.
     let model_override =
         extract_model_override(&mut raw_args, cli_model).map_err(InvalidInvocation)?;
     let model_override_str = model_override.clone();
@@ -2762,15 +2762,21 @@ mod tests {
                 serde_json::json!({"op": "resume", "id": "demo"}),
             ),
             (
-                vec!["gremlins", "resume", "demo", "--model", "cmd/true"],
-                serde_json::json!({"op": "resume", "id": "demo", "model": "cmd/true"}),
+                vec!["gremlins", "resume", "demo", "--model", "openai/true"],
+                serde_json::json!({"op": "resume", "id": "demo", "model": "openai/true"}),
             ),
             (
                 vec![
-                    "gremlins", "resume", "demo", "--stage", "review", "--model", "cmd/true",
+                    "gremlins",
+                    "resume",
+                    "demo",
+                    "--stage",
+                    "review",
+                    "--model",
+                    "openai/true",
                 ],
                 serde_json::json!({
-                    "op": "resume", "id": "demo", "stage": "review", "model": "cmd/true"
+                    "op": "resume", "id": "demo", "stage": "review", "model": "openai/true"
                 }),
             ),
         ] {
@@ -2798,7 +2804,13 @@ mod tests {
     #[test]
     fn launch_parser_reserves_model_after_bootstrap_inputs() {
         let cli = Cli::try_parse_from([
-            "gremlins", "launch", "demo", "--goal", "text", "--model", "cmd/true",
+            "gremlins",
+            "launch",
+            "demo",
+            "--goal",
+            "text",
+            "--model",
+            "openai/true",
         ])
         .expect("launch args must parse");
 
@@ -2814,7 +2826,7 @@ mod tests {
 
         assert_eq!(definition, "demo");
         let model_override = extract_model_override(&mut args, model).unwrap();
-        assert_eq!(model_override.as_deref(), Some("cmd/true"));
+        assert_eq!(model_override.as_deref(), Some("openai/true"));
         assert_eq!(args, vec!["--goal".to_string(), "text".to_string()]);
     }
 
@@ -2825,7 +2837,7 @@ mod tests {
             "text".to_string(),
             "--model".to_string(),
             "openai/gpt-4".to_string(),
-            "--model=cmd/true".to_string(),
+            "--model=openai/true".to_string(),
         ];
         let err = extract_model_override(&mut args, None).unwrap_err();
         assert!(err.contains("once"), "got: {err}");

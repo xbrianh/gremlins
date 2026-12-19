@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 fn definition() -> StaticDefinition {
     StaticDefinition::deserialize_owned(
         &serde_json::to_vec(&json!({
-            "name": "models", "default_model": "cmd/true",
+            "name": "models", "default_model": "openai/true",
             "stages": [
                 {"name": "work", "type": "agent", "prompt": ["work"]},
                 {"name": "check", "type": "exec", "options": {"cmds": ["true"]}}

@@ -12,6 +12,10 @@ macro_rules! daemon_logging_tests {
 #[allow(dead_code)] // `redirect_stderr` is only used by the bin and the unit tests
 mod daemon_logging;
 
+#[path = "support/scripted_peer.rs"]
+mod scripted_peer;
+use scripted_peer::scripted_peer;
+
 use gremlins::{
     definition::StaticDefinition,
     events::EventKind,
@@ -24,8 +28,6 @@ use gremlins::{
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Write},
-    net::TcpListener,
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -57,58 +59,6 @@ fn scripted_agent_logging_default_debug_and_warn() {
             fs::read_to_string(root.path().join("executor.stderr.log")).unwrap_or_default(),
         );
     }
-}
-
-/// Return a single empty completion. This deliberately exercises the agent's
-/// empty-turn warning/exhaustion path, not a synthetic LogLine producer.
-fn scripted_peer() -> (String, std::thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let peer = std::thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "agent never requested a completion"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        };
-        // Accepted sockets inherit the listener's non-blocking mode on some platforms.
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
-        let mut request = Vec::new();
-        let mut byte = [0];
-        while !request.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte).unwrap();
-            request.push(byte[0]);
-        }
-        let headers = String::from_utf8(request).unwrap();
-        let length: usize = headers
-            .lines()
-            .find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().unwrap())
-            })
-            .expect("completion request content length");
-        let mut body = vec![0; length];
-        stream.read_exact(&mut body).unwrap();
-        let body = concat!(
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"scripted\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"scripted\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0,\"total_tokens\":1}}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-    });
-    (format!("http://{address}/v1"), peer)
 }
 
 fn wait_for_log(path: &Path, marker: &str) -> String {
@@ -180,7 +130,8 @@ fn scripted_agent_logging_child() {
 fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
     let log_path = root.join("executor.log");
     let start = fs::read_to_string(&log_path).unwrap_or_default().len();
-    let (url, peer) = scripted_peer();
+    // Keep exercising the real empty-turn warning/exhaustion path.
+    let (url, peer) = scripted_peer(None);
     std::env::set_var("OPENAI_BASE_URL", url);
     std::env::set_var("OPENAI_API_KEY", "scripted-not-a-secret");
     let definition_path = root.join("agent.json");

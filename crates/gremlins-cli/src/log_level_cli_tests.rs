@@ -53,7 +53,7 @@ fn launch_log_level_parsing_and_trailing_extraction() {
                 "--log-level",
                 level,
                 "--model",
-                "cmd/true",
+                "openai/true",
             ],
         ] {
             let cli = Cli::try_parse_from(std::iter::once("gremlins").chain(args)).unwrap();

@@ -486,7 +486,7 @@ mod tests {
         let path = sandbox._dir.path().join("history.json");
         std::fs::write(
             &path,
-            r#"{"default_model": "cmd/true", "stages": [
+            r#"{"default_model": "openai/true", "stages": [
                 {"name": "work", "type": "agent", "prompt": ["Work"]}]}"#,
         )
         .unwrap();
@@ -733,7 +733,7 @@ mod tests {
         // An overlapping stale historical close must not stop a live start.
         // No subsequent log frame is required for the duration to advance.
         let exec_definition = StaticDefinition::from_expanded_bytes(
-            br#"{"default_model": "cmd/true", "stages": [{"name": "work", "type": "exec", "options": {"cmds": ["true"]}}]}"#,
+            br#"{"default_model": "openai/true", "stages": [{"name": "work", "type": "exec", "options": {"cmds": ["true"]}}]}"#,
             None,
             None,
         )
@@ -810,7 +810,7 @@ mod tests {
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig, RunUsage};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixture.json");
-        std::fs::write(&path, r#"{"default_model": "cmd/true", "stages": []}"#).unwrap();
+        std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
         let definition =
             StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
                 .unwrap();
