@@ -1,5 +1,6 @@
 use crate::tui::buffer::{line_wrapped_height, tail_window, wrapped_height, LineBuffer};
 use crate::tui::theme::DEFAULT_THEME;
+use gremlins::events::ToolStatus;
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
@@ -31,21 +32,20 @@ pub(super) fn tool_chrome_line(prefix: &str, text: &str) -> Line<'static> {
     ])
 }
 
-/// Historical tool title: muted outlined marker and italic text.
-pub(crate) fn completed_tool_line(text: &str) -> Line<'static> {
+/// Historical tool title: status-coloured outlined marker and italic text.
+pub(crate) fn completed_tool_line(text: &str, status: ToolStatus) -> Line<'static> {
+    let color = if status.is_unsuccessful() {
+        DEFAULT_THEME.danger
+    } else {
+        DEFAULT_THEME.subtle
+    };
     Line::from(vec![
-        Span::styled("◇ ", Style::default().fg(DEFAULT_THEME.subtle)),
+        Span::styled("◇ ", Style::default().fg(color)),
         Span::styled(
             text.to_string(),
-            Style::default()
-                .fg(DEFAULT_THEME.subtle)
-                .add_modifier(Modifier::ITALIC),
+            Style::default().fg(color).add_modifier(Modifier::ITALIC),
         ),
     ])
-}
-
-pub(super) fn completed_tool_title(_prefix: &str, text: &str) -> Line<'static> {
-    completed_tool_line(text)
 }
 
 /// Chrome/gold reasoning header, kept separate from the shared tool-header

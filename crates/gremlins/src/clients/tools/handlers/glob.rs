@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::clients::tools::registry::{push_str_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
-use crate::clients::tools::util::{blocking_string, parse_args, req_str};
+use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{enforce, io_enforce, resolve};
 
 pub(crate) struct GlobTool;
@@ -45,44 +45,40 @@ impl ToolHandler for GlobTool {
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        ToolOutcome::text(glob_invoke(ctx, args_json).await)
+        ToolOutcome::from(glob_invoke(ctx, args_json).await)
     }
 }
 
-pub(crate) async fn glob_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> String {
+pub(crate) async fn glob_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Result<String, String> {
     let cwd = ctx.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let args_json = args_json.to_string();
-    blocking_string(move || glob_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await
+    blocking_result(move || glob_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await
 }
 
-fn glob_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> String {
-    let args = match parse_args(args_json) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let pattern = match req_str(&args, "pattern") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+fn glob_sync(
+    cwd: Option<&Path>,
+    roots: Option<&[PathBuf]>,
+    args_json: &str,
+) -> Result<String, String> {
+    let args = parse_args(args_json)?;
+    let pattern = req_str(&args, "pattern")?;
     let search_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let base = resolve(search_path, cwd);
     let full = base.join(pattern);
     let pattern_str = full.to_string_lossy();
-    let mut matches: Vec<String> = match glob::glob(&pattern_str) {
-        Ok(paths) => paths
-            .filter_map(|p| p.ok())
-            // Drop matches that resolve outside any allowed root (e.g. via a symlink).
-            // `None` roots means containment is disabled (AllowAll).
-            .filter(|p| roots.is_none_or(|roots| io_enforce(p, roots).is_none()))
-            .map(|p| p.display().to_string())
-            .collect(),
-        Err(e) => return format!("Error: {e}"),
-    };
+    let mut matches: Vec<String> = glob::glob(&pattern_str)
+        .map_err(|e| format!("Error: {e}"))?
+        .filter_map(|p| p.ok())
+        // Drop matches that resolve outside any allowed root (e.g. via a symlink).
+        // `None` roots means containment is disabled (AllowAll).
+        .filter(|p| roots.is_none_or(|roots| io_enforce(p, roots).is_none()))
+        .map(|p| p.display().to_string())
+        .collect();
     matches.sort();
-    if matches.is_empty() {
+    Ok(if matches.is_empty() {
         "(no matches)".into()
     } else {
         matches.join("\n")
-    }
+    })
 }

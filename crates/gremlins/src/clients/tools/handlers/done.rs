@@ -32,9 +32,9 @@ impl ToolHandler for DoneTool {
     ) -> ToolOutcome {
         let args = match parse_args(args_json) {
             Ok(v) => v,
-            Err(e) => return ToolOutcome::text(e),
+            Err(e) => return ToolOutcome::from(Err(e)),
         };
         let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-        ToolOutcome::text(format!("Done. {summary}"))
+        ToolOutcome::from(Ok(format!("Done. {summary}")))
     }
 }

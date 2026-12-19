@@ -270,6 +270,7 @@ async fn watch_untyped_tool_preserves_tool_and_run_identity() {
             name: "Bash".into(),
             call: "pwd".into(),
             output: "/work".into(),
+            status: crate::events::ToolStatus::Succeeded,
         },
     );
     let event = receive(&mut rx, "tool result").await;

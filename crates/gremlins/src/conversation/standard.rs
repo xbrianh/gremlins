@@ -859,10 +859,8 @@ mod tests {
         );
     }
 
-    /// A Scout child that reads a file must have those contents attached to
-    /// the Task tool result in the parent's durable history, not only the
-    /// child's own transcript. After a further tool round the evidence must
-    /// still be present.
+    /// A Scout child's successful Read evidence must reach the parent's
+    /// durable Task tool result, while failed reads and their errors must not.
     #[tokio::test]
     async fn scout_read_observations_ride_the_task_tool_result() {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
@@ -872,6 +870,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let note = dir.path().join("note.txt");
         std::fs::write(&note, "evidence-from-child").unwrap();
+        let missing = dir.path().join("missing-evidence.txt");
 
         let task_call = MockStreamEvent::tool_call(
             "t1",
@@ -893,6 +892,14 @@ mod tests {
             ],
         ]);
         let child = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call(
+                    "r-missing",
+                    "Read",
+                    serde_json::json!({ "file_path": missing.to_str().unwrap() }),
+                ),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
             vec![
                 MockStreamEvent::tool_call(
                     "r1",
@@ -974,6 +981,10 @@ mod tests {
         assert!(
             task_result.contains("evidence-from-child"),
             "child Read evidence must ride the Task tool result, got: {task_result}"
+        );
+        assert!(
+            !task_result.contains(missing.to_str().unwrap()),
+            "failed Read path must not ride the Task tool result, got: {task_result}"
         );
     }
 

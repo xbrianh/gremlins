@@ -21,6 +21,6 @@ impl ToolHandler for MischiefTool {
         _conv: &dyn Conversation,
         _args_json: &str,
     ) -> ToolOutcome {
-        ToolOutcome::text(include_str!("../../mischief_dsl.md"))
+        ToolOutcome::from(Ok(include_str!("../../mischief_dsl.md").to_owned()))
     }
 }

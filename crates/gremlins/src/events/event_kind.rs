@@ -58,6 +58,23 @@ pub enum TaskOutcome {
     Cancelled,
 }
 
+/// Structured outcome of a tool invocation, independent of its display text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Succeeded,
+    Failed,
+    TimedOut,
+    Running,
+    Rejected,
+}
+
+impl ToolStatus {
+    pub fn is_unsuccessful(&self) -> bool {
+        matches!(self, Self::Failed | Self::TimedOut | Self::Rejected)
+    }
+}
+
 /// Every event kind that flows through the bus.
 ///
 /// Tagged with `"type"` so the wire envelope for the socket forwarder matches
@@ -160,6 +177,7 @@ pub enum EventKind {
         name: String,
         call: String,
         output: String,
+        status: ToolStatus,
     },
     #[serde(rename = "ended")]
     Ended { reason: String },

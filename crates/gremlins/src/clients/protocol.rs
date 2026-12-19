@@ -153,6 +153,8 @@ pub struct CompletedRun {
     /// the serializable transcript; the trait object itself is never serialized.
     #[serde(skip)]
     pub(crate) conversation: Option<Box<dyn Conversation>>,
+    #[serde(skip)]
+    pub(crate) evidence: String,
 }
 
 impl CompletedRun {
@@ -174,6 +176,7 @@ impl Clone for CompletedRun {
             cost_usd: self.cost_usd,
             token_usage: self.token_usage.clone(),
             conversation: self.conversation.clone(),
+            evidence: self.evidence.clone(),
         }
     }
 }

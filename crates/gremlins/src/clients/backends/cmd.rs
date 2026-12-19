@@ -544,6 +544,7 @@ impl CmdBackend {
                 cost_usd: state.cost_usd,
                 token_usage: None,
                 conversation: None,
+                evidence: String::new(),
             }
         } else {
             let (text, timed_out) =
@@ -570,6 +571,7 @@ impl CmdBackend {
                 cost_usd: None,
                 token_usage: None,
                 conversation: None,
+                evidence: String::new(),
             }
         };
 

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::clients::path_context::PathContext;
 use crate::clients::tools::{self, AgentLoopRuntime};
-use crate::events::EventContext;
+use crate::events::{EventContext, ToolStatus};
 use crate::model_uri::ModelURI;
 use crate::task_kind::TaskKind;
 use rig_core::driver::DynModel;
@@ -126,9 +126,10 @@ fn make_task_runner_at_depth(
 
             Box::pin(async move {
                 if depth >= MAX_DEPTH {
-                    return tools::ToolOutcome::text(format!(
-                        "Error: task max depth ({MAX_DEPTH}) exceeded"
-                    ));
+                    return tools::ToolOutcome {
+                        text: format!("Error: task max depth ({MAX_DEPTH}) exceeded"),
+                        status: ToolStatus::Failed,
+                    };
                 }
 
                 // A selector, when configured, may swap in a different model
@@ -164,7 +165,10 @@ fn make_task_runner_at_depth(
                 let (selected, selected_spec) = match selection {
                     Ok(selection) => selection,
                     Err(reason) => {
-                        return tools::ToolOutcome::text(format!("Task error: {reason}"));
+                        return tools::ToolOutcome {
+                            text: format!("Task error: {reason}"),
+                            status: ToolStatus::Failed,
+                        };
                     }
                 };
                 let selected_provider = selected
@@ -259,27 +263,29 @@ fn make_task_runner_at_depth(
                             has_done = out.starts_with("Done."),
                             has_md = out.starts_with("# "),
                         );
-                        // A Scout/Implement child's Read/Grep evidence rides
+                        // A Scout/Implement child's tool evidence rides
                         // the Task tool result, so the parent keeps the proof
                         // after the child loop is gone. Fork children already
                         // inherited the parent transcript — no need to repeat it.
                         let output = if kind == TaskKind::Fork {
                             out
                         } else {
-                            let evidence = completed
-                                .conversation
-                                .as_ref()
-                                .map(|conv| conv.tool_evidence())
-                                .unwrap_or_default();
+                            let evidence = completed.evidence;
                             if evidence.is_empty() {
                                 out
                             } else {
                                 format!("{out}\n\n{evidence}")
                             }
                         };
-                        tools::ToolOutcome::text(output)
+                        tools::ToolOutcome {
+                            text: output,
+                            status: ToolStatus::Succeeded,
+                        }
                     }
-                    Err(e) => tools::ToolOutcome::text(format!("Task error: {e}")),
+                    Err(e) => tools::ToolOutcome {
+                        text: format!("Task error: {e}"),
+                        status: ToolStatus::Failed,
+                    },
                 }
             })
         },
@@ -913,13 +919,8 @@ mod tests {
             Box::new(ConversationStub::new("")),
         )
         .await;
-        assert!(
-            !output.output.contains("max depth"),
-            "depth 0 should not hit guard, got: {}",
-            output.output
-        );
-
-        assert!(output.output.contains("nested reply"));
+        assert_eq!(output.status, ToolStatus::Succeeded);
+        assert!(output.text.contains("nested reply"));
         let mut stream_chain = None;
         let mut saw_reasoning = false;
         let mut saw_complete = false;
@@ -1140,10 +1141,11 @@ mod tests {
             conversation,
         )
         .await;
+        assert_eq!(output.status, ToolStatus::Failed);
         assert!(
-            output.output.starts_with("Task error: prompt size"),
+            output.text.starts_with("Task error: prompt size"),
             "oversized task prompt must be rejected before reaching the model, got: {}",
-            output.output,
+            output.text,
         );
         assert!(
             inner.requests().is_empty(),
@@ -1212,7 +1214,8 @@ mod tests {
         )
         .await;
 
-        assert_eq!(output.output, "fork reply");
+        assert_eq!(output.status, ToolStatus::Succeeded);
+        assert_eq!(output.text, "fork reply");
         // Fork must bypass task-models entirely, even when another kind is
         // configured with an override.
         assert!(
@@ -1324,11 +1327,7 @@ mod tests {
             Box::new(ConversationStub::new("")),
         )
         .await;
-        assert!(
-            !output.output.contains("Task error"),
-            "unexpected error: {}",
-            output.output
-        );
+        assert_eq!(output.status, ToolStatus::Succeeded);
 
         for req in child.requests() {
             assert_eq!(
@@ -1467,7 +1466,8 @@ mod tests {
             Box::new(ConversationStub::new("")),
         )
         .await;
-        assert_eq!(output.output, "scout result");
+        assert_eq!(output.status, ToolStatus::Succeeded);
+        assert_eq!(output.text, "scout result");
         let mut chains = HashSet::new();
         let mut nested_launches = HashSet::new();
         let mut nested_text_chains = HashSet::new();
@@ -1651,17 +1651,16 @@ mod tests {
             Box::new(ConversationStub::new("")),
         )
         .await;
+        assert_eq!(output.status, ToolStatus::Failed);
         assert!(
-            output
-                .output
-                .starts_with("Task error: backend build failed"),
+            output.text.starts_with("Task error: backend build failed"),
             "backend build failure must surface as a Task error string, got: {}",
-            output.output
+            output.text
         );
         assert!(
-            output.output.contains("missing credential"),
+            output.text.contains("missing credential"),
             "the reason must be included in the Task error, got: {}",
-            output.output
+            output.text
         );
         assert!(
             parent.requests().is_empty(),
@@ -1702,10 +1701,11 @@ mod tests {
             Box::new(ConversationStub::new("")),
         )
         .await;
+        assert_eq!(blocked.status, ToolStatus::Failed);
         assert!(
-            blocked.output.contains("max depth (3) exceeded"),
+            blocked.text.contains("max depth (3) exceeded"),
             "call at MAX_DEPTH should be rejected, got: {}",
-            blocked.output
+            blocked.text
         );
     }
 
@@ -1753,12 +1753,8 @@ mod tests {
         ));
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
         let output = handle.await.unwrap();
-        assert!(
-            !output.output.contains("Task error"),
-            "transient error must be retried, got: {}",
-            output.output
-        );
-        assert_eq!(output.output, "recovered");
+        assert_eq!(output.status, ToolStatus::Succeeded);
+        assert_eq!(output.text, "recovered");
     }
 
     /// When every attempt fails retryably, the Task still returns a string
@@ -1805,11 +1801,7 @@ mod tests {
         ));
         tokio::time::advance(std::time::Duration::from_secs(200)).await;
         let output = handle.await.unwrap();
-        assert!(
-            output.output.starts_with("Task error: "),
-            "exhausted retries must remain in the tool result, got: {}",
-            output.output
-        );
+        assert_eq!(output.status, ToolStatus::Failed);
         // Inner loop: 5 turn-level retries (6 attempts) before giving up.
         assert_eq!(
             model.requests().len(),
@@ -1879,9 +1871,9 @@ mod tests {
         for h in handles {
             let out = h.await.unwrap();
             assert!(
-                !out.output.contains("max depth"),
+                !out.text.contains("max depth"),
                 "sibling at depth 0 must not hit the recursion guard, got: {}",
-                out.output
+                out.text
             );
         }
     }

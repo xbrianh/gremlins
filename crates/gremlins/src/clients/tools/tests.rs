@@ -21,6 +21,7 @@ use crate::clients::tools::tool_specs::ToolMode;
 use crate::core::paths::*;
 use crate::events::{
     subscribe_run, CorrId, DispatchEvent, EventContext, EventKind, EventRoute, ReceiverHalf, Recv,
+    ToolStatus,
 };
 use crate::executor::state::contracts::StateStore;
 use crate::executor::state::memory_store::MemoryStore;
@@ -241,7 +242,9 @@ async fn skill_loaded_uses_correlation_but_preserves_payload_id() {
     let nested = c.clone();
     let (_sub, mut rx) = subscribe_run("test.tools.skill-correlation");
 
-    let result = load_skill_invoke(&nested, &serde_json::json!({"name": "pdf"})).await;
+    let result = load_skill_invoke(&nested, &serde_json::json!({"name": "pdf"}))
+        .await
+        .unwrap();
     assert!(result.starts_with("Skill \"pdf\" loaded successfully."));
     let event = next_tool_event(&mut rx).await;
     assert_eq!(event.corr_id(), &c.route.corr_id);
@@ -263,11 +266,14 @@ async fn read_write_roundtrip() {
     let args =
         serde_json::json!({"file_path": path.to_str().unwrap(), "content": "hello\nworld\n"})
             .to_string();
-    assert_eq!(write_invoke(&c, &args).await, "OK");
+    assert_eq!(write_invoke(&c, &args).await.unwrap(), "OK");
     let read_args = serde_json::json!({"file_path": "a.txt"}).to_string();
-    assert_eq!(read_invoke(&c, &read_args).await, "1|hello\n2|world\n");
+    assert_eq!(
+        read_invoke(&c, &read_args).await.unwrap(),
+        "1|hello\n2|world\n"
+    );
     let limited = serde_json::json!({"file_path": "a.txt", "offset": 1, "limit": 1}).to_string();
-    assert_eq!(read_invoke(&c, &limited).await, "2|world\n");
+    assert_eq!(read_invoke(&c, &limited).await.unwrap(), "2|world\n");
 }
 
 #[tokio::test]
@@ -282,12 +288,12 @@ async fn command_snapshots_are_lossy() {
     let uri = format!("bash://{id}");
     let read = serde_json::json!({"file_path": uri}).to_string();
     assert_eq!(
-        read_invoke(&c, &read).await,
+        read_invoke(&c, &read).await.unwrap(),
         "1|hit before\n2|hit \u{fffd}\n"
     );
     let grep = serde_json::json!({"path": uri, "pattern": "hit"}).to_string();
     assert_eq!(
-        grep_invoke(&c, &grep).await,
+        grep_invoke(&c, &grep).await.unwrap(),
         format!("{uri}:1:hit before\n{uri}:2:hit \u{fffd}")
     );
 }
@@ -299,18 +305,18 @@ async fn read_numbers_lines_with_true_file_line_numbers() {
     std::fs::write(dir.join("nums.txt"), "a\nb\nc\nd\n").unwrap();
     let args = serde_json::json!({"file_path": "nums.txt", "offset": 1, "limit": 2}).to_string();
     assert_eq!(
-        read_invoke(&c, &args).await,
+        read_invoke(&c, &args).await.unwrap(),
         "2|b\n3|c\n\n[Read with offset=3 to continue...]"
     );
 
     // No trailing newline and empty files stay well-formed.
     std::fs::write(dir.join("no-newline.txt"), "x\ny").unwrap();
     let args = serde_json::json!({"file_path": "no-newline.txt"}).to_string();
-    assert_eq!(read_invoke(&c, &args).await, "1|x\n2|y");
+    assert_eq!(read_invoke(&c, &args).await.unwrap(), "1|x\n2|y");
 
     std::fs::write(dir.join("empty.txt"), "").unwrap();
     let args = serde_json::json!({"file_path": "empty.txt"}).to_string();
-    assert_eq!(read_invoke(&c, &args).await, "");
+    assert_eq!(read_invoke(&c, &args).await.unwrap(), "");
 }
 
 #[tokio::test]
@@ -323,14 +329,20 @@ async fn edit_replaces_unique() {
         "edits": [{"old_string": "foo", "new_string": "baz"}]
     })
     .to_string();
-    assert!(edit_invoke(&c, &dup).await.contains("not unique"));
+    assert!(edit_invoke(&c, &dup)
+        .await
+        .unwrap_err()
+        .contains("not unique"));
     std::fs::write(dir.join("b.txt"), "foo bar").unwrap();
     let ok = serde_json::json!({
         "file_path": "b.txt",
         "edits": [{"old_string": "foo", "new_string": "baz"}]
     })
     .to_string();
-    assert!(edit_invoke(&c, &ok).await.contains("Applied 1 edit"));
+    assert!(edit_invoke(&c, &ok)
+        .await
+        .unwrap()
+        .contains("Applied 1 edit"));
     assert_eq!(
         std::fs::read_to_string(dir.join("b.txt")).unwrap(),
         "baz bar"
@@ -451,20 +463,26 @@ async fn bash_echo_and_env() {
     let dir = tmp();
     let mut c = ctx(&dir);
     let args = serde_json::json!({"command": "echo hi"}).to_string();
-    assert_eq!(bash_invoke(&c, &args, "tool-test-id").await.0.trim(), "hi");
+    assert_eq!(
+        bash_invoke(&c, &args, "tool-test-id").await.text.trim(),
+        "hi"
+    );
     c.extra_env = Some(HashMap::from([("GREMLIN_TEST_TOKEN".into(), "abc".into())]));
     let env_args = serde_json::json!({"command": "printf %s \"$GREMLIN_TEST_TOKEN\""}).to_string();
-    assert_eq!(bash_invoke(&c, &env_args, "tool-test-id").await.0, "abc");
+    assert_eq!(bash_invoke(&c, &env_args, "tool-test-id").await.text, "abc");
     let fail = serde_json::json!({"command": "exit 7"}).to_string();
-    assert!(bash_invoke(&c, &fail, "tool-test-id")
-        .await
-        .0
-        .starts_with("[exit 7]"));
+    assert_eq!(
+        bash_invoke(&c, &fail, "tool-test-id").await.status,
+        ToolStatus::Failed
+    );
     // Process substitution is bash-only; `sh` would fail here, proving
     // the interpreter is `bash` rather than a POSIX shell.
     let bash_only = serde_json::json!({"command": "diff <(echo a) <(echo a)"}).to_string();
     assert_eq!(
-        bash_invoke(&c, &bash_only, "tool-test-id").await.0.trim(),
+        bash_invoke(&c, &bash_only, "tool-test-id")
+            .await
+            .text
+            .trim(),
         ""
     );
 }
@@ -481,7 +499,7 @@ async fn bash_streaming_emits_completed_lines_and_final_flush() {
     // No trailing newline: the final flush must emit the trailing partial
     // with an appended `\n`.
     let args = serde_json::json!({ "command": "printf 'a\\nbb\\nccc'" }).to_string();
-    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
+    let out = bash_invoke(&c, &args, "tool-test-id").await.text;
     assert_eq!(out, "a\nbb\nccc");
 
     let mut chunks = Vec::new();
@@ -513,9 +531,9 @@ async fn bash_interleaved_stdout_stderr_preserves_observed_order() {
         c.command_streams = Some(CommandStreams::new(store));
         // Delays make the observed pipe ordering deterministic.
         let args = serde_json::json!({"command": "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'; sleep 0.1; printf 'err2\\n' >&2"}).to_string();
-        let (out, code) = bash_invoke(&c, &args, "ordering-tool-id").await;
-        assert_eq!(code, Some(0));
-        assert_eq!(out, "out1\nerr1\nout2\nerr2\n");
+        let outcome = bash_invoke(&c, &args, "ordering-tool-id").await;
+        assert_eq!(outcome.status, ToolStatus::Succeeded);
+        assert_eq!(outcome.text, "out1\nerr1\nout2\nerr2\n");
     }
 }
 
@@ -611,7 +629,7 @@ async fn bash_timeout_result_honors_output_cap() {
     std::fs::write(dir.join("payload.txt"), &body).unwrap();
     let args =
         serde_json::json!({"command": "cat payload.txt; sleep 10", "timeout": 1}).to_string();
-    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
+    let out = bash_invoke(&c, &args, "tool-test-id").await.text;
     assert!(out.len() <= 256, "{out:?}");
     assert!(out.starts_with("[timeout]\n"), "{out}");
     assert!(out.contains(&format!("{} bytes", body.len())), "{out}");
@@ -639,7 +657,7 @@ async fn bash_timeout_kills_descendant_process_group() {
         child = child_pid.display(),
     );
     let args = serde_json::json!({ "command": command, "timeout": 1 }).to_string();
-    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
+    let out = bash_invoke(&c, &args, "tool-test-id").await.text;
     assert_eq!(out, "[timeout]\nbefore timeout\n");
 
     let read_pid = |path: &std::path::Path| -> u32 {
@@ -673,7 +691,7 @@ async fn bash_timeout_zero_is_clamped() {
     let dir = tmp();
     let c = ctx(&dir);
     let args = serde_json::json!({"command": "echo ok", "timeout": 0}).to_string();
-    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
+    let out = bash_invoke(&c, &args, "tool-test-id").await.text;
     assert_eq!(out.trim(), "ok");
     assert!(!out.contains("[timeout]"));
 }
@@ -689,7 +707,7 @@ async fn bash_invoke_respects_cwd() {
         ..ctx(&dir)
     };
     let args = serde_json::json!({"command": "pwd; ls"}).to_string();
-    let output = bash_invoke(&c, &args, "tool-test-id").await.0;
+    let output = bash_invoke(&c, &args, "tool-test-id").await.text;
     assert!(
         output.contains(dir.to_str().unwrap()),
         "bash_invoke pwd must contain cwd={}, got: {output}",
@@ -716,7 +734,7 @@ async fn bash_invoke_cwd_none_uses_project_root() {
     };
     let expected = canonicalize_or_ancestor(&dir);
     let args = serde_json::json!({"command": "pwd"}).to_string();
-    let output = bash_invoke(&c, &args, "tool-test-id").await.0;
+    let output = bash_invoke(&c, &args, "tool-test-id").await.text;
     assert!(
         output.trim().contains(expected.to_str().unwrap()),
         "bash_invoke with cwd=None should use project_root={}, got: {output}",
@@ -733,12 +751,12 @@ async fn grep_and_glob() {
     std::fs::create_dir(dir.join("sub")).unwrap();
     std::fs::write(dir.join("sub/three.rs"), "fn alpha() {}\n").unwrap();
     let grep_args = serde_json::json!({"pattern": "alpha", "glob": "*.rs"}).to_string();
-    let out = grep_invoke(&c, &grep_args).await;
+    let out = grep_invoke(&c, &grep_args).await.unwrap();
     assert!(out.contains("one.rs:1:fn alpha() {}"));
     assert!(out.contains("three.rs:1:fn alpha() {}"));
     assert!(!out.contains("two.py"));
     let glob_args = serde_json::json!({"pattern": "**/*.rs"}).to_string();
-    let found = glob_invoke(&c, &glob_args).await;
+    let found = glob_invoke(&c, &glob_args).await.unwrap();
     assert!(found.contains("one.rs"));
     assert!(found.contains("three.rs"));
     assert!(!found.contains("two.py"));
@@ -757,7 +775,7 @@ async fn grep_context_expands_with_line_numbers_and_clips() {
         "context_after": 1
     })
     .to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let p = path.display();
     assert_eq!(
         out,
@@ -778,7 +796,7 @@ async fn grep_context_separates_non_contiguous_blocks() {
         "context_after": 1
     })
     .to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let p = path.display();
     assert_eq!(
         out,
@@ -799,7 +817,7 @@ async fn grep_context_merges_touching_windows() {
         "context_after": 1
     })
     .to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let p = path.display();
     assert_eq!(out, format!("{p}-1-a\n{p}:2:b\n{p}-3-c\n{p}:4:d\n{p}-5-e"));
 }
@@ -819,7 +837,7 @@ async fn grep_context_max_matches_counts_matches_not_lines() {
         "context_after": 1
     })
     .to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let p = path.display();
     // All ten lines match, but only three are admitted; the fourth match
     // must be excluded entirely rather than emitted as `-` context.
@@ -842,7 +860,7 @@ async fn grep_without_context_is_byte_identical_to_legacy_format() {
         "context_after": 0
     })
     .to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     assert_eq!(out, format!("{}:2:b", path.display()));
 }
 
@@ -858,7 +876,7 @@ async fn grep_context_directory_walk_uses_same_matcher() {
         "context_after": 1
     })
     .to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let root = canonicalize_or_ancestor(&dir);
     let a = root.join(".").join("a.txt");
     let b = root.join(".").join("b.txt");
@@ -893,7 +911,7 @@ async fn grep_and_glob_skip_symlink_escape() {
 
     let c = ctx(&worktree);
     let grep_args = serde_json::json!({"pattern": "alpha"}).to_string();
-    let out = grep_invoke(&c, &grep_args).await;
+    let out = grep_invoke(&c, &grep_args).await.unwrap();
     assert!(
         out.contains("ok.rs"),
         "in-worktree file should match: {out}"
@@ -908,7 +926,7 @@ async fn grep_and_glob_skip_symlink_escape() {
     );
 
     let glob_args = serde_json::json!({"pattern": "**/*.rs"}).to_string();
-    let found = glob_invoke(&c, &glob_args).await;
+    let found = glob_invoke(&c, &glob_args).await.unwrap();
     assert!(
         found.contains("ok.rs"),
         "in-worktree file should glob: {found}"
@@ -929,10 +947,11 @@ async fn grep_no_matches_and_bad_regex() {
     let c = ctx(&dir);
     std::fs::write(dir.join("z.txt"), "nothing").unwrap();
     let none = serde_json::json!({"pattern": "zzz"}).to_string();
-    assert_eq!(grep_invoke(&c, &none).await, "(no matches)");
+    assert_eq!(grep_invoke(&c, &none).await.unwrap(), "(no matches)");
     let bad = serde_json::json!({"pattern": "["}).to_string();
     assert!(grep_invoke(&c, &bad)
         .await
+        .unwrap_err()
         .starts_with("Error: invalid regex"));
 }
 
@@ -943,7 +962,7 @@ async fn grep_max_matches_from_args() {
     let body: String = (0..50).map(|i| format!("hit {i}\n")).collect();
     std::fs::write(dir.join("hits.txt"), body).unwrap();
     let args = serde_json::json!({"pattern": "hit", "max_matches": 10}).to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines.len(), 11, "got: {out}");
     assert!(out.ends_with("[truncated at 10 matches]"));
@@ -956,7 +975,7 @@ async fn grep_exact_max_matches_is_not_truncated() {
     let body: String = (0..10).map(|i| format!("hit {i}\n")).collect();
     std::fs::write(dir.join("hits.txt"), body).unwrap();
     let args = serde_json::json!({"pattern": "hit", "max_matches": 10}).to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines.len(), 10, "got: {out}");
     assert!(!out.contains("[truncated"));
@@ -974,7 +993,7 @@ async fn grep_exact_max_matches_file_path_is_not_truncated() {
         "max_matches": 10
     })
     .to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines.len(), 10, "got: {out}");
     assert!(!out.contains("[truncated"));
@@ -987,7 +1006,7 @@ async fn grep_max_matches_defaults_to_2000() {
     let body: String = (0..2100).map(|i| format!("hit {i}\n")).collect();
     std::fs::write(dir.join("hits.txt"), body).unwrap();
     let args = serde_json::json!({"pattern": "hit"}).to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines.len(), 2001, "got {} lines", lines.len());
     assert!(out.ends_with("[truncated at 2000 matches]"));
@@ -1000,7 +1019,7 @@ async fn grep_max_matches_larger_than_default() {
     let body: String = (0..3000).map(|i| format!("hit {i}\n")).collect();
     std::fs::write(dir.join("hits.txt"), body).unwrap();
     let args = serde_json::json!({"pattern": "hit", "max_matches": 5000}).to_string();
-    let out = grep_invoke(&c, &args).await;
+    let out = grep_invoke(&c, &args).await.unwrap();
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines.len(), 3000, "got {} lines", lines.len());
     assert!(!out.contains("[truncated"));
@@ -1043,8 +1062,9 @@ async fn websearch_fetches_url() {
     let (url, server) = spawn_http_server("hello from local server\n".into(), true);
     let args = serde_json::json!({ "url": url }).to_string();
     let out = websearch_invoke(&c, &args, "tool-test-id").await;
+    assert_eq!(out.status, ToolStatus::Succeeded);
     server.join().unwrap();
-    assert_eq!(out, "hello from local server");
+    assert_eq!(out.text, "hello from local server");
 }
 
 #[tokio::test]
@@ -1056,6 +1076,8 @@ async fn websearch_preserves_curl_diagnostics() {
     let url = format!("http://127.0.0.1:{}/", unused_local_port());
     let args = serde_json::json!({ "url": url, "timeout": 5 }).to_string();
     let out = websearch_invoke(&c, &args, "tool-test-id").await;
+    assert_eq!(out.status, ToolStatus::Failed);
+    let out = out.text;
     assert!(out.starts_with("[exit"), "got: {out:?}");
     assert!(out.contains("curl:"), "got: {out:?}");
     assert!(out.contains("Failed to connect"), "got: {out:?}");
@@ -1073,6 +1095,8 @@ async fn websearch_oversized_response_kept_within_cap() {
     let cap = 64;
     let args = serde_json::json!({ "url": url, "timeout": 5 }).to_string();
     let out = websearch_invoke_with_cap(&c, &args, cap, "tool-test-id").await;
+    assert_eq!(out.status, ToolStatus::Succeeded);
+    let out = out.text;
     server.join().unwrap();
     assert!(out.starts_with("[truncated at 64 bytes]\n"), "got: {out:?}");
     assert!(out.contains("0123456789"), "got: {out:?}");
@@ -1255,14 +1279,18 @@ fn validate_tool_args_load_skill() {
 #[tokio::test]
 async fn load_skill_invoke_missing_name() {
     let c = ctx(&tmp());
-    let result = load_skill_invoke(&c, &serde_json::json!({})).await;
+    let result = load_skill_invoke(&c, &serde_json::json!({}))
+        .await
+        .unwrap_err();
     assert!(result.starts_with("Error: missing 'name'"), "got: {result}");
 }
 
 #[tokio::test]
 async fn load_skill_invoke_no_skills_configured() {
     let c = ctx(&tmp());
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "pdf"})).await;
+    let result = load_skill_invoke(&c, &serde_json::json!({"name": "pdf"}))
+        .await
+        .unwrap_err();
     assert!(
         result.starts_with("Error: LoadSkill is only available in chat sessions"),
         "got: {result}"
@@ -1274,7 +1302,9 @@ async fn load_skill_unknown_name() {
     let _lock = EnvGuard::lock();
     let mut c = ctx(&tmp());
     c.discovered_skills = Some(Arc::new(vec![]));
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "nonexistent"})).await;
+    let result = load_skill_invoke(&c, &serde_json::json!({"name": "nonexistent"}))
+        .await
+        .unwrap_err();
     assert!(
         result.starts_with("Error: skill \"nonexistent\" not found"),
         "got: {result}"
@@ -1299,7 +1329,9 @@ async fn load_skill_rejects_disable_model_invocation() {
         files: vec![],
     };
     c.discovered_skills = Some(Arc::new(vec![loaded]));
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "secret-ops"})).await;
+    let result = load_skill_invoke(&c, &serde_json::json!({"name": "secret-ops"}))
+        .await
+        .unwrap_err();
     assert!(
         result.starts_with("Error: skill \"secret-ops\" is not available for model invocation"),
         "got: {result}"
@@ -1325,7 +1357,9 @@ async fn load_skill_success_body_free() {
         files: vec![],
     };
     c.discovered_skills = Some(Arc::new(vec![loaded]));
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "pdf"})).await;
+    let result = load_skill_invoke(&c, &serde_json::json!({"name": "pdf"}))
+        .await
+        .unwrap();
     assert!(
         result.starts_with("Skill \"pdf\" loaded successfully."),
         "got: {result}"
@@ -2375,7 +2409,7 @@ fn edit_not_found_shows_first_line() {
         "edits": [{"old_string": "fn alpha() {}", "new_string": ""}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("Error: old_string not found"));
     assert!(result.contains("fn alpha() {}"));
 }
@@ -2389,7 +2423,7 @@ fn edit_empty_old_string() {
         "edits": [{"old_string": "", "new_string": ""}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("old_string is empty"));
 }
 
@@ -2403,7 +2437,7 @@ fn edit_not_found_whitespace_only_first_line() {
         "edits": [{"old_string": "\n  fn alpha() {}", "new_string": ""}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("first line is empty"));
 }
 
@@ -2419,7 +2453,7 @@ fn edit_not_found_multibyte_truncation() {
         "edits": [{"old_string": old, "new_string": ""}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("old_string not found"));
     // The needle should be truncated to 80 chars, not 80 bytes.
     // 100 é's is 200 bytes, so untruncated needle would be 200 bytes.
@@ -2437,7 +2471,7 @@ fn edit_not_found_multibyte_context() {
         "edits": [{"old_string": "fn alpha() {\n  x = 1\n}", "new_string": ""}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("did you mean to match"));
     // Must not panic on byte-slice boundary.
 }
@@ -2455,7 +2489,7 @@ fn edit_batch_three_non_overlapping() {
         ]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap();
     assert!(result.starts_with("Applied 3 edits"), "got: {result}");
     assert_eq!(
         std::fs::read_to_string(dir.join("x.txt")).unwrap(),
@@ -2478,7 +2512,7 @@ fn edit_batch_overlap_second_not_found() {
         ]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("old_string not found"), "got: {result}");
 }
 
@@ -2487,7 +2521,7 @@ fn edit_batch_empty_rejected() {
     let dir = tmp();
     std::fs::write(dir.join("x.txt"), "x\n").unwrap();
     let args = serde_json::json!({"file_path": "x.txt", "edits": []}).to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("no edits provided"));
 }
 
@@ -2496,7 +2530,7 @@ fn edit_batch_missing_edits_key() {
     let dir = tmp();
     std::fs::write(dir.join("x.txt"), "x\n").unwrap();
     let args = serde_json::json!({"file_path": "x.txt"}).to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("missing 'edits'"));
 }
 
@@ -2512,7 +2546,7 @@ fn edit_scoped_match_replaces_within_scope() {
         "edits": [{"old_string": "alpha", "new_string": "ALPHA", "start_line": 3, "end_line": 3}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap();
     assert!(result.starts_with("Applied 1 edit"), "got: {result}");
     assert!(result.contains("ALPHA"), "got: {result}");
     assert_eq!(
@@ -2530,7 +2564,7 @@ fn edit_scope_end_beyond_eof_clamps() {
         "edits": [{"old_string": "target", "new_string": "TARGET", "start_line": 2, "end_line": 100}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap();
     assert!(result.starts_with("Applied 1 edit"), "got: {result}");
     assert!(result.contains("TARGET"), "got: {result}");
     assert_eq!(
@@ -2552,7 +2586,7 @@ fn edit_both_scoped_and_unscoped() {
         ]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap();
     assert!(result.starts_with("Applied 2 edits"), "got: {result}");
     assert_eq!(
         std::fs::read_to_string(dir.join("f.txt")).unwrap(),
@@ -2575,7 +2609,7 @@ fn edit_mixed_overlap_second_not_found() {
         ]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("old_string not found"), "got: {result}");
 }
 
@@ -2588,7 +2622,7 @@ fn edit_neither_old_string_nor_start_line_error() {
         "edits": [{"new_string": "x"}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("missing 'old_string'"));
 }
 
@@ -2602,7 +2636,7 @@ fn edit_end_line_without_start_line_accepted() {
         "edits": [{"old_string": "line1", "new_string": "x", "end_line": 2}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap();
     assert!(result.starts_with("Applied 1 edit"), "got: {result}");
     assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "x\n");
 }
@@ -2619,7 +2653,7 @@ fn edit_scope_start_gt_end_clamped() {
         "edits": [{"old_string": "line1", "new_string": "x", "start_line": 2, "end_line": 1}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("old_string not found"), "got: {result}");
     assert!(result.contains("between lines 2-1"), "got: {result}");
 }
@@ -2635,7 +2669,7 @@ fn edit_scope_start_beyond_eof_clamped() {
         "edits": [{"old_string": "line1", "new_string": "x", "start_line": 3, "end_line": 3}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("old_string not found"), "got: {result}");
 }
 
@@ -2649,7 +2683,7 @@ fn edit_scope_start_line_zero_clamped() {
         "edits": [{"old_string": "line1", "new_string": "x", "start_line": 0, "end_line": 1}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap();
     assert!(result.starts_with("Applied 1 edit"), "got: {result}");
     assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "x\n");
 }
@@ -2664,7 +2698,7 @@ fn edit_scoped_match_missing_outside_scope() {
         "edits": [{"old_string": "target", "new_string": "TARGET", "start_line": 3, "end_line": 3}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("old_string not found"), "got: {result}");
     assert!(result.contains("between lines 3-3"), "got: {result}");
 }
@@ -2679,7 +2713,7 @@ fn edit_scoped_match_start_line_only() {
         "edits": [{"old_string": "target", "new_string": "TARGET", "start_line": 3}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap();
     assert!(result.starts_with("Applied 1 edit"), "got: {result}");
     assert!(result.contains("TARGET"), "got: {result}");
     assert_eq!(
@@ -2698,7 +2732,7 @@ fn edit_scoped_match_still_non_unique() {
         "edits": [{"old_string": "dup", "new_string": "DUP", "start_line": 1, "end_line": 3}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("not unique"), "got: {result}");
 }
 
@@ -2711,7 +2745,7 @@ fn edit_scope_rejects_non_integer_start_line() {
         "edits": [{"old_string": "line1", "new_string": "x", "start_line": "2", "end_line": 2}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("must be an integer"), "got: {result}");
     assert!(result.contains("start_line"), "got: {result}");
 }
@@ -2725,7 +2759,7 @@ fn edit_scope_rejects_non_integer_end_line() {
         "edits": [{"old_string": "line1", "new_string": "x", "start_line": 1, "end_line": "2"}]
     })
     .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
+    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
     assert!(result.contains("must be an integer"), "got: {result}");
     assert!(result.contains("end_line"), "got: {result}");
 }
@@ -2758,7 +2792,7 @@ async fn task_callback_called_when_set() {
         assert_eq!(raw_tool_call_id, "tool-test-id");
         assert_eq!(turn, 42);
         *called2.lock().unwrap() = true;
-        Box::pin(async move { ToolOutcome::text(format!("task result: {kind} / {prompt}")) })
+        Box::pin(async move { Ok(format!("task result: {kind} / {prompt}")).into() })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2777,7 +2811,7 @@ async fn task_callback_called_when_set() {
 async fn task_empty_prompt_returns_error() {
     let dir = tmp();
     let task_fn: TaskFn = Arc::new(|_launch, _history| {
-        Box::pin(async move { ToolOutcome::text("should not be called") })
+        Box::pin(async move { Ok("should not be called".to_string()).into() })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2801,7 +2835,7 @@ async fn task_unknown_kind_rejected_before_callback() {
     let called2 = called.clone();
     let task_fn: TaskFn = Arc::new(move |_launch, _history| {
         *called2.lock().unwrap() = true;
-        Box::pin(async move { ToolOutcome::text("should not be called") })
+        Box::pin(async move { Ok("should not be called".to_string()).into() })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2821,7 +2855,7 @@ async fn task_unknown_kind_rejected_before_callback() {
 async fn task_result_is_headered_with_kind() {
     let dir = tmp();
     let task_fn: TaskFn =
-        Arc::new(|_launch, _history| Box::pin(async move { ToolOutcome::text("body") }));
+        Arc::new(|_launch, _history| Box::pin(async move { Ok("body".to_string()).into() }));
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
         event_payload_id: String::new(),
@@ -3198,7 +3232,7 @@ async fn invoke_does_not_cap_task() {
     let _env = crate::test_support::EnvGuard::lock();
     let dir = tmp();
     let task_fn: TaskFn =
-        Arc::new(|_launch, _history| Box::pin(async move { ToolOutcome::text("x".repeat(500)) }));
+        Arc::new(|_launch, _history| Box::pin(async move { Ok("x".repeat(500)).into() }));
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
         event_payload_id: String::new(),
@@ -3280,21 +3314,10 @@ async fn allow_all_permits_out_of_roots_bash() {
     let c = allow_all_ctx(&dir);
     // /etc/passwd is outside every root; bash_check must not deny it.
     let args = serde_json::json!({"command": "cat /etc/passwd"}).to_string();
-    let result = invoke("tool-test-id", "Bash", &c, &args).await;
-    assert!(
-        !result.contains("outside sandbox"),
-        "AllowAll must bypass bash_check, got: {result}"
-    );
-    // The command must actually run and succeed, not merely fail in some
-    // other way (e.g. "invalid sandbox root" from empty roots).
-    assert!(
-        result.contains("root:"),
-        "AllowAll bash must read /etc/passwd, got: {result}"
-    );
-    assert!(
-        !result.starts_with("[exit"),
-        "AllowAll bash must exit 0, got: {result}"
-    );
+    let conversation = crate::clients::conversation::ConversationStub::new("");
+    let outcome = invoke_with_conversation("tool-test-id", "Bash", &c, &args, &conversation).await;
+    assert_eq!(outcome.status, ToolStatus::Succeeded);
+    assert!(outcome.text.contains("root:"), "got: {}", outcome.text);
 }
 
 #[test]
@@ -3321,4 +3344,72 @@ fn empty_roots_still_deny_bash_check() {
     // never "allow all".
     let err = bash_check(&[], "cat /etc/passwd", Some(&dir)).unwrap();
     assert!(err.contains("invalid sandbox root"), "got: {err}");
+}
+
+#[tokio::test]
+async fn statuses() {
+    use crate::clients::conversation::ConversationStub;
+    use serde_json::json;
+    use ToolStatus::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("present.txt"), "visible\n").unwrap();
+    let mut runtime = ctx(dir.path());
+    runtime.task_fn = Some(Arc::new(|_, _| {
+        Box::pin(async { Err("worker failed".to_string()).into() })
+    }));
+    let conversation = ConversationStub::new("");
+    let cases = [
+        (
+            "file read",
+            "Read",
+            json!({"file_path": "present.txt"}),
+            Succeeded,
+        ),
+        (
+            "missing file",
+            "Read",
+            json!({"file_path": "missing.txt"}),
+            Failed,
+        ),
+        ("zero exit", "Bash", json!({"command": "exit 0"}), Succeeded),
+        ("nonzero exit", "Bash", json!({"command": "exit 1"}), Failed),
+        (
+            "timeout",
+            "Bash",
+            json!({"command": "sleep 30", "timeout": 1}),
+            TimedOut,
+        ),
+        (
+            "background",
+            "Bash",
+            json!({"command": "sleep 30", "run_in_background": true}),
+            Running,
+        ),
+        (
+            "worker failure",
+            "Task",
+            json!({"kind": "Scout", "prompt": "inspect"}),
+            Failed,
+        ),
+        ("unknown tool", "Unknown", json!({}), Rejected),
+        (
+            "sandbox denial",
+            "Read",
+            json!({"file_path": "../outside.txt"}),
+            Rejected,
+        ),
+    ];
+    for (label, name, args, expected) in cases {
+        let mut runtime = runtime.clone();
+        if expected == Running {
+            runtime.background_commands = Some(BackgroundCommands::for_run("statuses"));
+        }
+        let outcome =
+            invoke_with_conversation(label, name, &runtime, &args.to_string(), &conversation).await;
+        if let Some(commands) = &runtime.background_commands {
+            commands.stop_all().await;
+        }
+        assert_eq!(outcome.status, expected, "{label}: {}", outcome.text);
+    }
 }

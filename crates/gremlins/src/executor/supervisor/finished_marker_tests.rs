@@ -432,13 +432,14 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         };
         // exec preserves the printed PID, so ESRCH proves the direct child was
         // killed AND reaped, rather than merely left as a zombie.
-        let (text, code) = bash_invoke(
+        let outcome = bash_invoke(
             &runtime,
             r#"{"command":"printf '%s\\n' \"$$\"; exec sleep 300","timeout":1}"#,
             "background-marker",
         )
         .await;
-        assert_eq!(code, None);
+        assert_eq!(outcome.status, crate::events::ToolStatus::Running);
+        let text = outcome.text;
         assert!(
             text.starts_with("[still running in background]\nbash://"),
             "{text}"

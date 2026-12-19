@@ -8,6 +8,7 @@ use crate::clients::format::format_tool_call_parts;
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
 use crate::clients::tools::util::{parse_args, req_str};
+use crate::events::ToolStatus;
 
 use crate::clients::tools::running_command::{
     apply_env_to_command, emit_live_lines, LineScanner, ProcessGroupGuard,
@@ -44,7 +45,7 @@ impl ToolHandler for WebSearchTool {
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        ToolOutcome::text(websearch_invoke(ctx, args_json, id).await)
+        websearch_invoke(ctx, args_json, id).await
     }
 }
 
@@ -90,12 +91,12 @@ fn format_websearch_output(
     marker: &str,
     capped: bool,
     status: std::process::ExitStatus,
-) -> String {
+) -> Result<String, String> {
     let text = String::from_utf8_lossy(&combined).trim().to_string();
     if capped {
-        format!("{marker}{text}")
+        Ok(format!("{marker}{text}"))
     } else if status.success() {
-        text
+        Ok(text)
     } else {
         let code = status.code().unwrap_or_else(|| {
             #[cfg(unix)]
@@ -108,11 +109,15 @@ fn format_websearch_output(
             #[allow(unreachable_code)]
             1
         });
-        format!("[exit {code}]\n{text}")
+        Err(format!("[exit {code}]\n{text}"))
     }
 }
 
-pub(crate) async fn websearch_invoke(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> String {
+pub(crate) async fn websearch_invoke(
+    ctx: &AgentLoopRuntime,
+    args_json: &str,
+    id: &str,
+) -> ToolOutcome {
     let cap = ctx.limits.max_tool_output_bytes;
     websearch_invoke_with_cap(ctx, args_json, cap, id).await
 }
@@ -122,15 +127,21 @@ pub(crate) async fn websearch_invoke_with_cap(
     args_json: &str,
     cap: u64,
     id: &str,
-) -> String {
-    let args = match parse_args(args_json) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let url = match req_str(&args, "url") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+) -> ToolOutcome {
+    match try_websearch_invoke_with_cap(ctx, args_json, cap, id).await {
+        Ok(outcome) => outcome,
+        Err(text) => Err(text).into(),
+    }
+}
+
+async fn try_websearch_invoke_with_cap(
+    ctx: &AgentLoopRuntime,
+    args_json: &str,
+    cap: u64,
+    id: &str,
+) -> Result<ToolOutcome, String> {
+    let args = parse_args(args_json)?;
+    let url = req_str(&args, "url")?;
     let call = format_tool_call_parts("WebSearch", &args);
     let timeout_secs = args
         .get("timeout")
@@ -163,10 +174,7 @@ pub(crate) async fn websearch_invoke_with_cap(
     // cap and kill the process group as a belt-and-suspenders measure.
     let max_filesize = if cap > 0 { cap } else { 64 * 1024 * 1024 };
     let mut cmd = build_websearch_cmd(url, timeout_secs, max_filesize, ctx);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return format!("Error: {e}"),
-    };
+    let mut child = cmd.spawn().map_err(|e| format!("Error: {e}"))?;
     // `curl` is a group leader; its pgid matches its pid on POSIX. Capture
     // the pid *before* taking stdout/stderr because `tokio::process::Child::
     // id()` returns `None` once the handles have been reaped.
@@ -250,7 +258,10 @@ pub(crate) async fn websearch_invoke_with_cap(
     let capped = match tokio::time::timeout(Duration::from_secs(timeout_secs), read_all).await {
         Err(_) => {
             // `process_group_guard` fires as this function returns.
-            return "[timeout]".into();
+            return Ok(ToolOutcome {
+                text: "[timeout]".into(),
+                status: ToolStatus::TimedOut,
+            });
         }
         Ok(capped) => capped,
     };
@@ -265,7 +276,7 @@ pub(crate) async fn websearch_invoke_with_cap(
         Err(e) => {
             #[cfg(unix)]
             process_group_guard.disarm();
-            return format!("Error: {e}");
+            return Err(format!("Error: {e}"));
         }
     };
     #[cfg(unix)]
@@ -275,5 +286,10 @@ pub(crate) async fn websearch_invoke_with_cap(
     if let Some(limit) = data_limit {
         combined.truncate(limit);
     }
-    format_websearch_output(combined, &marker, capped, status)
+    let mut outcome: ToolOutcome =
+        format_websearch_output(combined, &marker, capped, status).into();
+    if !capped && status.code() == Some(28) {
+        outcome.status = ToolStatus::TimedOut;
+    }
+    Ok(outcome)
 }

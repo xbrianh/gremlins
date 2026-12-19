@@ -146,12 +146,12 @@ chat-only; headless and nested Task execution are unchanged.
 - Chat layout is transcript, reasoning band, input bar, info bar. Only the transcript FIFO produces scrollback overflow. Input and info bars stay pinned.
 - Prompt, response, system, and committed tool blocks share one styled FIFO. Model text is sealed before a new tool appears, preserving arrival order.
 - Live tool titles reserve wrapped rows immediately, even without output: chrome gold `◆ ` and upright theme text. Routed call IDs own independent slots; Task progress updates that same title with stats. Live output is display-only, tail-anchored, capped, and ANSI-stripped.
-- All tools use the same completed commit path, including title-only tools: subtle grey `◇ ` and subtle italic titles, retaining a short body tail. Live styling never enters the FIFO or scrollback; finishing one call leaves active siblings unchanged.
+- All tools use the same completed commit path, including title-only tools: `◇ ` and italic titles, danger-coloured when the required `ToolResult.status.is_unsuccessful()` is true, otherwise subtle grey, retaining a short body tail. Both session chat and selected execution pass the decoded typed status; never infer failure from output text or JSON fields. The committed FIFO and terminal scrollback retain this colour. Live styling never enters the FIFO or scrollback; finishing one call leaves active siblings unchanged.
 - HOME turn blocks have one blank boundary row: prompt, prose sections, completed tools with displayed bodies, and committed reasoning titles. Adjacent completed title-only calls share a compact block, including reconciled calls. Titles stay against their bodies; existing boundary whitespace counts toward separation, and paragraph/literal blanks remain intact. No outer padding is added; turn rules are unchanged.
 - Each live call is a separate block, even before output. Live gaps are layout-only and disappear with their calls. Measurement, overflow, and painting share the row budget: gaps yield before FIFO content or live titles, preserving the FIFO floor and tool caps. Response boundary rows participate in drain accounting so reflow never replays them.
 - Reasoning is a separate bottom band above input. Finishing a turn commits its title, not its body, then clears live reasoning/tool state.
 - Watch uses `Screen::Runs` / `RunsView` with an optional inline stream. It occludes the composer and never commits watch content to chat scrollback. The info bar still identifies the selected conversation, not the highlighted row.
-- Historical Watch tool previews and `turn_complete` call titles use `widgets::completed_tool_line`: a subtle grey `◇ ` prefix and a subtle italic title. Previews still show only the first output line; turn titles retain the full call text. Tool bodies and non-tool status glyphs are unchanged.
+- Historical Watch tool previews and `turn_complete` call titles use `widgets::completed_tool_line`: a `◇ ` prefix and italic title, both danger-coloured for unsuccessful `ToolResult` statuses and otherwise subtle grey. `turn_complete` titles have no result status and remain grey. Previews still show only the first output line; turn titles retain the full call text. Tool bodies and non-tool status glyphs are unchanged.
 
 ## Extending the TUI
 
@@ -176,7 +176,7 @@ chat-only; headless and nested Task execution are unchanged.
 
 ## Tests
 
-Keep pure state and rendering coverage close to the implementation, including `identity_migration_tests.rs`. Transport ordering, live-only reconnect, cancellation, and exact-input behavior belong in `daemon_client` tests. Persisted seed reconnect races and notice rendering belong in TUI tests. TUI end-to-end coverage should exercise the single `SessionEvent` integration rather than recreate the retired client and separate receiver architecture.
+Keep pure state and rendering coverage close to the implementation, including `identity_migration_tests.rs`. The table-driven tool-result colour regression must route failed/succeeded records through session chat, selected execution, and inline Watch and inspect actual painted marker/title cells. Transport ordering, live-only reconnect, cancellation, and exact-input behavior belong in `daemon_client` tests. Persisted seed reconnect races and notice rendering belong in TUI tests. TUI end-to-end coverage should exercise the single `SessionEvent` integration rather than recreate the retired client and separate receiver architecture.
 
 ## Dependencies
 

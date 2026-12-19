@@ -129,6 +129,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             name: "tool".into(),
             call: "tool()".into(),
             output: "result".into(),
+            status: crate::events::ToolStatus::Succeeded,
         },
         Ended {
             reason: "done".into(),

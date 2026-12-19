@@ -191,12 +191,12 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         discovered_skills: None,
         path_context: Default::default(),
     };
-    let (output, _) = crate::clients::tools::handlers::bash::bash_invoke(
+    let outcome = crate::clients::tools::handlers::bash::bash_invoke(
         &runtime,
         r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#,
         "notice-command",
     ).await;
-    assert!(output.contains("running in background"), "{output}");
+    assert_eq!(outcome.status, crate::events::ToolStatus::Running);
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let session = spawn_session_task(
@@ -339,12 +339,12 @@ async fn background_notices_follow_wake_delivery() {
         discovered_skills: None,
         path_context: Default::default(),
     };
-    let (output, _) = crate::clients::tools::handlers::bash::bash_invoke(
+    let outcome = crate::clients::tools::handlers::bash::bash_invoke(
         &runtime,
         r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#,
         "notice-command",
     ).await;
-    assert!(output.contains("running in background"), "{output}");
+    assert_eq!(outcome.status, crate::events::ToolStatus::Running);
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let session = spawn_session_task(

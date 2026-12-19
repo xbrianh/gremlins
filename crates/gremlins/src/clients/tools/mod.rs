@@ -26,3 +26,11 @@ pub(crate) use util::preview_str;
 
 #[cfg(test)]
 mod tests;
+
+/// Ask the handler what this call observed without coupling the loop to tools.
+pub(crate) fn evidence_target(name: &str, args_json: &str) -> Option<String> {
+    defaults::global_registry()
+        .handlers
+        .get(name)?
+        .evidence_target(args_json)
+}

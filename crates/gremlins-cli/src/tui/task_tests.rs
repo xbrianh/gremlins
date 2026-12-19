@@ -1,6 +1,6 @@
 use super::*;
 use crate::daemon_client::ChatContext;
-use gremlins::events::{CorrId, EventContext, EventKind};
+use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
 use ratatui::backend::TestBackend;
 use serde_json::{json, Value};
 
@@ -104,7 +104,7 @@ impl Harness {
             "id":id,"name":"Task","call":if id == self.key {"Task(find)"} else {"Task(sibling)"},"text":text}));
     }
     fn result(&mut self, parent: Option<&str>, key: &str, output: &str) {
-        let event = json!({"type":"tool_result","id":key,"name":"Task","call":"Task(find)","output":output});
+        let event = json!({"type":"tool_result","id":key,"name":"Task","call":"Task(find)","output":output,"status":ToolStatus::Succeeded});
         self.emit(&corr(parent, None), None, None, event);
     }
     fn edit<T>(&mut self, f: impl FnOnce(&mut widgets::TranscriptWidget) -> T) -> T {
@@ -282,8 +282,10 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
         let key = h.key;
         match mode {
             "result" => h.result(h.parent, key, result),
-            "direct" => h.edit(|t| t.commit_tool_result(key, "Task(find)")),
-            "empty" => h.edit(|t| t.reconcile_tool_result(key, "Task(find)", "")),
+            "direct" => h.edit(|t| t.commit_tool_result(key, "Task(find)", ToolStatus::Succeeded)),
+            "empty" => {
+                h.edit(|t| t.reconcile_tool_result(key, "Task(find)", "", ToolStatus::Succeeded))
+            }
             "finish" => h.edit(|t| {
                 t.reconcile_tool_calls(&["Task(find)".into()]);
                 t.finish_turn();
@@ -336,7 +338,7 @@ fn non_task_progress_and_task_non_progress_are_not_consumed() {
         json!({"type":"turn_started","stage_run_id":"stage"}),
         json!({"type":"stream_reset"}),
         json!({"type":"tool_output_chunk","id":"child","name":"Bash","call":"Bash(run)","text":"output"}),
-        json!({"type":"tool_result","id":"child","name":"Bash","call":"Bash(run)","output":"output"}),
+        json!({"type":"tool_result","id":"child","name":"Bash","call":"Bash(run)","output":"output","status":ToolStatus::Succeeded}),
         json!({"type":"done","text":"done","summary":"summary","usage":null}),
         json!({"type":"ended","reason":"ended"}),
         json!({"type":"error","message":"error","turn":null}),

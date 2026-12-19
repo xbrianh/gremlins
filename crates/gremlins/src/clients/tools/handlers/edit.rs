@@ -8,7 +8,7 @@ use async_trait::async_trait;
 
 use crate::clients::tools::registry::{str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
-use crate::clients::tools::util::{blocking_string, parse_args, req_str};
+use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{canonicalize_or_ancestor, enforce, io_enforce, resolve};
 
 /// Per-file mutex map: serializes `edit_sync` calls targeting the same
@@ -19,7 +19,7 @@ static EDIT_FILE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Acquire the per-file lock for `path` and run `f` under it.
-fn with_edit_file_lock(path: &Path, f: impl FnOnce() -> String) -> String {
+fn with_edit_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     // Resolve the canonical key *outside* the map lock so filesystem I/O
     // from canonicalization doesn't serialize all concurrent edits.
     let canonical = canonicalize_or_ancestor(path);
@@ -65,15 +65,15 @@ impl ToolHandler for EditTool {
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        ToolOutcome::text(edit_invoke(ctx, args_json).await)
+        ToolOutcome::from(edit_invoke(ctx, args_json).await)
     }
 }
 
-pub(crate) async fn edit_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> String {
+pub(crate) async fn edit_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Result<String, String> {
     let cwd = ctx.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let args_json = args_json.to_string();
-    blocking_string(move || edit_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await
+    blocking_result(move || edit_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await
 }
 
 /// Build the byte offset of the start of every line in `content`.
@@ -313,66 +313,48 @@ struct EditOp {
 fn parse_edits(edits_arr: &[serde_json::Value], file_path: &str) -> Result<Vec<EditOp>, String> {
     let mut edits: Vec<EditOp> = Vec::with_capacity(edits_arr.len());
     for (i, e) in edits_arr.iter().enumerate() {
-        let obj = match e.as_object() {
-            Some(o) => o,
-            None => {
-                return Err(format!(
-                    "Error: edit {} is not an object in {file_path}",
-                    i + 1
-                ))
-            }
-        };
+        let obj = e
+            .as_object()
+            .ok_or_else(|| format!("Error: edit {} is not an object in {file_path}", i + 1))?;
 
         // `old_string` and `new_string` are always required.
-        let old_str = match obj.get("old_string").and_then(|v| v.as_str()) {
-            Some(s) => s.to_string(),
-            None => {
-                return Err(format!(
-                    "Error: edit {} missing 'old_string' in {file_path}",
-                    i + 1
-                ))
-            }
-        };
-        let new_str = match obj.get("new_string").and_then(|v| v.as_str()) {
-            Some(s) => s.to_string(),
-            None => {
-                return Err(format!(
-                    "Error: edit {} missing 'new_string' in {file_path}",
-                    i + 1
-                ))
-            }
-        };
+        let old_str = obj
+            .get("old_string")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("Error: edit {} missing 'old_string' in {file_path}", i + 1))?
+            .to_string();
+        let new_str = obj
+            .get("new_string")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("Error: edit {} missing 'new_string' in {file_path}", i + 1))?
+            .to_string();
 
         // Optional scope: `start_line` may stand alone (open-ended downward);
         // `end_line` without `start_line` defaults scope_start to 1.
         // Zero values are clamped to 1; start_line > end_line is accepted
         // and handled by scope_byte_range at execution time.
-        let mut scope_start = match obj.get("start_line") {
-            Some(v) => match v.as_u64() {
-                Some(0) => Some(1usize),
-                Some(n) => Some(n as usize),
-                None => {
-                    return Err(format!(
+        let mut scope_start = obj
+            .get("start_line")
+            .map(|v| {
+                v.as_u64().map(|n| n.max(1) as usize).ok_or_else(|| {
+                    format!(
                         "Error: edit {} 'start_line' must be an integer in {file_path}",
                         i + 1
-                    ))
-                }
-            },
-            None => None,
-        };
-        let scope_end = match obj.get("end_line") {
-            Some(v) => match v.as_u64() {
-                Some(0) => Some(1usize),
-                Some(n) => Some(n as usize),
-                None => {
-                    return Err(format!(
+                    )
+                })
+            })
+            .transpose()?;
+        let scope_end = obj
+            .get("end_line")
+            .map(|v| {
+                v.as_u64().map(|n| n.max(1) as usize).ok_or_else(|| {
+                    format!(
                         "Error: edit {} 'end_line' must be an integer in {file_path}",
                         i + 1
-                    ))
-                }
-            },
-            None => None,
-        };
+                    )
+                })
+            })
+            .transpose()?;
         // When end_line is given without start_line, default start to line 1.
         if scope_start.is_none() && scope_end.is_some() {
             scope_start = Some(1);
@@ -1048,30 +1030,26 @@ fn strip_bom(content: &str) -> &str {
     content.strip_prefix('\u{FEFF}').unwrap_or(content)
 }
 
-pub(crate) fn edit_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> String {
-    let mut args = match parse_args(args_json) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    if let Err(error) = EditTool.repair_args(&mut args) {
-        return error;
-    }
-    let file_path = match req_str(&args, "file_path") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let edits_arr = match args.get("edits").and_then(|v| v.as_array()) {
-        Some(a) => a,
-        None => return "Error: missing 'edits'".into(),
-    };
+pub(crate) fn edit_sync(
+    cwd: Option<&Path>,
+    roots: Option<&[PathBuf]>,
+    args_json: &str,
+) -> Result<String, String> {
+    let mut args = parse_args(args_json)?;
+    EditTool.repair_args(&mut args)?;
+    let file_path = req_str(&args, "file_path")?;
+    let edits_arr = args
+        .get("edits")
+        .and_then(|v| v.as_array())
+        .ok_or("Error: missing 'edits'")?;
     if edits_arr.is_empty() {
-        return "Error: no edits provided".into();
+        return Err("Error: no edits provided".into());
     }
 
     let path = resolve(file_path, cwd);
     if let Some(roots) = roots {
         if let Some(err) = io_enforce(&path, roots) {
-            return err;
+            return Err(err);
         }
     }
 
@@ -1079,20 +1057,14 @@ pub(crate) fn edit_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json
     // targeting the same path would otherwise race — both read the
     // original content, and the later write silently discards the first.
     with_edit_file_lock(&path, || {
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(e) => return format!("Error: {e}"),
-        };
+        let content = std::fs::read_to_string(&path).map_err(|e| format!("Error: {e}"))?;
         let had_bom = content.starts_with('\u{FEFF}');
         let line_ending = detect_line_ending(&content);
         // Normalize to LF before editing so CRLF files don't double-convert.
         let content = strip_bom(&content).replace("\r\n", "\n");
         let original_lines = content.lines().count();
 
-        let mut edits = match parse_edits(edits_arr, file_path) {
-            Ok(e) => e,
-            Err(e) => return e,
-        };
+        let mut edits = parse_edits(edits_arr, file_path)?;
         // Normalize edit strings to LF so CRLF needles/new_strings work
         // against the LF-normalized content and restoration produces correct
         // line endings (CRLF→LF normalization, then LF→CRLF restoration).
@@ -1101,10 +1073,7 @@ pub(crate) fn edit_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json
             edit.new_str = edit.new_str.replace("\r\n", "\n");
         }
 
-        let (mut updated, ranges, any_unescape) = match apply_edits(&content, &edits, file_path) {
-            Ok(u) => u,
-            Err(e) => return e,
-        };
+        let (mut updated, ranges, any_unescape) = apply_edits(&content, &edits, file_path)?;
         // Restore line endings (safe now: the buffer is pure LF so no double-convert).
         if line_ending == Some("\r\n") {
             updated = updated.replace('\n', "\r\n");
@@ -1129,10 +1098,8 @@ pub(crate) fn edit_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json
             updated.insert(0, '\u{FEFF}');
         }
 
-        if let Err(e) = std::fs::write(&path, &updated) {
-            return format!("Error: {e}");
-        }
-        result
+        std::fs::write(&path, &updated).map_err(|e| format!("Error: {e}"))?;
+        Ok(result)
     })
 }
 
@@ -1996,7 +1963,10 @@ mod tests {
             })
             .collect();
 
-        let results: Vec<_> = tasks.into_iter().map(|j| j.join().unwrap()).collect();
+        let results: Vec<_> = tasks
+            .into_iter()
+            .map(|j| j.join().unwrap().unwrap())
+            .collect();
         for r in &results {
             assert!(r.starts_with("Applied 1 edit"), "unexpected result: {r}");
         }
@@ -2046,8 +2016,8 @@ mod tests {
         let t1 = std::thread::spawn(move || edit_sync(Some(&c1), None::<&[PathBuf]>, &args1));
         let t2 = std::thread::spawn(move || edit_sync(Some(&c2), None::<&[PathBuf]>, &args2));
 
-        let r1 = t1.join().unwrap();
-        let r2 = t2.join().unwrap();
+        let r1 = t1.join().unwrap().unwrap();
+        let r2 = t2.join().unwrap().unwrap();
         assert!(r1.starts_with("Applied 1 edit"), "{r1}");
         assert!(r2.starts_with("Applied 1 edit"), "{r2}");
 
