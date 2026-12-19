@@ -5,6 +5,7 @@ mod model_tests;
 
 mod executions;
 mod models;
+mod refresh;
 mod tasks;
 mod usage;
 use tasks::{Task, Tasks};
@@ -19,8 +20,9 @@ use gremlins::executor::gremlin::RunUsage;
 use gremlins::log_record::LogRecord;
 use gremlins::stage_spec::node::StageSpec;
 use gremlins_magic_bus::HIERARCHY_SEPARATOR;
+use refresh::RefreshWindow;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use usage::UsageRefresh;
 
@@ -177,6 +179,7 @@ pub(crate) struct TreeStatuses {
     statuses: Vec<(RowKey, Status)>,
     executions: Vec<Execution>,
     composite_timings: Vec<Execution>,
+    direct_timed: HashSet<RowKey>,
     tasks: Vec<Task>,
     models: models::StageModels,
 }
@@ -232,6 +235,10 @@ pub(crate) struct StageTree {
     pub rows: Vec<StageRow>,
     pub cursor: RowKey,
     loaded: bool,
+    load_failed: bool,
+    refresh_window: RefreshWindow,
+    /// Rows whose last boundary effect was direct, not an inferred ancestor start.
+    direct_timed: HashSet<RowKey>,
     pending: Vec<PendingStatus>,
     executions: Executions,
     // Own invocation clocks only; never selectable executions or usage scopes.
@@ -268,6 +275,9 @@ impl StageTree {
             run_id: run_id.clone(),
             cursor: RowKey::Root,
             loaded: false,
+            load_failed: false,
+            refresh_window: RefreshWindow::default(),
+            direct_timed: HashSet::new(),
             pending: Vec::new(),
             executions: Executions::default(),
             composite_timings: CompositeTimings::default(),
@@ -447,6 +457,7 @@ impl StageTree {
             .collect();
         TreeStatuses {
             statuses,
+            direct_timed: self.direct_timed.clone(),
             executions: self
                 .executions
                 .entries()
@@ -511,7 +522,99 @@ impl StageTree {
         }
     }
 
+    /// Start precedence at the notice, even when the definition is still pending.
+    pub(crate) fn reconnect(&mut self) {
+        self.refresh_window.supersede();
+    }
+
+    pub(crate) fn take_refresh(&mut self) -> Option<u64> {
+        self.refresh_window.take(self.loaded && !self.load_failed)
+    }
+
+    /// An empty scan target with the displayed structure, but no live state.
+    pub(crate) fn boundary_scanner(&self) -> Self {
+        let mut tree = Self::new(self.run_id.clone());
+        tree.rows = self
+            .rows
+            .iter()
+            .filter(|row| matches!(row.key, RowKey::Root | RowKey::Stage(_)))
+            .cloned()
+            .map(|mut row| {
+                row.status = Status::Pending;
+                row
+            })
+            .collect();
+        tree.loaded = true;
+        tree
+    }
+
+    pub(crate) fn boundary_history(&self) -> TreeStatuses {
+        let mut history = self.statuses();
+        history.statuses.extend(
+            self.pending
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.status)),
+        );
+        history
+    }
+
+    pub(crate) fn refresh(&mut self, generation: u64, history: TreeStatuses) {
+        if !self.refresh_window.accepts(generation) || self.load_failed {
+            return;
+        }
+        self.batch_executions(|tree| {
+            let mut executions = Vec::new();
+            let mut composites = Vec::new();
+            for (entries, source) in [
+                (history.executions, TimingSource::ExecutionCandidate),
+                (history.composite_timings, TimingSource::CompositeOnly),
+            ] {
+                for entry in entries {
+                    match tree.timing_destination(&entry.path, &entry.stage_run_id, source) {
+                        TimingDestination::Execution { .. } => executions.push(entry),
+                        TimingDestination::Composite { .. } => composites.push(entry),
+                        TimingDestination::Discard => {}
+                    }
+                }
+            }
+            let protection = tree.refresh_window.protection();
+            tree.executions.refresh(executions, protection);
+            tree.composite_timings.refresh(composites, protection);
+            // Store order is invocation order: retained retries follow scanned attempts.
+            let last_status: HashMap<_, _> = tree
+                .executions
+                .entries()
+                .chain(tree.composite_timings.entries())
+                .map(|entry| (RowKey::Stage(entry.path.clone()), entry.status))
+                .collect();
+            for (key, status) in history.statuses {
+                if !matches!(key, RowKey::Stage(_))
+                    || tree.refresh_window.protection().contains(&key)
+                {
+                    continue;
+                }
+                if history.direct_timed.contains(&key) {
+                    tree.apply_status(
+                        key.clone(),
+                        last_status.get(&key).copied().unwrap_or(status),
+                        true,
+                    );
+                } else {
+                    let closed = tree
+                        .rows
+                        .iter()
+                        .any(|row| row.key == key && row.status == Status::Done);
+                    if status == Status::Done || !closed {
+                        tree.apply_status(key, status, true);
+                    }
+                }
+            }
+            tree.executions_changed();
+        });
+    }
+
     pub(crate) fn fail_load(&mut self) {
+        self.load_failed = true;
         self.pending.clear();
         self.tasks.clear();
         self.pending_task_closures.clear();
@@ -626,6 +729,8 @@ impl StageTree {
             // last boundary per stage would reorder ancestor completions.
             if *active {
                 for (index, _) in stage.match_indices(HIERARCHY_SEPARATOR) {
+                    self.direct_timed
+                        .remove(&RowKey::Stage(stage[..index].into()));
                     self.observe_status(
                         RowKey::Stage(stage[..index].into()),
                         Status::Running,
@@ -647,6 +752,7 @@ impl StageTree {
             if !active {
                 self.close_execution_tasks(stage, stage_run_id);
             }
+            self.direct_timed.insert(RowKey::Stage(stage.clone()));
             self.observe_status(
                 RowKey::Stage(stage.clone()),
                 if *active {
@@ -661,6 +767,7 @@ impl StageTree {
 
     fn observe_status(&mut self, key: RowKey, status: Status, overwrite: bool) {
         self.apply_status(key.clone(), status, overwrite);
+        self.refresh_window.protect(key.clone());
         self.live.insert(key);
     }
 
@@ -806,7 +913,7 @@ impl StageTree {
         boundary: (bool, u64),
         source: TimingSource,
     ) {
-        match self.timing_destination(path, id, source) {
+        let accepted = match self.timing_destination(path, id, source) {
             TimingDestination::Composite { other_pending } => {
                 if self.loaded {
                     self.composite_timings.record(
@@ -816,6 +923,7 @@ impl StageTree {
                         true,
                         Some(boundary),
                     );
+                    true
                 } else {
                     self.composite_timings.buffer(
                         path.into(),
@@ -824,11 +932,19 @@ impl StageTree {
                         true,
                         Some(boundary),
                         other_pending,
-                    );
+                    )
                 }
             }
             TimingDestination::Execution { other_pending } => {
-                if !self.loaded {
+                if self.loaded {
+                    if self
+                        .executions
+                        .record(path.into(), id.into(), status, true, Some(boundary))
+                    {
+                        self.executions_changed();
+                    }
+                    true
+                } else {
                     self.executions.buffer(
                         path.into(),
                         id.into(),
@@ -836,18 +952,16 @@ impl StageTree {
                         true,
                         Some(boundary),
                         other_pending,
-                    );
-                } else if self.executions.record(
-                    path.into(),
-                    id.into(),
-                    status,
-                    true,
-                    Some(boundary),
-                ) {
-                    self.executions_changed();
+                    )
                 }
             }
-            TimingDestination::Discard => {}
+            TimingDestination::Discard => false,
+        };
+        if accepted {
+            self.refresh_window.protect(RowKey::Execution {
+                path: path.into(),
+                stage_run_id: id.into(),
+            });
         }
     }
 

@@ -46,6 +46,8 @@ mod task_tests;
 #[cfg(test)]
 mod watch_motion_tests;
 #[cfg(test)]
+mod watch_reconnect_tests;
+#[cfg(test)]
 mod watch_tree_tests;
 #[cfg(test)]
 mod watch_usage_tests;
@@ -972,6 +974,19 @@ fn handle_store_result<B: ratatui::backend::Backend>(
                 history,
             );
         }
+        store_queries::ResultEvent::WatchBoundaries {
+            subscription,
+            id,
+            generation,
+            result,
+        } => {
+            app.apply_watch_boundaries(
+                *watch_follow_handle == Some(subscription),
+                &id,
+                generation,
+                result,
+            );
+        }
         store_queries::ResultEvent::WatchUsage {
             subscription,
             id,
@@ -1060,6 +1075,11 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     // Aggregate watches contain child runs and sibling invocations; the
     // run-wide tree consumes all of them, so frames are not invocation-filtered.
     let kind = frame["type"].as_str().unwrap_or("");
+    if kind == "reconnected" {
+        if let Some(tree) = &mut app.watch_tree {
+            tree.reconnect();
+        }
+    }
     let Some(view) = live_area.runs_view_mut() else {
         return;
     };
@@ -1771,6 +1791,15 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         interrupt.disarm_if_stale(&app, Instant::now());
         // A child run whose parallel group is ambiguous needs fresher persisted tries.
         if let (Some(subscription), Some(tree)) = (watch_follow_handle, app.watch_tree.as_mut()) {
+            if let Some(generation) = tree.take_refresh() {
+                store_queries::fetch_watch_boundaries(
+                    &store_tx,
+                    subscription,
+                    tree.run_id.clone(),
+                    generation,
+                    tree.boundary_scanner(),
+                );
+            }
             if let Some(scopes) = tree.take_usage_request() {
                 store_queries::fetch_watch_usage(
                     &store_tx,

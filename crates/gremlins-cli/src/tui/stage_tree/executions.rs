@@ -160,12 +160,14 @@ impl<Role> ExecutionStore<Role> {
         overwrite: bool,
         boundary: Option<(bool, u64)>,
         other_pending: usize,
-    ) {
+    ) -> bool {
         let execution = Execution::new(path, id, status);
         let key = execution.key();
         if self.buffer_entry(execution, overwrite, boundary, other_pending) {
             self.pending_live.insert(key);
+            return true;
         }
+        false
     }
 
     pub fn buffer_seed(&mut self, mut execution: Execution, other_pending: usize) {
@@ -217,7 +219,43 @@ impl<Role> ExecutionStore<Role> {
             .into_iter()
     }
 
+    /// Merge persisted history without overriding live activity since the notice.
+    pub fn refresh(
+        &mut self,
+        entries: impl IntoIterator<Item = Execution>,
+        protected: &HashSet<RowKey>,
+    ) -> Changed {
+        self.seed_ordered(entries, Some(protected))
+    }
+
     pub fn seed(&mut self, entries: impl IntoIterator<Item = Execution>) -> Changed {
+        self.seed_ordered(entries, None)
+    }
+
+    fn merge_refresh(existing: &mut Execution, history: &Execution, live: bool) {
+        existing.timing.start = existing.timing.start.or(history.timing.start);
+        if !live {
+            existing.timing.end = existing.timing.end.or(history.timing.end);
+            // An incomplete snapshot must not reopen an already closed invocation.
+            if existing.status != Status::Done {
+                existing.status = history.status;
+            }
+        }
+    }
+
+    fn seed_ordered(
+        &mut self,
+        entries: impl IntoIterator<Item = Execution>,
+        protection: Option<&HashSet<RowKey>>,
+    ) -> Changed {
+        let protected = protection.unwrap_or(&self.live);
+        let merge = |existing: &mut Execution, history: &Execution, live: bool| {
+            if protection.is_some() {
+                Self::merge_refresh(existing, history, live);
+            } else {
+                Self::merge_history(existing, history, live);
+            }
+        };
         let previous = self.recorded.clone();
         let mut remaining: Vec<_> = std::mem::take(&mut self.recorded)
             .into_iter()
@@ -234,12 +272,12 @@ impl<Role> ExecutionStore<Role> {
             let key = entry.key();
             if let Some(&index) = seeded.get(&key) {
                 // Keep the first position, but the last historical status wins.
-                Self::merge_history(&mut self.recorded[index], &entry, self.live.contains(&key));
+                merge(&mut self.recorded[index], &entry, protected.contains(&key));
                 continue;
             }
             if let Some(index) = positions.remove(&key) {
                 let mut existing = remaining[index].take().expect("indexed recorded entry");
-                Self::merge_history(&mut existing, &entry, self.live.contains(&key));
+                merge(&mut existing, &entry, protected.contains(&key));
                 entry = existing;
             }
             seeded.insert(key, self.recorded.len());

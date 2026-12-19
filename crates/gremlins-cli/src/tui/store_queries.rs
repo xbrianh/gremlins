@@ -43,6 +43,12 @@ pub(super) enum ResultEvent {
         /// independent of any output-tail limit.
         history: WatchHistory,
     },
+    WatchBoundaries {
+        subscription: u64,
+        id: String,
+        generation: u64,
+        result: Result<super::stage_tree::TreeStatuses, String>,
+    },
     WatchUsage {
         subscription: u64,
         id: String,
@@ -110,6 +116,48 @@ pub(crate) struct WatchHistory {
     pub statuses: super::stage_tree::TreeStatuses,
 }
 
+#[derive(Clone, Copy)]
+enum ScanScope {
+    History,
+    Reconnect,
+}
+
+/// Stream lifecycle candidates, batching all observed executions once.
+fn scan_watch_records(
+    gremlin: &Gremlin,
+    tree: &mut super::stage_tree::StageTree,
+    scope: ScanScope,
+) -> Result<(), String> {
+    let blob = gremlin.open_log().map_err(|error| error.to_string())?;
+    let run = gremlin.id.to_string();
+    let mut result = Ok(());
+    tree.batch_executions(|tree| {
+        result = crate::daemon_client::LineFollower::scan(blob, |line| {
+            if !(line.contains("stage_boundary")
+                || (matches!(scope, ScanScope::History)
+                    && (line.contains("\"run_") || line.contains("k:"))))
+            {
+                return;
+            }
+            let Ok(record) = gremlins::log_record::LogRecord::decode(&line) else {
+                return;
+            };
+            if matches!(scope, ScanScope::Reconnect)
+                && (!matches!(
+                    &record.event,
+                    gremlins::events::EventKind::StageBoundary { .. }
+                ) || record.corr_id.run() != Some(run.as_str()))
+            {
+                return;
+            }
+            tree.observe_record(&record);
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    });
+    result
+}
+
 /// Replay lifecycle records from the whole persisted log by streaming,
 /// retaining per-row lifecycle state, including execution timestamps and task/model metadata.
 fn watch_history(
@@ -120,25 +168,37 @@ fn watch_history(
     let mut tree = super::stage_tree::StageTree::new(gremlin.id.to_string());
     tree.load(definition);
     tree.set_tries(tries.as_ref());
-    tree.batch_executions(|tree| {
-        if let Ok(blob) = gremlin.open_log() {
-            let _ = crate::daemon_client::LineFollower::scan(blob, |line| {
-                if !(line.contains("stage_boundary")
-                    || line.contains("\"run_")
-                    || line.contains("k:"))
-                {
-                    return;
-                }
-                if let Ok(record) = gremlins::log_record::LogRecord::decode(&line) {
-                    tree.observe_record(&record);
-                }
-            });
-        }
-    });
+    let _ = scan_watch_records(gremlin, &mut tree, ScanScope::History);
     WatchHistory {
         tries,
         statuses: tree.statuses(),
     }
+}
+
+/// Reconnect scans only the followed run's stage boundaries, never chat or Task history.
+pub(super) fn fetch_watch_boundaries(
+    sender: &mpsc::UnboundedSender<ResultEvent>,
+    subscription: u64,
+    id: String,
+    generation: u64,
+    mut tree: super::stage_tree::StageTree,
+) {
+    let sender = sender.clone();
+    tokio::task::spawn_blocking(move || {
+        let run = id.clone();
+        let result = store_read("watch boundaries", move || {
+            let gremlin = Gremlin::from(&run).map_err(|error| error.to_string())?;
+            scan_watch_records(&gremlin, &mut tree, ScanScope::Reconnect)?;
+            Ok(tree.boundary_history())
+        })
+        .and_then(|result| result);
+        let _ = sender.send(ResultEvent::WatchBoundaries {
+            subscription,
+            id,
+            generation,
+            result,
+        });
+    });
 }
 
 pub(super) fn fetch_watch_tries(

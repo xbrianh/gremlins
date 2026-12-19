@@ -708,6 +708,21 @@ impl App {
         }
     }
 
+    pub(super) fn apply_watch_boundaries(
+        &mut self,
+        subscription_ok: bool,
+        id: &str,
+        generation: u64,
+        result: Result<super::stage_tree::TreeStatuses, String>,
+    ) {
+        if !subscription_ok || self.watch_following.as_deref() != Some(id) {
+            return;
+        }
+        if let (Some(tree), Ok(history)) = (&mut self.watch_tree, result) {
+            tree.refresh(generation, history);
+        }
+    }
+
     pub(super) fn apply_watch_usage(
         &mut self,
         subscription_ok: bool,
