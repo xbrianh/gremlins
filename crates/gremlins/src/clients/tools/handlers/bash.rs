@@ -146,7 +146,9 @@ async fn handoff_command(
     }
 }
 async fn completion_result(completion: Completion, cap: u64) -> ToolOutcome {
-    let status = if completion.timed_out {
+    let status = if completion.status.is_none() {
+        ToolStatus::Failed
+    } else if completion.timed_out {
         ToolStatus::TimedOut
     } else {
         match completion.status.and_then(|status| status.code()) {
