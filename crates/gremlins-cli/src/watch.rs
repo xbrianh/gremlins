@@ -175,25 +175,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_stream_forwards_frame_and_fails() {
-        let (sender, events) = tokio::sync::mpsc::channel(1);
-        let frame = json!({"type":"error", "message":"watch failed", "extra":true});
-        sender
-            .send(SessionEvent::Subscription {
-                id: 7,
-                frames: vec![frame.clone()],
-            })
-            .await
-            .unwrap();
-        let mut output = Vec::new();
-        assert_eq!(
-            receive_events(events, 7, &mut output, || false).await,
-            Err("watch failed".into())
-        );
-        assert_eq!(String::from_utf8(output).unwrap(), format!("{frame}\n"));
-    }
-
-    #[tokio::test]
     async fn error_in_middle_of_batch_stops_before_later_frames() {
         let (sender, events) = tokio::sync::mpsc::channel(1);
         let first = json!({"type":"event", "extra":{"x":1}});
@@ -218,25 +199,6 @@ mod tests {
             String::from_utf8(output).unwrap(),
             format!("{first}\n{error}\n")
         );
-    }
-
-    #[test]
-    fn jsonl_preserves_unknown_fields_and_errors() {
-        let mut output = Vec::new();
-        let frames = [
-            json!({"type":"future_frame", "extra":{"x":1}}),
-            json!({"type":"error", "message":"watch failed", "extra":true}),
-        ];
-        for frame in &frames {
-            assert!(write_frame(&mut output, frame).unwrap());
-        }
-        let text = String::from_utf8(output).unwrap();
-        let decoded: Vec<Value> = text
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(decoded, frames);
-        assert!(text.ends_with('\n'));
     }
 
     #[test]

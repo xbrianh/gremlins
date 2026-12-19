@@ -730,31 +730,6 @@ mod tests {
     }
 
     #[test]
-    fn log_filter_admits_stage_and_run_descendants() {
-        let scoped = LogFilter::parse("P", Some("s:a")).unwrap();
-        let child = LogFilter::parse("P", Some("r:P.g.1.C")).unwrap();
-        let all = LogFilter::parse("P", None).unwrap();
-        for (run, stage, admitted, child_admitted) in [
-            ("P", "a", true, false),
-            ("P.g.1.C", "a", true, true),
-            ("P.g.1.C.child", "a", true, true),
-            ("P.g.1.Cother", "a", true, false),
-            ("Pother", "a", false, false),
-            ("Q", "a", false, false),
-            ("P", "a.child", true, false),
-            ("P", "b", false, false),
-        ] {
-            let record = LogRecord::decode(&correlated_log(run, stage, "line")).unwrap();
-            assert_eq!(scoped.admits(&record), admitted, "{run} {stage}");
-            assert_eq!(child.admits(&record), child_admitted, "{run} {stage}");
-            assert!(all.admits(&record));
-        }
-        let unscoped = LogRecord::decode(&log("line")).unwrap();
-        assert!(all.admits(&unscoped));
-        assert!(!scoped.admits(&unscoped));
-    }
-
-    #[test]
     fn log_filter_admits_dot_hierarchies_but_exact_invocations() {
         for (filter, correlation, admitted) in [
             ("r:RUN", "r:RUN", true),

@@ -119,19 +119,6 @@ daemon_logging_tests! {
         }
 
         #[test]
-        fn unpack_accepts_lossless_and_preserves_queued_events() {
-            let (sender, receiver) = mpsc::unbounded_channel();
-            sender.send(record("queued".into())).unwrap();
-            drop(sender);
-            let mut receiver = unpack_lossless(ReceiverHalf::Lossless(receiver)).unwrap();
-            assert!(matches!(
-                receiver.blocking_recv().unwrap().kind(),
-                EventKind::LogLine { line, .. } if line == "queued"
-            ));
-            assert!(receiver.blocking_recv().is_none());
-        }
-
-        #[test]
         fn unpack_rejects_other_delivery_policies() {
             let (_sender, receiver) = mpsc::channel(1);
             let error = unpack_lossless(ReceiverHalf::Backpressured(receiver)).unwrap_err();

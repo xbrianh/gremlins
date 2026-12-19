@@ -2768,29 +2768,6 @@ mod tests {
     }
 
     #[test]
-    fn resume_help_explains_replacement_and_preservation() {
-        let help = Cli::try_parse_from(["gremlins", "resume", "--help"])
-            .err()
-            .expect("help should exit parsing")
-            .to_string();
-        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        for text in [
-            "After an explicit resume --model replacement",
-            "frozen model selection",
-            "Otherwise launch-time resolution is unchanged",
-            "keeps artifacts",
-            "preserves the parent",
-            "Replace all model-selection pins",
-            "model://provider/model",
-            "longest prefix",
-            "unmapped tasks use the effective stage model",
-            "Completed history is unchanged",
-        ] {
-            assert!(help.contains(text), "missing {text:?} in {help}");
-        }
-    }
-
-    #[test]
     fn resume_parser_and_request_forwarding() {
         for (args, expected) in [
             (

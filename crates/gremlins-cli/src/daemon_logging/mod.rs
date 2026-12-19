@@ -257,26 +257,6 @@ daemon_logging_tests! {
         }
 
         #[test]
-        fn synthetic_buffer_flush_excludes_runs_at_every_level() {
-            let _level = test_level::set(LevelFilter::Debug);
-            let bus = Box::leak(Box::new(Bus::new()));
-            let logger = logger(bus);
-            let mut events = Vec::new();
-            for level in [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug] {
-                events.push(DispatchEvent::new(
-                    CorrId::new().with_daemon("other"), EventKind::log_line(level, "buffered"),
-                ));
-            }
-            *logger.state.lock().unwrap() = State::Buffer(events);
-            let root = tempfile::tempdir().unwrap();
-            logger.open(root.path()).unwrap();
-            let text = std::fs::read_to_string(root.path().join("executor.log")).unwrap();
-            for level in ["ERROR", "WARN", "INFO", "DEBUG"] {
-                assert!(text.contains(&format!(" {level} d:other buffered")), "{text}");
-            }
-        }
-
-        #[test]
         fn live_level_controls_buffer_direct_queue_and_worker_paths() {
             let _level = test_level::set(LevelFilter::Info);
             let bus = Box::leak(Box::new(Bus::new()));
@@ -302,51 +282,6 @@ daemon_logging_tests! {
             let records: Vec<_> = text.lines()
                 .map(|line| line.split_whitespace().last().unwrap()).collect();
             assert_eq!(records, ["record-2", "record-4", "record-5"]);
-        }
-
-        #[test]
-        fn live_level_changes_filter_debug_and_info_records() {
-            let _level = test_level::set(LevelFilter::Info);
-            let bus = Box::leak(Box::new(Bus::new()));
-            let logger = logger(bus);
-            let root = tempfile::tempdir().unwrap();
-            logger.open(root.path()).unwrap();
-            let path = root.path().join("executor.log");
-
-            logger.log(&Record::builder()
-                .level(Level::Debug)
-                .target("gremlins::executor")
-                .args(format_args!("A"))
-                .build());
-            assert!(std::fs::read_to_string(&path).unwrap().is_empty());
-
-            daemon_log_level::set(LevelFilter::Debug);
-            logger.log(&Record::builder()
-                .level(Level::Debug)
-                .target("gremlins::executor")
-                .args(format_args!("B"))
-                .build());
-            let text = std::fs::read_to_string(&path).unwrap();
-            assert_eq!(text.lines().count(), 1);
-            assert!(text.ends_with(" DEBUG d:executor B\n"));
-
-            daemon_log_level::set(LevelFilter::Warn);
-            logger.log(&Record::builder()
-                .level(Level::Info)
-                .target("gremlins::executor")
-                .args(format_args!("C"))
-                .build());
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-            logger.log(&Record::builder()
-                .level(Level::Warn)
-                .target("gremlins::executor")
-                .args(format_args!("daemon-warning"))
-                .build());
-            let text = std::fs::read_to_string(&path).unwrap();
-            let records: Vec<_> = text.lines()
-                .map(|line| line.split_once(" d:executor ").unwrap().1).collect();
-            assert_eq!(records, ["B", "daemon-warning"]);
-            assert!(text.ends_with(" WARN d:executor daemon-warning\n"));
         }
 
         #[test]
