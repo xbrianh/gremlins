@@ -1,9 +1,10 @@
 use rig_core::completion::message::ToolName;
 use rig_core::completion::ToolDefinition;
 
+use crate::tool_catalog::{ToolSpec, TOOL_SPECS};
+
 use super::tool_specs::{
-    always_available, is_skills_gated, ToolSpec, MAX_CONCURRENT_TOOLS, TASK_MAX_PER_TURN,
-    TOOL_SPECS,
+    always_available, is_skills_gated, MAX_CONCURRENT_TOOLS, TASK_MAX_PER_TURN,
 };
 
 /// Build the JSON-schema `parameters` object for a tool from its [`ToolSpec`].

@@ -290,6 +290,10 @@ pub(crate) async fn handle_chat(
         chat_model: chat_model.clone(),
         task_models,
         limits: cfg.limits().clone(),
+        chat_hooks: (!cfg.hooks().is_empty()).then(|| crate::config::ChatHooks {
+            settings: cfg.hooks().clone(),
+            project_root: project_root.clone(),
+        }),
         system_prompt,
         project_root,
         env,

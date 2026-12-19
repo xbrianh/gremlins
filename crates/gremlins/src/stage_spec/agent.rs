@@ -19,6 +19,8 @@ pub struct Agent {
     pub landscape: bool,
     /// Native in-process assessor of a proposed `Done`. Never serialized.
     pub done_check: Option<DoneCheck>,
+    /// Tool hooks captured for this chat turn.
+    pub(crate) chat_hooks: Option<crate::config::ChatHooks>,
 }
 
 // ---------------------------------------------------------------------------
@@ -42,6 +44,7 @@ mod tests {
             outputs_map: HashMap::from([("bind-key".to_string(), "bind-val".to_string())]),
             landscape: true,
             done_check: None,
+            chat_hooks: None,
         };
 
         assert_eq!(agent.name, "test-agent");

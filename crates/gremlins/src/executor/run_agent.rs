@@ -409,6 +409,7 @@ pub(crate) async fn run_agent_with_client(
         on_timeout_prompt: None,
         max_retries: 3,
         cwd: Some(gremlin.cwd()),
+        chat_hooks: agent.chat_hooks.clone(),
         artifact_dir: Some(artifact_dir.clone()),
         command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
             gremlin.state.store_handle(),

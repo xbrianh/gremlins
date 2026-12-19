@@ -73,6 +73,7 @@ impl SandboxMode {
 pub(crate) struct AgentLoopRuntime {
     pub(crate) limits: crate::config::RunLimits,
     pub cwd: Option<PathBuf>,
+    pub(crate) chat_hooks: Option<crate::config::ChatHooks>,
     /// Store-backed command output shared with nested tasks.
     pub(crate) command_streams: Option<super::command_streams::CommandStreams>,
     pub(crate) background_commands: Option<super::BackgroundCommands>,

@@ -879,6 +879,7 @@ mod tests {
                 outputs_map: std::collections::HashMap::new(),
                 landscape: true,
                 done_check: None,
+                chat_hooks: None,
             },
             model: None,
             task_models: None,

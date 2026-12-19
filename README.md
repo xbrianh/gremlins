@@ -466,7 +466,7 @@ choose other models.
 
 The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
 `default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
-`max-prompt-bytes`, `compaction`, `landscape`, and `backoff`. Unknown keys are
+`max-prompt-bytes`, `compaction`, `landscape`, `backoff`, and `hooks`. Unknown keys are
 errors. `paths` configures the daemon and is an error in a project file, with
 any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
 
@@ -478,6 +478,9 @@ then built-in default, with these merge rules:
 - `model-profiles` merge by name. A project profile replaces the entire user
   profile of that name, rather than inheriting its fields. A project can refer
   to a profile defined only in the user file.
+- `hooks.pre-tool-use` and `hooks.post-tool-use` append separately: user hooks
+  run first, followed by project hooks in declaration order. Empty project lists
+  do not remove user hooks.
 - `backoff.turn-retry` and `backoff.timeout-retry` merge separately. Each
   project's list replaces the corresponding user's list.
 - `compaction.threshold-tokens` and `landscape.max-tool-tokens` are individual
@@ -1071,6 +1074,52 @@ backoff:
 |---|---|---|
 | `turn-retry` | `[2.0, 5.0, 10.0, 60.0, 120.0]` | Per-attempt backoff, in seconds, for retryable stream errors (429 / 5xx / no-HTTP-status) retried against the same turn. |
 | `timeout-retry` | `[5.0, 15.0, 30.0]` | Per-attempt backoff, in seconds, for stream idle-timeout retries. |
+
+### settings.yaml tool hooks
+
+Configure tool hooks in `~/.config/gremlins/settings.yaml` or
+[project settings](#project-settings):
+
+```yaml
+hooks:
+  pre-tool-use:
+    - tool: Bash
+      command: $GREMLINS_PROJECT_ROOT/.gremlins/bin/guard-bash
+  post-tool-use:
+    - command: ./notify
+```
+
+Each entry requires a nonblank string `command`. The optional `tool` selects
+one exact, case-sensitive registered tool name (for example, `Bash` or `Read`),
+not a glob or regular expression. Omit `tool` to match all eligible tools.
+`Done` is not eligible and cannot be selected. Unknown fields, unknown tool
+names, and blank commands are settings errors.
+
+The event lists default to empty. User entries precede project entries in each
+list; neither an omitted list nor an empty project list clears user hooks.
+`/config` shows both effective lists in execution order, including each command
+and any tool selector. Project hooks are executable repository configuration;
+review them before running agents in an unfamiliar project.
+
+Hooks apply only to chat and its `Task` workers, never to pipeline runs (even
+those launched from chat). Settings edits take effect on the next prompt.
+Commands run with `sh -c` in the agent's working directory, with its Bash
+environment plus `GREMLINS_PROJECT_ROOT` set to the chat's project root.
+Each command has a 300-second limit and receives one JSON object on stdin:
+
+- `hook_event_name`: `pre-tool-use` or `post-tool-use`.
+- `cwd`, `run_id`, `stage`: agent working directory, run ID, and stage path.
+- `tool_name`, `tool_input`: tool name and repaired arguments as an object.
+- Post-tool-use only: `tool_output` is the text sent to the model; `status`
+  is the event status (`succeeded`, `failed`, or `rejected`).
+
+Exit 0 allows the call. Exit 2 stops the remaining hooks: before a call it
+rejects execution; after a call it appends feedback without changing status.
+The reason is stderr, or an event-and-command message when stderr is empty.
+Other exits, signals, timeouts, and launch failures mean a broken hook:
+a warning is emitted on the agent's route and execution continues. Hooks do
+not run for `Done` or calls rejected by preflight; post hooks also do not run
+for calls rejected by a pre hook.
 
 ### settings.yaml skill overrides
 

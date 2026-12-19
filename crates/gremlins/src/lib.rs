@@ -21,6 +21,7 @@ pub mod schemas;
 pub mod skills;
 pub mod stage_spec;
 pub(crate) mod task_kind;
+mod tool_catalog;
 pub mod usage;
 pub mod usage_record;
 

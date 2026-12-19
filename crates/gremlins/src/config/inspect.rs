@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use super::{
     merge_task_models, profile_name, resolve_model_reference, resolve_tui_chat_model,
-    BackoffSection, CompactionSection, Config, ConfigError, LandscapeSection, SkillOverride,
+    BackoffSection, CompactionSection, Config, ConfigError, Hooks, LandscapeSection, SkillOverride,
 };
 
 #[derive(Serialize)]
@@ -31,6 +31,8 @@ struct InspectedSettings {
     unselected_profiles: Vec<String>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     skill_overrides: IndexMap<String, SkillOverride>,
+    #[serde(skip_serializing_if = "Hooks::is_empty")]
+    hooks: Hooks,
     paths: EffectivePaths,
     max_tool_output_bytes: u64,
     compaction: CompactionSection,
@@ -144,6 +146,7 @@ impl Config {
             runs: (!runs.is_empty()).then_some(runs),
             unselected_profiles,
             skill_overrides: config.skill_overrides,
+            hooks: config.hooks,
             paths,
             max_tool_output_bytes: limits.max_tool_output_bytes,
             compaction: CompactionSection {

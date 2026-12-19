@@ -15,6 +15,7 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
             EventContext::default(),
         ),
         cwd: Some(std::env::temp_dir()),
+        chat_hooks: None,
         command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
         background_commands,
         extra_env: None,

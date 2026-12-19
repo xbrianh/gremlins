@@ -1,0 +1,100 @@
+use super::running_command::apply_env_to_command;
+use super::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::config::Hook;
+use crate::core::hook_process::{run_process, CHECK_TIMEOUT};
+use crate::events::{EventKind, LogLevel};
+use std::path::Path;
+
+pub(super) async fn run_hooks(
+    ctx: &AgentLoopRuntime,
+    name: &str,
+    args_json: &str,
+    outcome: Option<&ToolOutcome>,
+) -> Option<String> {
+    if name == "Done" {
+        return None;
+    }
+    let chat_hooks = ctx.chat_hooks.as_ref()?;
+    let (event, hooks) = if outcome.is_some() {
+        ("post-tool-use", &chat_hooks.settings.post_tool_use)
+    } else {
+        ("pre-tool-use", &chat_hooks.settings.pre_tool_use)
+    };
+    for hook in hooks {
+        if hook.tool.as_deref().is_some_and(|tool| tool != name) {
+            continue;
+        }
+        match run_hook(
+            ctx,
+            &chat_hooks.project_root,
+            event,
+            hook,
+            name,
+            args_json,
+            outcome,
+        )
+        .await
+        {
+            Ok(Some(reason)) => return Some(reason),
+            Ok(None) => {}
+            Err(error) => {
+                ctx.route
+                    .emit_async(EventKind::log_line(
+                        LogLevel::Warn,
+                        format!("{event} hook {:?}: {error}", hook.command),
+                    ))
+                    .await;
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_hook(
+    ctx: &AgentLoopRuntime,
+    project_root: &Path,
+    event: &str,
+    hook: &Hook,
+    name: &str,
+    args_json: &str,
+    outcome: Option<&ToolOutcome>,
+) -> Result<Option<String>, String> {
+    let cwd = ctx.cwd.clone().unwrap_or_else(crate::config::project_root);
+    let mut input = serde_json::json!({
+        "hook_event_name": event,
+        "cwd": cwd,
+        "run_id": ctx.route.corr_id.run().unwrap_or_default(),
+        "stage": ctx.route.corr_id.stage().unwrap_or_default(),
+        "tool_name": name,
+        "tool_input": serde_json::from_str::<serde_json::Value>(args_json).map_err(|e| e.to_string())?,
+    });
+    if let Some(outcome) = outcome {
+        input["tool_output"] = serde_json::json!(outcome.text);
+        input["status"] = serde_json::json!(outcome.status);
+    }
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(&hook.command);
+    apply_env_to_command(&mut cmd, ctx);
+    cmd.env("GREMLINS_PROJECT_ROOT", project_root);
+    let output = run_process(
+        cmd,
+        &cwd,
+        std::future::pending::<()>(),
+        event,
+        CHECK_TIMEOUT,
+        &serde_json::to_vec(&input).map_err(|e| e.to_string())?,
+    )
+    .await?;
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    match output.status.code() {
+        Some(0) => Ok(None),
+        Some(2) => Ok(Some(if stderr.is_empty() {
+            format!("{event} hook {:?} blocked the tool call", hook.command)
+        } else {
+            stderr
+        })),
+        Some(code) => Err(format!("exited {code}: {stderr}")),
+        None => Err(format!("was killed by a signal: {stderr}")),
+    }
+}

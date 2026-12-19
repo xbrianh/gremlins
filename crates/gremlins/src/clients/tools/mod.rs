@@ -5,6 +5,7 @@ pub(crate) mod defaults;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
 pub(crate) mod handlers;
+mod hooks;
 pub(crate) mod registry;
 mod running_command;
 pub(crate) mod runtime;

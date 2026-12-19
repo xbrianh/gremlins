@@ -178,6 +178,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
             EventContext::default(),
         ),
         cwd: Some(sandbox.path().to_path_buf()),
+        chat_hooks: None,
         command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
         background_commands: Some(commands.clone()),
         extra_env: None,
@@ -243,6 +244,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
                 chat_model: turn_model,
                 task_models: None,
                 limits: Default::default(),
+                chat_hooks: None,
                 system_prompt: String::new(),
                 project_root: sandbox.path().to_path_buf(),
                 env: Default::default(),
@@ -326,6 +328,7 @@ async fn background_notices_follow_wake_delivery() {
             EventContext::default(),
         ),
         cwd: Some(sandbox.path().to_path_buf()),
+        chat_hooks: None,
         command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
         background_commands: Some(commands.clone()),
         extra_env: None,
@@ -737,6 +740,125 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     assert!(
         large.contains(&payload),
         "next turn must use the reloaded cap"
+    );
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn chat_worker_inherits_user_and_project_hooks_in_requested_root() {
+    use crate::clients::agent::scripted::write_call;
+    use crate::clients::client::install_test_backend;
+    use crate::executor::supervisor::{
+        chat::handle_chat, rpc::ReplyWriter, run_registry::RunRegistry,
+        session_task::spawn_session_task,
+    };
+    use crate::test_support::Sandbox;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = crate::executor::state::token_hex(8);
+    let spec = format!("openai/chat-worker-hooks-{suffix}");
+    let sandbox = Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
+    // The requested project differs from both the sandbox and the process cwd.
+    let project = sandbox.join("request-project");
+    std::fs::create_dir_all(project.join(".gremlins")).unwrap();
+    let project = project.canonicalize().unwrap();
+    let trace = sandbox.join("hook-trace.txt");
+    let hook_command = |label: &str| {
+        serde_json::to_string(&format!(
+            "printf '%s:%s\\n' '{label}' \"$(pwd -P)\" >> '{}'",
+            trace.display()
+        ))
+        .unwrap()
+    };
+    let hooks = |source: &str| {
+        format!(
+            "hooks:\n  pre-tool-use:\n    - tool: Write\n      command: {}\n  post-tool-use:\n    - tool: Write\n      command: {}\n",
+            hook_command(&format!("{source}-pre")),
+            hook_command(&format!("{source}-post")),
+        )
+    };
+    std::fs::write(
+        sandbox.join("config/settings.yaml"),
+        format!("tui-model: {spec}\n{}", hooks("user")),
+    )
+    .unwrap();
+    std::fs::write(project.join(".gremlins/settings.yaml"), hooks("project")).unwrap();
+
+    let parent_file = project.join("parent-output.txt");
+    let child_file = project.join("worker-output.txt");
+    // Write-only matching excludes the parent's Task and both Done calls.
+    let script = named_mock(
+        "chat-worker-hooks",
+        [
+            scripted_turn([write_call("parent-write", &parent_file, "parent succeeded")]),
+            scripted_turn([task_call("worker", "Implement", "Write worker-output.txt")]),
+            scripted_turn([write_call("worker-write", &child_file, "worker succeeded")]),
+            reply_turn("worker finished", "worker done"),
+            reply_turn("parent finished", "parent done"),
+        ],
+    );
+    install_test_backend(
+        &crate::model_uri::ModelURI::parse(&spec)
+            .unwrap()
+            .to_string(),
+        Arc::new(ScriptedBackend(script.clone())),
+    );
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    handle_chat(
+        &json!({"text": "Write parent-output.txt, then delegate worker-output.txt to an Implement task", "turn": "hooks", "project_root": project}),
+        &writer,
+        &registry,
+        &session,
+    )
+    .await;
+    let reply: serde_json::Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["type"], "ok", "{reply}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while script.requests().len() < 5 || !session.is_idle_for_chat().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("chat and its Implement task must finish");
+    assert_eq!(script.requests().len(), 5);
+    assert_eq!(
+        std::fs::read_to_string(&parent_file).unwrap(),
+        "parent succeeded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&child_file).unwrap(),
+        "worker succeeded"
+    );
+    let expected_trace: String = ["user-pre", "project-pre", "user-post", "project-post"]
+        .into_iter()
+        .cycle()
+        .take(8)
+        .map(|label| format!("{label}:{}\n", project.display()))
+        .collect();
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        expected_trace,
+        "chat and Implement hooks must merge user before project and run in the requested project root"
+    );
+    assert!(
+        request_tool_results(&script.requests()[4])
+            .iter()
+            .any(|result| result.contains("worker finished")),
+        "parent must receive the Implement task's successful reply"
     );
     session.teardown(true).await;
 }

@@ -20,6 +20,7 @@ fn child_runtime(
     kind: TaskKind,
     model: Option<&str>,
 ) -> AgentLoopRuntime {
+    // Hooks and their project root remain inherited from the parent runtime.
     // The parent's prompt-specific path cache must not short-circuit child discovery.
     ctx.path_context = PathContext::default();
     ctx.background_commands = None;

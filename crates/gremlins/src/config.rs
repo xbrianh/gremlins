@@ -141,6 +141,75 @@ impl Default for RunLimits {
     }
 }
 
+/// Ordered tool hooks from user and project settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) struct Hooks {
+    #[serde(default)]
+    pub pre_tool_use: Vec<Hook>,
+    #[serde(default)]
+    pub post_tool_use: Vec<Hook>,
+}
+
+impl Hooks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pre_tool_use.is_empty() && self.post_tool_use.is_empty()
+    }
+}
+
+/// Hook settings captured for a chat session at its project root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatHooks {
+    pub(crate) settings: Hooks,
+    pub(crate) project_root: PathBuf,
+}
+
+/// A shell command run around matching tool calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Hook {
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for Hook {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Entry {
+            command: StrictString,
+            #[serde(default, deserialize_with = "present_tool")]
+            tool: Option<StrictString>,
+        }
+        let entry = Entry::deserialize(deserializer)?;
+        if entry.command.0.trim().is_empty() {
+            return Err(serde::de::Error::custom("hook command must not be blank"));
+        }
+        let tool = entry.tool.map(|tool| tool.0);
+        if let Some(name) = tool.as_deref() {
+            if !crate::tool_catalog::is_hook_tool(name) {
+                return Err(serde::de::Error::custom(format!(
+                    "hook tool {name:?} must be an exact registered tool name other than Done"
+                )));
+            }
+        }
+        Ok(Self {
+            command: entry.command.0,
+            tool,
+        })
+    }
+}
+
+const NULL_HOOK_SELECTOR_ERROR: &str = "hook tool selector must not be null";
+
+fn present_tool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<StrictString>, D::Error> {
+    Option::<StrictString>::deserialize(deserializer)?
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(NULL_HOOK_SELECTOR_ERROR))
+}
+
 /// Parsed content of settings.yaml.
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -154,6 +223,7 @@ pub struct Config {
     default_task_models: Option<IndexMap<String, String>>,
     model_profiles: IndexMap<String, ModelProfile>,
     skill_overrides: IndexMap<String, SkillOverride>,
+    hooks: Hooks,
     path_overrides: PathOverrides,
     limits: RunLimits,
 }
@@ -307,6 +377,8 @@ settings_schemas! {
         compaction: Option<CompactionSection>,
         #[serde(rename = "max-prompt-bytes", default)]
         max_prompt_bytes: Option<u64>,
+        #[serde(default)]
+        hooks: Hooks,
         backoff: Option<BackoffSection>,
         landscape: Option<LandscapeSection>,
     }
@@ -342,6 +414,8 @@ impl ProjectConfigFile {
         );
         merge_settings_map(&mut self.default_task_models, project.default_task_models);
         merge_settings_map(&mut self.skill_overrides, project.skill_overrides);
+        self.hooks.pre_tool_use.extend(project.hooks.pre_tool_use);
+        self.hooks.post_tool_use.extend(project.hooks.post_tool_use);
         // Profiles are replaced as complete entries, never inherited field by field.
         merge_settings_map(&mut self.model_profiles, project.model_profiles);
         if let Some(mut section) = project.backoff {
@@ -469,6 +543,11 @@ impl Config {
             Ok(file) => Ok(file),
             Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ConfigFile::default())
+            }
+            Err(ConfigError::Yaml(error))
+                if error.to_string().contains(NULL_HOOK_SELECTOR_ERROR) =>
+            {
+                Err(ConfigError::Yaml(error).at_path(path))
             }
             Err(error) => Err(error),
         }
@@ -676,6 +755,7 @@ impl Config {
             default_task_models: task_models,
             model_profiles,
             skill_overrides: cfg_file.skill_overrides.unwrap_or_default(),
+            hooks: cfg_file.hooks,
             path_overrides,
             limits: RunLimits {
                 max_tool_output_bytes,
@@ -686,6 +766,11 @@ impl Config {
                 timeout_retry_backoff: backoff.timeout_retry,
             },
         })
+    }
+
+    /// Effective hooks, ordered user first and project second within each event.
+    pub(crate) fn hooks(&self) -> &Hooks {
+        &self.hooks
     }
 
     /// Returns the `model-by-stage` map for a named profile, if it exists.
@@ -1463,6 +1548,37 @@ mod tests {
 
     use crate::test_support::{EnvGuard, Sandbox};
 
+    #[test]
+    fn hook_filters_accept_every_hookable_catalog_name() {
+        for spec in crate::tool_catalog::TOOL_SPECS {
+            let yaml = format!("command: echo\ntool: {}\n", spec.name);
+            let hook = serde_yaml::from_str::<Hook>(&yaml);
+            assert_eq!(hook.is_ok(), spec.name != "Done", "{}", spec.name);
+        }
+    }
+
+    #[test]
+    fn hook_selector_omission_matches_all_tools_but_null_is_invalid() {
+        let _sandbox = Sandbox::with_config(Some(""));
+        let path = resolve_user_config_root(None).join("settings.yaml");
+        fs::write(&path, "hooks: {pre-tool-use: [{command: echo}]}").unwrap();
+        let config = Config::load().unwrap();
+        assert!(config.hooks().pre_tool_use[0].tool.is_none());
+
+        for selector in ["null", ""] {
+            fs::write(
+                &path,
+                format!("hooks:\n  pre-tool-use:\n    - command: echo\n      tool: {selector}\n"),
+            )
+            .unwrap();
+            let error = Config::load().unwrap_err().to_string();
+            assert!(
+                error.starts_with(&format!("{}: ", path.display())),
+                "{error}"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Config parsing tests
     // -----------------------------------------------------------------------
@@ -1495,6 +1611,12 @@ max-prompt-bytes: 1234
 backoff:
   turn-retry: [1, 2]
   timeout-retry: [3]
+hooks:
+  pre-tool-use:
+    - command: user-pre
+      tool: Bash
+  post-tool-use:
+    - command: user-post
 "#,
         ));
         let overlay = tempfile::tempdir().unwrap();
@@ -1524,6 +1646,12 @@ default-task-models:
 max-tool-output-bytes: 5678
 backoff:
   timeout-retry: [4, 5]
+hooks:
+  pre-tool-use:
+    - command: project-pre
+  post-tool-use:
+    - command: project-post
+      tool: Read
 "#,
         )
         .unwrap();
@@ -1550,6 +1678,14 @@ backoff:
                 .compaction_threshold_tokens,
             555
         );
+        assert_eq!(config.hooks().pre_tool_use.len(), 2);
+        assert_eq!(config.hooks().pre_tool_use[0].command, "user-pre");
+        assert_eq!(config.hooks().pre_tool_use[0].tool.as_deref(), Some("Bash"));
+        assert_eq!(config.hooks().pre_tool_use[1].command, "project-pre");
+        assert!(config.hooks().pre_tool_use[1].tool.is_none());
+        assert_eq!(config.hooks().post_tool_use.len(), 2);
+        assert_eq!(config.hooks().post_tool_use[0].command, "user-post");
+        assert_eq!(config.hooks().post_tool_use[1].command, "project-post");
         let tasks = config.default_task_models.unwrap();
         assert_eq!(tasks["Scout"], "user:scout");
         assert_eq!(tasks["Implement"], "project:implement");
@@ -1568,6 +1704,16 @@ backoff:
         assert_eq!(config.default_model(), Some("project:model"));
         assert_eq!(config.tui_model(), Some("project:tui"));
         assert_eq!(config.limits.max_prompt_bytes, 4321);
+        assert_eq!(config.hooks().pre_tool_use.len(), 1);
+        assert_eq!(config.hooks().post_tool_use.len(), 1);
+        fs::write(
+            overlay.path().join("settings.yaml"),
+            "hooks: {pre-tool-use: [], post-tool-use: []}",
+        )
+        .unwrap();
+        let config = Config::load_for_overlay(overlay.path()).unwrap();
+        assert_eq!(config.hooks().pre_tool_use[0].command, "user-pre");
+        assert_eq!(config.hooks().post_tool_use[0].command, "user-post");
     }
 
     #[test]
@@ -1582,6 +1728,7 @@ backoff:
             "unknown-key: true",
             "default-model: [",
             "backoff: {turn-retry: []}",
+            "hooks: {pre-tool-use: [{command: echo, tool: null}]}",
         ] {
             fs::write(&path, content).unwrap();
             let error = Config::load_for_overlay(overlay.path())

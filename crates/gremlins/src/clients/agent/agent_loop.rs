@@ -863,6 +863,7 @@ pub(crate) async fn run_agent_loop(
     let mut tool_ctx = AgentLoopRuntime {
         limits: ctx.prepopulated_conversation.limits().clone(),
         cwd: cwd.clone(),
+        chat_hooks: ctx.params.chat_hooks.clone(),
         command_streams: ctx.params.command_streams.clone(),
         background_commands: ctx.params.background_commands.clone(),
         extra_env,
@@ -1426,6 +1427,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     crate::clients::tools::AgentLoopRuntime {
         limits: crate::config::RunLimits::default(),
         cwd: None,
+        chat_hooks: None,
         command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
         background_commands: None,
         extra_env: None,

@@ -88,6 +88,7 @@ async fn session_background_lifecycle() {
             limits: Default::default(),
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
             cwd: Some(sandbox.path().to_path_buf()),
+            chat_hooks: None,
             command_streams: Some(streams),
             background_commands: Some(commands.clone()),
             extra_env: None,
