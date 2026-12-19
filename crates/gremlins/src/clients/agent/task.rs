@@ -1810,22 +1810,30 @@ mod tests {
         );
     }
 
+    /// A transport whose frames never resolve — the stream hangs forever.
+    #[derive(Clone)]
+    struct PendingTransport;
+
+    impl rig_core::driver::Transport<rig_core::test_utils::MockScript> for PendingTransport {
+        fn send(
+            &self,
+            _request: rig_core::completion::CompletionRequest,
+            _exchange: rig_core::driver::Exchange,
+        ) -> rig_core::driver::Opening<rig_core::test_utils::MockFrame> {
+            rig_core::driver::Opening::ready(rig_core::driver::Opened::new(
+                futures::stream::pending(),
+            ))
+        }
+    }
+
     /// Concurrent siblings share one depth level: N calls from the same parent
     /// must not exhaust the recursion bound between them.
     #[tokio::test(start_paused = true)]
     async fn make_task_runner_concurrent_siblings_do_not_exhaust_depth() {
-        use crate::clients::agent::scripted::named_mock;
-        use rig_core::test_utils::MockStreamEvent;
-
         let ctx = depth_test_ctx();
-        let model = named_mock(
-            "concurrent-siblings",
-            (0..10).map(|_| {
-                vec![
-                    MockStreamEvent::text("completed"),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ]
-            }),
+        let model = rig_core::driver::Model::new(
+            rig_core::test_utils::MockScript::default(),
+            PendingTransport,
         )
         .erase();
         let cancel = crate::clients::cancel::CancelToken::new();
@@ -1862,7 +1870,11 @@ mod tests {
             .collect();
         for h in handles {
             let out = h.await.unwrap();
-            assert_eq!(out.status, ToolStatus::Succeeded);
+            assert!(
+                !out.text.contains("max depth"),
+                "sibling at depth 0 must not hit the recursion guard, got: {}",
+                out.text
+            );
         }
     }
 

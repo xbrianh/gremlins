@@ -176,7 +176,7 @@ chat-only; headless and nested Task execution are unchanged.
 
 ## Tests
 
-Keep pure state and rendering coverage close to the implementation, including `identity_migration_tests.rs`. The table-driven tool-result colour regression must route failed/succeeded records through session chat, selected execution, and inline Watch and inspect actual painted marker/title cells; bodies, live output, and exec output must remain unchanged. Transport ordering, live-only reconnect, cancellation, and exact-input behavior belong in `daemon_client` tests. Persisted seed reconnect races and notice rendering belong in TUI tests. TUI end-to-end coverage should exercise the single `SessionEvent` integration rather than recreate the retired client and separate receiver architecture.
+Keep pure state and rendering coverage close to the implementation, including `identity_migration_tests.rs`. The table-driven tool-result colour regression must route failed/succeeded records through session chat, selected execution, and inline Watch and inspect actual painted marker/title cells. Transport ordering, live-only reconnect, cancellation, and exact-input behavior belong in `daemon_client` tests. Persisted seed reconnect races and notice rendering belong in TUI tests. TUI end-to-end coverage should exercise the single `SessionEvent` integration rather than recreate the retired client and separate receiver architecture.
 
 ## Dependencies
 

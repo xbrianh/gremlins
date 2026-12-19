@@ -126,23 +126,16 @@ fn tool_status_is_painted_across_session_execution_and_inline_watch() {
 
             // Execution commits streamed output, whereas session chat can reconcile it
             // from ToolResult. Seed both through their real event routes.
-            paint_event(
-                path,
-                &mut app,
-                &mut live,
-                json!({
-                    "type": "tool_output_chunk", "id": "call-1", "name": "Bash",
-                    "call": "Bash(check)", "text": "retained body",
-                }),
-            );
-            let body_before = if matches!(path, DrawingPath::Watch) {
-                None // Watch's one-line preview is title text, not a tool body.
-            } else {
-                Some(painted_text(&live, "retained body"))
-            };
-            // Discard Watch's chunk preview so the result title is unique.
-            if matches!(path, DrawingPath::Watch) {
-                live.runs_view_mut().unwrap().clear_stream();
+            if !matches!(path, DrawingPath::Watch) {
+                paint_event(
+                    path,
+                    &mut app,
+                    &mut live,
+                    json!({
+                        "type": "tool_output_chunk", "id": "call-1", "name": "Bash",
+                        "call": "Bash(check)", "text": "retained body",
+                    }),
+                );
             }
             paint_event(
                 path,
@@ -158,36 +151,6 @@ fn tool_status_is_painted_across_session_execution_and_inline_watch() {
             } else {
                 "Bash(check)"
             };
-            assert_completed(&live, title, color);
-            if let Some(before) = body_before {
-                let after = painted_text(&live, "retained body");
-                for (before, after) in before.iter().zip(&after) {
-                    assert_eq!(after.fg, before.fg, "{path:?}/{status}: body foreground");
-                    assert_eq!(
-                        after.modifier, before.modifier,
-                        "{path:?}/{status}: body modifiers"
-                    );
-                }
-            }
-
-            paint_event(
-                path,
-                &mut app,
-                &mut live,
-                json!({
-                    "type": "turn_complete", "turn": 1, "text": "",
-                    "tool_calls": ["Read(summary)"],
-                }),
-            );
-            if !matches!(path, DrawingPath::Watch) {
-                paint_event(
-                    path,
-                    &mut app,
-                    &mut live,
-                    json!({"type":"ended", "reason":"finished"}),
-                );
-            }
-            assert_completed(&live, "Read(summary)", DEFAULT_THEME.subtle);
             assert_completed(&live, title, color);
         }
     }

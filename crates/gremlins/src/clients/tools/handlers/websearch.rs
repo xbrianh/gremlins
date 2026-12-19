@@ -280,8 +280,5 @@ pub(crate) async fn websearch_invoke_with_cap(
     if let Some(limit) = data_limit {
         combined.truncate(limit);
     }
-    if !capped && status.code() == Some(28) {
-        *tool_status = ToolStatus::TimedOut;
-    }
     format_websearch_output(combined, &marker, capped, status)
 }
