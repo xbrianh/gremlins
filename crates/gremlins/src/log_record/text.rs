@@ -294,15 +294,15 @@ mod tests {
                 Some("done: "),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"first\r\nsecond\n"}),
+                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"first\r\nsecond\n","status":"succeeded"}),
                 Some("◆ file: first\r"),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":""}),
+                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"","status":"succeeded"}),
                 Some("◆ file: "),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"\nsecond"}),
+                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"\nsecond","status":"succeeded"}),
                 Some("◆ file: "),
             ),
             (
@@ -334,7 +334,7 @@ mod tests {
                 Some("done: summary"),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"body"}),
+                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"body","status":"succeeded"}),
                 Some("◆ file: body"),
             ),
             (
