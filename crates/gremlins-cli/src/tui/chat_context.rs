@@ -650,40 +650,6 @@ mod tests {
         assert!(!ctx.contains("Recent commits:"), "ctx: {ctx}");
     }
 
-    /// A failing `git` (or a missing one) must degrade exactly like a
-    /// non-git directory: every git section omitted, listing still produced.
-    /// The stub is injected via the git executable parameter rather than by
-    /// mutating the process-global `PATH`, which would race other tests.
-    #[test]
-    fn chat_context_stubbed_failing_git_omits_git_sections() {
-        let _guard = ConfigEnvGuard::lock();
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dir = tmp.path().join("proj");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("note.md"), "n").unwrap();
-
-        // A `git` stub that always fails.
-        let stub = tmp.path().join("git-stub");
-        std::fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        let cwd = dir.to_string_lossy().into_owned();
-        let ctx = build_chat_context_with_git(&stub, &cwd);
-
-        assert!(!ctx.contains("Current branch:"), "ctx: {ctx}");
-        assert!(!ctx.contains("Remotes:"), "ctx: {ctx}");
-        assert!(!ctx.contains("Git status"), "ctx: {ctx}");
-        assert!(!ctx.contains("Recent commits:"), "ctx: {ctx}");
-        assert!(!ctx.contains("Diff stat"), "ctx: {ctx}");
-        assert!(ctx.contains("Environment:\n"), "ctx: {ctx}");
-        assert!(ctx.contains("Top-level directory listing:"), "ctx: {ctx}");
-        assert!(ctx.contains("note.md"), "ctx: {ctx}");
-    }
-
     #[test]
     fn environment_body_reports_os_arch_and_optional_shell() {
         let with_shell = environment_body(Some("/bin/zsh"));

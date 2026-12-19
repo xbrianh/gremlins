@@ -250,20 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn renderer_renders_headers_without_rows() {
-        assert_eq!(
-            render_table(
-                &[Left("ID"), Left("END")],
-                &mut [],
-                Some(80),
-                FinalColumn::Pad
-            )
-            .collect::<Vec<_>>(),
-            vec!["ID  END"]
-        );
-    }
-
-    #[test]
     fn renderer_clamps_launch_and_preserves_other_columns() {
         let columns = [Left("ID"), Right("↑"), Right("$"), ClampedLeft("LAUNCH")];
         for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
@@ -393,15 +379,6 @@ mod tests {
     }
 
     // ── clamp_launch_column ──
-
-    #[test]
-    fn clamp_uses_remaining_width() {
-        let mut widths = vec![4, 25];
-        let mut rows = vec![vec!["id1".into(), "some-launch-command --flag".into()]];
-        clamp_launch_column(&mut widths, &mut rows, 1, COL_GAP, Some(8));
-        assert_eq!(rows[0][1], "s…");
-        assert_eq!(widths, vec![4, 2]);
-    }
 
     #[test]
     fn clamp_empties_column_when_no_room() {

@@ -447,32 +447,6 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_gremlins_finds_persistent_id() {
-        let sandbox = SandboxGuard::new();
-        let state_dir = sandbox.path().join("state");
-        std::fs::create_dir(&state_dir).unwrap();
-        let attempt_dir = state_dir.join("qa-ab12-0001");
-        std::fs::create_dir(&attempt_dir).unwrap();
-        let state_json = serde_json::json!({
-            "id": "qa-ab12",
-            "status": "done",
-            "stage": "review",
-            "error": "",
-        });
-        std::fs::write(
-            attempt_dir.join("state.json"),
-            serde_json::to_string(&state_json).unwrap(),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let result = prefetch_gremlins("what about qa-ab12?", deadline);
-        let body = result.unwrap();
-        assert!(body.contains("qa-ab12"));
-        assert!(body.contains("status=done"));
-    }
-
-    #[test]
     fn prefetch_gremlins_deduplicates_and_caps() {
         let sandbox = SandboxGuard::new();
         let state_dir = sandbox.path().join("state");

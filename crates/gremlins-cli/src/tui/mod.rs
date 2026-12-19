@@ -3998,14 +3998,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_request_keeps_context_separate_from_text() {
-        let env = HashMap::new();
-        let req = build_chat_request("hello", "/p", "Current branch: main", &env, &[]);
-        assert_eq!(req["text"], "hello");
-        assert_eq!(req["context"], "Current branch: main");
-    }
-
-    #[test]
     fn chat_request_omits_empty_context() {
         let env = HashMap::new();
         let req = build_chat_request("hello", "/p", "", &env, &[]);

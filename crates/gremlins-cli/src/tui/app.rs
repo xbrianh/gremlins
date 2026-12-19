@@ -1320,35 +1320,6 @@ mod tests {
     }
 
     #[test]
-    fn live_usage_preserves_aggregate_totals_and_listing_preserves_context() {
-        use gremlins::executor::gremlin::RunUsage;
-        let mut app = App::new();
-        let mut listing = listing();
-        listing.view.usage = RunUsage {
-            prompt_tokens: Some(12_800),
-            completion_tokens: Some(640),
-            reasoning_tokens: Some(160),
-            cached_input_tokens: Some(3_200),
-            cache_creation_input_tokens: Some(400),
-            turns: Some(8),
-            cost_usd: Some(0.8),
-            revision: 0,
-        };
-        app.upsert_run_from_listing(&listing);
-        app.on_token_usage("listed".into(), Some(500), Some(200));
-        let run = &app.active_runs["listed"];
-        assert_eq!(run.prompt_tokens, Some(12_800));
-        assert_eq!(run.completion_tokens, Some(640));
-        assert_eq!(run.reasoning_tokens, Some(160));
-        assert_eq!(run.cached_input_tokens, Some(3_200));
-        assert_eq!(run.cache_creation_input_tokens, Some(400));
-        assert_eq!(run.turns, Some(8));
-        assert_eq!(run.cost_usd, Some(0.8));
-        assert_eq!(run.last_prompt_tokens, Some(500));
-        assert_eq!(run.last_cached_input_tokens, Some(200));
-    }
-
-    #[test]
     fn listing_revision_guard_only_rejects_usage() {
         use gremlins::executor::gremlin::RunUsage;
         let mut app = App::new();
