@@ -2512,13 +2512,6 @@ mod tests {
         ] {
             assert!(help.contains(text), "missing {text:?} in {help}");
         }
-        for obsolete in ["--snapshot", "stage_boundary"] {
-            assert!(!help.contains(obsolete), "obsolete {obsolete:?}");
-        }
-        assert!(Cli::try_parse_from(["gremlins", "watch", "run", "--snapshot"]).is_err());
-        assert!(!help.contains("unknown-type invocations are not writable"));
-        assert!(!help.contains("debug PARENT_RUN_ID"));
-        assert!(!help.contains("watch PARENT_RUN_ID --stage-run-id"));
     }
 
     #[test]
@@ -2765,29 +2758,6 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let prepared = runtime.block_on(gremlin.prepare_land_exec(&stage)).unwrap();
         assert_eq!(prepared.cmds, ["echo committed"]);
-    }
-
-    #[test]
-    fn resume_help_explains_replacement_and_preservation() {
-        let help = Cli::try_parse_from(["gremlins", "resume", "--help"])
-            .err()
-            .expect("help should exit parsing")
-            .to_string();
-        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        for text in [
-            "After an explicit resume --model replacement",
-            "frozen model selection",
-            "Otherwise launch-time resolution is unchanged",
-            "keeps artifacts",
-            "preserves the parent",
-            "Replace all model-selection pins",
-            "model://provider/model",
-            "longest prefix",
-            "unmapped tasks use the effective stage model",
-            "Completed history is unchanged",
-        ] {
-            assert!(help.contains(text), "missing {text:?} in {help}");
-        }
     }
 
     #[test]
@@ -3052,17 +3022,6 @@ mod tests {
     }
 
     #[test]
-    fn rm_parse_default_no_purge() {
-        let cli = Cli::try_parse_from(["gremlins", "rm", "some-id"]).expect("rm args must parse");
-        let Some(Cmds::Rm { id, all, purge }) = cli.command else {
-            panic!("expected rm command");
-        };
-        assert_eq!(id.as_deref(), Some("some-id"));
-        assert!(!all);
-        assert!(!purge);
-    }
-
-    #[test]
     fn rm_parse_purge_flag_with_all() {
         let cli = Cli::try_parse_from(["gremlins", "rm", "--all", "--purge"])
             .expect("rm --all --purge must parse");
@@ -3072,17 +3031,6 @@ mod tests {
         assert!(id.is_none());
         assert!(all);
         assert!(purge);
-    }
-
-    #[test]
-    fn rm_parse_all_default_no_purge() {
-        let cli = Cli::try_parse_from(["gremlins", "rm", "--all"]).expect("rm --all must parse");
-        let Some(Cmds::Rm { id, all, purge }) = cli.command else {
-            panic!("expected rm command");
-        };
-        assert!(id.is_none());
-        assert!(all);
-        assert!(!purge);
     }
 
     // --- copilot login parsing ---

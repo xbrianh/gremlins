@@ -717,15 +717,6 @@ impl TranscriptWidget {
         self.push_response(&format!("{prefix}{text}\n"));
     }
 
-    /// Replace the entire response text.
-    pub fn replace_response(&mut self, text: &str) {
-        self.invalidate_desired_cache();
-        if self.response_start.is_none() {
-            self.response_start = Some(self.scrollable.len());
-        }
-        self.response.replace(text);
-    }
-
     /// Whether the streaming response is empty.
     pub fn response_is_empty(&self) -> bool {
         self.response.is_empty()

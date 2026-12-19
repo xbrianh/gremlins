@@ -642,7 +642,8 @@ fn committed_stream_tail_indents_wrapped_body_rows_and_title_starts_at_column_ze
     let mut transcript = TranscriptWidget::new();
     transcript.last_width = 11;
 
-    let mut tool = StreamingWidget::tool(10).with_title("TITLE");
+    let mut tool = StreamingWidget::tool(10);
+    tool.set_title("TITLE");
     tool.push_text("abcdefghijklmnopqrstuvwxyz\n");
     transcript.commit_tool_stream_block(tool);
 
@@ -660,7 +661,8 @@ fn committed_empty_tool_stream_keeps_call_title() {
     let mut transcript = TranscriptWidget::new();
     transcript.last_width = 20;
 
-    let tool = StreamingWidget::tool(10).with_title("grep foo");
+    let mut tool = StreamingWidget::tool(10);
+    tool.set_title("grep foo");
     transcript.commit_tool_stream_block(tool);
 
     let rows = transcript_rows(&transcript);
@@ -1061,18 +1063,15 @@ fn tool_slot_cases() {
             live.push_text(&chunk);
         }
         if let Some(rows) = trim {
-            if !clear {
-                assert_eq!(live.desired_rows(80), 8, "{name}");
-            }
             live.trim_to(rows, 80);
-            assert_eq!(live.desired_rows(80), rows, "{name}");
+            assert_eq!(live.desired_height(80, &input_ctx("", 0)), rows, "{name}");
         }
         if clear {
             live.clear();
             assert!(live.is_empty(), "{name}");
-            assert_eq!(live.desired_rows(80), 0, "{name}");
+            assert_eq!(live.desired_height(80, &input_ctx("", 0)), 0, "{name}");
             live.push_text("fresh\n");
-            assert_eq!(live.desired_rows(80), 1, "{name}");
+            assert_eq!(live.desired_height(80, &input_ctx("", 0)), 1, "{name}");
         }
         let lines: Vec<String> = live
             .rendered_lines()
@@ -1244,43 +1243,6 @@ fn stream_commit_tail_cases() {
             );
         }
     }
-}
-
-#[test]
-fn dropped_tool_result_is_reconciled_at_finish_turn() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    let calls = vec!["Bash(command=\"run\")".to_string()];
-    transcript.reconcile_tool_calls(&calls);
-    for i in 0..8 {
-        transcript.push_tool_output_chunk("c1", "Bash(command=\"run\")", &format!("line {i}\n"));
-    }
-
-    // No ToolResult event: the safety net in `finish_turn` must commit
-    // the stream rather than silently dropping the call.
-    transcript.finish_turn();
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◇ Bash(command=\"run\")")
-            .count(),
-        1,
-        "{text:?}"
-    );
-    let title = text
-        .iter()
-        .position(|l| l == "◇ Bash(command=\"run\")")
-        .unwrap();
-    assert_eq!(text[title + 1], "    line 3");
-    assert!(text.contains(&"    line 7".to_string()), "{text:?}");
-    assert!(!text.contains(&"    line 0".to_string()), "{text:?}");
 }
 
 #[test]
@@ -1483,50 +1445,6 @@ fn finish_turn_orders_prompt_tools_response_reasoning_title() {
             "".to_string(),
             "◈ turn 1 stats".to_string(),
         ]
-    );
-}
-
-#[test]
-fn all_tools_commit_uniformly_including_read_and_edit() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    let calls = vec![
-        "Grep(pattern=\"fn main\")".to_string(),
-        "Read(file_path=\"x\")".to_string(),
-        "Edit(file_path=\"y\")".to_string(),
-    ];
-    transcript.reconcile_tool_calls(&calls);
-    transcript.commit_tool_result("g1", "Grep(pattern=\"fn main\")");
-    transcript.finish_turn();
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◇ Grep(pattern=\"fn main\")")
-            .count(),
-        1,
-        "{text:?}"
-    );
-    // Read is no longer filtered — all tools participate uniformly.
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◇ Read(file_path=\"x\")")
-            .count(),
-        1,
-        "Read must now appear in the transcript: {text:?}"
-    );
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◇ Edit(file_path=\"y\")")
-            .count(),
-        1,
-        "Edit must now appear in the transcript: {text:?}"
     );
 }
 

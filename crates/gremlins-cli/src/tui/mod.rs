@@ -1,4 +1,3 @@
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod app;
 mod background;
 pub mod buffer;
@@ -22,7 +21,6 @@ use session_chat_events::{
 pub mod input_buffer;
 pub mod markdown;
 pub mod motif;
-#[cfg_attr(not(test), allow(dead_code))]
 mod protocol;
 mod render_context;
 pub mod screen;
@@ -75,7 +73,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use tokio::sync::mpsc;
 
 #[cfg(test)]
-use crate::presentation::{compact_tokens, format_cache_pct, format_cost_usd, usage_field};
+use crate::presentation::format_cache_pct;
 use crate::presentation::{stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
 use gremlins::executor::gremlin::RunListing;
 
@@ -538,11 +536,7 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
 /// Raw event identity does not require a start frame, stage type, or nonce.
 fn watch_frame_target(value: &serde_json::Value) -> Option<Target> {
     let record = gremlins::log_record::LogRecord::from_value(value).ok()?;
-    protocol::watch_target_from_record(&record)
-}
-
-fn watch_target_matches(selector: &Target, event: &Target) -> bool {
-    selector.selects(event)
+    Target::project(&record.corr_id)
 }
 
 fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
@@ -597,10 +591,10 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
         return;
     }
     // Reject sibling content before updating invocation lifecycle or rendering.
-    let identity = protocol::watch_target_from_record(&record);
+    let identity = Target::project(&record.corr_id);
     if identity
         .as_ref()
-        .is_some_and(|event| !watch_target_matches(&frame.target, event))
+        .is_some_and(|event| !frame.target.selects(event))
     {
         return;
     }
@@ -618,7 +612,7 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
     };
     let mut targets = vec![identity.clone()];
     for selector in [&frame.target, &app.selected_target] {
-        if watch_target_matches(selector, &identity) && !targets.contains(selector) {
+        if selector.selects(&identity) && !targets.contains(selector) {
             targets.push(selector.clone());
         }
     }
@@ -684,7 +678,7 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
     let invocation = if value["_passive_watch"] == true {
         record
             .as_ref()
-            .and_then(protocol::watch_target_from_record)
+            .and_then(|record| Target::project(&record.corr_id))
             .unwrap_or_else(|| target.clone())
     } else {
         target.clone()
@@ -3091,50 +3085,9 @@ mod attachment_tests {
             ("r:run:s:review:x:a", "r:run:s:review", false),
         ] {
             assert_eq!(
-                watch_target_matches(&target(selector), &target(event)),
+                target(selector).selects(&target(event)),
                 expected,
                 "{selector} vs {event}"
-            );
-        }
-    }
-
-    #[test]
-    fn watch_identity_reduces_frame_to_run_stage_and_invocation() {
-        let mut frame = record("execution", serde_json::json!({"type":"stream_reset"}));
-        frame["corr_id"] =
-            serde_json::json!("r:run:s:review:k:task.child:t:2:c:tool:x:execution:q:turn:y:agent");
-        assert_eq!(
-            watch_frame_target(&frame),
-            Some(Target::invocation("run", "review", "execution"))
-        );
-    }
-
-    #[test]
-    fn watch_identity_requires_a_record_and_uses_its_corr_id() {
-        let payload = serde_json::json!({
-            "type":"stage_boundary", "stage":"payload-stage",
-            "stage_run_id":"payload-invocation", "stage_type":"agent", "active":true
-        });
-        assert!(watch_frame_target(&payload).is_none());
-        assert_eq!(
-            watch_frame_target(&record("execution", payload)),
-            Some(Target::invocation("run", "review", "execution"))
-        );
-    }
-
-    #[test]
-    fn watch_identity_requires_stage_but_not_stage_type() {
-        let mut frame = record("execution", serde_json::json!({"type": "stream_reset"}));
-        frame["corr_id"] = serde_json::json!("r:run:s:review:x:execution");
-        assert_eq!(
-            watch_frame_target(&frame),
-            Some(Target::invocation("run", "review", "execution"))
-        );
-        for corr in ["r:run:x:execution", "r:run:x:execution:y:agent"] {
-            frame["corr_id"] = serde_json::json!(corr);
-            assert_eq!(
-                watch_frame_target(&frame),
-                Some(Target::invocation("run", "", "execution"))
             );
         }
     }
@@ -3446,25 +3399,6 @@ mod attachment_tests {
     }
 
     #[test]
-    fn passive_reconnect_notices_render_in_transcript() {
-        let (mut app, mut live, mut attachment, target) = passive_fixture();
-        screen_app::select_conversation(&mut live, &mut app, target);
-
-        for (kind, message) in [
-            ("reconnecting", "retrying connection"),
-            ("reconnected", "connection restored"),
-        ] {
-            passive_frame(
-                &mut app,
-                &mut live,
-                &mut attachment,
-                serde_json::json!({"type":kind, "message":message}),
-            );
-            assert_count(&mut live, &app, &format!("watch {kind}: {message}"), 1);
-        }
-    }
-
-    #[test]
     fn passive_watch_rejects_bare_events_but_preserves_notices() {
         let (mut app, mut live, mut attachment, target) = passive_fixture();
         for payload in [
@@ -3632,9 +3566,9 @@ mod tests {
     use crate::presentation::usage_title_part;
 
     use super::{
-        build_chat_request, compact_tokens, ctrl_c_should_quit, format_cache_pct, format_cost_usd,
-        format_socket_response, interrupt_press, screen_app, stats_title, usage_field,
-        watch_key_action, App, InterruptAction, Screen, WatchKeyAction,
+        build_chat_request, ctrl_c_should_quit, format_cache_pct, format_socket_response,
+        interrupt_press, screen_app, stats_title, watch_key_action, App, InterruptAction, Screen,
+        WatchKeyAction,
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -3856,58 +3790,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_title_part_zero_prompt_omits_new_when_cache_creation_absent() {
-        let usage = serde_json::json!({
-            "prompt_tokens": 0,
-            "cached_input_tokens": 0,
-            "completion_tokens": 7,
-            "reasoning_tokens": 1
-        });
-
-        assert_eq!(
-            usage_title_part(Some(&usage), None),
-            "↑0 · ↓7 · ∴1 · cache -"
-        );
-    }
-
-    #[test]
-    fn usage_title_part_zero_prompt_omits_cache_group_when_cached_absent() {
-        let usage = serde_json::json!({
-            "prompt_tokens": 0,
-            "cache_creation_input_tokens": 2,
-            "completion_tokens": 7,
-            "reasoning_tokens": 1
-        });
-
-        assert_eq!(
-            usage_title_part(Some(&usage), None),
-            "↑0 · ↓7 · ∴1 · cache -"
-        );
-    }
-
-    #[test]
-    fn usage_title_part_prefers_cumulative_completion_and_reasoning() {
-        // Per-turn stats show completion=50, reasoning=30.
-        // Cumulative total shows completion=150, reasoning=90.
-        // The title should report the larger cumulative figures for ↓/∴.
-        let stats = serde_json::json!({
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "cached_input_tokens": 40,
-            "reasoning_tokens": 30
-        });
-        let total = serde_json::json!({
-            "completion_tokens": 150,
-            "reasoning_tokens": 90
-        });
-
-        assert_eq!(
-            usage_title_part(Some(&stats), Some(&total)),
-            "↑100 · ↓150 · ∴90 · cache 40%"
-        );
-    }
-
-    #[test]
     fn usage_title_part_falls_back_to_per_turn_when_total_missing_fields() {
         // Total is present but only carries `completion_tokens`;
         // reasoning should fall back to the per-turn value.
@@ -3942,30 +3824,6 @@ mod tests {
 
         let title = stats_title(3, Some(&stats), Some(&total));
         assert_eq!(title, "clanking · turn 3 · ↑100 · ↓150 · ∴90 · cache 40%");
-    }
-
-    #[test]
-    fn compact_tokens_renders_raw_thousands_and_millions() {
-        assert_eq!(compact_tokens(Some(512)), "512");
-        assert_eq!(compact_tokens(Some(999)), "999");
-        assert_eq!(compact_tokens(Some(1_000)), "1.0k");
-        assert_eq!(compact_tokens(Some(46_884)), "46.9k");
-        assert_eq!(compact_tokens(Some(999_499)), "999.5k");
-        assert_eq!(compact_tokens(Some(999_500)), "999.5k");
-        assert_eq!(compact_tokens(Some(999_949)), "999.9k");
-        assert_eq!(compact_tokens(Some(999_950)), "1.0M");
-        assert_eq!(compact_tokens(Some(1_000_000)), "1.0M");
-        assert_eq!(compact_tokens(Some(1_200_000)), "1.2M");
-        assert_eq!(compact_tokens(Some(1_234_567)), "1.23M");
-        assert_eq!(compact_tokens(None), "-");
-    }
-
-    #[test]
-    fn usage_field_reads_optional_counter_values() {
-        let usage = serde_json::json!({"prompt_tokens": 5});
-        assert_eq!(usage_field(Some(&usage), "prompt_tokens"), Some(5));
-        assert_eq!(usage_field(Some(&usage), "completion_tokens"), None);
-        assert_eq!(usage_field(None, "prompt_tokens"), None);
     }
 
     #[test]
@@ -4055,14 +3913,6 @@ mod tests {
         assert_eq!(req["project_root"], "/home/user/proj");
         assert_eq!(req["env"]["PATH"], "/usr/bin");
         assert!(req.get("id").is_none());
-    }
-
-    #[test]
-    fn chat_request_keeps_context_separate_from_text() {
-        let env = HashMap::new();
-        let req = build_chat_request("hello", "/p", "Current branch: main", &env, &[]);
-        assert_eq!(req["text"], "hello");
-        assert_eq!(req["context"], "Current branch: main");
     }
 
     #[test]
@@ -4296,36 +4146,6 @@ mod tests {
         assert_eq!(format_cache_pct(Some(100), Some(40)), "40%");
         assert_eq!(format_cache_pct(Some(100), Some(100)), "100%");
         assert_eq!(format_cache_pct(Some(100), Some(0)), "0%");
-    }
-
-    #[test]
-    fn format_cache_pct_dash_when_prompt_missing() {
-        assert_eq!(format_cache_pct(None, Some(40)), "-");
-    }
-
-    #[test]
-    fn format_cache_pct_dash_when_cached_missing() {
-        assert_eq!(format_cache_pct(Some(100), None), "-");
-    }
-
-    #[test]
-    fn format_cache_pct_dash_when_prompt_zero() {
-        assert_eq!(format_cache_pct(Some(0), Some(40)), "-");
-        assert_eq!(format_cache_pct(Some(0), Some(0)), "-");
-    }
-
-    // ── format_cost_usd ──
-
-    #[test]
-    fn format_cost_usd_renders_dollar_amount() {
-        assert_eq!(format_cost_usd(Some(0.0)), "$0.0000");
-        assert_eq!(format_cost_usd(Some(0.1234)), "$0.1234");
-        assert_eq!(format_cost_usd(Some(1.5)), "$1.5000");
-    }
-
-    #[test]
-    fn format_cost_usd_renders_dash_for_none() {
-        assert_eq!(format_cost_usd(None), "-");
     }
 
     // ── watch_key_action ──

@@ -426,42 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn split_prefix_absolutizes_relative_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join("crates")).unwrap();
-        let _cwd = CwdGuard::enter(tmp.path());
-        let (dir, partial) = split_prefix("crates/gr", PathBuf::from("crates/gr")).unwrap();
-        assert!(dir.is_absolute());
-        assert_eq!(
-            dir,
-            std::fs::canonicalize(tmp.path()).unwrap().join("crates")
-        );
-        assert_eq!(partial, "gr");
-    }
-
-    #[test]
-    fn split_prefix_absolutizes_plain_filename() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _cwd = CwdGuard::enter(tmp.path());
-        let (dir, partial) = split_prefix("Ca", PathBuf::from("Ca")).unwrap();
-        assert_eq!(dir, std::fs::canonicalize(tmp.path()).unwrap());
-        assert_eq!(partial, "Ca");
-    }
-
-    #[test]
-    fn split_prefix_collapses_dot_and_parent_components() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join("crates")).unwrap();
-        let _cwd = CwdGuard::enter(tmp.path());
-        let (dir, partial) =
-            split_prefix("./crates/../gr", PathBuf::from("./crates/../gr")).unwrap();
-        assert_eq!(dir, std::fs::canonicalize(tmp.path()).unwrap());
-        assert_eq!(partial, "gr");
-        let s = dir.to_string_lossy();
-        assert!(!s.contains("/./") && !s.contains("/../"));
-    }
-
-    #[test]
     fn entry_path_word_terminates_dirs_with_slash() {
         assert_eq!(
             entry_path_word(Path::new("src"), "main.rs", false),

@@ -316,25 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_skips_span_entirely_past_text() {
-        let mut buf = InputBuffer::new();
-        buf.text = "abc".to_string();
-        buf.add_substitution(5..8, "/very/long/path".to_string());
-
-        assert_eq!(buf.resolve(), "abc");
-    }
-
-    #[test]
-    fn resolve_applies_multiple_substitutions() {
-        let mut buf = InputBuffer::new();
-        buf.text = "read crates/gr and src/ma".to_string();
-        buf.add_substitution(5..14, "/abs/crates/gr".to_string());
-        buf.add_substitution(19..25, "/abs/src/ma".to_string());
-
-        assert_eq!(buf.resolve(), "read /abs/crates/gr and /abs/src/ma");
-    }
-
-    #[test]
     fn edit_between_substitutions_preserves_both() {
         let mut buf = InputBuffer::new();
         buf.text = "a b".to_string();

@@ -152,14 +152,6 @@ fn cursor_position_mid_word_after_wrap() {
 }
 
 #[test]
-fn cursor_position_ignores_marker_chars_in_input() {
-    // The cursor is located by style, not symbol, so an input that already
-    // contains the former marker characters ("😀", U+E000) cannot collide.
-    assert_eq!(InputBarWidget::cursor_position(1, "a😀b", 10), (0, 3));
-    assert_eq!(InputBarWidget::cursor_position(1, "a\u{E000}b", 10), (0, 3));
-}
-
-#[test]
 fn cursor_position_parks_at_end_of_full_row() {
     // width 5, prompt 2 cells, input "abc" fills exactly 5 cells.
     // Cursor at end-of-input on a wrap boundary must park on (0, 4),

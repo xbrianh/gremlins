@@ -618,12 +618,33 @@ impl DaemonSession {
         self.enqueue_input(execution, command).await?.await
     }
     pub(crate) async fn open_watch(&self, corr: gremlins::events::CorrId) -> Result<u64, String> {
-        self.subscribe(stream::watch_request(corr)?).await
-    }
-    #[allow(dead_code)] // Live-only async handshake exercised by transport regression tests.
-    pub(crate) fn open_watch_async(&self, tag: Value, corr: gremlins::events::CorrId) -> u64 {
-        self.start_subscription(Some(tag), stream::watch_request(corr))
-            .0
+        let request = stream::watch_request(corr)?;
+        let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
+        let (ready, receiver) = tokio::sync::oneshot::channel();
+        let transport = self.transport.clone();
+        let events = self.sender.clone();
+        self.spawn_subscription(id, move |closed| async move {
+            let opened = async {
+                if closed {
+                    return Err("session closed".to_owned());
+                }
+                stream::open(transport, request).await
+            }
+            .await;
+            let result = opened.as_ref().map(|_| ()).map_err(Clone::clone);
+            let _ = ready.send(result);
+            if let Ok((mut stream, mut rx)) = opened {
+                forward_subscription_frames(id, &mut rx, &events).await;
+                let _ = events
+                    .send(SessionEvent::SubscriptionCompleted { id })
+                    .await;
+                stream.cancel().await;
+            }
+        });
+        receiver
+            .await
+            .map_err(|_| "subscription cancelled".to_owned())??;
+        Ok(id)
     }
     pub(crate) fn open_watch_async_with_replay(
         &self,
@@ -638,55 +659,6 @@ impl DaemonSession {
             replay::run((id, tag), corr, n, transport, events, closed)
         });
         id
-    }
-    async fn subscribe(&self, request: Value) -> Result<u64, String> {
-        let (id, ready) = self.start_subscription(None, Ok(request));
-        ready
-            .await
-            .map_err(|_| "subscription cancelled".to_owned())??;
-        Ok(id)
-    }
-    // Register cancellation synchronously, before scheduling any handshake. No
-    // lifecycle guard is held across network IO, so close can interrupt opens.
-    fn start_subscription(
-        &self,
-        tag: Option<Value>,
-        request: Result<Value, String>,
-    ) -> (u64, tokio::sync::oneshot::Receiver<Result<(), String>>) {
-        let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
-        let (ready, receiver) = tokio::sync::oneshot::channel();
-        let transport = self.transport.clone();
-        let events = self.sender.clone();
-        self.spawn_subscription(id, move |closed| async move {
-            let opened = async {
-                if closed {
-                    return Err("session closed".to_owned());
-                }
-                stream::open(transport, request?).await
-            }
-            .await;
-            let result = opened.as_ref().map(|_| ()).map_err(Clone::clone);
-            // Stream ownership is already guarded while event delivery waits.
-            // Opened must reach the consumer before any subscription frame.
-            if let Some(tag) = tag {
-                let _ = events
-                    .send(SessionEvent::SubscriptionOpened {
-                        id,
-                        tag,
-                        result: result.clone(),
-                    })
-                    .await;
-            }
-            let _ = ready.send(result);
-            if let Ok((mut stream, mut rx)) = opened {
-                forward_subscription_frames(id, &mut rx, &events).await;
-                let _ = events
-                    .send(SessionEvent::SubscriptionCompleted { id })
-                    .await;
-                stream.cancel().await;
-            }
-        });
-        (id, receiver)
     }
     fn spawn_subscription<F, Fut>(&self, id: u64, future: F)
     where

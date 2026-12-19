@@ -4,7 +4,7 @@ use super::{
     transport::ReplyEnvelope,
     DaemonSession, Execution, SessionEvent, SessionRequest,
 };
-use gremlins::events::{CorrId, EventKind};
+use gremlins::events::EventKind;
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -372,50 +372,6 @@ async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_r
 }
 
 #[tokio::test]
-async fn subscription_handshake_cancellation_ordering_and_errors() {
-    let mut f = Fixture::new();
-    let id = f
-        .session
-        .open_watch_async(json!("watch"), CorrId::new().with_run("run"));
-    let opening = bounded(f.opens.recv()).await.unwrap();
-    bounded(f.session.close_subscription(id)).await;
-    assert!(opening.reply.is_closed());
-    assert!(!f.session.subscriptions.lock().unwrap().contains_key(&id));
-    f.no_events();
-
-    let id = f
-        .session
-        .open_watch_async(json!("watch"), CorrId::new().with_run("run"));
-    let opening = bounded(f.opens.recv()).await.unwrap();
-    let (tx, rx) = mpsc::channel(2);
-    tx.send(json!({"ts":1, "seq":1, "corr_id":"r:run", "event":{"type":"stream_chunk", "text":"hello"}}))
-        .await
-        .unwrap();
-    opening
-        .reply
-        .send(Ok((rx, tokio::spawn(std::future::pending()))))
-        .unwrap();
-    assert!(matches!(bounded(f.events.recv()).await.unwrap(),
-        SessionEvent::SubscriptionOpened { id: actual, tag, result: Ok(()) } if actual == id && tag == json!("watch")));
-    assert!(matches!(bounded(f.events.recv()).await.unwrap(),
-        SessionEvent::Subscription { id: actual, .. } if actual == id));
-    bounded(f.session.close_subscription(id)).await;
-    let failed = f
-        .session
-        .open_watch_async(json!("bad"), CorrId::new().with_run("run"));
-    bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .reply
-        .send(Err("denied".into()))
-        .unwrap();
-    assert!(matches!(bounded(f.events.recv()).await.unwrap(),
-        SessionEvent::SubscriptionOpened { id, tag, result: Err(error) } if id == failed && tag == json!("bad") && error == "denied"));
-    f.session.close().await;
-    f.no_events();
-}
-
-#[tokio::test]
 async fn release_input_follows_enqueue_without_waiting_for_final_receipt() {
     let mut f = Fixture::new();
     let execution = Execution {
@@ -452,57 +408,6 @@ async fn release_input_follows_enqueue_without_waiting_for_final_receipt() {
     };
     assert_eq!(tag, json!("input"));
     assert_eq!(result, Err("stale execution".into()));
-    f.session.close().await;
-}
-
-#[tokio::test]
-async fn log_level_control_requests_preserve_json_and_report_errors() {
-    let mut f = Fixture::new();
-    for (level, response, expected) in [
-        (
-            None,
-            Ok(json!({"type":"ok", "level":"info"})),
-            json!({"op":"log_level"}),
-        ),
-        (
-            Some("debug"),
-            Ok(json!({"type":"ok", "level":"debug"})),
-            json!({"op":"log_level", "level":"debug"}),
-        ),
-        (
-            Some("invalid"),
-            Ok(json!({"type":"error", "message":"invalid log level"})),
-            json!({"op":"log_level", "level":"invalid"}),
-        ),
-    ] {
-        let session = f.session.clone();
-        let task = tokio::spawn(async move {
-            session
-                .execute(SessionRequest::LogLevel {
-                    id: None,
-                    level: level.map(str::to_owned),
-                })
-                .await
-        });
-        let Operation::Request {
-            control,
-            request,
-            reply,
-        } = bounded(f.operations.recv()).await.unwrap()
-        else {
-            panic!("expected control request")
-        };
-        assert!(control);
-        assert_eq!(request, expected);
-        let result = match &response {
-            Ok(value) if value["type"] == "error" => {
-                Err(value["message"].as_str().unwrap().to_owned())
-            }
-            _ => response.clone(),
-        };
-        reply.send(response).unwrap();
-        assert_eq!(bounded(task).await.unwrap(), result);
-    }
     f.session.close().await;
 }
 

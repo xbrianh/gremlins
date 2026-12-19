@@ -1,6 +1,5 @@
 //! Native bus identities.
 
-use super::render_context::Target;
 use gremlins::log_record::LogRecord;
 use serde_json::Value;
 
@@ -44,10 +43,6 @@ impl<'a> Identity<'a> {
     }
 }
 
-pub(super) fn watch_target_from_record(record: &LogRecord) -> Option<Target> {
-    Target::project(&record.corr_id)
-}
-
 pub(super) fn stream_identity_from_record(record: &LogRecord) -> Option<(String, String, String)> {
     let identity = Identity::from_record(record)?;
     Some((
@@ -59,6 +54,7 @@ pub(super) fn stream_identity_from_record(record: &LogRecord) -> Option<(String,
 
 #[cfg(test)]
 mod tests {
+    use super::super::render_context::Target;
     use super::*;
     use serde_json::json;
 
@@ -128,7 +124,7 @@ mod tests {
                 "event": {"type": "stream_chunk", "text": "hello"}});
             let record = LogRecord::from_value(&frame).unwrap();
             assert_eq!(
-                watch_target_from_record(&record).is_some(),
+                Target::project(&record.corr_id).is_some(),
                 record.corr_id.run().is_some()
             );
             assert!(stream_identity_from_record(&record).is_none(), "{corr_id}");
@@ -154,7 +150,7 @@ mod tests {
             let record = LogRecord::from_value(&frame).unwrap();
             let expected = expected.map(|corr| corr.parse::<gremlins::events::CorrId>().unwrap());
             assert_eq!(
-                watch_target_from_record(&record).as_deref(),
+                Target::project(&record.corr_id).as_deref(),
                 expected.as_ref(),
                 "{corr}"
             );

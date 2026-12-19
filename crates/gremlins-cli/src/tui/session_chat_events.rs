@@ -423,7 +423,9 @@ mod tests {
         let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
         screen_app::sync_app_state(&mut live, &app);
         live.submit_prompt("prompt".into());
-        live.push_response("response in progress");
+        live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response("response in progress");
+        });
 
         for (level, text) in [
             (LogLevel::Info, "hidden-info"),

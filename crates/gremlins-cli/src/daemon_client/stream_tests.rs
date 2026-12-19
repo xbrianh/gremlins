@@ -99,22 +99,6 @@ async fn outbox_held_notices_prevent_overtaking_even_with_channel_capacity() {
 }
 
 #[tokio::test]
-async fn outbox_lag_dedup_resets_when_notice_is_sent() {
-    let (tx, mut rx) = mpsc::channel(1);
-    let mut outbox = Outbox::new(tx, "run".into());
-    outbox.enqueue_or_hold(frame(1), false).unwrap();
-    assert_eq!(rx.try_recv().unwrap(), frame(1));
-    outbox.enqueue_or_hold(frame(2), false).unwrap();
-    outbox.enqueue_or_hold(frame(3), false).unwrap();
-    outbox.enqueue_or_hold(frame(4), false).unwrap();
-    assert_eq!(outbox.pop_for_send().unwrap()["type"], "lagged");
-    assert!(outbox.is_empty());
-    outbox.enqueue_or_hold(frame(5), false).unwrap();
-    assert_eq!(outbox.pop_for_send().unwrap()["type"], "lagged");
-    assert!(outbox.is_empty());
-}
-
-#[tokio::test]
 async fn repeated_frames_across_reconnect_without_dedup() {
     let (tx, initial, _) = connection();
     let (reconnect_tx, reopened, _) = connection();

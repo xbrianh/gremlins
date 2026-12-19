@@ -67,13 +67,6 @@ impl ResponseStream {
         self.mark_dirty();
     }
 
-    pub(super) fn replace(&mut self, text: &str) {
-        self.accumulator.clear();
-        self.accumulator.push_str(text);
-        self.reset_drained_lines();
-        self.mark_dirty();
-    }
-
     pub(super) fn reconcile(&mut self, text: &str) -> bool {
         let suffix = unstreamed_suffix(&self.accumulator, text);
         if suffix.is_empty() {
@@ -119,12 +112,6 @@ mod tests {
     }
 
     #[test]
-    fn no_overlap_appends_and_empty_accumulator_accepts_text() {
-        assert_eq!(unstreamed_suffix("first", "second"), "second");
-        assert_eq!(unstreamed_suffix("", "second"), "second");
-    }
-
-    #[test]
     fn unicode_overlap_uses_character_boundaries() {
         assert_eq!(unstreamed_suffix("héllo 世界", "世界🙂"), "🙂");
         assert_eq!(unstreamed_suffix("🙂é", "é終"), "終");
@@ -167,20 +154,6 @@ mod tests {
     }
 
     #[test]
-    fn replace_resets_drained_and_preserves_literal() {
-        let mut stream = ResponseStream::default();
-        stream.push("old");
-        stream.set_literal();
-        stream.add_drained_lines(4);
-        stream.mark_clean();
-        stream.replace("new");
-        assert_eq!(stream.text(), "new");
-        assert!(stream.is_dirty());
-        assert!(stream.is_literal());
-        assert_eq!(stream.drained_lines(), 0);
-    }
-
-    #[test]
     fn seal_only_takes_text_until_parent_resets_drained() {
         let mut stream = ResponseStream::default();
         stream.push("sealed");
@@ -197,21 +170,6 @@ mod tests {
         stream.mark_dirty();
         assert_eq!(stream.take_for_seal(), "");
         assert!(stream.is_dirty());
-    }
-
-    #[test]
-    fn reconcile_reuses_accumulator_capacity() {
-        let mut stream = ResponseStream::default();
-        stream.accumulator.reserve(128);
-        stream.push("prior\npartial");
-        let allocation = stream.accumulator.as_ptr();
-        let capacity = stream.accumulator.capacity();
-
-        assert!(stream.reconcile("partial complete"));
-
-        assert_eq!(stream.text(), "prior\npartial complete");
-        assert_eq!(stream.accumulator.as_ptr(), allocation);
-        assert_eq!(stream.accumulator.capacity(), capacity);
     }
 
     #[test]

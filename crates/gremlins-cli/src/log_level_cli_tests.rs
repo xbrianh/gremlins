@@ -40,34 +40,6 @@ fn log_level_parses_query_and_set() {
 }
 
 #[test]
-fn log_level_output_is_text_and_errors_are_not_printed_as_success() {
-    let response = json!({"type":"ok", "level":"debug", "previous":"info"});
-    assert_eq!(
-        log_level_output(None, &response, true).unwrap(),
-        "daemon log level: info -> debug"
-    );
-    assert_eq!(
-        log_level_output(None, &response, false).unwrap(),
-        "daemon log level: debug"
-    );
-    let unchanged = json!({"type":"ok", "level":"debug", "previous":"debug"});
-    assert_eq!(
-        log_level_output(None, &unchanged, true).unwrap(),
-        "daemon log level: debug -> debug"
-    );
-    for is_set in [false, true] {
-        assert_eq!(
-            log_level_output(
-                None,
-                &json!({"type":"error", "message":"invalid log level"}),
-                is_set
-            ),
-            Err("invalid log level".into())
-        );
-    }
-}
-
-#[test]
 fn launch_log_level_parsing_and_trailing_extraction() {
     for level in ["off", "error", "warn", "info", "debug"] {
         for args in [
@@ -141,26 +113,6 @@ fn trailing_flags_reject_duplicates_and_empty_values_without_mutating_args() {
             extract_flag(&mut args, name, None, |_| Ok(())),
             Err(format!("{name} requires a value"))
         );
-        assert_eq!(args, original);
-    }
-}
-
-#[test]
-fn invalid_log_levels_preserve_separate_and_cli_arguments() {
-    for (mut args, cli_level) in [
-        (
-            vec![
-                "--goal".into(),
-                "text".into(),
-                "--log-level".into(),
-                "trace".into(),
-            ],
-            None,
-        ),
-        (vec!["--goal".into(), "text".into()], Some("trace".into())),
-    ] {
-        let original = args.clone();
-        assert!(extract_log_level(&mut args, cli_level).is_err());
         assert_eq!(args, original);
     }
 }

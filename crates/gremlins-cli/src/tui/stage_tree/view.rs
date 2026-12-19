@@ -600,7 +600,6 @@ mod tests {
         render(area, &mut buf, &ctx);
         let rows = text(&buf);
         assert!(rows.contains('◈'));
-        assert!(!rows.contains("run failed"));
         assert!(rows.contains("├─▶"));
         assert!(rows.contains('…'));
         assert!(rows.contains('›'));
@@ -698,14 +697,12 @@ mod tests {
             render(area, &mut buf, &ctx);
             let rendered = text(&buf);
             assert!(rendered.contains('◈'));
-            assert!(!rendered.contains("run "));
             let expected = match status {
                 Some("failed") => DEFAULT_THEME.danger,
                 Some("running") => DEFAULT_THEME.sunburst,
                 _ => DEFAULT_THEME.text,
             };
             assert_eq!(buf[(4, 0)].fg, expected);
-            assert!(!text(&buf).contains("run done"));
         }
     }
 

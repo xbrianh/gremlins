@@ -42,7 +42,6 @@ pub(super) fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> 
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn rendered_rows(buf: &Buffer, width: u16, height: u16) -> Vec<String> {
     (0..height)
         .map(|y| {
@@ -53,7 +52,6 @@ pub(super) fn rendered_rows(buf: &Buffer, width: u16, height: u16) -> Vec<String
         .collect()
 }
 
-#[allow(dead_code)]
 pub(super) fn full_rendered_rows(lines: &[Line<'static>], width: u16) -> Vec<String> {
     let height = wrapped_height(lines, width) as u16;
     let area = Rect::new(0, 0, width, height);

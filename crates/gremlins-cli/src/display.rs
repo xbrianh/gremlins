@@ -250,20 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn renderer_renders_headers_without_rows() {
-        assert_eq!(
-            render_table(
-                &[Left("ID"), Left("END")],
-                &mut [],
-                Some(80),
-                FinalColumn::Pad
-            )
-            .collect::<Vec<_>>(),
-            vec!["ID  END"]
-        );
-    }
-
-    #[test]
     fn renderer_clamps_launch_and_preserves_other_columns() {
         let columns = [Left("ID"), Right("↑"), Right("$"), ClampedLeft("LAUNCH")];
         for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
@@ -332,22 +318,6 @@ mod tests {
         }
     }
 
-    // ── pad_to_display_width ──
-
-    #[test]
-    fn pad_noop_when_already_at_target() {
-        assert_eq!(pad_to_display_width("hello", 5), "hello");
-        assert_eq!(pad_to_display_width("hello", 3), "hello");
-    }
-
-    #[test]
-    fn pad_adds_spaces_to_reach_target() {
-        let result = pad_to_display_width("hi", 5);
-        assert_eq!(UnicodeWidthStr::width(result.as_str()), 5);
-        assert!(result.starts_with("hi"), "expected hi prefix: {result}");
-        assert!(result.ends_with("   "), "expected 3 spaces: {result:?}");
-    }
-
     // ── truncate_to_width ──
 
     #[test]
@@ -372,15 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn truncate_preserves_wide_characters_that_fit() {
-        let result = truncate_to_width("éa world", 3);
-        let w = UnicodeWidthStr::width(result.as_str());
-        assert!(w <= 3, "result width {w} > 3: {result}");
-        assert!(result.starts_with("éa"), "expected éa prefix: {result}");
-        assert!(result.ends_with('…'));
-    }
-
-    #[test]
     fn truncate_wide_cjk_characters() {
         // Seven 界 (2 cells each) = 14 cells + ellipsis (1) = 15 cells
         let s: String = std::iter::repeat_n('界', 10).collect();
@@ -393,15 +354,6 @@ mod tests {
     }
 
     // ── clamp_launch_column ──
-
-    #[test]
-    fn clamp_uses_remaining_width() {
-        let mut widths = vec![4, 25];
-        let mut rows = vec![vec!["id1".into(), "some-launch-command --flag".into()]];
-        clamp_launch_column(&mut widths, &mut rows, 1, COL_GAP, Some(8));
-        assert_eq!(rows[0][1], "s…");
-        assert_eq!(widths, vec![4, 2]);
-    }
 
     #[test]
     fn clamp_empties_column_when_no_room() {

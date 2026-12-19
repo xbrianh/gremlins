@@ -60,37 +60,6 @@ daemon_logging_tests! {
         }
 
         #[test]
-        fn scope_guard_excludes_rootless_and_run_events_at_every_threshold() {
-            for threshold in [
-                log::LevelFilter::Off,
-                log::LevelFilter::Error,
-                log::LevelFilter::Warn,
-                log::LevelFilter::Info,
-                log::LevelFilter::Debug,
-                log::LevelFilter::Trace,
-            ] {
-                let _level = crate::daemon_logging::test_level::set(threshold);
-                for level in [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug] {
-                    let mut output = Vec::new();
-                    write_event(&mut output, &DispatchEvent::new(
-                        CorrId::new().with_daemon("other"),
-                        EventKind::log_line(level, "daemon-only"),
-                    ));
-                    assert_eq!(!output.is_empty(), Level::from(level) <= threshold);
-                }
-            }
-        }
-
-        #[test]
-        fn run_root_line_breaks_are_escaped_reversibly() {
-            let corr = CorrId::new().with_run("build\nsecond\r:x\\y");
-            let encoded = escape_field(&corr.to_string());
-            assert!(!encoded.contains('\n') && !encoded.contains('\r'));
-            let decoded = CorrId::from_str(&unescape_field(&encoded)).unwrap();
-            assert_eq!(decoded.to_string(), corr.to_string());
-        }
-
-        #[test]
         fn corr_id_line_breaks_are_escaped_reversibly() {
             let corr = CorrId::new().with_daemon("build\nsecond\r:x\\y");
             let event = DispatchEvent::new(

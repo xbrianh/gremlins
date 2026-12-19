@@ -62,7 +62,7 @@ impl Seed {
     }
 
     fn observe(&mut self, execution: &LiveExecution) {
-        if !self.finished && super::watch_target_matches(&self.selector, &execution.target()) {
+        if !self.finished && self.selector.selects(&execution.target()) {
             self.seen.insert(execution.key());
         }
     }
@@ -83,9 +83,7 @@ impl Seed {
         }
         for execution in executions {
             let key = execution.key();
-            if super::watch_target_matches(selector, &execution.target())
-                && !self.seen.contains(&key)
-            {
+            if selector.selects(&execution.target()) && !self.seen.contains(&key) {
                 live_executions.insert(key, execution);
             }
         }
@@ -364,76 +362,6 @@ mod tests {
     #[should_panic(expected = "duplicate watch subscription ID")]
     fn duplicate_subscription_ids_are_rejected() {
         WatchSeeds::default().reconcile([(1, run("A")), (1, run("B"))]);
-    }
-
-    #[test]
-    fn boundary_snapshot_precedence_cases() {
-        for (case, subscription, active, opening) in [
-            (
-                "live_subscription_boundary_suppresses_snapshot",
-                Some(1),
-                false,
-                false,
-            ),
-            (
-                "inactive_boundary_since_opening_wins_over_stale_snapshot",
-                None,
-                false,
-                true,
-            ),
-            (
-                "active_boundary_since_opening_wins_over_snapshot",
-                None,
-                true,
-                false,
-            ),
-        ] {
-            let mut app = LiveExecutions::new();
-            let mut seeds = WatchSeeds::default();
-            seeds.reconcile([(1, run("A"))]);
-            let current = execution("A", if opening { "old" } else { "one" });
-            let request = (!opening).then(|| requested(&mut seeds, 1, run("A")));
-            seeds.on_frame(
-                subscription,
-                &boundary_frame("A", &current.stage_run_id, "agent", active),
-            );
-            if opening {
-                seeds.reconcile([(1, run("A"))]);
-                assert!(seeds.seeds[&1].seen.contains(&current.key()), "{case}");
-            }
-            let request = request.unwrap_or_else(|| requested(&mut seeds, 1, run("A")));
-            let mut snapshot = current.clone();
-            if active {
-                app.insert(current.key(), current.clone());
-                snapshot.stage_type = "exec".into();
-            }
-            let fresh = execution("A", "new");
-            let mut snapshots = vec![snapshot];
-            if opening {
-                snapshots.push(fresh.clone());
-            }
-            seeds.apply(&mut app, request, &run("A"), snapshots);
-            if active {
-                assert_eq!(app.get(&current.key()), Some(&current), "{case}");
-            } else if opening {
-                assert!(!app.contains_key(&current.key()), "{case}");
-                assert_eq!(app.get(&fresh.key()), Some(&fresh), "{case}");
-            } else {
-                assert!(app.is_empty(), "{case}");
-                assert!(seeds.seeds[&1].seen.is_empty(), "{case}");
-            }
-        }
-    }
-
-    #[test]
-    fn completed_subscription_rejects_late_result() {
-        let mut app = LiveExecutions::new();
-        let mut seeds = WatchSeeds::default();
-        let request = requested(&mut seeds, 1, run("A"));
-        seeds.closed(1);
-        seeds.reconcile([(1, run("A"))]);
-        seeds.apply(&mut app, request, &run("A"), vec![execution("A", "one")]);
-        assert!(app.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -68,24 +68,12 @@ pub(crate) fn prefetch_context(text: &str, project_root: &str, deadline: Instant
 // ── Gremlin ID matcher ────────────────────────────────────────────────────
 
 fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
-    // Match two ID formats:
-    //   1. Legacy: gremlin-<6-12 alphanumeric chars>
-    //   2. Persistent (Gremlin::init): <definition_name>-<4 hex digits>
-    let re_legacy = regex::Regex::new(r"\bgremlin-[a-zA-Z0-9]{6,12}\b").ok()?;
+    // Match IDs created by Gremlin::init: <definition_name>-<4 hex digits>.
     let re_persistent = regex::Regex::new(r"\b[a-zA-Z][a-zA-Z0-9_]*[_-][a-fA-F0-9]{4}\b").ok()?;
 
     let mut seen = std::collections::HashSet::new();
     let mut ids: Vec<&str> = Vec::new();
 
-    for m in re_legacy.find_iter(text) {
-        if ids.len() >= MAX_GREMLIN_IDS {
-            break;
-        }
-        let s = m.as_str();
-        if seen.insert(s.to_string()) {
-            ids.push(s);
-        }
-    }
     for m in re_persistent.find_iter(text) {
         if ids.len() >= MAX_GREMLIN_IDS {
             break;
@@ -148,9 +136,7 @@ fn latest_attempt_summary(gremlin_id: &str, state_root: &Path) -> Option<String>
             continue;
         }
         let suffix = &name[prefix.len()..];
-        // Match both 4-digit attempt suffixes (legacy: gremlin-abc123-0001)
-        // and 4-hex-digit ID suffixes (persistent: qa-ab12 where the dir is
-        // qa-ab12-0001).
+        // Attempt directories end in a four-digit decimal attempt number.
         if suffix.len() != 4 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
@@ -383,13 +369,6 @@ mod tests {
         assert_eq!(result, "hello");
     }
 
-    #[test]
-    fn cap_bytes_zero_max() {
-        let s = "abc".to_string();
-        let result = cap_bytes(s, 0);
-        assert!(result.is_empty());
-    }
-
     // ── truncate_str ──────────────────────────────────────────────────
 
     #[test]
@@ -447,40 +426,14 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_gremlins_finds_persistent_id() {
-        let sandbox = SandboxGuard::new();
-        let state_dir = sandbox.path().join("state");
-        std::fs::create_dir(&state_dir).unwrap();
-        let attempt_dir = state_dir.join("qa-ab12-0001");
-        std::fs::create_dir(&attempt_dir).unwrap();
-        let state_json = serde_json::json!({
-            "id": "qa-ab12",
-            "status": "done",
-            "stage": "review",
-            "error": "",
-        });
-        std::fs::write(
-            attempt_dir.join("state.json"),
-            serde_json::to_string(&state_json).unwrap(),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let result = prefetch_gremlins("what about qa-ab12?", deadline);
-        let body = result.unwrap();
-        assert!(body.contains("qa-ab12"));
-        assert!(body.contains("status=done"));
-    }
-
-    #[test]
     fn prefetch_gremlins_deduplicates_and_caps() {
         let sandbox = SandboxGuard::new();
         let state_dir = sandbox.path().join("state");
         std::fs::create_dir(&state_dir).unwrap();
-        let attempt_dir = state_dir.join("gremlin-abc123-0001");
+        let attempt_dir = state_dir.join("local-abc1-0001");
         std::fs::create_dir(&attempt_dir).unwrap();
         let state_json = serde_json::json!({
-            "id": "gremlin-abc123",
+            "id": "local-abc1",
             "status": "done",
             "stage": "implement",
             "error": "",
@@ -493,18 +446,18 @@ mod tests {
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let result = prefetch_gremlins(
-            "what about gremlin-abc123? and gremlin-abc123 again? and gremlin-def456?",
+            "what about local-abc1? and local-abc1 again? and local-def4?",
             deadline,
         );
 
         let body = result.unwrap();
         // Should mention the found gremlin.
-        assert!(body.contains("gremlin-abc123"));
+        assert!(body.contains("local-abc1"));
         assert!(body.contains("status=done"));
-        // "gremlin-def456" has no state dir and should be silently omitted.
-        assert!(!body.contains("gremlin-def456"));
-        // Dedup: gremlin-abc123 appears only once in the output.
-        let count = body.matches("gremlin-abc123").count();
+        // "local-def4" has no state dir and should be silently omitted.
+        assert!(!body.contains("local-def4"));
+        // Dedup: local-abc1 appears only once in the output.
+        let count = body.matches("local-abc1").count();
         assert_eq!(count, 1);
     }
 
@@ -515,14 +468,14 @@ mod tests {
         std::fs::create_dir(&state_dir).unwrap();
 
         // Bad entry: directory with no state.json — should be skipped.
-        let bad_dir = state_dir.join("gremlin-xyz789-0002");
+        let bad_dir = state_dir.join("local-c789-0002");
         std::fs::create_dir(&bad_dir).unwrap();
         // No state.json — should be skipped.
 
-        let good_dir = state_dir.join("gremlin-xyz789-0001");
+        let good_dir = state_dir.join("local-c789-0001");
         std::fs::create_dir(&good_dir).unwrap();
         let state_json = serde_json::json!({
-            "id": "gremlin-xyz789",
+            "id": "local-c789",
             "status": "bailed",
             "stage": "review",
             "error": "something went wrong",
@@ -547,7 +500,7 @@ mod tests {
         .unwrap();
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let result = prefetch_gremlins("gremlin-xyz789", deadline);
+        let result = prefetch_gremlins("local-c789", deadline);
 
         let body = result.unwrap();
         assert!(body.contains("status=bailed"));

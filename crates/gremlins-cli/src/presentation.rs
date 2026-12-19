@@ -244,9 +244,8 @@ pub(crate) fn compact_tokens(value: Option<u64>) -> String {
 /// placeholder→stats handoff can never drift between two hard-coded strings.
 pub(crate) const REASONING_PLACEHOLDER_TITLE: &str = "clanking";
 
-/// Finished reasoning title used when the agent calls `Done`. Used by
-/// `LiveArea::relabel_reasoning_title` (in `screen.rs`) so the active→finished
-/// handoff can never drift between two hard-coded strings.
+/// Finished reasoning title used when the agent calls `Done` so the
+/// active→finished handoff can never drift between two hard-coded strings.
 pub(crate) const REASONING_COMPLETED_TITLE: &str = "clawnked";
 
 /// Format one usage object as the compact token/cache portion of the live
@@ -378,33 +377,6 @@ pub(crate) fn stats_title(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn persisted_usage_preserves_all_fields_and_missing_values() {
-        use super::{RunUsage, Usage};
-        assert_eq!(Usage::from(RunUsage::default()), Usage::default());
-        assert_eq!(
-            Usage::from(RunUsage {
-                revision: 0,
-                prompt_tokens: Some(0),
-                completion_tokens: Some(2),
-                reasoning_tokens: Some(3),
-                cached_input_tokens: Some(4),
-                cache_creation_input_tokens: Some(5),
-                turns: Some(6),
-                cost_usd: Some(0.125),
-            }),
-            Usage {
-                prompt_tokens: Some(0),
-                completion_tokens: Some(2),
-                reasoning_tokens: Some(3),
-                cached_input_tokens: Some(4),
-                cache_creation_input_tokens: Some(5),
-                turns: Some(6),
-                cost_usd: Some(0.125),
-            }
-        );
-    }
-
     use super::*;
     use serde_json::json;
 

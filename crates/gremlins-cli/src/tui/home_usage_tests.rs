@@ -95,7 +95,9 @@ impl Home {
         let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
         screen_app::sync_app_state(&mut live, &app);
         live.submit_prompt("open outer turn".into());
-        live.set_reasoning_title("Working");
+        live.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
+            reasoning.set_title("Working");
+        });
         Self {
             app,
             live,
@@ -131,7 +133,9 @@ impl Home {
         self.app.active_request = true;
         self.live.submit_prompt(prompt.into());
         self.live
-            .set_reasoning_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
+            .with_target_transcript(&self.app.session_chat_target(), |_, reasoning| {
+                reasoning.set_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
+            });
     }
 
     fn id(&self) -> String {

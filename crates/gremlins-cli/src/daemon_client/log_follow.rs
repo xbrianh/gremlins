@@ -276,55 +276,7 @@ impl LogFollow {
         format: Format,
         filter: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
-        Self::start_admitted(id, tail, format, filter, admit_all)
-    }
-
-    /// Apply record admission after correlation filtering, before rendering or tail retention.
-    pub fn start_admitted(
-        id: &str,
-        tail: Option<usize>,
-        format: Format,
-        filter: Option<&str>,
-        predicate: fn(&LogRecord) -> bool,
-    ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::parse(id, filter)?;
-        Self::with_filter(id, tail, format, filter, predicate)
-    }
-
-    /// Start with a typed correlation filter. With `exact_run`, records from
-    /// descendant runs are excluded during the scan, before the tail cap.
-    #[cfg(test)]
-    pub fn start_scoped(
-        id: &str,
-        tail: Option<usize>,
-        format: Format,
-        filter: CorrId,
-        exact_run: bool,
-    ) -> Result<(Self, Vec<String>), String> {
-        Self::start_scoped_admitted(id, tail, format, filter, exact_run, admit_all)
-    }
-
-    /// Combine typed correlation scope with admission before rendering or tail retention.
-    #[cfg(test)]
-    pub fn start_scoped_admitted(
-        id: &str,
-        tail: Option<usize>,
-        format: Format,
-        filter: CorrId,
-        exact_run: bool,
-        predicate: fn(&LogRecord) -> bool,
-    ) -> Result<(Self, Vec<String>), String> {
-        let filter = LogFilter::typed(id, Some(filter), exact_run)?;
-        Self::with_filter(id, tail, format, filter, predicate)
-    }
-
-    fn with_filter(
-        id: &str,
-        tail: Option<usize>,
-        format: Format,
-        filter: LogFilter,
-        record_admission: fn(&LogRecord) -> bool,
-    ) -> Result<(Self, Vec<String>), String> {
         let gremlin = Gremlin::from(id)
             .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
         let mut follow = Self {
@@ -334,7 +286,7 @@ impl LogFollow {
             tail,
             format,
             filter,
-            record_admission,
+            record_admission: admit_all,
             watch: None,
             cancelled: Arc::default(),
             #[cfg(test)]
@@ -347,26 +299,6 @@ impl LogFollow {
     /// Watch searches backward until it has enough formatted output rows.
     /// `enough` receives cached admitted JSON records in chronological order,
     /// on row/boundary progress, or geometric byte growth without row progress.
-    #[cfg(test)]
-    pub fn start_watch(
-        id: &str,
-        height: usize,
-        filter: Option<CorrId>,
-        exact_run: bool,
-        predicate: fn(&LogRecord) -> bool,
-        enough: fn(&[String], usize) -> bool,
-    ) -> Result<(Self, Vec<String>), String> {
-        Self::start_watch_cancellable(
-            id,
-            height,
-            filter,
-            exact_run,
-            predicate,
-            enough,
-            Arc::default(),
-        )
-    }
-
     pub fn start_watch_cancellable(
         id: &str,
         height: usize,
@@ -450,28 +382,18 @@ impl LogFollow {
                 self.follower = Some(follower);
                 Ok(lines)
             }
-            Ok(blob) if self.tail.is_none() => {
-                let (follower, lines) =
-                    LineFollower::tail(blob, usize::MAX).map_err(|error| error.to_string())?;
-                self.follower = Some(follower);
-                let mut rendered = Vec::new();
-                for line in lines {
-                    self.emit(&line, |line| rendered.push(line));
-                }
-                Ok(rendered)
-            }
             Ok(blob) => {
                 // Rendered tails cannot use raw-record counts: one record can
                 // produce many lines or none. Scan once, retaining only the tail.
-                let tail = self.tail.expect("unbounded tail handled above");
+                let tail = self.tail;
                 let mut lines = VecDeque::new();
                 let follower = LineFollower::scan(blob, |record| {
                     // Still scan to EOF so subsequent ticks see only new records.
-                    if tail == 0 {
+                    if tail == Some(0) {
                         return;
                     }
                     self.emit(&record, |line| {
-                        if lines.len() == tail {
+                        if tail == Some(lines.len()) {
                             lines.pop_front();
                         }
                         lines.push_back(line);
@@ -727,31 +649,6 @@ mod tests {
             LogFilter::parse("P", Some(value)).unwrap_err(),
             format!("invalid correlation filter {value:?}: {error}")
         );
-    }
-
-    #[test]
-    fn log_filter_admits_stage_and_run_descendants() {
-        let scoped = LogFilter::parse("P", Some("s:a")).unwrap();
-        let child = LogFilter::parse("P", Some("r:P.g.1.C")).unwrap();
-        let all = LogFilter::parse("P", None).unwrap();
-        for (run, stage, admitted, child_admitted) in [
-            ("P", "a", true, false),
-            ("P.g.1.C", "a", true, true),
-            ("P.g.1.C.child", "a", true, true),
-            ("P.g.1.Cother", "a", true, false),
-            ("Pother", "a", false, false),
-            ("Q", "a", false, false),
-            ("P", "a.child", true, false),
-            ("P", "b", false, false),
-        ] {
-            let record = LogRecord::decode(&correlated_log(run, stage, "line")).unwrap();
-            assert_eq!(scoped.admits(&record), admitted, "{run} {stage}");
-            assert_eq!(child.admits(&record), child_admitted, "{run} {stage}");
-            assert!(all.admits(&record));
-        }
-        let unscoped = LogRecord::decode(&log("line")).unwrap();
-        assert!(all.admits(&unscoped));
-        assert!(!scoped.admits(&unscoped));
     }
 
     #[test]
@@ -1197,197 +1094,6 @@ mod tests {
         });
     }
 
-    fn visible_record(record: &LogRecord) -> bool {
-        // Admission must never see records rejected by the correlation filter.
-        assert_eq!(record.corr_id.stage(), Some("a"));
-        !matches!(
-            record.event,
-            EventKind::TokenUsage { .. }
-                | EventKind::ModelCallUsage { .. }
-                | EventKind::ReportedAggregate { .. }
-                | EventKind::UsageCommitted { .. }
-        )
-    }
-
-    fn mixed_records() -> Vec<String> {
-        let usage = gremlins::events::ModelCallUsage {
-            request_id: "request".into(),
-            request_kind: String::new(),
-            provider: "test".into(),
-            model: "test".into(),
-            agent_id: "agent".into(),
-            reported: true,
-            completed: true,
-            cost_usd: Some(0.01),
-            raw: serde_json::Value::Null,
-            usage: Default::default(),
-        };
-        let mut records = vec![
-            correlated_log("P", "a", "visible first\nvisible last"),
-            correlated_log("P.child", "a", "child visible"),
-            correlated_log("P", "b", "other stage"),
-        ];
-        for event in [
-            EventKind::TokenUsage {
-                last_prompt_tokens: Some(42),
-                last_cached_input_tokens: Some(10),
-            },
-            EventKind::ModelCallUsage {
-                usage: usage.clone(),
-            },
-            EventKind::ReportedAggregate { usage },
-            EventKind::UsageCommitted {
-                revision: 1,
-                usage: Default::default(),
-            },
-        ] {
-            let mut decoded = LogRecord::decode(&record(event)).unwrap();
-            decoded.corr_id = CorrId::new().with_run("P").with_stage("a");
-            records.push(serde_json::to_string(&decoded).unwrap());
-        }
-        records
-    }
-
-    #[test]
-    fn record_admission_filters_mixed_history_and_ticks_without_changing_defaults() {
-        in_sandbox(
-            "record_admission_filters_mixed_history_and_ticks_without_changing_defaults",
-            || {
-                let dir = gremlins::config::state_root().join("P-0001");
-                fs::create_dir_all(&dir).unwrap();
-                fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
-                let path = dir.join("log");
-                let records = mixed_records();
-                for format in [Format::Text, Format::Json] {
-                    for tail in [None, Some(1), Some(0)] {
-                        // String filters include descendants; typed filters exercise both scopes.
-                        for mode in 0..3 {
-                            let exact_run = mode == 2;
-                            let assert_default_records = |lines: &[String]| match format {
-                                Format::Text => {
-                                    // Text is "[<timestamp>] [<scope>] <body>". Strip both
-                                    // prefixes; do not derive bodies from the renderer.
-                                    let bodies: Vec<_> = lines
-                                        .iter()
-                                        .map(|line| {
-                                            let (_, scoped) = line.split_once("] [").unwrap();
-                                            scoped.split_once("] ").unwrap().1
-                                        })
-                                        .collect();
-                                    let mut expected = vec!["visible first", "visible last"];
-                                    if !exact_run {
-                                        expected.push("child visible");
-                                    }
-                                    assert_eq!(bodies, expected);
-                                }
-                                Format::Json => {
-                                    let decoded: Vec<LogRecord> = lines
-                                        .iter()
-                                        .map(|line| serde_json::from_str(line).unwrap())
-                                        .collect();
-                                    let events: Vec<_> = decoded
-                                        .iter()
-                                        .map(|record| match &record.event {
-                                            EventKind::LogLine { line, .. } => {
-                                                ("LogLine", line.as_str())
-                                            }
-                                            EventKind::TokenUsage { .. } => ("TokenUsage", ""),
-                                            EventKind::ModelCallUsage { .. } => {
-                                                ("ModelCallUsage", "")
-                                            }
-                                            EventKind::ReportedAggregate { .. } => {
-                                                ("ReportedAggregate", "")
-                                            }
-                                            EventKind::UsageCommitted { .. } => {
-                                                ("UsageCommitted", "")
-                                            }
-                                            event => panic!("unexpected default event: {event:?}"),
-                                        })
-                                        .collect();
-                                    let mut expected =
-                                        vec![("LogLine", "visible first\nvisible last")];
-                                    if !exact_run {
-                                        expected.push(("LogLine", "child visible"));
-                                    }
-                                    expected.extend([
-                                        ("TokenUsage", ""),
-                                        ("ModelCallUsage", ""),
-                                        ("ReportedAggregate", ""),
-                                        ("UsageCommitted", ""),
-                                    ]);
-                                    assert_eq!(events, expected);
-                                }
-                            };
-                            fs::write(&path, format!("{}\ninvalid\n", records.join("\n"))).unwrap();
-                            let scope = CorrId::new().with_stage("a");
-                            let (mut admitted, initial) = if mode == 0 {
-                                LogFollow::start_admitted(
-                                    "P",
-                                    tail,
-                                    format,
-                                    Some("s:a"),
-                                    visible_record,
-                                )
-                            } else {
-                                LogFollow::start_scoped_admitted(
-                                    "P",
-                                    tail,
-                                    format,
-                                    scope.clone(),
-                                    exact_run,
-                                    visible_record,
-                                )
-                            }
-                            .unwrap();
-                            let (mut default, default_initial) = if mode == 0 {
-                                LogFollow::start("P", tail, format, Some("s:a"))
-                            } else {
-                                LogFollow::start_scoped("P", tail, format, scope, exact_run)
-                            }
-                            .unwrap();
-                            let scoped: Vec<_> = records
-                                .iter()
-                                .filter(|raw| {
-                                    let record = LogRecord::decode(raw).unwrap();
-                                    record.corr_id.stage() == Some("a")
-                                        && (!exact_run || record.corr_id.run() == Some("P"))
-                                })
-                                .cloned()
-                                .collect();
-                            let visible: Vec<_> = scoped
-                                .iter()
-                                .filter(|raw| visible_record(&LogRecord::decode(raw).unwrap()))
-                                .cloned()
-                                .collect();
-                            let expected = rendered_records(&visible, format, "P");
-                            let default_expected = rendered_records(&scoped, format, "P");
-                            let capped = |lines: &[String]| {
-                                let skip = tail.map_or(0, |cap| lines.len().saturating_sub(cap));
-                                lines[skip..].to_vec()
-                            };
-                            assert_eq!(initial, capped(&expected));
-                            assert_eq!(default_initial, capped(&default_expected));
-                            if tail.is_none() {
-                                assert_default_records(&default_initial);
-                            }
-                            assert_eq!(admitted.tick(), Tick::default());
-                            assert_eq!(default.tick(), Tick::default());
-                            let mut writer =
-                                fs::OpenOptions::new().append(true).open(&path).unwrap();
-                            writeln!(writer, "{}\ninvalid", records.join("\n")).unwrap();
-                            assert_eq!(admitted.tick().lines, expected);
-                            let default_tick = default.tick();
-                            assert_default_records(&default_tick.lines);
-                            assert_eq!(default_tick.lines, default_expected);
-                            assert_eq!(admitted.tick(), Tick::default());
-                            assert_eq!(default.tick(), Tick::default());
-                        }
-                    }
-                }
-            },
-        );
-    }
-
     #[test]
     fn watch_admits_once_and_probes_source_blocks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1414,8 +1120,16 @@ mod tests {
                 .map(|n| correlated_log("P", "a", &format!("row {n}")))
                 .collect();
             fs::write(dir.join("log"), format!("{}\n", records.join("\n"))).unwrap();
-            let (mut follow, initial) =
-                LogFollow::start_watch("P", 1, None, false, admit, enough).unwrap();
+            let (mut follow, initial) = LogFollow::start_watch_cancellable(
+                "P",
+                1,
+                None,
+                false,
+                admit,
+                enough,
+                Arc::default(),
+            )
+            .unwrap();
             assert_eq!(initial, rendered_records(&records, Format::Json, "P"));
             assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
             let probes = PROBES.load(Ordering::SeqCst);
@@ -1445,8 +1159,16 @@ mod tests {
             .to_string();
             let count = 20_000;
             fs::write(dir.join("log"), format!("{}\n", record).repeat(count)).unwrap();
-            let (_, initial) =
-                LogFollow::start_watch("P", 1, None, false, admit_all, enough).unwrap();
+            let (_, initial) = LogFollow::start_watch_cancellable(
+                "P",
+                1,
+                None,
+                false,
+                admit_all,
+                enough,
+                Arc::default(),
+            )
+            .unwrap();
             assert_eq!(initial.len(), count);
             assert!(REPLAYED.load(Ordering::SeqCst) < count * 4);
         });
@@ -1458,8 +1180,16 @@ mod tests {
             let dir = gremlins::config::state_root().join("P-0001");
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
-            let (mut follow, _) =
-                LogFollow::start_watch("P", 1, None, false, admit_all, |_, _| false).unwrap();
+            let (mut follow, _) = LogFollow::start_watch_cancellable(
+                "P",
+                1,
+                None,
+                false,
+                admit_all,
+                |_, _| false,
+                Arc::default(),
+            )
+            .unwrap();
             let (entered, opening) = std::sync::mpsc::channel();
             let (release, wait) = std::sync::mpsc::channel();
             follow.gate_retry_for_test(entered, wait);
@@ -1488,8 +1218,16 @@ mod tests {
             let record = correlated_log("P", "a", &"x".repeat(20_000));
             let path = dir.join("log");
             fs::write(&path, &record).unwrap();
-            let (mut follow, initial) =
-                LogFollow::start_watch("P", 0, None, false, admit_all, |_, _| true).unwrap();
+            let (mut follow, initial) = LogFollow::start_watch_cancellable(
+                "P",
+                0,
+                None,
+                false,
+                admit_all,
+                |_, _| true,
+                Arc::default(),
+            )
+            .unwrap();
             assert!(initial.is_empty());
             let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
             writeln!(writer).unwrap();

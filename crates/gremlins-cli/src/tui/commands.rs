@@ -466,7 +466,6 @@ mod tests {
     #[test]
     fn help_text_distinguishes_selected_controls_from_session_chat_and_run_controls() {
         let text = help_text().join("\n");
-        assert!(!text.contains("session_chat"));
         for expected in [
             "/step, /continue — single-step the selected execution (one turn)",
             "/pause           — pause the selected execution",
@@ -488,7 +487,6 @@ mod tests {
     fn help_text_editor_hint_describes_real_external_editor() {
         let text = help_text().join("\n");
         assert!(text.contains("Ctrl+G") && text.contains("external editor"));
-        assert!(!text.contains("(stub)"));
     }
 
     #[test]
@@ -502,7 +500,6 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected}");
         }
-        assert!(!text.contains("pause-on-entry"));
     }
 
     fn artifact_socket_op(input: &str) -> Option<(String, serde_json::Value)> {

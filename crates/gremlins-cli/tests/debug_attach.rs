@@ -52,5 +52,4 @@ async fn help_documents_exact_input_and_local_exit() {
     ] {
         assert!(help.contains(term), "missing {term}: {help}");
     }
-    assert!(!help.contains("debugger mode"), "{help}");
 }

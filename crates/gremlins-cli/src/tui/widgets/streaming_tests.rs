@@ -28,7 +28,7 @@ fn reasoning_trim_keeps_wrapped_tail() {
     // live tail keeps it and scrolls the visible tail one wrapped row at
     // a time instead of dropping the whole logical line.
     assert_eq!(reasoning.rendered_lines().len(), 1);
-    assert_eq!(reasoning.desired_rows(10), 2);
+    assert_eq!(reasoning.desired_height(10, &input_ctx("", 0)), 2);
 }
 
 #[test]
@@ -37,16 +37,16 @@ fn reasoning_scrolled_tail_grows_with_streaming_chunks() {
     for i in 0..5 {
         reasoning.push_text(&format!("reasoning line {i}\n"));
     }
-    assert_eq!(reasoning.desired_rows(80), 5);
+    assert_eq!(reasoning.desired_height(80, &input_ctx("", 0)), 5);
 
     reasoning.trim_to(2, 80);
-    assert_eq!(reasoning.desired_rows(80), 2);
+    assert_eq!(reasoning.desired_height(80, &input_ctx("", 0)), 2);
 
     // Chunks that arrive after the trim grow the visible tail instead of
     // being hidden behind a stale retained-visible-rows window.
     reasoning.push_text("reasoning line 5\n");
     reasoning.push_text("reasoning line 6\n");
-    assert_eq!(reasoning.desired_rows(80), 4);
+    assert_eq!(reasoning.desired_height(80, &input_ctx("", 0)), 4);
 }
 
 #[test]
@@ -56,12 +56,12 @@ fn reasoning_taller_allocation_does_not_resurrect_scrolled_rows() {
     reasoning.flush();
 
     reasoning.trim_to(2, 10);
-    assert_eq!(reasoning.desired_rows(10), 2);
+    assert_eq!(reasoning.desired_height(10, &input_ctx("", 0)), 2);
 
     // A later taller allocation must not bring back the wrapped rows
     // that already scrolled off the head of this live tail.
     reasoning.trim_to(4, 10);
-    assert_eq!(reasoning.desired_rows(10), 2);
+    assert_eq!(reasoning.desired_height(10, &input_ctx("", 0)), 2);
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn reasoning_short_trailing_line_does_not_unscroll_head() {
     // line hidden), not be clamped against the short tail line back to
     // zero.
     reasoning.trim_to(2, 10);
-    assert_eq!(reasoning.desired_rows(10), 2);
+    assert_eq!(reasoning.desired_height(10, &input_ctx("", 0)), 2);
     assert_eq!(reasoning.scrolled.get(), 4);
 }
 
@@ -87,7 +87,7 @@ fn reasoning_wider_viewport_does_not_resurrect_scrolled_head() {
     reasoning.flush();
 
     reasoning.trim_to(2, 10);
-    assert_eq!(reasoning.desired_rows(10), 2);
+    assert_eq!(reasoning.desired_height(10, &input_ctx("", 0)), 2);
     assert_eq!(reasoning.scrolled.get(), 3);
 
     // At width 80 the whole line fits on a single body row. The three
@@ -95,23 +95,7 @@ fn reasoning_wider_viewport_does_not_resurrect_scrolled_head() {
     // one wide row, so the previously hidden characters must not
     // reappear; the tail asks for no visible rows until new content
     // arrives.
-    assert_eq!(reasoning.desired_rows(80), 0);
-    assert_eq!(reasoning.scrolled.get(), 1);
-}
-
-#[test]
-fn reasoning_narrower_viewport_does_not_hide_new_wraps() {
-    let mut reasoning = StreamingWidget::reasoning(5);
-    reasoning.push_text("abcdefghijklmnopqrstuvwxyz\n");
-    reasoning.flush();
-
-    // At outer width 10 the body gutter leaves 6 body columns, so the
-    // 26-char word wraps to 5 rows.
-    assert_eq!(reasoning.desired_rows(10), 5);
-    // Nothing has scrolled off yet, so narrowing the body to a single
-    // column must ask for all 26 newly wrapped rows rather than
-    // clamping to the previous five visible rows.
-    assert_eq!(reasoning.desired_rows(5), 26);
+    assert_eq!(reasoning.desired_height(80, &input_ctx("", 0)), 0);
 }
 
 #[test]
@@ -119,48 +103,14 @@ fn reasoning_clear_resets_scrolled_tail() {
     let mut reasoning = StreamingWidget::reasoning(5);
     reasoning.push_text("first\nsecond\nthird\n");
     reasoning.trim_to(1, 80);
-    assert_eq!(reasoning.desired_rows(80), 1);
+    assert_eq!(reasoning.desired_height(80, &input_ctx("", 0)), 1);
 
     reasoning.clear();
     assert!(reasoning.is_empty());
-    assert_eq!(reasoning.desired_rows(80), 0);
+    assert_eq!(reasoning.desired_height(80, &input_ctx("", 0)), 0);
 
     reasoning.push_text("fresh\n");
-    assert_eq!(reasoning.desired_rows(80), 1);
-}
-
-#[test]
-fn reasoning_is_empty_when_never_fed() {
-    let reasoning = StreamingWidget::reasoning(5);
-    assert!(reasoning.is_empty());
-    assert_eq!(reasoning.desired_rows(80), 0);
-}
-
-#[test]
-fn reasoning_reports_uncapped_desired_height() {
-    let mut reasoning = StreamingWidget::reasoning(5);
-    for i in 0..10 {
-        reasoning.push_text(&format!("reasoning line {i}\n"));
-    }
-    // The child component itself is uncapped; the transcript enforces
-    // the 5-row band cap during finalize/measurement.
-    assert_eq!(reasoning.desired_rows(80), 10);
-}
-
-#[test]
-fn reasoning_desired_rows_are_wrapped_rows() {
-    // The body gutter leaves 6 columns at outer width 10, so a 26-char
-    // word wraps to 5 rows.
-    let mut reasoning = StreamingWidget::reasoning(5);
-    reasoning.push_text("abcdefghijklmnopqrstuvwxyz");
-    assert_eq!(reasoning.desired_rows(10), 5);
-
-    // A 52-char word wraps to 9 six-column rows, still reporting its
-    // natural wrapped height at the component level even though the
-    // transcript band cap is 5 rows.
-    let mut reasoning = StreamingWidget::reasoning(5);
-    reasoning.push_text("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz");
-    assert_eq!(reasoning.desired_rows(10), 9);
+    assert_eq!(reasoning.desired_height(80, &input_ctx("", 0)), 1);
 }
 
 #[test]

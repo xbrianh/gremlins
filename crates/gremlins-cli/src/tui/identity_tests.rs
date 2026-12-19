@@ -124,7 +124,9 @@ fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() 
     app.conversations.retire_session_chat_turn();
     identity_running_turn(&mut app, &target, "current");
     live.submit_prompt("current prompt".into());
-    live.push_response("current response");
+    live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+        transcript.push_response("current response");
+    });
     for event in [
         EventKind::Done {
             text: "stale completion".into(),
@@ -183,7 +185,9 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
         if active {
             identity_running_turn(&mut app, &target, "current");
             live.submit_prompt("current prompt".into());
-            live.push_response("current response");
+            live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+                transcript.push_response("current response");
+            });
         }
         let status = app.conversation_status(&target);
         screen_app::select_conversation(&mut live, &mut app, identity_target("other"));
