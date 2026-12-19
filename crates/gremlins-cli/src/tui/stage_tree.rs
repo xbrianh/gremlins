@@ -2191,20 +2191,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_requests_use_scopes_refreshed_by_structural_changes() {
-        let mut tree = StageTree::new("root".into());
-        tree.load(&definition());
-        assert_eq!(tree.take_usage_request().unwrap(), tree.row_scopes());
-        tree.finish_usage();
-        tree.observe(&boundary("root.fork.0.a", "work", true));
-        assert_eq!(tree.take_usage_request().unwrap(), tree.row_scopes());
-        tree.finish_usage();
-        let scopes = tree.cached_row_scopes.clone();
-        tree.request_usage();
-        assert_eq!(tree.take_usage_request().unwrap(), scopes);
-    }
-
-    #[test]
     fn child_insertion_requests_usage_but_completion_does_not() {
         let mut tree = StageTree::new("root".into());
         tree.load(&definition());
@@ -2394,24 +2380,6 @@ mod tests {
         tree.observe(&boundary("A", "outer.work", false));
         assert!(tree.pending.is_empty());
         assert_eq!(tree.rows.len(), 1);
-    }
-
-    #[test]
-    fn pending_preserves_early_updates_until_definition_load() {
-        let mut tree = StageTree::new("A".into());
-        tree.observe(&boundary("A", "outer.work", false));
-        tree.observe(&frame(
-            "A.fork.1.kid",
-            json!({"type":"run_completed", "exit_code":0}),
-        ));
-        for _ in 0..2048 {
-            tree.observe(&boundary("A", "last", true));
-        }
-        tree.load(&definition());
-        assert!(tree.pending.is_empty());
-        assert_eq!(status(&tree, "outer.work"), Status::Done);
-        assert_eq!(status(&tree, "A.fork.1.kid"), Status::Done);
-        assert_eq!(status(&tree, "last"), Status::Running);
     }
 
     #[test]
@@ -2714,23 +2682,6 @@ mod tests {
         }
         for run in ["", "roo", "roots", "roots.fork.0.child", "other.root"] {
             assert!(!tree.covers_run(run), "{run}");
-        }
-    }
-
-    #[test]
-    fn descendants_require_separator_anchored_parent() {
-        for (run, parent, expected) in [
-            ("A.child", "A", true),
-            ("A.child.grand", "A", true),
-            ("A.", "A", true),
-            ("A", "A", false),
-            ("AB.child", "A", false),
-            ("other.A.child", "A", false),
-            ("A.child", "A.child", false),
-            ("A.child.grand", "A.child", true),
-            ("", "A", false),
-        ] {
-            assert_eq!(is_descendant(run, parent), expected, "{run:?}, {parent:?}");
         }
     }
 

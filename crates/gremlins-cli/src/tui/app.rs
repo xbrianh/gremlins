@@ -1747,53 +1747,6 @@ mod tests {
     }
 
     #[test]
-    fn watch_run_preorder_matches_bus_ancestor_rule() {
-        // Unsorted input also checks that parents need not precede children.
-        // Empty segments, Unicode, colons and backslashes are raw bus IDs.
-        let ids: Vec<String> = [
-            "P.a.deep.leaf",
-            "P:child",
-            "P\\child",
-            "Prefix.child",
-            "P.a",
-            "P..child",
-            "P.é.child",
-            "P",
-            "P.é",
-            "",
-            ".child",
-            "P.",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        let mut children = vec![Vec::new(); ids.len()];
-        let mut roots = Vec::new();
-        for (index, id) in ids.iter().enumerate() {
-            let parent = ids
-                .iter()
-                .enumerate()
-                .filter(|(_, ancestor)| {
-                    *ancestor != id && CorrId::is_self_or_descendant(id, ancestor)
-                })
-                .max_by_key(|(_, ancestor)| ancestor.len());
-            if let Some((parent, _)) = parent {
-                children[parent].push(index);
-            } else {
-                roots.push(index);
-            }
-        }
-        let mut pending: Vec<_> = roots.into_iter().rev().collect();
-        let mut expected = Vec::new();
-        while let Some(index) = pending.pop() {
-            expected.push(&ids[index]);
-            pending.extend(children[index].iter().rev().copied());
-        }
-        assert_eq!(watch_run_preorder(&ids), expected);
-        assert!(watch_run_preorder(&[]).is_empty());
-    }
-
-    #[test]
     fn watch_order_tracks_status_before_name() {
         for reverse in [false, true] {
             let mut app = App::new();

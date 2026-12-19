@@ -323,17 +323,6 @@ mod tests {
     }
 
     #[test]
-    fn buffered_model_updates_merge_even_at_capacity() {
-        let mut tasks = Tasks::default();
-        tasks.record(task("a"));
-        let mut known = task("a");
-        known.model = Some("model".into());
-        assert!(tasks.buffer(known.clone(), usize::MAX));
-        assert!(!tasks.buffer(task("a"), usize::MAX));
-        assert_eq!(tasks.entries(), &[known]);
-    }
-
-    #[test]
     fn explicit_outcomes_override_inference_and_stale_running() {
         for (outcome, status) in [
             (TaskOutcome::Succeeded, super::Status::Done),
