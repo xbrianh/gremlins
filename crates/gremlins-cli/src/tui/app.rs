@@ -583,8 +583,8 @@ impl App {
     }
 
     /// Preorder of tracked runs beneath their nearest listed bus ancestor.
-    /// Roots and siblings retain running-first, then name order; invocations
-    /// stay immediately beneath their own run.
+    /// Roots and siblings retain running-first, then name order. Live sources
+    /// without a listed owner appear once after the listed preorder.
     ///
     /// Done/failed/stopped runs stay in the table so a run that just failed
     /// doesn't vanish at the moment it's most interesting to inspect. The
@@ -613,25 +613,23 @@ impl App {
             let running = |s: &str| s != "running";
             running(ra).cmp(&running(rb)).then_with(|| a.cmp(b))
         });
-        let mut grouped: HashMap<&str, Vec<String>> = HashMap::new();
-        let mut orphans = Vec::new();
-        for (key, execution) in &self.live_executions {
-            if let Some(owner) = self.live_owner(&execution.run_id) {
-                grouped.entry(owner).or_default().push(key.clone());
-            } else {
-                orphans.push(key.clone());
-            }
-        }
-        let mut rows = Vec::new();
-        for id in watch_run_preorder(&ids) {
-            let mut children = grouped.remove(id.as_str()).unwrap_or_default();
-            rows.push(id.clone());
-            children.sort();
-            rows.extend(children);
-        }
+        let mut rows: Vec<String> = watch_run_preorder(&ids).into_iter().cloned().collect();
+        let mut orphans: Vec<String> = self.temporary_sources().map(str::to_owned).collect();
         orphans.sort();
+        orphans.dedup();
         rows.extend(orphans);
         rows
+    }
+
+    fn temporary_sources(&self) -> impl Iterator<Item = &str> {
+        self.live_executions
+            .values()
+            .filter(|execution| self.live_owner(&execution.run_id).is_none())
+            .map(|execution| execution.run_id.as_str())
+    }
+
+    fn is_temporary_source(&self, id: &str) -> bool {
+        self.temporary_sources().any(|source| source == id)
     }
 
     fn live_owner<'a>(&self, source: &'a str) -> Option<&'a str> {
@@ -686,39 +684,39 @@ impl App {
             }
             return Some(target);
         }
-        let key = self.watch_selection.as_deref()?;
-        if let Some(execution) = self.live_executions.get(key) {
-            return Some(execution.target());
-        }
-        self.watch_run_id(key)?;
-        Some(Target::from_run(key))
+        let id = self.watch_selection.as_deref()?;
+        self.watch_run_id(id)?;
+        Some(Target::from_run(id))
     }
 
-    pub fn watch_run_id<'a>(&'a self, key: &'a str) -> Option<&'a str> {
-        self.live_executions
-            .get(key)
-            .map(|execution| execution.run_id.as_str())
-            .or_else(|| {
-                (self.active_runs.contains_key(key) || self.chat_run_id.as_deref() == Some(key))
-                    .then_some(key)
-            })
+    pub fn watch_run_id<'a>(&self, id: &'a str) -> Option<&'a str> {
+        (self.active_runs.contains_key(id)
+            || self.chat_run_id.as_deref() == Some(id)
+            || self.is_temporary_source(id))
+        .then_some(id)
     }
 
-    /// Ensure the watch selection points at a listed gremlin, choosing the
-    /// first sorted id (running first) when the selection is absent or stale.
+    pub(super) fn watch_run_is_running(&self, id: &str) -> bool {
+        self.active_runs.get(id).map_or_else(
+            || self.is_temporary_source(id),
+            |run| run.status == "running",
+        )
+    }
+
     pub fn watch_clock_running(&self) -> bool {
         if self.screen.is_chat() {
             return false;
         }
         match self.watch_following.as_deref() {
-            None => self.active_runs.values().any(|run| run.status == "running"),
-            Some(id) => self
-                .active_runs
-                .get(id)
-                .is_some_and(|run| run.status == "running"),
+            None => {
+                self.active_runs.values().any(|run| run.status == "running")
+                    || self.temporary_sources().next().is_some()
+            }
+            Some(id) => self.watch_run_is_running(id),
         }
     }
 
+    /// Keep the selection on a visible run, preferring the first sorted id.
     pub fn ensure_watch_selection(&mut self) {
         let ids = self.watch_ids();
         if ids.is_empty() {
@@ -1469,32 +1467,41 @@ mod tests {
     }
 
     #[test]
-    fn reserved_session_chat_run_is_listed_without_active_run_and_groups_children() {
+    fn reserved_session_chat_run_is_listed_once_and_selects_aggregate() {
         let mut app = App::new();
         app.set_chat_run_id("run".into());
         app.active_runs.insert("z".into(), ActiveRun::new("done"));
+        app.show_runs();
+        assert!(!app.watch_run_is_running("run"));
+        assert!(!app.watch_clock_running());
+        app.open_watch_follow("run".into());
+        assert!(!app.watch_clock_running());
         app.observe_lifecycle_frame(&boundary("turn", true));
-        let child = app.live_executions.values().next().unwrap().key();
+        assert!(app.temporary_sources().next().is_none());
+        assert!(!app.watch_run_is_running("run"));
+        assert!(!app.watch_clock_running());
+        app.watch_following = None;
+        assert!(!app.watch_clock_running());
         assert!(!app.active_runs.contains_key("run"));
-        assert_eq!(
-            app.watch_ids(),
-            vec!["run".to_owned(), child.clone(), "z".to_owned()]
-        );
+        assert_eq!(app.watch_ids(), vec!["run".to_owned(), "z".to_owned()]);
         assert_eq!(app.watch_run_id("run"), Some("run"));
-        assert_eq!(app.watch_run_id(&child), Some("run"));
         app.ensure_watch_selection();
         assert_eq!(app.watch_target(), Some(app.session_chat_target()));
         assert!(app.is_session_chat(&app.watch_target().unwrap()));
-        app.watch_selection = Some(child);
-        let target = app.live_executions.values().next().unwrap().target();
-        assert_eq!(app.watch_target(), Some(target.clone()));
-        assert!(!app.is_session_chat(&target));
         let mut run = ActiveRun::new("running");
         run.stage = "work".into();
         app.active_runs.insert("run".into(), run);
         app.watch_selection = Some("run".into());
         assert_eq!(app.watch_target(), Some(app.session_chat_target()));
         assert_eq!(app.watch_ids().iter().filter(|id| *id == "run").count(), 1);
+        assert!(app.watch_run_is_running("run"));
+        app.observe_lifecycle_frame(&boundary("turn", false));
+        assert!(app.watch_run_is_running("run"));
+        app.active_runs.remove("run");
+        assert!(!app.watch_run_is_running("run"));
+        assert!(!app.watch_clock_running());
+        app.open_watch_follow("run".into());
+        assert!(!app.watch_clock_running());
     }
 
     #[test]
@@ -1530,73 +1537,6 @@ mod tests {
                 .submit(&app.session_chat_target(), &app.input),
             ComposerAction::SessionChatPrompt
         ));
-    }
-
-    #[test]
-    fn invocation_siblings_repeats_exact_removal_and_pinned_identity() {
-        for stage_type in ["agent", "exec"] {
-            let mut app = super::App::new();
-            app.active_runs
-                .insert("run".into(), super::ActiveRun::new("running"));
-            for (stage, id) in [("review", "review-1"), ("build", "build-1")] {
-                let mut start = boundary(id, true);
-                start["event"]["stage"] = serde_json::json!(stage);
-                start["event"]["stage_type"] = serde_json::json!(stage_type);
-                app.observe_lifecycle_frame(&start);
-            }
-            let mut repeat = boundary("repeat", true);
-            repeat["event"]["stage"] = serde_json::json!("build");
-            repeat["event"]["stage_type"] = serde_json::json!(stage_type);
-            app.observe_lifecycle_frame(&repeat);
-            assert_eq!(app.live_executions.len(), 3);
-            let rows = app.watch_ids();
-            assert_eq!(rows.len(), 5);
-            let mut selections = Vec::new();
-            for (stage, id) in [("review", "review-1"), ("build", "build-1")] {
-                let execution = app
-                    .live_executions
-                    .values()
-                    .find(|execution| execution.stage_run_id == id)
-                    .unwrap();
-                assert_eq!(execution.stage_type, stage_type);
-                let key = execution.key();
-                assert!(rows.contains(&key));
-                assert_eq!(app.watch_run_id(&key), Some("run"));
-                app.watch_selection = Some(key.clone());
-                let target = super::Target::invocation("run", stage, id);
-                assert_eq!(app.watch_target(), Some(target.clone()));
-                assert_eq!(app.live_executions.len(), 3);
-                selections.push((key, target));
-            }
-            assert_ne!(selections[0].0, selections[1].0);
-            assert_ne!(selections[0].1, selections[1].1);
-            let (key, pinned) = &selections[1];
-            app.select_composer(pinned.clone());
-            let mut end = boundary("review-1", false);
-            end["event"]["stage"] = serde_json::json!("review");
-            app.observe_lifecycle_frame(&end);
-            assert_eq!(app.watch_selection.as_ref(), Some(key));
-            end["event"]["stage"] = serde_json::json!("build");
-            end["event"]["stage_run_id"] = serde_json::json!("build-1");
-            app.observe_lifecycle_frame(&end);
-            let mut replacement = end.clone();
-            replacement["event"]["active"] = serde_json::json!(true);
-            replacement["event"]["stage_run_id"] = serde_json::json!("replacement");
-            replacement["event"]["stage_type"] = serde_json::json!(stage_type);
-            app.observe_lifecycle_frame(&replacement);
-            app.observe_lifecycle_frame(&end); // delayed end cannot remove replacement
-            let execution = app
-                .live_executions
-                .values()
-                .find(|e| e.stage_run_id == "replacement")
-                .unwrap()
-                .clone();
-            app.watch_selection = Some(execution.key());
-            assert_eq!(execution.stage_type, stage_type);
-            assert_eq!(app.watch_target(), Some(execution.target()));
-            assert_eq!(app.selected_target, *pinned);
-            assert_eq!(app.live_executions.len(), 2);
-        }
     }
 
     #[test]
@@ -1891,40 +1831,6 @@ mod tests {
     }
 
     #[test]
-    fn watch_nested_runs_keep_invocations_under_own_run() {
-        let mut app = App::new();
-        app.chat_run_id = None;
-        for (id, status) in [
-            ("Q", "done"),
-            ("P.fanout.1.D", "running"),
-            ("X.y.1.z", "done"),
-            ("P", "done"),
-            ("P.fanout.1.C", "running"),
-        ] {
-            app.active_runs.insert(id.into(), ActiveRun::new(status));
-        }
-        let mut invocations = HashMap::new();
-        for run in ["P", "P.fanout.1.C", "P.fanout.1.D", "Q", "X.y.1.z"] {
-            let mut frame = boundary("turn", true);
-            frame["corr_id"] = serde_json::json!(format!("r:{run}"));
-            app.observe_lifecycle_frame(&frame);
-            let key = app
-                .live_executions
-                .values()
-                .find(|e| e.run_id == run)
-                .unwrap()
-                .key();
-            invocations.insert(run, key);
-        }
-        let mut expected = Vec::new();
-        for run in ["P", "P.fanout.1.C", "P.fanout.1.D", "Q", "X.y.1.z"] {
-            expected.push(run.to_owned());
-            expected.push(invocations[run].clone());
-        }
-        assert_eq!(app.watch_ids(), expected);
-    }
-
-    #[test]
     fn watch_nested_runs_use_nearest_ancestor_and_stable_sibling_order() {
         let mut app = App::new();
         app.chat_run_id = None;
@@ -1960,85 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_parallel_branch_executions_group_under_listed_run() {
-        let mut app = App::new();
-        app.set_chat_run_id("chat".into());
-        app.active_runs
-            .insert("P".into(), ActiveRun::new("running"));
-        let mut keys = HashMap::new();
-        // Insert out of order to check sorting within the group.
-        for run in ["Z.x", "P.reviews.1.two", "P.reviews.1.one", "P"] {
-            let mut frame = boundary("turn", true);
-            frame["corr_id"] = serde_json::json!(format!("r:{run}"));
-            app.observe_lifecycle_frame(&frame);
-            let key = app
-                .live_executions
-                .values()
-                .find(|execution| execution.run_id == run)
-                .unwrap()
-                .key();
-            keys.insert(run, key);
-        }
-        assert_eq!(
-            app.watch_ids(),
-            vec![
-                "P".to_owned(),
-                keys["P"].clone(),
-                keys["P.reviews.1.one"].clone(),
-                keys["P.reviews.1.two"].clone(),
-                "chat".to_owned(),
-                keys["Z.x"].clone(),
-            ]
-        );
-    }
-
-    #[test]
-    fn watch_executions_use_nearest_listed_bus_ancestor() {
-        let mut app = App::new();
-        app.set_chat_run_id("chat".into());
-        for run in ["P", "P.reviews.1.one"] {
-            app.active_runs
-                .insert(run.into(), ActiveRun::new("running"));
-        }
-        let mut keys = HashMap::new();
-        for run in [
-            "Prefix.x",
-            "P\\child",
-            "P:child",
-            "P.reviews.1.one.inner.1.x",
-            "P.reviews.1.one",
-            "chat.branch",
-        ] {
-            let execution = LiveExecution {
-                run_id: run.into(),
-                stage: "review".into(),
-                stage_type: "agent".into(),
-                stage_run_id: "turn".into(),
-            };
-            let key = execution.key();
-            app.live_executions.insert(key.clone(), execution);
-            keys.insert(run, key);
-        }
-        let mut expected = vec![
-            "P".to_owned(),
-            "P.reviews.1.one".to_owned(),
-            keys["P.reviews.1.one"].clone(),
-            keys["P.reviews.1.one.inner.1.x"].clone(),
-            "chat".to_owned(),
-            keys["chat.branch"].clone(),
-        ];
-        let mut orphans = vec![
-            keys["Prefix.x"].clone(),
-            keys["P\\child"].clone(),
-            keys["P:child"].clone(),
-        ];
-        orphans.sort();
-        expected.extend(orphans);
-        assert_eq!(app.watch_ids(), expected);
-    }
-
-    #[test]
-    fn watch_order_grouping_orphans_and_navigation() {
+    fn watch_run_rows_orphans_and_navigation() {
         let mut app = App::new();
         app.chat_run_id = None;
         app.on_run_started("b".into(), "def".into(), "run".into());
@@ -2049,36 +1877,52 @@ mod tests {
         app.on_run_started("d".into(), "def".into(), "run".into());
 
         assert_eq!(app.watch_selection.as_deref(), Some("b"));
-        let mut children = Vec::new();
         for (run, id) in [("a", "z"), ("a", "a"), ("orphan", "z"), ("orphan", "a")] {
             let mut frame = boundary(id, true);
             frame["corr_id"] = serde_json::json!(format!("r:{run}"));
             app.observe_lifecycle_frame(&frame);
-            children.push(
-                app.live_executions
-                    .values()
-                    .find(|e| e.run_id == run && e.stage_run_id == id)
-                    .unwrap()
-                    .key(),
-            );
         }
-        let rows = vec![
-            "b".to_owned(),
-            "d".to_owned(),
-            "a".to_owned(),
-            children[1].clone(),
-            children[0].clone(),
-            "c".to_owned(),
-            children[3].clone(),
-            children[2].clone(),
-        ];
+        let rows = ["b", "d", "a", "c", "orphan"].map(str::to_owned).to_vec();
         assert_eq!(app.watch_ids(), rows);
+        assert_eq!(app.temporary_sources().count(), 2);
+        assert!(app.is_temporary_source("orphan"));
+        assert!(!app.is_temporary_source("a"));
+        assert!(!app.watch_run_is_running("missing"));
+        app.show_runs();
+        assert!(app.watch_clock_running());
+        for (id, running) in [("b", true), ("a", false), ("c", false), ("orphan", true)] {
+            assert_eq!(app.watch_run_is_running(id), running);
+            app.open_watch_follow(id.into());
+            assert_eq!(app.watch_clock_running(), running);
+        }
+        app.watch_following = None;
+        app.exit_screen();
         for row in &rows[1..] {
             app.watch_move(1);
             assert_eq!(app.watch_selection.as_ref(), Some(row));
         }
         app.watch_move(i32::MAX);
         assert_eq!(app.watch_selection.as_ref(), rows.last());
+        assert_eq!(app.watch_target(), Some(Target::from_run("orphan")));
+        assert!(!app.active_runs.contains_key("orphan"));
+        let mut sibling = boundary("sibling", true);
+        sibling["corr_id"] = serde_json::json!("r:a.parallel.child");
+        app.observe_lifecycle_frame(&sibling);
+        assert_eq!(app.watch_ids(), rows);
+        assert!(!app.is_temporary_source("a.parallel.child"));
+        assert_eq!(app.watch_run_id("a.parallel.child"), None);
+        assert!(!app.watch_run_is_running("a.parallel.child"));
+        sibling["event"]["active"] = serde_json::json!(false);
+        app.observe_lifecycle_frame(&sibling);
+        assert_eq!(app.watch_ids(), rows);
+        assert_eq!(app.watch_selection.as_deref(), Some("orphan"));
+        app.on_run_started("orphan".into(), "def".into(), "run".into());
+        assert!(!app.is_temporary_source("orphan"));
+        assert!(app.temporary_sources().next().is_none());
+        assert!(app.watch_run_is_running("orphan"));
+        assert_eq!(app.watch_selection.as_deref(), Some("orphan"));
+        assert_eq!(app.watch_ids(), ["b", "d", "orphan", "a", "c"]);
+        assert_eq!(app.watch_target(), Some(Target::from_run("orphan")));
         app.watch_move(i32::MIN);
         assert_eq!(app.watch_selection.as_deref(), Some("b"));
         app.watch_selection = Some("stale".into());

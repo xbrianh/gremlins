@@ -15,7 +15,7 @@
 //! visible frame. The closure paints the visible tail into `curr` —
 //! the overflow content was already committed separately.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{self, Stdout};
 use std::ops::Range;
 
@@ -37,7 +37,7 @@ use crate::tui::buffer::{line_wrapped_height, wrapped_height};
 use crate::tui::motif;
 #[cfg(test)]
 use crate::tui::protocol::StreamFrame;
-use crate::tui::render_context::{ActiveRun, LiveExecution, RenderContext, Target};
+use crate::tui::render_context::{ActiveRun, LiveExecution, RenderContext, Target, WatchRunKind};
 use crate::tui::stream_pane::StreamPane;
 #[cfg(test)]
 use crate::tui::stream_pane::{StreamEntry, StreamInvocation, StreamKind};
@@ -1076,7 +1076,6 @@ use super::app::WatchRow;
 struct WatchViewport {
     area: Option<Rect>,
     visible: Vec<WatchRow>,
-    heights: Vec<usize>,
     range: std::ops::Range<usize>,
     pinned: bool,
 }
@@ -1093,7 +1092,6 @@ impl WatchViewport {
 pub struct RunsView {
     pub(crate) watch_pending: bool,
     pub(crate) legend_open: bool,
-    pub(crate) watch_execution: Option<LiveExecution>,
     stream_pane: StreamPane,
     viewport: std::cell::RefCell<WatchViewport>,
 }
@@ -1302,7 +1300,6 @@ impl RunsView {
         Self {
             watch_pending: false,
             legend_open: false,
-            watch_execution: None,
             stream_pane: StreamPane::default(),
             viewport: std::cell::RefCell::default(),
         }
@@ -1336,7 +1333,6 @@ impl RunsView {
     /// Clear the inline stream pane's log buffer.
     pub fn clear_stream(&mut self) {
         self.watch_pending = false;
-        self.watch_execution = None;
         self.stream_pane.clear_stream();
     }
 
@@ -1379,25 +1375,6 @@ impl RunsView {
             Span::styled(text[glyph_range.clone()].to_owned(), style.fg(color)),
             Span::styled(text[glyph_range.end..].to_owned(), style),
         ])
-    }
-
-    fn invocation_row(invocation: &LiveExecution, selected: bool) -> Line<'static> {
-        let style = if selected {
-            Style::default()
-                .fg(DEFAULT_THEME.midnight)
-                .bg(DEFAULT_THEME.cursor)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(DEFAULT_THEME.text)
-        };
-        let marker = if selected { "▶" } else { " " };
-        Line::from(Span::styled(
-            format!(
-                "{marker}   ↳ {} [{}] {}",
-                invocation.stage, invocation.stage_type, invocation.stage_run_id
-            ),
-            style,
-        ))
     }
 
     fn render_stage_tree(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
@@ -1534,14 +1511,19 @@ impl RunsView {
 
         let mut reserved = ActiveRun::new("idle");
         reserved.definition = "session chat".into();
+        let mut temporary = ActiveRun::new("running");
+        temporary.stage = "—".into();
+        temporary.definition = "—".into();
         let runs: Vec<_> = ctx
             .watch_ids
             .iter()
-            .filter_map(|id| {
-                ctx.active_runs
-                    .get(id)
-                    .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
-                    .map(|run| (id.as_str(), run))
+            .map(|id| {
+                let run = match ctx.watch_run_kind(id) {
+                    WatchRunKind::Listed(run) => run,
+                    WatchRunKind::ReservedSession => &reserved,
+                    WatchRunKind::Temporary => &temporary,
+                };
+                (id.as_str(), run)
             })
             .collect();
         let mut widths = ColumnWidths::from_runs(&runs, ctx.now);
@@ -1614,11 +1596,14 @@ impl RunsView {
             area.width,
             body_rows,
         );
-        let rows = &ctx.watch_ids;
+        let rows: Vec<_> = runs
+            .iter()
+            .map(|(id, _)| WatchRow::List((*id).to_owned()))
+            .collect();
         let selected = ctx.watch_selection.map(|id| WatchRow::List(id.to_owned()));
         let mut viewport = self.viewport.borrow_mut();
         let reuse = viewport.reusable(body_area, selected.as_ref())
-            && rows.get(viewport.range.clone()).is_some();
+            && rows.get(viewport.range.clone()) == Some(viewport.visible.as_slice());
         let mut next = WatchViewport {
             area: Some(body_area),
             ..Default::default()
@@ -1631,114 +1616,28 @@ impl RunsView {
             .wrap(Wrap { trim: false })
             .render(body_area, buf);
         } else if body_rows > 0 {
-            // Scroll a contiguous window of running rows so the highlighted
-            // id stays visible even when the sorted list is taller than the
-            // table body.
-            let selected_idx = ctx
-                .watch_selection
-                .and_then(|selected| rows.iter().position(|id| id == selected))
+            // Each run occupies one terminal line, so the painted window and
+            // navigation identities share the same range.
+            let selected_idx = selected
+                .as_ref()
+                .and_then(|selected| rows.iter().position(|row| row == selected))
                 .unwrap_or(0);
-            let row_line = |id: &String| {
-                let selected = ctx.watch_selection == Some(id.as_str());
-                if let Some(invocation) = ctx.live_executions.get(id) {
-                    Some(Self::invocation_row(invocation, selected))
-                } else {
-                    ctx.active_runs
-                        .get(id)
-                        .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
-                        .map(|run| Self::run_row(id, run, selected, &widths, ctx.now))
-                }
-            };
-            // Validate wrapping as well as identity before retaining a window.
-            let pinned_lines: Vec<_> = if reuse {
-                rows[viewport.range.clone()]
-                    .iter()
-                    .filter_map(row_line)
-                    .collect()
+            let start = if reuse {
+                viewport.range.start
             } else {
-                Vec::new()
+                selected_idx.saturating_sub(body_rows as usize - 1)
             };
-            let pinned_heights: Vec<_> = pinned_lines
+            let end = (start + body_rows as usize).min(rows.len());
+            let lines: Vec<_> = runs[start..end]
                 .iter()
-                .map(|line| line_wrapped_height(line, area.width))
-                .collect();
-            let pinned_ids: Vec<_> = if reuse {
-                rows[viewport.range.clone()]
-                    .iter()
-                    .filter(|id| {
-                        ctx.live_executions.contains_key(*id)
-                            || ctx.active_runs.contains_key(*id)
-                            || ctx.chat_run_id == Some(id.as_str())
-                    })
-                    .cloned()
-                    .map(WatchRow::List)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let reuse =
-                reuse && pinned_heights == viewport.heights && pinned_ids == viewport.visible;
-            let mut lines = VecDeque::new();
-            let mut start = selected_idx;
-            let mut end = selected_idx + 1;
-            if reuse {
-                start = viewport.range.start;
-                end = viewport.range.end;
-                lines.extend(pinned_lines);
-            } else {
-                let mut height = 0;
-                if let Some(line) = row_line(&rows[selected_idx]) {
-                    height = line_wrapped_height(&line, area.width);
-                    lines.push_back(line);
-                }
-                // Count a partially clipped selection once, but never unknown IDs.
-                for index in (0..selected_idx).rev() {
-                    let Some(line) = row_line(&rows[index]) else {
-                        start = index;
-                        continue;
-                    };
-                    let h = line_wrapped_height(&line, area.width);
-                    if height + h > body_rows as usize {
-                        break;
-                    }
-                    start = index;
-                    height += h;
-                    lines.push_front(line);
-                }
-                for (index, id) in rows.iter().enumerate().skip(selected_idx + 1) {
-                    let Some(line) = row_line(id) else {
-                        end = index + 1;
-                        continue;
-                    };
-                    let h = line_wrapped_height(&line, area.width);
-                    if height + h > body_rows as usize {
-                        break;
-                    }
-                    end = index + 1;
-                    height += h;
-                    lines.push_back(line);
-                }
-            }
-            next.range = start..end;
-            next.heights = lines
-                .iter()
-                .map(|line| line_wrapped_height(line, area.width))
-                .collect();
-            next.visible = rows[start..end]
-                .iter()
-                .filter(|id| {
-                    ctx.live_executions.contains_key(*id)
-                        || ctx.active_runs.contains_key(*id)
-                        || ctx.chat_run_id == Some(id.as_str())
+                .map(|(id, run)| {
+                    Self::run_row(id, run, ctx.watch_selection == Some(*id), &widths, ctx.now)
                 })
-                .cloned()
-                .map(WatchRow::List)
                 .collect();
+            next.range = start..end;
+            next.visible = rows[start..end].to_vec();
             next.pinned = reuse;
-
-            Paragraph::new(Vec::from(lines))
-                .wrap(Wrap { trim: false })
-                .render(body_area, buf);
+            Paragraph::new(lines).render(body_area, buf);
         }
 
         *viewport = next;
@@ -1756,11 +1655,17 @@ impl RunsView {
     }
 
     fn stream_layout(&self, area: Rect, ctx: &RenderContext, id: &str) -> StreamLayout {
-        let status = ctx
-            .active_runs
-            .get(id)
-            .map(|run| (run.status.as_str(), run.stage.as_str()))
-            .unwrap_or(("unknown", ""));
+        let kind = ctx
+            .watch_ids
+            .iter()
+            .find(|member| member.as_str() == id)
+            .map(|member| ctx.watch_run_kind(member));
+        let status = match kind {
+            Some(WatchRunKind::Listed(run)) => (run.status.as_str(), run.stage.as_str()),
+            Some(WatchRunKind::ReservedSession) => ("idle", ""),
+            Some(WatchRunKind::Temporary) => ("running", ""),
+            None => ("unknown", ""),
+        };
         let finished = status.0 != "running";
         let stream_error = ctx.watch_follow_error;
 
@@ -2222,27 +2127,66 @@ mod tests {
     }
 
     #[test]
-    fn watch_snapshot_table_jumps_retain_wrapped_invocation_window() {
+    fn watch_stream_status_tracks_overview_membership() {
+        let mut app = App::new();
+        app.set_chat_run_id("session".into());
+        for id in ["session", "temporary", "listed", "owner.child"] {
+            app.live_executions.insert(
+                id.into(),
+                LiveExecution {
+                    run_id: id.into(),
+                    stage: "live-stage".into(),
+                    stage_type: "agent".into(),
+                    stage_run_id: format!("{id}-turn"),
+                },
+            );
+        }
+        let mut listed = ActiveRun::new("stopped");
+        listed.stage = "recorded-stage".into();
+        app.active_runs.insert("listed".into(), listed);
+        app.active_runs
+            .insert("owner".into(), ActiveRun::new("running"));
+        let view = RunsView::new();
+        let area = Rect::new(0, 0, 240, 10);
+        for (id, status, stage) in [
+            ("session", "idle", None),
+            ("temporary", "running", None),
+            ("listed", "stopped", Some("recorded-stage")),
+            ("owner.child", "unknown", None),
+        ] {
+            let mut ctx = render_context(&app, "0");
+            ctx.watch_ids = app.watch_ids();
+            let mut buf = Buffer::empty(area);
+            view.render_stream(area, &mut buf, &ctx, id);
+            let text = dump_buffer(&buf);
+            assert!(text.contains(&format!("status: {status}")), "{text}");
+            assert_eq!(text.contains("current:"), stage.is_some(), "{text}");
+            if let Some(stage) = stage {
+                assert!(text.contains(stage), "{text}");
+            }
+        }
+        app.live_executions.remove("temporary");
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = app.watch_ids();
+        let mut buf = Buffer::empty(area);
+        view.render_stream(area, &mut buf, &ctx, "temporary");
+        let text = dump_buffer(&buf);
+        assert!(text.contains("status: unknown"), "{text}");
+    }
+
+    #[test]
+    fn watch_snapshot_table_jumps_retain_run_window() {
         let mut app = App::new();
         for id in ["0", "a", "b", "c", "d", "e", "f"] {
             app.active_runs.insert(id.into(), ActiveRun::new("running"));
         }
-        app.live_executions.insert(
-            "c".into(),
-            LiveExecution {
-                run_id: "b".into(),
-                stage: "wrapped".into(),
-                stage_type: "exec".into(),
-                stage_run_id: "x".repeat(260),
-            },
-        );
         let mut ctx = render_context(&app, "0");
         ctx.watch_ids = ["0", "a", "b", "c", "d", "e", "f"]
             .map(String::from)
             .to_vec();
         ctx.watch_selection = Some("d");
-        // Leave six body rows for three runs and the wrapped invocation.
-        let area = Rect::new(0, 0, 240, 10);
+        // Leave four body rows for adjacent run identities.
+        let area = Rect::new(0, 0, 240, 8);
         let mut buf = Buffer::empty(area);
         let mut view = RunsView::new();
         view.render_table(area, &mut buf, &ctx);
@@ -2260,7 +2204,7 @@ mod tests {
         view.release_jump_window();
         assert!(!view.viewport.borrow().pinned);
         view.jump_target('H');
-        view.render_table(Rect::new(0, 0, 240, 8), &mut buf, &ctx);
+        view.render_table(Rect::new(0, 0, 240, 6), &mut buf, &ctx);
         assert!(!view.viewport.borrow().pinned);
         assert_eq!(
             view.viewport.borrow().visible,
@@ -2277,43 +2221,72 @@ mod tests {
     }
 
     #[test]
-    fn watch_snapshot_clipping_unknown_rows_and_height_changes() {
+    fn watch_snapshot_clipping_run_rows_and_height_changes() {
         let mut app = App::new();
+        app.active_runs
+            .insert("listed".into(), ActiveRun::new("running"));
+        for attempt in ["one", "two"] {
+            app.live_executions.insert(
+                attempt.into(),
+                LiveExecution {
+                    run_id: "orphan".into(),
+                    stage: "stage".into(),
+                    stage_type: "exec".into(),
+                    stage_run_id: attempt.into(),
+                },
+            );
+        }
+        let mut view = RunsView::new();
+        let area = Rect::new(0, 0, 240, 8);
+        let mut buf = Buffer::empty(area);
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = vec!["listed".into(), "orphan".into()];
+        ctx.watch_selection = Some("orphan");
+        let expected = vec![
+            WatchRow::List("listed".into()),
+            WatchRow::List("orphan".into()),
+        ];
+        view.render_table(area, &mut buf, &ctx);
+        assert_eq!(view.viewport.borrow().visible, expected);
+        let text = dump_buffer(&buf);
+        assert!(text.contains("2 running · 2 total"), "{text}");
+        assert_eq!(text.matches("orphan").count(), 1, "{text}");
+        assert_eq!(view.jump_target('L'), Some(WatchRow::List("orphan".into())));
+        for width in [24, 240] {
+            view.render_table(Rect::new(0, 0, width, 8), &mut buf, &ctx);
+            assert_eq!(view.viewport.borrow().visible, expected);
+            assert_eq!(view.jump_target('L'), Some(WatchRow::List("orphan".into())));
+        }
+        drop(ctx);
         app.live_executions.insert(
-            "inv".into(),
+            "third-turn".into(),
             LiveExecution {
-                run_id: "root".into(),
+                run_id: "third".into(),
                 stage: "stage".into(),
                 stage_type: "exec".into(),
-                stage_run_id: "x".repeat(700),
+                stage_run_id: "third-turn".into(),
             },
         );
-        let mut view = RunsView::new();
-        let area = Rect::new(0, 0, 240, 5);
-        let mut buf = Buffer::empty(area);
-        {
-            let mut ctx = render_context(&app, "0");
-            ctx.watch_ids = vec!["unknown".into(), "inv".into()];
-            ctx.watch_selection = Some("inv");
-            view.render_table(area, &mut buf, &ctx);
-            assert_eq!(
-                view.viewport.borrow().visible,
-                vec![WatchRow::List("inv".into())]
-            );
-            assert_eq!(view.jump_target('M'), Some(WatchRow::List("inv".into())));
-        }
-        app.live_executions.get_mut("inv").unwrap().stage_run_id = "short".into();
         let mut ctx = render_context(&app, "0");
-        ctx.watch_ids = vec!["unknown".into(), "inv".into()];
-        ctx.watch_selection = Some("inv");
+        ctx.watch_ids = vec!["listed".into(), "orphan".into(), "third".into()];
+        ctx.watch_selection = Some("orphan");
         view.render_table(area, &mut buf, &ctx);
-        assert!(!view.viewport.borrow().pinned);
+        let text = dump_buffer(&buf);
+        assert!(text.contains("third"), "{text}");
+        assert!(text.contains("3 running · 3 total"), "{text}");
+        assert_eq!(view.jump_target('H'), Some(WatchRow::List("listed".into())));
+        assert_eq!(view.jump_target('L'), Some(WatchRow::List("third".into())));
         view.render_table(Rect::new(0, 0, 240, 1), &mut buf, &ctx);
         assert_eq!(view.jump_target('H'), None);
-        ctx.watch_ids = vec!["unknown".into()];
-        ctx.watch_selection = Some("unknown");
+        drop(ctx);
+        app.active_runs
+            .insert("orphan".into(), ActiveRun::new("running"));
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = vec!["listed".into(), "orphan".into()];
+        ctx.watch_selection = Some("orphan");
         view.render_table(area, &mut buf, &ctx);
-        assert_eq!(view.jump_target('L'), None);
+        assert_eq!(view.viewport.borrow().visible, expected);
+        assert_eq!(view.jump_target('L'), Some(WatchRow::List("orphan".into())));
     }
 
     #[test]
@@ -4395,89 +4368,6 @@ mod tests {
     }
 
     #[test]
-    fn watch_invocations_render_in_selection_order_with_full_identity() {
-        use crate::tui::app::LiveExecution;
-
-        let mut live = new_live(160, 20);
-        let mut app = App::new();
-        app.chat_run_id = None;
-        app.active_runs
-            .insert("runner".into(), ActiveRun::new("running"));
-        app.active_runs
-            .insert("finished".into(), ActiveRun::new("done"));
-        for (key, stage, kind, id) in [
-            (
-                "inv-a",
-                "build",
-                "agent",
-                "full-invocation-shared-prefix-0001",
-            ),
-            (
-                "inv-b",
-                "build",
-                "agent",
-                "full-invocation-shared-prefix-0002",
-            ),
-            ("inv-c", "test", "exec", "full-invocation-test-0003"),
-        ] {
-            app.live_executions.insert(
-                key.into(),
-                LiveExecution {
-                    run_id: "runner".into(),
-                    stage: stage.into(),
-                    stage_type: kind.into(),
-                    stage_run_id: id.into(),
-                },
-            );
-        }
-        app.live_executions.insert(
-            "orphan".into(),
-            LiveExecution {
-                run_id: "missing-parent".into(),
-                stage: "orphan-stage".into(),
-                stage_type: "exec".into(),
-                stage_run_id: "orphan-exact-id".into(),
-            },
-        );
-        app.screen = Screen::Runs;
-        live.show_runs();
-        compose(&mut live, &app, None).unwrap();
-        let visible = dump_buffer(live.backend().buffer());
-        let mut last = 0;
-        for key in app.watch_ids() {
-            let needle = app
-                .live_executions
-                .get(&key)
-                .map(|execution| execution.stage_run_id.as_str())
-                .unwrap_or(&key);
-            let offset = visible[last..]
-                .find(needle)
-                .unwrap_or_else(|| panic!("missing or out-of-order {needle}:\n{visible}"));
-            last += offset + needle.len();
-        }
-        assert!(visible.contains("build [agent]"));
-        assert!(visible.contains("test [exec]"));
-        assert!(visible.contains("1 running · 2 total"));
-        assert!(visible.contains(motif::glyph::DONE), "{visible}");
-
-        app.watch_selection = Some("inv-b".into());
-        let mut live = new_live(160, 6);
-        live.show_runs();
-        compose(&mut live, &app, None).unwrap();
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("▶   ↳ build [agent] full-invocation-shared-prefix-0002"),
-            "{visible}"
-        );
-
-        app.live_executions.remove("inv-b");
-        app.ensure_watch_selection();
-        compose(&mut live, &app, None).unwrap();
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(!visible.contains("full-invocation-shared-prefix-0002"));
-    }
-
-    #[test]
     fn watch_table_cumulative_metrics_align_wide_narrow_and_restored() {
         use unicode_width::UnicodeWidthStr;
 
@@ -4571,7 +4461,6 @@ mod tests {
             assert!(rows[0].starts_with("▶ "), "{rows:?}");
             assert!(rows[0].contains("g1"), "{rows:?}");
             assert!(rows[1].contains("g2"), "{rows:?}");
-            assert_eq!(view.viewport.borrow().heights, [1, 1]);
             assert_eq!(row(first + 2), "");
             for text in [&header, &rows[0], &rows[1]] {
                 assert!(UnicodeWidthStr::width(text.as_str()) <= width as usize);
@@ -5273,12 +5162,6 @@ mod tests {
             push_invocation_stream(&mut view, "b", "stream_chunk", "B");
             push_invocation_stream(&mut view, "a", "stream_chunk", " continued");
             view.watch_pending = true;
-            view.watch_execution = Some(LiveExecution {
-                run_id: "run".into(),
-                stage: "agent".into(),
-                stage_type: "agent".into(),
-                stage_run_id: "a".into(),
-            });
             let lines = view.stream_pane.stream_lines.clone();
             let tail_kind = view.stream_pane.stream_tail_kind;
             let tail_open = view.stream_pane.stream_tail_open;
@@ -5286,7 +5169,6 @@ mod tests {
             let invocation = view.stream_pane.stream_invocation.clone();
             let siblings = view.stream_pane.invocation_agent_text.clone();
             let pending = view.watch_pending;
-            let execution = view.watch_execution.clone();
             assert!(!siblings.is_empty());
             assert!(gremlins::log_record::LogRecord::from_value(&record).is_err());
             assert!(matches!(StreamFrame::classify(&record), StreamFrame::Other));
@@ -5313,7 +5195,6 @@ mod tests {
                 "{record}: siblings"
             );
             assert_eq!(view.watch_pending, pending, "{record}: pending");
-            assert_eq!(view.watch_execution, execution, "{record}: execution");
         }
     }
 

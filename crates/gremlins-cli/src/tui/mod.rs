@@ -1045,7 +1045,6 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
     watch_follow_selector: &mut Option<(u64, Target)>,
     store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
 ) {
-    let execution = app.live_executions.get(&id).cloned();
     let Some(id) = app.watch_run_id(&id).map(str::to_owned) else {
         return;
     };
@@ -1053,11 +1052,8 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
     app.open_watch_follow(id.clone());
     if let Some(view) = live_area.runs_view_mut() {
         view.watch_pending = true;
-        view.watch_execution = execution.clone();
     }
-    // The tree is run-wide, so its lifecycle feed must be too: an invocation
-    // selector would hide sibling stages' boundaries. `watch_execution` still
-    // identifies the invocation for conversation/input routing.
+    // Follow the aggregate so the tree receives every sibling's lifecycle.
     let selector = Target::from_run(id.clone());
     let subscription = session.open_watch_async_with_replay(
         serde_json::json!({"kind":"inline"}),
@@ -2517,11 +2513,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             let Some(selected) = app.watch_selection.clone() else {
                                 continue;
                             };
-                            // Only send stop for running gremlins.
-                            let is_running = app.active_runs.get(&selected)
-                                .map(|r| r.status == "running")
-                                .unwrap_or(false);
-                            if !is_running {
+                            if !app.watch_run_is_running(&selected) {
                                 live_area.push_transcript_line(
                                     "stop: selected gremlin is not running".to_string(),
                                 );

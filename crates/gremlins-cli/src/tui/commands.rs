@@ -307,7 +307,7 @@ fn help_text() -> Vec<String> {
         "  /stop <id>       — stop a gremlin".to_string(),
         "  /resume <id>     — resume a gremlin".to_string(),
         "  /log <id>        — tail and follow unfiltered until the run ends (CLI: gremlins log ID --corr PREFIX)".to_string(),
-        "  /watch           — show runs; ↑/↓ move, Enter selects chat, Ctrl+W/Ctrl+O toggles log"
+        "  /watch           — one row per run; ↑/↓ move, Enter opens aggregate, Ctrl+W/Ctrl+O toggles tree/log"
             .to_string(),
         "  /model           — show, set (/model <spec>), or clear (/model clear) the TUI chat model"
             .to_string(),
@@ -319,7 +319,7 @@ fn help_text() -> Vec<String> {
         "  /bg <id>         — show captured output (full ID or unique prefix)".to_string(),
         "  /bg stop <id>    — stop a background command".to_string(),
         "selected conversation:".to_string(),
-        "  Watch Enter is the only selection path; it observes a concrete invocation without pausing.".to_string(),
+        "  Watch Enter is the only selection path: overview opens a run aggregate; tree selects exact invocations without pausing.".to_string(),
         "  Bus selection does not pause or open input; an exact agent invocation enables the composer.".to_string(),
         "  Native input binds lazily on submission; receipts report delivery separately from bus output.".to_string(),
         "  Ordinary text corrects the exact agent execution; exec stages are read-only.".to_string(),
@@ -495,7 +495,6 @@ mod tests {
     fn help_describes_bus_selection_and_lazy_input() {
         let text = help_text().join("\n");
         for expected in [
-            "concrete invocation",
             "exact agent invocation enables the composer",
             "binds lazily",
             "receipts",
