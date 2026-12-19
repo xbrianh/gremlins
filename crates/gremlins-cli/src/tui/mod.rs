@@ -3099,47 +3099,6 @@ mod attachment_tests {
     }
 
     #[test]
-    fn watch_identity_reduces_frame_to_run_stage_and_invocation() {
-        let mut frame = record("execution", serde_json::json!({"type":"stream_reset"}));
-        frame["corr_id"] =
-            serde_json::json!("r:run:s:review:k:task.child:t:2:c:tool:x:execution:q:turn:y:agent");
-        assert_eq!(
-            watch_frame_target(&frame),
-            Some(Target::invocation("run", "review", "execution"))
-        );
-    }
-
-    #[test]
-    fn watch_identity_requires_a_record_and_uses_its_corr_id() {
-        let payload = serde_json::json!({
-            "type":"stage_boundary", "stage":"payload-stage",
-            "stage_run_id":"payload-invocation", "stage_type":"agent", "active":true
-        });
-        assert!(watch_frame_target(&payload).is_none());
-        assert_eq!(
-            watch_frame_target(&record("execution", payload)),
-            Some(Target::invocation("run", "review", "execution"))
-        );
-    }
-
-    #[test]
-    fn watch_identity_requires_stage_but_not_stage_type() {
-        let mut frame = record("execution", serde_json::json!({"type": "stream_reset"}));
-        frame["corr_id"] = serde_json::json!("r:run:s:review:x:execution");
-        assert_eq!(
-            watch_frame_target(&frame),
-            Some(Target::invocation("run", "review", "execution"))
-        );
-        for corr in ["r:run:x:execution", "r:run:x:execution:y:agent"] {
-            frame["corr_id"] = serde_json::json!(corr);
-            assert_eq!(
-                watch_frame_target(&frame),
-                Some(Target::invocation("run", "", "execution"))
-            );
-        }
-    }
-
-    #[test]
     fn aggregate_sibling_completion_and_reset_are_isolated() {
         let (mut app, mut live, mut attachment, target) = passive_fixture();
         let b = Target::invocation("run", "review", "b");

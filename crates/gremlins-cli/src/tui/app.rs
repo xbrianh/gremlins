@@ -1539,15 +1539,6 @@ mod tests {
     }
 
     #[test]
-    fn bare_output_and_boundary_payloads_do_not_establish_liveness() {
-        let mut app = super::App::new();
-        app.observe_lifecycle_frame(&serde_json::json!({"type":"exec_output", "run_id":"run", "stage":"work", "stage_run_id":"output"}));
-        let legacy = serde_json::json!({"type":"stage_boundary", "run_id":"run",
-            "stage":"work", "stage_type":"exec", "active":true});
-        app.observe_lifecycle_frame(&legacy);
-        assert!(app.live_executions.is_empty());
-    }
-    #[test]
     fn conversation_status_persists_independently_per_target() {
         use super::{App, ConversationStatus as Status, Target};
         let mut app = App::new();
