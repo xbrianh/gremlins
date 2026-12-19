@@ -1291,6 +1291,7 @@ mod retirement_tests {
             "helpful",
             root.path(),
             &HashMap::new(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let (shutdown, _) = watch::channel(false);

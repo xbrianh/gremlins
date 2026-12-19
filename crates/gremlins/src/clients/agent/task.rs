@@ -1098,9 +1098,17 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_task_prompt_returns_string_without_calling_model() {
-        let _env = crate::test_support::EnvGuard::lock();
-        crate::config::set_test_max_prompt_bytes(16);
         let ctx = depth_test_ctx();
+        let conversation = Box::new(crate::conversation::standard::StandardConversation::new(
+            "",
+            false,
+            None,
+            None,
+            crate::config::RunLimits {
+                max_prompt_bytes: 16,
+                ..crate::config::RunLimits::default()
+            },
+        ));
         let inner = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
             rig_core::test_utils::MockStreamEvent::text("should not run"),
         ]]);
@@ -1129,7 +1137,7 @@ mod tests {
                 raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
-            Box::new(ConversationStub::new("")),
+            conversation,
         )
         .await;
         assert!(

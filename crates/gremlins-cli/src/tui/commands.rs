@@ -227,6 +227,10 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                 ]))
             }
         }
+        "config" => Some(CommandResult::SocketOp {
+            op: "config".to_string(),
+            payload: serde_json::json!({"op": "config"}),
+        }),
         "model" => {
             if args.is_empty() {
                 return Some(CommandResult::SocketOp {
@@ -311,6 +315,7 @@ fn help_text() -> Vec<String> {
             .to_string(),
         "  /model           — show, set (/model <spec>), or clear (/model clear) the TUI chat model"
             .to_string(),
+        "  /config          — show this project's effective settings and the files read".to_string(),
         "  /skills          — list available operator skills".to_string(),
         "  /skill <name>    — activate a skill for the chat session".to_string(),
         "  /compact         — compact conversation history to reduce context usage".to_string(),
@@ -334,8 +339,8 @@ fn help_text() -> Vec<String> {
         "  /help            — show this help".to_string(),
         "  /quit            — outside a selected execution, exit the TUI".to_string(),
         "".to_string(),
-        "chat auto-compaction is disabled (GREMLINS_COMPACTION_THRESHOLD_TOKENS=18446744073709551615);".to_string(),
-        "  set GREMLINS_COMPACTION_THRESHOLD_TOKENS=<tokens> to enable it".to_string(),
+        "chat is not automatically compacted; subagents use the configured compaction threshold.".to_string(),
+        "  set GREMLINS_COMPACTION_THRESHOLD_TOKENS=<tokens> to enable chat auto-compaction".to_string(),
         "keybindings:".to_string(),
         "  Ctrl+C           — active session chat: soft interrupt, repeat within 1s hard cancels; otherwise repeat to exit".to_string(),
         "  Ctrl+D (empty)   — exit".to_string(),
@@ -396,6 +401,16 @@ mod tests {
     }
 
     #[test]
+    fn config_dispatches_and_ignores_arguments() {
+        for input in ["/config", "/config ignored --args"] {
+            assert!(matches!(
+                dispatch(input),
+                Some(CommandResult::SocketOp { op, .. }) if op == "config"
+            ));
+        }
+    }
+
+    #[test]
     fn ls_builds_local_store_query() {
         assert!(matches!(
             dispatch("/ls"),
@@ -440,6 +455,7 @@ mod tests {
             "/log",
             "/watch",
             "/model",
+            "/config",
             "/skills",
             "/skill",
             "/compact",

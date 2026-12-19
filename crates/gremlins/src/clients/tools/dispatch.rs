@@ -74,14 +74,13 @@ pub(crate) async fn invoke_with_conversation(
             return ToolOutcome::text(format!("Error: unknown tool {name}"));
         }
     };
-    outcome.output = cap_output(name, outcome.output);
+    outcome.output = cap_output(name, outcome.output, ctx.limits.max_tool_output_bytes);
     outcome
 }
 
 /// Cap output for tools that can produce unbounded results. Per-tool policy
 /// (`output_cap` + `output_marker`) lives on each handler.
-pub(crate) fn cap_output(name: &str, output: String) -> String {
-    let cap = crate::config::max_tool_output_bytes();
+pub(crate) fn cap_output(name: &str, output: String, cap: u64) -> String {
     let handler = match global_registry().handlers.get(name) {
         Some(h) => h,
         None => return output,

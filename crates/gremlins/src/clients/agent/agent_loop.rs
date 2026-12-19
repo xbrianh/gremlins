@@ -835,6 +835,7 @@ pub(crate) async fn run_agent_loop(
     // Payload identity also enables live output; routing uses the event route.
     let event_payload_id = ctx.params.gremlin_id.clone().unwrap_or_default();
     let mut tool_ctx = AgentLoopRuntime {
+        limits: ctx.prepopulated_conversation.limits().clone(),
         cwd: cwd.clone(),
         command_streams: ctx.params.command_streams.clone(),
         background_commands: ctx.params.background_commands.clone(),
@@ -1116,8 +1117,8 @@ pub(crate) async fn run_agent_loop_core(
         loop_start,
         prefix,
     };
-    let turn_retry_backoff = crate::config::turn_retry_backoff();
-    let timeout_retry_backoff = crate::config::timeout_retry_backoff();
+    let turn_retry_backoff = &tool_ctx.limits.turn_retry_backoff;
+    let timeout_retry_backoff = &tool_ctx.limits.timeout_retry_backoff;
     while state.remaining_turns > 0 {
         if cancel.is_cancelled() {
             log::info!("agent_loop: cancelled before turn (label={})", prefix);
@@ -1144,8 +1145,8 @@ pub(crate) async fn run_agent_loop_core(
                 nested,
                 wants_events,
                 chain,
-                &turn_retry_backoff,
-                &timeout_retry_backoff,
+                turn_retry_backoff,
+                timeout_retry_backoff,
             )
             .await?;
         let out = match outcome {
@@ -1390,6 +1391,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     use crate::executor::state::memory_store::MemoryStore;
 
     crate::clients::tools::AgentLoopRuntime {
+        limits: crate::config::RunLimits::default(),
         cwd: None,
         command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
         background_commands: None,
@@ -1482,8 +1484,13 @@ mod tests {
         let model: DynModel<Completion> = rig_core::providers::anthropic::Anthropic::new("offline")
             .completion("effective-model")
             .into();
-        let conv =
-            StandardConversation::new("stale", false, Some(vec![Message::user("history")]), None);
+        let conv = StandardConversation::new(
+            "stale",
+            false,
+            Some(vec![Message::user("history")]),
+            None,
+            crate::config::RunLimits::default(),
+        );
         let mut state = LoopState::new(
             Some("system".into()),
             "pending",
@@ -1760,13 +1767,23 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_prompt_fails_hard_before_any_request() {
-        let _env = crate::test_support::EnvGuard::lock();
-        crate::config::set_test_max_prompt_bytes(16);
+        let mut ctx = test_ctx(None);
+        ctx.prepopulated_conversation =
+            Box::new(crate::conversation::standard::StandardConversation::new(
+                "",
+                false,
+                None,
+                None,
+                crate::config::RunLimits {
+                    max_prompt_bytes: 16,
+                    ..crate::config::RunLimits::default()
+                },
+            ));
         let inner = Scripted::new([vec![MockStreamEvent::text("should not run")]]);
         let model = inner.clone().erase("oversized-prompt");
         let prompt = "x".repeat(10_000);
 
-        let result = run_test_loop(model, &prompt, test_ctx(None)).await;
+        let result = run_test_loop(model, &prompt, ctx).await;
 
         match result {
             Err(ClientError::PromptTooLarge { limit, actual }) => {
@@ -2956,18 +2973,6 @@ mod tests {
         use crate::task_kind::TaskKind;
         use std::sync::{Arc, Mutex};
 
-        let _env = crate::test_support::EnvGuard::lock();
-        struct ResetThreshold(u64);
-        impl Drop for ResetThreshold {
-            fn drop(&mut self) {
-                crate::config::set_test_compaction_threshold_tokens(self.0);
-            }
-        }
-        let _reset = ResetThreshold(crate::config::compaction_threshold_tokens());
-        // Fresh children read the thread-local default rather than inheriting
-        // the parent's per-conversation threshold.
-        crate::config::set_test_compaction_threshold_tokens(0);
-
         // Fork ignores even an explicit mapping; unmapped Implement inherits.
         for (kind, mapped, expected) in [
             (TaskKind::Scout, true, "child"),
@@ -3007,9 +3012,16 @@ mod tests {
             let history = (0..11)
                 .flat_map(|_| [Message::user("seed"), Message::assistant("reply")])
                 .collect();
-            let mut conv =
-                StandardConversation::new("go", false, Some(history), Some(backend("parent")));
-            conv.set_compaction_threshold_tokens(0);
+            let mut conv = StandardConversation::new(
+                "go",
+                false,
+                Some(history),
+                Some(backend("parent")),
+                crate::config::RunLimits {
+                    compaction_threshold_tokens: 0,
+                    ..Default::default()
+                },
+            );
             // Seed positive usage too: history alone does not trigger compaction.
             conv.record_turn("seed reply", &[], &[], Some(1), None);
             conv.set_next_prompt("go");

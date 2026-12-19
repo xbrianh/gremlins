@@ -338,12 +338,23 @@ pub(crate) async fn run_agent_with_client(
         None
     };
 
+    let threshold_override = stage_env
+        .get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+        .and_then(|value| value.parse().ok());
+    let mut limits = gremlin.runtime_config.limits.clone();
+    if let Some(threshold) = threshold_override {
+        limits.compaction_threshold_tokens = threshold;
+    }
     let mut conv = crate::conversation::standard::StandardConversation::new(
         "",
         false,
         verbatim_history,
         Some(backend),
+        limits,
     );
+    if is_chat && threshold_override.is_none() {
+        conv.disable_automatic_compaction();
+    }
     if is_chat {
         if let Some(chat) = gremlin
             .definition
@@ -353,17 +364,6 @@ pub(crate) async fn run_agent_with_client(
             conv = conv.with_prompt_cache_key(chat.prompt_cache_key());
         }
     }
-    // Let the request environment override the compaction threshold
-    // so the TUI chat gremlin can pin it to u64::MAX without changing
-    // the daemon's process-wide environment (which would affect
-    // headless pipeline runs as well).
-    if let Some(t) = stage_env
-        .get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-        .and_then(|v| v.parse().ok())
-    {
-        conv.set_compaction_threshold_tokens(t);
-    }
-
     let prepopulated_conversation: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(conv);
 
@@ -679,6 +679,10 @@ pub(crate) fn done_check_env(
 }
 
 #[cfg(test)]
+#[path = "run_agent/limits_tests.rs"]
+mod limits_tests;
+
+#[cfg(test)]
 #[path = "run_agent/bail_tests.rs"]
 mod bail_tests;
 
@@ -694,6 +698,8 @@ mod agent_resume_tests;
 mod tests {
     #[path = "cache_lifetime_tests.rs"]
     mod cache_lifetime;
+    #[path = "compaction_tests.rs"]
+    mod compaction;
     #[path = "fixtures_tests.rs"]
     mod fixtures;
     use super::*;

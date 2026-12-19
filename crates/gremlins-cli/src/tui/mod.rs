@@ -108,6 +108,9 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
     };
     match op {
         "launch" => Ok(SessionRequest::Launch {
+            project_root: gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
             definition: payload["definition"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -133,14 +136,25 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
             uri: payload["artifact"].as_str().map(str::to_owned),
             json_path: payload["json_path"].as_str().map(str::to_owned),
         }),
-        "config" => Ok(SessionRequest::Config),
+        "config" => Ok(SessionRequest::Config {
+            project_root: gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
+        }),
         "stop" => Ok(SessionRequest::Stop { id: id()? }),
         "resume" => Ok(SessionRequest::Resume { id: id()? }),
         "compact" => Ok(SessionRequest::Compact),
-        "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel),
+        "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel {
+            project_root: gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
+        }),
         "model" => Ok(match payload["model"].as_str() {
             Some(model) => SessionRequest::SetModel {
                 model: model.to_owned(),
+                project_root: gremlins::config::project_root()
+                    .to_string_lossy()
+                    .into_owned(),
             },
             None => SessionRequest::Model,
         }),
@@ -1329,10 +1343,7 @@ async fn enrich_chat_request(
         Ok(Ok(context)) => context,
         _ => String::new(),
     };
-    let mut env: HashMap<String, String> = std::env::vars().collect();
-    // Interactive chat disables automatic compaction unless explicitly configured.
-    env.entry("GREMLINS_COMPACTION_THRESHOLD_TOKENS".to_string())
-        .or_insert_with(|| u64::MAX.to_string());
+    let env: HashMap<String, String> = std::env::vars().collect();
     build_chat_request(&enriched_input, &project_root, &context, &env, &skills)
 }
 
@@ -1580,6 +1591,15 @@ pub async fn run() -> Result<(), RunError> {
         unsafe { libc::close(saved_stderr) };
     }
     Ok(())
+}
+
+fn discover_current_project_skills(
+) -> Result<Vec<gremlins::skills::LoadedSkill>, gremlins::config::ConfigError> {
+    use gremlins::config::{self, Config};
+
+    let root = config::project_root();
+    let config = Config::load_for_overlay(&config::project_overlay_dir(&root))?;
+    Ok(gremlins::skills::discover(&root, &config))
 }
 
 /// Path to the persisted input history file, under `$state_root/tui/`.
@@ -2328,9 +2348,13 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         break;
                                     }
                                     CommandResult::ActivateSkill(name) => {
-                                        // Discover skills to validate the name.
-                                        let project_root = gremlins::config::project_root();
-                                        let skills = gremlins::skills::discover(&project_root);
+                                        let skills = match discover_current_project_skills() {
+                                            Ok(skills) => skills,
+                                            Err(error) => {
+                                                live_area.push_transcript_line(format!("error: {error}"));
+                                                continue;
+                                            }
+                                        };
                                         match gremlins::skills::find_skill(&skills, &name, false) {
                                             Some(_) => {
                                                 if !app.active_skills.contains(&name) {
@@ -2348,8 +2372,13 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         }
                                     }
                                     CommandResult::ListSkills => {
-                                        let project_root = gremlins::config::project_root();
-                                        let skills = gremlins::skills::discover(&project_root);
+                                        let skills = match discover_current_project_skills() {
+                                            Ok(skills) => skills,
+                                            Err(error) => {
+                                                live_area.push_transcript_line(format!("error: {error}"));
+                                                continue;
+                                            }
+                                        };
                                         let index = gremlins::skills::render_operator_index(&skills);
                                         let mut lines: Vec<String> = vec!["> /skills".to_string()];
                                         lines.extend(index.lines().map(String::from));
@@ -2820,6 +2849,10 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     }
 
     match op {
+        "config" => match resp.get("text").and_then(|v| v.as_str()) {
+            Some(text) => text.lines().map(String::from).collect(),
+            None => vec!["error: invalid config response: missing text".to_string()],
+        },
         "stop" => {
             let id = resp.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -3667,7 +3700,7 @@ mod tests {
         ));
         assert!(
             matches!(typed_socket_operation("model", &json!({"model":"test"})),
-            Ok(SessionRequest::SetModel { model }) if model == "test")
+            Ok(SessionRequest::SetModel { model, project_root }) if model == "test" && project_root == gremlins::config::project_root().to_string_lossy())
         );
         assert!(
             matches!(typed_socket_operation("stop", &json!({"id":"run"})),
@@ -3683,7 +3716,7 @@ mod tests {
         ));
         assert!(matches!(
             typed_socket_operation("model", &json!({"clear":true})),
-            Ok(SessionRequest::ClearModel)
+            Ok(SessionRequest::ClearModel { project_root }) if project_root == gremlins::config::project_root().to_string_lossy()
         ));
         assert!(
             matches!(typed_socket_operation("rm", &json!({"id":"run", "purge":true})),
@@ -3700,7 +3733,13 @@ mod tests {
         );
         assert!(matches!(
             typed_socket_operation("config", &json!({})),
-            Ok(SessionRequest::Config)
+            Ok(SessionRequest::Config { project_root }) if project_root == gremlins::config::project_root().to_string_lossy()
+        ));
+        assert!(matches!(
+            typed_socket_operation("launch", &json!({"definition":"demo", "args":[]})),
+            Ok(SessionRequest::Launch { project_root, definition, args })
+                if project_root == gremlins::config::project_root().to_string_lossy()
+                    && definition == "demo" && args.is_empty()
         ));
         assert!(typed_socket_operation("launch", &json!({"id":"run"})).is_err());
         assert!(typed_socket_operation("stop", &json!({})).is_err());
@@ -3834,6 +3873,15 @@ mod tests {
     }
 
     #[test]
+    fn format_config_response_splits_text_lines() {
+        let resp = serde_json::json!({"text": "project: /repo\n  model: cmd/echo\n"});
+        assert_eq!(
+            format_socket_response("config", &resp),
+            vec!["project: /repo", "  model: cmd/echo"]
+        );
+    }
+
+    #[test]
     fn format_model_response_shows_resolved_model_and_source() {
         let resp = serde_json::json!({
             "type": "ok",
@@ -3895,11 +3943,7 @@ mod tests {
             .unwrap()
             .contains("Rust (Cargo)"));
         let env = request["env"].as_object().unwrap();
-        assert_eq!(
-            env["GREMLINS_COMPACTION_THRESHOLD_TOKENS"],
-            std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-                .unwrap_or_else(|_| u64::MAX.to_string())
-        );
+        assert_eq!(env["PATH"], std::env::var("PATH").unwrap());
         assert!(request.get("turn").is_none());
     }
 

@@ -33,7 +33,12 @@ impl Project {
 
     fn parse(&self, path: &Path) -> Value {
         let expanded = super::parse(path, &self.overlay).unwrap();
-        crate::definition::r#static::StaticDefinition::from_source_file(path, None, None).unwrap();
+        crate::definition::r#static::StaticDefinition::from_source_file(
+            path,
+            None,
+            &crate::config::Config::default(),
+        )
+        .unwrap();
         expanded
     }
 }
@@ -323,9 +328,13 @@ fn recipe_build_error_has_final_path_and_call_site() {
     let path = project.pipeline(
         "# @parallel reviews\n## @use review\nRead {plan}.\n## @use review\nReview the change.\n",
     );
-    let error = crate::definition::r#static::StaticDefinition::from_source_file(&path, None, None)
-        .unwrap_err()
-        .to_string();
+    let error = crate::definition::r#static::StaticDefinition::from_source_file(
+        &path,
+        None,
+        &crate::config::Config::default(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains(&format!("{}:3: reviews.agent-2:", recipe.display())),
         "{error}"
@@ -347,9 +356,13 @@ fn recipe_build_error_has_final_path_and_call_site() {
 fn nested_consumer_error_has_marker_and_path() {
     let project = Project::new();
     let path = project.pipeline("# @sequence implement\n## @agent attempt\n```config\ninputs.plan: content(\"artifact://missing.md\")\n```\nRead {plan}.\n");
-    let error = crate::definition::r#static::StaticDefinition::from_source_file(&path, None, None)
-        .unwrap_err()
-        .to_string();
+    let error = crate::definition::r#static::StaticDefinition::from_source_file(
+        &path,
+        None,
+        &crate::config::Config::default(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains(&format!(
             "{}:6: implement.attempt: artifact",

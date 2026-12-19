@@ -292,9 +292,10 @@ pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>
 
     let _guard = registry.acquire_id_lock(id).await;
 
-    if let Err(e) = config::init_global() {
-        return error_response(&format!("config init: {e}"));
-    }
+    match config::init_global() {
+        Ok(_) => {}
+        Err(e) => return error_response(&format!("config init: {e}")),
+    };
 
     let gremlin = match Gremlin::from(id) {
         Ok(g) => g,
@@ -318,14 +319,16 @@ pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>
         }
     };
 
-    let default_model = config::global_config()
-        .ok()
-        .and_then(|c| c.default_model().map(String::from));
+    let cfg =
+        match config::Config::load_for_overlay(&StaticDefinition::overlay_for(&definition_path)) {
+            Ok(cfg) => cfg,
+            Err(error) => return error_response(&error.to_string()),
+        };
 
     let definition = match StaticDefinition::from_source_file(
         &definition_path,
         gremlin.model_override.as_deref(),
-        default_model.as_deref(),
+        &cfg,
     ) {
         Ok(d) => d,
         Err(e) => {

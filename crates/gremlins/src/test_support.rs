@@ -1,10 +1,10 @@
 //! Test-only scaffolding for the state gremlins keeps per process.
 //!
-//! The path resolvers read `GREMLINS_SANDBOX_ROOT`, `GREMLINS_PROJECT_ROOT`
-//! and `GREMLINS_OVERLAY_DIR` straight from the environment, and cache the
-//! parsed `settings.yaml` in a process-global, so a test that changes either one
-//! is racing every other test that resolves a path. One lock, taken by every
-//! module that touches that state, turns the race into an ordering.
+//! The path resolvers read `GREMLINS_SANDBOX_ROOT` and `GREMLINS_PROJECT_ROOT`
+//! straight from the environment, and cache parsed `settings.yaml` in a
+//! process-global. A test that changes either state races every other test that
+//! resolves a path. One lock, taken by every module that touches that state,
+//! turns the race into an ordering.
 //!
 //! [`EnvGuard`] owns that lock together with an undo log of the variables its
 //! holder touched, so the environment is put back when the guard drops rather
@@ -37,7 +37,6 @@ pub(crate) fn assert_contains(actual: impl std::fmt::Display, expected: &str) {
 const OVERRIDES: &[&str] = &[
     "GREMLINS_SANDBOX_ROOT",
     "GREMLINS_PROJECT_ROOT",
-    "GREMLINS_OVERLAY_DIR",
     "GREMLINS_AZURE_OPENAI_ENDPOINT",
     "GREMLINS_AZURE_OPENAI_API_VERSION",
     "GREMLINS_AZURE_OPENAI_TOKEN",

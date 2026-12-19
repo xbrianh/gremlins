@@ -120,9 +120,10 @@ async fn handle_launch_inner(
         Err(e) => return error_response(&e),
     };
 
-    if let Err(e) = config::init_global() {
-        return error_response(&format!("config init: {e}"));
-    }
+    match config::init_global() {
+        Ok(_) => {}
+        Err(e) => return error_response(&format!("config init: {e}")),
+    };
 
     let project_root = request
         .get("project_root")
@@ -136,21 +137,21 @@ async fn handle_launch_inner(
             Err(e) => return error_response(&format!("definition not found: {e}")),
         };
 
-    let default_model = config::global_config()
-        .ok()
-        .and_then(|c| c.default_model().map(String::from));
+    let cfg =
+        match config::Config::load_for_overlay(&StaticDefinition::overlay_for(&definition_path)) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(e) => return error_response(&e.to_string()),
+        };
+
     let model_override = request
         .get("model")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let gremlin_def = match StaticDefinition::from_source_file(
-        &definition_path,
-        model_override,
-        default_model.as_deref(),
-    ) {
-        Ok(d) => d,
-        Err(e) => return error_response(&format!("invalid definition: {e}")),
-    };
+    let gremlin_def =
+        match StaticDefinition::from_source_file(&definition_path, model_override, &cfg) {
+            Ok(d) => d,
+            Err(e) => return error_response(&format!("invalid definition: {e}")),
+        };
 
     let resolved_stage_inputs = match &gremlin_def.bootstrap.source {
         Some(source) => resolve_filepath_source_values(source, &stage_inputs, &project_root),
@@ -178,6 +179,7 @@ async fn handle_launch_inner(
             ephemeral,
             extra_sandbox_roots: Vec::new(),
         },
+        cfg,
     ) {
         Ok(g) => g,
         Err(e) => return error_response(&format!("failed to create gremlin: {e}")),
@@ -536,9 +538,9 @@ fn prepare_resume_model(
     gremlin: &Gremlin,
     snapshot: &serde_json::Map<String, Value>,
     spec: &str,
+    cfg: &config::Config,
 ) -> Result<(String, Vec<u8>), String> {
-    let cfg = config::Config::load().map_err(|e| format!("config init: {e}"))?;
-    let concrete = config::resolve_model_reference(spec, &cfg)?
+    let concrete = config::resolve_model_reference(spec, cfg)?
         .trim()
         .to_owned();
     crate::clients::client::Client::parse(&concrete)?;
@@ -563,7 +565,7 @@ fn prepare_resume_model(
             .ok_or("unknown model profile")?;
         if let Some(mappings) = &profile.model_by_stage {
             for (stage, model) in mappings {
-                let model = config::resolve_model_reference(model, &cfg)?
+                let model = config::resolve_model_reference(model, cfg)?
                     .trim()
                     .to_owned();
                 crate::clients::client::Client::parse(&model)?;
@@ -583,7 +585,7 @@ fn prepare_resume_model(
                 models
                     .iter()
                     .map(|(task, model)| {
-                        let model = config::resolve_model_reference(model, &cfg)?
+                        let model = config::resolve_model_reference(model, cfg)?
                             .trim()
                             .to_owned();
                         crate::clients::client::Client::parse(&model)?;
@@ -617,6 +619,11 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         return error_response(&format!("gremlin {id} is already running"));
     }
 
+    match config::init_global() {
+        Ok(_) => {}
+        Err(error) => return error_response(&format!("failed to load config: {error}")),
+    };
+
     let mut gremlin = match Gremlin::from(id) {
         Ok(g) => g,
         Err(e) => return error_response(&format!("gremlin {id}: {e}")),
@@ -628,6 +635,20 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         ));
     }
 
+    let definition_path = match gremlin.definition_path.as_ref() {
+        Some(path) => path,
+        None => {
+            return error_response(&format!(
+                "gremlin {id}: no definition path recorded in state"
+            ))
+        }
+    };
+    let cfg =
+        match config::Config::load_for_overlay(&StaticDefinition::overlay_for(definition_path)) {
+            Ok(cfg) => Arc::new(cfg),
+            Err(error) => return error_response(&error.to_string()),
+        };
+
     match gremlin.state.store_ref().recover_resume() {
         Ok(true) => {
             gremlin = match Gremlin::from(id) {
@@ -638,6 +659,7 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         Ok(false) => {}
         Err(e) => return error_response(&format!("gremlin {id}: failed to recover resume: {e}")),
     }
+    gremlin.install_config(Arc::clone(&cfg));
 
     let expected_state = gremlin.state.state_tree();
     let status = snapshot_str(&expected_state, "status");
@@ -669,7 +691,7 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         let Some(spec) = spec.as_str() else {
             return error_response("model must be a string");
         };
-        match prepare_resume_model(&gremlin, &expected_state, spec) {
+        match prepare_resume_model(&gremlin, &expected_state, spec, &cfg) {
             Ok(prepared) => Some(prepared),
             Err(e) => return error_response(&format!("gremlin {id}: {e}")),
         }

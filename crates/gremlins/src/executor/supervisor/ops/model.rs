@@ -12,13 +12,20 @@ use super::super::{error_response, ok_response};
 
 /// Show, set, or clear the TUI chat model override.
 pub(crate) async fn handle_model(request: &Value) -> Value {
-    if let Err(e) = config::init_global() {
-        return error_response(&format!("config init: {e}"));
-    }
+    match config::init_global() {
+        Ok(_) => {}
+        Err(e) => return error_response(&format!("config init: {e}")),
+    };
 
-    let cfg = match config::global_config() {
+    let project_root = request
+        .get("project_root")
+        .and_then(Value::as_str)
+        .filter(|root| !root.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(config::project_root);
+    let cfg = match config::Config::load_for_overlay(&config::project_overlay_dir(&project_root)) {
         Ok(cfg) => cfg,
-        Err(e) => return error_response(&format!("config error: {e}")),
+        Err(error) => return error_response(&error.to_string()),
     };
 
     let clear = request
@@ -27,7 +34,7 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
         .unwrap_or(false);
 
     if clear {
-        if let Err(e) = config::clear_tui_model_override() {
+        if let Err(e) = config::clear_tui_model_override(&project_root) {
             return error_response(&e);
         }
     } else if let Some(spec) = request.get("model").and_then(|v| v.as_str()) {
@@ -44,12 +51,12 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
         if let Err(e) = LlmClient::parse(&resolved) {
             return error_response(&format!("invalid model spec {resolved:?}: {e}"));
         }
-        if let Err(e) = config::write_tui_model_override(spec) {
+        if let Err(e) = config::write_tui_model_override(&project_root, spec) {
             return error_response(&e);
         }
     }
 
-    match config::resolve_tui_chat_model(&cfg) {
+    match config::resolve_tui_chat_model(&cfg, &project_root) {
         Ok(Some((source, spec, task_models, profile))) => ok_response(serde_json::json!({
             "model": spec,
             "source": source.as_str(),
@@ -120,7 +127,12 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
             return error_response(&format!("failed to build backend for compaction: {e}"));
         }
     };
-    let mut conv = reconstruct_compaction_conversation(verbatim_history, request_context, backend);
+    let mut conv = reconstruct_compaction_conversation(
+        verbatim_history,
+        request_context,
+        backend,
+        gremlin.runtime_config.limits.clone(),
+    );
     let system_prompt = manual_compaction_system(conv.request_context());
 
     let corr_id = match register_compaction_route(&mut gremlin, client.provider() != "cmd") {
@@ -194,12 +206,14 @@ fn reconstruct_compaction_conversation(
     history: Vec<rig_core::completion::Message>,
     context: Option<crate::clients::compaction::ResolvedRequestContext>,
     backend: std::sync::Arc<dyn crate::clients::backend::Backend>,
+    limits: config::RunLimits,
 ) -> crate::conversation::standard::StandardConversation {
     let mut conversation = crate::conversation::standard::StandardConversation::new(
         "",
         false,
         Some(history),
         Some(backend),
+        limits,
     );
     if let Some(context) = context {
         conversation.set_request_context(context);
@@ -301,9 +315,13 @@ mod tests {
         // Exercise the same deserialization boundary used by persisted history.
         let restored = serde_json::from_value(expected.clone()).unwrap();
         let history = history();
-        let mut conv =
-            reconstruct_compaction_conversation(history.clone(), Some(restored), backend.clone());
-        conv.set_local_summarizer(|_, _, _, _, _| panic!("server context must be reused"));
+        let mut conv = reconstruct_compaction_conversation(
+            history.clone(),
+            Some(restored),
+            backend.clone(),
+            Default::default(),
+        );
+        conv.set_local_summarizer(|_, _, _, _, _, _| panic!("server context must be reused"));
         let report = conv
             .compact(None, None, &CorrId::new().with_run("chat-test"))
             .await
@@ -328,9 +346,13 @@ mod tests {
             retained.provider = "openai".into();
             retained.system = system.clone();
             let expected = serde_json::to_value(&retained).unwrap();
-            let mut conv =
-                reconstruct_compaction_conversation(history(), Some(retained), backend.clone());
-            conv.set_local_summarizer(|_, messages, _, system, _| {
+            let mut conv = reconstruct_compaction_conversation(
+                history(),
+                Some(retained),
+                backend.clone(),
+                Default::default(),
+            );
+            conv.set_local_summarizer(|_, messages, _, system, _, _| {
                 assert!(!messages.is_empty());
                 assert!(system.is_none() || system == Some("retained system"));
                 Box::pin(async { Some((Message::assistant("local manual summary"), None, None)) })
@@ -357,8 +379,13 @@ mod tests {
     #[tokio::test]
     async fn manual_reconstruction_without_context_skips_server_and_falls_back_locally() {
         let backend = Arc::new(ManualBackend::default());
-        let mut conv = reconstruct_compaction_conversation(history(), None, backend.clone());
-        conv.set_local_summarizer(|_, messages, _, system, _| {
+        let mut conv = reconstruct_compaction_conversation(
+            history(),
+            None,
+            backend.clone(),
+            Default::default(),
+        );
+        conv.set_local_summarizer(|_, messages, _, system, _, _| {
             assert_eq!(
                 system,
                 Some(crate::executor::supervisor::chat_system_prompt::chat_system_prompt())

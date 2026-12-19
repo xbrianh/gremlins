@@ -1074,6 +1074,7 @@ mod lifecycle_event_tests {
                 "helpful",
                 root.path(),
                 &HashMap::new(),
+                std::sync::Arc::new(crate::config::Config::default()),
             )
             .unwrap();
             let id = gremlin.id.to_string();
@@ -1142,6 +1143,7 @@ mod accounting_barrier_tests {
             "helpful",
             root.path(),
             &HashMap::new(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let (shutdown, _) = watch::channel(false);
@@ -1191,6 +1193,7 @@ mod accounting_barrier_tests {
             "helpful",
             sandbox.path(),
             &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let id = gremlin.id.to_string();
@@ -1285,6 +1288,7 @@ mod accounting_barrier_tests {
             "helpful",
             root.path(),
             &HashMap::new(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let (shutdown, _) = watch::channel(false);

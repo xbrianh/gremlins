@@ -327,3 +327,42 @@ async fn immediate_ephemeral_success() {
     let mut waiter = Waiter::launch(root.path(), &def, false, true).await;
     waiter.finish(0).await;
 }
+
+#[tokio::test]
+async fn project_daemon_settings_fail_before_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    repo(&root);
+    let overlay = root.join(".gremlins");
+    fs::create_dir(&overlay).unwrap();
+    fs::write(
+        overlay.join("demo.gremlin.md"),
+        "---\ndefault-model: cmd/true\n---\n# work\n```sh\ntrue\n```\n",
+    )
+    .unwrap();
+    let settings = overlay.join("settings.yaml");
+    fs::write(&settings, "paths: null\n").unwrap();
+
+    let out = output(
+        cli(&root)
+            .env("GREMLINS_PROJECT_ROOT", &root)
+            .args(["launch", "--wait", "demo"]),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let expected = format!(
+        "{}: `paths` configures the daemon and can't be set per project. Set it in {}.",
+        settings.display(),
+        root.join("config/settings.yaml").display()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&expected),
+        "{out:?}"
+    );
+    let state = root.join("state");
+    assert!(
+        !state.exists() || fs::read_dir(state).unwrap().next().is_none(),
+        "failed preparation created a run"
+    );
+    assert!(!root.join("executor.sock").exists());
+}

@@ -251,7 +251,9 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
         .to_string(),
     )
     .unwrap();
-    let definition = StaticDefinition::from_source_file(&source, None, None).unwrap();
+    let definition =
+        StaticDefinition::from_source_file(&source, None, &crate::config::Config::default())
+            .unwrap();
     let gremlin = Gremlin::init(
         "sleep",
         &source,
@@ -259,6 +261,7 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
         &Default::default(),
         None,
         &GremlinConfig::default(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let id = gremlin.id.to_string();
@@ -395,6 +398,7 @@ async fn chat_finish_closes_log_and_removes_exact_policy() {
         "helpful",
         &sandbox.join("project"),
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let mut fields = serde_json::Map::new();

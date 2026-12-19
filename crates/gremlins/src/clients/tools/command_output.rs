@@ -7,8 +7,7 @@ fn truncate_to_bytes(text: &str, cap: usize) -> String {
     truncate_bytes(text, cap.min(text.len()))
 }
 
-pub(super) fn cap_plain(text: String) -> String {
-    let cap = crate::config::max_tool_output_bytes();
+pub(super) fn cap_plain(text: String, cap: u64) -> String {
     if cap == 0 || text.len() as u64 <= cap {
         text
     } else {
@@ -23,12 +22,14 @@ pub(super) fn stored_result(
     stream_id: &str,
     prefix: &str,
     end: Option<u64>,
+    cap: u64,
 ) -> String {
-    match render_stored(streams, stream_id, prefix, end) {
-        Ok(text) => cap_plain(text),
-        Err(e) => cap_plain(format!(
-            "{prefix}[output incomplete: {e}; bash://{stream_id}]"
-        )),
+    match render_stored(streams, stream_id, prefix, end, cap) {
+        Ok(text) => cap_plain(text, cap),
+        Err(e) => cap_plain(
+            format!("{prefix}[output incomplete: {e}; bash://{stream_id}]"),
+            cap,
+        ),
     }
 }
 
@@ -37,12 +38,12 @@ fn render_stored(
     stream_id: &str,
     prefix: &str,
     end: Option<u64>,
+    configured: u64,
 ) -> Result<String, crate::executor::state::contracts::StateError> {
     let len = match end {
         Some(end) => end,
         None => streams.read(stream_id, 0..0)?.len,
     };
-    let configured = crate::config::max_tool_output_bytes();
     let cap = if configured == 0 {
         usize::MAX
     } else {
@@ -100,17 +101,14 @@ fn render_excerpt(
 mod tests {
     use super::*;
     use crate::executor::state::memory_store::MemoryStore;
-    use crate::test_support::EnvGuard;
     use std::sync::Arc;
 
     #[tokio::test]
     async fn stored_metadata_honors_five_byte_budget() {
-        let mut env = EnvGuard::lock();
-        env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
         let streams = CommandStreams::new(Arc::new(MemoryStore::default()));
         let (id, _writer) = streams.open().await.unwrap();
         for (prefix, end) in [("[timeout]\n", 0), ("", 100)] {
-            let text = stored_result(&streams, &id, prefix, Some(end));
+            let text = stored_result(&streams, &id, prefix, Some(end), 5);
             assert!(text.len() <= 5, "{text:?}");
         }
     }

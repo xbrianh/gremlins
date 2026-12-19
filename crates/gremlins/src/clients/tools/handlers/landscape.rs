@@ -57,14 +57,21 @@ impl ToolHandler for LandscapeTool {
         let cwd = ctx.cwd.clone();
         let roots = ctx.sandbox.roots().map(|r| r.to_vec());
         let args_json = args_json.to_string();
-        let out =
-            blocking_string(move || landscape_sync(cwd.as_deref(), roots.as_deref(), &args_json))
-                .await;
+        let token_budget = ctx.limits.max_landscape_tool_tokens;
+        let out = blocking_string(move || {
+            landscape_sync(cwd.as_deref(), roots.as_deref(), &args_json, token_budget)
+        })
+        .await;
         ToolOutcome::text(out)
     }
 }
 
-fn landscape_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> String {
+fn landscape_sync(
+    cwd: Option<&Path>,
+    roots: Option<&[PathBuf]>,
+    args_json: &str,
+    default_token_budget: Option<u64>,
+) -> String {
     let args = match parse_args(args_json) {
         Ok(v) => v,
         Err(e) => return e,
@@ -89,7 +96,7 @@ fn landscape_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str
     };
 
     let token_budget: Option<usize> = match args.get("token_budget").filter(|v| !v.is_null()) {
-        None => crate::config::max_landscape_tool_tokens().map(|n| n as usize),
+        None => default_token_budget.map(|n| n as usize),
         Some(v) => match v.as_u64() {
             Some(n) => Some(n as usize),
             None => return "Error: 'token_budget' must be a non-negative integer".into(),
@@ -156,30 +163,19 @@ fn landscape_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str
 mod tests {
     use super::*;
 
-    /// No config and no explicit `token_budget` → unlimited (no cap error).
+    /// No default and no explicit `token_budget` → unlimited (no cap error).
     #[test]
     fn token_budget_no_config_no_explicit_is_unlimited() {
-        let _sandbox = crate::test_support::Sandbox::new();
-        crate::config::clear_global();
-        crate::config::init_global().unwrap();
-
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#);
+        let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, None);
         assert!(!result.contains("Error: budget exceeded"), "{result}");
         assert!(!result.is_empty());
-        crate::config::clear_global();
     }
 
-    /// Caller supplies `token_budget` → it overrides the config default.
+    /// Caller supplies `token_budget` → it overrides the default.
     #[test]
     fn token_budget_explicit_overrides() {
-        let _sandbox = crate::test_support::Sandbox::with_config(Some(
-            r#"{"landscape": {"max-tool-tokens": 0}}"#,
-        ));
-        crate::config::clear_global();
-        crate::config::init_global().unwrap();
-
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("a.rs"),
@@ -190,46 +186,33 @@ mod tests {
             Some(dir.path()),
             None,
             r#"{"file_path":".","token_budget":999999}"#,
+            Some(0),
         );
         assert!(!result.contains("Error: budget exceeded"), "{result}");
         assert!(!result.is_empty());
-        crate::config::clear_global();
     }
 
     /// Token budget of zero returns `Error: budget exceeded`.
     #[test]
     fn token_budget_zero_exceeds() {
-        let _sandbox = crate::test_support::Sandbox::new();
-        crate::config::clear_global();
-        crate::config::init_global().unwrap();
-
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result = landscape_sync(
             Some(dir.path()),
             None,
             r#"{"file_path":".","token_budget":0}"#,
+            None,
         );
         assert!(result.contains("Error: budget exceeded"), "{result}");
-        crate::config::clear_global();
     }
 
-    /// With no explicit `token_budget`, the configured default
-    /// (`landscape.max-tool-tokens`) applies. A zero default caps everything,
-    /// proving the fallback is consulted.
+    /// With no explicit `token_budget`, the supplied default applies.
+    /// A zero default caps everything, proving the fallback is consulted.
     #[test]
     fn token_budget_falls_back_to_config_default() {
-        let _sandbox = crate::test_support::Sandbox::with_config(Some(
-            r#"{"landscape": {"max-tool-tokens": 0}}"#,
-        ));
-        crate::config::clear_global();
-        crate::config::init_global().unwrap();
-
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#);
+        let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0));
         assert!(result.contains("Error: budget exceeded"), "{result}");
-
-        crate::config::clear_global();
     }
 }

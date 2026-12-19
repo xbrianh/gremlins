@@ -187,6 +187,8 @@ impl PromptCacheKey {
 /// assembles the transcript.
 #[async_trait]
 pub(crate) trait Conversation: Send + Sync {
+    fn limits(&self) -> &crate::config::RunLimits;
+
     /// Clone this conversation into a new heap allocation.
     fn clone_box(&self) -> Box<dyn Conversation>;
 
@@ -440,6 +442,7 @@ impl std::fmt::Debug for dyn Conversation {
 /// "no consecutive user messages" guard tests exercise the shipped semantics.
 #[cfg(test)]
 pub(crate) struct ConversationStub {
+    limits: crate::config::RunLimits,
     history: Vec<rig_core::completion::Message>,
     next_prompt: PendingPrompt,
     preserve_reasoning: bool,
@@ -451,6 +454,7 @@ pub(crate) struct ConversationStub {
 impl ConversationStub {
     pub(crate) fn new(prompt: &str) -> Self {
         Self {
+            limits: crate::config::RunLimits::default(),
             history: Vec::new(),
             next_prompt: PendingPrompt::new(Message::user(prompt)),
             preserve_reasoning: false,
@@ -462,6 +466,7 @@ impl ConversationStub {
     #[allow(dead_code)]
     pub(crate) fn with_history(prompt: &str, history: Vec<rig_core::completion::Message>) -> Self {
         Self {
+            limits: crate::config::RunLimits::default(),
             history,
             next_prompt: PendingPrompt::new(Message::user(prompt)),
             preserve_reasoning: false,
@@ -470,8 +475,14 @@ impl ConversationStub {
         }
     }
 
+    pub(crate) fn with_limits(mut self, limits: crate::config::RunLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     fn box_self(&self) -> Box<dyn Conversation> {
         Box::new(Self {
+            limits: self.limits.clone(),
             history: self.history.clone(),
             next_prompt: self.next_prompt.clone(),
             preserve_reasoning: self.preserve_reasoning,
@@ -484,6 +495,10 @@ impl ConversationStub {
 #[cfg(test)]
 #[async_trait]
 impl Conversation for ConversationStub {
+    fn limits(&self) -> &crate::config::RunLimits {
+        &self.limits
+    }
+
     fn clone_box(&self) -> Box<dyn Conversation> {
         self.box_self()
     }
@@ -529,7 +544,7 @@ impl Conversation for ConversationStub {
         system_prompt: Option<String>,
     ) -> Result<TurnScript, TurnScriptError> {
         let next_user_prompt = self.next_prompt.for_request();
-        let limit = crate::config::max_prompt_bytes();
+        let limit = self.limits.max_prompt_bytes;
         let sys_bytes = system_prompt.as_ref().map(|s| s.len() as u64).unwrap_or(0);
         let actual: u64 = sys_bytes
             + self
@@ -615,6 +630,7 @@ impl Conversation for ConversationStub {
             history.pop();
         }
         Box::new(Self {
+            limits: self.limits.clone(),
             history,
             next_prompt: PendingPrompt::default(),
             preserve_reasoning: self.preserve_reasoning,
@@ -624,7 +640,7 @@ impl Conversation for ConversationStub {
     }
 
     fn spawn_child(&self, prompt: &str) -> Box<dyn Conversation> {
-        Box::new(Self::new(prompt))
+        Box::new(Self::new(prompt).with_limits(self.limits.clone()))
     }
 
     fn set_next_prompt(&mut self, prompt: &str) {
@@ -715,12 +731,17 @@ mod transcript_tests {
         let history = vec![Message::user("previous")];
         let conversations: Vec<Box<dyn Conversation>> = vec![
             Box::new(ConversationStub::with_history("stale", history.clone())),
-            Box::new(NakedConversation::with_history("stale", history.clone())),
+            Box::new(NakedConversation::with_history(
+                "stale",
+                history.clone(),
+                crate::config::RunLimits::default(),
+            )),
             Box::new(StandardConversation::new(
                 "stale",
                 false,
                 Some(history.clone()),
                 None,
+                crate::config::RunLimits::default(),
             )),
         ];
         for mut conv in conversations {

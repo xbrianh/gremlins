@@ -135,6 +135,7 @@ pub(crate) async fn score_directory_maintainability(
     maint_config: &MaintainabilityConfig,
     config_hash: &str,
     scoring_sem: Arc<Semaphore>,
+    settings: Arc<gremlins::config::Config>,
 ) -> Result<(HashMap<String, DirMaintResult>, HashSet<String>), String> {
     if scoring_dirs.is_empty() {
         return Ok((HashMap::new(), HashSet::new()));
@@ -211,6 +212,7 @@ pub(crate) async fn score_directory_maintainability(
             let maint_config = maint_config.clone();
             let dir_clone = dir.clone();
             let sem = Arc::clone(&scoring_sem);
+            let settings = Arc::clone(&settings);
             let cache_key = cache_key.clone();
             let maint_cache_path = maint_cache_path.clone();
             let cache_mutex = Arc::clone(&cache_mutex);
@@ -231,6 +233,7 @@ pub(crate) async fn score_directory_maintainability(
                         verbose,
                         &maint_config,
                         &dir_clone,
+                        Arc::clone(&settings),
                     )
                     .await
                     {
@@ -536,6 +539,7 @@ fn build_multi_dim_prompt(
 /// gremlin Agent stage.  Returns a HashMap<String, u8> of dimension scores.
 /// `dir` is used as the agent's working directory so it can access
 /// source files via its tools.
+#[allow(clippy::too_many_arguments)]
 async fn run_maint_agent(
     dir_name: &str,
     prompt: &str,
@@ -543,6 +547,7 @@ async fn run_maint_agent(
     verbose: bool,
     maint_config: &MaintainabilityConfig,
     dir: &Path,
+    settings: Arc<gremlins::config::Config>,
 ) -> Result<HashMap<String, u8>, CompAgentError> {
     if maint_config.dimensions.is_empty() {
         return Err(CompAgentError::Fatal(
@@ -580,6 +585,7 @@ async fn run_maint_agent(
         &HashMap::new(),
         Some(model_spec),
         &config,
+        settings,
     )
     .map_err(|e| CompAgentError::Fatal(format!("gremlin init: {e}")))?;
 

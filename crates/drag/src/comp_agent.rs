@@ -35,18 +35,17 @@ pub(crate) struct CompEstimate {
 /// Resolve the model to use for comprehensibility scoring.
 /// If `--model` was given, resolve it through profiles.
 /// Otherwise, use the gremlins default model.
-pub(crate) fn resolve_comprehensibility_model(model_opt: Option<&str>) -> Result<String, String> {
-    gremlins::config::init_global().map_err(|e| e.to_string())?;
+pub(crate) fn resolve_comprehensibility_model(
+    model_opt: Option<&str>,
+    settings: &gremlins::config::Config,
+) -> Result<String, String> {
     let spec = match model_opt {
         Some(spec) => spec.to_string(),
-        None => {
-            let config = gremlins::config::global_config().map_err(|e| e.to_string())?;
-            config.default_model().map(String::from).ok_or_else(|| {
-                "no default model configured — set one in settings.yaml or pass --model".to_string()
-            })?
-        }
+        None => settings.default_model().map(String::from).ok_or_else(|| {
+            "no default model configured — set one in settings.yaml or pass --model".to_string()
+        })?,
     };
-    gremlins::config::resolve_model_with_global(&spec)
+    gremlins::config::resolve_model_reference(&spec, settings)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -61,6 +60,7 @@ pub(crate) async fn score_comprehensibility(
     comprehensibility_config: &ComprehensibilityConfig,
     config_hash: &str,
     scoring_sem: Arc<Semaphore>,
+    settings: Arc<gremlins::config::Config>,
 ) -> Result<(), String> {
     // Validate dimensions before spawning any LLM tasks.
     if comprehensibility_config.dimensions.is_empty() {
@@ -160,6 +160,7 @@ pub(crate) async fn score_comprehensibility(
             let model_spec = model_spec.to_string();
             let comp_config = comprehensibility_config.clone();
             let sem = Arc::clone(&scoring_sem);
+            let settings = Arc::clone(&settings);
             let cache_path = cache_state.clone();
             let cache_key = cache_key.clone();
 
@@ -181,6 +182,7 @@ pub(crate) async fn score_comprehensibility(
                         &model_spec,
                         verbose,
                         &comp_config,
+                        Arc::clone(&settings),
                     )
                     .await
                     {
@@ -328,6 +330,7 @@ pub(crate) async fn score_comprehensibility(
 /// and nudges the model when it produces text but doesn't write the expected
 /// artifact.  On a completely empty response the loop breaks, the missing
 /// artifact causes a bail, and our outer retry loop re-runs the whole gremlin.
+#[allow(clippy::too_many_arguments)]
 async fn run_comp_agent(
     module: &str,
     source: &str,
@@ -335,6 +338,7 @@ async fn run_comp_agent(
     model_spec: &str,
     verbose: bool,
     comprehensibility_config: &ComprehensibilityConfig,
+    settings: Arc<gremlins::config::Config>,
 ) -> Result<ComprehensibilityScores, CompAgentError> {
     // Validate we have dimensions to score — an empty config would produce
     // NaN scores and nonsensical prompts.
@@ -419,6 +423,7 @@ async fn run_comp_agent(
         &HashMap::new(),
         Some(model_spec),
         &config,
+        settings,
     )
     .map_err(|e| CompAgentError::Fatal(format!("gremlin init: {e}")))?;
 

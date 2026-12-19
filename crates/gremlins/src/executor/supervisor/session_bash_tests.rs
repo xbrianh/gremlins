@@ -70,7 +70,7 @@ async fn session_background_lifecycle() {
             "helpful",
             sandbox.path(),
             &Default::default(),
-        )
+         std::sync::Arc::new(crate::config::Config::default()))
         .unwrap();
         let commands = gremlin.background_commands.clone().unwrap();
         let streams = CommandStreams::new(gremlin.state.store_handle());
@@ -85,6 +85,7 @@ async fn session_background_lifecycle() {
         // During a turn the driver owns the gremlin, outside the parked map.
         let gremlin = session.take_gremlin(&id).await.unwrap();
         let runtime = AgentLoopRuntime {
+            limits: Default::default(),
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
             cwd: Some(sandbox.path().to_path_buf()),
             command_streams: Some(streams),

@@ -1536,7 +1536,7 @@ fn read_land_definition_bytes(
 }
 
 async fn land(id: &str) -> Result<(), String> {
-    config::init_global().map_err(|e| e.to_string())?;
+    let settings = config::init_global().map_err(|e| e.to_string())?;
 
     validate_gremlin_id(id).map_err(|_| {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
@@ -1546,11 +1546,7 @@ async fn land(id: &str) -> Result<(), String> {
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
     let view = gremlin.status_view();
 
-    let default_model = config::global_config()
-        .ok()
-        .and_then(|c| c.default_model().map(String::from));
-
-    let definition = read_land_definition(&gremlin, default_model.as_deref())?;
+    let definition = read_land_definition(&gremlin, settings.default_model())?;
 
     let exec = match definition.land() {
         Some(ExecutorStage::Exec { stage, .. }) => stage,
@@ -1732,17 +1728,15 @@ async fn prepare_launch(
     let definition_path = discovery::resolve_definition_path(definition, project_root.clone())
         .map_err(|e| InvalidInvocation(format!("definition not found: {e}")))?;
 
+    let settings =
+        config::Config::load_for_overlay(&StaticDefinition::overlay_for(&definition_path))
+            .map_err(|e| Operational(e.to_string()))?;
+
     // Load the definition just enough to validate --key args against
     // bootstrap.source.
-    let default_model = config::global_config()
-        .ok()
-        .and_then(|c| c.default_model().map(String::from));
-    let gremlin_def = StaticDefinition::from_source_file(
-        &definition_path,
-        model_override.as_deref(),
-        default_model.as_deref(),
-    )
-    .map_err(|e| InvalidInvocation(format!("invalid definition: {e}")))?;
+    let gremlin_def =
+        StaticDefinition::from_source_file(&definition_path, model_override.as_deref(), &settings)
+            .map_err(|e| InvalidInvocation(format!("invalid definition: {e}")))?;
 
     // Resolve `filepath`-typed bootstrap sources to absolute paths so the
     // daemon can bind them regardless of its own working directory. The
@@ -2692,6 +2686,7 @@ mod tests {
                     ephemeral: true,
                     ..Default::default()
                 },
+                std::sync::Arc::new(gremlins::config::Config::default()),
             )
             .unwrap()
         }

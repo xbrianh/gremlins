@@ -123,6 +123,7 @@ pub(crate) enum SessionRequest {
     Model,
     SetModel {
         model: String,
+        project_root: String,
     },
     CancelChat {
         turn: Option<String>,
@@ -139,7 +140,9 @@ pub(crate) enum SessionRequest {
         id: Option<String>,
     },
     Compact,
-    ClearModel,
+    ClearModel {
+        project_root: String,
+    },
     Remove {
         id: String,
         purge: bool,
@@ -149,8 +152,11 @@ pub(crate) enum SessionRequest {
         uri: Option<String>,
         json_path: Option<String>,
     },
-    Config,
+    Config {
+        project_root: String,
+    },
     Launch {
+        project_root: String,
         definition: String,
         args: Vec<String>,
     },
@@ -517,7 +523,10 @@ impl DaemonSession {
                 json!({"op":"artifact","id":id,"artifact":uri,"put":content}),
             ),
             SessionRequest::LaunchWithOptions(options) => (true, options.request(false)),
-            SessionRequest::ClearModel => (true, json!({"op":"model","clear":true})),
+            SessionRequest::ClearModel { project_root } => (
+                true,
+                json!({"op":"model","clear":true,"project_root":project_root}),
+            ),
             SessionRequest::Remove { id, purge } => {
                 (true, json!({"op":"rm","id":id,"purge":purge}))
             }
@@ -533,13 +542,25 @@ impl DaemonSession {
                 }
                 (true, request)
             }
-            SessionRequest::Config => (true, json!({"op":"config"})),
-            SessionRequest::Launch { definition, args } => (
+            SessionRequest::Config { project_root } => {
+                (true, json!({"op":"config","project_root":project_root}))
+            }
+            SessionRequest::Launch {
+                definition,
+                args,
+                project_root,
+            } => (
                 true,
-                json!({"op":"launch","definition":definition,"args":args}),
+                json!({"op":"launch","definition":definition,"args":args,"project_root":project_root}),
             ),
             SessionRequest::Model => (false, json!({"op":"chat_model"})),
-            SessionRequest::SetModel { model } => (true, json!({"op":"model","model":model})),
+            SessionRequest::SetModel {
+                model,
+                project_root,
+            } => (
+                true,
+                json!({"op":"model","model":model,"project_root":project_root}),
+            ),
             SessionRequest::CancelChat { turn, mode } => {
                 (false, json!({"op":"cancel_chat","turn":turn,"mode":mode}))
             }

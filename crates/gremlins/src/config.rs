@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,6 +7,8 @@ use log::warn;
 use serde::{Deserialize, Serialize};
 
 use crate::task_kind::TaskKind;
+
+mod inspect;
 
 /// Default name of the project-local overlay directory.
 pub(crate) const OVERLAY_DIRNAME: &str = ".gremlins";
@@ -32,18 +33,34 @@ pub struct PathOverrides {
 }
 
 /// The `paths` section of settings.yaml.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathsSection {
-    #[serde(rename = "state-root", default)]
+    #[serde(
+        rename = "state-root",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     state_root: Option<StrictString>,
-    #[serde(rename = "work-root", default)]
+    #[serde(rename = "work-root", default, skip_serializing_if = "Option::is_none")]
     work_root: Option<StrictString>,
-    #[serde(rename = "config-root", default)]
+    #[serde(
+        rename = "config-root",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     config_root: Option<StrictString>,
-    #[serde(rename = "project-root", default)]
+    #[serde(
+        rename = "project-root",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     project_root: Option<StrictString>,
-    #[serde(rename = "overlay-dir", default)]
+    #[serde(
+        rename = "overlay-dir",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     overlay_dir: Option<StrictString>,
 }
 
@@ -62,6 +79,16 @@ impl From<PathsSection> for PathOverrides {
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
+
+/// Per-skill visibility and invocation override from `settings.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkillOverride {
+    On,
+    NameOnly,
+    UserInvocableOnly,
+    Off,
+}
 
 /// A named model profile from `settings.yaml`.
 ///
@@ -90,17 +117,26 @@ impl Default for BackoffConfig {
     }
 }
 
-/// Effective proactive-compaction threshold from `settings.yaml`.
+/// Effective limits and retry schedules captured for a run.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CompactionConfig {
-    /// Soft token trigger for headless (pipeline) gremlins.
-    pub(crate) threshold_tokens: u64,
+pub(crate) struct RunLimits {
+    pub(crate) max_tool_output_bytes: u64,
+    pub(crate) max_prompt_bytes: u64,
+    pub(crate) compaction_threshold_tokens: u64,
+    pub(crate) max_landscape_tool_tokens: Option<u64>,
+    pub(crate) turn_retry_backoff: Vec<f64>,
+    pub(crate) timeout_retry_backoff: Vec<f64>,
 }
 
-impl Default for CompactionConfig {
+impl Default for RunLimits {
     fn default() -> Self {
         Self {
-            threshold_tokens: DEFAULT_COMPACTION_THRESHOLD_TOKENS,
+            max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+            max_prompt_bytes: DEFAULT_MAX_PROMPT_BYTES,
+            compaction_threshold_tokens: DEFAULT_COMPACTION_THRESHOLD_TOKENS,
+            max_landscape_tool_tokens: None,
+            turn_retry_backoff: DEFAULT_TURN_RETRY_BACKOFF.to_vec(),
+            timeout_retry_backoff: DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec(),
         }
     }
 }
@@ -110,18 +146,16 @@ impl Default for CompactionConfig {
 pub struct Config {
     default_model: Option<String>,
     tui_model: Option<String>,
+    stage_models: IndexMap<String, String>,
     exact_stage_models: HashMap<String, String>,
     prefix_stage_models: HashMap<String, String>,
     profile_exact_stage_models: HashMap<String, String>,
     profile_prefix_stage_models: HashMap<String, String>,
     default_task_models: Option<IndexMap<String, String>>,
     model_profiles: IndexMap<String, ModelProfile>,
+    skill_overrides: IndexMap<String, SkillOverride>,
     path_overrides: PathOverrides,
-    max_tool_output_bytes: u64,
-    compaction: CompactionConfig,
-    max_prompt_bytes: u64,
-    max_landscape_tool_tokens: Option<u64>,
-    backoff: BackoffConfig,
+    limits: RunLimits,
 }
 
 /// A string newtype that rejects non-string YAML scalars (numbers,
@@ -192,7 +226,7 @@ impl Serialize for StrictString {
 }
 
 /// The `compaction` section of settings.yaml.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompactionSection {
     /// Headless (pipeline) soft trigger in tokens.
@@ -200,33 +234,140 @@ struct CompactionSection {
     threshold_tokens: Option<u64>,
 }
 
-/// Typed structure for settings.yaml deserialization.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// User settings contain both run settings and daemon settings.
+#[derive(Debug, Clone, Default)]
 struct ConfigFile {
-    #[serde(rename = "default-model")]
-    default_model: Option<StrictString>,
-    #[serde(rename = "tui-model")]
-    tui_model: Option<StrictString>,
-    #[serde(rename = "default-model-by-stage")]
-    default_model_by_stage: Option<IndexMap<String, StrictString>>,
-    #[serde(rename = "default-task-models")]
-    default_task_models: Option<IndexMap<String, StrictString>>,
-    #[serde(rename = "model-profiles")]
-    model_profiles: Option<IndexMap<String, ProfileFile>>,
-    paths: Option<PathsSection>,
-    #[serde(rename = "max-tool-output-bytes", default)]
-    max_tool_output_bytes: Option<u64>,
-    #[serde(default)]
-    compaction: Option<CompactionSection>,
-    #[serde(rename = "max-prompt-bytes", default)]
-    max_prompt_bytes: Option<u64>,
-    backoff: Option<BackoffSection>,
-    landscape: Option<LandscapeSection>,
+    project: ProjectConfigFile,
+    daemon: DaemonConfigFile,
+}
+
+// Declare each key once, while retaining direct serde deserialization for
+// user settings so diagnostics keep their field context and YAML locations.
+macro_rules! settings_schemas {
+    (
+        project {
+            $( $(#[$project_attr:meta])* $project:ident: $project_type:ty, )*
+        }
+        daemon {
+            $( $(#[$daemon_attr:meta])* $daemon:ident: $daemon_type:ty, )*
+        }
+    ) => {
+        #[derive(Debug, Clone, Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ProjectConfigFile {
+            $( $(#[$project_attr])* $project: $project_type, )*
+        }
+
+        #[derive(Debug, Clone, Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DaemonConfigFile {
+            $( $(#[$daemon_attr])* $daemon: $daemon_type, )*
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct UserConfigFile {
+            $( $(#[$project_attr])* $project: $project_type, )*
+            $( $(#[$daemon_attr])* $daemon: $daemon_type, )*
+        }
+
+        impl<'de> Deserialize<'de> for ConfigFile {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let user = UserConfigFile::deserialize(deserializer)?;
+                Ok(Self {
+                    project: ProjectConfigFile {
+                        $( $project: user.$project, )*
+                    },
+                    daemon: DaemonConfigFile {
+                        $( $daemon: user.$daemon, )*
+                    },
+                })
+            }
+        }
+    };
+}
+
+settings_schemas! {
+    project {
+        #[serde(rename = "default-model")]
+        default_model: Option<StrictString>,
+        #[serde(rename = "tui-model")]
+        tui_model: Option<StrictString>,
+        #[serde(rename = "default-model-by-stage")]
+        default_model_by_stage: Option<IndexMap<String, StrictString>>,
+        #[serde(rename = "default-task-models")]
+        default_task_models: Option<IndexMap<String, StrictString>>,
+        #[serde(rename = "model-profiles")]
+        model_profiles: Option<IndexMap<String, ProfileFile>>,
+        #[serde(rename = "skill-overrides")]
+        skill_overrides: Option<IndexMap<String, SkillOverride>>,
+        #[serde(rename = "max-tool-output-bytes", default)]
+        max_tool_output_bytes: Option<u64>,
+        #[serde(default)]
+        compaction: Option<CompactionSection>,
+        #[serde(rename = "max-prompt-bytes", default)]
+        max_prompt_bytes: Option<u64>,
+        backoff: Option<BackoffSection>,
+        landscape: Option<LandscapeSection>,
+    }
+    daemon {
+        paths: Option<PathsSection>,
+    }
+}
+
+fn merge_settings_map<T>(
+    base: &mut Option<IndexMap<String, T>>,
+    project: Option<IndexMap<String, T>>,
+) {
+    if let Some(project) = project {
+        base.get_or_insert_with(IndexMap::new).extend(project);
+    }
+}
+
+impl ProjectConfigFile {
+    fn merge_project(&mut self, project: ProjectConfigFile) {
+        self.default_model = project
+            .default_model
+            .filter(|s| !s.0.is_empty())
+            .or(self.default_model.take());
+        self.tui_model = project
+            .tui_model
+            .filter(|s| !s.0.is_empty())
+            .or(self.tui_model.take());
+        self.max_tool_output_bytes = project.max_tool_output_bytes.or(self.max_tool_output_bytes);
+        self.max_prompt_bytes = project.max_prompt_bytes.or(self.max_prompt_bytes);
+        merge_settings_map(
+            &mut self.default_model_by_stage,
+            project.default_model_by_stage,
+        );
+        merge_settings_map(&mut self.default_task_models, project.default_task_models);
+        merge_settings_map(&mut self.skill_overrides, project.skill_overrides);
+        // Profiles are replaced as complete entries, never inherited field by field.
+        merge_settings_map(&mut self.model_profiles, project.model_profiles);
+        if let Some(mut section) = project.backoff {
+            if let Some(base) = self.backoff.take() {
+                section.turn_retry = section.turn_retry.or(base.turn_retry);
+                section.timeout_retry = section.timeout_retry.or(base.timeout_retry);
+            }
+            self.backoff = Some(section);
+        }
+        if let Some(mut section) = project.compaction {
+            if let Some(base) = self.compaction.take() {
+                section.threshold_tokens = section.threshold_tokens.or(base.threshold_tokens);
+            }
+            self.compaction = Some(section);
+        }
+        if let Some(mut section) = project.landscape {
+            if let Some(base) = self.landscape.take() {
+                section.max_tool_tokens = section.max_tool_tokens.or(base.max_tool_tokens);
+            }
+            self.landscape = Some(section);
+        }
+    }
 }
 
 /// The `backoff` section of settings.yaml.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackoffSection {
     #[serde(rename = "turn-retry", default)]
@@ -242,7 +383,7 @@ struct BackoffSection {
 /// ignored) here so an existing settings file degrades instead of failing the
 /// whole config parse — `deny_unknown_fields` still rejects genuinely
 /// misspelled keys.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LandscapeSection {
     /// Preferred key: `max-tool-tokens` under `landscape:`.
@@ -251,24 +392,24 @@ struct LandscapeSection {
 
     // ── deprecated, tolerated, ignored ─────────────────────────────────
     /// Formerly capped the system-prompt landscape block.
-    #[serde(rename = "max-tokens", default)]
+    #[serde(rename = "max-tokens", default, skip_serializing)]
     _max_tokens: Option<u64>,
     /// Formerly enabled heuristic landscape signal sections.
-    #[serde(rename = "signals", default)]
+    #[serde(rename = "signals", default, skip_serializing)]
     _signals: Option<bool>,
     /// Formerly pruned signal sections against the tool ledger.
-    #[serde(rename = "tool-ledger-pruning", default)]
+    #[serde(rename = "tool-ledger-pruning", default, skip_serializing)]
     _tool_ledger_pruning: Option<bool>,
     /// Formerly enabled stage-derived signal profiles.
-    #[serde(rename = "stage-profiles", default)]
+    #[serde(rename = "stage-profiles", default, skip_serializing)]
     _stage_profiles: Option<bool>,
     /// Formerly emitted a `git diff --numstat` summary section.
-    #[serde(rename = "diff-stat", default)]
+    #[serde(rename = "diff-stat", default, skip_serializing)]
     _diff_stat: Option<bool>,
 }
 
 /// A single `model-profiles` entry as it appears in `settings.yaml`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileFile {
     model: Option<StrictString>,
@@ -320,39 +461,52 @@ impl Config {
     /// Returns `Config::default()` if the file doesn't exist.
     pub fn load() -> Result<Self, ConfigError> {
         let path = resolve_user_config_root(None).join("settings.yaml");
-        let cfg_file = match parse_yaml_config(&path) {
-            Ok(v) => v,
-            Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                let max_tool_output_bytes = std::env::var("GREMLINS_MAX_TOOL_OUTPUT_BYTES")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES);
-                let compaction_threshold_tokens =
-                    std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS);
-                let max_prompt_bytes = std::env::var("GREMLINS_MAX_PROMPT_BYTES")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(DEFAULT_MAX_PROMPT_BYTES);
-                let max_landscape_tool_tokens = std::env::var("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS")
-                    .ok()
-                    .and_then(|v| v.parse().ok());
-                return Ok(Config {
-                    default_model: env_default_model(),
-                    max_tool_output_bytes,
-                    compaction: CompactionConfig {
-                        threshold_tokens: compaction_threshold_tokens,
-                    },
-                    max_prompt_bytes,
-                    max_landscape_tool_tokens,
-                    ..Config::default()
-                });
-            }
-            Err(e) => return Err(e),
-        };
+        Self::from_file(Self::load_user_file(&path)?)
+    }
 
+    fn load_user_file(path: &Path) -> Result<ConfigFile, ConfigError> {
+        match parse_yaml_config(path) {
+            Ok(file) => Ok(file),
+            Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(ConfigFile::default())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Load user settings and then the selected overlay's `settings.yaml`.
+    /// Project settings cannot redirect paths. Missing project settings are optional.
+    pub fn load_for_overlay(overlay: &Path) -> Result<Self, ConfigError> {
+        let user_path = resolve_user_config_root(None).join("settings.yaml");
+        let mut file = Self::load_user_file(&user_path)?;
+        let user = Self::from_file(file.clone())?;
+        let project_path = overlay.join("settings.yaml");
+        let content = match std::fs::read_to_string(&project_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(user);
+            }
+            Err(error) => return Err(ConfigError::Io(error).at_path(&project_path)),
+        };
+        let value: serde_yaml::Value = serde_yaml::from_str(&content)
+            .map_err(|error| ConfigError::Yaml(error).at_path(&project_path))?;
+        if value
+            .as_mapping()
+            .is_some_and(|map| map.contains_key("paths"))
+        {
+            return Err(ConfigError::ProjectDaemonKey {
+                path: project_path,
+                user_path,
+            });
+        }
+        let project: ProjectConfigFile = serde_yaml::from_value(value)
+            .map_err(|error| ConfigError::Yaml(error).at_path(&project_path))?;
+        file.project.merge_project(project);
+        Self::from_file(file).map_err(|error| error.at_path(&project_path))
+    }
+
+    fn from_file(file: ConfigFile) -> Result<Self, ConfigError> {
+        let cfg_file = file.project;
         let default_model = cfg_file
             .default_model
             .map(|s| s.0)
@@ -459,7 +613,11 @@ impl Config {
             }
         };
 
-        let path_overrides = cfg_file.paths.map(PathOverrides::from).unwrap_or_default();
+        let path_overrides = file
+            .daemon
+            .paths
+            .map(PathOverrides::from)
+            .unwrap_or_default();
 
         let backoff = match cfg_file.backoff {
             Some(section) => BackoffConfig::from_section(section)?,
@@ -475,14 +633,15 @@ impl Config {
             })
             .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES);
 
-        let compaction_threshold_tokens = cfg_file
-            .compaction
-            .as_ref()
-            .and_then(|c| c.threshold_tokens)
+        // Compaction is the exception: the environment overrides settings.yaml.
+        let compaction_threshold_tokens = std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
             .or_else(|| {
-                std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
+                cfg_file
+                    .compaction
+                    .as_ref()
+                    .and_then(|c| c.threshold_tokens)
             })
             .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS);
 
@@ -509,20 +668,23 @@ impl Config {
         Ok(Config {
             default_model,
             tui_model,
+            stage_models: stage_models.unwrap_or_default(),
             exact_stage_models,
             prefix_stage_models,
             profile_exact_stage_models,
             profile_prefix_stage_models,
             default_task_models: task_models,
             model_profiles,
+            skill_overrides: cfg_file.skill_overrides.unwrap_or_default(),
             path_overrides,
-            max_tool_output_bytes,
-            compaction: CompactionConfig {
-                threshold_tokens: compaction_threshold_tokens,
+            limits: RunLimits {
+                max_tool_output_bytes,
+                compaction_threshold_tokens,
+                max_prompt_bytes,
+                max_landscape_tool_tokens,
+                turn_retry_backoff: backoff.turn_retry,
+                timeout_retry_backoff: backoff.timeout_retry,
             },
-            max_prompt_bytes,
-            max_landscape_tool_tokens,
-            backoff,
         })
     }
 
@@ -567,24 +729,17 @@ impl Config {
         &self.model_profiles
     }
 
+    /// Per-skill overrides, in declaration order.
+    pub fn skill_overrides(&self) -> &IndexMap<String, SkillOverride> {
+        &self.skill_overrides
+    }
+
     pub fn path_overrides(&self) -> &PathOverrides {
         &self.path_overrides
     }
 
-    pub fn max_tool_output_bytes(&self) -> u64 {
-        self.max_tool_output_bytes
-    }
-
-    pub fn compaction_threshold_tokens(&self) -> u64 {
-        self.compaction.threshold_tokens
-    }
-
-    pub fn max_prompt_bytes(&self) -> u64 {
-        self.max_prompt_bytes
-    }
-
-    pub fn max_landscape_tool_tokens(&self) -> Option<u64> {
-        self.max_landscape_tool_tokens
+    pub(crate) fn limits(&self) -> &RunLimits {
+        &self.limits
     }
 
     pub fn overlay_dirname(&self) -> &'static str {
@@ -702,6 +857,23 @@ pub enum ConfigError {
     TaskModels(String),
     #[error("backoff error: {0}")]
     Backoff(String),
+    #[error("{}: `paths` configures the daemon and can't be set per project. Set it in {}.", path.display(), user_path.display())]
+    ProjectDaemonKey { path: PathBuf, user_path: PathBuf },
+    #[error("{}: {source}", path.display())]
+    Path {
+        path: PathBuf,
+        #[source]
+        source: Box<ConfigError>,
+    },
+}
+
+impl ConfigError {
+    fn at_path(self, path: &Path) -> Self {
+        Self::Path {
+            path: path.to_path_buf(),
+            source: Box::new(self),
+        }
+    }
 }
 
 fn parse_yaml_config(path: &Path) -> Result<ConfigFile, ConfigError> {
@@ -716,9 +888,10 @@ fn parse_yaml_config(path: &Path) -> Result<ConfigFile, ConfigError> {
 
 static GLOBAL_CONFIG: Mutex<Option<Arc<Config>>> = Mutex::new(None);
 
-pub fn init_global() -> Result<(), ConfigError> {
-    *GLOBAL_CONFIG.lock().unwrap() = Some(Arc::new(Config::load()?));
-    Ok(())
+pub fn init_global() -> Result<Arc<Config>, ConfigError> {
+    let cfg = Arc::new(Config::load()?);
+    *GLOBAL_CONFIG.lock().unwrap() = Some(cfg.clone());
+    Ok(cfg)
 }
 
 pub(crate) fn get_global() -> Option<Arc<Config>> {
@@ -738,33 +911,6 @@ pub fn global_config() -> Result<Arc<Config>, ConfigError> {
 
 pub fn clear_global() {
     *GLOBAL_CONFIG.lock().unwrap() = None;
-}
-
-// ---------------------------------------------------------------------------
-// Thread-local test override for max_prompt_bytes
-// ---------------------------------------------------------------------------
-
-thread_local! {
-    static TEST_MAX_PROMPT_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
-    static TEST_COMPACTION_THRESHOLD_TOKENS: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-/// Set a test-local max-prompt-bytes override. Must be called while holding
-/// the [`crate::test_support::EnvGuard`] lock.
-///
-/// Only compiled during `#[cfg(test)]` — callers are guarded by `#[cfg(test)]`.
-#[cfg(test)]
-pub(crate) fn set_test_max_prompt_bytes(value: u64) {
-    TEST_MAX_PROMPT_BYTES.with(|cell| cell.set(Some(value)));
-}
-
-/// Set a test-local compaction-threshold-tokens override. Must be called while
-/// holding the [`crate::test_support::EnvGuard`] lock.
-///
-/// Only compiled during `#[cfg(test)]` — callers are guarded by `#[cfg(test)]`.
-#[cfg(test)]
-pub(crate) fn set_test_compaction_threshold_tokens(value: u64) {
-    TEST_COMPACTION_THRESHOLD_TOKENS.with(|cell| cell.set(Some(value)));
 }
 
 // ---------------------------------------------------------------------------
@@ -789,34 +935,57 @@ fn tui_model_override_path() -> PathBuf {
     resolve_user_config_root(None).join("tui.json")
 }
 
-/// One `tui.json` override file. This file is written by the supervisor's
-/// `/model` op and is never hand-managed by the operator. The model may be a
-/// concrete provider/model spec or a `profile/<name>` reference.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+/// Per-project choices in `tui.json`, written by the supervisor's `/model` op.
+/// Each model may be a concrete spec or a `profile/<name>` reference.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TuiModelOverrideFile {
-    model: String,
+    projects: HashMap<String, String>,
+}
+
+fn tui_model_project_key(project_root: &Path) -> String {
+    project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 static TUI_MODEL_OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Read the gremlins-managed TUI model override, if one exists.
+/// Read the project's gremlins-managed TUI model choice, if one exists.
 ///
 /// A missing, unparsable, or non-UTF-8 `tui.json` is treated as "no
 /// override" (logged, never fatal to chat). A present-but-unreadable file is
 /// surfaced as an error so callers do not silently fall through to a
 /// different model.
-pub(crate) fn load_tui_model_override() -> Result<Option<String>, String> {
+pub(crate) fn load_tui_model_override(project_root: &Path) -> Result<Option<String>, String> {
+    let mut file = read_tui_model_overrides()?;
+    match file.projects.remove(&tui_model_project_key(project_root)) {
+        Some(model) if model.trim().is_empty() => {
+            log::warn!(
+                "tui model override in {} is empty; ignoring",
+                tui_model_override_path().display()
+            );
+            Ok(None)
+        }
+        model => Ok(model),
+    }
+}
+
+fn read_tui_model_overrides() -> Result<TuiModelOverrideFile, String> {
     let path = tui_model_override_path();
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TuiModelOverrideFile::default())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
             log::warn!(
                 "ignoring non-UTF-8 tui model override at {}: {e}",
                 path.display()
             );
-            return Ok(None);
+            return Ok(TuiModelOverrideFile::default());
         }
         Err(e) => {
             return Err(format!(
@@ -826,20 +995,13 @@ pub(crate) fn load_tui_model_override() -> Result<Option<String>, String> {
         }
     };
     match serde_json::from_str::<TuiModelOverrideFile>(&content) {
-        Ok(file) if file.model.trim().is_empty() => {
-            log::warn!(
-                "tui model override in {} is empty; ignoring",
-                path.display()
-            );
-            Ok(None)
-        }
-        Ok(file) => Ok(Some(file.model)),
+        Ok(file) => Ok(file),
         Err(e) => {
             log::warn!(
                 "ignoring unparsable tui model override at {}: {e}",
                 path.display()
             );
-            Ok(None)
+            Ok(TuiModelOverrideFile::default())
         }
     }
 }
@@ -848,10 +1010,17 @@ pub(crate) fn load_tui_model_override() -> Result<Option<String>, String> {
 ///
 /// The daemon resolves and validates a spec before calling this, but preserves
 /// profile references so their task-model defaults remain available.
-pub(crate) fn write_tui_model_override(spec: &str) -> Result<(), String> {
+pub(crate) fn write_tui_model_override(project_root: &Path, spec: &str) -> Result<(), String> {
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut file = read_tui_model_overrides()?;
+    file.projects
+        .insert(tui_model_project_key(project_root), spec.to_string());
+    install_tui_model_overrides(&file)
+}
+
+fn install_tui_model_overrides(file: &TuiModelOverrideFile) -> Result<(), String> {
     let path = tui_model_override_path();
     let dir = path
         .parent()
@@ -859,10 +1028,7 @@ pub(crate) fn write_tui_model_override(spec: &str) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create config dir {}: {e}", dir.display()))?;
 
-    let file = TuiModelOverrideFile {
-        model: spec.to_string(),
-    };
-    let data = serde_json::to_vec_pretty(&file)
+    let data = serde_json::to_vec_pretty(file)
         .map_err(|e| format!("failed to encode tui model override: {e}"))?;
     let tmp = dir.join("tui.json.tmp");
     std::fs::write(&tmp, data).map_err(|e| {
@@ -881,23 +1047,21 @@ pub(crate) fn write_tui_model_override(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the gremlins-managed TUI model override, if present.
-///
-/// A missing file is not an error; any other removal failure is returned so
-/// `/model clear` can report that the override may still be active.
-pub(crate) fn clear_tui_model_override() -> Result<(), String> {
+/// Atomically remove only this project's choice, if present.
+/// A project without an entry leaves the file untouched.
+pub(crate) fn clear_tui_model_override(project_root: &Path) -> Result<(), String> {
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = tui_model_override_path();
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "failed to clear tui model override {}: {e}",
-            path.display()
-        )),
+    let mut file = read_tui_model_overrides()?;
+    if file
+        .projects
+        .remove(&tui_model_project_key(project_root))
+        .is_none()
+    {
+        return Ok(());
     }
+    install_tui_model_overrides(&file)
 }
 
 /// Which settings layer produced the effective TUI chat model.
@@ -934,8 +1098,11 @@ pub(crate) type TuiChatModel = (
 /// [`Config::default_model`]. Returns the layer, concrete model, effective
 /// task-model map, and profile name from the same selected spec. Profile task
 /// entries override global defaults at every layer.
-pub(crate) fn resolve_tui_chat_model(config: &Config) -> Result<Option<TuiChatModel>, String> {
-    let override_spec = load_tui_model_override()?;
+pub(crate) fn resolve_tui_chat_model(
+    config: &Config,
+    project_root: &Path,
+) -> Result<Option<TuiChatModel>, String> {
+    let override_spec = load_tui_model_override(project_root)?;
     let layers = [
         (TuiModelLayer::Override, override_spec),
         (
@@ -1006,12 +1173,6 @@ pub fn resolve_model_reference(spec: &str, config: &Config) -> Result<String, St
         return Err(format!("model profile {name:?} has no model"));
     }
     Ok(profile.model.clone())
-}
-
-/// Resolve a `model:` / `default-model:` value through the global config.
-pub fn resolve_model_with_global(spec: &str) -> Result<String, String> {
-    let config = global_config().map_err(|e| e.to_string())?;
-    resolve_model_reference(spec, &config)
 }
 
 /// Merge a stage-level `task-models` map over the global
@@ -1095,12 +1256,6 @@ fn project_root_env_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn overlay_dir_env_override() -> Option<PathBuf> {
-    std::env::var("GREMLINS_OVERLAY_DIR")
-        .ok()
-        .map(PathBuf::from)
-}
-
 // ---------------------------------------------------------------------------
 // Runtime / behavior env-var accessors
 // ---------------------------------------------------------------------------
@@ -1172,85 +1327,6 @@ pub(crate) const DEFAULT_COMPACTION_THRESHOLD_TOKENS: u64 = 150_000;
 
 /// Default ceiling for a serialized prompt: 1.5 MiB.
 pub(crate) const DEFAULT_MAX_PROMPT_BYTES: u64 = 1_572_864;
-
-/// GREMLINS_MAX_PROMPT_BYTES — cap a serialized prompt at this many bytes.
-/// Default 1 572 864 (1.5 MiB). Settings.yaml `max-prompt-bytes` takes
-/// precedence over the env var.
-pub(crate) fn max_prompt_bytes() -> u64 {
-    // Test-local override takes highest priority.
-    if let Some(v) = TEST_MAX_PROMPT_BYTES.with(Cell::get) {
-        return v;
-    }
-    get_global()
-        .map(|c| c.max_prompt_bytes())
-        .or_else(|| {
-            std::env::var("GREMLINS_MAX_PROMPT_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or(DEFAULT_MAX_PROMPT_BYTES)
-}
-
-/// GREMLINS_COMPACTION_THRESHOLD_TOKENS — trigger automatic compaction when
-/// the previous turn's prompt token count exceeds this many tokens. Default
-/// 150 000. The env var takes precedence over Settings.yaml
-/// `compaction.threshold-tokens` so the TUI chat gremlin can pin the
-/// threshold to [`u64::MAX`] via its environment.
-pub(crate) fn compaction_threshold_tokens() -> u64 {
-    // Test-local override takes highest priority.
-    if let Some(v) = TEST_COMPACTION_THRESHOLD_TOKENS.with(Cell::get) {
-        return v;
-    }
-    std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .or_else(|| get_global().map(|c| c.compaction_threshold_tokens()))
-        .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS)
-}
-
-/// GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS — default token budget for the
-/// runtime `Landscape` tool when the model omits `token_budget`.
-/// Settings.yaml `landscape.max-tool-tokens` takes precedence over the env
-/// var. Returns `None` when neither is set (no cap).
-pub(crate) fn max_landscape_tool_tokens() -> Option<u64> {
-    get_global()
-        .and_then(|c| c.max_landscape_tool_tokens())
-        .or_else(|| {
-            std::env::var("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
-}
-
-/// GREMLINS_MAX_TOOL_OUTPUT_BYTES — cap tool output at this many bytes.
-/// Default 300 000. 0 means no limit. Settings.yaml `max-tool-output-bytes`
-/// takes precedence over the env var.
-pub(crate) fn max_tool_output_bytes() -> u64 {
-    get_global()
-        .map(|c| c.max_tool_output_bytes())
-        .or_else(|| {
-            std::env::var("GREMLINS_MAX_TOOL_OUTPUT_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
-        .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES)
-}
-
-/// Effective turn-level retry schedule from the global config, falling back
-/// to the in-code default when the global config is uninitialized.
-pub(crate) fn turn_retry_backoff() -> Vec<f64> {
-    get_global()
-        .map(|c| c.backoff.turn_retry.clone())
-        .unwrap_or_else(|| DEFAULT_TURN_RETRY_BACKOFF.to_vec())
-}
-
-/// Effective idle-timeout retry schedule from the global config, falling back
-/// to the in-code default when the global config is uninitialized.
-pub(crate) fn timeout_retry_backoff() -> Vec<f64> {
-    get_global()
-        .map(|c| c.backoff.timeout_retry.clone())
-        .unwrap_or_else(|| DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec())
-}
 
 /// HOME directory with platform fallback.
 pub(crate) fn home_dir() -> PathBuf {
@@ -1331,36 +1407,14 @@ pub fn resolve_project_root(overrides: Option<&PathOverrides>) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// The overlay of `project_root`, with the `paths.overlay-dir` override from
-/// settings.yaml (`overrides`) still winning: it is part of the resolved
-/// configuration, not a per-process accident.
-fn overlay_dir_for(overrides: Option<&PathOverrides>, project_root: &Path) -> PathBuf {
+/// Resolve the project's overlay from `paths.overlay-dir`, defaulting to `.gremlins/`.
+fn resolve_project_overlay_dir(overrides: Option<&PathOverrides>, project_root: &Path) -> PathBuf {
     if let Some(o) = overrides {
         if let Some(ref p) = o.overlay_dir {
             return p.clone();
         }
     }
     project_root.join(OVERLAY_DIRNAME)
-}
-
-pub fn resolve_project_overlay_dir(
-    overrides: Option<&PathOverrides>,
-    project_root: &Path,
-) -> PathBuf {
-    if let Some(p) = overlay_dir_env_override() {
-        return p;
-    }
-    overlay_dir_for(overrides, project_root)
-}
-
-/// The configured overlay of `project_root`, ignoring `GREMLINS_OVERLAY_DIR`.
-///
-/// The process-wide export a running gremlin carries must not redirect a
-/// resolution meant for the project a state file names; the settings.yaml
-/// override, by contrast, is part of the resolved layout and is honoured.
-pub(crate) fn overlay_dir_without_env(project_root: &Path) -> PathBuf {
-    let overrides = get_global().map(|c| c.path_overrides().clone());
-    overlay_dir_for(overrides.as_ref(), project_root)
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,6 +1466,142 @@ mod tests {
     // -----------------------------------------------------------------------
     // Config parsing tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_load_for_overlay_merges_settings() {
+        let _sandbox = Sandbox::with_config(Some(
+            r#"default-model: profile/shared
+tui-model: user:tui
+paths:
+  overlay-dir: custom-overlay
+compaction:
+  threshold-tokens: 111
+landscape:
+  max-tool-tokens: 222
+model-profiles:
+  shared:
+    model: user:model
+    task-models:
+      Scout: user:scout
+  retained:
+    model: user:retained
+default-model-by-stage:
+  retained: user:stage
+  selected: profile/shared
+default-task-models:
+  Scout: user:scout
+  Implement: user:implement
+max-prompt-bytes: 1234
+backoff:
+  turn-retry: [1, 2]
+  timeout-retry: [3]
+"#,
+        ));
+        let overlay = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Config::load_for_overlay(overlay.path())
+                .unwrap()
+                .limits
+                .max_prompt_bytes,
+            1234
+        );
+        fs::write(
+            overlay.path().join("settings.yaml"),
+            r#"default-model: ""
+tui-model: ""
+compaction:
+  threshold-tokens: 333
+landscape:
+  max-tool-tokens: 444
+model-profiles:
+  shared:
+    model: project:model
+default-model-by-stage:
+  new: profile/retained
+  retained: project:stage
+default-task-models:
+  Implement: project:implement
+max-tool-output-bytes: 5678
+backoff:
+  timeout-retry: [4, 5]
+"#,
+        )
+        .unwrap();
+        let config = Config::load_for_overlay(overlay.path()).unwrap();
+        assert_eq!(config.default_model(), Some("profile/shared"));
+        assert_eq!(config.tui_model(), Some("user:tui"));
+        assert_eq!(config.model_profiles["shared"].model, "project:model");
+        assert!(config.model_profiles["shared"].task_models.is_none());
+        assert!(config.model_profiles.contains_key("retained"));
+        assert_eq!(config.exact_stage_models["selected"], "project:model");
+        assert_eq!(config.exact_stage_models["retained"], "project:stage");
+        assert_eq!(config.exact_stage_models["new"], "user:retained");
+        assert_eq!(
+            config.path_overrides().overlay_dir.as_deref(),
+            Some(Path::new("custom-overlay"))
+        );
+        assert_eq!(config.limits.compaction_threshold_tokens, 333);
+        assert_eq!(config.limits.max_landscape_tool_tokens, Some(444));
+        std::env::set_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "555");
+        assert_eq!(
+            Config::load_for_overlay(overlay.path())
+                .unwrap()
+                .limits
+                .compaction_threshold_tokens,
+            555
+        );
+        let tasks = config.default_task_models.unwrap();
+        assert_eq!(tasks["Scout"], "user:scout");
+        assert_eq!(tasks["Implement"], "project:implement");
+        assert_eq!(config.limits.max_prompt_bytes, 1234);
+        assert_eq!(config.limits.max_tool_output_bytes, 5678);
+        assert_eq!(config.limits.turn_retry_backoff, [1.0, 2.0]);
+        assert_eq!(config.limits.timeout_retry_backoff, [4.0, 5.0]);
+
+        std::env::set_var("GREMLINS_MAX_PROMPT_BYTES", "9876");
+        fs::write(
+            overlay.path().join("settings.yaml"),
+            "default-model: project:model\ntui-model: project:tui\nmax-prompt-bytes: 4321\n",
+        )
+        .unwrap();
+        let config = Config::load_for_overlay(overlay.path()).unwrap();
+        assert_eq!(config.default_model(), Some("project:model"));
+        assert_eq!(config.tui_model(), Some("project:tui"));
+        assert_eq!(config.limits.max_prompt_bytes, 4321);
+    }
+
+    #[test]
+    fn test_load_for_overlay_rejects_invalid_settings_with_path() {
+        let _sandbox = Sandbox::with_config(Some("default-model: user:model"));
+        let overlay = tempfile::tempdir().unwrap();
+        let path = overlay.path().join("settings.yaml");
+        for content in [
+            "paths: null",
+            "paths: {}",
+            "paths: invalid",
+            "unknown-key: true",
+            "default-model: [",
+            "backoff: {turn-retry: []}",
+        ] {
+            fs::write(&path, content).unwrap();
+            let error = Config::load_for_overlay(overlay.path())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(&format!("{}: ", path.display())),
+                "{error}"
+            );
+            if content.starts_with("paths:") {
+                assert_eq!(
+                    error,
+                    format!(
+                    "{}: `paths` configures the daemon and can't be set per project. Set it in {}.",
+                    path.display(), resolve_user_config_root(None).join("settings.yaml").display()
+                )
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_config_denies_unknown_top_level_key() {
@@ -1519,8 +1709,8 @@ model-profiles:
   timeout-retry: [7.0, 14.0]"#,
         ));
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.backoff.turn_retry, vec![1.0, 2.5, 5.0]);
-        assert_eq!(cfg.backoff.timeout_retry, vec![7.0, 14.0]);
+        assert_eq!(cfg.limits().turn_retry_backoff, vec![1.0, 2.5, 5.0]);
+        assert_eq!(cfg.limits().timeout_retry_backoff, vec![7.0, 14.0]);
     }
 
     #[test]
@@ -1530,9 +1720,9 @@ model-profiles:
   turn-retry: [1.0, 2.0]"#,
         ));
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.backoff.turn_retry, vec![1.0, 2.0]);
+        assert_eq!(cfg.limits().turn_retry_backoff, vec![1.0, 2.0]);
         assert_eq!(
-            cfg.backoff.timeout_retry,
+            cfg.limits().timeout_retry_backoff,
             DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec()
         );
     }
@@ -1623,7 +1813,7 @@ tui-model: "model://xai/grok-4?reasoning=low""#,
         let path = resolve_user_config_root(None).join("tui.json");
         fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
 
-        assert_eq!(load_tui_model_override().unwrap(), None);
+        assert_eq!(load_tui_model_override(_sandbox.path()).unwrap(), None);
     }
 
     #[test]
@@ -1639,23 +1829,29 @@ model-profiles:
         let cfg = Config::load().unwrap();
 
         // No override: tui-model beats default-model.
-        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
         assert_eq!(spec, "cmd/tui");
 
         // A written override wins over both settings layers.
-        write_tui_model_override("cmd/override").unwrap();
-        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        write_tui_model_override(_sandbox.path(), "cmd/override").unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::Override);
         assert_eq!(spec, "cmd/override");
 
         // Clearing the override restores the settings precedence.
-        clear_tui_model_override().unwrap();
-        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        clear_tui_model_override(_sandbox.path()).unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
@@ -1667,7 +1863,9 @@ model-profiles:
         let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
         let cfg = Config::load().unwrap();
 
-        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::DefaultModel);
@@ -1705,14 +1903,16 @@ default-task-models:
                 TuiModelLayer::DefaultModel => {}
                 TuiModelLayer::TuiModel => cfg.tui_model = Some("profile/chat".to_string()),
                 TuiModelLayer::Override => {
-                    write_tui_model_override("profile/chat").unwrap();
+                    write_tui_model_override(_sandbox.path(), "profile/chat").unwrap();
                     assert_eq!(
-                        load_tui_model_override().unwrap().as_deref(),
+                        load_tui_model_override(_sandbox.path()).unwrap().as_deref(),
                         Some("profile/chat")
                     );
                 }
             }
-            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+                .unwrap()
+                .unwrap();
             assert_eq!(profile.as_deref(), Some("chat"));
             assert_eq!(source, layer);
             assert_eq!(model, "cmd/chat");
@@ -1741,9 +1941,13 @@ default-task-models:
             match layer {
                 TuiModelLayer::DefaultModel => {}
                 TuiModelLayer::TuiModel => cfg.tui_model = Some("cmd/default".to_string()),
-                TuiModelLayer::Override => write_tui_model_override("cmd/default").unwrap(),
+                TuiModelLayer::Override => {
+                    write_tui_model_override(_sandbox.path(), "cmd/default").unwrap()
+                }
             }
-            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+                .unwrap()
+                .unwrap();
             assert_eq!(profile, None);
             assert_eq!(source, layer);
             assert_eq!(model, "cmd/default");
@@ -1764,22 +1968,28 @@ default-task-models:
             ("Scout".to_string(), "openai/s".to_string()),
             ("Implement".to_string(), "openai/i".to_string()),
         ]);
-        write_tui_model_override("profile/fast").unwrap();
-        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        write_tui_model_override(_sandbox.path(), "profile/fast").unwrap();
+        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile.as_deref(), Some("fast"));
         assert_eq!(layer, TuiModelLayer::Override);
         assert_eq!(model, "openai/a");
         assert_eq!(tasks, Some(profile_tasks.clone()));
 
-        clear_tui_model_override().unwrap();
-        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        clear_tui_model_override(_sandbox.path()).unwrap();
+        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile.as_deref(), Some("fast"));
         assert_eq!(layer, TuiModelLayer::TuiModel);
         assert_eq!(model, "openai/a");
         assert_eq!(tasks, Some(profile_tasks));
 
-        write_tui_model_override("openai/concrete").unwrap();
-        let (_, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        write_tui_model_override(_sandbox.path(), "openai/concrete").unwrap();
+        let (_, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(model, "openai/concrete");
         assert_eq!(
@@ -1796,17 +2006,17 @@ default-task-models:
         let _sandbox =
             Sandbox::with_config(Some("default-model: cmd/default\ntui-model: cmd/tui\n"));
         let mut cfg = Config::load().unwrap();
-        write_tui_model_override("profile/missing").unwrap();
+        write_tui_model_override(_sandbox.path(), "profile/missing").unwrap();
         assert_eq!(
-            resolve_tui_chat_model(&cfg).unwrap_err(),
+            resolve_tui_chat_model(&cfg, _sandbox.path()).unwrap_err(),
             "unknown model profile \"missing\""
         );
-        clear_tui_model_override().unwrap();
+        clear_tui_model_override(_sandbox.path()).unwrap();
         cfg.tui_model = Some("profile/missing".to_string());
-        assert!(resolve_tui_chat_model(&cfg).is_err());
+        assert!(resolve_tui_chat_model(&cfg, _sandbox.path()).is_err());
         cfg.tui_model = None;
         cfg.default_model = Some("profile/missing".to_string());
-        assert!(resolve_tui_chat_model(&cfg).is_err());
+        assert!(resolve_tui_chat_model(&cfg, _sandbox.path()).is_err());
     }
 
     #[test]
@@ -1818,7 +2028,7 @@ default-task-models:
             "profile/missing".to_string(),
         )]));
         assert_eq!(
-            resolve_tui_chat_model(&cfg).unwrap_err(),
+            resolve_tui_chat_model(&cfg, _sandbox.path()).unwrap_err(),
             "unknown model profile \"missing\""
         );
     }
@@ -2200,15 +2410,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_project_overlay_dir_env() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_OVERLAY_DIR", dir.path());
-        let result = resolve_project_overlay_dir(None, Path::new("/fake/project"));
-        assert_eq!(result, dir.path());
-    }
-
-    #[test]
     fn test_project_overlay_dir_config() {
         let _env = EnvGuard::lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2275,27 +2476,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_max_tool_output_bytes_zero_from_env() {
-        let mut env = EnvGuard::lock();
-        env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "0");
-        assert_eq!(max_tool_output_bytes(), 0);
-    }
-
-    #[test]
-    fn test_max_prompt_bytes_from_env() {
-        let mut env = EnvGuard::lock();
-        env.set("GREMLINS_MAX_PROMPT_BYTES", "512");
-        assert_eq!(max_prompt_bytes(), 512);
-    }
-
-    #[test]
-    fn test_compaction_threshold_tokens_from_env() {
-        let mut env = EnvGuard::lock();
-        env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "512");
-        assert_eq!(compaction_threshold_tokens(), 512);
-    }
-
-    #[test]
     fn test_max_prompt_bytes_settings_overrides_env() {
         let mut env = EnvGuard::lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2309,7 +2489,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_PROMPT_BYTES", "999");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_prompt_bytes(), 77777);
+        assert_eq!(cfg.limits().max_prompt_bytes, 77777);
     }
 
     #[test]
@@ -2319,7 +2499,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_PROMPT_BYTES", "4242");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_prompt_bytes(), 4242);
+        assert_eq!(cfg.limits().max_prompt_bytes, 4242);
     }
 
     // --- max-landscape-tool-tokens -----------------------------------------
@@ -2334,7 +2514,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS", "77777");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_landscape_tool_tokens(), Some(77777));
+        assert_eq!(cfg.limits().max_landscape_tool_tokens, Some(77777));
     }
 
     #[test]
@@ -2351,17 +2531,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS", "999");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_landscape_tool_tokens(), Some(55555));
-    }
-
-    #[test]
-    fn test_max_landscape_tool_tokens_from_env_no_global_config() {
-        let mut env = EnvGuard::lock();
-        // No sandbox root, no settings.yaml, no init_global() — the free
-        // function must still read GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS.
-        clear_global();
-        env.set("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS", "512");
-        assert_eq!(max_landscape_tool_tokens(), Some(512));
+        assert_eq!(cfg.limits().max_landscape_tool_tokens, Some(55555));
     }
 
     #[test]
@@ -2371,7 +2541,7 @@ model-profiles:
         // settings.yaml value (77777) must win over the env var (999).
         std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "999");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_tool_output_bytes(), 77777);
+        assert_eq!(cfg.limits().max_tool_output_bytes, 77777);
     }
 
     #[test]
@@ -2382,13 +2552,13 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "4242");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_tool_output_bytes(), 4242);
+        assert_eq!(cfg.limits().max_tool_output_bytes, 4242);
     }
 
     // --- compaction thresholds -----------------------------------------------
 
     #[test]
-    fn test_compaction_threshold_tokens_settings_overrides_env() {
+    fn test_compaction_threshold_tokens_env_overrides_settings() {
         let mut env = EnvGuard::lock();
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("config");
@@ -2401,7 +2571,7 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "999");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.compaction_threshold_tokens(), 77777);
+        assert_eq!(cfg.limits().compaction_threshold_tokens, 999);
     }
 
     #[test]
@@ -2411,6 +2581,6 @@ model-profiles:
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "4242");
         let cfg = Config::load().unwrap();
-        assert_eq!(cfg.compaction_threshold_tokens(), 4242);
+        assert_eq!(cfg.limits().compaction_threshold_tokens, 4242);
     }
 }

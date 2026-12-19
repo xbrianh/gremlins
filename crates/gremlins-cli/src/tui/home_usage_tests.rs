@@ -53,6 +53,7 @@ fn listing(id: &str, usage: RunUsage) -> RunListing {
             ephemeral: true,
             ..Default::default()
         },
+        std::sync::Arc::new(gremlins::config::Config::default()),
     )
     .unwrap();
     let mut view = gremlin.status_view();

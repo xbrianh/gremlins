@@ -126,6 +126,7 @@ async fn registered_watch(
         "helpful",
         sandbox.path(),
         &Default::default(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let gremlin = registry

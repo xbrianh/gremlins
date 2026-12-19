@@ -592,6 +592,7 @@ impl<'a> ParallelGroup<'a> {
                 "child {child_id} has no resume cursor"
             )));
         }
+        child.install_config(gremlin.runtime_config.settings.clone());
         if cursor.as_ref().is_none_or(|f| f["done"] != true) {
             if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
                 propagate_selection(&mut child, selection)?;

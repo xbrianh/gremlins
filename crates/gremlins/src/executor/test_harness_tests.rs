@@ -78,7 +78,7 @@ impl GremlinBuilder {
             WorkDir::Persistent(path)
         });
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let mut config = RuntimeConfig::snapshot(None);
+        let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()), None);
         config.registry = Some(Arc::new(RunRegistry::new(shutdown)));
         let gremlin = self.at_with_config(dir, workdir, sandbox.path().to_path_buf(), config);
         (sandbox, gremlin)

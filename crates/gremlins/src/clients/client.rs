@@ -355,6 +355,7 @@ pub(crate) async fn run_naked(
     preamble: String,
     max_tokens: Option<u64>,
     corr_id: &CorrId,
+    limits: &crate::config::RunLimits,
 ) -> Result<String, ClientError> {
     let task_model = resolve_model(spec)
         .await
@@ -365,9 +366,12 @@ pub(crate) async fn run_naked(
     let mut params = RunParams::empty(corr_id.clone());
     params.model = Some(spec.to_string());
 
-    let mut conv: Box<dyn Conversation> = Box::new(
-        super::naked_conversation::NakedConversation::with_history(prompt, messages),
-    );
+    let mut conv: Box<dyn Conversation> =
+        Box::new(super::naked_conversation::NakedConversation::with_history(
+            prompt,
+            messages,
+            limits.clone(),
+        ));
     conv.set_preserve_reasoning(task_model.preserve_reasoning.unwrap_or(false));
 
     let ctx = RunContext {

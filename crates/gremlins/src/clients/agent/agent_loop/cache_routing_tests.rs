@@ -25,6 +25,7 @@ fn conversation(provider: &'static str) -> Box<dyn Conversation> {
         false,
         None,
         Some(backend(provider)),
+        crate::config::RunLimits::default(),
     ))
 }
 
@@ -142,7 +143,13 @@ async fn provider_fallback_reaches_inherited_tasks_and_nested_forks_without_a_ba
     for provider in ["openai", "anthropic"] {
         for kind in ["Scout", "Implement", "Fork"] {
             let mut fixture = LoopFixture::new();
-            let conversation = Box::new(StandardConversation::new("work", false, None, None));
+            let conversation = Box::new(StandardConversation::new(
+                "work",
+                false,
+                None,
+                None,
+                crate::config::RunLimits::default(),
+            ));
             assert_eq!(conversation.request_provider(), None);
             let expected_parent = conversation.prompt_cache_key().to_owned();
             fixture.conversation(conversation);
@@ -175,7 +182,11 @@ async fn provider_fallback_reaches_inherited_tasks_and_nested_forks_without_a_ba
 async fn selected_backend_provider_replaces_fallback_for_child_and_its_fork() {
     let mut fixture = LoopFixture::new();
     fixture.conversation(Box::new(StandardConversation::new(
-        "work", false, None, None,
+        "work",
+        false,
+        None,
+        None,
+        crate::config::RunLimits::default(),
     )));
     let child = named_mock(
         "child-model",
@@ -212,7 +223,13 @@ async fn assert_backendless_spec_override(
     child_supports_cache: bool,
 ) {
     let mut fixture = LoopFixture::new();
-    let conversation = Box::new(StandardConversation::new("work", false, None, None));
+    let conversation = Box::new(StandardConversation::new(
+        "work",
+        false,
+        None,
+        None,
+        crate::config::RunLimits::default(),
+    ));
     let expected_parent = conversation.prompt_cache_key().to_owned();
     fixture.conversation(conversation);
     let child = named_mock(

@@ -265,7 +265,11 @@ mod tests {
             });
             let mut fixture = LoopFixture::new();
             fixture.conversation(Box::new(StandardConversation::new(
-                "work", false, None, backend,
+                "work",
+                false,
+                None,
+                backend,
+                crate::config::RunLimits::default(),
             )));
             fixture.script([crate::clients::agent::scripted::reply_turn(
                 "finished", "done",

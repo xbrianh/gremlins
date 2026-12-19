@@ -127,6 +127,7 @@ pub fn resolve_definition_path(
         || is_markdown
         || candidate.components().count() > 1
     {
+        let candidate = base_dir.join(candidate);
         let resolved = candidate.canonicalize().unwrap_or(candidate);
         if !resolved.is_file() {
             return Err(DiscoveryError::File { path: resolved });
@@ -143,12 +144,9 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    use crate::test_support::EnvGuard;
+    use crate::test_support::{EnvGuard, Sandbox};
 
-    /// A throwaway project with an empty `.gremlins/` overlay. The guard
-    /// clears the override variables for the duration, so these tests see the
-    /// project's own overlay rather than whatever `GREMLINS_OVERLAY_DIR` a
-    /// sibling test left behind.
+    /// A throwaway project with an empty `.gremlins/` overlay and isolated config.
     fn setup_dirs() -> (EnvGuard, TempDir) {
         let env = EnvGuard::lock();
         let project = TempDir::new().unwrap();
@@ -253,6 +251,16 @@ mod tests {
     }
 
     #[test]
+    fn relative_path_uses_requesting_project() {
+        let (_env, project) = setup_dirs();
+        let expected = write_markdown(&project.path().join(".gremlins"), "demo");
+        assert_eq!(
+            resolve_definition_path(".gremlins/demo.gremlin.md", project.path().into()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn test_resolve_definition_path_missing() {
         let (_env, project) = setup_dirs();
         let err = resolve_definition_path("nope.json", project.path().to_path_buf()).unwrap_err();
@@ -275,7 +283,8 @@ mod tests {
 
     #[test]
     fn listing_filters_sorts_and_prefers_overlay_markdown() {
-        let (mut env, project) = setup_dirs();
+        let sandbox = Sandbox::new();
+        let project = TempDir::new().unwrap();
         let fallback = project.path().join(".gremlins");
         let overlay = project.path().join("custom");
         let preferred = write_markdown(&overlay, "demo");
@@ -283,7 +292,25 @@ mod tests {
         write_markdown(&fallback, "demo");
         let extra = write_markdown(&fallback, "extra");
         write_markdown(&overlay.join("stages"), "foo");
-        env.set("GREMLINS_OVERLAY_DIR", &overlay);
+        fs::create_dir_all(sandbox.join("config")).unwrap();
+        fs::write(
+            sandbox.join("config/settings.yaml"),
+            format!("paths:\n  overlay-dir: {}\n", overlay.display()),
+        )
+        .unwrap();
+        crate::config::init_global().unwrap();
+
+        let owner = crate::definition::StaticDefinition::overlay_for;
+        assert_eq!(owner(&preferred), overlay.canonicalize().unwrap());
+        let found = resolve_definition_name("extra", project.path().into()).unwrap();
+        assert_eq!(owner(&found), fallback.canonicalize().unwrap());
+        let other = sandbox.join("other/.gremlins");
+        let explicit = write_markdown(&other, "demo");
+        fs::write(other.join("settings.yaml"), "paths: {}").unwrap();
+        assert!(matches!(
+            crate::config::Config::load_for_overlay(&owner(&explicit)),
+            Err(crate::config::ConfigError::ProjectDaemonKey { .. })
+        ));
 
         assert_eq!(
             list_definitions(project.path().to_path_buf()),

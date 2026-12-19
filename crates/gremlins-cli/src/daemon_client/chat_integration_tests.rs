@@ -493,11 +493,34 @@ async fn bounded_events_preserve_request_results_across_a_full_queue() {
             2 => (
                 SessionRequest::SetModel {
                     model: "model".into(),
+                    project_root: "/project".into(),
                 },
                 true,
-                json!({"op":"model", "model":"model"}),
+                json!({"op":"model", "model":"model", "project_root":"/project"}),
             ),
-            3 => (SessionRequest::Config, true, json!({"op":"config"})),
+            3 => (
+                SessionRequest::Config {
+                    project_root: "/project".into(),
+                },
+                true,
+                json!({"op":"config", "project_root":"/project"}),
+            ),
+            4 => (
+                SessionRequest::ClearModel {
+                    project_root: "/project".into(),
+                },
+                true,
+                json!({"op":"model", "clear":true, "project_root":"/project"}),
+            ),
+            5 => (
+                SessionRequest::Launch {
+                    definition: "demo".into(),
+                    args: vec![],
+                    project_root: "/project".into(),
+                },
+                true,
+                json!({"op":"launch", "definition":"demo", "args":[], "project_root":"/project"}),
+            ),
             _ => (SessionRequest::Model, false, json!({"op":"chat_model"})),
         };
         f.session.request_async(json!(tag), operation);

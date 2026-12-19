@@ -366,3 +366,87 @@ async fn admitted_child_retries_bootstrap_in_original_workspace() {
         child.state.state_dir()
     );
 }
+
+#[tokio::test]
+async fn resumed_parallel_child_keeps_the_resumes_settings() {
+    use crate::builders::agent::AgentBuilder;
+    use crate::config;
+
+    let (sandbox, seed) = GremlinBuilder::new([]).random_id().build();
+    let root = sandbox.path();
+    let branch = SequenceBuilder::new("branch")
+        .stage(exec(
+            "gate",
+            &format!("test -f '{}'", root.join("release").display()),
+        ))
+        .stage(
+            AgentBuilder::new("review")
+                .prompt("Review the change.")
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let group = ParallelBuilder::new("group").stage(branch).build().unwrap();
+    let definition = GremlinBuilder::new([group])
+        .model("cmd/false")
+        .at(seed.state.state_dir(), None, root.to_owned())
+        .definition;
+    let id = format!("{}.program", seed.id);
+    let mut parent = seed
+        .fork(
+            &id,
+            seed.id.as_str(),
+            "fixture",
+            "program",
+            None,
+            definition,
+            None,
+        )
+        .await
+        .unwrap();
+    let stage = parent.definition.next_stage().await.unwrap();
+    parent
+        .state
+        .store_ref()
+        .cursor_enter(&[], crate::executor::state::progress::cursor_frame(&stage))
+        .unwrap();
+    assert!(run_parallel(&stage, &mut parent, "", &[], None, None)
+        .await
+        .is_err());
+    let branch = parent.state.read_field("cursor").unwrap()["branches"]["branch"].clone();
+    let child_id = branch["cursor_run_id"].as_str().unwrap();
+    assert!(Gremlin::from(child_id)
+        .unwrap()
+        .state
+        .read_field("cursor")
+        .is_some());
+
+    let settings_path = root.join("config/settings.yaml");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings_path,
+        "default-model-by-stage:\n  review: cmd/true\n",
+    )
+    .unwrap();
+    let resume_settings = config::init_global().unwrap();
+    let mut resumed = Gremlin::from(&id).unwrap();
+    resumed.install_config(resume_settings);
+    resumed.definition_path = Some(resumed.state.state_dir().join("definition.json"));
+    resumed.init_runtime(None).await.unwrap();
+    resumed.runtime_config.registry = seed.runtime_config.registry.clone();
+
+    // A different handler replaces the daemon's settings before child restore.
+    std::fs::write(
+        &settings_path,
+        "default-model-by-stage:\n  review: cmd/false\n",
+    )
+    .unwrap();
+    config::init_global().unwrap();
+    std::fs::write(root.join("release"), "go").unwrap();
+    run_parallel(&stage, &mut resumed, "", &[], None, None)
+        .await
+        .unwrap();
+    assert_eq!(Gremlin::from(child_id).unwrap().exit_code(), Some(0));
+    config::clear_global();
+}

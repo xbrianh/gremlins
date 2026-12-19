@@ -6,8 +6,12 @@ async fn launch_wait_immediate_executor_result_is_retained() {
     let sandbox = crate::test_support::Sandbox::new();
     let definition = sandbox.join("immediate.json");
     std::fs::write(&definition, r#"{"default_model":"cmd/true","stages":[]}"#).unwrap();
-    let definition =
-        crate::definition::StaticDefinition::from_source_file(&definition, None, None).unwrap();
+    let definition = crate::definition::StaticDefinition::from_source_file(
+        &definition,
+        None,
+        &crate::config::Config::default(),
+    )
+    .unwrap();
     let source = sandbox.join("immediate.json");
     let gremlin = Gremlin::init(
         "immediate",
@@ -19,6 +23,7 @@ async fn launch_wait_immediate_executor_result_is_retained() {
             ephemeral: true,
             extra_sandbox_roots: Vec::new(),
         },
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let (shutdown, _) = watch::channel(false);

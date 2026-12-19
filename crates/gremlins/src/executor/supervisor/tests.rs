@@ -378,7 +378,7 @@ async fn handle_artifact_returns_error_for_invalid_id() {
 
 #[tokio::test]
 async fn model_op_show_set_clear_round_trip() {
-    let _sandbox = Sandbox::with_config(Some(
+    let sandbox = Sandbox::with_config(Some(
         r#"default-model: "cmd/default"
 tui-model: "cmd/tui"
 model-profiles:
@@ -398,7 +398,9 @@ default-task-models:
 "#,
     ));
 
-    let show = handle_model(&serde_json::json!({"op": "model"})).await;
+    let project_root = sandbox.path();
+    let show =
+        handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await;
     assert_eq!(show.get("type").and_then(Value::as_str), Some("ok"));
     assert_eq!(show["model"], "cmd/tui");
     assert_eq!(show["source"], "tui-model");
@@ -411,7 +413,7 @@ default-task-models:
         })
     );
 
-    let set = handle_model(&serde_json::json!({"op": "model", "model": "  profile/fast  "})).await;
+    let set = handle_model(&serde_json::json!({"op": "model", "project_root": project_root, "model": "  profile/fast  "})).await;
     assert_eq!(set.get("type").and_then(Value::as_str), Some("ok"));
     assert_eq!(set["model"], "cmd/echo");
     assert_eq!(set["source"], "tui.json");
@@ -425,39 +427,105 @@ default-task-models:
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
     let saved = std::fs::read(&override_path).unwrap();
     let persisted: Value = serde_json::from_slice(&saved).unwrap();
-    assert_eq!(persisted["model"], "profile/fast");
+    let project_key = project_root.canonicalize().unwrap();
+    let project_key = project_key.to_str().unwrap();
+    assert_eq!(persisted["projects"][project_key], "profile/fast");
 
-    let show_after_set = handle_model(&serde_json::json!({"op": "model"})).await;
+    let show_after_set =
+        handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await;
     assert_eq!(show_after_set["model"], "cmd/echo");
     assert_eq!(show_after_set, set);
     assert_eq!(std::fs::read(&override_path).unwrap(), saved);
 
     let missing = handle_model(&serde_json::json!({
-        "op": "model", "model": "profile/missing"
+        "op": "model", "project_root": project_root, "model": "profile/missing"
     }))
     .await;
     assert_eq!(missing["type"], "error");
     assert_eq!(std::fs::read(&override_path).unwrap(), saved);
-    assert_eq!(handle_model(&serde_json::json!({"op": "model"})).await, set);
+    assert_eq!(
+        handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await,
+        set
+    );
 
     let broken = handle_model(&serde_json::json!({
-        "op": "model", "model": "profile/broken"
+        "op": "model", "project_root": project_root, "model": "profile/broken"
     }))
     .await;
     assert_eq!(broken["type"], "error");
     assert!(broken["message"].as_str().unwrap().contains("missing"));
     assert_eq!(std::fs::read(&override_path).unwrap(), saved);
-    assert_eq!(handle_model(&serde_json::json!({"op": "model"})).await, set);
+    assert_eq!(
+        handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await,
+        set
+    );
 
-    let clear = handle_model(&serde_json::json!({"op": "model", "clear": true})).await;
+    let clear = handle_model(
+        &serde_json::json!({"op": "model", "project_root": project_root, "clear": true}),
+    )
+    .await;
     assert_eq!(clear.get("type").and_then(Value::as_str), Some("ok"));
     assert_eq!(clear["model"], "cmd/tui");
     assert_eq!(clear["source"], "tui-model");
     assert_eq!(clear["profile"], Value::Null);
     assert_eq!(clear["task_models"], show["task_models"]);
 
-    let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
-    assert!(!override_path.exists());
+    let persisted: Value = serde_json::from_slice(&std::fs::read(&override_path).unwrap()).unwrap();
+    assert!(persisted["projects"].get(project_key).is_none());
+}
+
+#[tokio::test]
+async fn model_op_overrides_are_isolated_by_project() {
+    let sandbox = Sandbox::with_config(Some("tui-model: cmd/user\n"));
+    let first = sandbox.join("first-project");
+    let second = sandbox.join("second-project");
+    for (root, model) in [(&first, "cmd/first"), (&second, "cmd/second")] {
+        std::fs::create_dir_all(root.join(".gremlins")).unwrap();
+        std::fs::write(
+            root.join(".gremlins/settings.yaml"),
+            format!("tui-model: {model}\n"),
+        )
+        .unwrap();
+    }
+    let first_show = serde_json::json!({"op": "model", "project_root": first});
+    let second_show = serde_json::json!({"op": "model", "project_root": second});
+    let first_settings = handle_model(&first_show).await;
+    let second_settings = handle_model(&second_show).await;
+    assert_eq!(first_settings["type"], "ok");
+    assert_eq!(first_settings["model"], "cmd/first");
+    assert_eq!(first_settings["source"], "tui-model");
+    assert_eq!(second_settings["type"], "ok");
+    assert_eq!(second_settings["model"], "cmd/second");
+    assert_eq!(second_settings["source"], "tui-model");
+
+    let first_set = handle_model(&serde_json::json!({
+        "op": "model", "project_root": first, "model": "cmd/first-override"
+    }))
+    .await;
+    assert_eq!(first_set["type"], "ok");
+    assert_eq!(first_set["model"], "cmd/first-override");
+    assert_eq!(first_set["source"], "tui.json");
+    assert_eq!(handle_model(&first_show).await, first_set);
+    assert_eq!(handle_model(&second_show).await, second_settings);
+
+    let second_set = handle_model(&serde_json::json!({
+        "op": "model", "project_root": second, "model": "cmd/second-override"
+    }))
+    .await;
+    assert_eq!(second_set["type"], "ok");
+    assert_eq!(second_set["model"], "cmd/second-override");
+    assert_eq!(second_set["source"], "tui.json");
+    // Writing another project must merge, not replace, the override file.
+    assert_eq!(handle_model(&first_show).await, first_set);
+    assert_eq!(handle_model(&second_show).await, second_set);
+
+    let cleared = handle_model(&serde_json::json!({
+        "op": "model", "project_root": first, "clear": true
+    }))
+    .await;
+    assert_eq!(cleared, first_settings);
+    assert_eq!(handle_model(&first_show).await, first_settings);
+    assert_eq!(handle_model(&second_show).await, second_set);
 }
 
 #[tokio::test]
@@ -492,30 +560,36 @@ async fn model_op_unconfigured_reports_null_fields() {
 
 #[tokio::test]
 async fn model_op_invalid_spec_does_not_create_override() {
-    let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
+    let sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
 
-    let resp = handle_model(&serde_json::json!({"op": "model", "model": "not-a-model"})).await;
+    let resp = handle_model(
+        &serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "not-a-model"}),
+    )
+    .await;
     assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
     assert!(!override_path.exists());
 }
 
 #[tokio::test]
 async fn model_op_unknown_provider_does_not_create_override() {
-    let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
+    let sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
 
-    let resp = handle_model(&serde_json::json!({"op": "model", "model": "fake/m"})).await;
+    let resp = handle_model(
+        &serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "fake/m"}),
+    )
+    .await;
     assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
     assert!(!override_path.exists());
 }
 
 #[tokio::test]
 async fn model_op_unknown_profile_does_not_create_override() {
-    let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
+    let sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
 
-    let resp = handle_model(&serde_json::json!({"op": "model", "model": "profile/nope"})).await;
+    let resp = handle_model(&serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "profile/nope"})).await;
     assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
     assert!(!override_path.exists());
 }
@@ -610,6 +684,7 @@ async fn handle_artifact_reads_live_run_map_store() {
         "helpful",
         &project_root,
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let id = gremlin.id.to_string();
@@ -772,6 +847,7 @@ fn create_chat_gremlin_seeds_project_root() {
         "you are helpful",
         &project_root,
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
 
@@ -813,6 +889,7 @@ fn create_chat_gremlin_seeds_environment() {
         "you are helpful",
         &project_root,
         &env,
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
 
@@ -833,6 +910,7 @@ async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
         "helpful",
         sandbox.path(),
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let dir = gremlin.state.state_dir();
@@ -924,6 +1002,7 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
         "helpful",
         &project_root,
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let id = gremlin.id.to_string();

@@ -450,6 +450,57 @@ is machine output, not the authoring format. Prompt files are read at launch
 and captured in the snapshot. Scripts are not captured: resumed runs use the
 current scripts.
 
+### Project settings
+
+Commit `settings.yaml` beside your gremlin definitions in the project's overlay
+(normally `.gremlins/settings.yaml`). It configures models and limits for that
+project's runs and chat, layered over `~/.config/gremlins/settings.yaml`.
+Use `/config` in the TUI to show the models chat and runs resolve to, the other
+settings in effect for the current project, and the files read. Under `runs`,
+`model-by-stage` beats `default-model-by-stage`; a definition or `--model` can
+choose other models.
+
+The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
+`default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
+`max-prompt-bytes`, `compaction`, `landscape`, and `backoff`. Unknown keys are
+errors. `paths` configures the daemon and is an error in a project file, with
+any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
+
+For each setting, precedence is project file, user file, environment variable,
+then built-in default, with these merge rules:
+
+- `default-model-by-stage`, `default-task-models`, and `skill-overrides` merge
+  entry by entry; project entries win.
+- `model-profiles` merge by name. A project profile replaces the entire user
+  profile of that name, rather than inheriting its fields. A project can refer
+  to a profile defined only in the user file.
+- `backoff.turn-retry` and `backoff.timeout-retry` merge separately. Each
+  project's list replaces the corresponding user's list.
+- `compaction.threshold-tokens` and `landscape.max-tool-tokens` are individual
+  values; a project's value wins.
+- Empty `default-model` and `tui-model` values count as unset, so the user's
+  value still applies. `paths` always comes from the user file.
+- `GREMLINS_COMPACTION_THRESHOLD_TOKENS` is the exception to file precedence:
+  it overrides both files.
+
+Settings are read once at launch, again at resume, and on every chat turn.
+Runs read the file from the overlay their definition comes from, never from
+the run's worktree. Chat uses the requesting project's overlay. A missing
+project file leaves the user's settings unchanged. Validation also reads the
+file; invalid project settings prevent launch or resume, and fail the current
+chat turn without preventing a later turn from rereading the corrected file.
+
+Definition settings and `--model` keep their existing precedence over these
+settings. `/model` saves a choice per project in `tui.json` in the user config
+directory. That choice overrides both files' `tui-model` for that project.
+Automatic compaction is off for chat unless `GREMLINS_COMPACTION_THRESHOLD_TOKENS`
+is set; chat's subagents still use the configured compaction threshold.
+
+Inspection and control commands (`ls`, `info`, `log`, `stop`, `clean`, `land`,
+and `/watch`) and opening the TUI do not read the project file, so broken
+settings do not prevent inspecting or stopping runs. `drag` continues to use
+only the user's settings.
+
 ### Header and settings
 
 Every pipeline starts with a `---` header containing a required `description`
@@ -806,7 +857,7 @@ Resume `--model` replaces selection pins for remaining or rerun work instead.
 
 #### Model profile example
 
-In `~/.config/gremlins/settings.yaml`:
+In `~/.config/gremlins/settings.yaml` or [project settings](#project-settings):
 
 ```yaml
 model-profiles:
@@ -836,7 +887,7 @@ effective model of their stage, not an old task-model pin.
 
 Copilot stages and Task overrides automatically use the HTTP endpoint advertised
 by the authenticated account's `/models` catalog for the exact model ID. For example,
-in `settings.yaml`:
+in [`settings.yaml`](#project-settings):
 
 ```yaml
 model-profiles:
@@ -987,10 +1038,22 @@ The boss resumes from its child-spawn stage and proceeds with the next iteration
 ### settings.yaml backoff schedules
 
 Retry backoff schedules are configurable in `~/.config/gremlins/settings.yaml`
-under a `backoff:` block. Each key is an ordered list of delays in seconds;
+or [project settings](#project-settings) under a `backoff:` block. Each key is an
+ordered list of delays in seconds;
 the agent loop retries with `schedule[0]`, then `schedule[1]`, and so on
-until the list is exhausted. Present keys replace their default schedule, and
-an omitted section or key falls back to the default.
+until the list is exhausted. `turn-retry` and `timeout-retry` are resolved
+independently: a project list replaces the corresponding user list in full;
+an omitted project key inherits
+the user list. If neither file supplies a key, its built-in default applies.
+
+Six effective limits are snapshotted at launch, at resume start, and at the start
+of every chat turn: the tool-output byte cap (`max-tool-output-bytes`), prompt
+byte cap (`max-prompt-bytes`), compaction token threshold
+(`compaction.threshold-tokens`), Landscape token budget
+(`landscape.max-tool-tokens`), and both retry schedules below. Agent loops,
+conversations, tools, and Task children use that snapshot rather than rereading
+global limits. Settings changes take effect at the next snapshot boundary, not
+mid-run or mid-turn.
 
 ```yaml
 backoff:
@@ -1003,10 +1066,47 @@ backoff:
 | `turn-retry` | `[2.0, 5.0, 10.0, 60.0, 120.0]` | Per-attempt backoff, in seconds, for retryable stream errors (429 / 5xx / no-HTTP-status) retried against the same turn. |
 | `timeout-retry` | `[5.0, 15.0, 30.0]` | Per-attempt backoff, in seconds, for stream idle-timeout retries. |
 
+### settings.yaml skill overrides
+
+Use `skill-overrides:` in `~/.config/gremlins/settings.yaml` or
+[project settings](#project-settings) to override individual skills by name:
+
+```yaml
+skill-overrides:
+  code-review: on
+  deploy: name-only
+  release: user-invocable-only
+  legacy: off
+```
+
+| Value | Model's skill index and `LoadSkill` | `/skills` and `/skill` |
+|---|---|---|
+| `on` | As the skill's own `SKILL.md` says | As `SKILL.md` says |
+| `name-only` | Listed by name with no description; `LoadSkill` works | As `SKILL.md` says |
+| `user-invocable-only` | Not listed; `LoadSkill` refuses it | As `SKILL.md` says |
+| `off` | Not found | Not found |
+
+`name-only` does not expose a skill whose `SKILL.md` disables model invocation.
+`user-invocable-only` acts like `disable-model-invocation: true`. Other values
+are errors. Skills remain a chat feature, unavailable to pipeline stages and
+`Task` workers.
+
+Omitted skills retain their declared behavior. Overrides merge by skill name:
+project entries replace matching user entries; omitted project entries inherit
+user overrides. A project can use `on` to restore a skill disabled by the user
+file. An empty map does not clear inherited overrides. Unknown skill names have
+no effect and produce no warning.
+
+Overrides apply after project skills replace user skills of the same name, so
+turning off a project skill does not reveal its user-global counterpart. Project
+skills live in `skills/` under the configured overlay directory. `/skills` and
+`/skill` reread the merged settings when typed; invalid settings report an error
+without listing or activating a skill.
+
 ### settings.yaml landscape settings
 
-The `landscape:` block in `~/.config/gremlins/settings.yaml` groups
-landscape-related configuration:
+The `landscape:` block in `~/.config/gremlins/settings.yaml` or
+[project settings](#project-settings) groups landscape-related configuration:
 
 ```yaml
 landscape:
@@ -1034,8 +1134,8 @@ The tool returns directory trees with headers ending in `/`, file headers
 ending in `:`, and item lists on the same line. It accepts an optional
 `token_budget` parameter that applies skeletonization and depth back-off when
 the tree is too large; when `token_budget` is omitted the default comes from
-`landscape.max-tool-tokens` in `settings.yaml` (unset by default, meaning no
-cap). When the budget is exceeded the tool returns `Error: budget exceeded`
+`landscape.max-tool-tokens` in [`settings.yaml`](#project-settings) (unset by
+default, meaning no cap). When the budget is exceeded the tool returns `Error: budget exceeded`
 so the model can retry with a lower depth or narrower path.
 
 - Directory traversal respects `.gitignore` via the `ignore` crate.
@@ -1066,15 +1166,19 @@ relied on in its result when the parent needs it.
 
 ### Prompt size limits
 
-Proactive conversation compaction has been removed: a transcript is now
-replayed verbatim for the whole run, so the only ceiling is the hard
-`max-prompt-bytes` limit (default 1.5 MiB, `GREMLINS_MAX_PROMPT_BYTES`).
-Exceeding it fails the request with `PromptTooLarge` rather than silently
-dropping earlier turns.
+Automatic conversation compaction runs before the next request when the
+**previous request's prompt token count exceeds** the configured threshold.
+Set the threshold with `compaction.threshold-tokens` in
+[`settings.yaml`](#project-settings) or
+`GREMLINS_COMPACTION_THRESHOLD_TOKENS`; the environment variable takes precedence
+over the file setting. Automatic compaction is off for chat unless that
+environment variable is explicitly set; chat's subagents still use the configured
+threshold.
 
-The `compaction:` block in `settings.yaml` (`threshold-tokens`) and the
-`GREMLINS_COMPACTION_THRESHOLD_TOKENS` env var are still parsed and accepted
-but have no effect; they are reserved for the replacement compaction design.
+The separate hard `max-prompt-bytes` limit (default 1.5 MiB,
+`GREMLINS_MAX_PROMPT_BYTES`) still applies. Exceeding it fails the request with
+`PromptTooLarge` rather than silently dropping earlier turns. These limits use
+the snapshot described under [backoff schedules](#settingsyaml-backoff-schedules).
 
 ### Model specifier syntax
 
@@ -1158,16 +1262,14 @@ the inference payload.
 ### Filesystem overrides
 
 These are primarily for testing but can be used to redirect gremlins I/O.
-The harness itself sets `GREMLINS_PROJECT_ROOT` and `GREMLINS_OVERLAY_DIR`
-for every stage and bootstrap command, so definition authors can also rely on
-them at runtime — the override path is for testing and redirection, not the
-only way they exist.
+The harness itself sets `GREMLINS_PROJECT_ROOT` for every stage and bootstrap
+command, so definition authors can also rely on it at runtime — the override
+path is for testing and redirection, not the only way it exists.
 
 | Variable | Description |
 |---|---|
 | `GREMLINS_SANDBOX_ROOT` | Re-bases `state_root()`, `work_root()`, and `user_config_root()` under a single directory. When set, all gremlin state and worktrees live under this path. |
 | `GREMLINS_PROJECT_ROOT` | Overrides the project root directory (normally the cwd at launch time). |
-| `GREMLINS_OVERLAY_DIR` | Overrides the `.gremlins` config directory for definition/prompt discovery. |
 
 ### Internal (set by gremlins itself)
 

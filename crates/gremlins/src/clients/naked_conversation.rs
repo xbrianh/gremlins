@@ -20,6 +20,7 @@ use super::conversation::{Conversation, PendingPrompt, RunArtifact, TurnScript, 
 /// agent-loop transcript machinery without depending on
 /// `crate::conversation`.
 pub(crate) struct NakedConversation {
+    limits: crate::config::RunLimits,
     history: Vec<rig_core::completion::Message>,
     next_prompt: PendingPrompt,
     preserve_reasoning: bool,
@@ -28,8 +29,13 @@ pub(crate) struct NakedConversation {
 }
 
 impl NakedConversation {
-    pub(crate) fn with_history(prompt: &str, history: Vec<rig_core::completion::Message>) -> Self {
+    pub(crate) fn with_history(
+        prompt: &str,
+        history: Vec<rig_core::completion::Message>,
+        limits: crate::config::RunLimits,
+    ) -> Self {
         Self {
+            limits,
             history,
             next_prompt: PendingPrompt::new(Message::user(prompt)),
             preserve_reasoning: false,
@@ -40,6 +46,7 @@ impl NakedConversation {
 
     fn box_self(&self) -> Box<dyn Conversation> {
         Box::new(Self {
+            limits: self.limits.clone(),
             history: self.history.clone(),
             next_prompt: self.next_prompt.clone(),
             preserve_reasoning: self.preserve_reasoning,
@@ -51,6 +58,10 @@ impl NakedConversation {
 
 #[async_trait]
 impl Conversation for NakedConversation {
+    fn limits(&self) -> &crate::config::RunLimits {
+        &self.limits
+    }
+
     fn clone_box(&self) -> Box<dyn Conversation> {
         self.box_self()
     }
@@ -89,7 +100,7 @@ impl Conversation for NakedConversation {
         system_prompt: Option<String>,
     ) -> Result<TurnScript, TurnScriptError> {
         let next_user_prompt = self.next_prompt.for_request();
-        let limit = crate::config::max_prompt_bytes();
+        let limit = self.limits.max_prompt_bytes;
         let sys_bytes = system_prompt.as_ref().map(|s| s.len() as u64).unwrap_or(0);
         let actual: u64 = sys_bytes
             + self

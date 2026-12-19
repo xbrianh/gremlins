@@ -43,15 +43,28 @@ const MISSING_DEFAULT_MODEL: &str = "gremlin definition is missing a default mod
 // ---------------------------------------------------------------------------
 
 impl StaticDefinition {
+    /// The project overlay that owns this definition, including configured overlay paths.
+    pub fn overlay_for(path: &Path) -> PathBuf {
+        // Recipe lookup may use a shared overlay, but settings belong to the definition.
+        let root = project_root_for(path);
+        let configured = config::project_overlay_dir(&root);
+        let configured = configured.canonicalize().unwrap_or(configured);
+        if path.starts_with(&configured) {
+            configured
+        } else {
+            root.join(config::OVERLAY_DIRNAME)
+        }
+    }
+
     /// Load an authored Markdown `<name>.gremlin.md` definition or an expanded JSON bundle.
     /// Both formats use the same builders and settings-based model resolution.
     pub fn from_source_file(
         path: &Path,
         model_override: Option<&str>,
-        config_default_model: Option<&str>,
+        settings: &config::Config,
     ) -> Result<Self, SchemaError> {
         if markdown_definition_name(path).is_none() {
-            return Self::from_json_file(path, model_override, config_default_model);
+            return Self::from_json_file(path, model_override, settings);
         }
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if !path.is_file() {
@@ -61,14 +74,12 @@ impl StaticDefinition {
         }
         let overlay = overlay_for(&path);
         let (expanded, sources) = super::markdown::parse_with_sources(&path, &overlay)?;
-        let settings = config::global_config()
-            .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;
         let mut definition = from_expanded_value(
             expanded.clone(),
             &path,
             model_override,
-            config_default_model,
-            Some(&settings),
+            settings.default_model(),
+            Some(settings),
         )
         .map_err(|error| contextual_error(error, &sources, &path))?;
         definition.warnings = super::markdown::diagnostics::check(&expanded, &sources)?;
@@ -80,7 +91,7 @@ impl StaticDefinition {
     fn from_json_file(
         path: &Path,
         model_override: Option<&str>,
-        config_default_model: Option<&str>,
+        settings: &config::Config,
     ) -> Result<Self, SchemaError> {
         if path.extension().is_none_or(|extension| extension != "json") {
             return Err(SchemaError::Generic(format!(
@@ -103,14 +114,12 @@ impl StaticDefinition {
             msg: error.to_string(),
         })?;
 
-        let settings = config::global_config()
-            .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;
         from_expanded_value(
             expanded,
             &path,
             model_override,
-            config_default_model,
-            Some(&settings),
+            settings.default_model(),
+            Some(settings),
         )
         .map_err(json_stage_error)
     }
@@ -1003,19 +1012,8 @@ fn land_from_json_builder(
 // Helper functions (moved from definition/static/mod.rs)
 // ---------------------------------------------------------------------------
 
-/// Honor a discovered custom overlay without redirecting unrelated project files.
 pub(super) fn overlay_for(path: &Path) -> PathBuf {
-    if let Some(overlay) = std::env::var("GREMLINS_OVERLAY_DIR")
-        .ok()
-        .map(PathBuf::from)
-    {
-        let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let overlay = overlay.canonicalize().unwrap_or(overlay);
-        if absolute.starts_with(&overlay) {
-            return overlay;
-        }
-    }
-    config::overlay_dir_without_env(&project_root_for(path))
+    config::project_overlay_dir(&project_root_for(path))
 }
 
 pub(super) fn project_root_for(path: &Path) -> PathBuf {
@@ -1400,7 +1398,11 @@ model-profiles:
                     for (loader, result) in [
                         (
                             "file",
-                            StaticDefinition::from_source_file(&path, None, None),
+                            StaticDefinition::from_source_file(
+                                &path,
+                                None,
+                                &crate::config::Config::default(),
+                            ),
                         ),
                         (
                             "expanded",
@@ -1433,14 +1435,15 @@ model-profiles:
         model_override: Option<&str>,
         config_default_model: Option<&str>,
     ) -> (Sandbox, StaticDefinition) {
-        let sandbox = Sandbox::with_config(Some(PROFILE_SETTINGS));
+        let settings_yaml = match config_default_model {
+            Some(model) => format!("{PROFILE_SETTINGS}\ndefault-model: {model}\n"),
+            None => PROFILE_SETTINGS.to_owned(),
+        };
+        let sandbox = Sandbox::with_config(Some(&settings_yaml));
+        let settings = config::Config::load().unwrap();
         let definition_path = write_definition(&sandbox, definition_json);
-        let def = StaticDefinition::from_source_file(
-            &definition_path,
-            model_override,
-            config_default_model,
-        )
-        .expect("profile reference must resolve through the JSON loader");
+        let def = StaticDefinition::from_source_file(&definition_path, model_override, &settings)
+            .expect("profile reference must resolve through the JSON loader");
         (sandbox, def)
     }
 
@@ -1885,8 +1888,12 @@ model-profiles:
             let definition_path =
                 write_definition(&sandbox, r#"{ "default_model": "cmd/true", "stages": [] }"#);
 
-            let err = StaticDefinition::from_source_file(&definition_path, None, None)
-                .expect_err("an invalid settings default-task-models spec must fail the load");
+            let err = StaticDefinition::from_source_file(
+                &definition_path,
+                None,
+                &crate::config::Config::load().unwrap(),
+            )
+            .expect_err("an invalid settings default-task-models spec must fail the load");
             let msg = err.to_string();
             assert!(
                 msg.contains("invalid default-task-models entry"),
@@ -1954,7 +1961,12 @@ model-profiles:
         let sandbox = Sandbox::with_config(Some(settings));
         let definition_path = write_definition(&sandbox, definition);
 
-        let err = StaticDefinition::from_source_file(&definition_path, None, None).expect_err(
+        let err = StaticDefinition::from_source_file(
+            &definition_path,
+            None,
+            &crate::config::Config::load().unwrap(),
+        )
+        .expect_err(
             "an invalid profile task-model overridden by a stage entry must still be rejected",
         );
         let msg = err.to_string();

@@ -58,8 +58,9 @@ pub(crate) type SessionRegistry = Arc<Mutex<HashMap<String, session_task::Sessio
 // Items consumed by mod.rs itself.
 pub(crate) use self::chat::base_process_env;
 pub(crate) use self::ops::{
-    handle_artifact, handle_create_session, handle_launch, handle_model, handle_resume, handle_rm,
-    handle_snapshot, handle_status, handle_stop, stop_session_chat_gremlin,
+    handle_artifact, handle_config, handle_create_session, handle_launch, handle_model,
+    handle_resume, handle_rm, handle_snapshot, handle_status, handle_stop,
+    stop_session_chat_gremlin,
 };
 pub(crate) use self::run_registry::LaunchResult;
 #[allow(unused_imports)]
@@ -444,6 +445,7 @@ pub(crate) async fn dispatch_op(
         "artifact" => handle_artifact(request, registry).await,
         "snapshot" => handle_snapshot(request, registry).await,
         "model" => handle_model(request).await,
+        "config" => handle_config(request).await,
         "log_level" if request.get("id").is_some() => {
             ops::handle_log_level(request, registry).await
         }

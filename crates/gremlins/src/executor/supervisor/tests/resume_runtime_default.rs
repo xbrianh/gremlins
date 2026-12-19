@@ -82,7 +82,7 @@ async fn drained(registry: &TestRegistry) {
 
 async fn assert_runtime_default_replaced(stage: Option<&str>) {
     let sandbox = Sandbox::with_config(Some("default-model: cmd/true\n"));
-    config::init_global().unwrap();
+    let settings = config::init_global().unwrap();
     let parent = seed(&sandbox);
     assert!(read_json(parent.join("definition.json"))
         .get("default_model")
@@ -92,6 +92,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         .is_none());
 
     let mut original = Gremlin::from(ID).unwrap();
+    original.install_config(settings);
     assert!(original.model_override.is_none());
     original.init_runtime(None).await.unwrap();
     assert_eq!(original.definition.default_model().to_string(), CONFIGURED);

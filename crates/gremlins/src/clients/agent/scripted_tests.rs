@@ -1,4 +1,5 @@
 //! A request-recording transport with explicitly queued stream steps.
+use crate::clients::backend::RunParams;
 use futures::{stream, StreamExt};
 use rig_core::completion::message::{Message, ToolResultContent, UserContent};
 use rig_core::completion::{CompletionRequest, Usage};
@@ -14,6 +15,45 @@ use rig_core::{
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
+
+pub(crate) struct ScriptedBackend(pub(crate) ScriptedModel);
+
+#[async_trait::async_trait]
+impl Backend for ScriptedBackend {
+    async fn run(
+        &self,
+        params: RunParams,
+        interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, RunContext};
+        let prompt = params.prompt.clone();
+        let cancel = params.cancel_token.clone().unwrap();
+        run_agent_loop(
+            self.0.clone().erase(),
+            &prompt,
+            RunContext::from_params(params),
+            cancel,
+            loop_opts(None),
+            interactive,
+        )
+        .await
+    }
+
+    fn model(&self) -> &str {
+        "chat-script"
+    }
+
+    fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
+        Some(Default::default())
+    }
+
+    fn build_model(
+        &self,
+        _: &str,
+    ) -> Option<rig_core::driver::DynModel<rig_core::operation::Completion>> {
+        Some(self.0.clone().erase())
+    }
+}
 
 pub(crate) enum Step {
     Events(Vec<Event>),
