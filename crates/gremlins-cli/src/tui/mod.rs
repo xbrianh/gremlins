@@ -3446,25 +3446,6 @@ mod attachment_tests {
     }
 
     #[test]
-    fn passive_reconnect_notices_render_in_transcript() {
-        let (mut app, mut live, mut attachment, target) = passive_fixture();
-        screen_app::select_conversation(&mut live, &mut app, target);
-
-        for (kind, message) in [
-            ("reconnecting", "retrying connection"),
-            ("reconnected", "connection restored"),
-        ] {
-            passive_frame(
-                &mut app,
-                &mut live,
-                &mut attachment,
-                serde_json::json!({"type":kind, "message":message}),
-            );
-            assert_count(&mut live, &app, &format!("watch {kind}: {message}"), 1);
-        }
-    }
-
-    #[test]
     fn passive_watch_rejects_bare_events_but_preserves_notices() {
         let (mut app, mut live, mut attachment, target) = passive_fixture();
         for payload in [

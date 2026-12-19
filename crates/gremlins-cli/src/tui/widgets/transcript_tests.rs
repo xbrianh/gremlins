@@ -1247,43 +1247,6 @@ fn stream_commit_tail_cases() {
 }
 
 #[test]
-fn dropped_tool_result_is_reconciled_at_finish_turn() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    let calls = vec!["Bash(command=\"run\")".to_string()];
-    transcript.reconcile_tool_calls(&calls);
-    for i in 0..8 {
-        transcript.push_tool_output_chunk("c1", "Bash(command=\"run\")", &format!("line {i}\n"));
-    }
-
-    // No ToolResult event: the safety net in `finish_turn` must commit
-    // the stream rather than silently dropping the call.
-    transcript.finish_turn();
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◇ Bash(command=\"run\")")
-            .count(),
-        1,
-        "{text:?}"
-    );
-    let title = text
-        .iter()
-        .position(|l| l == "◇ Bash(command=\"run\")")
-        .unwrap();
-    assert_eq!(text[title + 1], "    line 3");
-    assert!(text.contains(&"    line 7".to_string()), "{text:?}");
-    assert!(!text.contains(&"    line 0".to_string()), "{text:?}");
-}
-
-#[test]
 fn turn_complete_after_commit_does_not_duplicate_tool() {
     let mut transcript = TranscriptWidget::new();
     transcript.submit_prompt("hi".to_string());

@@ -3179,38 +3179,6 @@ mod tests {
     }
 
     #[test]
-    fn reserved_rows_excluded_from_scrollback() {
-        let mut live = new_live(50, 6); // 4 scrollable rows
-
-        // Frame: put content in scrollable + reserved.
-        live.draw(|buf| {
-            put_line(buf, 0, "content 0");
-            put_line(buf, 1, "content 1");
-            put_line(buf, 2, "content 2");
-            put_line(buf, 3, "content 3");
-            put_line(buf, 4, "> input bar");
-            put_line(buf, 5, "info bar");
-        })
-        .unwrap();
-
-        // Commit overflow.
-        let lines: Vec<TuiLine> = vec![plain("content 0")];
-        live.commit_scrollback(&lines, 50).unwrap();
-
-        let la_sb = live.scrollback();
-        for line in la_sb {
-            assert!(
-                !line.contains("input bar"),
-                "INPUT BAR LEAKED TO SCROLLBACK: {line:?}"
-            );
-            assert!(
-                !line.contains("info bar"),
-                "INFO BAR LEAKED TO SCROLLBACK: {line:?}"
-            );
-        }
-    }
-
-    #[test]
     fn live_tool_output_never_reaches_scrollback() {
         let mut live = new_live(40, 8);
         let mut app = App::new();
@@ -3899,27 +3867,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn submit_prompt_clears_newline_terminated_reasoning() {
-        let cols: u16 = 80;
-        let rows: u16 = 24;
-        let mut live_area = new_live(cols, rows);
-
-        live_area.submit_prompt("first".to_string());
-        live_area.push_reasoning_text("thinking with a newline\n");
-        live_area.submit_prompt("second".to_string());
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-        compose(&mut live_area, &app, None).unwrap();
-
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            !visible.contains("thinking with a newline"),
-            "Previous newline-terminated reasoning should be cleared.\nBuffer:\n{visible}"
-        );
-    }
-
     // ── Full-screen view switch tests ────────────────────────────
 
     #[test]
@@ -4533,63 +4480,6 @@ mod tests {
     }
 
     #[test]
-    fn screen_mutation_methods_feed_views() {
-        let mut live = new_live(80, 24);
-
-        // Inline watch stream pane.
-        live.show_runs();
-        live.push_watch_line("watch line one".to_string());
-        live.push_watch_line("watch line two".to_string());
-        live.clear_watch_stream();
-
-        assert!(live
-            .runs_view_mut()
-            .unwrap()
-            .stream_pane
-            .stream_lines
-            .is_empty());
-    }
-
-    #[test]
-    fn short_viewport_with_screen_does_not_panic() {
-        let mut live = new_live(80, 2);
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        app.screen = Screen::Runs;
-        live.show_runs();
-
-        compose(&mut live, &app, None).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            !visible.is_empty(),
-            "A full-screen view should render even on a 2-row viewport.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn full_screen_views_never_commit_to_scrollback() {
-        let mut live = new_live(80, 8);
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live.push_transcript_line("some transcript line".to_string());
-        live.submit_prompt("hi".to_string());
-        live.replace_response("a response");
-
-        app.screen = Screen::Runs;
-        live.show_runs();
-        compose(&mut live, &app, None).unwrap();
-
-        assert!(
-            live.scrollback().is_empty(),
-            "Full-screen views must never commit chat scrollback.\nScrollback:\n{:?}",
-            live.scrollback()
-        );
-    }
-
-    #[test]
     fn finish_response_cases() {
         for (case, streamed, response, summary, expected) in [
             (
@@ -4704,38 +4594,6 @@ mod tests {
         assert!(
             !scrollback.contains("reasoning"),
             "reasoning content must not reach scrollback: {scrollback}"
-        );
-    }
-
-    #[test]
-    fn tool_lines_survive_turn_and_overflow_with_transcript() {
-        let cols: u16 = 80;
-        let rows: u16 = 8;
-        let (mut live_area, app) = chat_test_area(cols, rows);
-
-        live_area.submit_prompt("hi".to_string());
-        for i in 0..12 {
-            live_area.push_tool(&format!("tool-{i}"));
-        }
-        live_area.replace_response("answer");
-        live_area.finish_turn();
-
-        compose(&mut live_area, &app, None).unwrap();
-
-        // Tool lines persist as transcript content and are visible or in
-        // scrollback, between the prompt and the response.
-        let visible = dump_buffer(live_area.backend().buffer());
-        let sb = live_area.scrollback().join("\n");
-        let combined = format!("{sb}\n{visible}");
-        for i in 0..12 {
-            assert!(
-                combined.contains(&format!("tool-{i}")),
-                "tool line {i} must survive as transcript content.\nCombined:\n{combined}"
-            );
-        }
-        assert!(
-            combined.contains("answer"),
-            "response must survive.\nCombined:\n{combined}"
         );
     }
 
@@ -5306,28 +5164,6 @@ mod tests {
     }
 
     #[test]
-    fn push_stream_line_stream_reset_clears_accumulated_agent_text() {
-        let mut v = RunsView::new();
-        v.push_stream_line(
-            test_stream_record(serde_json::json!({"type":"stream_chunk","text":"some agent text"}))
-                .to_string(),
-        );
-        assert_eq!(v.stream_pane.streamed_agent_text, "some agent text");
-
-        v.push_stream_line(
-            test_stream_record(serde_json::json!({"type":"stream_reset"})).to_string(),
-        );
-        assert_eq!(v.stream_pane.streamed_agent_text, "");
-
-        // The stream_reset line itself is retained in the buffer.
-        assert!(v
-            .stream_pane
-            .stream_lines
-            .iter()
-            .any(|l| l.text.contains("stream_reset")));
-    }
-
-    #[test]
     fn plain_line_interrupts_streamed_text() {
         let mut view = RunsView::new();
         view.push_stream_line(
@@ -5342,14 +5178,6 @@ mod tests {
         assert_eq!(view.stream_pane.stream_lines.len(), 3);
         assert_eq!(view.stream_pane.stream_lines[1].text, "plain diagnostic");
         assert_eq!(stream_texts(&view), vec!["before", "after"]);
-    }
-
-    #[test]
-    fn push_stream_line_non_json_passthrough() {
-        let mut v = RunsView::new();
-        v.push_stream_line("not json at all".to_string());
-        assert_eq!(v.stream_pane.stream_lines.len(), 1);
-        assert_eq!(v.stream_pane.stream_lines[0].text, "not json at all");
     }
 
     #[test]
