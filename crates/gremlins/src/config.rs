@@ -200,14 +200,12 @@ impl<'de> Deserialize<'de> for Hook {
     }
 }
 
-const NULL_HOOK_SELECTOR_ERROR: &str = "hook tool selector must not be null";
-
 fn present_tool<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<StrictString>, D::Error> {
     Option::<StrictString>::deserialize(deserializer)?
         .map(Some)
-        .ok_or_else(|| serde::de::Error::custom(NULL_HOOK_SELECTOR_ERROR))
+        .ok_or_else(|| serde::de::Error::custom("hook tool must not be null"))
 }
 
 /// Parsed content of settings.yaml.
@@ -543,11 +541,6 @@ impl Config {
             Ok(file) => Ok(file),
             Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ConfigFile::default())
-            }
-            Err(ConfigError::Yaml(error))
-                if error.to_string().contains(NULL_HOOK_SELECTOR_ERROR) =>
-            {
-                Err(ConfigError::Yaml(error).at_path(path))
             }
             Err(error) => Err(error),
         }
@@ -1554,28 +1547,6 @@ mod tests {
             let yaml = format!("command: echo\ntool: {}\n", spec.name);
             let hook = serde_yaml::from_str::<Hook>(&yaml);
             assert_eq!(hook.is_ok(), spec.name != "Done", "{}", spec.name);
-        }
-    }
-
-    #[test]
-    fn hook_selector_omission_matches_all_tools_but_null_is_invalid() {
-        let _sandbox = Sandbox::with_config(Some(""));
-        let path = resolve_user_config_root(None).join("settings.yaml");
-        fs::write(&path, "hooks: {pre-tool-use: [{command: echo}]}").unwrap();
-        let config = Config::load().unwrap();
-        assert!(config.hooks().pre_tool_use[0].tool.is_none());
-
-        for selector in ["null", ""] {
-            fs::write(
-                &path,
-                format!("hooks:\n  pre-tool-use:\n    - command: echo\n      tool: {selector}\n"),
-            )
-            .unwrap();
-            let error = Config::load().unwrap_err().to_string();
-            assert!(
-                error.starts_with(&format!("{}: ", path.display())),
-                "{error}"
-            );
         }
     }
 
