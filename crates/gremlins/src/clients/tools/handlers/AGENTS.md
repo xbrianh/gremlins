@@ -18,7 +18,7 @@ the defaults.
 | File | Tool | Notes |
 |---|---|---|
 | `mod.rs` | — | Module declarations and `default_registry()` — the single place all 12 handlers are wired into a `ToolRegistry`. |
-| `bash.rs` | Bash | Shell command execution. Owns process groups and timeout enforcement, stdout/stderr live streaming with `LineScanner`, and environment injection via `apply_env_to_command`. Persists command output through the runtime's command-stream handle and returns capped previews with `bash://<id>` references; keeps dispatch capping disabled and returns the structured exit code unchanged. |
+| `bash.rs` | Bash | Shell command execution. Owns process groups and timeout enforcement, stdout/stderr live streaming with `LineScanner`, and environment injection via `apply_env_to_command`. Persists command output through the runtime's command-stream handle and returns capped previews with `bash://<id>` references; keeps dispatch capping disabled and returns structured `Succeeded`, `Failed`, `TimedOut`, or `Running` status independently of the preview text. |
 | `done.rs` | Done | Completion signal. Returns its `summary` argument as prose. The only handler with `completion() == true` — the loop consults this to detect turn-end. |
 | `edit.rs` | Edit | Batched file editing. `parse_edits` normalizes input formats, `apply_edits` applies chained search-and-replace with scope disambiguation, `render_success` produces context windows around changes, `edit_not_found_diagnostic` generates divergence reports for failed matches. The only handler with `repair_args()`. |
 | `glob.rs` | Glob | File globbing. Wraps the `glob` crate with sandbox-aware path resolution. |
@@ -65,7 +65,9 @@ Done's primary summary detail is truncated to 200 characters.
   context (cwd, env, sandbox roots, telemetry channels) comes from
   `AgentLoopRuntime`, passed in at invoke time.
 - **Handlers don't audit.** Audit logging happens in `dispatch.rs` after
-  invoke returns. Handlers just return a `ToolOutcome`.
+  invoke returns. Handlers just return a `ToolOutcome` with exactly `text` and
+  `status`. Fallible text helpers return `Result<String, String>` and convert
+  through `ToolOutcome::from`; never classify failures by inspecting prose.
 - **Sandbox policy lives in the handler.** Each handler's `sandbox_check()`
   receives the runtime context and parsed args, and returns `None` (allowed)
   or `Some(error)` (denied). The sandbox module (`sandbox.rs`) provides the
@@ -92,7 +94,8 @@ Done's primary summary detail is truncated to 200 characters.
   `repair_args()`.
 - **Task delegates to the agent loop.** The handler itself only validates
   args and calls `task_fn`; the actual nested loop logic lives in
-  `clients/agent/agent_loop.rs`.
+  `clients/agent/agent_loop.rs`. Adding the Task result header preserves the
+  child runner's status unchanged.
 
 ## Where to look for…
 

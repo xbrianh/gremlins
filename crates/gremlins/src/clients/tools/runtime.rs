@@ -5,35 +5,30 @@ use std::sync::Arc;
 
 use crate::clients::conversation::Conversation;
 use crate::clients::path_context::PathContext;
-use crate::events::{EventKind, EventRoute};
+use crate::events::{EventKind, EventRoute, ToolStatus};
 use crate::task_kind::TaskKind;
 
 type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolOutcome> + Send>>;
 
-/// Output of a tool invocation: the prose text the model sees.
+/// Display text and structured status of a tool invocation.
+#[derive(Debug)]
 pub(crate) struct ToolOutcome {
-    /// The prose output (text result) from the tool.
-    pub output: String,
-    /// Structured process exit code, when the tool ran a process.
-    ///
-    /// Tools that do not run a process leave this `None`. Bash also emits the
-    /// `[exit N]\n` text prefix as part of its model-facing contract.
-    pub exit_code: Option<i32>,
+    pub text: String,
+    pub status: ToolStatus,
 }
 
-impl ToolOutcome {
-    /// Build an outcome with prose output and no exit code.
-    pub(crate) fn text(output: impl Into<String>) -> Self {
-        Self {
-            output: output.into(),
-            exit_code: None,
+impl From<Result<String, String>> for ToolOutcome {
+    fn from(result: Result<String, String>) -> Self {
+        match result {
+            Ok(text) => Self {
+                text,
+                status: ToolStatus::Succeeded,
+            },
+            Err(text) => Self {
+                text,
+                status: ToolStatus::Failed,
+            },
         }
-    }
-
-    /// Attach a structured exit code to this outcome.
-    pub(crate) fn with_exit_code(mut self, code: i32) -> Self {
-        self.exit_code = Some(code);
-        self
     }
 }
 

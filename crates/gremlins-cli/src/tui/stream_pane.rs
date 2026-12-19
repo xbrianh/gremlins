@@ -1,5 +1,6 @@
 //! Inline watch stream retention, reconciliation, and line rendering.
 
+use gremlins::events::ToolStatus;
 use std::collections::{HashMap, VecDeque};
 
 use ratatui::{
@@ -34,6 +35,7 @@ pub(super) enum StreamKind {
 pub(super) struct StreamEntry {
     pub(super) kind: StreamKind,
     pub(super) text: String,
+    status: ToolStatus,
 }
 
 impl StreamEntry {
@@ -41,12 +43,13 @@ impl StreamEntry {
         Self {
             kind,
             text: text.into(),
+            status: ToolStatus::Succeeded,
         }
     }
 
     fn render(&self) -> Line<'static> {
         let style = match self.kind {
-            StreamKind::Tool => return completed_tool_line(&self.text),
+            StreamKind::Tool => return completed_tool_line(&self.text, self.status),
             StreamKind::Reasoning => Style::default()
                 .fg(DEFAULT_THEME.accent_secondary)
                 .add_modifier(Modifier::ITALIC),
@@ -199,10 +202,20 @@ impl StreamPane {
                     false,
                 )
             }
-            EventKind::ToolOutputChunk { name, text, .. }
-            | EventKind::ToolResult {
-                name, output: text, ..
-            } => StreamEntry::new(
+            EventKind::ToolResult {
+                name,
+                output,
+                status,
+                ..
+            } => {
+                let mut entry = StreamEntry::new(
+                    StreamKind::Tool,
+                    format!("{name} {}", output.lines().next().unwrap_or("")),
+                );
+                entry.status = *status;
+                entry
+            }
+            EventKind::ToolOutputChunk { name, text, .. } => StreamEntry::new(
                 StreamKind::Tool,
                 format!("{name} {}", text.lines().next().unwrap_or("")),
             ),
@@ -471,7 +484,7 @@ mod tests {
             json!({"type":"tool_output_chunk","id":"t1","name":"Bash",
                 "call":"Bash(command=ls)","text":"partial output\nsecond line"}),
             json!({"type":"tool_result","id":"t1","name":"Bash",
-                "call":"Bash(command=ls)","output":"final output\nsecond line"}),
+                "call":"Bash(command=ls)","output":"final output\nsecond line","status":"succeeded"}),
         ] {
             push(&mut pane, "one", event);
         }

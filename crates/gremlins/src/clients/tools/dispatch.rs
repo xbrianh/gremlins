@@ -7,6 +7,7 @@ use super::util::{parse_args, truncate_with_marker};
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::util::req_str;
 use crate::core::paths::resolve;
+use crate::events::ToolStatus;
 
 /// Dispatch a single tool call. `conv` is the parent conversation;
 /// fan-out handlers (`Task`) use it to seed a child loop.
@@ -17,43 +18,16 @@ pub(crate) async fn invoke_with_conversation(
     args_json: &str,
     conv: &dyn Conversation,
 ) -> ToolOutcome {
-    // Skills-gated tools are never available when no skills are configured.
-    // The registry provides `skills_gated()` as a trait hook so dispatch never
-    // names a tool.
-    let registry = global_registry();
-    let handler = registry.handlers.get(name);
-    if let Some(h) = handler {
-        if ctx.discovered_skills.is_none() && h.skills_gated() {
-            return ToolOutcome::text(format!("Error: unknown tool {name}"));
+    let (handler, repaired_json) = match preflight(name, ctx, args_json) {
+        Ok(prepared) => prepared,
+        Err(text) => {
+            return ToolOutcome {
+                text,
+                status: ToolStatus::Rejected,
+            }
         }
-    }
-
-    if let Some(allowed) = &ctx.allowed_tools {
-        // Gate: bypass the filter when the tool is always-available (Task /
-        // Done), is a skills-gated tool in a session with skills configured,
-        // or is explicitly listed in the allowlist.
-        let skills_bypass =
-            handler.map(|h| h.skills_gated()).unwrap_or(false) && ctx.discovered_skills.is_some();
-        if !always_available(name) && !skills_bypass && !allowed.iter().any(|n| n == name) {
-            return ToolOutcome::text(format!("Error: unknown tool {name}"));
-        }
-    }
-    let mut args = match parse_args(args_json) {
-        Ok(args) => args,
-        Err(_) => return ToolOutcome::text("Error: invalid arguments"),
-    };
-    let repaired_json = match handler.map(|h| h.repair_args(&mut args)) {
-        Some(Err(err)) => return ToolOutcome::text(err),
-        Some(Ok(true)) => Some(args.to_string()),
-        _ => None,
     };
     let args_json = repaired_json.as_deref().unwrap_or(args_json);
-    if let Some(err) = validate_tool_args(name, &args) {
-        return ToolOutcome::text(err);
-    }
-    if let Some(err) = check_tool(name, ctx, &args) {
-        return ToolOutcome::text(err);
-    }
 
     // Short-circuit Landscape when PathContext has a pre-resolved outline
     // for the requested file path. This runs after skills-gated gating,
@@ -68,14 +42,39 @@ pub(crate) async fn invoke_with_conversation(
     }
 
     // Dispatch through the registry.
-    let mut outcome = match handler {
-        Some(h) => h.invoke(id, ctx, conv, args_json).await,
-        None => {
-            return ToolOutcome::text(format!("Error: unknown tool {name}"));
-        }
-    };
-    outcome.output = cap_output(name, outcome.output, ctx.limits.max_tool_output_bytes);
+    let mut outcome = handler.invoke(id, ctx, conv, args_json).await;
+    outcome.text = cap_output(name, outcome.text, ctx.limits.max_tool_output_bytes);
     outcome
+}
+
+fn preflight(
+    name: &str,
+    ctx: &AgentLoopRuntime,
+    args_json: &str,
+) -> Result<(&'static dyn super::registry::ToolHandler, Option<String>), String> {
+    let unknown = || format!("Error: unknown tool {name}");
+    let handler = global_registry().handlers.get(name);
+    let skills_available = ctx.discovered_skills.is_some();
+    let skills_gated = handler.is_some_and(|handler| handler.skills_gated());
+    if skills_gated && !skills_available {
+        return Err(unknown());
+    }
+    if let Some(allowed) = &ctx.allowed_tools {
+        let skills_bypass = skills_gated && skills_available;
+        if !always_available(name) && !skills_bypass && !allowed.iter().any(|n| n == name) {
+            return Err(unknown());
+        }
+    }
+    let mut args = parse_args(args_json).map_err(|_| "Error: invalid arguments".to_string())?;
+    let repaired_json = handler
+        .map(|handler| handler.repair_args(&mut args))
+        .transpose()?
+        .unwrap_or(false)
+        .then(|| args.to_string());
+    if let Some(err) = validate_tool_args(name, &args).or_else(|| check_tool(name, ctx, &args)) {
+        return Err(err);
+    }
+    Ok((handler.ok_or_else(unknown)?.as_ref(), repaired_json))
 }
 
 /// Cap output for tools that can produce unbounded results. Per-tool policy
@@ -111,7 +110,7 @@ fn path_context_serve(ctx: &AgentLoopRuntime, args_json: &str) -> Option<ToolOut
 
     // Mark the output as pre-resolved so the agent knows the outline may be
     // stale after edits and can re-run Landscape to refresh it.
-    Some(ToolOutcome::text(format!("[pre-resolved]\n{outline}")))
+    Some(Ok(format!("[pre-resolved]\n{outline}")).into())
 }
 
 /// Convenience wrapper for tests that don't need conversation contexts.
@@ -125,5 +124,5 @@ pub(crate) async fn invoke(
     let conv = Box::new(crate::clients::conversation::ConversationStub::new(""));
     invoke_with_conversation(id, name, ctx, args_json, &*conv)
         .await
-        .output
+        .text
 }

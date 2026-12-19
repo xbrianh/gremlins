@@ -7,6 +7,7 @@ use crate::clients::tools::running_command::{Completion, RunningCommand};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
 use crate::clients::tools::sandbox::bash_check;
 use crate::clients::tools::util::{parse_args, req_str};
+use crate::events::ToolStatus;
 use async_trait::async_trait;
 use std::time::Duration;
 #[cfg(test)]
@@ -49,25 +50,18 @@ impl ToolHandler for BashTool {
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        let (text, exit_code) = bash_invoke(ctx, args_json, id).await;
-        let mut outcome = ToolOutcome::text(text);
-        if let Some(code) = exit_code {
-            outcome = outcome.with_exit_code(code);
-        }
-        outcome
+        bash_invoke(ctx, args_json, id).await
     }
 }
-pub(crate) async fn bash_invoke(
-    ctx: &AgentLoopRuntime,
-    args_json: &str,
-    id: &str,
-) -> (String, Option<i32>) {
+pub(crate) async fn bash_invoke(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> ToolOutcome {
     run_bash(ctx, args_json, id).await
 }
-async fn run_bash(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> (String, Option<i32>) {
+async fn run_bash(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> ToolOutcome {
     let (mut running, timeout, explicit) = match start_bash(ctx, args_json, id).await {
         Ok(value) => value,
-        Err(error) => return (cap_plain(error, ctx.limits.max_tool_output_bytes), None),
+        Err(error) => {
+            return ToolOutcome::from(Err(cap_plain(error, ctx.limits.max_tool_output_bytes)));
+        }
     };
     if explicit {
         return handoff_command(ctx, running, false).await;
@@ -91,7 +85,7 @@ async fn handoff_command(
     ctx: &AgentLoopRuntime,
     running: RunningCommand,
     expired: bool,
-) -> (String, Option<i32>) {
+) -> ToolOutcome {
     let cap = ctx.limits.max_tool_output_bytes;
     let label = if expired {
         "still running in background"
@@ -110,13 +104,19 @@ async fn handoff_command(
         .expect("validated background table")
         .start(running, cap);
     let Some(preview) = preview else {
-        return (cap_plain(prefix, cap), None);
+        return ToolOutcome {
+            text: cap_plain(prefix, cap),
+            status: ToolStatus::Running,
+        };
     };
     let snapshot = match preview.await {
         Ok(snapshot) => snapshot,
         Err(error) => {
             prefix.push_str(&format!("[output incomplete: {error}]\n"));
-            return (cap_plain(prefix, cap), None);
+            return ToolOutcome {
+                text: cap_plain(prefix, cap),
+                status: ToolStatus::Running,
+            };
         }
     };
     if let Some(error) = snapshot.incomplete {
@@ -127,13 +127,33 @@ async fn handoff_command(
         .as_ref()
         .expect("validated store")
         .clone();
-    let text = crate::clients::tools::util::blocking_string(move || {
-        stored_result(&streams, &stream_id, &prefix, Some(snapshot.len), cap)
+    let text = crate::clients::tools::util::blocking_result(move || {
+        Ok(stored_result(
+            &streams,
+            &stream_id,
+            &prefix,
+            Some(snapshot.len),
+            cap,
+        ))
     })
     .await;
-    (text, None)
+    match text {
+        Ok(text) => ToolOutcome {
+            text,
+            status: ToolStatus::Running,
+        },
+        Err(error) => ToolOutcome::from(Err(error)),
+    }
 }
-async fn completion_result(completion: Completion, cap: u64) -> (String, Option<i32>) {
+async fn completion_result(completion: Completion, cap: u64) -> ToolOutcome {
+    let status = if completion.timed_out {
+        ToolStatus::TimedOut
+    } else {
+        match completion.status.and_then(|status| status.code()) {
+            Some(0) => ToolStatus::Succeeded,
+            _ => ToolStatus::Failed,
+        }
+    };
     let code = if completion.timed_out {
         None
     } else {
@@ -149,17 +169,20 @@ async fn completion_result(completion: Completion, cap: u64) -> (String, Option<
     if let Some(error) = completion.incomplete {
         prefix.push_str(&format!("[output incomplete: {error}]\n"));
     }
-    let text = crate::clients::tools::util::blocking_string(move || {
-        stored_result(
+    let text = crate::clients::tools::util::blocking_result(move || {
+        Ok(stored_result(
             &completion.streams,
             &completion.stream_id,
             &prefix,
             None,
             cap,
-        )
+        ))
     })
     .await;
-    (text, code)
+    match text {
+        Ok(text) => ToolOutcome { text, status },
+        Err(error) => ToolOutcome::from(Err(error)),
+    }
 }
 async fn start_bash(
     ctx: &AgentLoopRuntime,

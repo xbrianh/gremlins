@@ -17,11 +17,11 @@ from individual tool implementations (in `handlers/`).
 | `definitions.rs` | Produces model-facing `ToolDefinition` JSON schemas from `ToolSpec` tables. Handles tool filtering, skills-gated omission, and the `{TASK_MAX_PER_TURN}` / `{MAX_CONCURRENT_TOOLS}` placeholder substitution. |
 | `dispatch.rs` | The main tool-call pipeline: `invoke_with_conversation` is the single entry point. Sequence: skills-gated gate → tool-filter gate → JSON parse → handler auto-repair → schema validation → sandbox check → handler invoke → output cap. |
 | `registry.rs` | `ToolHandler` trait (the interface every handler implements) and `ToolRegistry` (name→handler map). Also contains presentation helpers (`str_detail`, `push_u64_arg`, `push_str_arg`) shared by handlers and the agent loop. |
-| `runtime.rs` | `ToolOutcome` (prose text + optional structured exit code), `SandboxMode` (Roots vs AllowAll), `AgentLoopRuntime` (the per-stage context: cwd, env, sandbox, tool filter, task callback, telemetry channels, skills, id prefix, log channel), `AgentLoopTelemetry` (stream events + live tool-output sender), `ToolOutputLine` (one live-display chunk), and `TaskFn` (the callback type for spawning nested agent loops). |
+| `runtime.rs` | `ToolOutcome` (model-facing text + `ToolStatus`), `SandboxMode` (Roots vs AllowAll), `AgentLoopRuntime` (the per-stage context: cwd, env, sandbox, tool filter, task callback, telemetry channels, skills, id prefix, log channel), `AgentLoopTelemetry` (stream events + live tool-output sender), `ToolOutputLine` (one live-display chunk), and `TaskFn` (the callback type for spawning nested agent loops). |
 | `sandbox.rs` | Path containment enforcement. `check_tool` delegates per-tool sandbox checks to each handler via `sandbox_check()`. `bash_check` does pre-flight static analysis of shell commands — it splits on `;`/`&&`/`||`, tracks simulated `cd` state, strips heredocs and subshells, and validates every path-looking token against canonical containment roots. Also contains the `check_ln_symlink` defense-in-depth check. |
 | `schema.rs` | Argument validation. `validate_tool_args` checks required fields and types against each tool's `ToolSpec` parameter schema, plus Edit-nested constraints (non-empty edits array, required `old_string`/`new_string`, integer scope fields). |
 | `tool_specs.rs` | `ToolSpec` and `FieldSpec` tables — the single source of truth for every tool's name, description, parameter names/types/descriptions/requiredness, and per-field validation flags. Also `ToolMode` (Full vs NoTools), `MAX_CONCURRENT_TOOLS` (8), `TASK_MAX_PER_TURN` (8), and `always_available()` (Task + Done). |
-| `util.rs` | Small helpers: `preview_str` (display escaping), `blocking_string` (spawn_blocking wrapper), `parse_args` (JSON parse with error message), `req_str` (required string field extraction), `truncate_to_bytes` (UTF-8-safe truncation). |
+| `util.rs` | Small helpers: `preview_str` (display escaping), `blocking_result` (spawn_blocking wrapper carrying `Result<String, String>`), `parse_args` (JSON parse with error message), `req_str` (required string field extraction), `truncate_to_bytes` (UTF-8-safe truncation). |
 | `tests.rs` | Integration tests covering the full dispatch pipeline: tool filtering, sandbox enforcement, output capping, argument validation, Bash streaming/timeout/sandbox, Grep/Glob context behavior, and the Edit batched-edit machinery. |
 
 ## Architecture
@@ -29,6 +29,10 @@ from individual tool implementations (in `handlers/`).
 ### Dispatch pipeline
 
 Every tool call flows through `dispatch::invoke_with_conversation`:
+
+Preflight returns a `Result` for tool lookup, gates, and argument checks;
+dispatch converts all pre-handler errors to `Rejected` in one place. Handler results preserve their
+status through output capping. Cached Landscape outlines are `Succeeded`.
 
 1. **Skills-gated gate** — skills-gated tools (Mischief, WebSearch) are rejected in
    headless mode with "unknown tool" (so the model cannot detect mode via
@@ -58,7 +62,9 @@ Every handler implements `ToolHandler` (in `registry.rs`). The trait
 provides hooks for dispatch policy, presentation, and containment — keeping
 tool-specific logic out of the dispatch layer:
 
-- `invoke` — the tool's actual logic
+- `invoke` — the tool's actual logic, returning text and a structured status
+- `evidence_target` — optional observed target; successful nonempty results are retained
+  by the loop as worker evidence, independently of conversation compaction
 - `max_per_message` — concurrency budget for fan-out tools (only Task)
 - `display_truncation` — TUI preview length
 - `sandbox_check` — per-tool path containment
@@ -70,6 +76,13 @@ tool-specific logic out of the dispatch layer:
   detail is truncated to 200 characters.
 - `skills_gated` — skills-availability rejection gate
 - `repair_args` — pre-validation argument repair (only Edit)
+
+`ToolStatus` is shared with events and the TUI: `Succeeded`, `Failed`,
+`TimedOut`, `Running`, or `Rejected`. Fallible text handlers convert one
+`Result<String, String>` at invocation; errors preserve their model-facing text.
+Bash and WebSearch report their process outcomes, and Task preserves its runner
+status when adding its heading. Unsuccessful completed tool titles and their
+markers are red; output and live titles keep their normal styling.
 
 ### Sandbox containment
 

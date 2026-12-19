@@ -81,9 +81,9 @@ async fn background_survives_dropping_turn_future() {
             &conv,
         )
         .await;
-        assert!(result.output.starts_with("[running in background]\n"));
-        assert_eq!(result.exit_code, None);
-        sender.send(result.output).unwrap();
+        assert!(result.text.starts_with("[running in background]\n"));
+        assert_eq!(result.status, ToolStatus::Running);
+        sender.send(result.text).unwrap();
         std::future::pending::<()>().await;
     });
     let output = tokio::time::timeout(Duration::from_secs(10), async {
@@ -111,7 +111,7 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
     ctx.command_streams = Some(CommandStreams::new(Arc::new(
         crate::executor::state::FileSystemStateStore::from_path(dir.path().join("store")),
     )));
-    let (output, code) = bash_invoke(
+    let outcome = bash_invoke(
         &ctx,
         &serde_json::json!({
             "command": "printf 'marker\\n'; exec 1>&- 2>&-; while [ ! -f release ]; do sleep 0.01; done",
@@ -121,7 +121,8 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
         "closed-output",
     )
     .await;
-    assert_eq!(code, None);
+    assert_eq!(outcome.status, ToolStatus::Running);
+    let output = outcome.text;
     let uri = stream_uri(&output);
     wait_for_output(&ctx, uri, "1|marker\n").await;
     assert_eq!(commands.list()[0]["state"], "running");
@@ -135,14 +136,14 @@ async fn explicit_background_metadata_honors_five_byte_budget() {
     let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.limits.max_tool_output_bytes = 5;
-    let (output, code) = bash_invoke(
+    let outcome = bash_invoke(
         &ctx,
         r#"{"command":"sleep 10","run_in_background":true}"#,
         "tiny-cap",
     )
     .await;
-    assert!(output.len() <= 5, "{output:?}");
-    assert_eq!(code, None);
+    assert!(outcome.text.len() <= 5, "{:?}", outcome.text);
+    assert_eq!(outcome.status, ToolStatus::Running);
     ctx.limits.max_tool_output_bytes = 0;
     let id = commands.list()[0]["id"].as_str().unwrap().to_owned();
     let output = commands.output(&id).await.unwrap();
@@ -167,10 +168,10 @@ async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once(
     )
     .await
     .expect("chat timeout should hand off without waiting for release");
-    assert!(result.output.starts_with("[still running in background]\n"));
-    assert!(result.output.ends_with("]\nbefore\n"), "{}", result.output);
-    assert_eq!(result.exit_code, None);
-    let uri = stream_uri(&result.output);
+    assert!(result.text.starts_with("[still running in background]\n"));
+    assert!(result.text.ends_with("]\nbefore\n"), "{}", result.text);
+    assert_eq!(result.status, ToolStatus::Running);
+    let uri = stream_uri(&result.text);
     assert_eq!(read_stream(&ctx, uri).await, "1|before\n");
     std::fs::write(dir.path().join("release"), "").unwrap();
     wait_for_output(&ctx, uri, "1|before\n2|after\n").await;

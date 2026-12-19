@@ -54,6 +54,7 @@ fn completed_run(
     summary: Option<String>,
     usage: UsageStats,
     conversation: Option<Box<dyn Conversation>>,
+    evidence: String,
 ) -> CompletedRun {
     CompletedRun {
         exit_code: 0,
@@ -62,6 +63,7 @@ fn completed_run(
         cost_usd: None,
         token_usage: Some(usage),
         conversation,
+        evidence,
     }
 }
 
@@ -289,6 +291,7 @@ pub(super) async fn handle_done_decision(
                 Some(done_summary),
                 usage,
                 Some(state.conv.clone_box()),
+                state.evidence.clone(),
             ))));
         }
         None => {}
@@ -434,6 +437,7 @@ pub(super) async fn handle_empty_turn(
         None,
         usage,
         Some(state.conv.clone_box()),
+        state.evidence.clone(),
     ))))
 }
 

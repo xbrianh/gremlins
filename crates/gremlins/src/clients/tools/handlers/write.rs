@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::clients::tools::registry::{str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
-use crate::clients::tools::util::{blocking_string, parse_args, req_str};
+use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{enforce, io_enforce, resolve};
 
 pub(crate) struct WriteTool;
@@ -33,43 +33,37 @@ impl ToolHandler for WriteTool {
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        ToolOutcome::text(write_invoke(ctx, args_json).await)
+        ToolOutcome::from(write_invoke(ctx, args_json).await)
     }
 }
 
-pub(crate) async fn write_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> String {
+pub(crate) async fn write_invoke(
+    ctx: &AgentLoopRuntime,
+    args_json: &str,
+) -> Result<String, String> {
     let cwd = ctx.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let args_json = args_json.to_string();
-    blocking_string(move || write_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await
+    blocking_result(move || write_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await
 }
 
-fn write_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> String {
-    let args = match parse_args(args_json) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let file_path = match req_str(&args, "file_path") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let content = match req_str(&args, "content") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+fn write_sync(
+    cwd: Option<&Path>,
+    roots: Option<&[PathBuf]>,
+    args_json: &str,
+) -> Result<String, String> {
+    let args = parse_args(args_json)?;
+    let file_path = req_str(&args, "file_path")?;
+    let content = req_str(&args, "content")?;
     let path = resolve(file_path, cwd);
     if let Some(roots) = roots {
         if let Some(err) = io_enforce(&path, roots) {
-            return err;
+            return Err(err);
         }
     }
     if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            return format!("Error: {e}");
-        }
+        std::fs::create_dir_all(parent).map_err(|e| format!("Error: {e}"))?;
     }
-    match std::fs::write(&path, content) {
-        Ok(()) => "OK".into(),
-        Err(e) => format!("Error: {e}"),
-    }
+    std::fs::write(&path, content).map_err(|e| format!("Error: {e}"))?;
+    Ok("OK".into())
 }

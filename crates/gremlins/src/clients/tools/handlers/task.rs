@@ -30,27 +30,27 @@ impl ToolHandler for TaskTool {
     ) -> ToolOutcome {
         let args = match parse_args(args_json) {
             Ok(v) => v,
-            Err(e) => return ToolOutcome::text(e),
+            Err(e) => return ToolOutcome::from(Err(e)),
         };
 
         let Some(f) = &ctx.task_fn else {
-            return ToolOutcome::text("Error: Task not available for this backend");
+            return ToolOutcome::from(Err("Error: Task not available for this backend".into()));
         };
 
         let kind_str = args.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
         if prompt.is_empty() {
-            return ToolOutcome::text("Error: Task prompt is required");
+            return ToolOutcome::from(Err("Error: Task prompt is required".into()));
         }
         let Some(kind) = TaskKind::parse(kind_str) else {
-            return ToolOutcome::text(format!(
+            return ToolOutcome::from(Err(format!(
                 "Error: unknown Task kind {kind_str:?}. Expected one of: {}",
                 TaskKind::ALL
                     .iter()
                     .map(|k| k.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
-            ));
+            )));
         };
 
         // Seed the child conversation here so the task runner does not
@@ -74,7 +74,7 @@ impl ToolHandler for TaskTool {
         )
         .await;
         // Label the result so concurrent Task outputs can be told apart.
-        let final_output = format!("# {kind}\n\n{}", child_outcome.output);
+        let final_output = format!("# {kind}\n\n{}", child_outcome.text);
         log::info!(
             "task dispatch complete: kind={kind} prompt_len={p_len} prompt_preview={p_preview:?} output_len={o_len} output_preview={o_preview:?}",
             p_len = prompt.len(),
@@ -82,6 +82,9 @@ impl ToolHandler for TaskTool {
             o_len = final_output.len(),
             o_preview = preview_str(&final_output, 300),
         );
-        ToolOutcome::text(final_output)
+        ToolOutcome {
+            text: final_output,
+            status: child_outcome.status,
+        }
     }
 }

@@ -110,15 +110,15 @@ async fn session_background_lifecycle() {
             ("natural-background", natural_command),
             ("session-background", command),
         ] {
-            let (output, code) = bash_invoke(
+            let outcome = bash_invoke(
                 &runtime,
                 &json!({"command":text,"timeout":1}).to_string(),
                 call,
             )
             .await;
-            assert_eq!(code, None, "{output}");
+            assert_eq!(outcome.status, crate::events::ToolStatus::Running);
             ids.push(
-                output
+                outcome.text
                     .split("bash://")
                     .nth(1)
                     .unwrap()

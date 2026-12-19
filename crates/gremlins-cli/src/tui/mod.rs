@@ -42,6 +42,8 @@ mod identity_tests;
 #[cfg(test)]
 mod task_tests;
 #[cfg(test)]
+mod tool_status_tests;
+#[cfg(test)]
 mod watch_motion_tests;
 #[cfg(test)]
 mod watch_reconnect_tests;
@@ -751,10 +753,14 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                 value["call"].as_str().unwrap_or(""),
                 text,
             ),
-            "tool_result" => live.commit_tool_result(
-                value["id"].as_str().unwrap_or(""),
-                value["call"].as_str().unwrap_or(""),
-            ),
+            "tool_result" => {
+                if let Some(gremlins::events::EventKind::ToolResult {
+                    id, call, status, ..
+                }) = record.as_ref().map(|record| &record.event)
+                {
+                    live.commit_tool_result(id, call, *status);
+                }
+            }
             "stream_reset" => {
                 live.clear_current_turn();
                 *reasoning = new_reasoning_band();
@@ -3575,7 +3581,7 @@ mod attachment_tests {
         assert!(progress.contains("progress body"), "{progress}");
         for value in [
             serde_json::json!({"type":"tool_output_chunk", "id":"call-1", "name":"Bash", "call":"Bash(echo hello)", "text":"tool tail"}),
-            serde_json::json!({"type":"tool_result", "id":"call-1", "name":"Bash", "call":"Bash(echo hello)", "output":"not the title"}),
+            serde_json::json!({"type":"tool_result", "id":"call-1", "name":"Bash", "call":"Bash(echo hello)", "output":"not the title", "status":"succeeded"}),
             serde_json::json!({"type":"stream_chunk", "text":"answer body"}),
             serde_json::json!({"type":"turn_complete", "text":"answer body", "tool_calls":["Bash(echo hello)"], "turn":1}),
             serde_json::json!({"type":"done", "text":"answer body", "summary":"distinct summary"}),

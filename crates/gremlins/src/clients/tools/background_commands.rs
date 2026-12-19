@@ -142,10 +142,12 @@ impl BackgroundCommands {
             }
             (id, entry.streams.clone(), header, entry.output_cap)
         };
-        Ok(super::util::blocking_string(move || {
-            super::command_output::stored_result(&streams, &id, &prefix, None, cap)
+        super::util::blocking_result(move || {
+            Ok(super::command_output::stored_result(
+                &streams, &id, &prefix, None, cap,
+            ))
         })
-        .await)
+        .await
     }
 
     pub(crate) async fn stop(&self, prefix: &str) -> Result<String, String> {

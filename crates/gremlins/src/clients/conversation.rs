@@ -315,13 +315,6 @@ pub(crate) trait Conversation: Send + Sync {
         None
     }
 
-    /// Compact digest of the Read/Grep evidence still present in the durable
-    /// transcript. Fan-out tools fold this into the parent's tool result so a
-    /// child loop's discoveries survive after the child is gone.
-    fn tool_evidence(&self) -> String {
-        collect_tool_evidence(&self.messages())
-    }
-
     /// Whether a compaction pass during [`render_turn`] replaced the
     /// prefix (e.g. auto-compaction triggered by token threshold).
     /// Defaults to `false`; [`StandardConversation`] sets this when its
@@ -329,91 +322,6 @@ pub(crate) trait Conversation: Send + Sync {
     fn compacted_prefix(&self) -> bool {
         false
     }
-}
-
-/// Upper bound on [`collect_tool_evidence`] output, so a child that read a
-/// large file cannot flood the parent's transcript.
-const MAX_EVIDENCE_BYTES: usize = 8_000;
-
-/// Summarize the Read/Grep results still present in `messages` as
-/// `label\n<output>` blocks, newest last, capped at [`MAX_EVIDENCE_BYTES`].
-fn collect_tool_evidence(messages: &[rig_core::completion::Message]) -> String {
-    use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
-
-    let mut entries: Vec<String> = Vec::new();
-    let mut pending: Vec<(rig_core::completion::message::CallId, String)> = Vec::new();
-
-    for message in messages {
-        match message {
-            rig_core::completion::Message::Assistant(ref msg) => {
-                pending = msg
-                    .content
-                    .iter()
-                    .filter_map(|item| match item {
-                        AssistantContent::ToolCall(call) => {
-                            let name = call.function.name.as_str();
-                            if name != "Read" && name != "Grep" {
-                                return None;
-                            }
-                            let target = call
-                                .function
-                                .arguments
-                                .get("file_path")
-                                .or_else(|| call.function.arguments.get("path"))
-                                .and_then(|v| v.as_str());
-                            let target = if name == "Grep" {
-                                target.unwrap_or(".")
-                            } else {
-                                target?
-                            };
-                            Some((call.id.clone(), format!("{name}: {target}")))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-            }
-            rig_core::completion::Message::User { content } => {
-                if pending.is_empty() {
-                    continue;
-                }
-                for item in content {
-                    let UserContent::ToolResult(result) = item else {
-                        continue;
-                    };
-                    let Some(position) = pending.iter().position(|(id, _)| *id == result.call)
-                    else {
-                        continue;
-                    };
-                    let text: String = result
-                        .content
-                        .iter()
-                        .filter_map(|part| match part {
-                            ToolResultContent::Text(text) => Some(text.text.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    if !text.is_empty() && !text.starts_with("Error:") {
-                        entries.push(format!("{}\n{text}", pending[position].1));
-                    }
-                    pending.remove(position);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut out = String::new();
-    for entry in entries {
-        let extra = entry.len() + if out.is_empty() { 0 } else { 2 };
-        if out.len() + extra > MAX_EVIDENCE_BYTES {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(&entry);
-    }
-    out
 }
 
 // `Box<dyn Conversation>` participates in struct cloning; delegate to `clone_box`.

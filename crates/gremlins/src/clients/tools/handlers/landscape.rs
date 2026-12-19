@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::ToolHandler;
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
-use crate::clients::tools::util::{blocking_string, parse_args, req_str};
+use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{enforce, io_enforce, resolve};
 use crate::landscape::{format_landscape_block_tool, format_outline_items, LandscapeExplorer};
 
@@ -58,11 +58,11 @@ impl ToolHandler for LandscapeTool {
         let roots = ctx.sandbox.roots().map(|r| r.to_vec());
         let args_json = args_json.to_string();
         let token_budget = ctx.limits.max_landscape_tool_tokens;
-        let out = blocking_string(move || {
+        let out = blocking_result(move || {
             landscape_sync(cwd.as_deref(), roots.as_deref(), &args_json, token_budget)
         })
         .await;
-        ToolOutcome::text(out)
+        ToolOutcome::from(out)
     }
 }
 
@@ -71,89 +71,77 @@ fn landscape_sync(
     roots: Option<&[PathBuf]>,
     args_json: &str,
     default_token_budget: Option<u64>,
-) -> String {
-    let args = match parse_args(args_json) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let file_path = match req_str(&args, "file_path") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+) -> Result<String, String> {
+    let args = parse_args(args_json)?;
+    let file_path = req_str(&args, "file_path")?;
     let path = resolve(file_path, cwd);
     if let Some(roots) = roots {
         if let Some(err) = io_enforce(&path, roots) {
-            return err;
+            return Err(err);
         }
     }
 
-    let depth: Option<usize> = match args.get("depth") {
-        None => None,
-        Some(v) => match v.as_u64() {
-            Some(n) => Some(n as usize),
-            None => return "Error: 'depth' must be a non-negative integer".into(),
-        },
-    };
+    let depth = args
+        .get("depth")
+        .map(|v| {
+            v.as_u64()
+                .map(|n| n as usize)
+                .ok_or("Error: 'depth' must be a non-negative integer")
+        })
+        .transpose()?;
+    let token_budget = args
+        .get("token_budget")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_u64()
+                .map(|n| n as usize)
+                .ok_or("Error: 'token_budget' must be a non-negative integer")
+        })
+        .transpose()?
+        .or(default_token_budget.map(|n| n as usize));
 
-    let token_budget: Option<usize> = match args.get("token_budget").filter(|v| !v.is_null()) {
-        None => default_token_budget.map(|n| n as usize),
-        Some(v) => match v.as_u64() {
-            Some(n) => Some(n as usize),
-            None => return "Error: 'token_budget' must be a non-negative integer".into(),
-        },
-    };
-
-    let meta = match path.symlink_metadata() {
-        Ok(m) => m,
-        Err(e) => return format!("Error: {e}"),
-    };
+    let meta = path.symlink_metadata().map_err(|e| format!("Error: {e}"))?;
     if meta.is_symlink() {
-        return format!(
+        return Err(format!(
             "Error: Landscape does not follow symlinks: {}",
             path.display()
-        );
+        ));
     }
 
     if meta.is_dir() {
-        let build = match LandscapeExplorer.build_with_failures(&path, depth.unwrap_or(usize::MAX))
-        {
-            Ok(b) => b,
-            Err(e) => return format!("Error: {e}"),
-        };
+        let build = LandscapeExplorer
+            .build_with_failures(&path, depth.unwrap_or(usize::MAX))
+            .map_err(|e| format!("Error: {e}"))?;
         if build.outlines.is_empty() && build.failures.is_empty() {
-            return "(empty directory)".into();
+            return Ok("(empty directory)".into());
         }
         match format_landscape_block_tool(&build, &path, token_budget) {
-            Ok(block) => {
-                if block.block.is_empty() {
-                    "(empty directory)".into()
-                } else {
-                    block.block
-                }
-            }
+            Ok(block) => Ok(if block.block.is_empty() {
+                "(empty directory)".into()
+            } else {
+                block.block
+            }),
             Err(crate::landscape::LandscapeError::BudgetExceeded) => {
-                "Error: budget exceeded".into()
+                Err("Error: budget exceeded".into())
             }
-            Err(e) => format!("Error: {e}"),
+            Err(e) => Err(format!("Error: {e}")),
         }
     } else {
         match LandscapeExplorer.outline_file(&path, false) {
-            Ok(items) => {
-                if items.is_empty() {
-                    path.display().to_string()
-                } else {
-                    format_outline_items(&items)
-                }
-            }
+            Ok(items) => Ok(if items.is_empty() {
+                path.display().to_string()
+            } else {
+                format_outline_items(&items)
+            }),
             Err(crate::landscape::LandscapeError::Utf8(e)) => {
-                format!("Error: file is not valid UTF-8: {e}")
+                Err(format!("Error: file is not valid UTF-8: {e}"))
             }
-            Err(crate::landscape::LandscapeError::Read(e)) => format!("Error: {e}"),
+            Err(crate::landscape::LandscapeError::Read(e)) => Err(format!("Error: {e}")),
             Err(crate::landscape::LandscapeError::BudgetExceeded) => {
-                "Error: budget exceeded".into()
+                Err("Error: budget exceeded".into())
             }
             Err(crate::landscape::LandscapeError::Tokenizer(e)) => {
-                format!("Error: tokenizer init failed: {e}")
+                Err(format!("Error: tokenizer init failed: {e}"))
             }
         }
     }
@@ -168,8 +156,7 @@ mod tests {
     fn token_budget_no_config_no_explicit_is_unlimited() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, None);
-        assert!(!result.contains("Error: budget exceeded"), "{result}");
+        let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, None).unwrap();
         assert!(!result.is_empty());
     }
 
@@ -187,8 +174,8 @@ mod tests {
             None,
             r#"{"file_path":".","token_budget":999999}"#,
             Some(0),
-        );
-        assert!(!result.contains("Error: budget exceeded"), "{result}");
+        )
+        .unwrap();
         assert!(!result.is_empty());
     }
 
@@ -202,7 +189,8 @@ mod tests {
             None,
             r#"{"file_path":".","token_budget":0}"#,
             None,
-        );
+        )
+        .unwrap_err();
         assert!(result.contains("Error: budget exceeded"), "{result}");
     }
 
@@ -212,7 +200,8 @@ mod tests {
     fn token_budget_falls_back_to_config_default() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0));
+        let result =
+            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap_err();
         assert!(result.contains("Error: budget exceeded"), "{result}");
     }
 }

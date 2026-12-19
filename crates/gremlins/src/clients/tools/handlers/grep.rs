@@ -8,7 +8,7 @@ use regex::Regex;
 use crate::clients::tools::command_streams::{CommandSnapshot, CommandStreams};
 use crate::clients::tools::registry::{push_str_arg, push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
-use crate::clients::tools::util::{blocking_string, parse_args, req_str};
+use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{enforce, io_enforce, resolve};
 
 const GREP_MAX_LINES: usize = 2000;
@@ -18,6 +18,15 @@ pub(crate) struct GrepTool;
 
 #[async_trait]
 impl ToolHandler for GrepTool {
+    fn evidence_target(&self, args: &serde_json::Value) -> Option<String> {
+        Some(
+            args.get("path")
+                .and_then(|value| value.as_str())
+                .unwrap_or(".")
+                .to_owned(),
+        )
+    }
+
     fn title_detail(&self, args: &serde_json::Value) -> Option<String> {
         str_detail(args, "pattern")
     }
@@ -63,7 +72,7 @@ impl ToolHandler for GrepTool {
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        ToolOutcome::text(grep_invoke(ctx, args_json).await)
+        ToolOutcome::from(grep_invoke(ctx, args_json).await)
     }
 }
 
@@ -252,12 +261,12 @@ fn walk_grep(
     }
 }
 
-pub(crate) async fn grep_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> String {
+pub(crate) async fn grep_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Result<String, String> {
     let cwd = ctx.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let streams = ctx.command_streams.clone();
     let args_json = args_json.to_string();
-    blocking_string(move || {
+    blocking_result(move || {
         grep_sync(
             cwd.as_deref(),
             roots.as_deref(),
@@ -273,19 +282,10 @@ fn grep_sync(
     roots: Option<&[PathBuf]>,
     streams: Option<&CommandStreams>,
     args_json: &str,
-) -> String {
-    let args = match parse_args(args_json) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let pat = match req_str(&args, "pattern") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let pattern = match Regex::new(pat) {
-        Ok(r) => r,
-        Err(e) => return format!("Error: invalid regex: {e}"),
-    };
+) -> Result<String, String> {
+    let args = parse_args(args_json)?;
+    let pat = req_str(&args, "pattern")?;
+    let pattern = Regex::new(pat).map_err(|e| format!("Error: invalid regex: {e}"))?;
     let search_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let glob_filter = args
         .get("glob")
@@ -313,48 +313,36 @@ fn grep_sync(
         truncated: false,
     };
     if let Some(id) = search_path.strip_prefix("bash://") {
-        let reader = match CommandSnapshot::open(streams, id) {
-            Ok(reader) => reader,
-            Err(e) => return e,
-        };
+        let reader = CommandSnapshot::open(streams, id)?;
         if glob_filter.is_none_or(|g| fnmatch_name(id, g)) {
-            if let Err(e) =
-                append_file_matches(Path::new(search_path), reader, &pattern, &options, &mut out)
-            {
-                return format!("Error: {e}");
-            }
+            append_file_matches(Path::new(search_path), reader, &pattern, &options, &mut out)
+                .map_err(|e| format!("Error: {e}"))?;
         }
-        return render_matches(out, &options);
+        return Ok(render_matches(out, &options));
     }
     let base = resolve(search_path, cwd);
     if !base.exists() {
-        return format!("Error: path does not exist: {}", base.display());
+        return Err(format!("Error: path does not exist: {}", base.display()));
     }
     if base.is_file() {
         let name = base.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if let Some(roots) = roots {
             if let Some(err) = io_enforce(&base, roots) {
-                return err;
+                return Err(err);
             }
         }
         if glob_filter.is_none_or(|g| fnmatch_name(name, g)) {
             if is_binary_prefix(&base) {
-                return "(no matches)".into();
+                return Ok("(no matches)".into());
             }
-            let text = match std::fs::read_to_string(&base) {
-                Ok(text) => text,
-                Err(e) => return format!("Error: {e}"),
-            };
-            if let Err(e) =
-                append_file_matches(&base, Cursor::new(text), &pattern, &options, &mut out)
-            {
-                return format!("Error: {e}");
-            }
+            let text = std::fs::read_to_string(&base).map_err(|e| format!("Error: {e}"))?;
+            append_file_matches(&base, Cursor::new(text), &pattern, &options, &mut out)
+                .map_err(|e| format!("Error: {e}"))?;
         }
     } else {
         walk_grep(&base, roots, &pattern, glob_filter, &options, &mut out);
     }
-    render_matches(out, &options)
+    Ok(render_matches(out, &options))
 }
 
 fn render_matches(out: GrepCollector, options: &GrepOptions) -> String {
@@ -430,8 +418,10 @@ mod tests {
                 )
             };
             assert_eq!(
-                grep(&uri).replace(&uri, "log"),
-                grep(file.to_str().unwrap()).replace(file.to_str().unwrap(), "log")
+                grep(&uri).unwrap().replace(&uri, "log"),
+                grep(file.to_str().unwrap())
+                    .unwrap()
+                    .replace(file.to_str().unwrap(), "log")
             );
         }
     }

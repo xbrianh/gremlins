@@ -89,6 +89,7 @@ fn usage_title(stats: Option<&TurnStats>, totals: Option<&UsageStats>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gremlins::events::ToolStatus;
 
     #[test]
     fn row_keys_require_task_and_launch_and_drop_current_task_pair() {
@@ -133,7 +134,7 @@ mod tests {
         transcript.push_response("after");
         assert!(transcript.apply_task_event(&corr, &context, &event));
         assert_eq!(transcript.response_accumulator(), "after");
-        transcript.commit_tool_result("l", "Task(find)");
+        transcript.commit_tool_result("l", "Task(find)", ToolStatus::Succeeded);
         assert!(transcript.task_rows.is_empty());
         assert!(transcript.apply_task_event(&corr, &context, &event));
         assert!(transcript.task_rows.is_empty());

@@ -6,13 +6,19 @@ use async_trait::async_trait;
 use crate::clients::tools::command_streams::{CommandSnapshot, CommandStreams};
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
-use crate::clients::tools::util::{blocking_string, parse_args, req_str, truncate_with_marker};
+use crate::clients::tools::util::{blocking_result, parse_args, req_str, truncate_with_marker};
 use crate::core::paths::{enforce, io_enforce, resolve};
 
 pub(crate) struct ReadTool;
 
 #[async_trait]
 impl ToolHandler for ReadTool {
+    fn evidence_target(&self, args: &serde_json::Value) -> Option<String> {
+        args.get("file_path")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    }
+
     fn title_detail(&self, args: &serde_json::Value) -> Option<String> {
         str_detail(args, "file_path")
     }
@@ -60,17 +66,17 @@ impl ToolHandler for ReadTool {
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        ToolOutcome::text(read_invoke(ctx, args_json).await)
+        ToolOutcome::from(read_invoke(ctx, args_json).await)
     }
 }
 
-pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> String {
+pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Result<String, String> {
     let cwd = ctx.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let streams = ctx.command_streams.clone();
     let cap = ctx.limits.max_tool_output_bytes;
     let args_json = args_json.to_string();
-    blocking_string(move || {
+    blocking_result(move || {
         read_sync(
             cwd.as_deref(),
             roots.as_deref(),
@@ -88,31 +94,21 @@ fn read_sync(
     streams: Option<&CommandStreams>,
     args_json: &str,
     cap: u64,
-) -> String {
-    let args = match parse_args(args_json) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let file_path = match req_str(&args, "file_path") {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+) -> Result<String, String> {
+    let args = parse_args(args_json)?;
+    let file_path = req_str(&args, "file_path")?;
     let mut reader: Box<dyn BufRead> = if let Some(id) = file_path.strip_prefix("bash://") {
-        match CommandSnapshot::open(streams, id) {
-            Ok(reader) => Box::new(reader),
-            Err(e) => return e,
-        }
+        Box::new(CommandSnapshot::open(streams, id)?)
     } else {
         let path = resolve(file_path, cwd);
         if let Some(roots) = roots {
             if let Some(err) = io_enforce(&path, roots) {
-                return err;
+                return Err(err);
             }
         }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Box::new(Cursor::new(text)),
-            Err(e) => return format!("Error: {e}"),
-        }
+        Box::new(Cursor::new(
+            std::fs::read_to_string(&path).map_err(|e| format!("Error: {e}"))?,
+        ))
     };
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let limit = args
@@ -161,10 +157,7 @@ fn read_sync(
         let has_more = !reader.fill_buf()?.is_empty();
         Ok((numbered, emitted, has_more))
     })();
-    let (mut numbered, emitted_line_count, has_more) = match page {
-        Ok(page) => page,
-        Err(e) => return format!("Error: {e}"),
-    };
+    let (mut numbered, emitted_line_count, has_more) = page.map_err(|e| format!("Error: {e}"))?;
 
     // Apply the global output cap here (rather than via `cap_output`) so the
     // truncation marker can carry an offset-aware continuation hint. When the
@@ -183,14 +176,14 @@ fn read_sync(
                 "\n[Read with offset={next_offset} to continue...]"
             ));
         }
-        return numbered;
+        return Ok(numbered);
     }
     // Reserve ~75 bytes for the marker (longest reasonable offset + framing).
     let marker_overhead: u64 = 75;
     let keep = cap.saturating_sub(marker_overhead) as usize;
     if keep == 0 {
         let minimal = format!("\n[...truncated at {cap} bytes...]");
-        return truncate_with_marker("", cap as usize, &minimal);
+        return Ok(truncate_with_marker("", cap as usize, &minimal));
     }
     let mut trunc = String::with_capacity(cap as usize);
     let mut used = 0usize;
@@ -243,15 +236,16 @@ fn read_sync(
             )
         };
         trunc.push_str(&marker2);
-        return trunc;
+        return Ok(trunc);
     }
     trunc.push_str(&marker);
-    trunc
+    Ok(trunc)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::sync::Arc;
 
     use crate::executor::state::FileSystemStateStore;
@@ -284,8 +278,8 @@ mod tests {
                 )
             };
             assert_eq!(
-                read(format!("bash://{id}")),
-                read(file.display().to_string())
+                read(format!("bash://{id}")).unwrap(),
+                read(file.display().to_string()).unwrap()
             );
         }
         let mut snapshot = CommandSnapshot::open(Some(&streams), &id).unwrap();

@@ -26,7 +26,7 @@ use crate::clients::tools::tool_specs::ToolMode;
 use crate::clients::tools::{self, AgentLoopRuntime, ToolOutcome};
 #[cfg(test)]
 use crate::events::CorrId;
-use crate::events::{EventContext, EventKind, EventRoute, ModelCallUsage};
+use crate::events::{EventContext, EventKind, EventRoute, ModelCallUsage, ToolStatus};
 
 pub(crate) use super::run_context::{LoopOpts, RunContext};
 
@@ -75,6 +75,7 @@ pub(super) struct LoopState {
     pub(super) conv: Box<dyn Conversation>,
     pub(super) transcript_start: usize,
     pub(super) transcript: Vec<Message>,
+    pub(super) evidence: String,
     pub(super) turns: usize,
     pub(super) turn_num: usize,
     pub(super) turn_retries: usize,
@@ -183,6 +184,7 @@ impl LoopState {
             conv,
             transcript_start,
             transcript: Vec::new(),
+            evidence: String::new(),
             turns: 0,
             turn_num: 0,
             turn_retries: 0,
@@ -502,7 +504,10 @@ impl LoopState {
             let sem = sem.clone();
             async move {
                 let outcome = if let Some(msg) = &j.over_cap {
-                    ToolOutcome::text(msg.clone())
+                    ToolOutcome {
+                        text: msg.clone(),
+                        status: ToolStatus::Rejected,
+                    }
                 } else {
                     let _permit = sem.acquire_owned().await;
                     ctx.emit_output(&j.id, &j.name, &j.call, "").await;
@@ -513,7 +518,8 @@ impl LoopState {
                         id: format!("{}{}", ctx.id_prefix, j.id),
                         name: j.name.clone(),
                         call: j.call.clone(),
-                        output: trunc(&outcome.output, tools::display_truncation(&j.name)),
+                        output: trunc(&outcome.text, tools::display_truncation(&j.name)),
+                        status: outcome.status,
                     })
                     .await;
                 outcome
@@ -557,7 +563,8 @@ impl LoopState {
         let job_count = jobs.len();
         let mut result_msgs = Vec::new();
         for (job, outcome) in jobs.into_iter().zip(outcomes) {
-            let output = outcome.output;
+            self.record_evidence(&job, &outcome);
+            let output = outcome.text;
             if self.event_payload_id.is_empty() {
                 self.hook_log(&format!("{prefix}result: {}", trunc(&output, 200)));
             }
@@ -572,6 +579,21 @@ impl LoopState {
         // the assistant tool_calls message.
         self.conv.finish_turn(result_msgs);
         self.remaining_turns -= 1;
+    }
+
+    fn record_evidence(&mut self, job: &ToolJob, outcome: &ToolOutcome) {
+        if outcome.status != ToolStatus::Succeeded || outcome.text.is_empty() {
+            return;
+        }
+        let Some(target) = tools::evidence_target(&job.name, &job.args) else {
+            return;
+        };
+        let entry = format!("{}: {target}\n{}", job.name, outcome.text);
+        let separator = if self.evidence.is_empty() { "" } else { "\n\n" };
+        if self.evidence.len() + separator.len() + entry.len() <= 8_000 {
+            self.evidence.push_str(separator);
+            self.evidence.push_str(&entry);
+        }
     }
 
     /// A step granted mid-stream runs once before stopping here again.
@@ -2600,14 +2622,25 @@ mod tests {
         let events = drain_kinds(&mut bus_rx);
         let results = tool_results(&events);
         assert_eq!(results.len(), 3);
-        for (id, name, output) in [
-            ("r1", "Read", "before"),
-            ("w1", "Write", "OK"),
-            ("b1", "Bash", "[exit 1]"),
+        for (id, name, output, expected_status) in [
+            ("r1", "Read", "before", ToolStatus::Succeeded),
+            ("w1", "Write", "OK", ToolStatus::Succeeded),
+            ("b1", "Bash", "", ToolStatus::Failed),
         ] {
             let result = results.iter().find(|result| result.0 == id).unwrap();
             assert_eq!(result.1, name);
-            assert_contains(result.2, output);
+            if !output.is_empty() {
+                assert_contains(result.2, output);
+            }
+            let status = events.iter().find_map(|event| match event {
+                EventKind::ToolResult {
+                    id: call_id,
+                    status,
+                    ..
+                } if call_id == id => Some(*status),
+                _ => None,
+            });
+            assert_eq!(status, Some(expected_status));
         }
         assert_turn_calls(
             &events,

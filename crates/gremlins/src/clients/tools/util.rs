@@ -10,10 +10,12 @@ pub(crate) fn preview_str(s: &str, max_chars: usize) -> String {
 }
 
 /// Run a blocking closure on the tokio blocking thread pool.
-pub(crate) async fn blocking_string(f: impl FnOnce() -> String + Send + 'static) -> String {
+pub(crate) async fn blocking_result(
+    f: impl FnOnce() -> Result<String, String> + Send + 'static,
+) -> Result<String, String> {
     match tokio::task::spawn_blocking(f).await {
-        Ok(s) => s,
-        Err(e) => format!("Error: {e}"),
+        Ok(result) => result,
+        Err(e) => Err(format!("Error: {e}")),
     }
 }
 

@@ -12,7 +12,7 @@ use crate::tui::motif;
 #[cfg(test)]
 use crate::tui::motif::glyph;
 use crate::tui::theme::DEFAULT_THEME;
-use gremlins::events::{CorrId, EventContext, EventKind};
+use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -195,7 +195,13 @@ impl TranscriptWidget {
     /// Reconcile an authoritative result with potentially incomplete live output.
     /// Task output follows streamed progress; other tools replace live chunks.
     /// Keep the live title (including Task progress stats) when available.
-    pub fn reconcile_tool_result(&mut self, id: &str, call: &str, output: &str) {
+    pub fn reconcile_tool_result(
+        &mut self,
+        id: &str,
+        call: &str,
+        output: &str,
+        status: ToolStatus,
+    ) {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
             return;
         }
@@ -239,16 +245,16 @@ impl TranscriptWidget {
                 stream.push_text(remaining);
             }
         }
-        self.commit_tool_result(id, call);
+        self.commit_tool_result(id, call, status);
     }
 
     /// Commit a finished tool call into the transcript's permanent tool
     /// segment. Every tool — streaming or not — creates (or reuses) a
     /// [`StreamingWidget`] and commits via [`commit_tool_stream_block`]
-    /// so the muted `◇` title-plus-tail block is uniform. Non-streaming tools
+    /// so the status-coloured `◇` title-plus-tail block is uniform. Non-streaming tools
     /// with an empty body commit a title-only block. Each tool commits at
     /// most once, even if a completion event is repeated.
-    pub fn commit_tool_result(&mut self, id: &str, call: &str) {
+    pub fn commit_tool_result(&mut self, id: &str, call: &str, status: ToolStatus) {
         if id.is_empty() && call.is_empty() {
             return;
         }
@@ -272,7 +278,7 @@ impl TranscriptWidget {
         } else {
             return;
         };
-        self.commit_tool_stream_block(stream);
+        self.commit_tool_stream_block(stream, status);
     }
 
     /// Seed the current turn's tool-call list for end-of-turn reconciliation.
@@ -349,10 +355,10 @@ impl TranscriptWidget {
                 self.task_rows.remove(&stream_id);
                 self.committed_tool_ids.insert(stream_id.clone());
                 self.tool_calls_by_id.remove(&stream_id);
-                self.commit_tool_stream_block(stream);
+                self.commit_tool_stream_block(stream, ToolStatus::Succeeded);
             } else if !call.is_empty() {
                 self.seal_response();
-                self.commit_tool_stream_block(Self::title_only_tool(&call));
+                self.commit_tool_stream_block(Self::title_only_tool(&call), ToolStatus::Succeeded);
             }
         }
     }
@@ -475,9 +481,14 @@ impl TranscriptWidget {
 
     /// Commit a finished tool stream as title + retained tail above the
     /// streaming response region.
-    fn commit_tool_stream_block(&mut self, stream: StreamingWidget) {
-        let stream = stream.with_title_styler(completed_tool_title);
-        let block = self.commit_stream_block(stream);
+    fn commit_tool_stream_block(&mut self, stream: StreamingWidget, status: ToolStatus) {
+        // Store the fully styled title in the FIFO, so later rebuilds and
+        // resizes cannot lose the result's status colour.
+        let title = stream.title().map(|text| completed_tool_line(text, status));
+        let mut block = self.commit_stream_block(stream);
+        if let (Some(title), Some(first)) = (title, block.first_mut()) {
+            *first = title;
+        }
         let compact = block.len() == 1;
         self.insert_block(block, compact);
     }
@@ -640,7 +651,7 @@ impl TranscriptWidget {
     /// Insert a single bare tool-call line into the active turn.
     #[cfg(test)]
     pub fn push_tool_line(&mut self, name: &str) {
-        let line = completed_tool_line(name);
+        let line = completed_tool_line(name, ToolStatus::Succeeded);
         self.invalidate_desired_cache();
         match self.turn_start {
             Some(_) => self.insert_block(vec![line], true),

@@ -22,29 +22,32 @@ impl ToolHandler for LoadSkillTool {
         _conv: &dyn Conversation,
         args_json: &str,
     ) -> ToolOutcome {
-        let args = match parse_args(args_json) {
-            Ok(v) => v,
-            Err(e) => return ToolOutcome::text(e),
-        };
-        ToolOutcome::text(load_skill_invoke(ctx, &args).await)
+        let result = async {
+            let args = parse_args(args_json)?;
+            load_skill_invoke(ctx, &args).await
+        }
+        .await;
+        ToolOutcome::from(result)
     }
 }
 
 /// Invoke handler for the LoadSkill tool.
-pub(crate) async fn load_skill_invoke(ctx: &AgentLoopRuntime, args: &serde_json::Value) -> String {
-    let name = match args.get("name").and_then(|v| v.as_str()) {
-        Some(n) => n,
-        None => return "Error: missing 'name' for LoadSkill tool".to_string(),
-    };
+pub(crate) async fn load_skill_invoke(
+    ctx: &AgentLoopRuntime,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or("Error: missing 'name' for LoadSkill tool")?;
 
-    let Some(discovered) = ctx.discovered_skills.as_ref() else {
-        return "Error: LoadSkill is only available in chat sessions".to_string();
-    };
+    let discovered = ctx
+        .discovered_skills
+        .as_ref()
+        .ok_or("Error: LoadSkill is only available in chat sessions")?;
     // Look up the skill by name.
-    let loaded = match crate::skills::find_skill(discovered, name, true) {
-        Some(l) => l,
-        None => return format!("Error: skill {name:?} not found"),
-    };
+    let loaded = crate::skills::find_skill(discovered, name, true)
+        .ok_or_else(|| format!("Error: skill {name:?} not found"))?;
 
     // Reject skills that disable model invocation. Discovery retains them
     // and `render_index` only hides them, so a model that learns the name
@@ -52,7 +55,9 @@ pub(crate) async fn load_skill_invoke(ctx: &AgentLoopRuntime, args: &serde_json:
     // operator-only skill. `user-invocable: false` is still allowed — the
     // model self-selects skills.
     if loaded.skill.disable_model_invocation {
-        return format!("Error: skill {name:?} is not available for model invocation");
+        return Err(format!(
+            "Error: skill {name:?} is not available for model invocation"
+        ));
     }
 
     // Announce the activation on the bus. The supervisor subscribes and
@@ -83,5 +88,5 @@ pub(crate) async fn load_skill_invoke(ctx: &AgentLoopRuntime, args: &serde_json:
         "\n\n**Skill directory:** `{}`\n",
         loaded.skill.dir.display()
     ));
-    result
+    Ok(result)
 }

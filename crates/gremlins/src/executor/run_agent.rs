@@ -737,6 +737,7 @@ mod tests {
                     ..Default::default()
                 }),
                 conversation: None,
+                evidence: String::new(),
             }),
             &CorrId::new()
                 .with_run(gremlin.id.as_str())
@@ -812,6 +813,7 @@ mod tests {
                         ..Default::default()
                     }),
                     conversation: None,
+                    evidence: String::new(),
                 }),
                 &invocation.corr_id(),
                 CommandUsageBackend {

@@ -3863,6 +3863,7 @@ mod tests {
                         name: "Bash".into(),
                         call: "Bash(command=ls)".into(),
                         output: "final output\nsecond line".into(),
+                        status: gremlins::events::ToolStatus::Succeeded,
                     },
                 ]
                 .iter()
@@ -4726,7 +4727,7 @@ mod tests {
         for event in [
             serde_json::json!({"type": "stream_chunk"}),
             serde_json::json!({"type": "stream_chunk", "text": 7}),
-            serde_json::json!({"type": "tool_result", "id": "t1", "name": "Bash", "output": "missing call"}),
+            serde_json::json!({"type": "tool_result", "id": "t1", "name": "Bash", "output": "missing call", "status": "succeeded"}),
             serde_json::json!({"type": "done", "text": "missing summary"}),
         ] {
             let mut record = valid.clone();
@@ -4902,7 +4903,7 @@ mod tests {
             ),
             (
                 "tool_result",
-                serde_json::json!({"type":"tool_result","id":"t1","name":"Bash","call":"Bash(echo)","output":"result"}),
+                serde_json::json!({"type":"tool_result","id":"t1","name":"Bash","call":"Bash(echo)","output":"result","status":"succeeded"}),
                 "tool_result",
             ),
             (
