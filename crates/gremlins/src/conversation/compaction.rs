@@ -17,15 +17,21 @@ use crate::events::CorrId;
 /// Which compaction strategy was used.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub(crate) enum CompactionStrategy {
+    #[serde(rename = "Server")]
     Server,
+    #[serde(rename = "Local")]
     Local,
 }
 
 /// Why server compaction was not used, or whether it succeeded.
 #[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", content = "reason")]
 pub(crate) enum ServerDecision {
+    #[serde(rename = "skipped")]
     Skipped(String),
+    #[serde(rename = "failed")]
     Failed(String),
+    #[serde(rename = "applied")]
     Applied,
 }
 
@@ -39,20 +45,40 @@ impl std::fmt::Display for ServerDecision {
     }
 }
 
-/// A failed compaction attempt leaves the original history intact.
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct CompactionFailure {
-    pub server_decision: ServerDecision,
-    pub local_reason: String,
+/// Why local compaction could not produce a usable summary.
+#[derive(Debug, Clone)]
+pub(crate) enum LocalCompactionReason {
+    NoBackend,
+    NothingToCompact,
+    NoRunCorrId,
+    TooLarge { actual: u64, limit: u64 },
+    RequestFailed(String),
+    EmptySummary,
+    Truncated,
 }
 
-impl CompactionFailure {
-    fn local(reason: impl Into<String>) -> Self {
-        Self {
-            server_decision: ServerDecision::Skipped("local summary".into()),
-            local_reason: reason.into(),
+impl std::fmt::Display for LocalCompactionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoBackend => f.write_str("no backend"),
+            Self::NothingToCompact => f.write_str("nothing to compact"),
+            Self::NoRunCorrId => f.write_str("caller has no run CorrId"),
+            Self::TooLarge { actual, limit } => write!(
+                f,
+                "request {actual} bytes exceeds configured limit of {limit} bytes"
+            ),
+            Self::RequestFailed(reason) => write!(f, "request failed: {reason}"),
+            Self::EmptySummary => f.write_str("empty summary"),
+            Self::Truncated => f.write_str("local summary was truncated"),
         }
     }
+}
+
+/// A failed compaction attempt leaves the original history intact.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactionFailure {
+    pub server_decision: ServerDecision,
+    pub local_reason: LocalCompactionReason,
 }
 
 impl std::fmt::Display for CompactionFailure {
@@ -266,7 +292,7 @@ pub(crate) async fn run_local_compaction(
     system_prompt: Option<&str>,
     corr_id: &CorrId,
     limits: &crate::config::RunLimits,
-) -> Result<(Message, Option<u64>, Option<u64>), CompactionFailure> {
+) -> Result<(Message, Option<u64>, Option<u64>), LocalCompactionReason> {
     let summarization_instructions = instructions.unwrap_or(DEFAULT_LOCAL_COMPACTION_PROMPT);
 
     let preamble = match system_prompt {
@@ -291,9 +317,7 @@ pub(crate) async fn run_local_compaction(
             .sum::<u64>();
     let limit = limits.max_prompt_bytes;
     if actual > limit {
-        return Err(CompactionFailure::local(format!(
-            "request {actual} bytes exceeds configured limit of {limit} bytes"
-        )));
+        return Err(LocalCompactionReason::TooLarge { actual, limit });
     }
 
     let response = match crate::clients::run_naked(
@@ -308,7 +332,7 @@ pub(crate) async fn run_local_compaction(
     {
         Ok(response) => response,
         Err(e) => {
-            return Err(CompactionFailure::local(format!("request failed: {e}")));
+            return Err(LocalCompactionReason::RequestFailed(e.to_string()));
         }
     };
 
@@ -316,11 +340,11 @@ pub(crate) async fn run_local_compaction(
         response.finish_reason,
         Some(rig_core::completion::FinishReason::Length)
     ) {
-        return Err(CompactionFailure::local("local summary was truncated"));
+        return Err(LocalCompactionReason::Truncated);
     }
     let summary_text = response.text;
     if summary_text.trim().is_empty() {
-        return Err(CompactionFailure::local("empty summary"));
+        return Err(LocalCompactionReason::EmptySummary);
     }
 
     let (read_files, modified_files) = extract_file_ops(to_compact);
@@ -443,7 +467,6 @@ mod tests {
         ]]));
         crate::clients::client::install_test_backend(&spec, backend);
         let history = vec![Message::user("Retain this original history.")];
-        let original = history.clone();
         let failure = run_local_compaction(
             &spec,
             &history,
@@ -455,8 +478,7 @@ mod tests {
         )
         .await
         .expect_err("length-limited summary must not replace history");
-        assert!(failure.local_reason.contains("truncated"));
-        assert_eq!(history, original);
+        assert!(matches!(failure, LocalCompactionReason::Truncated));
     }
 
     /// Build a simple user message with one text block.

@@ -2879,17 +2879,13 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
             )];
             if strategy == "local" {
                 let decision = &resp["server_decision"];
-                let reason = match decision.as_str() {
-                    Some("Applied") => "applied".to_owned(),
-                    _ => {
-                        if let Some(reason) = decision["Skipped"].as_str() {
-                            format!("skipped: {reason}")
-                        } else if let Some(reason) = decision["Failed"].as_str() {
-                            format!("failed: {reason}")
-                        } else {
-                            "unknown".to_owned()
-                        }
+                let reason = match decision["kind"].as_str() {
+                    Some("applied") => "applied".to_owned(),
+                    Some(kind @ ("skipped" | "failed")) => {
+                        let reason = decision["reason"].as_str().unwrap_or("unknown");
+                        format!("{kind}: {reason}")
                     }
+                    _ => "unknown".to_owned(),
                 };
                 lines.push(format!("server compaction {reason}"));
             }
@@ -3922,14 +3918,15 @@ mod tests {
     fn format_compact_responses_are_readable() {
         use serde_json::json;
         let mut report = json!({"type":"ok", "compacted":true,
-            "strategy":"Server", "server_decision":"Applied",
+            "strategy":"Server", "server_decision":{"kind":"applied"},
             "messages_compacted":12, "messages_kept":4});
         assert_eq!(
             format_socket_response("compact", &report),
             ["compacted 12 messages (server)"]
         );
         report["strategy"] = json!("Local");
-        report["server_decision"] = json!({"Skipped":"backend does not support compaction"});
+        report["server_decision"] =
+            json!({"kind":"skipped", "reason":"backend does not support compaction"});
         assert_eq!(
             format_socket_response("compact", &report),
             [
@@ -3937,7 +3934,7 @@ mod tests {
                 "server compaction skipped: backend does not support compaction",
             ]
         );
-        report["server_decision"] = json!({"Failed":"no block"});
+        report["server_decision"] = json!({"kind":"failed", "reason":"no block"});
         assert_eq!(
             format_socket_response("compact", &report),
             [

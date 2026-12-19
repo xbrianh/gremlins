@@ -1113,8 +1113,9 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
     if succeeds {
         assert_eq!(response["type"], "ok", "{response}");
         assert_eq!(response["strategy"], "Local");
+        assert_eq!(response["server_decision"]["kind"], "skipped");
         assert_eq!(
-            response["server_decision"]["Skipped"],
+            response["server_decision"]["reason"],
             "backend provider=anthropic does not support compaction"
         );
         assert_eq!(response["messages_compacted"], 2);

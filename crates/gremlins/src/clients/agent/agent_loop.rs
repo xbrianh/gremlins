@@ -411,8 +411,7 @@ impl LoopState {
                 }
             })?;
 
-        self.transcript
-            .extend(self.conv.take_compacted_tool_results());
+        self.transcript.extend(script.absorbed_tool_results);
         self.transcript_start = self.conv.history_len();
         context.system = script.system_prompt.or_else(|| opts.preamble.clone());
         self.conv.set_request_context(context.clone());

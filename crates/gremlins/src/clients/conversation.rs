@@ -114,6 +114,9 @@ use rig_core::completion::message::Origin;
 pub(crate) struct TurnScript {
     pub(crate) messages: Vec<rig_core::completion::Message>,
     pub(crate) system_prompt: Option<String>,
+    /// Tool results absorbed by compaction, for the assessment transcript only.
+    /// These must never be included in the outgoing model request.
+    pub(crate) absorbed_tool_results: Option<Message>,
     /// The final user prompt, ready to hand to [`CompletionRequest::new`].
     /// This is a full [`Message`] (not a flat `String`) so any
     /// [`ToolResult`] content blocks that ride on a Done-rejection or
@@ -282,11 +285,6 @@ pub(crate) trait Conversation: Send + Sync {
     /// Install this run's task, independently of subsequent continuations.
     fn install_task_prompt(&mut self, prompt: &str) {
         self.set_next_prompt(prompt);
-    }
-
-    /// Results absorbed by compaction still belong in the assessment transcript.
-    fn take_compacted_tool_results(&mut self) -> Option<Message> {
-        None
     }
 
     /// Inject operator text from an interactive `Inject` command.
@@ -495,6 +493,7 @@ impl Conversation for ConversationStub {
         Ok(TurnScript {
             messages: self.history.clone(),
             system_prompt,
+            absorbed_tool_results: None,
             next_user_prompt,
         })
     }

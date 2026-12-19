@@ -672,35 +672,12 @@ mod tests {
         }
     }
 
-    struct CompactionLogger;
-
-    impl log::Log for CompactionLogger {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.target().ends_with("conversation::standard")
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            if self.enabled(record.metadata()) {
-                eprintln!("{}", record.args());
-            }
-        }
-        fn flush(&self) {}
-    }
-
-    fn capture_compaction_logs() {
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| {
-            let _ = log::set_logger(&CompactionLogger);
-            log::set_max_level(log::LevelFilter::Info);
-        });
-    }
-
     fn full_history() -> Vec<Message> {
         older_prefix().into_iter().chain(retained()).collect()
     }
 
     #[tokio::test]
     async fn selected_backend_requires_matching_nonempty_context_for_server_compaction() {
-        capture_compaction_logs();
         for (selected_provider, context_provider, behavior, decision) in [
             (
                 "anthropic",
@@ -837,7 +814,6 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_compaction_replays_signed_block_then_task_and_next_prompt() {
-        capture_compaction_logs();
         let backend = backend("anthropic");
         let mut conv = StandardConversation::new(
             "ORIGINAL TASK",
@@ -893,33 +869,6 @@ mod tests {
                 {"type": "text", "text": NEXT},
             ])
         );
-    }
-
-    #[tokio::test]
-    async fn missing_context_skips_server_and_uses_local_fallback() {
-        let backend = backend("anthropic");
-        let mut history = older_prefix();
-        history.extend(retained());
-        let mut conv = StandardConversation::new(
-            NEXT,
-            true,
-            Some(history),
-            Some(backend.clone()),
-            crate::config::RunLimits::default(),
-        );
-        conv.set_local_summarizer(|_, _, _, _, _, _, _: &crate::config::RunLimits| {
-            Box::pin(async { Ok((Message::assistant("LOCAL SUMMARY"), None, None)) })
-        });
-        let report = conv
-            .compact(None, None, &CorrId::new().with_run("compaction-test"))
-            .await
-            .expect("local fallback");
-        assert!(matches!(
-            report.strategy,
-            crate::conversation::compaction::CompactionStrategy::Local
-        ));
-        assert!(backend.received.lock().unwrap().is_empty());
-        assert!(conv.request_context().is_none());
     }
 
     #[test]

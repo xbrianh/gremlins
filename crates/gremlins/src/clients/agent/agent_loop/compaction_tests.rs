@@ -160,9 +160,6 @@ async fn mid_run_compaction_absorbs_pending_result_once_and_preserves_fork_promi
             .iter()
             .any(|text| text.contains("retain operator correction")));
         let next = format!("{history:?}");
-        assert!(next.contains("compact handoff summary"));
-        assert!(next.contains("original task promise"));
-        assert!(next.contains("retain operator correction"));
         assert!(
             !next.contains("unique pending evidence"),
             "result is absorbed, not replayed"

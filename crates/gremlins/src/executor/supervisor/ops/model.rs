@@ -176,7 +176,10 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
 fn compaction_failure_response(
     failure: &crate::conversation::compaction::CompactionFailure,
 ) -> Value {
-    if failure.local_reason == "nothing to compact" {
+    if matches!(
+        &failure.local_reason,
+        crate::conversation::compaction::LocalCompactionReason::NothingToCompact
+    ) {
         ok_response(serde_json::json!({"compacted": false, "reason": "nothing to compact"}))
     } else {
         error_response(&failure.to_string())
