@@ -17,23 +17,12 @@ pub(crate) async fn handle_config(request: &Value) -> Value {
     };
     let project_root = Path::new(project_root);
     let overlay = config::project_overlay_dir(project_root);
-    let (cfg, yaml) = match config::Config::inspect_for_overlay(&overlay) {
-        Ok(inspection) => inspection,
-        Err(error) => return error_response(&error.to_string()),
-    };
-    let chat_model = match config::resolve_tui_chat_model(&cfg, project_root) {
-        Ok(Some((source, model, _, _))) => {
-            format!("# chat model: {model} (source: {})\n", source.as_str())
-        }
-        Ok(None) => "# chat model: not configured\n".to_owned(),
-        Err(error) => return error_response(&format!("invalid model: {error}")),
-    };
-    let yaml = match yaml {
+    let yaml = match config::Config::inspect_for_overlay(&overlay, project_root) {
         Ok(yaml) => yaml,
         Err(error) => return error_response(&error.to_string()),
     };
     let text = format!(
-        "{}{}{chat_model}{yaml}",
+        "{}{}{yaml}",
         settings_file_header(
             "user",
             &config::resolve_user_config_root(None).join("settings.yaml")
@@ -62,7 +51,12 @@ mod tests {
         let sandbox = Sandbox::with_config(Some(
             "paths:\n  work-root: /work/gremlins\n\
              default-model: profile/simple\n\
-             model-profiles:\n  simple:\n    model: chatgpt/gpt-5\n\
+             default-task-models:\n  Scout: chatgpt/global-scout\n  Implement: profile/heavy\n\
+             default-model-by-stage:\n  review-final: chatgpt/final-reviewer\n  plan: profile/talk\n\
+             model-profiles:\n\
+             \x20\x20talk:\n    model: chatgpt/chat-model\n    task-models:\n      Scout: chatgpt/chat-scout\n\
+             \x20\x20simple:\n    model: chatgpt/run-model\n    task-models:\n      Scout: chatgpt/run-scout\n    model-by-stage:\n      review-*: chatgpt/reviewer\n      '*': chatgpt/ignored\n\
+             \x20\x20heavy:\n    model: chatgpt/heavy\n\
              max-prompt-bytes: 1234\n",
         ));
         let project = sandbox.join("app");
@@ -74,12 +68,14 @@ mod tests {
         )
         .unwrap();
 
+        config::write_tui_model_override(&project, "profile/talk").unwrap();
+
         let response = handle_config(&json!({"op": "config", "project_root": project})).await;
         let expected = format!(
             "# user: {}\n# project: {}\n\
-             # chat model: chatgpt/gpt-5 (source: default-model)\n\
-             default-model: profile/simple\n\
-             model-profiles:\n  simple:\n    model: chatgpt/gpt-5\n\
+             chat:\n  model: chatgpt/chat-model\n  profile: talk\n  source: tui.json\n  task-models:\n    Scout: chatgpt/chat-scout\n    Implement: chatgpt/heavy\n\
+             runs:\n  model: chatgpt/run-model\n  profile: simple\n  task-models:\n    Scout: chatgpt/run-scout\n    Implement: chatgpt/heavy\n  model-by-stage:\n    review-*: chatgpt/reviewer\n  default-model-by-stage:\n    review-final: chatgpt/final-reviewer\n    plan: chatgpt/chat-model\n\
+             unselected-profiles:\n- heavy\n\
              skill-overrides:\n  review: name-only\n\
              paths:\n  work-root: /work/gremlins\n\
              max-tool-output-bytes: 300000\n\

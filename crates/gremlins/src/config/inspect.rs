@@ -1,0 +1,155 @@
+use std::path::Path;
+
+use indexmap::IndexMap;
+use serde::Serialize;
+
+use super::{
+    merge_task_models, profile_name, resolve_model_reference, resolve_tui_chat_model,
+    BackoffSection, CompactionSection, Config, ConfigError, LandscapeSection, PathsSection,
+    SkillOverride,
+};
+
+/// The inspection document is separate from the input schema: model selections
+/// are resolved, while the remaining sections retain their settings format.
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct InspectedSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat: Option<InspectedChat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runs: Option<InspectedRuns>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unselected_profiles: Vec<String>,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    skill_overrides: IndexMap<String, SkillOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<PathsSection>,
+    max_tool_output_bytes: u64,
+    compaction: CompactionSection,
+    max_prompt_bytes: u64,
+    backoff: BackoffSection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landscape: Option<LandscapeSection>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct InspectedChat {
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    source: &'static str,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    task_models: IndexMap<String, String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct InspectedRuns {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    task_models: IndexMap<String, String>,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    model_by_stage: IndexMap<String, String>,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    default_model_by_stage: IndexMap<String, String>,
+}
+
+impl InspectedRuns {
+    fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.profile.is_none()
+            && self.task_models.is_empty()
+            && self.model_by_stage.is_empty()
+            && self.default_model_by_stage.is_empty()
+    }
+}
+
+impl Config {
+    /// Inspect resolved models and effective settings from one merged snapshot.
+    pub(crate) fn inspect_for_overlay(
+        overlay: &Path,
+        project_root: &Path,
+    ) -> Result<String, ConfigError> {
+        let (config, paths) =
+            Self::load_for_overlay_with_snapshot(overlay, |file| file.daemon.paths.clone())?;
+        let chat = resolve_tui_chat_model(&config, project_root)
+            .map_err(ConfigError::Profile)?
+            .map(|(source, model, task_models, profile)| InspectedChat {
+                model,
+                profile,
+                source: source.as_str(),
+                task_models: task_models.unwrap_or_default(),
+            });
+        let profile = config.default_model().and_then(profile_name);
+        let selected = profile.and_then(|name| config.model_profiles.get(name));
+        let runs = InspectedRuns {
+            model: config
+                .default_model()
+                .filter(|model| !model.trim().is_empty())
+                .map(|model| resolve_model_reference(model, &config))
+                .transpose()
+                .map_err(ConfigError::Profile)?,
+            profile: profile.map(String::from),
+            task_models: merge_task_models(
+                selected.and_then(|profile| profile.task_models.as_ref()),
+                config.default_task_models(),
+                &config,
+            )
+            .map_err(ConfigError::Profile)?
+            .unwrap_or_default(),
+            model_by_stage: selected
+                .and_then(|profile| profile.model_by_stage.as_ref())
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| key.as_str() != "*")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            default_model_by_stage: {
+                let mut stage_models = config.stage_models;
+                stage_models.shift_remove("*");
+                stage_models
+            },
+        };
+        let unselected_profiles = config
+            .model_profiles
+            .keys()
+            .filter(|name| {
+                Some(name.as_str()) != runs.profile.as_deref()
+                    && Some(name.as_str()) != chat.as_ref().and_then(|chat| chat.profile.as_deref())
+            })
+            .cloned()
+            .collect();
+        let limits = &config.limits;
+        let settings = InspectedSettings {
+            chat,
+            runs: (!runs.is_empty()).then_some(runs),
+            unselected_profiles,
+            skill_overrides: config.skill_overrides,
+            paths: paths.filter(|paths| !paths.is_empty()),
+            max_tool_output_bytes: limits.max_tool_output_bytes,
+            compaction: CompactionSection {
+                threshold_tokens: Some(limits.compaction_threshold_tokens),
+            },
+            max_prompt_bytes: limits.max_prompt_bytes,
+            backoff: BackoffSection {
+                turn_retry: Some(limits.turn_retry_backoff.clone()),
+                timeout_retry: Some(limits.timeout_retry_backoff.clone()),
+            },
+            landscape: limits
+                .max_landscape_tool_tokens
+                .map(|max_tool_tokens| LandscapeSection {
+                    max_tool_tokens: Some(max_tool_tokens),
+                    _max_tokens: None,
+                    _signals: None,
+                    _tool_ledger_pruning: None,
+                    _stage_profiles: None,
+                    _diff_stat: None,
+                }),
+        };
+        serde_yaml::to_string(&settings).map_err(ConfigError::Yaml)
+    }
+}
