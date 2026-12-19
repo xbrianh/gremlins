@@ -580,6 +580,14 @@ impl StageTree {
             let protection = tree.refresh_window.protection();
             tree.executions.refresh(executions, protection);
             tree.composite_timings.refresh(composites, protection);
+            let closed: Vec<_> = tree
+                .executions
+                .closed()
+                .map(|(path, id)| (path.to_owned(), id.to_owned()))
+                .collect();
+            for (path, id) in closed {
+                tree.close_execution_tasks(&path, &id);
+            }
             // Store order is invocation order: retained retries follow scanned attempts.
             let last_status: HashMap<_, _> = tree
                 .executions
@@ -1396,6 +1404,28 @@ mod tests {
             .find(|row| row.key == task_key(id, execution))
             .unwrap()
             .status
+    }
+
+    #[test]
+    fn refresh_closes_recovered_attempt_tasks_but_keeps_live_retry_running() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        tree.observe(&execution_boundary("loop.work", "a", true));
+        tree.observe_record(&task_record("1.aaaa", "a", None, false));
+        assert_eq!(task_status(&tree, "1.aaaa", "a"), Status::Running);
+
+        tree.reconnect();
+        let generation = tree.take_refresh().unwrap();
+        tree.observe(&execution_boundary("loop.work", "b", true));
+        tree.observe_record(&task_record("1.aaaa", "b", None, false));
+
+        let mut scanner = tree.boundary_scanner();
+        scanner.observe(&execution_boundary("loop.work", "a", true));
+        scanner.observe(&execution_boundary("loop.work", "a", false));
+        tree.refresh(generation, scanner.boundary_history());
+
+        assert_eq!(task_status(&tree, "1.aaaa", "a"), Status::Stopped);
+        assert_eq!(task_status(&tree, "1.aaaa", "b"), Status::Running);
     }
 
     #[test]

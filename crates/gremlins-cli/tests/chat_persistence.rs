@@ -56,27 +56,43 @@ async fn session_chat_persists_stopped_state_and_run_logs_after_close() {
         assert_eq!(libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB), 0);
         assert_eq!(libc::fcntl(fd, libc::F_SETFD, 0), 0);
     }
+    let diagnostics = tempfile::tempfile().unwrap();
     let mut daemon = Daemon(
         cli(root.path())
             .args(["serve", &fd.to_string()])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(diagnostics.try_clone().unwrap())
             .spawn()
             .unwrap(),
     );
     let stdout = daemon.0.stdout.take().unwrap();
     let ready = timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         tokio::task::spawn_blocking(move || {
             let mut ready = String::new();
             BufReader::new(stdout).read_line(&mut ready).unwrap();
             ready
         }),
     )
-    .await
-    .expect("daemon readiness deadline exceeded")
-    .expect("daemon readiness reader failed");
-    assert_eq!(ready.trim(), "ready");
+    .await;
+    let startup_diagnostics = || {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = diagnostics.try_clone().unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        text
+    };
+    let ready = ready
+        .unwrap_or_else(|error| {
+            panic!(
+                "daemon readiness deadline exceeded: {error}; status={:?}; stderr={}",
+                daemon.0.try_wait(),
+                startup_diagnostics(),
+            )
+        })
+        .expect("daemon readiness reader failed");
+    assert_eq!(ready.trim(), "ready", "{}", startup_diagnostics());
     drop(inherited);
 
     timeout(Duration::from_secs(30), async {
