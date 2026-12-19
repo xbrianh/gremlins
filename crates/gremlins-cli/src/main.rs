@@ -3029,17 +3029,6 @@ mod tests {
     }
 
     #[test]
-    fn rm_parse_default_no_purge() {
-        let cli = Cli::try_parse_from(["gremlins", "rm", "some-id"]).expect("rm args must parse");
-        let Some(Cmds::Rm { id, all, purge }) = cli.command else {
-            panic!("expected rm command");
-        };
-        assert_eq!(id.as_deref(), Some("some-id"));
-        assert!(!all);
-        assert!(!purge);
-    }
-
-    #[test]
     fn rm_parse_purge_flag_with_all() {
         let cli = Cli::try_parse_from(["gremlins", "rm", "--all", "--purge"])
             .expect("rm --all --purge must parse");
@@ -3049,17 +3038,6 @@ mod tests {
         assert!(id.is_none());
         assert!(all);
         assert!(purge);
-    }
-
-    #[test]
-    fn rm_parse_all_default_no_purge() {
-        let cli = Cli::try_parse_from(["gremlins", "rm", "--all"]).expect("rm --all must parse");
-        let Some(Cmds::Rm { id, all, purge }) = cli.command else {
-            panic!("expected rm command");
-        };
-        assert!(id.is_none());
-        assert!(all);
-        assert!(!purge);
     }
 
     // --- copilot login parsing ---

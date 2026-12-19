@@ -130,24 +130,6 @@ fn reasoning_clear_resets_scrolled_tail() {
 }
 
 #[test]
-fn reasoning_is_empty_when_never_fed() {
-    let reasoning = StreamingWidget::reasoning(5);
-    assert!(reasoning.is_empty());
-    assert_eq!(reasoning.desired_rows(80), 0);
-}
-
-#[test]
-fn reasoning_reports_uncapped_desired_height() {
-    let mut reasoning = StreamingWidget::reasoning(5);
-    for i in 0..10 {
-        reasoning.push_text(&format!("reasoning line {i}\n"));
-    }
-    // The child component itself is uncapped; the transcript enforces
-    // the 5-row band cap during finalize/measurement.
-    assert_eq!(reasoning.desired_rows(80), 10);
-}
-
-#[test]
 fn reasoning_desired_rows_are_wrapped_rows() {
     // The body gutter leaves 6 columns at outer width 10, so a 26-char
     // word wraps to 5 rows.

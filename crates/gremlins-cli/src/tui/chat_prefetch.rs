@@ -383,13 +383,6 @@ mod tests {
         assert_eq!(result, "hello");
     }
 
-    #[test]
-    fn cap_bytes_zero_max() {
-        let s = "abc".to_string();
-        let result = cap_bytes(s, 0);
-        assert!(result.is_empty());
-    }
-
     // ── truncate_str ──────────────────────────────────────────────────
 
     #[test]

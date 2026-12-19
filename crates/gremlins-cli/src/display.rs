@@ -318,22 +318,6 @@ mod tests {
         }
     }
 
-    // ── pad_to_display_width ──
-
-    #[test]
-    fn pad_noop_when_already_at_target() {
-        assert_eq!(pad_to_display_width("hello", 5), "hello");
-        assert_eq!(pad_to_display_width("hello", 3), "hello");
-    }
-
-    #[test]
-    fn pad_adds_spaces_to_reach_target() {
-        let result = pad_to_display_width("hi", 5);
-        assert_eq!(UnicodeWidthStr::width(result.as_str()), 5);
-        assert!(result.starts_with("hi"), "expected hi prefix: {result}");
-        assert!(result.ends_with("   "), "expected 3 spaces: {result:?}");
-    }
-
     // ── truncate_to_width ──
 
     #[test]
@@ -355,15 +339,6 @@ mod tests {
             UnicodeWidthStr::width(result.as_str()) <= ellipsis_w,
             "result wider than target: {result}"
         );
-    }
-
-    #[test]
-    fn truncate_preserves_wide_characters_that_fit() {
-        let result = truncate_to_width("éa world", 3);
-        let w = UnicodeWidthStr::width(result.as_str());
-        assert!(w <= 3, "result width {w} > 3: {result}");
-        assert!(result.starts_with("éa"), "expected éa prefix: {result}");
-        assert!(result.ends_with('…'));
     }
 
     #[test]

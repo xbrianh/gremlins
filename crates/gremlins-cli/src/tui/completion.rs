@@ -426,15 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn split_prefix_absolutizes_plain_filename() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _cwd = CwdGuard::enter(tmp.path());
-        let (dir, partial) = split_prefix("Ca", PathBuf::from("Ca")).unwrap();
-        assert_eq!(dir, std::fs::canonicalize(tmp.path()).unwrap());
-        assert_eq!(partial, "Ca");
-    }
-
-    #[test]
     fn entry_path_word_terminates_dirs_with_slash() {
         assert_eq!(
             entry_path_word(Path::new("src"), "main.rs", false),

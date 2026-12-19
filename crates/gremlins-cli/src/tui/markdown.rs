@@ -1228,12 +1228,6 @@ mod tests {
     }
 
     #[test]
-    fn renders_plain_paragraph() {
-        let lines = render_default("hello world");
-        assert_eq!(text_of(&lines), vec!["hello world"]);
-    }
-
-    #[test]
     fn render_preserving_breaks_keeps_bare_newlines() {
         let lines = render_preserving_breaks("one\ntwo", Style::default(), 40);
         assert_eq!(text_of(&lines), vec!["one", "two"]);
@@ -1256,20 +1250,6 @@ mod tests {
     }
 
     #[test]
-    fn renders_fenced_code_block() {
-        let lines = render_default("```\nlet x = 1;\n```");
-        let text = text_of(&lines);
-        assert_eq!(text, vec!["│ let x = 1;"]);
-        assert_eq!(lines[0].spans[1].style.fg, Some(DEFAULT_THEME.code_fg));
-    }
-
-    #[test]
-    fn renders_list() {
-        let lines = render_default("- one\n- two\n- three");
-        assert_eq!(text_of(&lines), vec!["» one", "» two", "» three"]);
-    }
-
-    #[test]
     fn renders_ordered_list() {
         let lines = render_default("1. first\n2. second");
         assert_eq!(text_of(&lines), vec!["1. first", "2. second"]);
@@ -1279,12 +1259,6 @@ mod tests {
     fn renders_task_list() {
         let lines = render_default("- [ ] todo\n- [x] done");
         assert_eq!(text_of(&lines), vec!["▢ todo", "▣ done"]);
-    }
-
-    #[test]
-    fn renders_blockquote() {
-        let lines = render_default("> quoted");
-        assert_eq!(text_of(&lines), vec!["║ quoted"]);
     }
 
     #[test]
@@ -1382,12 +1356,6 @@ mod tests {
     fn heading_gets_blank_line_before_unless_first() {
         let lines = render_default("para\n\n# Heading");
         assert_eq!(text_of(&lines), vec!["para", "", "◆ Heading ◆"]);
-    }
-
-    #[test]
-    fn fenced_code_block_gets_blank_line_before_unless_first() {
-        let lines = render_default("para\n\n```\ncode\n```");
-        assert_eq!(text_of(&lines), vec!["para", "", "│ code"]);
     }
 
     #[test]

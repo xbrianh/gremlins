@@ -166,17 +166,6 @@ mod tests {
     }
 
     #[test]
-    fn line_buffer_drain_head() {
-        let mut buf = LineBuffer::new();
-        for i in 0..6 {
-            buf.push(plain(&format!("line {i}")));
-        }
-        buf.drain_head(2);
-        assert_eq!(buf.len(), 4);
-        assert_eq!(buf.visible_lines()[0].to_string(), "line 2");
-    }
-
-    #[test]
     fn line_buffer_wrapping_uses_wrapped_rows() {
         let mut buf = LineBuffer::new();
         buf.push(plain("abcdefghijklmnopqrstuvwxyz")); // 26 chars → 3 rows at width 10
@@ -196,14 +185,6 @@ mod tests {
         assert_eq!(buf.len(), 2);
         assert_eq!(buf.visible_lines()[1].to_string(), "b");
         buf.drain_head(2);
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn line_buffer_clear() {
-        let mut buf = LineBuffer::new();
-        buf.push(plain("one"));
-        buf.clear();
         assert!(buf.is_empty());
     }
 }

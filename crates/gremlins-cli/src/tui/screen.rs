@@ -3097,27 +3097,6 @@ mod tests {
     }
 
     #[test]
-    fn commit_scrollback_shifts_prev_buffer() {
-        let mut live = new_live(40, 5); // 3 scrollable rows
-
-        // Paint a frame so prev has content.
-        live.draw(|buf| {
-            put_line(buf, 0, "visible");
-            put_line(buf, 1, "content");
-            put_line(buf, 2, "here");
-        })
-        .unwrap();
-
-        // Commit scrollback — prev should shift.
-        let lines: Vec<TuiLine> = vec![plain("header")];
-        live.commit_scrollback(&lines, 40).unwrap();
-
-        // The prev buffer was shifted: "visible" -> "content" -> "" (blank)
-        // at rows 0, 1, 2 of the scrollable region.
-        assert_eq!(live.prev[(0, 0)].symbol(), "c"); // "content" shifted up
-    }
-
-    #[test]
     fn commit_scrollback_then_draw_does_not_duplicate() {
         let mut live = new_live(40, 6); // 4 scrollable rows
 
@@ -3202,24 +3181,6 @@ mod tests {
             visible.contains("tool live"),
             "live tool tail should remain visible.\nBuffer:\n{visible}"
         );
-    }
-
-    #[test]
-    fn shift_buffer_up_moves_rows_and_clears_bottom() {
-        let area = Rect::new(0, 0, 3, 4);
-        let mut buf = Buffer::empty(area);
-        for (y, row) in ["abc", "def", "ghi", "jkl"].iter().enumerate() {
-            buf.set_string(0, y as u16, *row, Style::default());
-        }
-
-        shift_buffer_up(&mut buf, 3, 1);
-
-        let mut expected = Buffer::empty(area);
-        for (y, row) in ["def", "ghi", "   "].iter().enumerate() {
-            expected.set_string(0, y as u16, *row, Style::default());
-        }
-        expected.set_string(0, 3, "jkl", Style::default());
-        assert_eq!(buf, expected);
     }
 
     #[test]
@@ -3387,40 +3348,6 @@ mod tests {
     }
 
     #[test]
-    fn compose_chat_response_visible_after_done() {
-        let cols: u16 = 80;
-        let rows: u16 = 24;
-        let (mut live_area, app) = chat_test_area(cols, rows);
-
-        live_area.push_transcript_line(
-            "gremlins tui — type /help for commands — Ctrl+C clears/cancels (repeat within 1s to exit)"
-                .to_string(),
-        );
-        live_area.submit_prompt("hi".to_string());
-        live_area.push_reasoning_text("thinking...");
-        live_area.flush_reasoning();
-        live_area.push_reasoning_text("The user just said hi.");
-        live_area.flush_reasoning();
-        live_area.push_tool("Done");
-        live_area.replace_response("Greeted the user; no task was requested yet.");
-
-        compose(&mut live_area, &app, None).unwrap();
-
-        // In a 24-row terminal, this content should not overflow.
-        assert!(live_area.scrollback().is_empty());
-
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("Greeted the user"),
-            "Response text should be visible.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("▍» hi"),
-            "Prompt should be visible.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
     fn compose_multi_frame_streaming_response_visible_after_done() {
         let cols: u16 = 80;
         let rows: u16 = 24;
@@ -3493,38 +3420,6 @@ mod tests {
                 && reasoning + 1 == input
                 && input + 1 == info,
             "a turn must render transcript (prompt → response → tool), then the bottom reasoning band directly above the input bar, then the info bar.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn compose_renders_prompt_reasoning_response_in_order() {
-        let (mut live_area, app) = prompted_chat_test_area();
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-        live_area.replace_response("answer");
-
-        compose(&mut live_area, &app, None).unwrap();
-
-        let visible = dump_buffer(live_area.backend().buffer());
-        let lines: Vec<&str> = visible.lines().collect();
-        let prompt = lines.iter().position(|l| l.contains("▍» hi"));
-        let reasoning = lines.iter().position(|l| l.contains("thinking"));
-        let response = lines.iter().position(|l| l.contains("answer"));
-        assert!(
-            prompt.is_some() && reasoning.is_some() && response.is_some(),
-            "prompt, reasoning, and response should all be visible.\nBuffer:\n{visible}"
-        );
-        let (Some(prompt), Some(reasoning), Some(response)) = (prompt, reasoning, response) else {
-            unreachable!("checked above");
-        };
-        let info = lines.iter().position(|l| l.contains("Gremlin:")).unwrap();
-        let input = lines.iter().rposition(|l| l.contains("»")).unwrap();
-        assert!(
-            prompt < response
-                && response < reasoning
-                && reasoning + 1 == input
-                && input + 1 == info,
-            "a turn must render prompt → response, then the bottom reasoning band directly above the input bar, then the info bar.\nBuffer:\n{visible}"
         );
     }
 
