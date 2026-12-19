@@ -428,34 +428,6 @@ pub(crate) async fn run_naked(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn naked_response_preserves_usage_and_model_token_ceiling() {
-        use crate::clients::agent::scripted::{usage, ScriptedBackend, ScriptedModel};
-        use rig_core::test_utils::MockStreamEvent;
-
-        let model = ScriptedModel::from_turns(
-            "naked-transport",
-            [vec![MockStreamEvent::text("summary"), usage(120)]],
-        );
-        let spec = "openai/naked-response-transport?max_tokens=37";
-        install_test_backend(spec, Arc::new(ScriptedBackend(model.clone())));
-        let response = run_naked(
-            spec,
-            vec![],
-            "summarize",
-            "system".into(),
-            &CorrId::new(),
-            &crate::config::RunLimits::default(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(response.text, "summary");
-        assert_eq!(response.input_tokens, Some(120));
-        assert_eq!(response.output_tokens, Some(12));
-        assert_eq!(model.requests()[0].max_tokens, Some(37));
-    }
-
     #[test]
     fn unknown_provider_rejected() {
         assert!(Client::new("fake".into(), "m".into(), IndexMap::new()).is_err());

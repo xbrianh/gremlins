@@ -1191,12 +1191,6 @@ text and operator notes. Empty and summary-only chats have nothing to compact.
 Automatic compaction stops for the conversation after failure or when the first
 post-compaction request still exceeds the threshold; manual compaction remains available.
 
-Manual smoke test: run `/compact` on a short idle chat and expect immediate
-feedback and a readable summary. Repeat without another user turn and expect
-`nothing to compact`. Try a local-only backend and confirm the server-decision
-line; try during an active turn and confirm a visible rejection. After success,
-continue the chat and verify the handoff preserves the context.
-
 The separate hard `max-prompt-bytes` limit (default 1.5 MiB,
 `GREMLINS_MAX_PROMPT_BYTES`) still applies. Exceeding it fails the request with
 `PromptTooLarge` rather than silently dropping earlier turns. These limits use

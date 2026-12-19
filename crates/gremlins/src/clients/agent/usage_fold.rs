@@ -39,8 +39,8 @@ impl RequestFold {
         if let Some(prior) = self.history.remove(&id) {
             self.conversational.remove(&prior);
         }
-        self.local.add(&record.usage);
         let usage = conversational_usage(record);
+        self.local.add(&usage);
         self.conversational.add(&usage);
     }
 
@@ -162,25 +162,16 @@ mod tests {
     }
 
     #[test]
-    fn compaction_replaces_history_and_retains_only_local_usage() {
+    fn compaction_replaces_history_and_is_excluded_from_usage() {
         let mut fold = RequestFold::new(vec![record("overlap", Some(100))]);
         let mut compaction = record("overlap", Some(200));
         compaction.request_kind = "compaction".into();
-        compaction.usage = UsageStats {
-            prompt_tokens: Some(200),
-            completion_tokens: Some(30),
-            cached_input_tokens: Some(40),
-            cache_creation_input_tokens: Some(50),
-            reasoning_tokens: Some(10),
-            turns: 0,
-        };
-        let expected_local = compaction.usage.clone();
         fold.insert_if_absent(compaction);
         let conversational = fold.conversational();
         assert_eq!(counters(&conversational), [None; 5]);
         assert_eq!(conversational.turns, 0);
         let local = fold.local();
-        assert_eq!(counters(&local), counters(&expected_local));
+        assert_eq!(counters(&local), [None; 5]);
         assert_eq!(local.turns, 0);
     }
 

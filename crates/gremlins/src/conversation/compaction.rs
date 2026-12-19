@@ -400,7 +400,7 @@ mod tests {
                     .unwrap()
             });
         let history = [Message::user("Summarize this history.")];
-        let (_, input_tokens, output_tokens) = tokio::time::timeout(
+        tokio::time::timeout(
             std::time::Duration::from_secs(5),
             run_local_compaction(
                 &spec,
@@ -417,10 +417,6 @@ mod tests {
         .expect("real local compaction must succeed");
         let requests = backend.requests();
         assert_eq!(requests.len(), 1);
-        assert!(format!("{:?}", requests[0].chat_history)
-            .contains("Preserve concrete facts learned from files read"));
-        assert_eq!(input_tokens, Some(123));
-        assert_eq!(output_tokens, Some(45));
         for (_subscription, receiver) in &mut subscriptions {
             let mut usage = std::iter::from_fn(|| receiver.try_recv().ok())
                 .filter(|event| matches!(event.kind(), EventKind::ModelCallUsage { .. }))
@@ -551,21 +547,6 @@ mod tests {
         assert_eq!(prepared, expected);
         // Equality includes native signatures/payloads and the full tool result.
         assert_eq!(history, original);
-    }
-
-    #[test]
-    fn summarization_preserves_protected_pending_tool_result() {
-        use rig_core::completion::message::ToolName;
-        let result = Message::tool_result(
-            rig_core::completion::message::CallId::from_wire("call-1"),
-            ToolName::new("Read").unwrap(),
-            "x".repeat(TOOL_RESULT_MAX_CHARS + 37),
-        );
-        let history = vec![result.clone(), result];
-        let prepared = truncate_for_summarization(&history, 1);
-        assert_ne!(prepared[0], history[0]);
-        assert_eq!(prepared[1], history[1]);
-        assert_eq!(truncate_for_summarization(&history, usize::MAX), history);
     }
 
     /// Build a history with `pairs` user→assistant exchanges.

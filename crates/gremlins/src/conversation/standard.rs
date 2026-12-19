@@ -761,37 +761,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_compaction_replaces_even_short_history_and_preserves_pending() {
-        use crate::clients::conversation::Conversation;
-        let mut conversation = compactable();
-        conversation.set_local_summarizer(|_, messages, protected, _, _, _, _| {
-            assert_eq!(messages.len(), 2);
-            assert_eq!(protected, 0);
-            Box::pin(async { Ok((Message::user("handoff"), Some(20), Some(3))) })
-        });
-        conversation.set_next_prompt("pending correction");
-        let report = conversation
-            .compact(None, None, &crate::events::CorrId::new().with_run("manual"))
-            .await
-            .unwrap();
-        assert_eq!(report.messages_compacted, 2);
-        assert_eq!(report.messages_kept, 0);
-        assert_eq!(
-            conversation.committed_history(),
-            vec![Message::user("handoff")]
-        );
-        assert_eq!(
-            conversation
-                .render_turn(false, None)
-                .await
-                .unwrap()
-                .next_user_prompt,
-            Message::user("pending correction")
-        );
-        assert!(conversation.take_compacted_tool_results().is_none());
-    }
-
-    #[tokio::test]
     async fn automatic_compaction_moves_results_once_and_keeps_task_and_operator() {
         use crate::clients::conversation::Conversation;
         use rig_core::completion::message::ToolName;

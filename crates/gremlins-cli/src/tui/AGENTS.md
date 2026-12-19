@@ -165,8 +165,6 @@ chat-only; headless and nested Task execution are unchanged.
 asynchronous session request. `format_socket_response` renders counts and
 strategy, with a server-decision second line for local fallback. Keep no-op
 responses separate from errors; do not display report JSON or signed blocks.
-Cover server/local/no-op/error formatting with pure tests and immediate feedback
-with the existing `LiveArea` test backend.
 
 ### Keybindings
 

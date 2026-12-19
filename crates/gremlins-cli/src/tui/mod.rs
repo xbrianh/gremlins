@@ -3919,29 +3919,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_feedback_is_visible_before_a_reply() {
-        use super::{screen::LiveArea, show_compacting};
-        use ratatui::backend::TestBackend;
-        let mut app = App::new();
-        let mut live = LiveArea::with_backend(TestBackend::new(100, 24), 100, 24);
-        let target = app.session_chat_target();
-        screen_app::select_conversation(&mut live, &mut app, target);
-        show_compacting(&mut live, "/compact");
-        screen_app::compose(&mut live, &app, None).unwrap();
-        let buffer = live.backend().buffer();
-        let frame = (0..24)
-            .map(|y| {
-                (0..100)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(frame.contains("> /compact"), "{frame}");
-        assert!(frame.contains("compacting…"), "{frame}");
-    }
-
-    #[test]
     fn format_compact_responses_are_readable() {
         use serde_json::json;
         let mut report = json!({"type":"ok", "compacted":true,

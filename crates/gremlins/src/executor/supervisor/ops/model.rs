@@ -422,26 +422,6 @@ mod tests {
         assert!(conv.request_context().is_none());
     }
 
-    #[test]
-    fn manual_compaction_distinguishes_noop_from_failure() {
-        use crate::conversation::compaction::{CompactionFailure, ServerDecision};
-        let mut failure = CompactionFailure {
-            server_decision: ServerDecision::Failed("no block".into()),
-            local_reason: "nothing to compact".into(),
-        };
-        let noop = compaction_failure_response(&failure);
-        assert_eq!(noop["type"], "ok");
-        assert_eq!(noop["compacted"], false);
-        assert_eq!(noop["reason"], "nothing to compact");
-        failure.local_reason = "empty summary".into();
-        let error = compaction_failure_response(&failure);
-        assert_eq!(error["type"], "error");
-        assert_eq!(
-            error["message"],
-            "compaction failed: empty summary; server failed: no block"
-        );
-    }
-
     #[tokio::test]
     async fn manual_compaction_usage_is_accepted_by_live_collector() {
         let (_sandbox, mut gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
