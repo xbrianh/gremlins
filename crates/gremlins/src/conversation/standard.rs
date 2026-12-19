@@ -105,6 +105,7 @@ pub(crate) struct StandardConversation {
     /// messages in older per-turn artifacts.
     compacted_prefix: bool,
     limits: RunLimits,
+    automatic_compaction: bool,
 }
 
 impl StandardConversation {
@@ -128,6 +129,7 @@ impl StandardConversation {
             request_context: None,
             local_summarizer: default_local_summarizer,
             compacted_prefix: false,
+            automatic_compaction: true,
             limits,
         }
     }
@@ -146,14 +148,10 @@ impl StandardConversation {
         self.history.clone()
     }
 
-    /// Override the compaction token threshold for this conversation.
-    ///
-    /// The TUI chat gremlin calls this with [`u64::MAX`] to opt out of
-    /// auto-compaction during interactive sessions. The override is
-    /// per-conversation rather than a process-wide environment variable, so
-    /// headless pipeline runs inside the same daemon still compact.
-    pub(crate) fn set_compaction_threshold_tokens(&mut self, threshold: u64) {
-        self.limits.compaction_threshold_tokens = threshold;
+    /// Disable automatic compaction for this conversation, but not its subagents.
+    /// Manual compaction remains available.
+    pub(crate) fn disable_automatic_compaction(&mut self) {
+        self.automatic_compaction = false;
     }
 
     /// The loop installs usage attribution with its request context. Restored
@@ -336,6 +334,7 @@ impl Conversation for StandardConversation {
             last_prompt_tokens: self.last_prompt_tokens,
             finalized_messages: self.finalized_messages.clone(),
             compacted_prefix: self.compacted_prefix,
+            automatic_compaction: self.automatic_compaction,
             limits: self.limits.clone(),
             backend: self.backend.clone(),
             local_summarizer: self.local_summarizer,
@@ -410,7 +409,7 @@ impl Conversation for StandardConversation {
         // configured token threshold, before the byte-size gate below.
         let threshold = self.limits.compaction_threshold_tokens;
         if let Some(tokens) = self.last_prompt_tokens {
-            if tokens > threshold {
+            if self.automatic_compaction && tokens > threshold {
                 log::info!(
                     "auto-compaction: last_prompt_tokens={tokens} exceeds threshold={threshold}"
                 );
@@ -528,6 +527,7 @@ impl Conversation for StandardConversation {
             last_prompt_tokens: None,
             finalized_messages: None,
             compacted_prefix: false,
+            automatic_compaction: true,
             limits: self.limits.clone(),
             backend: self.backend.clone(),
             local_summarizer: self.local_summarizer,

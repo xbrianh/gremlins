@@ -1339,10 +1339,7 @@ async fn enrich_chat_request(
         Ok(Ok(context)) => context,
         _ => String::new(),
     };
-    let mut env: HashMap<String, String> = std::env::vars().collect();
-    // Interactive chat disables automatic compaction unless explicitly configured.
-    env.entry("GREMLINS_COMPACTION_THRESHOLD_TOKENS".to_string())
-        .or_insert_with(|| u64::MAX.to_string());
+    let env: HashMap<String, String> = std::env::vars().collect();
     build_chat_request(&enriched_input, &project_root, &context, &env, &skills)
 }
 
@@ -3929,11 +3926,7 @@ mod tests {
             .unwrap()
             .contains("Rust (Cargo)"));
         let env = request["env"].as_object().unwrap();
-        assert_eq!(
-            env["GREMLINS_COMPACTION_THRESHOLD_TOKENS"],
-            std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-                .unwrap_or_else(|_| u64::MAX.to_string())
-        );
+        assert_eq!(env["PATH"], std::env::var("PATH").unwrap());
         assert!(request.get("turn").is_none());
     }
 

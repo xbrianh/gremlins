@@ -103,14 +103,16 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
             ]
         })
         .collect();
-    let mut conversation = StandardConversation::new(
+    let conversation = StandardConversation::new(
         "unused",
         true,
         Some(history),
         Some(backend),
-        crate::config::RunLimits::default(),
+        crate::config::RunLimits {
+            compaction_threshold_tokens: 0,
+            ..Default::default()
+        },
     );
-    conversation.set_compaction_threshold_tokens(0);
     let mut fixture = LoopFixture::assessed(12, assessment(check));
     fixture.configure(|ctx| ctx.completion_nudge_budget = 10);
     fixture.conversation(Box::new(conversation));

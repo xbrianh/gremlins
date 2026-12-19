@@ -489,7 +489,8 @@ chat turn without preventing a later turn from rereading the corrected file.
 Definition settings and `--model` keep their existing precedence over these
 settings. `/model` saves a choice per project in `tui.json` in the user config
 directory. That choice overrides both files' `tui-model` for that project.
-Chat still disables automatic compaction unless `GREMLINS_COMPACTION_THRESHOLD_TOKENS` is set.
+Automatic compaction is off for chat unless `GREMLINS_COMPACTION_THRESHOLD_TOKENS`
+is set; chat's subagents still use the configured compaction threshold.
 
 Inspection and control commands (`ls`, `info`, `log`, `stop`, `clean`, `land`,
 and `/watch`) and opening the TUI do not read the project file, so broken
@@ -1167,7 +1168,8 @@ Set the threshold with `compaction.threshold-tokens` in
 [`settings.yaml`](#project-settings) or
 `GREMLINS_COMPACTION_THRESHOLD_TOKENS`; the environment variable takes precedence
 over the file setting. Automatic compaction is off for chat unless that
-environment variable is explicitly set.
+environment variable is explicitly set; chat's subagents still use the configured
+threshold.
 
 The separate hard `max-prompt-bytes` limit (default 1.5 MiB,
 `GREMLINS_MAX_PROMPT_BYTES`) still applies. Exceeding it fails the request with

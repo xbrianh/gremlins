@@ -694,10 +694,12 @@ mod tests {
                 true,
                 Some(history),
                 Some(backend.clone()),
-                crate::config::RunLimits::default(),
+                crate::config::RunLimits {
+                    compaction_threshold_tokens: 1,
+                    ..Default::default()
+                },
             );
             conv.set_request_context(context());
-            conv.set_compaction_threshold_tokens(1);
             conv.record_turn("last answer", &[], &[], Some(2), None);
             let before = conv.committed_history();
             conv.set_local_summarizer(|_, _, _, _, _, _: &crate::config::RunLimits| {
