@@ -11,7 +11,7 @@ use tasks::{Task, Tasks};
 pub(crate) mod view;
 
 use super::render_context::Target;
-use executions::{Execution, Executions};
+use executions::{CompositeTimings, Execution, Executions};
 
 use gremlins::definition::r#static::StaticDefinition;
 use gremlins::events::{CorrId, EventKind, TaskOutcome};
@@ -176,6 +176,7 @@ pub(crate) struct StageRow {
 pub(crate) struct TreeStatuses {
     statuses: Vec<(RowKey, Status)>,
     executions: Vec<Execution>,
+    composite_timings: Vec<Execution>,
     tasks: Vec<Task>,
     models: models::StageModels,
 }
@@ -213,6 +214,18 @@ impl From<Vec<(RowKey, Status)>> for TreeStatuses {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TimingSource {
+    ExecutionCandidate,
+    CompositeOnly,
+}
+
+enum TimingDestination {
+    Execution { other_pending: usize },
+    Composite { other_pending: usize },
+    Discard,
+}
+
 #[derive(Debug)]
 pub(crate) struct StageTree {
     pub run_id: String,
@@ -221,6 +234,8 @@ pub(crate) struct StageTree {
     loaded: bool,
     pending: Vec<PendingStatus>,
     executions: Executions,
+    // Own invocation clocks only; never selectable executions or usage scopes.
+    composite_timings: CompositeTimings,
     tasks: Tasks,
     models: models::StageModels,
     defer_execution_rows: bool,
@@ -255,6 +270,7 @@ impl StageTree {
             loaded: false,
             pending: Vec::new(),
             executions: Executions::default(),
+            composite_timings: CompositeTimings::default(),
             tasks: Tasks::default(),
             models: models::StageModels::default(),
             defer_execution_rows: false,
@@ -313,18 +329,30 @@ impl StageTree {
         // Loading needs refreshed connectors and usage scopes even without executions.
         self.execution_rows_changed = true;
         self.batch_executions(|tree| {
-            let pending: Vec<_> = tree
-                .executions
+            let pending = tree
+                .composite_timings
                 .drain_pending()
-                .filter(|(entry, _)| tree.accepts_execution(&entry.path))
-                .collect();
-            for (entry, is_live) in pending {
-                // Preserve completion tombstones while promoting buffered attempts.
-                if entry.status == Status::Done {
-                    tree.close_execution_tasks(&entry.path, &entry.stage_run_id);
+                .map(|(entry, live)| (entry, live, TimingSource::CompositeOnly))
+                .chain(
+                    tree.executions
+                        .drain_pending()
+                        .map(|(entry, live)| (entry, live, TimingSource::ExecutionCandidate)),
+                );
+            for (entry, is_live, source) in pending {
+                match tree.timing_destination(&entry.path, &entry.stage_run_id, source) {
+                    TimingDestination::Composite { .. } => {
+                        tree.composite_timings.promote(entry, is_live);
+                    }
+                    TimingDestination::Execution { .. } => {
+                        // Preserve completion tombstones for accepted attempts only.
+                        if entry.status == Status::Done {
+                            tree.close_execution_tasks(&entry.path, &entry.stage_run_id);
+                        }
+                        tree.executions.promote(entry, is_live);
+                        tree.executions_changed();
+                    }
+                    TimingDestination::Discard => {}
                 }
-                tree.executions.promote(entry, is_live);
-                tree.executions_changed();
             }
         });
     }
@@ -425,6 +453,12 @@ impl StageTree {
                 .chain(self.executions.pending())
                 .cloned()
                 .collect(),
+            composite_timings: self
+                .composite_timings
+                .entries()
+                .chain(self.composite_timings.pending())
+                .cloned()
+                .collect(),
             tasks: self.tasks.entries().to_vec(),
             models: self.models.clone(),
         }
@@ -462,17 +496,13 @@ impl StageTree {
         let mut entries = Vec::new();
         for entry in statuses.executions {
             reconcile.insert((entry.path.clone(), entry.stage_run_id.clone()));
-            if !self.loaded {
-                self.executions.buffer_seed(
-                    entry,
-                    self.pending_total() - self.executions.pending().len(),
-                );
-            } else if self.accepts_execution(&entry.path) {
-                entries.push(entry);
-            }
+            entries.extend(self.seed_timing(entry, TimingSource::ExecutionCandidate));
         }
         if self.executions.seed(entries) {
             self.executions_changed();
+        }
+        for entry in statuses.composite_timings {
+            self.seed_timing(entry, TimingSource::CompositeOnly);
         }
         for (path, id) in reconcile {
             if self.executions.is_closed(&path, &id) {
@@ -486,6 +516,7 @@ impl StageTree {
         self.tasks.clear();
         self.pending_task_closures.clear();
         self.executions.drain_pending().for_each(drop);
+        self.composite_timings.drain_pending().for_each(drop);
         self.loaded = true;
     }
 
@@ -517,7 +548,10 @@ impl StageTree {
     }
 
     fn pending_total(&self) -> usize {
-        self.pending.len() + self.executions.pending().len() + self.tasks.pending_len()
+        self.pending.len()
+            + self.executions.pending().len()
+            + self.composite_timings.pending().len()
+            + self.tasks.pending_len()
     }
 
     fn close_execution_tasks(&mut self, path: &str, id: &str) {
@@ -599,19 +633,17 @@ impl StageTree {
                     );
                 }
             }
-            if matches!(stage_type.as_str(), "agent" | "exec") {
-                self.observe_execution(
-                    stage.clone(),
-                    stage_run_id.clone(),
-                    if *active {
-                        Status::Running
-                    } else {
-                        Status::Done
-                    },
-                    true,
-                    Some((*active, ts)),
-                );
-            }
+            let status = if *active {
+                Status::Running
+            } else {
+                Status::Done
+            };
+            let source = if matches!(stage_type.as_str(), "agent" | "exec") {
+                TimingSource::ExecutionCandidate
+            } else {
+                TimingSource::CompositeOnly
+            };
+            self.observe_timing(stage, stage_run_id, status, (*active, ts), source);
             if !active {
                 self.close_execution_tasks(stage, stage_run_id);
             }
@@ -705,36 +737,117 @@ impl StageTree {
         }
     }
 
-    fn accepts_execution(&self, path: &str) -> bool {
-        self.rows.iter().any(|row| {
-            matches!(&row.key, RowKey::Stage(parent) if parent == path)
-                && matches!(row.kind, RowKind::Stage(StageKind::Agent | StageKind::Exec))
-        })
+    fn timing_destination(&self, path: &str, id: &str, source: TimingSource) -> TimingDestination {
+        let composite = if self.loaded {
+            match self
+                .rows
+                .iter()
+                .find(|row| matches!(&row.key, RowKey::Stage(p) if p == path))
+                .map(|row| &row.kind)
+            {
+                Some(RowKind::Stage(StageKind::Sequence(_) | StageKind::Parallel(_))) => true,
+                Some(RowKind::Stage(StageKind::Agent | StageKind::Exec))
+                    if matches!(source, TimingSource::ExecutionCandidate) =>
+                {
+                    false
+                }
+                _ => return TimingDestination::Discard,
+            }
+        } else {
+            // An identity stays in its first buffer until the definition is known.
+            let matches = |entry: &Execution| entry.path == path && entry.stage_run_id == id;
+            if self.composite_timings.pending().iter().any(matches) {
+                true
+            } else if self.executions.pending().iter().any(matches) {
+                false
+            } else {
+                matches!(source, TimingSource::CompositeOnly)
+            }
+        };
+        let destination_pending = if composite {
+            self.composite_timings.pending().len()
+        } else {
+            self.executions.pending().len()
+        };
+        let other_pending = self.pending_total() - destination_pending;
+        if composite {
+            TimingDestination::Composite { other_pending }
+        } else {
+            TimingDestination::Execution { other_pending }
+        }
     }
 
-    fn observe_execution(
+    fn seed_timing(&mut self, entry: Execution, source: TimingSource) -> Option<Execution> {
+        match self.timing_destination(&entry.path, &entry.stage_run_id, source) {
+            TimingDestination::Composite { other_pending } => {
+                if self.loaded {
+                    self.composite_timings.seed([entry]);
+                } else {
+                    self.composite_timings.buffer_seed(entry, other_pending);
+                }
+            }
+            TimingDestination::Execution { other_pending } => {
+                if self.loaded {
+                    return Some(entry);
+                } else {
+                    self.executions.buffer_seed(entry, other_pending);
+                }
+            }
+            TimingDestination::Discard => {}
+        }
+        None
+    }
+
+    fn observe_timing(
         &mut self,
-        path: String,
-        id: String,
+        path: &str,
+        id: &str,
         status: Status,
-        overwrite: bool,
-        boundary: Option<(bool, u64)>,
+        boundary: (bool, u64),
+        source: TimingSource,
     ) {
-        if !self.loaded {
-            self.executions.buffer(
-                path,
-                id,
-                status,
-                overwrite,
-                boundary,
-                self.pending_total() - self.executions.pending().len(),
-            );
-        } else if self.accepts_execution(&path)
-            && self
-                .executions
-                .record(path, id, status, overwrite, boundary)
-        {
-            self.executions_changed();
+        match self.timing_destination(path, id, source) {
+            TimingDestination::Composite { other_pending } => {
+                if self.loaded {
+                    self.composite_timings.record(
+                        path.into(),
+                        id.into(),
+                        status,
+                        true,
+                        Some(boundary),
+                    );
+                } else {
+                    self.composite_timings.buffer(
+                        path.into(),
+                        id.into(),
+                        status,
+                        true,
+                        Some(boundary),
+                        other_pending,
+                    );
+                }
+            }
+            TimingDestination::Execution { other_pending } => {
+                if !self.loaded {
+                    self.executions.buffer(
+                        path.into(),
+                        id.into(),
+                        status,
+                        true,
+                        Some(boundary),
+                        other_pending,
+                    );
+                } else if self.executions.record(
+                    path.into(),
+                    id.into(),
+                    status,
+                    true,
+                    Some(boundary),
+                ) {
+                    self.executions_changed();
+                }
+            }
+            TimingDestination::Discard => {}
         }
     }
 
@@ -1688,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_execution_boundaries_do_not_retain_live_ids_or_fill_pending() {
+    fn composite_boundaries_share_pending_capacity_without_creating_executions() {
         let mut tree = StageTree::new("run".into());
         for n in 0..MAX_PENDING_STATUSES + 10 {
             for (path, kind) in [("loop", "sequence"), ("fork", "parallel")] {
@@ -1702,8 +1815,9 @@ mod tests {
             }
         }
         assert!(tree.executions.pending().is_empty());
-        tree.observe(&execution_boundary("loop.work", "a", false));
+        assert_eq!(tree.pending_total(), MAX_PENDING_STATUSES);
         tree.load(&repeated_definition());
+        tree.observe(&execution_boundary("loop.work", "a", false));
         assert_eq!(tree.executions.statuses().count(), 1);
         for path in ["loop", "missing"] {
             tree.observe(&execution_boundary(path, "rejected", true));
@@ -1828,6 +1942,74 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn composite_clocks_span_history_and_live_invocations() {
+        use crate::tui::{
+            app::{ActiveRun, App},
+            screen_app::render_context,
+        };
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let record = |path: &str, id: &str, active: bool, seconds: u64| {
+            let mut value = frame(
+                "run",
+                json!({
+                    "type": "stage_boundary", "stage": path, "stage_run_id": id,
+                    "stage_type": if path == "outer" { "sequence" } else { "parallel" },
+                    "active": active
+                }),
+            );
+            value["ts"] = json!(seconds * 1000);
+            LogRecord::from_value(&value).unwrap()
+        };
+        let mut history = StageTree::new("run".into());
+        history.load(&definition());
+        history.observe_record(&record("outer", "outer", true, 0));
+        history.observe_record(&record("outer.fork", "a", true, 4));
+        let mut tree = StageTree::new("run".into());
+        tree.observe_record(&record("outer.fork", "a", false, 10));
+        tree.seed(history.statuses());
+        tree.load(&definition());
+        tree.observe_record(&record("outer.fork", "b", true, 15));
+
+        let mut app = App::new();
+        app.active_runs.insert(
+            "run".into(),
+            ActiveRun {
+                status: "running".into(),
+                ..Default::default()
+            },
+        );
+        let paint = |tree: &StageTree, seconds: i64| {
+            let mut ctx = render_context(&app, "0");
+            ctx.watch_tree = Some(tree);
+            ctx.now = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+            let area = Rect::new(0, 0, 120, tree.rows.len() as u16 + 1);
+            let mut buf = Buffer::empty(area);
+            view::render(area, &mut buf, &ctx);
+            let line = |y| -> String { (0..area.width).map(|x| buf[(x, y)].symbol()).collect() };
+            assert!(line(0).contains('◷'));
+            ["outer", "outer.fork"].map(|path| {
+                let index = tree
+                    .rows
+                    .iter()
+                    .position(|row| row.key == RowKey::Stage(path.into()))
+                    .unwrap();
+                line(index as u16 + 1)
+            })
+        };
+        for (now, outer, fork) in [(20, "20s", "16s"), (21, "21s", "17s")] {
+            let lines = paint(&tree, now);
+            assert!(lines[0].contains(outer), "{}", lines[0]);
+            assert!(lines[1].contains(fork), "{}", lines[1]);
+        }
+        tree.observe_record(&record("outer.fork", "b", false, 22));
+        tree.observe_record(&record("outer", "outer", false, 30));
+        let lines = paint(&tree, 90);
+        assert!(lines[0].contains("30s"));
+        assert!(lines[1].contains("18s"));
+    }
+
     fn frame(run: &str, event: Value) -> Value {
         json!({"ts":1,"seq":1,"corr_id":format!("r:{run}"),"event":event})
     }

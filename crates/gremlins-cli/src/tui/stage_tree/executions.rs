@@ -80,14 +80,24 @@ impl Execution {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Executions {
+pub(super) struct Selectable;
+
+#[derive(Debug, Default)]
+pub(super) struct TimingOnly;
+
+pub(super) type Executions = ExecutionStore<Selectable>;
+pub(super) type CompositeTimings = ExecutionStore<TimingOnly>;
+
+#[derive(Debug, Default)]
+pub(super) struct ExecutionStore<Role> {
     recorded: Vec<Execution>,
     pending: Vec<Execution>,
     live: HashSet<RowKey>,
     pending_live: HashSet<RowKey>,
+    role: std::marker::PhantomData<Role>,
 }
 
-impl Executions {
+impl<Role> ExecutionStore<Role> {
     fn merge_history(existing: &mut Execution, history: &Execution, live: bool) -> Changed {
         let previous = existing.visible();
         existing.timing.start = existing.timing.start.or(history.timing.start);
@@ -191,19 +201,6 @@ impl Executions {
         true
     }
 
-    pub fn is_closed(&self, path: &str, id: &str) -> bool {
-        self.closed()
-            .any(|(p, execution)| p == path && execution == id)
-    }
-
-    pub fn closed(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.recorded
-            .iter()
-            .chain(&self.pending)
-            .filter(|entry| entry.status == Status::Done)
-            .map(|entry| (entry.path.as_str(), entry.stage_run_id.as_str()))
-    }
-
     pub fn pending(&self) -> &[Execution] {
         &self.pending
     }
@@ -252,6 +249,29 @@ impl Executions {
         self.recorded != previous
     }
 
+    pub fn by_stage(&self) -> HashMap<&str, Vec<&Execution>> {
+        let mut stages = HashMap::<&str, Vec<&Execution>>::new();
+        for entry in &self.recorded {
+            stages.entry(&entry.path).or_default().push(entry);
+        }
+        stages
+    }
+}
+
+impl ExecutionStore<Selectable> {
+    pub fn is_closed(&self, path: &str, id: &str) -> bool {
+        self.closed()
+            .any(|(p, execution)| p == path && execution == id)
+    }
+
+    pub fn closed(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.recorded
+            .iter()
+            .chain(&self.pending)
+            .filter(|entry| entry.status == Status::Done)
+            .map(|entry| (entry.path.as_str(), entry.stage_run_id.as_str()))
+    }
+
     pub fn statuses(&self) -> impl Iterator<Item = (RowKey, Status)> + '_ {
         self.recorded
             .iter()
@@ -262,14 +282,6 @@ impl Executions {
     #[cfg(test)]
     pub fn is_live(&self, key: &RowKey) -> bool {
         self.live.contains(key) || self.pending_live.contains(key)
-    }
-
-    pub fn by_stage(&self) -> HashMap<&str, Vec<&Execution>> {
-        let mut stages = HashMap::<&str, Vec<&Execution>>::new();
-        for entry in &self.recorded {
-            stages.entry(&entry.path).or_default().push(entry);
-        }
-        stages
     }
 
     pub fn rows_for(&self, parent: &StageRow) -> std::vec::IntoIter<StageRow> {

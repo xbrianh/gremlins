@@ -296,6 +296,16 @@ fn execution_interval(
     (end >= start).then_some((start, end))
 }
 
+fn interval_span(
+    mut intervals: impl Iterator<Item = Option<(DateTime<Utc>, DateTime<Utc>)>>,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let first = intervals.next()?;
+    intervals.fold(first, |span, interval| {
+        span.zip(interval)
+            .map(|((earliest, latest), (start, end))| (earliest.min(start), latest.max(end)))
+    })
+}
+
 fn interval_duration(interval: Option<(DateTime<Utc>, DateTime<Utc>)>) -> String {
     interval
         .map(|(start, end)| elapsed_duration(start, end))
@@ -311,22 +321,22 @@ fn durations(ctx: &RenderContext, tree: &super::StageTree) -> HashMap<RowKey, St
     )]);
     let running = run.is_some_and(|run| run.status == "running");
     for (path, entries) in tree.executions.by_stage() {
-        let Some((first, rest)) = entries.split_first() else {
-            continue;
-        };
-        let mut span = execution_interval(first.interval(), running, ctx.now);
-        if !rest.is_empty() {
-            durations.insert(first.key(), interval_duration(span));
-            for entry in rest {
-                let interval = execution_interval(entry.interval(), running, ctx.now);
+        let multiple = entries.len() > 1;
+        let span = interval_span(entries.iter().map(|entry| {
+            let interval = execution_interval(entry.interval(), running, ctx.now);
+            if multiple {
                 durations.insert(entry.key(), interval_duration(interval));
-                span = span
-                    .zip(interval)
-                    .map(|((earliest, latest), (start, end))| {
-                        (earliest.min(start), latest.max(end))
-                    });
             }
-        }
+            interval
+        }));
+        durations.insert(RowKey::Stage(path.into()), interval_duration(span));
+    }
+    for (path, entries) in tree.composite_timings.by_stage() {
+        let span = interval_span(
+            entries
+                .iter()
+                .map(|entry| execution_interval(entry.interval(), running, ctx.now)),
+        );
         durations.insert(RowKey::Stage(path.into()), interval_duration(span));
     }
     durations
