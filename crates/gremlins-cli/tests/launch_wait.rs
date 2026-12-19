@@ -346,7 +346,6 @@ async fn project_daemon_settings_fail_before_launch() {
     let out = output(
         cli(&root)
             .env("GREMLINS_PROJECT_ROOT", &root)
-            .env("GREMLINS_OVERLAY_DIR", &overlay)
             .args(["launch", "--wait", "demo"]),
     )
     .await;

@@ -506,7 +506,6 @@ mod tests {
                 undo: Vec::new(),
             };
             guard.remove("GREMLINS_SANDBOX_ROOT");
-            guard.remove("GREMLINS_OVERLAY_DIR");
             let sandbox_path = guard._sandbox.path().to_path_buf();
             guard.set_sandbox(&sandbox_path);
             gremlins::config::clear_global();

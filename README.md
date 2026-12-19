@@ -1256,16 +1256,14 @@ the inference payload.
 ### Filesystem overrides
 
 These are primarily for testing but can be used to redirect gremlins I/O.
-The harness itself sets `GREMLINS_PROJECT_ROOT` and `GREMLINS_OVERLAY_DIR`
-for every stage and bootstrap command, so definition authors can also rely on
-them at runtime — the override path is for testing and redirection, not the
-only way they exist.
+The harness itself sets `GREMLINS_PROJECT_ROOT` for every stage and bootstrap
+command, so definition authors can also rely on it at runtime — the override
+path is for testing and redirection, not the only way it exists.
 
 | Variable | Description |
 |---|---|
 | `GREMLINS_SANDBOX_ROOT` | Re-bases `state_root()`, `work_root()`, and `user_config_root()` under a single directory. When set, all gremlin state and worktrees live under this path. |
 | `GREMLINS_PROJECT_ROOT` | Overrides the project root directory (normally the cwd at launch time). |
-| `GREMLINS_OVERLAY_DIR` | Overrides the `.gremlins` config directory for definition/prompt discovery. |
 
 ### Internal (set by gremlins itself)
 

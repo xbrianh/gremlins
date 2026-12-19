@@ -143,12 +143,9 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    use crate::test_support::EnvGuard;
+    use crate::test_support::{EnvGuard, Sandbox};
 
-    /// A throwaway project with an empty `.gremlins/` overlay. The guard
-    /// clears the override variables for the duration, so these tests see the
-    /// project's own overlay rather than whatever `GREMLINS_OVERLAY_DIR` a
-    /// sibling test left behind.
+    /// A throwaway project with an empty `.gremlins/` overlay and isolated config.
     fn setup_dirs() -> (EnvGuard, TempDir) {
         let env = EnvGuard::lock();
         let project = TempDir::new().unwrap();
@@ -275,7 +272,8 @@ mod tests {
 
     #[test]
     fn listing_filters_sorts_and_prefers_overlay_markdown() {
-        let (mut env, project) = setup_dirs();
+        let sandbox = Sandbox::new();
+        let project = TempDir::new().unwrap();
         let fallback = project.path().join(".gremlins");
         let overlay = project.path().join("custom");
         let preferred = write_markdown(&overlay, "demo");
@@ -283,7 +281,13 @@ mod tests {
         write_markdown(&fallback, "demo");
         let extra = write_markdown(&fallback, "extra");
         write_markdown(&overlay.join("stages"), "foo");
-        env.set("GREMLINS_OVERLAY_DIR", &overlay);
+        fs::create_dir_all(sandbox.join("config")).unwrap();
+        fs::write(
+            sandbox.join("config/settings.yaml"),
+            format!("paths:\n  overlay-dir: {}\n", overlay.display()),
+        )
+        .unwrap();
+        crate::config::init_global().unwrap();
 
         assert_eq!(
             list_definitions(project.path().to_path_buf()),

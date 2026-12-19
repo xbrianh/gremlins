@@ -1004,19 +1004,8 @@ fn land_from_json_builder(
 // Helper functions (moved from definition/static/mod.rs)
 // ---------------------------------------------------------------------------
 
-/// Honor a discovered custom overlay without redirecting unrelated project files.
 pub(super) fn overlay_for(path: &Path) -> PathBuf {
-    if let Some(overlay) = std::env::var("GREMLINS_OVERLAY_DIR")
-        .ok()
-        .map(PathBuf::from)
-    {
-        let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let overlay = overlay.canonicalize().unwrap_or(overlay);
-        if absolute.starts_with(&overlay) {
-            return overlay;
-        }
-    }
-    config::overlay_dir_without_env(&project_root_for(path))
+    config::project_overlay_dir(&project_root_for(path))
 }
 
 pub(super) fn project_root_for(path: &Path) -> PathBuf {

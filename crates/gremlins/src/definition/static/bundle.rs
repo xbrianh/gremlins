@@ -42,7 +42,7 @@ pub fn bundle_definition(path: &Path) -> Result<serde_json::Value, SchemaError> 
 mod tests {
     use super::*;
     use crate::definition::StaticDefinition;
-    use crate::test_support::{EnvGuard, Sandbox};
+    use crate::test_support::Sandbox;
     use serde_json::json;
     use std::fs;
 
@@ -61,11 +61,15 @@ mod tests {
 
     #[test]
     fn bundle_custom_overlay_resolves_discovered_recipes_and_prompts() {
-        let mut env = EnvGuard::lock();
-        let temporary = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", temporary.path());
-        let overlay = temporary.path().join("custom-overlay");
-        env.set("GREMLINS_OVERLAY_DIR", &overlay);
+        let sandbox = Sandbox::new();
+        let overlay = sandbox.join("custom-overlay");
+        fs::create_dir_all(sandbox.join("config")).unwrap();
+        fs::write(
+            sandbox.join("config/settings.yaml"),
+            format!("paths:\n  overlay-dir: {}\n", overlay.display()),
+        )
+        .unwrap();
+        crate::config::init_global().unwrap();
         fs::create_dir_all(overlay.join("stages")).unwrap();
         fs::create_dir_all(overlay.join("prompts")).unwrap();
         fs::write(

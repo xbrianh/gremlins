@@ -1240,12 +1240,6 @@ fn project_root_env_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn overlay_dir_env_override() -> Option<PathBuf> {
-    std::env::var("GREMLINS_OVERLAY_DIR")
-        .ok()
-        .map(PathBuf::from)
-}
-
 // ---------------------------------------------------------------------------
 // Runtime / behavior env-var accessors
 // ---------------------------------------------------------------------------
@@ -1397,36 +1391,14 @@ pub fn resolve_project_root(overrides: Option<&PathOverrides>) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// The overlay of `project_root`, with the `paths.overlay-dir` override from
-/// settings.yaml (`overrides`) still winning: it is part of the resolved
-/// configuration, not a per-process accident.
-fn overlay_dir_for(overrides: Option<&PathOverrides>, project_root: &Path) -> PathBuf {
+/// Resolve the project's overlay from `paths.overlay-dir`, defaulting to `.gremlins/`.
+fn resolve_project_overlay_dir(overrides: Option<&PathOverrides>, project_root: &Path) -> PathBuf {
     if let Some(o) = overrides {
         if let Some(ref p) = o.overlay_dir {
             return p.clone();
         }
     }
     project_root.join(OVERLAY_DIRNAME)
-}
-
-pub fn resolve_project_overlay_dir(
-    overrides: Option<&PathOverrides>,
-    project_root: &Path,
-) -> PathBuf {
-    if let Some(p) = overlay_dir_env_override() {
-        return p;
-    }
-    overlay_dir_for(overrides, project_root)
-}
-
-/// The configured overlay of `project_root`, ignoring `GREMLINS_OVERLAY_DIR`.
-///
-/// The process-wide export a running gremlin carries must not redirect a
-/// resolution meant for the project a state file names; the settings.yaml
-/// override, by contrast, is part of the resolved layout and is honoured.
-pub(crate) fn overlay_dir_without_env(project_root: &Path) -> PathBuf {
-    let overrides = get_global().map(|c| c.path_overrides().clone());
-    overlay_dir_for(overrides.as_ref(), project_root)
 }
 
 // ---------------------------------------------------------------------------
@@ -2419,15 +2391,6 @@ model-profiles:
         let sandbox = Sandbox::new();
         let result = resolve_user_config_root(None);
         assert_eq!(result, sandbox.path().join("config"));
-    }
-
-    #[test]
-    fn test_project_overlay_dir_env() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_OVERLAY_DIR", dir.path());
-        let result = resolve_project_overlay_dir(None, Path::new("/fake/project"));
-        assert_eq!(result, dir.path());
     }
 
     #[test]
