@@ -277,7 +277,11 @@ async fn reject_attempt(sandbox: &Sandbox, dir: &Path, request: Value, failure: 
 }
 
 fn assert_default_model(worker: &Gremlin, model: &str) {
-    let actual = worker.definition.default_model().to_string();
+    let actual = worker
+        .definition
+        .default_model()
+        .expect("resumed worker must have a default model")
+        .to_string();
     assert_eq!(actual, canonical(model));
 }
 

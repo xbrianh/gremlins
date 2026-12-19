@@ -339,11 +339,11 @@ async fn run_turn(
         notice_receipt,
     });
 
-    // Rebuild the parsed model handle for the reused gremlin so a `/model`
+    // Refresh the reused gremlin's definition so a `/model`
     // change takes effect on the next turn rather than only after the chat
     // gremlin is recreated.
-    let llm_client = match (llm_client, backend) {
-        (Ok(client), Ok(_backend)) => client,
+    match (llm_client, backend) {
+        (Ok(_), Ok(_)) => {}
         (Err(error), _) => {
             let msg = format!("invalid chat model '{chat_model}': {error}");
             runner.abort(gremlin, &msg).await;
@@ -355,7 +355,7 @@ async fn run_turn(
             return;
         }
     };
-    gremlin.client = llm_client;
+    gremlin.definition.with_model(&chat_model);
     // Refresh per-turn fields: the chat gremlin is persistent and reused, so a
     // later turn's environment / project root must replace the earlier ones.
     gremlin.project_root = project_root;

@@ -13,8 +13,8 @@
 //! — a fresh workspace.
 //!
 //! Construction is cheap on purpose. `create` and `from` populate only the
-//! path and identity fields; the definition, the artifact registry, the
-//! client, and the resolved environment are deferred to
+//! path and identity fields; the definition, the artifact registry, and the
+//! resolved environment are deferred to
 //! [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before it drives a
 //! single stage. A caller that only wants a handle — to read metadata, or to
 //! `clean` — never pays for the runtime.
@@ -204,13 +204,14 @@ impl RuntimeConfig {
         model_override: Option<&str>,
     ) -> Value {
         let cfg = &self.settings;
-        let fallback = definition.default_model.to_string();
+        let fallback = definition.default_model.as_ref().map(ToString::to_string);
         let requested = model_override
             .filter(|value| !value.is_empty())
             .or(self.default_model.as_deref())
-            .unwrap_or(&fallback);
-        let profile =
-            config::profile_name(requested).and_then(|name| cfg.model_profiles().get(name));
+            .or(fallback.as_deref());
+        let profile = requested
+            .and_then(config::profile_name)
+            .and_then(|name| cfg.model_profiles().get(name));
         let mut exact = self.stage_models_exact.clone();
         exact.extend(self.profile_stage_models_exact.clone());
         let mut prefix = self.stage_models_prefix.clone();
@@ -233,7 +234,7 @@ impl RuntimeConfig {
         });
         serde_json::json!({
             "requested": requested,
-            "default_model": definition.default_model.to_string(),
+            "default_model": fallback,
             "stage_models_exact": exact,
             "stage_models_prefix": prefix,
             "task_models": tasks,
@@ -297,7 +298,6 @@ pub struct Gremlin {
     pub project_root: PathBuf,
     pub(crate) state: StateData,
     pub env: HashMap<String, String>,
-    pub client: Client,
     pub loop_iter: String,
     /// The CLI/source values this run was launched with, keyed by source name.
     ///
@@ -462,7 +462,6 @@ impl Gremlin {
             self.state.store_ref(),
             self.definition.default_model(),
             enclosing_model,
-            &self.client,
         )
     }
 
@@ -606,7 +605,6 @@ impl Gremlin {
             project_root,
             state: state_data,
             env: HashMap::new(),
-            client: Client::parse("cmd/true").expect("'cmd/true' is always a valid model spec"),
             loop_iter: "1".to_string(),
             stage_inputs,
             runtime_config,
@@ -643,10 +641,9 @@ impl Gremlin {
     ///
     /// This is the teardown-only counterpart to [`Gremlin::init_runtime`]: it
     /// reads the same name-validated snapshot blob through the state store and
-    /// parses it with [`StaticDefinition::from_expanded_bytes`]. A no-op model
-    /// fallback is supplied only so an expanded snapshot that omits
-    /// `default_model` still parses: teardown never uses the model, and this
-    /// path performs no profile resolution and reads no settings.yaml. No
+    /// parses it with [`StaticDefinition::from_expanded_bytes`] without a model
+    /// override. Teardown never uses the model, and this path performs no
+    /// profile resolution and reads no settings.yaml. No
     /// bootstrap env sourcing, no client build, and no stage traversal happen
     /// here.
     ///
@@ -668,7 +665,7 @@ impl Gremlin {
             .read_definition()
             .map_err(|error| RunError::Message(error.to_string()))?;
 
-        let definition = StaticDefinition::from_expanded_bytes(&bytes, Some("cmd/true"), None)
+        let definition = StaticDefinition::from_expanded_bytes(&bytes, None, None)
             .map_err(|error| RunError::Message(error.to_string()))?;
 
         let clean_cmds = definition.clean_cmds().to_vec();
@@ -700,7 +697,10 @@ impl Gremlin {
         let mut subs = framework_subs(
             stage_name,
             &self.cwd().to_string_lossy(),
-            self.client.model(),
+            self.definition
+                .default_model()
+                .map(ModelURI::model)
+                .unwrap_or(""),
         );
         subs.insert("kind".to_string(), self.state.read_str("kind"));
         subs
@@ -1254,7 +1254,7 @@ mod tests {
     fn assert_definition(gremlin: &Gremlin, name: &str) {
         assert_eq!(gremlin.definition.name(), name);
         assert_eq!(
-            gremlin.definition.default_model().to_string(),
+            gremlin.definition.default_model().unwrap().to_string(),
             "model://openai/true"
         );
     }
@@ -1759,7 +1759,7 @@ mod tests {
     async fn attach_clean_cmds_snapshot_cases() {
         let cases = [
             (
-                "loads_snapshot_without_default_model",
+                "loads_snapshot_without_source_definition",
                 "gr-attach-clean",
                 None,
             ),
@@ -1789,9 +1789,9 @@ mod tests {
             let marker = fx.sandbox.join("clean-ran");
             let bootstrap_ran = fx.sandbox.join("bootstrap-ran");
 
-            // Clean-only parsing must not require a default model or settings.
+            // Launch snapshots contain the default model; cleanup needs no settings.
             let definition_json = format!(
-                r#"{{"stages": [{{"name": "run", "type": "exec", "options": {{"cmds": ["echo hello"]}}}}], "land": {{"clean_cmds": ["touch {marker_path}"]}}, "bootstrap": {{"env": "touch {bootstrap_path}\n"}}}}"#,
+                r#"{{"default_model": "openai/true", "stages": [{{"name": "run", "type": "exec", "options": {{"cmds": ["echo hello"]}}}}], "land": {{"clean_cmds": ["touch {marker_path}"]}}, "bootstrap": {{"env": "touch {bootstrap_path}\n"}}}}"#,
                 marker_path = marker.display(),
                 bootstrap_path = bootstrap_ran.display(),
             );
@@ -2079,7 +2079,7 @@ mod tests {
         let selection = &audit["resolved_selection"];
         assert_eq!(
             selection["default_model"],
-            definition.default_model.to_string()
+            definition.default_model.as_ref().unwrap().to_string()
         );
         for (map, key, expected) in [
             ("stage_models_exact", "plan", "openai/profile-plan"),

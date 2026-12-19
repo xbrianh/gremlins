@@ -1004,7 +1004,9 @@ mod tests {
 
     fn select_model(gremlin: &mut Gremlin, spec: &str) {
         gremlin.model_override = Some(spec.into());
-        gremlin.client = Client::parse(spec).unwrap();
+        gremlin
+            .definition
+            .with_model(&ModelURI::parse(spec).unwrap());
     }
 
     fn assert_json_eq(actual: impl serde::Serialize, expected: impl serde::Serialize) {
@@ -1182,7 +1184,12 @@ mod tests {
             "openai/lifecycle-log-context",
             usage_backend(UsageMode::Command(true), CmdOutcome::Success),
         );
-        let expected_model = fixture.gremlin.client.to_string();
+        let expected_model = fixture
+            .gremlin
+            .definition
+            .default_model()
+            .unwrap()
+            .to_string();
         let (node, invocation) = fixture.stage(1, CHAT_A).await;
         within(
             15,
@@ -1819,7 +1826,10 @@ mod tests {
             "cmd/sh -c 'cat >/dev/null; printf failed-command-output; exit 7'"
         };
         select_model(&mut fixture.gremlin, spec);
-        let backend = fixture.gremlin.client.get_or_build_backend().unwrap();
+        let backend = Client::from_uri(fixture.gremlin.definition.default_model().unwrap().clone())
+            .unwrap()
+            .get_or_build_backend()
+            .unwrap();
         assert_eq!(backend.name(), "cmd");
         let (node, invocation) = fixture.stage(1, CHAT_A).await;
         let run = fixture.execute(&node, &invocation);

@@ -1456,7 +1456,7 @@ model-profiles:
         default_model: &str,
         stage_model: Option<&str>,
     ) {
-        assert_eq!(def.default_model().to_string(), default_model);
+        assert_eq!(def.default_model().unwrap().to_string(), default_model);
 
         let stage = &def.stages[0];
         let task_models = stage
@@ -1495,7 +1495,7 @@ model-profiles:
             .expect("serialized definition must be valid JSON");
         let reloaded = StaticDefinition::from_expanded_bytes(&bytes, None, None)
             .expect("baked definition must reload without settings");
-        assert_eq!(reloaded.default_model().to_string(), default_model);
+        assert_eq!(reloaded.default_model().unwrap().to_string(), default_model);
 
         let reloaded_stage = &reloaded.stages[0];
         let reloaded_task_models = reloaded_stage
@@ -1697,7 +1697,7 @@ model-profiles:
 
         let json = r#"{"name": "resume-me", "default_model": "openai/gpt-4", "stages": []}"#;
         let def = StaticDefinition::from_expanded_bytes(json.as_bytes(), None, None).unwrap();
-        assert_eq!(def.default_model(), &model("openai/gpt-4"));
+        assert_eq!(def.default_model(), Some(&model("openai/gpt-4")));
     }
 
     #[test]

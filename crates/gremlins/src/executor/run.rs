@@ -743,7 +743,14 @@ impl Gremlin {
         };
         let msg = format!("finished (exit_code={exit_code})");
         emit_corr_event(&corr, EventKind::info(msg));
-        self.client.reap_all(self.id.as_str());
+        if let Some(client) = self
+            .definition
+            .default_model()
+            .cloned()
+            .and_then(|model| crate::clients::client::Client::from_uri(model).ok())
+        {
+            client.reap_all(self.id.as_str());
+        }
 
         if accounting_result.is_ok() {
             let usage = super::gremlin::RunUsage::from_tree(&self.state.state_tree());
@@ -2069,6 +2076,35 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let raw = run_and_read_state(&mut gremlin, 0).await;
         assert!(state_dir.join("finished").is_file());
         assert_terminal(&raw, "done", 0);
+    }
+
+    #[tokio::test]
+    async fn run_unknown_provider_default_completes_exec_then_fails_agent() {
+        let (sandbox, mut gremlin) = stage_fixture([
+            exec("before", "touch before.marker"),
+            AgentBuilder::new("agent")
+                .prompt("must not run")
+                .build()
+                .unwrap(),
+            exec("after", "touch after.marker"),
+        ]);
+        gremlin
+            .definition
+            .with_model(&model("unknown-run-default/model"));
+        gremlin
+            .state
+            .store_ref()
+            .initialize_definition(&gremlin.definition.serialize().unwrap())
+            .unwrap();
+        gremlin.definition = Box::new(StaticDefinition::stub());
+
+        let error = gremlin.run(None).await.unwrap_err();
+        assert!(sandbox.path().join("before.marker").is_file());
+        assert!(!sandbox.path().join("after.marker").exists());
+        assert_contains(&error, "unknown provider 'unknown-run-default'");
+        assert_stage_failed::<i32>(Err(error), "agent");
+        assert!(gremlin.state.state_dir().join("finished").is_file());
+        assert_terminal(&read_state(&gremlin.state.state_dir()), "stopped", 1);
     }
 
     fn broken_exec(name: &str) -> StageSpec {

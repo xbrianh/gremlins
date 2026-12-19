@@ -5,7 +5,6 @@ use super::{
     supervisor::run_registry::RunRegistry,
 };
 use crate::{
-    clients::client::Client,
     definition::{StageSpec, StaticDefinition},
     model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
@@ -127,7 +126,6 @@ impl GremlinBuilder {
                 Box::new(FileSystemStateStore::from_path(dir)),
             ),
             env: self.env,
-            client: Client::parse(&self.model).unwrap(),
             loop_iter: "1".into(),
             stage_inputs: self.inputs,
             runtime_config,

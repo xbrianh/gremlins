@@ -1142,6 +1142,100 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
 }
 
 #[tokio::test]
+async fn handle_compact_after_chat_model_switch_uses_new_backend() {
+    use super::{chat::handle_chat, rpc::ReplyWriter};
+    use crate::clients::agent::scripted::{named_mock, reply_turn, scripted_turn, ScriptedBackend};
+    use crate::clients::client::install_test_backend;
+    use rig_core::test_utils::MockStreamEvent;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = uuid::Uuid::new_v4();
+    let old_name = format!("compact-old-{suffix}");
+    let new_name = format!("compact-new-{suffix}");
+    let old_spec = format!("anthropic/{old_name}");
+    let new_spec = format!("anthropic/{new_name}");
+    let sandbox = Sandbox::with_config(Some(&format!("tui-model: {old_spec}\n")));
+    let summary = "handoff from both chat turns using the new model";
+    let old_script = named_mock(&old_name, [reply_turn("old model answer", "done")]);
+    let new_script = named_mock(
+        &new_name,
+        [
+            reply_turn("new model answer", "done"),
+            scripted_turn([MockStreamEvent::text(summary)]),
+        ],
+    );
+    for (name, spec, script) in [
+        (&old_name, &old_spec, &old_script),
+        (&new_name, &new_spec, &new_script),
+    ] {
+        install_test_backend(
+            &model(spec).to_string(),
+            Arc::new(CompactTestBackend {
+                model: name.clone(),
+                scripted: ScriptedBackend(script.clone()),
+            }),
+        );
+    }
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let (_, session) = create_session(&registry).await;
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    let mut chat_id = None;
+
+    for (index, script) in [&old_script, &new_script].into_iter().enumerate() {
+        if index == 1 {
+            let switched = handle_model(&json!({
+                "model": new_spec, "project_root": sandbox.path()
+            }))
+            .await;
+            assert_eq!(switched["type"], "ok", "{switched}");
+        }
+        handle_chat(
+            &json!({
+                "text": format!("question {index}"),
+                "turn": format!("compact-switch-{index}"),
+                "project_root": sandbox.path()
+            }),
+            &writer,
+            &registry,
+            &session,
+        )
+        .await;
+        let response: Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(response["type"], "ok", "{response}");
+        let id = response["chat_run_id"].as_str().unwrap().to_owned();
+        assert_eq!(chat_id.get_or_insert(id.clone()), &id);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while script.requests().is_empty() || !session.is_idle_for_chat().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scripted chat turn must finish");
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    let response = handle_compact(&Value::Null, &session).await;
+    assert_eq!(response["type"], "ok", "{response}");
+    assert_eq!(
+        old_script.requests().len(),
+        1,
+        "old backend must not compact"
+    );
+    let requests = new_script.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "new backend must handle chat and compact"
+    );
+    teardown_session(&session).await;
+}
+
+#[tokio::test]
 async fn handle_compact_short_chat_persists_summary_only() {
     compact_short_chat("short chat handoff", true).await;
 }

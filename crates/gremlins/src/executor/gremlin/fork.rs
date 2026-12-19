@@ -70,8 +70,7 @@ impl Gremlin {
 
         // Allow effective_model mutation via with_model.
         let mut child_provider = child_provider;
-        let (client, effective_model) =
-            self.select_fork_model(child_provider.as_mut(), effective_model)?;
+        let effective_model = self.select_fork_model(child_provider.as_mut(), effective_model)?;
 
         let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
         let child_workdir_str = child_workdir.path().to_string_lossy().into_owned();
@@ -90,11 +89,7 @@ impl Gremlin {
             .await?;
         Self::persist_fork_snapshot(&child_state, child_provider.as_ref(), &child_workdir).await?;
 
-        log::debug!(
-            "fork: child {child_id} ready (provider={}, model={} — shares client with parent {parent_id})",
-            client.provider(),
-            client.model(),
-        );
+        log::debug!("fork: child {child_id} ready (parent {parent_id})");
 
         Ok(Gremlin {
             id: child_gremlin_id,
@@ -107,7 +102,6 @@ impl Gremlin {
             project_root: self.project_root.clone(),
             state: child_state,
             env: self.env.clone(),
-            client,
             loop_iter: self.loop_iter.clone(),
             // A child inherits the parent's source values: its bootstrap binds
             // the same inputs the parent launched with.
@@ -181,7 +175,7 @@ impl Gremlin {
         &self,
         child_provider: &mut dyn GremlinDefinition,
         effective_model: Option<&'a ModelURI>,
-    ) -> Result<(Client, Option<&'a ModelURI>), RunError> {
+    ) -> Result<Option<&'a ModelURI>, RunError> {
         let effective_model = if let Some(selection) = &self.runtime_config.resolved_model_selection
         {
             let definition = child_provider
@@ -199,16 +193,13 @@ impl Gremlin {
         } else {
             effective_model
         };
-        let client = if let Some(model_spec) = effective_model {
-            let client = Client::from_uri(model_spec.clone()).map_err(|e| {
+        if let Some(model_spec) = effective_model {
+            Client::from_uri(model_spec.clone()).map_err(|e| {
                 RunError::Message(format!("invalid model spec '{model_spec}': {e}"))
             })?;
             child_provider.with_model(model_spec);
-            client
-        } else {
-            self.client.clone()
-        };
-        Ok((client, effective_model))
+        }
+        Ok(effective_model)
     }
 
     #[allow(clippy::too_many_arguments)]

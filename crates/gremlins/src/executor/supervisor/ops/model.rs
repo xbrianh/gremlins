@@ -112,7 +112,19 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
         return error_response("cannot compact an interrupted chat turn");
     }
 
-    let client = gremlin.client.clone();
+    let client = match gremlin.definition.default_model().cloned() {
+        Some(model) => match LlmClient::from_uri(model) {
+            Ok(client) => client,
+            Err(error) => {
+                session_task.reinsert_gremlin(&id, gremlin).await;
+                return error_response(&format!("failed to build backend for compaction: {error}"));
+            }
+        },
+        None => {
+            session_task.reinsert_gremlin(&id, gremlin).await;
+            return error_response("no default model configured for compaction");
+        }
+    };
     let (verbatim_history, request_context) =
         crate::executor::chat_conversation::read_chat_conversation_with_context(
             gremlin.state.store_ref(),

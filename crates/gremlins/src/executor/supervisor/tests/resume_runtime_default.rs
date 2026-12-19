@@ -95,7 +95,14 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     original.install_config(settings);
     assert!(original.model_override.is_none());
     original.init_runtime(None).await.unwrap();
-    assert_eq!(original.definition.default_model().to_string(), CONFIGURED);
+    assert_eq!(
+        original
+            .definition
+            .default_model()
+            .expect("initialized runtime must have a default model")
+            .to_string(),
+        CONFIGURED
+    );
     assert_eq!(original.state.read_str("model"), CONFIGURED);
     drop(original);
     let parent_state = fs::read(parent.join("state.json")).unwrap();
@@ -135,7 +142,14 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     assert_eq!(read_json(resumed.join("definition.json")), expected);
     assert_eq!(worker.model_override.as_deref(), Some(REPLACEMENT));
     worker.init_runtime(None).await.unwrap();
-    assert_eq!(worker.definition.default_model().to_string(), REPLACEMENT);
+    assert_eq!(
+        worker
+            .definition
+            .default_model()
+            .expect("resumed worker must have a default model")
+            .to_string(),
+        REPLACEMENT
+    );
     let pinned = worker.definition.next_stage().await.unwrap();
     assert_eq!(pinned.model().unwrap().to_string(), CONFIGURED);
     assert_eq!(

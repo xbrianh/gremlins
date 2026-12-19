@@ -89,7 +89,7 @@ pub(crate) fn resolve_model_spec(
     stage: &ExecutorStage,
     runtime_config: &RuntimeConfig,
     state: &dyn StateStore,
-    default_model: &ModelURI,
+    default_model: Option<&ModelURI>,
     enclosing_model: Option<&ModelURI>,
 ) -> Result<ModelURI, RunError> {
     if let Some(selection) = &runtime_config.resolved_model_selection {
@@ -132,7 +132,9 @@ pub(crate) fn resolve_model_spec(
         }
     }
 
-    Ok(default_model.clone())
+    default_model
+        .cloned()
+        .ok_or_else(|| RunError::stage_failed(stage.name(), "no model configured for agent stage"))
 }
 
 /// Resolve the client for a stage.
@@ -140,14 +142,9 @@ pub(crate) fn resolve_client_with_context(
     stage: &ExecutorStage,
     runtime_config: &RuntimeConfig,
     state: &dyn StateStore,
-    default_model: &ModelURI,
+    default_model: Option<&ModelURI>,
     enclosing_model: Option<&ModelURI>,
-    default_client: &Client,
 ) -> Result<Client, RunError> {
     let spec = resolve_model_spec(stage, runtime_config, state, default_model, enclosing_model)?;
-    if &spec == default_model {
-        Ok(default_client.clone())
-    } else {
-        Client::from_uri(spec).map_err(|m| RunError::stage_failed(stage.name(), m))
-    }
+    Client::from_uri(spec).map_err(|m| RunError::stage_failed(stage.name(), m))
 }

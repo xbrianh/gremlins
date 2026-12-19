@@ -232,7 +232,7 @@ impl GremlinDefinition for WritingDefinition {
     fn name(&self) -> &str {
         self.inner.name()
     }
-    fn default_model(&self) -> &ModelURI {
+    fn default_model(&self) -> Option<&ModelURI> {
         self.inner.default_model()
     }
     fn bootstrap(&self) -> &Bootstrap {
