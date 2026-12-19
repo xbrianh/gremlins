@@ -203,6 +203,7 @@ impl Backend for UsageBackend {
         let conversation = &mut params.prepopulated_conversation;
         conversation.finalize(1, "session_chat reply", &[], None);
         Ok(CompletedRun {
+            finish_reason: None,
             conversation: Some(params.prepopulated_conversation),
             ..completed("session_chat reply", Some(prompt_usage(6)))
         })
@@ -271,6 +272,7 @@ impl Backend for ChatCancellationBackend {
             };
             conversation.finalize(1, text, &[reasoning], None);
             return Ok(CompletedRun {
+                finish_reason: None,
                 conversation: Some(params.prepopulated_conversation),
                 ..completed(text, None)
             });

@@ -23,6 +23,24 @@ impl PendingPrompt {
         self.0.clone().unwrap_or_else(Self::continuation)
     }
 
+    /// Separate unseen results without changing the pending prompt.
+    pub(crate) fn split_tool_results(&self) -> (Option<Message>, Self) {
+        let Some(Message::User { content }) = &self.0 else {
+            return (None, self.clone());
+        };
+        let (results, text): (Vec<_>, Vec<_>) = content
+            .iter()
+            .cloned()
+            .partition(|block| matches!(block, UserContent::ToolResult(_)));
+        if results.is_empty() {
+            return (None, self.clone());
+        }
+        (
+            Some(Message::User { content: results }),
+            Self::new(Message::User { content: text }),
+        )
+    }
+
     pub(crate) fn messages_from(&self, history: &[Message], start: usize) -> Vec<Message> {
         let mut messages = history.get(start..).unwrap_or_default().to_vec();
         if start <= history.len() {
@@ -96,6 +114,9 @@ use rig_core::completion::message::Origin;
 pub(crate) struct TurnScript {
     pub(crate) messages: Vec<rig_core::completion::Message>,
     pub(crate) system_prompt: Option<String>,
+    /// Tool results absorbed by compaction, for the assessment transcript only.
+    /// These must never be included in the outgoing model request.
+    pub(crate) absorbed_tool_results: Option<Message>,
     /// The final user prompt, ready to hand to [`CompletionRequest::new`].
     /// This is a full [`Message`] (not a flat `String`) so any
     /// [`ToolResult`] content blocks that ride on a Done-rejection or
@@ -203,6 +224,9 @@ pub(crate) trait Conversation: Send + Sync {
     /// whether to record or reject the turn).
     fn record_prose(&mut self, text: &str);
 
+    /// Observe completed-response usage before completion handling, if reported.
+    fn observe_prompt_tokens(&mut self, _input_tokens: Option<u64>) {}
+
     /// Record the assistant turn (text, reasoning, tool calls) into history.
     /// Implementations commit the pending user prompt before the assistant
     /// message so the transcript maintains the invariant that every assistant
@@ -261,6 +285,11 @@ pub(crate) trait Conversation: Send + Sync {
     /// or set a continuation/reminder prompt).
     fn set_next_prompt(&mut self, prompt: &str);
 
+    /// Install this run's task, independently of subsequent continuations.
+    fn install_task_prompt(&mut self, prompt: &str) {
+        self.set_next_prompt(prompt);
+    }
+
     /// Inject operator text from an interactive `Inject` command.
     fn inject_operator(&mut self, text: &str);
 
@@ -303,6 +332,13 @@ pub(crate) trait Conversation: Send + Sync {
         &mut self,
         _context: crate::clients::compaction::ResolvedRequestContext,
     ) {
+    }
+
+    #[cfg(test)]
+    fn as_standard_mut(
+        &mut self,
+    ) -> Option<&mut crate::conversation::standard::StandardConversation> {
+        None
     }
 
     /// Provider responsible for this conversation's requests.
@@ -467,6 +503,7 @@ impl Conversation for ConversationStub {
         Ok(TurnScript {
             messages: self.history.clone(),
             system_prompt,
+            absorbed_tool_results: None,
             next_user_prompt,
         })
     }

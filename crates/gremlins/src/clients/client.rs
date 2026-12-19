@@ -340,23 +340,29 @@ pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::Task
     })
 }
 
+#[derive(Debug)]
+pub(crate) struct NakedResponse {
+    pub text: String,
+    pub finish_reason: Option<rig_core::completion::FinishReason>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
 /// A single-turn completion run with no tools and no system prompt.
 ///
 /// The caller supplies the full message history, the assistant text trigger
 /// (the next user message that requests the completion), the preamble that
-/// carries the system instructions, and an optional output-token ceiling.
+/// carries the system instructions. The model spec sets the output-token ceiling.
 /// The agent loop contributes its normal retry, backoff, timeout, and
 /// cancellation behavior.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_naked(
     spec: &str,
     messages: Vec<rig_core::completion::Message>,
     prompt: &str,
     preamble: String,
-    max_tokens: Option<u64>,
     corr_id: &CorrId,
     limits: &crate::config::RunLimits,
-) -> Result<String, ClientError> {
+) -> Result<NakedResponse, ClientError> {
     let task_model = resolve_model(spec)
         .await
         .map_err(|e| ClientError::Runtime { message: e })?;
@@ -390,7 +396,7 @@ pub(crate) async fn run_naked(
         tool_mode: crate::clients::tools::tool_specs::ToolMode::NoTools,
         classify_error: None,
         temperature: task_model.temperature,
-        max_tokens,
+        max_tokens: task_model.max_tokens,
         preserve_reasoning_in_history: task_model.preserve_reasoning.unwrap_or(false),
         preamble: Some(preamble),
         single_turn: true,
@@ -407,7 +413,15 @@ pub(crate) async fn run_naked(
     )
     .await?;
 
-    Ok(completed.text_result.unwrap_or_default())
+    Ok(NakedResponse {
+        text: completed.text_result.unwrap_or_default(),
+        finish_reason: completed.finish_reason,
+        input_tokens: completed.token_usage.as_ref().and_then(|u| u.prompt_tokens),
+        output_tokens: completed
+            .token_usage
+            .as_ref()
+            .and_then(|u| u.completion_tokens),
+    })
 }
 
 #[cfg(test)]

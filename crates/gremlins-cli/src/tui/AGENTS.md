@@ -161,6 +161,11 @@ chat-only; headless and nested Task execution are unchanged.
 2. Handle it in `mod.rs` using `DaemonSession` for I/O.
 3. Update `help_text()` and tests. Exact selected-execution controls are resolved before ordinary dispatch.
 
+`/compact` immediately commits its command echo and `compacting…` before the
+asynchronous session request. `format_socket_response` renders counts and
+strategy, with a server-decision second line for local fallback. Keep no-op
+responses separate from errors; do not display report JSON or signed blocks.
+
 ### Keybindings
 
 1. Add a terminal-input match arm in `mod.rs`.

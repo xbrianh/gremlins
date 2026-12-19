@@ -397,10 +397,18 @@ mod tests {
     const MODEL: &str = "claude-sonnet-4-6";
     const NEXT: &str = "DISTINCT NEXT PROMPT";
 
+    #[derive(Clone, Copy)]
+    enum ServerBehavior {
+        Success,
+        Declined,
+        Failed,
+        Unsupported,
+    }
+
     struct CompactionBackend {
         provider: &'static str,
         received: Mutex<Vec<Message>>,
-        server_summary: bool,
+        behavior: ServerBehavior,
     }
 
     #[async_trait::async_trait]
@@ -419,7 +427,7 @@ mod tests {
             "configured-model-not-effective-model"
         }
         fn supports_compaction(&self) -> bool {
-            true
+            !matches!(self.behavior, ServerBehavior::Unsupported)
         }
         async fn compact(
             &self,
@@ -433,10 +441,17 @@ mod tests {
                 serde_json::to_value(context).unwrap(),
                 serde_json::to_value(crate::clients::compaction::tests::context()).unwrap()
             );
-            assert!(instructions.is_none() || instructions == Some("instructions"));
+            assert_eq!(instructions, None);
             *self.received.lock().unwrap() = messages.to_vec();
-            if !self.server_summary {
-                return Ok(None);
+            match self.behavior {
+                ServerBehavior::Declined => return Ok(None),
+                ServerBehavior::Failed => {
+                    return Err(ClientError::Runtime {
+                        message: "fixture server error".into(),
+                    })
+                }
+                ServerBehavior::Unsupported => panic!("unsupported backend must not be called"),
+                ServerBehavior::Success => {}
             }
             Ok(Some(CompactionResult {
                 block: Some(full_block()),
@@ -450,7 +465,7 @@ mod tests {
         Arc::new(CompactionBackend {
             provider,
             received: Mutex::new(vec![]),
-            server_summary: true,
+            behavior: ServerBehavior::Success,
         })
     }
 
@@ -581,111 +596,17 @@ mod tests {
         serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap()
     }
 
-    fn expected_tail() -> Vec<Value> {
-        let mut expected = vec![
-            json!({"role": "user", "content": [{"type": "text", "text": "RETAINED USER"}]}),
-            json!({"role": "assistant", "content": [
-                {"type": "text", "text": "RETAINED TEXT"},
-                {"type": "tool_use", "id": "call-1", "name": "Do", "input": {}}
-            ]}),
-            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": [{"type": "text", "text": "TOOL RESULT"}]}]}),
-        ];
-        // Removing the thinking-only turn makes these adjacent users; the wire merges them.
-        expected[2]["content"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"type": "text", "text": "KEPT 0"}));
-        expected
-            .push(json!({"role": "assistant", "content": [{"type": "text", "text": "ANSWER 0"}]}));
-        for i in 1..9 {
-            expected.extend([
-                json!({"role": "user", "content": [{"type": "text", "text": format!("KEPT {i}")}]}),
-                json!({"role": "assistant", "content": [{"type": "text", "text": format!("ANSWER {i}")}]}),
-            ]);
-        }
-        expected.push(json!({"role": "user", "content": [{"type": "text", "text": NEXT}]}));
-        expected
-    }
-
-    fn assert_compacted_wire(conv: &StandardConversation, summary: Value) {
-        let committed = conv.committed_history();
-        assert_eq!(
-            committed.len(),
-            22,
-            "summary plus retained user/tool exchange; thinking-only turn removed"
-        );
-        let Message::Assistant(turn) = &committed[2] else {
-            panic!("retained mixed assistant turn must survive");
-        };
-        assert_eq!(
-            turn.content.len(),
-            2,
-            "only visible text and tool call survive"
-        );
-        assert!(
-            turn.content
-                .iter()
-                .all(|block| !matches!(block, AssistantContent::Reasoning(_))),
-            "reasoning without native data must be removed before wire encoding"
-        );
-        let restored = artifact_roundtrip(committed.clone());
-        assert_eq!(restored, committed);
-        let encoded = body_with_prompt(restored, MODEL, NEXT);
-        let mut expected = vec![json!({"role": "assistant", "content": [summary]})];
-        expected.extend(expected_tail());
-        assert_eq!(encoded["messages"], json!(expected));
-    }
-
-    #[tokio::test]
-    async fn server_compaction_commits_sanitized_tail_and_replays_full_signed_summary() {
-        let backend = backend("anthropic");
-        let prefix = older_prefix();
-        let mut history = prefix.clone();
-        history.extend(retained());
-        let mut conv = StandardConversation::new(
-            NEXT,
-            true,
-            Some(history),
-            Some(backend.clone()),
-            crate::config::RunLimits::default(),
-        );
-        conv.set_request_context(context());
-        let report = conv
-            .compact(
-                Some("system"),
-                Some("instructions"),
-                &CorrId::new().with_run("compaction-test"),
-            )
-            .await
-            .expect("server success");
-        assert!(matches!(
-            report.strategy,
-            crate::conversation::compaction::CompactionStrategy::Server
-        ));
-        let cut = prefix.len();
-        assert_eq!(*backend.received.lock().unwrap(), prefix[..cut]);
-        assert_eq!(report.messages_compacted, cut);
-        assert_eq!(report.messages_kept, retained().len());
-        assert_eq!(report.compaction_input_tokens, Some(123));
-        assert_eq!(report.compaction_output_tokens, Some(45));
-        assert_compacted_wire(
-            &conv,
-            json!({
-                "type": "compaction", "content": "SUMMARY", "signature": "SIG",
-                "encrypted_content": "ENCRYPTED SUMMARY",
-                "tool_changes": [{"name": "Do", "change": "preserved"}],
-                "cache_control": {"type": "ephemeral"}
-            }),
-        );
-    }
-
     #[tokio::test]
     async fn auto_compaction_without_attribution_preserves_server_path() {
         for server_summary in [true, false] {
             let backend = Arc::new(CompactionBackend {
                 provider: "anthropic",
                 received: Mutex::new(vec![]),
-                server_summary,
+                behavior: if server_summary {
+                    ServerBehavior::Success
+                } else {
+                    ServerBehavior::Declined
+                },
             });
             let mut history = older_prefix();
             history.extend(retained());
@@ -702,7 +623,7 @@ mod tests {
             conv.set_request_context(context());
             conv.record_turn("last answer", &[], &[], Some(2), None);
             let before = conv.committed_history();
-            conv.set_local_summarizer(|_, _, _, _, _, _: &crate::config::RunLimits| {
+            conv.set_local_summarizer(|_, _, _, _, _, _, _: &crate::config::RunLimits| {
                 panic!("local compaction must not run without a caller route")
             });
 
@@ -751,24 +672,79 @@ mod tests {
         }
     }
 
+    fn full_history() -> Vec<Message> {
+        older_prefix().into_iter().chain(retained()).collect()
+    }
+
     #[tokio::test]
     async fn selected_backend_requires_matching_nonempty_context_for_server_compaction() {
-        // Include two empty providers: equality alone must not authorize server compaction.
-        for (selected_provider, context_provider, server) in [
-            ("anthropic", "anthropic", true),
-            ("openai", "anthropic", false),
-            ("anthropic", "openai", false),
-            ("anthropic", "", false),
-            ("", "", false),
+        for (selected_provider, context_provider, behavior, decision) in [
+            (
+                "anthropic",
+                Some("anthropic"),
+                ServerBehavior::Success,
+                "applied",
+            ),
+            (
+                "anthropic",
+                Some("anthropic"),
+                ServerBehavior::Declined,
+                "failed: no block",
+            ),
+            (
+                "anthropic",
+                Some("anthropic"),
+                ServerBehavior::Failed,
+                "failed: fixture server error",
+            ),
+            (
+                "anthropic",
+                Some("anthropic"),
+                ServerBehavior::Unsupported,
+                "skipped: backend provider=anthropic does not support compaction",
+            ),
+            (
+                "anthropic",
+                None,
+                ServerBehavior::Success,
+                "skipped: no resolved request context",
+            ),
+            (
+                "openai",
+                Some("anthropic"),
+                ServerBehavior::Success,
+                "skipped: provider mismatch: resolved provider=anthropic, backend provider=openai",
+            ),
+            (
+                "anthropic",
+                Some("openai"),
+                ServerBehavior::Success,
+                "skipped: provider mismatch: resolved provider=openai, backend provider=anthropic",
+            ),
+            (
+                "anthropic",
+                Some(""),
+                ServerBehavior::Success,
+                "skipped: resolved provider is empty; backend provider=anthropic",
+            ),
+            (
+                "",
+                Some(""),
+                ServerBehavior::Success,
+                "skipped: resolved provider is empty; backend provider=",
+            ),
         ] {
             let original = backend("original");
-            let selected = backend(selected_provider);
-            let mut history = older_prefix();
-            history.extend(retained());
+            let selected = Arc::new(CompactionBackend {
+                provider: selected_provider,
+                received: Mutex::new(vec![]),
+                behavior,
+            });
+            let history = full_history();
             let mut conv = StandardConversation::new(
                 NEXT,
                 true,
-                Some(history),
+                Some(history.clone()),
                 Some(original.clone()),
                 crate::config::RunLimits::default(),
             );
@@ -776,13 +752,18 @@ mod tests {
             conv.set_request_backend(Some(selected.clone()));
             assert!(conv.request_context().is_none());
             assert_eq!(conv.request_provider(), Some(selected_provider));
-            let mut resolved = context();
-            resolved.provider = context_provider.into();
-            conv.set_request_context(resolved);
-            conv.set_local_summarizer(|spec, messages, _, _, _, _: &crate::config::RunLimits| {
+            if let Some(provider) = context_provider {
+                let mut resolved = context();
+                resolved.provider = provider.into();
+                conv.set_request_context(resolved);
+            }
+            conv.set_local_summarizer(|spec, messages, protected, instructions, system, _, _| {
                 assert!(spec.ends_with("/configured-model-not-effective-model"));
-                assert_eq!(messages, older_prefix());
-                Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), None, None)) })
+                assert_eq!(messages, full_history());
+                assert_eq!(protected, 0);
+                assert_eq!(instructions, Some("instructions"));
+                assert_eq!(system, Some("system"));
+                Box::pin(async { Ok((Message::assistant("LOCAL SUMMARY"), Some(67), Some(8))) })
             });
             let report = conv
                 .compact(
@@ -792,93 +773,102 @@ mod tests {
                 )
                 .await
                 .expect("server or local summary");
+            let server = decision == "applied";
+            assert_eq!(report.server_decision.to_string(), decision);
             assert_eq!(
                 matches!(
                     report.strategy,
                     crate::conversation::compaction::CompactionStrategy::Server
                 ),
-                server,
-                "selected={selected_provider:?}, context={context_provider:?}",
+                server
             );
-            assert_eq!(!selected.received.lock().unwrap().is_empty(), server);
+            let called = matches!(
+                decision,
+                "applied" | "failed: no block" | "failed: fixture server error"
+            );
+            if called {
+                assert_eq!(*selected.received.lock().unwrap(), history);
+            } else {
+                assert!(selected.received.lock().unwrap().is_empty());
+            }
             assert!(original.received.lock().unwrap().is_empty());
+            assert_eq!(report.messages_compacted, history.len());
+            assert_eq!(report.messages_kept, 0);
             assert_eq!(report.compaction_block.is_some(), server);
+            assert_eq!(
+                report.compaction_input_tokens,
+                Some(if server { 123 } else { 67 })
+            );
+            assert_eq!(
+                report.compaction_output_tokens,
+                Some(if server { 45 } else { 8 })
+            );
+            let summary = if server {
+                compaction_block_as_message(&full_block(), MODEL)
+            } else {
+                Message::assistant("LOCAL SUMMARY")
+            };
+            assert_eq!(conv.committed_history(), vec![summary]);
         }
     }
 
     #[tokio::test]
-    async fn missing_context_skips_server_and_uses_local_fallback() {
+    async fn automatic_compaction_replays_signed_block_then_task_and_next_prompt() {
         let backend = backend("anthropic");
-        let mut history = older_prefix();
-        history.extend(retained());
         let mut conv = StandardConversation::new(
-            NEXT,
+            "ORIGINAL TASK",
             true,
-            Some(history),
+            Some(full_history()),
             Some(backend.clone()),
-            crate::config::RunLimits::default(),
-        );
-        conv.set_local_summarizer(|_, _, _, _, _, _: &crate::config::RunLimits| {
-            Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), None, None)) })
-        });
-        let report = conv
-            .compact(None, None, &CorrId::new().with_run("compaction-test"))
-            .await
-            .expect("local fallback");
-        assert!(matches!(
-            report.strategy,
-            crate::conversation::compaction::CompactionStrategy::Local
-        ));
-        assert!(backend.received.lock().unwrap().is_empty());
-        assert!(conv.request_context().is_none());
-    }
-
-    #[tokio::test]
-    async fn local_compaction_commits_plain_summary_and_sanitized_tail() {
-        let backend = Arc::new(CompactionBackend {
-            provider: "anthropic",
-            received: Mutex::new(vec![]),
-            server_summary: false,
-        });
-        let prefix = older_prefix();
-        let mut history = prefix.clone();
-        history.extend(retained());
-        let mut conv = StandardConversation::new(
-            NEXT,
-            true,
-            Some(history),
-            Some(backend.clone()),
-            crate::config::RunLimits::default(),
-        );
-        conv.set_local_summarizer(
-            |spec, messages, instructions, system, _, _: &crate::config::RunLimits| {
-                assert_eq!(spec, "anthropic/configured-model-not-effective-model");
-                assert_eq!(messages, older_prefix());
-                assert_eq!(instructions, Some("instructions"));
-                assert_eq!(system, Some("system"));
-                Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), Some(67), Some(8))) })
+            crate::config::RunLimits {
+                compaction_threshold_tokens: 1,
+                ..Default::default()
             },
         );
         conv.set_request_context(context());
-        let report = conv
-            .compact(
-                Some("system"),
-                Some("instructions"),
-                &CorrId::new().with_run("compaction-test"),
-            )
+        conv.record_turn("last answer", &[], &[], Some(2), None);
+        conv.set_next_prompt(NEXT);
+        let before = conv.committed_history();
+        let script = conv
+            .render_turn(false, Some("system".into()))
             .await
-            .expect("local success after server returns no block");
-        assert!(matches!(
-            report.strategy,
-            crate::conversation::compaction::CompactionStrategy::Local
-        ));
-        assert_eq!(*backend.received.lock().unwrap(), prefix);
-        assert_eq!(report.messages_compacted, prefix.len());
-        assert_eq!(report.messages_kept, retained().len());
-        assert_eq!(report.compaction_input_tokens, Some(67));
-        assert_eq!(report.compaction_output_tokens, Some(8));
-        assert!(report.compaction_block.is_none());
-        assert_compacted_wire(&conv, json!({"type": "text", "text": "LOCAL SUMMARY"}));
+            .unwrap();
+        assert_eq!(*backend.received.lock().unwrap(), before);
+        assert_eq!(
+            script.messages,
+            vec![
+                compaction_block_as_message(&full_block(), MODEL),
+                Message::user("ORIGINAL TASK"),
+            ]
+        );
+        assert_eq!(script.next_user_prompt, Message::user(NEXT));
+        assert_eq!(
+            artifact_roundtrip(conv.committed_history()),
+            script.messages
+        );
+        let mut history = script.messages;
+        history.push(script.next_user_prompt);
+        let encoded = body_with_messages(history, MODEL);
+        let messages = encoded["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0],
+            json!({"role": "assistant", "content": [{
+                "type": "compaction", "content": "SUMMARY", "signature": "SIG",
+                "encrypted_content": "ENCRYPTED SUMMARY",
+                "tool_changes": [{"name": "Do", "change": "preserved"}],
+                "cache_control": {"type": "ephemeral"}
+            }]})
+        );
+        // Provider preparation coalesces adjacent user messages, retaining separate blocks.
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(
+            messages[1]["content"],
+            json!([
+                {"type": "text", "text": "ORIGINAL TASK"},
+                {"type": "text", "text": NEXT},
+            ])
+        );
     }
 
     #[test]
@@ -910,72 +900,6 @@ mod tests {
         assert_eq!(encoded["messages"][3]["content"], json!([thinking()]));
     }
 
-    #[tokio::test]
-    async fn other_provider_compaction_sanitizes_anthropic_origin_before_switching_back() {
-        let backend = Arc::new(CompactionBackend {
-            provider: "openai",
-            received: Mutex::new(vec![]),
-            server_summary: false,
-        });
-        let mut history = older_prefix();
-        history.extend(retained());
-        let mut conv = StandardConversation::new(
-            NEXT,
-            true,
-            Some(history),
-            Some(backend),
-            crate::config::RunLimits::default(),
-        );
-        conv.set_local_summarizer(|spec, messages, _, _, _, _: &crate::config::RunLimits| {
-            assert_eq!(spec, "openai/configured-model-not-effective-model");
-            assert_eq!(messages, older_prefix());
-            Box::pin(async { Some((Message::assistant("OTHER SUMMARY"), None, None)) })
-        });
-        conv.compact(
-            Some("system"),
-            Some("instructions"),
-            &CorrId::new().with_run("compaction-test"),
-        )
-        .await
-        .expect("other provider local compaction succeeds");
-        // The harness replays persisted history on the original Anthropic model.
-        assert_compacted_wire(&conv, json!({"type": "text", "text": "OTHER SUMMARY"}));
-    }
-
-    #[test]
-    fn compaction_respects_non_anthropic_origins_and_unstamped_fallback() {
-        for provider in ["openai", "anthropic"] {
-            let mut kept = retained();
-            for message in &mut kept {
-                if let Message::Assistant(turn) = message {
-                    turn.origin = Some(Origin::new(
-                        Api::from_static("openai.responses"),
-                        "openai",
-                        "other-model",
-                    ));
-                }
-            }
-            kept.push(Message::Assistant(AssistantMessage::new(vec![
-                AssistantContent::Reasoning(Reasoning::new("UNSTAMPED REASONING")),
-            ])));
-            let mut conv = StandardConversation::new(
-                NEXT,
-                true,
-                None,
-                Some(backend(provider)),
-                crate::config::RunLimits::default(),
-            );
-            let summary = Message::assistant("OTHER SUMMARY");
-            conv.commit_compaction(summary.clone(), &kept);
-            if provider == "anthropic" {
-                kept.pop();
-            }
-            let mut expected = vec![summary];
-            expected.extend(kept);
-            assert_eq!(artifact_roundtrip(conv.committed_history()), expected);
-        }
-    }
-
     fn block() -> CompactionBlock {
         CompactionBlock {
             content: "SUMMARY".into(),
@@ -999,22 +923,22 @@ mod tests {
         body_with_prompt(history, model, "go")
     }
 
-    fn body_with_prompt(history: Vec<Message>, model: &str, prompt: &str) -> Value {
+    fn body_with_prompt(mut history: Vec<Message>, model: &str, prompt: &str) -> Value {
+        history.push(Message::user(prompt));
+        body_with_messages(history, model)
+    }
+
+    fn body_with_messages(history: Vec<Message>, model: &str) -> Value {
         let wire = rig_core::providers::anthropic::Anthropic::new("k").completion(model);
-        let mut request =
-            CompletionRequest::new(prompt)
-                .preamble("sys")
-                .tools(vec![ToolDefinition {
-                    name: ToolName::new("Do").unwrap(),
-                    description: "d".into(),
-                    parameters: serde_json::json!({"type": "object", "properties": {}}),
-                    annotations: Default::default(),
-                }]);
-        request.chat_history = history
-            .into_iter()
-            .chain([Message::user(prompt)])
-            .map(std::sync::Arc::new)
-            .collect();
+        let mut request = CompletionRequest::new("")
+            .preamble("sys")
+            .tools(vec![ToolDefinition {
+                name: ToolName::new("Do").unwrap(),
+                description: "d".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+                annotations: Default::default(),
+            }]);
+        request.chat_history = history.into_iter().map(std::sync::Arc::new).collect();
         let request = <Completion as Operation>::prepare(request, &wire.wire.describe())
             .expect("request prepares");
         let encoded = wire.wire.encode(request, Mode::Streaming).expect("encodes");

@@ -28,6 +28,7 @@ use crate::events::EventKind;
 use super::agent_loop::{cancelled_error, DoneDecision, EmptyTurnAction, LoopState};
 
 pub(super) struct CompletedTurn {
+    pub(super) finish_reason: Option<rig_core::completion::FinishReason>,
     pub(super) text: String,
     pub(super) reasoning: String,
     pub(super) reasoning_items: Vec<Reasoning>,
@@ -55,10 +56,12 @@ fn completed_run(
     usage: UsageStats,
     conversation: Option<Box<dyn Conversation>>,
     evidence: String,
+    finish_reason: Option<rig_core::completion::FinishReason>,
 ) -> CompletedRun {
     CompletedRun {
         exit_code: 0,
         text_result: text,
+        finish_reason,
         summary,
         cost_usd: None,
         token_usage: Some(usage),
@@ -292,6 +295,7 @@ pub(super) async fn handle_done_decision(
                 usage,
                 Some(state.conv.clone_box()),
                 state.evidence.clone(),
+                turn.finish_reason.clone(),
             ))));
         }
         None => {}
@@ -438,6 +442,7 @@ pub(super) async fn handle_empty_turn(
         usage,
         Some(state.conv.clone_box()),
         state.evidence.clone(),
+        turn.finish_reason.clone(),
     ))))
 }
 

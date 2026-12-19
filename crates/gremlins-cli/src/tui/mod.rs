@@ -2424,6 +2424,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                                 continue;
                                             }
                                         };
+                                        if op == "compact" {
+                                            show_compacting(live_area, &display_input);
+                                        }
                                         client.request_async(serde_json::json!({"kind":"socket","op":op,
                                             "target":app.selected_target.to_string()}), operation);
                                     }
@@ -2845,6 +2848,10 @@ fn format_log_end(end: crate::daemon_client::End) -> String {
     }
 }
 
+fn show_compacting<B: ratatui::backend::Backend>(live: &mut screen::LiveArea<B>, input: &str) {
+    live.push_transcript_block(vec![format!("> {input}"), "compacting…".to_owned()]);
+}
+
 fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
         let msg = resp
@@ -2855,6 +2862,35 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     }
 
     match op {
+        "compact" => {
+            if resp["compacted"] == false {
+                return vec![resp["reason"]
+                    .as_str()
+                    .unwrap_or("nothing to compact")
+                    .to_owned()];
+            }
+            let strategy = resp["strategy"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_lowercase();
+            let mut lines = vec![format!(
+                "compacted {} messages ({strategy})",
+                resp["messages_compacted"]
+            )];
+            if strategy == "local" {
+                let decision = &resp["server_decision"];
+                let reason = match decision["kind"].as_str() {
+                    Some("applied") => "applied".to_owned(),
+                    Some(kind @ ("skipped" | "failed")) => {
+                        let reason = decision["reason"].as_str().unwrap_or("unknown");
+                        format!("{kind}: {reason}")
+                    }
+                    _ => "unknown".to_owned(),
+                };
+                lines.push(format!("server compaction {reason}"));
+            }
+            lines
+        }
         "config" => match resp.get("text").and_then(|v| v.as_str()) {
             Some(text) => text.lines().map(String::from).collect(),
             None => vec!["error: invalid config response: missing text".to_string()],
@@ -3876,6 +3912,44 @@ mod tests {
         let resp = serde_json::json!({ "id": "gr-1", "content": "line one\nline two\n" });
         let lines = format_socket_response("artifact", &resp);
         assert_eq!(lines, vec!["line one", "line two", ""]);
+    }
+
+    #[test]
+    fn format_compact_responses_are_readable() {
+        use serde_json::json;
+        let mut report = json!({"type":"ok", "compacted":true,
+            "strategy":"Server", "server_decision":{"kind":"applied"},
+            "messages_compacted":12, "messages_kept":4});
+        assert_eq!(
+            format_socket_response("compact", &report),
+            ["compacted 12 messages (server)"]
+        );
+        report["strategy"] = json!("Local");
+        report["server_decision"] =
+            json!({"kind":"skipped", "reason":"backend does not support compaction"});
+        assert_eq!(
+            format_socket_response("compact", &report),
+            [
+                "compacted 12 messages (local)",
+                "server compaction skipped: backend does not support compaction",
+            ]
+        );
+        report["server_decision"] = json!({"kind":"failed", "reason":"no block"});
+        assert_eq!(
+            format_socket_response("compact", &report),
+            [
+                "compacted 12 messages (local)",
+                "server compaction failed: no block",
+            ]
+        );
+        assert_eq!(
+            format_socket_response(
+                "compact",
+                &json!({"type":"ok", "compacted":false,
+            "reason":"nothing to compact"})
+            ),
+            ["nothing to compact"]
+        );
     }
 
     #[test]

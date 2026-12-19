@@ -102,6 +102,7 @@ pub(super) struct LoopState {
 /// Result of streaming one turn's request: the accumulated assistant content
 /// plus the timestamps needed for metric emission by the caller.
 pub(super) struct StreamTurnOutput {
+    pub(super) finish_reason: Option<rig_core::completion::FinishReason>,
     pub(super) text: String,
     pub(super) reasoning: String,
     pub(super) reasoning_items: Vec<Reasoning>,
@@ -174,7 +175,7 @@ impl LoopState {
         // Always apply the stage prompt so chat continuations (built by
         // run.rs with an empty "" initial prompt) receive the stage
         // instructions in their first user message.
-        conv.set_next_prompt(prompt);
+        conv.install_task_prompt(prompt);
         // Chat continuations are built with preserve_reasoning=false
         // hardcoded. Apply the run's actual setting here.
         conv.set_preserve_reasoning(preserve_reasoning_in_history);
@@ -410,6 +411,7 @@ impl LoopState {
                 }
             })?;
 
+        self.transcript.extend(script.absorbed_tool_results);
         self.transcript_start = self.conv.history_len();
         context.system = script.system_prompt.or_else(|| opts.preamble.clone());
         self.conv.set_request_context(context.clone());
@@ -1195,6 +1197,7 @@ pub(crate) async fn run_agent_loop_core(
             StreamTurnOutcome::Output(out) => *out,
         };
         let StreamTurnOutput {
+            finish_reason,
             text,
             reasoning,
             reasoning_items,
@@ -1214,6 +1217,7 @@ pub(crate) async fn run_agent_loop_core(
         );
 
         let mut turn = CompletedTurn {
+            finish_reason,
             turn_stats: turn_stats(state.turn_num, turn_usage.as_ref()),
             text,
             reasoning,
@@ -1224,6 +1228,11 @@ pub(crate) async fn run_agent_loop_core(
             turn_start,
             turn_usage,
         };
+        state.conv.observe_prompt_tokens(
+            turn.turn_usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens),
+        );
         let totals = state.usage.local();
 
         // Only outer turns publish the current context-window observation.
@@ -3016,19 +3025,12 @@ mod tests {
             (TaskKind::Implement, false, "parent"),
         ] {
             let mut fixture = LoopFixture::new();
-            let usage = Usage::new().input_tokens(1).output_tokens(1);
+            let usage = Usage::new().input_tokens(2).output_tokens(1);
             let turn = |event| vec![event, MockStreamEvent::final_response(usage)];
             let done = || turn(done_call("done", "ok"));
-            // Fork and unmapped tasks use the parent's model. Fresh children
-            // need >10 completed exchanges before render_turn can compact.
-            // Reasoning-only turns elicit user continuations; consecutive tool
-            // calls would remain within a single exchange.
-            let child_turns = || {
-                (0..11)
-                    .map(|_| turn(MockStreamEvent::reasoning("thinking")))
-                    .chain([done()])
-                    .collect::<Vec<_>>()
-            };
+            // Fork and unmapped tasks use the parent's model. One positive-usage
+            // turn is enough to trigger compaction on the child's next request.
+            let child_turns = || vec![turn(MockStreamEvent::reasoning("thinking")), done()];
             let call = task_call("task", &kind.to_string(), "work");
             let mut parent_turns = vec![turn(call)];
             if kind == TaskKind::Fork || !mapped {
@@ -3044,21 +3046,17 @@ mod tests {
                     seen: seen.clone(),
                 })
             };
-            let history = (0..11)
-                .flat_map(|_| [Message::user("seed"), Message::assistant("reply")])
-                .collect();
+            let history = vec![Message::user("seed"), Message::assistant("reply")];
             let mut conv = StandardConversation::new(
                 "go",
                 false,
                 Some(history),
                 Some(backend("parent")),
                 crate::config::RunLimits {
-                    compaction_threshold_tokens: 0,
+                    compaction_threshold_tokens: 1,
                     ..Default::default()
                 },
             );
-            // Seed positive usage too: history alone does not trigger compaction.
-            conv.record_turn("seed reply", &[], &[], Some(1), None);
             conv.set_next_prompt("go");
             fixture.task_models(task_selector(
                 if mapped { kind } else { TaskKind::Scout },
@@ -3072,10 +3070,9 @@ mod tests {
             });
             fixture.finish("go").await;
             let contexts = seen.lock().unwrap();
-            assert_eq!(contexts.len(), 3, "parent, child, parent for {kind}");
-            assert_eq!(contexts[0].provider, "parent");
-            assert_eq!(contexts[1].provider, expected, "child context for {kind}");
-            assert_eq!(contexts[2].provider, "parent");
+            assert_eq!(contexts.len(), 2, "child, then parent for {kind}");
+            assert_eq!(contexts[0].provider, expected, "child context for {kind}");
+            assert_eq!(contexts[1].provider, "parent");
         }
     }
 
@@ -3635,3 +3632,6 @@ mod cache_routing_tests;
 
 #[cfg(test)]
 mod record_totals_tests;
+
+#[cfg(test)]
+mod compaction_tests;

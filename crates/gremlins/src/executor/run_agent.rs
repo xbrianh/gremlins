@@ -352,17 +352,19 @@ pub(crate) async fn run_agent_with_client(
         Some(backend),
         limits,
     );
-    if is_chat && threshold_override.is_none() {
-        conv.disable_automatic_compaction();
-    }
     if is_chat {
         if let Some(chat) = gremlin
             .definition
             .as_any_mut()
             .and_then(|definition| definition.downcast_mut::<crate::definition::ChatDefinition>())
         {
-            conv = conv.with_prompt_cache_key(chat.prompt_cache_key());
+            conv = conv
+                .with_prompt_cache_key(chat.prompt_cache_key())
+                .with_automatic_compaction_gate(chat.automatic_compaction_gate());
         }
+    }
+    if is_chat && threshold_override.is_none() {
+        conv.disable_automatic_compaction();
     }
     let prepopulated_conversation: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(conv);
@@ -730,6 +732,7 @@ mod tests {
             &Ok(crate::clients::protocol::CompletedRun {
                 exit_code: 0,
                 text_result: None,
+                finish_reason: None,
                 summary: None,
                 cost_usd: None,
                 token_usage: Some(UsageStats {
@@ -805,6 +808,7 @@ mod tests {
                 &Ok(crate::clients::protocol::CompletedRun {
                     exit_code: 0,
                     text_result: None,
+                    finish_reason: None,
                     summary: None,
                     cost_usd: None,
                     token_usage: Some(UsageStats {

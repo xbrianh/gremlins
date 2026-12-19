@@ -14,10 +14,11 @@
 //! ## Compaction
 //!
 //! [`StandardConversation::compact`] is an on-demand method that
-//! replaces the oldest history messages with a signed compaction
-//! block (server) or a plain summary (local). The most recent
-//! `KEEP_RECENT` user+assistant pairs are preserved, except that retained
-//! Anthropic assistant reasoning is removed after successful compaction.
+//! replaces the full history with a signed compaction block (server) or a
+//! plain handoff summary (local). Each attempt tries the eligible server first;
+//! a skipped or unsuccessful server attempt falls back to local on the same messages.
+//! Automatic compaction also consumes pending
+//! tool results, while preserving pending text and the installed task.
 //! It is called by the `/compact` TUI command handler and, when
 //! [`render_turn`](StandardConversation::render_turn) observes a previous
 //! turn whose prompt token count exceeded the configured
@@ -27,8 +28,9 @@
 use crate::config::RunLimits;
 use crate::events::CorrId;
 use async_trait::async_trait;
-use rig_core::completion::message::{AssistantContent, Origin, Reasoning, ToolCall};
+use rig_core::completion::message::{Origin, Reasoning, ToolCall};
 use rig_core::completion::Message;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::clients::agent::done_helpers::done_user_message;
@@ -39,16 +41,15 @@ use crate::clients::conversation::{
 };
 use crate::clients::format::assistant_tool_message;
 use crate::conversation::compaction::{
-    compaction_cut_index, run_local_compaction, CompactionReport, CompactionStrategy,
+    run_local_compaction, CompactionFailure, CompactionReport, CompactionStrategy,
+    LocalCompactionReason, ServerDecision,
 };
 
-/// Default number of most-recent turns to keep verbatim during compaction.
-const KEEP_RECENT: usize = 10;
-
-type LocalSummary = Option<(Message, Option<u64>, Option<u64>)>;
+type LocalSummary = Result<(Message, Option<u64>, Option<u64>), LocalCompactionReason>;
 type LocalSummarizer = for<'a> fn(
     &'a str,
     &'a [Message],
+    usize,
     Option<&'a str>,
     Option<&'a str>,
     &'a CorrId,
@@ -60,6 +61,7 @@ type LocalSummarizer = for<'a> fn(
 fn default_local_summarizer<'a>(
     spec: &'a str,
     messages: &'a [Message],
+    protected_suffix: usize,
     instructions: Option<&'a str>,
     system: Option<&'a str>,
     corr_id: &'a CorrId,
@@ -68,11 +70,31 @@ fn default_local_summarizer<'a>(
     Box::pin(run_local_compaction(
         spec,
         messages,
+        protected_suffix,
         instructions,
         system,
         corr_id,
         limits,
     ))
+}
+
+/// Monotonic permission shared by reconstructed conversations in a live chat.
+/// This flag does not synchronize any conversation data.
+#[derive(Debug, Clone)]
+pub(crate) struct AutomaticCompactionGate(Arc<AtomicBool>);
+
+impl AutomaticCompactionGate {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn disable(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The standard [`Conversation`] implementation.
@@ -105,7 +127,9 @@ pub(crate) struct StandardConversation {
     /// messages in older per-turn artifacts.
     compacted_prefix: bool,
     limits: RunLimits,
-    automatic_compaction: bool,
+    automatic_compaction: AutomaticCompactionGate,
+    task_prompt: String,
+    awaiting_compaction_tokens: bool,
 }
 
 impl StandardConversation {
@@ -129,7 +153,9 @@ impl StandardConversation {
             request_context: None,
             local_summarizer: default_local_summarizer,
             compacted_prefix: false,
-            automatic_compaction: true,
+            automatic_compaction: AutomaticCompactionGate::new(),
+            task_prompt: prompt.to_owned(),
+            awaiting_compaction_tokens: false,
             limits,
         }
     }
@@ -137,6 +163,12 @@ impl StandardConversation {
     /// Rejoin an existing logical chat after reloading its durable transcript.
     pub(crate) fn with_prompt_cache_key(mut self, key: PromptCacheKey) -> Self {
         self.prompt_cache_key = key;
+        self
+    }
+
+    /// Rejoin the automatic-compaction policy of an existing live chat.
+    pub(crate) fn with_automatic_compaction_gate(mut self, gate: AutomaticCompactionGate) -> Self {
+        self.automatic_compaction = gate;
         self
     }
 
@@ -151,7 +183,7 @@ impl StandardConversation {
     /// Disable automatic compaction for this conversation, but not its subagents.
     /// Manual compaction remains available.
     pub(crate) fn disable_automatic_compaction(&mut self) {
-        self.automatic_compaction = false;
+        self.automatic_compaction.disable();
     }
 
     /// The loop installs usage attribution with its request context. Restored
@@ -168,33 +200,9 @@ impl StandardConversation {
         self.local_summarizer = summarize;
     }
 
-    /// Install a successful summary, sanitizing only the retained Anthropic tail.
-    /// Even a signed server summary does not certify preserved-thinking models,
-    /// suffix boundaries, or unchanged system/tools, so discard stale signatures.
-    pub(crate) fn commit_compaction(&mut self, summary: Message, kept: &[Message]) {
-        let unstamped_anthropic = self
-            .backend
-            .as_ref()
-            .is_some_and(|backend| backend.name() == "anthropic");
-        let mut history = Vec::with_capacity(1 + kept.len());
-        history.push(summary);
-        history.extend(kept.iter().cloned().filter_map(|mut message| {
-            if let Message::Assistant(turn) = &mut message {
-                // Replay follows the turn's origin, not the provider doing compaction.
-                let anthropic = turn
-                    .origin
-                    .as_ref()
-                    .map_or(unstamped_anthropic, |origin| origin.provider == "anthropic");
-                if anthropic {
-                    turn.content.retain(|block| !is_compacted_reasoning(block));
-                    if turn.content.is_empty() {
-                        return None;
-                    }
-                }
-            }
-            Some(message)
-        }));
-        self.history = history;
+    /// Replace the full transcript after successful compaction.
+    pub(crate) fn commit_compaction(&mut self, summary: Message) {
+        self.history = vec![summary];
         // `render_turn` owns the auto-compaction persistence signal; manual
         // `/compact` persists committed_history() as a full replacement directly.
     }
@@ -202,13 +210,13 @@ impl StandardConversation {
     /// Run compaction on the current history. Called by the `/compact` TUI
     /// command handler.
     ///
-    /// Returns `None` when there is nothing to compact or every path fails.
+    /// Failures leave history and pending prompts unchanged.
     pub(crate) async fn compact(
         &mut self,
         system_prompt: Option<&str>,
         instructions: Option<&str>,
         corr_id: &CorrId,
-    ) -> Option<CompactionReport> {
+    ) -> Result<CompactionReport, CompactionFailure> {
         self.compact_with_route(system_prompt, instructions, Some(corr_id))
             .await
     }
@@ -219,99 +227,162 @@ impl StandardConversation {
         system_prompt: Option<&str>,
         instructions: Option<&str>,
         corr_id: Option<&CorrId>,
-    ) -> Option<CompactionReport> {
+    ) -> Result<CompactionReport, CompactionFailure> {
+        self.compact_messages(
+            self.history.clone(),
+            0,
+            false,
+            system_prompt,
+            instructions,
+            corr_id,
+        )
+        .await
+    }
+
+    async fn compact_messages(
+        &mut self,
+        to_compact: Vec<Message>,
+        protected_suffix: usize,
+        automatic: bool,
+        system_prompt: Option<&str>,
+        instructions: Option<&str>,
+        corr_id: Option<&CorrId>,
+    ) -> Result<CompactionReport, CompactionFailure> {
+        let run = format!("{:?}", corr_id.and_then(CorrId::run));
+        let mode = if automatic { "automatic" } else { "manual" };
+        log::info!(
+            "compaction: run={run} start mode={mode} messages={}",
+            to_compact.len()
+        );
+        let failure = |server_decision, reason: LocalCompactionReason| {
+            log::warn!("compaction: run={run} failed: {reason}; automatic_disabled={automatic}");
+            CompactionFailure {
+                server_decision,
+                local_reason: reason,
+            }
+        };
+        if !self
+            .history
+            .iter()
+            .any(|message| matches!(message, Message::User { .. }))
+        {
+            log::info!("compaction: run={run} server skipped: nothing to compact");
+            return Err(failure(
+                ServerDecision::Skipped("nothing to compact".into()),
+                LocalCompactionReason::NothingToCompact,
+            ));
+        }
         let backend = match &self.backend {
             Some(b) => b,
             None => {
-                log::error!("Compaction unavailable: no backend");
-                return None;
+                log::info!("compaction: run={run} server skipped: no backend");
+                return Err(failure(
+                    ServerDecision::Skipped("no backend".into()),
+                    LocalCompactionReason::NoBackend,
+                ));
             }
         };
-        let cut = compaction_cut_index(&self.history, KEEP_RECENT);
-        if cut == 0 {
-            return None;
-        }
-        let kept = self.history[cut..].to_vec();
-        let to_compact = self.history[..cut].to_vec();
+        let skip_reason = if !backend.supports_compaction() {
+            Some(format!(
+                "backend provider={} does not support compaction",
+                backend.name()
+            ))
+        } else {
+            match self.request_context.as_ref() {
+                None => Some("no resolved request context".to_owned()),
+                Some(context) if context.provider.is_empty() => Some(format!(
+                    "resolved provider is empty; backend provider={}",
+                    backend.name()
+                )),
+                Some(context) if context.provider != backend.name() => Some(format!(
+                    "provider mismatch: resolved provider={}, backend provider={}",
+                    context.provider,
+                    backend.name()
+                )),
+                Some(_) => None,
+            }
+        };
+        let server_decision;
 
         // ── Server-side compaction ──
-        if let Some(context) = self.request_context.as_ref().filter(|context| {
-            backend.supports_compaction()
-                && !context.provider.is_empty()
-                && context.provider == backend.name()
-        }) {
-            match backend.compact(&to_compact, context, instructions).await {
+        if let Some(reason) = skip_reason {
+            log::info!("compaction: run={run} server skipped: {reason}");
+            server_decision = ServerDecision::Skipped(reason);
+        } else if let Some(context) = self.request_context.as_ref() {
+            log::info!(
+                "compaction: run={run} server selected provider={} model={}",
+                context.provider,
+                context.model
+            );
+            match backend.compact(&to_compact, context, None).await {
                 Ok(Some(r)) if r.block.is_some() => {
                     let signed = r.block.unwrap();
                     let summary = compaction_block_as_message(&signed, &context.model);
-                    self.commit_compaction(summary, &kept);
-                    return Some(CompactionReport {
+                    self.commit_compaction(summary);
+                    log::info!("compaction: run={run} applied strategy=server messages={} input_tokens={:?} output_tokens={:?}", to_compact.len(), r.input_tokens, r.output_tokens);
+                    return Ok(CompactionReport {
                         strategy: CompactionStrategy::Server,
+                        server_decision: ServerDecision::Applied,
                         messages_compacted: to_compact.len(),
-                        messages_kept: kept.len(),
+                        messages_kept: 0,
                         compaction_input_tokens: r.input_tokens,
                         compaction_output_tokens: r.output_tokens,
                         compaction_block: Some(signed),
                     });
                 }
                 Ok(_) => {
-                    log::warn!("Server compaction returned no block; falling back to local");
+                    server_decision = ServerDecision::Failed("no block".into());
+                    log::info!(
+                        "compaction: run={run} server failed: no block; falling back to local"
+                    );
                 }
                 Err(e) => {
-                    log::warn!("Server compaction failed: {e}; falling back to local");
+                    server_decision = ServerDecision::Failed(e.to_string());
+                    log::warn!("compaction: run={run} server failed: {e}; falling back to local");
                 }
             }
+        } else {
+            unreachable!("missing request context is a server skip reason");
         }
 
         // ── Local compaction ──
         let Some(corr_id) = corr_id.filter(|corr_id| corr_id.run().is_some()) else {
-            log::warn!("Skipping local compaction: caller has no run CorrId");
-            return None;
+            return Err(failure(server_decision, LocalCompactionReason::NoRunCorrId));
         };
         let spec = format!("{}/{}", backend.name(), backend.model());
-        if let Some((summary_msg, input_tokens, output_tokens)) = (self.local_summarizer)(
+        log::info!("compaction: run={run} local selected spec={spec}");
+        let (summary_msg, input_tokens, output_tokens) = (self.local_summarizer)(
             &spec,
             &to_compact,
+            protected_suffix,
             instructions,
             system_prompt,
             corr_id,
             &self.limits,
         )
         .await
-        {
-            self.commit_compaction(summary_msg, &kept);
-            return Some(CompactionReport {
-                strategy: CompactionStrategy::Local,
-                messages_compacted: to_compact.len(),
-                messages_kept: kept.len(),
-                compaction_input_tokens: input_tokens,
-                compaction_output_tokens: output_tokens,
-                compaction_block: None,
-            });
-        }
-
-        None
+        .map_err(|local_reason| {
+            log::warn!(
+                "compaction: run={run} failed strategy=local: {}; automatic_disabled={automatic}",
+                local_reason
+            );
+            CompactionFailure {
+                server_decision: server_decision.clone(),
+                local_reason,
+            }
+        })?;
+        self.commit_compaction(summary_msg);
+        log::info!("compaction: run={run} applied strategy=local messages={} input_tokens={input_tokens:?} output_tokens={output_tokens:?}", to_compact.len());
+        Ok(CompactionReport {
+            strategy: CompactionStrategy::Local,
+            server_decision,
+            messages_compacted: to_compact.len(),
+            messages_kept: 0,
+            compaction_input_tokens: input_tokens,
+            compaction_output_tokens: output_tokens,
+            compaction_block: None,
+        })
     }
-}
-
-fn is_compacted_reasoning(block: &AssistantContent) -> bool {
-    let native = match block {
-        AssistantContent::Reasoning(_) => return true,
-        AssistantContent::Text(text) => text.native.as_ref(),
-        AssistantContent::ToolCall(call) => call.native.as_ref(),
-        AssistantContent::Image(image) => image.native.as_ref(),
-        AssistantContent::Opaque(opaque) => return is_thinking_item(&opaque.item),
-        // Preserve other content: only known reasoning or native thinking is stale.
-        _ => None,
-    };
-    native.is_some_and(|native| is_thinking_item(&native.item))
-}
-
-fn is_thinking_item(item: &serde_json::Value) -> bool {
-    matches!(
-        item.get("type").and_then(serde_json::Value::as_str),
-        Some("thinking" | "redacted_thinking")
-    )
 }
 
 #[async_trait]
@@ -334,7 +405,9 @@ impl Conversation for StandardConversation {
             last_prompt_tokens: self.last_prompt_tokens,
             finalized_messages: self.finalized_messages.clone(),
             compacted_prefix: self.compacted_prefix,
-            automatic_compaction: self.automatic_compaction,
+            automatic_compaction: self.automatic_compaction.clone(),
+            task_prompt: self.task_prompt.clone(),
+            awaiting_compaction_tokens: self.awaiting_compaction_tokens,
             limits: self.limits.clone(),
             backend: self.backend.clone(),
             local_summarizer: self.local_summarizer,
@@ -351,6 +424,11 @@ impl Conversation for StandardConversation {
         self.request_context = Some(context);
     }
 
+    #[cfg(test)]
+    fn as_standard_mut(&mut self) -> Option<&mut StandardConversation> {
+        Some(self)
+    }
+
     fn request_provider(&self) -> Option<&str> {
         self.backend.as_ref().map(|backend| backend.name())
     }
@@ -362,6 +440,23 @@ impl Conversation for StandardConversation {
     fn record_prose(&mut self, text: &str) {
         if !text.is_empty() {
             self.last_text = text.to_string();
+        }
+    }
+
+    fn observe_prompt_tokens(&mut self, input_tokens: Option<u64>) {
+        let Some(tokens) = input_tokens else {
+            return;
+        };
+        self.last_prompt_tokens = Some(tokens);
+        if self.awaiting_compaction_tokens {
+            self.awaiting_compaction_tokens = false;
+            if tokens > self.limits.compaction_threshold_tokens {
+                self.automatic_compaction.disable();
+                log::warn!(
+                    "compaction: run={:?} automatic disabled: compacted prompt still exceeds threshold",
+                    self.loop_corr_id().and_then(CorrId::run)
+                );
+            }
         }
     }
 
@@ -381,7 +476,7 @@ impl Conversation for StandardConversation {
             origin,
         );
         self.next_prompt.commit(&mut self.history, response);
-        self.last_prompt_tokens = input_tokens;
+        self.observe_prompt_tokens(input_tokens);
     }
 
     fn finish_turn(&mut self, results: Vec<Message>) {
@@ -403,27 +498,44 @@ impl Conversation for StandardConversation {
         system_prompt: Option<String>,
     ) -> Result<TurnScript, TurnScriptError> {
         let combined_system = system_prompt;
-        let next_user_prompt = self.next_prompt.for_request();
-
+        let mut absorbed_tool_results = None;
         // Auto-compact when the previous turn's prompt grew past the
         // configured token threshold, before the byte-size gate below.
         let threshold = self.limits.compaction_threshold_tokens;
         if let Some(tokens) = self.last_prompt_tokens {
-            if self.automatic_compaction && tokens > threshold {
-                log::info!(
-                    "auto-compaction: last_prompt_tokens={tokens} exceeds threshold={threshold}"
-                );
+            if self.automatic_compaction.is_enabled() && tokens > threshold {
                 let corr_id = self.loop_corr_id().cloned();
-                if self
-                    .compact_with_route(combined_system.as_deref(), None, corr_id.as_ref())
+                let (tool_results, remaining) = self.next_prompt.split_tool_results();
+                let mut messages = self.history.clone();
+                messages.extend(tool_results.iter().cloned());
+                let protected_suffix = usize::from(tool_results.is_some());
+                match self
+                    .compact_messages(
+                        messages,
+                        protected_suffix,
+                        true,
+                        combined_system.as_deref(),
+                        None,
+                        corr_id.as_ref(),
+                    )
                     .await
-                    .is_some()
                 {
-                    self.compacted_prefix = true;
+                    Ok(_) => {
+                        self.compacted_prefix = true;
+                        self.awaiting_compaction_tokens = true;
+                        absorbed_tool_results = tool_results;
+                        self.history.push(Message::user(&self.task_prompt));
+                        self.next_prompt = remaining;
+                    }
+                    Err(_) => {
+                        self.automatic_compaction.disable();
+                    }
                 }
                 self.last_prompt_tokens = None;
             }
         }
+
+        let next_user_prompt = self.next_prompt.for_request();
 
         // Coarse prompt-size gate: sum text byte lengths of all messages
         // (including system prompt) and reject oversized turns before the
@@ -448,6 +560,7 @@ impl Conversation for StandardConversation {
             messages: self.history.clone(),
             system_prompt: combined_system,
             next_user_prompt,
+            absorbed_tool_results,
         })
     }
 
@@ -527,7 +640,9 @@ impl Conversation for StandardConversation {
             last_prompt_tokens: None,
             finalized_messages: None,
             compacted_prefix: false,
-            automatic_compaction: true,
+            automatic_compaction: AutomaticCompactionGate::new(),
+            task_prompt: String::new(),
+            awaiting_compaction_tokens: false,
             limits: self.limits.clone(),
             backend: self.backend.clone(),
             local_summarizer: self.local_summarizer,
@@ -543,6 +658,11 @@ impl Conversation for StandardConversation {
             self.backend.clone(),
             self.limits.clone(),
         ))
+    }
+
+    fn install_task_prompt(&mut self, prompt: &str) {
+        self.task_prompt = prompt.to_owned();
+        self.set_next_prompt(prompt);
     }
 
     fn set_next_prompt(&mut self, prompt: &str) {
@@ -565,13 +685,7 @@ impl Conversation for StandardConversation {
         results: Vec<Message>,
         next_prompt: Message,
     ) {
-        self.record_turn(
-            text,
-            reasoning_items,
-            tool_calls,
-            self.last_prompt_tokens,
-            None,
-        );
+        self.record_turn(text, reasoning_items, tool_calls, None, None);
         self.history.extend(results);
         self.next_prompt = PendingPrompt::new(next_prompt);
     }
@@ -604,6 +718,154 @@ mod tests {
     use crate::clients::cancel::CancelToken;
     use crate::clients::interactive::InteractiveSession;
     use crate::conversation::new_blank_conversation;
+
+    #[derive(Default)]
+    struct LocalBackend(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::clients::backend::Backend for LocalBackend {
+        async fn run(
+            &self,
+            _: crate::clients::backend::RunParams,
+            _: InteractiveSession,
+        ) -> Result<crate::clients::protocol::CompletedRun, crate::clients::error::ClientError>
+        {
+            panic!("compaction tests must not call a model")
+        }
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn model(&self) -> &str {
+            "model"
+        }
+        fn supports_compaction(&self) -> bool {
+            true
+        }
+        async fn compact(
+            &self,
+            messages: &[Message],
+            context: &crate::clients::compaction::ResolvedRequestContext,
+            _: Option<&str>,
+        ) -> Result<
+            Option<crate::clients::protocol::CompactionResult>,
+            crate::clients::error::ClientError,
+        > {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(!messages.is_empty());
+            assert_eq!(context.provider, "test");
+            Err(crate::clients::error::ClientError::ApiServerError {
+                message: "server failure".into(),
+            })
+        }
+    }
+
+    fn compactable() -> (super::StandardConversation, std::sync::Arc<LocalBackend>) {
+        use crate::clients::conversation::Conversation;
+        let backend = std::sync::Arc::new(LocalBackend::default());
+        let mut conversation = super::StandardConversation::new(
+            "original task",
+            false,
+            Some(vec![Message::user("old"), Message::assistant("answer")]),
+            Some(backend.clone()),
+            RunLimits {
+                compaction_threshold_tokens: 10,
+                ..Default::default()
+            },
+        );
+        conversation.set_request_context(crate::clients::compaction::ResolvedRequestContext {
+            usage_attribution: Some(crate::clients::compaction::UsageAttribution {
+                route: crate::events::EventRoute::new(
+                    crate::events::CorrId::new().with_run("standard-compaction"),
+                    crate::events::EventContext::default(),
+                ),
+                agent_id: "test".into(),
+            }),
+            prompt_cache_key: None,
+            provider: "test".into(),
+            model: "model".into(),
+            system: None,
+            tools: vec![],
+            extra: None,
+            temperature: None,
+            max_tokens: None,
+        });
+        (conversation, backend)
+    }
+
+    #[tokio::test]
+    async fn automatic_compaction_does_not_retry_after_no_useful_reduction() {
+        use crate::clients::conversation::Conversation;
+        let (mut conversation, backend) = compactable();
+        conversation.record_turn("answer", &[], &[], Some(11), None);
+        conversation.finish_turn(vec![]);
+        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+            Box::pin(async { Ok((Message::user("handoff"), None, None)) })
+        });
+        let turn = conversation.render_turn(false, None).await.unwrap();
+        assert_eq!(
+            turn.messages,
+            vec![Message::user("handoff"), Message::user("original task")]
+        );
+        conversation.record_turn("answer", &[], &[], Some(11), None);
+        conversation.finish_turn(vec![]);
+        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+            panic!("no useful reduction must disable further automatic compaction")
+        });
+        let before = conversation.messages();
+        conversation.render_turn(false, None).await.unwrap();
+        assert_eq!(conversation.messages(), before);
+        assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn automatic_failure_is_atomic_and_disables_retries_but_not_manual() {
+        use crate::clients::conversation::Conversation;
+        let (mut conversation, backend) = compactable();
+        conversation.record_turn("answer", &[], &[], Some(11), None);
+        conversation.finish_turn(vec![Message::tool_result(
+            rig_core::completion::message::CallId::from_wire("pending"),
+            rig_core::completion::message::ToolName::new("Read").unwrap(),
+            "pending evidence",
+        )]);
+        conversation.inject_operator("correction");
+        let before = conversation.messages();
+        let pending = conversation.next_prompt.for_request();
+        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+            Box::pin(async {
+                Err(super::LocalCompactionReason::RequestFailed(
+                    "test failure".into(),
+                ))
+            })
+        });
+        conversation.render_turn(false, None).await.unwrap();
+        assert_eq!(conversation.messages(), before);
+        assert_eq!(conversation.next_prompt.for_request(), pending);
+        assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+            panic!("failed compaction must not retry local summarization")
+        });
+        for _ in 0..2 {
+            conversation.record_turn("another answer", &[], &[], Some(11), None);
+            conversation.finish_turn(vec![]);
+            let pending = conversation.next_prompt.for_request();
+            let before = conversation.messages();
+            let turn = conversation.render_turn(false, None).await.unwrap();
+            assert_eq!(conversation.messages(), before);
+            assert_eq!(turn.next_user_prompt, pending);
+        }
+        assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+            Box::pin(async { Ok((Message::user("manual handoff"), None, None)) })
+        });
+        conversation
+            .compact(None, None, &crate::events::CorrId::new().with_run("manual"))
+            .await
+            .unwrap();
+        assert_eq!(
+            conversation.committed_history(),
+            vec![Message::user("manual handoff")]
+        );
+    }
 
     #[tokio::test]
     async fn prompt_cache_key_lifetime() {
@@ -646,7 +908,7 @@ mod tests {
         conversation.set_preserve_reasoning(true);
         conversation.set_request_backend(None);
         assert_eq!(key, conversation.prompt_cache_key());
-        conversation.commit_compaction(Message::user("summary"), &[]);
+        conversation.commit_compaction(Message::user("summary"));
         assert_eq!(key, conversation.prompt_cache_key());
         conversation.finalize(2, "finished", &[], None);
         assert_eq!(key, conversation.prompt_cache_key());

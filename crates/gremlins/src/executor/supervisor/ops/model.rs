@@ -145,7 +145,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
         }
     };
     match conv.compact(system_prompt.as_deref(), None, &corr_id).await {
-        Some(report) => {
+        Ok(report) => {
             let messages = conv.committed_history();
             // Convert the error to a `String` inside the match arm so no
             // non-`Send` `Box<dyn Error>` is held across the reinsert await.
@@ -166,10 +166,23 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
                 Some(msg) => error_response(&format!("failed to persist compacted history: {msg}")),
             }
         }
-        None => {
+        Err(failure) => {
             session_task.reinsert_gremlin(&id, gremlin).await;
-            ok_response(serde_json::json!({"compacted": false, "reason": "nothing to compact"}))
+            compaction_failure_response(&failure)
         }
+    }
+}
+
+fn compaction_failure_response(
+    failure: &crate::conversation::compaction::CompactionFailure,
+) -> Value {
+    if matches!(
+        &failure.local_reason,
+        crate::conversation::compaction::LocalCompactionReason::NothingToCompact
+    ) {
+        ok_response(serde_json::json!({"compacted": false, "reason": "nothing to compact"}))
+    } else {
+        error_response(&failure.to_string())
     }
 }
 
@@ -321,12 +334,13 @@ mod tests {
             backend.clone(),
             Default::default(),
         );
-        conv.set_local_summarizer(|_, _, _, _, _, _| panic!("server context must be reused"));
+        conv.set_local_summarizer(|_, _, _, _, _, _, _| panic!("server context must be reused"));
         let report = conv
             .compact(None, None, &CorrId::new().with_run("chat-test"))
             .await
             .unwrap();
         assert!(matches!(report.strategy, CompactionStrategy::Server));
+        assert_eq!(report.server_decision.to_string(), "applied");
         let calls = backend.0.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, history[..report.messages_compacted]);
@@ -352,10 +366,10 @@ mod tests {
                 backend.clone(),
                 Default::default(),
             );
-            conv.set_local_summarizer(|_, messages, _, system, _, _| {
+            conv.set_local_summarizer(|_, messages, _, _, system, _, _| {
                 assert!(!messages.is_empty());
                 assert!(system.is_none() || system == Some("retained system"));
-                Box::pin(async { Some((Message::assistant("local manual summary"), None, None)) })
+                Box::pin(async { Ok((Message::assistant("local manual summary"), None, None)) })
             });
             let prompt = manual_compaction_system(conv.request_context());
             assert_eq!(prompt, system);
@@ -385,13 +399,13 @@ mod tests {
             backend.clone(),
             Default::default(),
         );
-        conv.set_local_summarizer(|_, messages, _, system, _, _| {
+        conv.set_local_summarizer(|_, messages, _, _, system, _, _| {
             assert_eq!(
                 system,
                 Some(crate::executor::supervisor::chat_system_prompt::chat_system_prompt())
             );
             assert!(!messages.is_empty());
-            Box::pin(async { Some((Message::assistant("local manual summary"), None, None)) })
+            Box::pin(async { Ok((Message::assistant("local manual summary"), None, None)) })
         });
         let system = manual_compaction_system(conv.request_context());
         let report = conv
@@ -403,6 +417,10 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(report.strategy, CompactionStrategy::Local));
+        assert_eq!(
+            report.server_decision.to_string(),
+            "skipped: no resolved request context"
+        );
         assert!(backend.0.lock().unwrap().is_empty());
         assert!(conv.request_context().is_none());
     }

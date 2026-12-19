@@ -115,6 +115,7 @@ impl Conversation for NakedConversation {
         Ok(TurnScript {
             messages: self.history.clone(),
             system_prompt,
+            absorbed_tool_results: None,
             next_user_prompt,
         })
     }
