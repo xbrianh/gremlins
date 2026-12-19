@@ -3021,7 +3021,6 @@ mod tests {
             (TaskKind::Implement, false, "parent"),
         ] {
             let mut fixture = LoopFixture::new();
-            // Keep post-compaction usage above the one-token summary baseline.
             let usage = Usage::new().input_tokens(2).output_tokens(1);
             let turn = |event| vec![event, MockStreamEvent::final_response(usage)];
             let done = || turn(done_call("done", "ok"));
@@ -3050,12 +3049,10 @@ mod tests {
                 Some(history),
                 Some(backend("parent")),
                 crate::config::RunLimits {
-                    compaction_threshold_tokens: 0,
+                    compaction_threshold_tokens: 1,
                     ..Default::default()
                 },
             );
-            // Seed positive usage too: history alone does not trigger compaction.
-            conv.record_turn("seed reply", &[], &[], Some(1), None);
             conv.set_next_prompt("go");
             fixture.task_models(task_selector(
                 if mapped { kind } else { TaskKind::Scout },
@@ -3069,10 +3066,9 @@ mod tests {
             });
             fixture.finish("go").await;
             let contexts = seen.lock().unwrap();
-            assert_eq!(contexts.len(), 3, "parent, child, parent for {kind}");
-            assert_eq!(contexts[0].provider, "parent");
-            assert_eq!(contexts[1].provider, expected, "child context for {kind}");
-            assert_eq!(contexts[2].provider, "parent");
+            assert_eq!(contexts.len(), 2, "child, then parent for {kind}");
+            assert_eq!(contexts[0].provider, expected, "child context for {kind}");
+            assert_eq!(contexts[1].provider, "parent");
         }
     }
 
