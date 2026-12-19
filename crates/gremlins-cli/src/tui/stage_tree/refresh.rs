@@ -7,14 +7,14 @@ use std::collections::HashSet;
 pub(super) struct RefreshWindow {
     generation: u64,
     pending: bool,
-    protected: HashSet<RowKey>,
+    protected: Option<HashSet<RowKey>>,
 }
 
 impl RefreshWindow {
     pub fn supersede(&mut self) {
         self.generation += 1;
         self.pending = true;
-        self.protected.clear();
+        self.protected = Some(HashSet::new());
     }
 
     pub fn take(&mut self, ready: bool) -> Option<u64> {
@@ -25,15 +25,16 @@ impl RefreshWindow {
         Some(self.generation)
     }
 
-    pub fn accepts(&self, generation: u64) -> bool {
-        self.generation == generation
+    pub fn finish(&mut self, generation: u64) -> Option<HashSet<RowKey>> {
+        if self.generation != generation || self.pending {
+            return None;
+        }
+        self.protected.take()
     }
 
     pub fn protect(&mut self, key: RowKey) {
-        self.protected.insert(key);
-    }
-
-    pub fn protection(&self) -> &HashSet<RowKey> {
-        &self.protected
+        if let Some(protected) = &mut self.protected {
+            protected.insert(key);
+        }
     }
 }

@@ -628,15 +628,23 @@ impl StageTree {
             }
         }
         let mut entries = Vec::new();
+        let mut composites = Vec::new();
         for entry in statuses.executions {
             reconcile.insert((entry.path.clone(), entry.stage_run_id.clone()));
-            entries.extend(self.seed_timing(entry, TimingSource::ExecutionCandidate));
+            entries.extend(self.seed_timing(
+                entry,
+                TimingSource::ExecutionCandidate,
+                &mut composites,
+            ));
         }
         if self.executions.seed(entries) {
             self.executions_changed();
         }
         for entry in statuses.composite_timings {
-            self.seed_timing(entry, TimingSource::CompositeOnly);
+            self.seed_timing(entry, TimingSource::CompositeOnly, &mut composites);
+        }
+        if !composites.is_empty() {
+            self.composite_timings.seed(composites);
         }
         for (path, id) in reconcile {
             if self.executions.is_closed(&path, &id) {
@@ -647,7 +655,9 @@ impl StageTree {
 
     /// Start precedence at the notice, even when the definition is still pending.
     pub(crate) fn reconnect(&mut self) {
-        self.refresh_window.supersede();
+        if !self.load_failed {
+            self.refresh_window.supersede();
+        }
     }
 
     pub(crate) fn take_refresh(&mut self) -> Option<u64> {
@@ -681,8 +691,12 @@ impl StageTree {
         history
     }
 
-    pub(crate) fn refresh(&mut self, generation: u64, history: TreeStatuses) {
-        if !self.refresh_window.accepts(generation) || self.load_failed {
+    pub(crate) fn refresh(&mut self, generation: u64, history: Option<TreeStatuses>) {
+        let protection = self.refresh_window.finish(generation);
+        let (Some(protection), Some(history)) = (protection, history) else {
+            return;
+        };
+        if self.load_failed {
             return;
         }
         self.batch_executions(|tree| {
@@ -700,9 +714,8 @@ impl StageTree {
                     }
                 }
             }
-            let protection = tree.refresh_window.protection();
-            tree.executions.refresh(executions, protection);
-            tree.composite_timings.refresh(composites, protection);
+            tree.executions.refresh(executions, &protection);
+            tree.composite_timings.refresh(composites, &protection);
             let closed: Vec<_> = tree
                 .executions
                 .closed()
@@ -719,9 +732,7 @@ impl StageTree {
                 .map(|entry| (RowKey::Stage(entry.path.clone()), entry.status))
                 .collect();
             for (key, status) in history.statuses {
-                if !matches!(key, RowKey::Stage(_))
-                    || tree.refresh_window.protection().contains(&key)
-                {
+                if !matches!(key, RowKey::Stage(_)) || protection.contains(&key) {
                     continue;
                 }
                 if history.direct_timed.contains(&key) {
@@ -746,6 +757,7 @@ impl StageTree {
 
     pub(crate) fn fail_load(&mut self) {
         self.load_failed = true;
+        self.refresh_window = RefreshWindow::default();
         self.pending.clear();
         self.tasks.clear();
         self.pending_task_closures.clear();
@@ -1018,11 +1030,16 @@ impl StageTree {
         }
     }
 
-    fn seed_timing(&mut self, entry: Execution, source: TimingSource) -> Option<Execution> {
+    fn seed_timing(
+        &mut self,
+        entry: Execution,
+        source: TimingSource,
+        composites: &mut Vec<Execution>,
+    ) -> Option<Execution> {
         match self.timing_destination(&entry.path, &entry.stage_run_id, source) {
             TimingDestination::Composite { other_pending } => {
                 if self.loaded {
-                    self.composite_timings.seed([entry]);
+                    composites.push(entry);
                 } else {
                     self.composite_timings.buffer_seed(entry, other_pending);
                 }
@@ -1563,7 +1580,7 @@ mod tests {
         let mut scanner = tree.boundary_scanner();
         scanner.observe(&execution_boundary("loop.work", "a", true));
         scanner.observe(&execution_boundary("loop.work", "a", false));
-        tree.refresh(generation, scanner.boundary_history());
+        tree.refresh(generation, Some(scanner.boundary_history()));
 
         assert_eq!(task_status(&tree, "1.aaaa", "a"), Status::Stopped);
         assert_eq!(task_status(&tree, "1.aaaa", "b"), Status::Running);

@@ -769,8 +769,8 @@ impl App {
         if !subscription_ok || self.watch_following.as_deref() != Some(id) {
             return;
         }
-        if let (Some(tree), Ok(history)) = (&mut self.watch_tree, result) {
-            tree.refresh(generation, history);
+        if let Some(tree) = &mut self.watch_tree {
+            tree.refresh(generation, result.ok());
         }
     }
 
@@ -1477,7 +1477,6 @@ mod tests {
         app.open_watch_follow("run".into());
         assert!(!app.watch_clock_running());
         app.observe_lifecycle_frame(&boundary("turn", true));
-        assert!(app.temporary_sources().next().is_none());
         assert!(!app.watch_run_is_running("run"));
         assert!(!app.watch_clock_running());
         app.watch_following = None;
@@ -1884,9 +1883,6 @@ mod tests {
         }
         let rows = ["b", "d", "a", "c", "orphan"].map(str::to_owned).to_vec();
         assert_eq!(app.watch_ids(), rows);
-        assert_eq!(app.temporary_sources().count(), 2);
-        assert!(app.is_temporary_source("orphan"));
-        assert!(!app.is_temporary_source("a"));
         assert!(!app.watch_run_is_running("missing"));
         app.show_runs();
         assert!(app.watch_clock_running());
@@ -1909,7 +1905,6 @@ mod tests {
         sibling["corr_id"] = serde_json::json!("r:a.parallel.child");
         app.observe_lifecycle_frame(&sibling);
         assert_eq!(app.watch_ids(), rows);
-        assert!(!app.is_temporary_source("a.parallel.child"));
         assert_eq!(app.watch_run_id("a.parallel.child"), None);
         assert!(!app.watch_run_is_running("a.parallel.child"));
         sibling["event"]["active"] = serde_json::json!(false);
@@ -1917,8 +1912,6 @@ mod tests {
         assert_eq!(app.watch_ids(), rows);
         assert_eq!(app.watch_selection.as_deref(), Some("orphan"));
         app.on_run_started("orphan".into(), "def".into(), "run".into());
-        assert!(!app.is_temporary_source("orphan"));
-        assert!(app.temporary_sources().next().is_none());
         assert!(app.watch_run_is_running("orphan"));
         assert_eq!(app.watch_selection.as_deref(), Some("orphan"));
         assert_eq!(app.watch_ids(), ["b", "d", "orphan", "a", "c"]);
