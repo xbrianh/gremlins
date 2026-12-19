@@ -5,7 +5,20 @@ use gremlins::executor::gremlin::{GremlinStatus, RunUsage};
 
 use crate::display::ColumnSpec;
 
+pub(crate) const DURATION_HEADER: &str = "◷";
+pub(crate) const DURATION_LABEL: &str = "whole run including pauses";
+
 pub(crate) const USAGE_HEADERS: [&str; 7] = ["↑", "↓", "∴", "%", "Σ↑", "↻", "$"];
+
+pub(crate) const USAGE_LABELS: [&str; 7] = [
+    "uncached input (prompt minus cached)",
+    "completion tokens",
+    "reasoning tokens",
+    "cached input / prompt",
+    "prompt including cached",
+    "turns",
+    "cost in USD",
+];
 
 pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
     use ColumnSpec::{ClampedLeft, Left, Right};
@@ -15,7 +28,7 @@ pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
         Left("STAGE"),
         Left("DATE"),
         Left("PROJECT"),
-        Right("◷"),
+        Right(DURATION_HEADER),
         Right(USAGE_HEADERS[0]),
         Right(USAGE_HEADERS[1]),
         Right(USAGE_HEADERS[2]),
@@ -71,6 +84,10 @@ pub(crate) fn listing_duration(
         };
         end.with_timezone(&Utc)
     };
+    elapsed_duration(start.with_timezone(&Utc), end)
+}
+
+pub(crate) fn elapsed_duration(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     let elapsed = end.signed_duration_since(start);
     if elapsed < chrono::Duration::zero() {
         return "-".into();

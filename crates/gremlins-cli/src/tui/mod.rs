@@ -46,6 +46,8 @@ mod task_tests;
 #[cfg(test)]
 mod watch_motion_tests;
 #[cfg(test)]
+mod watch_reconnect_tests;
+#[cfg(test)]
 mod watch_tree_tests;
 #[cfg(test)]
 mod watch_usage_tests;
@@ -580,8 +582,12 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
                 | gremlins::events::EventKind::RunRemoved {}
         )
     {
+        let count = app.live_executions.len();
         app.live_executions
             .retain(|_, execution| Some(execution.run_id.as_str()) != frame.target.run());
+        if app.live_executions.len() != count {
+            app.reconcile_watch_live();
+        }
         app.ensure_watch_selection();
         app.observe_lifecycle_frame(value);
         app.conversations.set_execution(frame.target.clone(), None);
@@ -835,6 +841,7 @@ fn watch_visible_motion(app: &App, key: &crossterm::event::KeyEvent) -> Option<c
 enum CharacterKeyAction {
     Redraw,
     WatchJump(char),
+    WatchLegendToggle,
     InputChanged,
     Ignored,
 }
@@ -843,6 +850,13 @@ fn dispatch_character_key(app: &mut App, key: &crossterm::event::KeyEvent) -> Ch
     use crossterm::event::KeyModifiers;
     if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return CharacterKeyAction::Redraw;
+    }
+    if key.code == KeyCode::Char('?')
+        && app.screen == Screen::Runs
+        && app.history_search.is_none()
+        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+    {
+        return CharacterKeyAction::WatchLegendToggle;
     }
     if let Some(motion) = watch_visible_motion(app, key) {
         return CharacterKeyAction::WatchJump(motion);
@@ -947,7 +961,11 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             selector,
             executions,
         } => {
+            let count = app.live_executions.len();
             if watch_seeds.apply(&mut app.live_executions, request, &selector, executions) {
+                if app.live_executions.len() != count {
+                    app.reconcile_watch_live();
+                }
                 app.ensure_watch_selection();
             }
         }
@@ -962,6 +980,19 @@ fn handle_store_result<B: ratatui::backend::Backend>(
                 &id,
                 definition,
                 history,
+            );
+        }
+        store_queries::ResultEvent::WatchBoundaries {
+            subscription,
+            id,
+            generation,
+            result,
+        } => {
+            app.apply_watch_boundaries(
+                *watch_follow_handle == Some(subscription),
+                &id,
+                generation,
+                result,
             );
         }
         store_queries::ResultEvent::WatchUsage {
@@ -1014,20 +1045,15 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
     watch_follow_selector: &mut Option<(u64, Target)>,
     store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
 ) {
-    let execution = app.live_executions.get(&id).cloned();
     let Some(id) = app.watch_run_id(&id).map(str::to_owned) else {
         return;
     };
     close_watch_follow(app, live_area, session, watch_follow_handle);
-    app.watch_following = Some(id.clone());
-    app.watch_tree = Some(stage_tree::StageTree::new(id.clone()));
+    app.open_watch_follow(id.clone());
     if let Some(view) = live_area.runs_view_mut() {
         view.watch_pending = true;
-        view.watch_execution = execution.clone();
     }
-    // The tree is run-wide, so its lifecycle feed must be too: an invocation
-    // selector would hide sibling stages' boundaries. `watch_execution` still
-    // identifies the invocation for conversation/input routing.
+    // Follow the aggregate so the tree receives every sibling's lifecycle.
     let selector = Target::from_run(id.clone());
     let subscription = session.open_watch_async_with_replay(
         serde_json::json!({"kind":"inline"}),
@@ -1052,6 +1078,11 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     // Aggregate watches contain child runs and sibling invocations; the
     // run-wide tree consumes all of them, so frames are not invocation-filtered.
     let kind = frame["type"].as_str().unwrap_or("");
+    if kind == "reconnected" {
+        if let Some(tree) = &mut app.watch_tree {
+            tree.reconnect();
+        }
+    }
     let Some(view) = live_area.runs_view_mut() else {
         return;
     };
@@ -1763,6 +1794,15 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         interrupt.disarm_if_stale(&app, Instant::now());
         // A child run whose parallel group is ambiguous needs fresher persisted tries.
         if let (Some(subscription), Some(tree)) = (watch_follow_handle, app.watch_tree.as_mut()) {
+            if let Some(generation) = tree.take_refresh() {
+                store_queries::fetch_watch_boundaries(
+                    &store_tx,
+                    subscription,
+                    tree.run_id.clone(),
+                    generation,
+                    tree.boundary_scanner(),
+                );
+            }
             if let Some(scopes) = tree.take_usage_request() {
                 store_queries::fetch_watch_usage(
                     &store_tx,
@@ -1792,7 +1832,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     &mut watch_follow_handle, &store_tx, &mut initial_snapshot_pending,
                     &mut status_reads, &mut watch_seeds);
             }
-            _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active() => {
+            _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active()
+                || app.watch_clock_running() => {
                 watch_log.tick(live_area);
                 if let Some(follow) = log_follow.as_mut() {
                     let crate::daemon_client::Tick { lines, end } = follow.tick();
@@ -2472,11 +2513,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             let Some(selected) = app.watch_selection.clone() else {
                                 continue;
                             };
-                            // Only send stop for running gremlins.
-                            let is_running = app.active_runs.get(&selected)
-                                .map(|r| r.status == "running")
-                                .unwrap_or(false);
-                            if !is_running {
+                            if !app.watch_run_is_running(&selected) {
                                 live_area.push_transcript_line(
                                     "stop: selected gremlin is not running".to_string(),
                                 );
@@ -2512,6 +2549,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     if let Some(row) = live_area.runs_view_mut().and_then(|view| view.jump_target(motion)) {
                                         app.watch_cursor_jump(row);
                                     }
+                                }
+                                CharacterKeyAction::WatchLegendToggle => {
+                                    if let Some(view) = live_area.runs_view_mut() {
+                                        view.legend_open = !view.legend_open;
+                                    }
+                                    live_area.invalidate();
                                 }
                                 CharacterKeyAction::InputChanged => {
                                     live_area.ensure_input_cursor_visible(

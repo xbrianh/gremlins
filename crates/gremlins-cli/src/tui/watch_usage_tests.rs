@@ -470,7 +470,10 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
             (execution("loop.work", "b"), Status::Done),
             (execution("loop.check", "check"), Status::Done),
         ] {
-            assert!(expected.statuses.contains(&(key, status)), "{expected:?}");
+            assert!(
+                expected.flat_statuses().contains(&(key, status)),
+                "{expected:?}"
+            );
         }
         assert!(!f
             .tree()
@@ -505,10 +508,13 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
         let mut seeded = StageTree::new(id.clone());
         seeded.load(&saved.unwrap());
         seeded.set_tries(history.tries.as_ref());
-        assert_eq!(history.statuses.statuses.len(), expected.statuses.len());
-        for entry in &expected.statuses {
+        assert_eq!(
+            history.statuses.flat_statuses().len(),
+            expected.flat_statuses().len()
+        );
+        for entry in &expected.flat_statuses() {
             assert!(
-                history.statuses.statuses.contains(entry),
+                history.statuses.flat_statuses().contains(entry),
                 "missing {entry:?}"
             );
         }
@@ -548,10 +554,13 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
             .iter()
             .any(|row| row.name == "Scout aaaa" && row.status == Status::Failed));
         assert_eq!(seeded.rows, f.tree().rows);
-        assert_eq!(seeded.statuses().statuses.len(), expected.statuses.len());
-        for entry in &expected.statuses {
+        assert_eq!(
+            seeded.statuses().flat_statuses().len(),
+            expected.flat_statuses().len()
+        );
+        for entry in &expected.flat_statuses() {
             assert!(
-                seeded.statuses().statuses.contains(entry),
+                seeded.statuses().flat_statuses().contains(entry),
                 "missing seeded {entry:?}"
             );
         }
@@ -616,7 +625,10 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
                 .collect::<std::collections::HashSet<_>>();
             assert_eq!(keys.len(), live_overlap.rows.len());
         }
-        assert_eq!(seeded.statuses().statuses.len(), expected.statuses.len());
+        assert_eq!(
+            seeded.statuses().flat_statuses().len(),
+            expected.flat_statuses().len()
+        );
         let mut reloaded = StageTree::new(id);
         reloaded.load(&definition);
         reloaded.seed(seeded.statuses());
@@ -742,8 +754,8 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
         "{rows:?}"
     );
 
-    // Widths lose usage columns from the right, never the uncached input total.
-    for width in [120, 80, 60, 50, 40, 36] {
+    // Usage remains visible alongside the name and duration.
+    for width in [120, 80, 60] {
         let rows = rendered_usage(&f.app, width);
         // The side-pane marker is on the header, not on each data row.
         let tree_width = rows[0].chars().position(|ch| ch == '◆').unwrap();

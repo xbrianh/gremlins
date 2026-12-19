@@ -42,6 +42,7 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
             }
             log::info!("[run completed] (exit {exit_code})");
             app.on_run_completed(run);
+            effects.refresh_status = true;
         }
         EventKind::RunFailed { exit_code, error } => {
             if following {
@@ -54,6 +55,7 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
                 log::info!("[run failed] (exit {exit_code}): {err_detail}");
             }
             app.on_run_failed(run);
+            effects.refresh_status = true;
         }
         EventKind::RunStopped {} => {
             if following {
@@ -61,6 +63,7 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
             }
             log::info!("[run stopped]");
             app.on_run_stopped(run);
+            effects.refresh_status = true;
         }
         EventKind::RunRemoved {} => {
             log::info!("[run removed]");
@@ -192,6 +195,7 @@ mod bus_record_tests {
             cost_usd: Some(0.5),
             last_prompt_tokens: Some(80),
             last_cached_input_tokens: Some(30),
+            ..Default::default()
         }
     }
 

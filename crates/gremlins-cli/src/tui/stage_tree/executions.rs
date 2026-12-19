@@ -10,9 +10,67 @@ pub(super) struct Execution {
     pub path: String,
     pub stage_run_id: String,
     pub status: Status,
+    timing: AttemptTiming,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AttemptTiming {
+    start: Option<u64>,
+    end: Option<u64>,
+    start_live: bool,
+    end_live: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RowInterval {
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+    pub running: bool,
 }
 
 impl Execution {
+    pub fn new(path: String, stage_run_id: String, status: Status) -> Self {
+        Self {
+            path,
+            stage_run_id,
+            status,
+            timing: AttemptTiming::default(),
+        }
+    }
+
+    fn boundary(&mut self, boundary: Option<(bool, u64)>) {
+        let Some((active, ts)) = boundary else { return };
+        if active && !self.timing.end_live {
+            self.timing.end = None;
+        }
+        let (timestamp, live) = if active {
+            (&mut self.timing.start, &mut self.timing.start_live)
+        } else {
+            (&mut self.timing.end, &mut self.timing.end_live)
+        };
+        if !*live {
+            *timestamp = Some(ts);
+            *live = true;
+        }
+    }
+
+    fn import_history(&mut self) {
+        self.timing.start_live = false;
+        self.timing.end_live = false;
+    }
+
+    fn visible(&self) -> (Status, Option<u64>, Option<u64>) {
+        (self.status, self.timing.start, self.timing.end)
+    }
+
+    pub fn interval(&self) -> RowInterval {
+        RowInterval {
+            start: self.timing.start,
+            end: self.timing.end,
+            running: self.status == Status::Running,
+        }
+    }
+
     pub fn key(&self) -> RowKey {
         RowKey::Execution {
             path: self.path.clone(),
@@ -22,37 +80,76 @@ impl Execution {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Executions {
+pub(super) struct Selectable;
+
+#[derive(Debug, Default)]
+pub(super) struct TimingOnly;
+
+pub(super) type Executions = ExecutionStore<Selectable>;
+pub(super) type CompositeTimings = ExecutionStore<TimingOnly>;
+
+#[derive(Debug, Default)]
+pub(super) struct ExecutionStore<Role> {
     recorded: Vec<Execution>,
     pending: Vec<Execution>,
     live: HashSet<RowKey>,
     pending_live: HashSet<RowKey>,
+    role: std::marker::PhantomData<Role>,
 }
 
-impl Executions {
-    pub fn record(&mut self, path: String, id: String, status: Status, overwrite: bool) -> Changed {
-        let execution = Execution {
-            path,
-            stage_run_id: id,
-            status,
-        };
-        // Every accepted live frame protects its status from history, even if unchanged.
-        self.live.insert(execution.key());
-        Self::update(&mut self.recorded, execution, overwrite)
+impl<Role> ExecutionStore<Role> {
+    fn merge_history(existing: &mut Execution, history: &Execution, live: bool) -> Changed {
+        let previous = existing.visible();
+        existing.timing.start = existing.timing.start.or(history.timing.start);
+        if !live {
+            existing.status = history.status;
+            existing.timing.end = existing.timing.end.or(history.timing.end);
+        }
+        existing.visible() != previous
     }
 
-    fn update(entries: &mut Vec<Execution>, execution: Execution, overwrite: bool) -> Changed {
-        if let Some(existing) = entries.iter_mut().find(|entry| {
+    pub fn entries(&self) -> impl Iterator<Item = &Execution> {
+        self.recorded.iter()
+    }
+
+    pub fn promote(&mut self, entry: Execution, is_live: bool) {
+        if is_live {
+            self.live.insert(entry.key());
+        }
+        self.recorded.push(entry);
+    }
+
+    pub fn record(
+        &mut self,
+        path: String,
+        id: String,
+        status: Status,
+        overwrite: bool,
+        boundary: Option<(bool, u64)>,
+    ) -> Changed {
+        let mut execution = Execution::new(path, id, status);
+        // Every accepted live frame protects its status from history, even if unchanged.
+        self.live.insert(execution.key());
+        if let Some(existing) = self.recorded.iter_mut().find(|entry| {
             entry.path == execution.path && entry.stage_run_id == execution.stage_run_id
         }) {
-            if overwrite && existing.status != execution.status {
-                existing.status = execution.status;
-                return true;
-            }
-            return false;
+            return Self::update(existing, &execution, overwrite, boundary);
         }
-        entries.push(execution);
+        execution.boundary(boundary);
+        self.recorded.push(execution);
         true
+    }
+
+    fn update(
+        existing: &mut Execution,
+        execution: &Execution,
+        overwrite: bool,
+        boundary: Option<(bool, u64)>,
+    ) -> Changed {
+        let previous = existing.visible();
+        Self::merge_history(existing, execution, !overwrite);
+        existing.boundary(boundary);
+        existing.visible() != previous
     }
 
     pub fn buffer(
@@ -61,65 +158,49 @@ impl Executions {
         id: String,
         status: Status,
         overwrite: bool,
-        other_pending: usize,
-    ) {
-        let key = RowKey::Execution {
-            path: path.clone(),
-            stage_run_id: id.clone(),
-        };
-        if self.buffer_entry(
-            Execution {
-                path,
-                stage_run_id: id,
-                status,
-            },
-            overwrite,
-            other_pending,
-        ) {
-            self.pending_live.insert(key);
-        }
-    }
-
-    pub fn buffer_seed(&mut self, execution: Execution, other_pending: usize) {
-        if !self.pending_live.contains(&execution.key()) {
-            self.buffer_entry(execution, true, other_pending);
-        }
-    }
-
-    fn buffer_entry(
-        &mut self,
-        execution: Execution,
-        overwrite: bool,
+        boundary: Option<(bool, u64)>,
         other_pending: usize,
     ) -> bool {
-        let existing = self.pending.iter().any(|entry| {
-            entry.path == execution.path && entry.stage_run_id == execution.stage_run_id
-        });
-        if existing
-            || (self.pending.len() + other_pending < MAX_PENDING_STATUSES
-                && execution
-                    .path
-                    .len()
-                    .saturating_add(execution.stage_run_id.len())
-                    <= MAX_PENDING_KEY_BYTES)
-        {
-            Self::update(&mut self.pending, execution, overwrite);
+        let execution = Execution::new(path, id, status);
+        let key = execution.key();
+        if self.buffer_entry(execution, overwrite, boundary, other_pending) {
+            self.pending_live.insert(key);
             return true;
         }
         false
     }
 
-    pub fn is_closed(&self, path: &str, id: &str) -> bool {
-        self.closed()
-            .any(|(p, execution)| p == path && execution == id)
+    pub fn buffer_seed(&mut self, mut execution: Execution, other_pending: usize) {
+        execution.import_history();
+        let live = self.pending_live.contains(&execution.key());
+        self.buffer_entry(execution, !live, None, other_pending);
     }
 
-    pub fn closed(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.recorded
-            .iter()
-            .chain(&self.pending)
-            .filter(|entry| entry.status == Status::Done)
-            .map(|entry| (entry.path.as_str(), entry.stage_run_id.as_str()))
+    fn buffer_entry(
+        &mut self,
+        mut execution: Execution,
+        overwrite: bool,
+        boundary: Option<(bool, u64)>,
+        other_pending: usize,
+    ) -> bool {
+        if let Some(existing) = self.pending.iter_mut().find(|entry| {
+            entry.path == execution.path && entry.stage_run_id == execution.stage_run_id
+        }) {
+            Self::update(existing, &execution, overwrite, boundary);
+            return true;
+        }
+        if self.pending.len() + other_pending >= MAX_PENDING_STATUSES
+            || execution
+                .path
+                .len()
+                .saturating_add(execution.stage_run_id.len())
+                > MAX_PENDING_KEY_BYTES
+        {
+            return false;
+        }
+        execution.boundary(boundary);
+        self.pending.push(execution);
+        true
     }
 
     pub fn pending(&self) -> &[Execution] {
@@ -138,7 +219,43 @@ impl Executions {
             .into_iter()
     }
 
+    /// Merge persisted history without overriding live activity since the notice.
+    pub fn refresh(
+        &mut self,
+        entries: impl IntoIterator<Item = Execution>,
+        protected: &HashSet<RowKey>,
+    ) -> Changed {
+        self.seed_ordered(entries, Some(protected))
+    }
+
     pub fn seed(&mut self, entries: impl IntoIterator<Item = Execution>) -> Changed {
+        self.seed_ordered(entries, None)
+    }
+
+    fn merge_refresh(existing: &mut Execution, history: &Execution, live: bool) {
+        existing.timing.start = existing.timing.start.or(history.timing.start);
+        if !live {
+            existing.timing.end = existing.timing.end.or(history.timing.end);
+            // An incomplete snapshot must not reopen an already closed invocation.
+            if existing.status != Status::Done {
+                existing.status = history.status;
+            }
+        }
+    }
+
+    fn seed_ordered(
+        &mut self,
+        entries: impl IntoIterator<Item = Execution>,
+        protection: Option<&HashSet<RowKey>>,
+    ) -> Changed {
+        let protected = protection.unwrap_or(&self.live);
+        let merge = |existing: &mut Execution, history: &Execution, live: bool| {
+            if protection.is_some() {
+                Self::merge_refresh(existing, history, live);
+            } else {
+                Self::merge_history(existing, history, live);
+            }
+        };
         let previous = self.recorded.clone();
         let mut remaining: Vec<_> = std::mem::take(&mut self.recorded)
             .into_iter()
@@ -151,19 +268,17 @@ impl Executions {
             .collect();
         let mut seeded = HashMap::<RowKey, usize>::new();
         for mut entry in entries {
+            entry.import_history();
             let key = entry.key();
             if let Some(&index) = seeded.get(&key) {
                 // Keep the first position, but the last historical status wins.
-                if !self.live.contains(&key) {
-                    self.recorded[index].status = entry.status;
-                }
+                merge(&mut self.recorded[index], &entry, protected.contains(&key));
                 continue;
             }
             if let Some(index) = positions.remove(&key) {
-                let existing = remaining[index].take().expect("indexed recorded entry");
-                if self.live.contains(&key) {
-                    entry = existing;
-                }
+                let mut existing = remaining[index].take().expect("indexed recorded entry");
+                merge(&mut existing, &entry, protected.contains(&key));
+                entry = existing;
             }
             seeded.insert(key, self.recorded.len());
             self.recorded.push(entry);
@@ -172,9 +287,33 @@ impl Executions {
         self.recorded != previous
     }
 
+    pub fn by_stage(&self) -> HashMap<&str, Vec<&Execution>> {
+        let mut stages = HashMap::<&str, Vec<&Execution>>::new();
+        for entry in &self.recorded {
+            stages.entry(&entry.path).or_default().push(entry);
+        }
+        stages
+    }
+}
+
+impl ExecutionStore<Selectable> {
+    pub fn is_closed(&self, path: &str, id: &str) -> bool {
+        self.closed()
+            .any(|(p, execution)| p == path && execution == id)
+    }
+
+    pub fn closed(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.recorded
+            .iter()
+            .chain(&self.pending)
+            .filter(|entry| entry.status == Status::Done)
+            .map(|entry| (entry.path.as_str(), entry.stage_run_id.as_str()))
+    }
+
     pub fn statuses(&self) -> impl Iterator<Item = (RowKey, Status)> + '_ {
         self.recorded
             .iter()
+            .chain(&self.pending)
             .map(|entry| (entry.key(), entry.status))
     }
 
@@ -214,19 +353,15 @@ mod tests {
     use super::*;
 
     fn execution(id: &str, status: Status) -> Execution {
-        Execution {
-            path: "work".into(),
-            stage_run_id: id.into(),
-            status,
-        }
+        Execution::new("work".into(), id.into(), status)
     }
 
     #[test]
     fn closed_covers_recorded_and_pending_exact_identities() {
         let mut executions = Executions::default();
-        executions.record("work".into(), "live".into(), Status::Done, true);
-        executions.record("work".into(), "running".into(), Status::Running, true);
-        executions.buffer("work".into(), "pending".into(), Status::Done, true, 0);
+        executions.record("work".into(), "live".into(), Status::Done, true, None);
+        executions.record("work".into(), "running".into(), Status::Running, true, None);
+        executions.buffer("work".into(), "pending".into(), Status::Done, true, None, 0);
         assert!(executions.is_closed("work", "live"));
         assert!(executions.is_closed("work", "pending"));
         assert!(!executions.is_closed("other", "live"));
@@ -238,17 +373,17 @@ mod tests {
         );
         executions.drain_pending().for_each(drop);
         assert!(!executions.is_closed("work", "pending"));
-        executions.record("work".into(), "live".into(), Status::Running, true);
+        executions.record("work".into(), "live".into(), Status::Running, true, None);
         assert!(executions.closed().next().is_none());
     }
 
     #[test]
     fn record_reports_only_actual_changes() {
         let mut executions = Executions::default();
-        assert!(executions.record("work".into(), "a".into(), Status::Running, true));
-        assert!(!executions.record("work".into(), "a".into(), Status::Running, true));
-        assert!(!executions.record("work".into(), "a".into(), Status::Done, false));
-        assert!(executions.record("work".into(), "a".into(), Status::Done, true));
+        assert!(executions.record("work".into(), "a".into(), Status::Running, true, None));
+        assert!(!executions.record("work".into(), "a".into(), Status::Running, true, None));
+        assert!(!executions.record("work".into(), "a".into(), Status::Done, false, None));
+        assert!(executions.record("work".into(), "a".into(), Status::Done, true, None));
         assert_eq!(
             executions.statuses().collect::<Vec<_>>(),
             vec![(execution("a", Status::Done).key(), Status::Done)]
@@ -258,8 +393,8 @@ mod tests {
     #[test]
     fn seed_orders_history_before_live_only_entries_and_is_idempotent() {
         let mut executions = Executions::default();
-        executions.record("work".into(), "b".into(), Status::Running, true);
-        executions.record("work".into(), "c".into(), Status::Running, true);
+        executions.record("work".into(), "b".into(), Status::Running, true, None);
+        executions.record("work".into(), "c".into(), Status::Running, true, None);
         let history = vec![
             execution("a", Status::Running),
             execution("b", Status::Done),

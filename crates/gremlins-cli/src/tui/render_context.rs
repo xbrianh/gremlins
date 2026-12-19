@@ -103,7 +103,7 @@ mod target_tests {
     }
 }
 
-/// One lifecycle-confirmed stage invocation. Keys are opaque watch selections.
+/// One lifecycle-confirmed stage invocation. Keys identify live executions for the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveExecution {
     pub run_id: String,
@@ -129,6 +129,8 @@ impl LiveExecution {
 #[derive(Debug, Clone, Default)]
 pub struct ActiveRun {
     pub status: String,
+    pub started_at: String,
+    pub ended_at: String,
     pub stage: String,
     pub sub_stage: String,
     pub definition: String,
@@ -146,6 +148,20 @@ pub struct ActiveRun {
 }
 
 impl ActiveRun {
+    pub fn duration(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        crate::presentation::listing_duration(
+            &self.started_at,
+            &self.ended_at,
+            self.status == "running",
+            now,
+        )
+    }
+
+    pub fn replace_timing(&mut self, view: &gremlins::executor::gremlin::GremlinStatus) {
+        self.started_at.clone_from(&view.started_at);
+        self.ended_at = view.ended_at_display();
+    }
+
     /// Project HOME accounting without changing the stored turn title.
     pub fn home_usage_title(&self, title: Option<&str>) -> String {
         use crate::presentation::{HomeUsageTitle, Usage, REASONING_PLACEHOLDER_TITLE};
@@ -344,6 +360,7 @@ impl ConversationIdentity {
 
 /// Shared read-only state handed to widget measurement and rendering.
 pub struct RenderContext<'a> {
+    pub now: chrono::DateTime<chrono::Utc>,
     pub input: &'a str,
     pub cursor: usize,
     pub following_log: Option<&'a str>,
@@ -369,6 +386,25 @@ pub struct RenderContext<'a> {
     pub watch_follow_error: Option<&'a str>,
     pub completion_preview: Option<&'a str>,
     pub history_search: Option<HistorySearchRender<'a>>,
+}
+
+pub(super) enum WatchRunKind<'a> {
+    Listed(&'a ActiveRun),
+    ReservedSession,
+    Temporary,
+}
+
+impl RenderContext<'_> {
+    /// Classify an ID already resolved into the overview by App.
+    pub(super) fn watch_run_kind(&self, id: &str) -> WatchRunKind<'_> {
+        if let Some(run) = self.active_runs.get(id) {
+            WatchRunKind::Listed(run)
+        } else if self.chat_run_id == Some(id) {
+            WatchRunKind::ReservedSession
+        } else {
+            WatchRunKind::Temporary
+        }
+    }
 }
 
 /// Precomputed reverse history search state, independent of its state machine.

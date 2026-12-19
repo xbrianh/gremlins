@@ -15,7 +15,7 @@
 //! visible frame. The closure paints the visible tail into `curr` —
 //! the overflow content was already committed separately.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{self, Stdout};
 use std::ops::Range;
 
@@ -37,7 +37,7 @@ use crate::tui::buffer::{line_wrapped_height, wrapped_height};
 use crate::tui::motif;
 #[cfg(test)]
 use crate::tui::protocol::StreamFrame;
-use crate::tui::render_context::{ActiveRun, LiveExecution, RenderContext, Target};
+use crate::tui::render_context::{ActiveRun, LiveExecution, RenderContext, Target, WatchRunKind};
 use crate::tui::stream_pane::StreamPane;
 #[cfg(test)]
 use crate::tui::stream_pane::{StreamEntry, StreamInvocation, StreamKind};
@@ -933,10 +933,12 @@ impl<B: Backend> LiveArea<B> {
         let mut view = RunsView::new();
         if let Some(ScreenView::Runs(current)) = &self.scene.screen_view {
             view.watch_pending = current.watch_pending;
+            view.legend_open = current.legend_open;
         }
         let mut info = InfoBarWidget;
         let layout = layout_widgets(&mut [&mut view, &mut info], self.cols, self.rows, ctx);
         let area = Rect::new(0, 0, self.cols, layout.heights[0]);
+        let (area, _) = view.split_legend_layout(area, ctx, id);
         let Some((_, stream_area)) = watch_panes(area) else {
             return 0;
         };
@@ -1074,7 +1076,6 @@ use super::app::WatchRow;
 struct WatchViewport {
     area: Option<Rect>,
     visible: Vec<WatchRow>,
-    heights: Vec<usize>,
     range: std::ops::Range<usize>,
     pinned: bool,
 }
@@ -1090,14 +1091,15 @@ impl WatchViewport {
 /// Watch table in app-owned navigation order, with an optional inline stream.
 pub struct RunsView {
     pub(crate) watch_pending: bool,
-    pub(crate) watch_execution: Option<LiveExecution>,
+    pub(crate) legend_open: bool,
     stream_pane: StreamPane,
     viewport: std::cell::RefCell<WatchViewport>,
 }
 
 use super::text::truncate_str;
 
-use crate::presentation::{Usage, USAGE_HEADERS};
+use crate::presentation::{Usage, DURATION_HEADER, DURATION_LABEL, USAGE_HEADERS, USAGE_LABELS};
+use unicode_width::UnicodeWidthStr;
 
 fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
     Usage {
@@ -1145,6 +1147,7 @@ struct ColumnWidths {
     status: usize,
     stage: usize,
     definition: usize,
+    duration: Option<usize>,
     metrics: Vec<usize>,
     clip_width: Option<usize>,
 }
@@ -1154,6 +1157,7 @@ impl ColumnWidths {
         &self,
         cursor: &str,
         identity: [&str; 4],
+        duration: &str,
         metrics: &[String; 7],
     ) -> (String, Option<Range<usize>>) {
         use unicode_segmentation::UnicodeSegmentation;
@@ -1171,9 +1175,13 @@ impl ColumnWidths {
             }
             line.push_str(&pad_to_display_width(&cell, width));
         }
-        for (value, width) in metrics.iter().zip(&self.metrics) {
-            let padding =
-                width.saturating_sub(unicode_width::UnicodeWidthStr::width(value.as_str()));
+        for (value, width) in self.duration.iter().map(|width| (duration, width)).chain(
+            metrics
+                .iter()
+                .zip(&self.metrics)
+                .map(|(value, width)| (value.as_str(), width)),
+        ) {
+            let padding = width.saturating_sub(unicode_width::UnicodeWidthStr::width(value));
             line.push_str(&format!("  {}{value}", " ".repeat(padding)));
         }
         if let Some(mut remaining) = self.clip_width {
@@ -1193,12 +1201,13 @@ impl ColumnWidths {
         (line, glyph_range)
     }
 
-    fn from_runs(runs: &[(&str, &ActiveRun)]) -> Self {
+    fn from_runs(runs: &[(&str, &ActiveRun)], now: chrono::DateTime<chrono::Utc>) -> Self {
         let mut w = ColumnWidths {
             id: 2,
             status: 0,
             stage: 5,
             definition: 4,
+            duration: Some(UnicodeWidthStr::width(DURATION_HEADER)),
             metrics: USAGE_HEADERS
                 .iter()
                 .map(|s| unicode_width::UnicodeWidthStr::width(*s))
@@ -1211,6 +1220,8 @@ impl ColumnWidths {
             let raw_stage = run.stage.as_str();
             let raw_def = run.definition.as_str();
             let cells = run_usage_cells(run);
+            let duration = run.duration(now);
+            w.duration = Some(w.duration.unwrap_or_default().max(duration.width()));
 
             // For text columns we measure display width, not byte length.
             w.id = w.id.max(unicode_width::UnicodeWidthStr::width(raw_id));
@@ -1230,18 +1241,25 @@ impl ColumnWidths {
         w
     }
 
-    /// Retain the longest metric prefix that fits beside the identity minima.
+    /// Drop usage from the right, then duration, preserving the identity minima.
     fn clamp(&mut self, max_width: usize) {
         let identity_min = 2 + self.status + 5 + 4;
         const OVERHEAD: usize = 2 + 3 * 2;
         self.clip_width = (max_width < OVERHEAD + identity_min).then_some(max_width);
-        while !self.metrics.is_empty()
-            && OVERHEAD + identity_min + self.metrics.iter().map(|w| w + 2).sum::<usize>()
-                > max_width
+        while OVERHEAD
+            + identity_min
+            + self.duration.map_or(0, |w| w + 2)
+            + self.metrics.iter().map(|w| w + 2).sum::<usize>()
+            > max_width
         {
-            self.metrics.pop();
+            if self.metrics.pop().is_none() {
+                self.duration = None;
+                break;
+            }
         }
-        let fixed = OVERHEAD + self.metrics.iter().map(|w| w + 2).sum::<usize>();
+        let fixed = OVERHEAD
+            + self.duration.map_or(0, |w| w + 2)
+            + self.metrics.iter().map(|w| w + 2).sum::<usize>();
         let text_budget = max_width.saturating_sub(fixed);
         let text_desired = self.id + self.status + self.stage + self.definition;
         if text_desired <= text_budget {
@@ -1281,7 +1299,7 @@ impl RunsView {
     pub fn new() -> Self {
         Self {
             watch_pending: false,
-            watch_execution: None,
+            legend_open: false,
             stream_pane: StreamPane::default(),
             viewport: std::cell::RefCell::default(),
         }
@@ -1315,11 +1333,16 @@ impl RunsView {
     /// Clear the inline stream pane's log buffer.
     pub fn clear_stream(&mut self) {
         self.watch_pending = false;
-        self.watch_execution = None;
         self.stream_pane.clear_stream();
     }
 
-    fn run_row(id: &str, run: &ActiveRun, selected: bool, w: &ColumnWidths) -> Line<'static> {
+    fn run_row(
+        id: &str,
+        run: &ActiveRun,
+        selected: bool,
+        w: &ColumnWidths,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Line<'static> {
         let style = if selected {
             Style::default()
                 .fg(DEFAULT_THEME.midnight)
@@ -1334,6 +1357,7 @@ impl RunsView {
         let (text, glyph_range) = w.line(
             sel,
             [id, glyph, &run.stage, &run.definition],
+            &run.duration(now),
             &run_usage_cells(run),
         );
         let Some(glyph_range) = glyph_range.filter(|_| !selected) else {
@@ -1351,25 +1375,6 @@ impl RunsView {
             Span::styled(text[glyph_range.clone()].to_owned(), style.fg(color)),
             Span::styled(text[glyph_range.end..].to_owned(), style),
         ])
-    }
-
-    fn invocation_row(invocation: &LiveExecution, selected: bool) -> Line<'static> {
-        let style = if selected {
-            Style::default()
-                .fg(DEFAULT_THEME.midnight)
-                .bg(DEFAULT_THEME.cursor)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(DEFAULT_THEME.text)
-        };
-        let marker = if selected { "▶" } else { " " };
-        Line::from(Span::styled(
-            format!(
-                "{marker}   ↳ {} [{}] {}",
-                invocation.stage, invocation.stage_type, invocation.stage_run_id
-            ),
-            style,
-        ))
     }
 
     fn render_stage_tree(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
@@ -1418,6 +1423,81 @@ impl RunsView {
         };
     }
 
+    fn legend_layout(&self, area: Rect, minimum: u16) -> (Rect, Vec<Line<'static>>) {
+        self.duration_legend_layout(area, minimum, DURATION_LABEL)
+    }
+
+    fn duration_legend_layout(
+        &self,
+        area: Rect,
+        minimum: u16,
+        duration_label: &str,
+    ) -> (Rect, Vec<Line<'static>>) {
+        let mut lines = Vec::new();
+        if !self.legend_open {
+            return (area, lines);
+        }
+        let mut line = String::new();
+        for (glyph, label) in std::iter::once((DURATION_HEADER, duration_label))
+            .chain(USAGE_HEADERS.into_iter().zip(USAGE_LABELS))
+        {
+            let entry = format!("{glyph} {label}");
+            if entry.width() > area.width as usize {
+                return (area, Vec::new());
+            }
+            if !line.is_empty() && line.width() + 2 + entry.width() > area.width as usize {
+                lines.push(Line::from(std::mem::take(&mut line)));
+            }
+            if !line.is_empty() {
+                line.push_str("  ");
+            }
+            line.push_str(&entry);
+        }
+        lines.push(Line::from(line));
+        let height = lines.len() as u16;
+        if area.height < minimum.saturating_add(height) {
+            return (area, Vec::new());
+        }
+        (
+            Rect {
+                height: area.height - height,
+                ..area
+            },
+            lines,
+        )
+    }
+
+    fn split_legend_layout(
+        &self,
+        area: Rect,
+        ctx: &RenderContext,
+        id: &str,
+    ) -> (Rect, Vec<Line<'static>>) {
+        if !self.legend_open {
+            return (area, Vec::new());
+        }
+        let Some((_, stream)) = watch_panes(area) else {
+            return (area, Vec::new());
+        };
+        let layout = self.stream_layout(stream, ctx, id);
+        let footer = wrapped_height(&layout.footer_lines, stream.width) as u16;
+        self.duration_legend_layout(
+            area,
+            2.max(footer.saturating_add(WATCH_STREAM_MIN_BODY_ROWS)),
+            "root: whole run; stage: span incl. gaps; attempt: elapsed",
+        )
+    }
+
+    fn render_legend(&self, content: Rect, lines: Vec<Line<'static>>, buf: &mut Buffer) {
+        let height = lines.len() as u16;
+        Paragraph::new(lines)
+            .style(Style::default().fg(DEFAULT_THEME.subtle))
+            .render(
+                Rect::new(content.x, content.bottom(), content.width, height),
+                buf,
+            );
+    }
+
     fn render_table(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
         for y in 0..area.height {
             for x in 0..area.width {
@@ -1431,17 +1511,22 @@ impl RunsView {
 
         let mut reserved = ActiveRun::new("idle");
         reserved.definition = "session chat".into();
+        let mut temporary = ActiveRun::new("running");
+        temporary.stage = "—".into();
+        temporary.definition = "—".into();
         let runs: Vec<_> = ctx
             .watch_ids
             .iter()
-            .filter_map(|id| {
-                ctx.active_runs
-                    .get(id)
-                    .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
-                    .map(|run| (id.as_str(), run))
+            .map(|id| {
+                let run = match ctx.watch_run_kind(id) {
+                    WatchRunKind::Listed(run) => run,
+                    WatchRunKind::ReservedSession => &reserved,
+                    WatchRunKind::Temporary => &temporary,
+                };
+                (id.as_str(), run)
             })
             .collect();
-        let mut widths = ColumnWidths::from_runs(&runs);
+        let mut widths = ColumnWidths::from_runs(&runs, ctx.now);
         widths.clamp(area.width as usize);
 
         let header_style = Style::default()
@@ -1455,6 +1540,7 @@ impl RunsView {
         let (col_header, _) = widths.line(
             " ",
             ["ID", "", "STAGE", "DEF"],
+            DURATION_HEADER,
             &USAGE_HEADERS.map(str::to_string),
         );
 
@@ -1466,13 +1552,30 @@ impl RunsView {
         let header_wrapped = wrapped_height(&header_lines, area.width) as u16;
         let running = runs.iter().filter(|(_, r)| r.status == "running").count();
         let total = runs.len();
-        let footer_line = Line::from(Span::styled(
-            format!("  {running} running · {total} total"),
+        let counts = format!("  {running} running · {total} total");
+        let hint = "? legend";
+        let gap = (area.width as usize).saturating_sub(counts.width() + hint.width());
+        let mut footer_line = Line::from(Span::styled(
+            counts,
             Style::default()
                 .fg(DEFAULT_THEME.accent_secondary)
                 .add_modifier(Modifier::BOLD),
         ));
+        if gap > 0 {
+            footer_line.spans.push(Span::raw(" ".repeat(gap)));
+            footer_line.spans.push(Span::styled(
+                hint,
+                Style::default().fg(DEFAULT_THEME.subtle),
+            ));
+        }
         let footer_wrapped = line_wrapped_height(&footer_line, area.width) as u16;
+        let (area, legend) = self.legend_layout(
+            area,
+            header_wrapped
+                .saturating_add(footer_wrapped)
+                .saturating_add(1),
+        );
+        self.render_legend(area, legend, buf);
 
         // Pin the header and footer, and give the run list the space between
         // them. On a one-row viewport the footer wins and the list disappears.
@@ -1493,11 +1596,14 @@ impl RunsView {
             area.width,
             body_rows,
         );
-        let rows = &ctx.watch_ids;
+        let rows: Vec<_> = runs
+            .iter()
+            .map(|(id, _)| WatchRow::List((*id).to_owned()))
+            .collect();
         let selected = ctx.watch_selection.map(|id| WatchRow::List(id.to_owned()));
         let mut viewport = self.viewport.borrow_mut();
         let reuse = viewport.reusable(body_area, selected.as_ref())
-            && rows.get(viewport.range.clone()).is_some();
+            && rows.get(viewport.range.clone()) == Some(viewport.visible.as_slice());
         let mut next = WatchViewport {
             area: Some(body_area),
             ..Default::default()
@@ -1510,114 +1616,28 @@ impl RunsView {
             .wrap(Wrap { trim: false })
             .render(body_area, buf);
         } else if body_rows > 0 {
-            // Scroll a contiguous window of running rows so the highlighted
-            // id stays visible even when the sorted list is taller than the
-            // table body.
-            let selected_idx = ctx
-                .watch_selection
-                .and_then(|selected| rows.iter().position(|id| id == selected))
+            // Each run occupies one terminal line, so the painted window and
+            // navigation identities share the same range.
+            let selected_idx = selected
+                .as_ref()
+                .and_then(|selected| rows.iter().position(|row| row == selected))
                 .unwrap_or(0);
-            let row_line = |id: &String| {
-                let selected = ctx.watch_selection == Some(id.as_str());
-                if let Some(invocation) = ctx.live_executions.get(id) {
-                    Some(Self::invocation_row(invocation, selected))
-                } else {
-                    ctx.active_runs
-                        .get(id)
-                        .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
-                        .map(|run| Self::run_row(id, run, selected, &widths))
-                }
-            };
-            // Validate wrapping as well as identity before retaining a window.
-            let pinned_lines: Vec<_> = if reuse {
-                rows[viewport.range.clone()]
-                    .iter()
-                    .filter_map(row_line)
-                    .collect()
+            let start = if reuse {
+                viewport.range.start
             } else {
-                Vec::new()
+                selected_idx.saturating_sub(body_rows as usize - 1)
             };
-            let pinned_heights: Vec<_> = pinned_lines
+            let end = (start + body_rows as usize).min(rows.len());
+            let lines: Vec<_> = runs[start..end]
                 .iter()
-                .map(|line| line_wrapped_height(line, area.width))
-                .collect();
-            let pinned_ids: Vec<_> = if reuse {
-                rows[viewport.range.clone()]
-                    .iter()
-                    .filter(|id| {
-                        ctx.live_executions.contains_key(*id)
-                            || ctx.active_runs.contains_key(*id)
-                            || ctx.chat_run_id == Some(id.as_str())
-                    })
-                    .cloned()
-                    .map(WatchRow::List)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let reuse =
-                reuse && pinned_heights == viewport.heights && pinned_ids == viewport.visible;
-            let mut lines = VecDeque::new();
-            let mut start = selected_idx;
-            let mut end = selected_idx + 1;
-            if reuse {
-                start = viewport.range.start;
-                end = viewport.range.end;
-                lines.extend(pinned_lines);
-            } else {
-                let mut height = 0;
-                if let Some(line) = row_line(&rows[selected_idx]) {
-                    height = line_wrapped_height(&line, area.width);
-                    lines.push_back(line);
-                }
-                // Count a partially clipped selection once, but never unknown IDs.
-                for index in (0..selected_idx).rev() {
-                    let Some(line) = row_line(&rows[index]) else {
-                        start = index;
-                        continue;
-                    };
-                    let h = line_wrapped_height(&line, area.width);
-                    if height + h > body_rows as usize {
-                        break;
-                    }
-                    start = index;
-                    height += h;
-                    lines.push_front(line);
-                }
-                for (index, id) in rows.iter().enumerate().skip(selected_idx + 1) {
-                    let Some(line) = row_line(id) else {
-                        end = index + 1;
-                        continue;
-                    };
-                    let h = line_wrapped_height(&line, area.width);
-                    if height + h > body_rows as usize {
-                        break;
-                    }
-                    end = index + 1;
-                    height += h;
-                    lines.push_back(line);
-                }
-            }
-            next.range = start..end;
-            next.heights = lines
-                .iter()
-                .map(|line| line_wrapped_height(line, area.width))
-                .collect();
-            next.visible = rows[start..end]
-                .iter()
-                .filter(|id| {
-                    ctx.live_executions.contains_key(*id)
-                        || ctx.active_runs.contains_key(*id)
-                        || ctx.chat_run_id == Some(id.as_str())
+                .map(|(id, run)| {
+                    Self::run_row(id, run, ctx.watch_selection == Some(*id), &widths, ctx.now)
                 })
-                .cloned()
-                .map(WatchRow::List)
                 .collect();
+            next.range = start..end;
+            next.visible = rows[start..end].to_vec();
             next.pinned = reuse;
-
-            Paragraph::new(Vec::from(lines))
-                .wrap(Wrap { trim: false })
-                .render(body_area, buf);
+            Paragraph::new(lines).render(body_area, buf);
         }
 
         *viewport = next;
@@ -1635,11 +1655,17 @@ impl RunsView {
     }
 
     fn stream_layout(&self, area: Rect, ctx: &RenderContext, id: &str) -> StreamLayout {
-        let status = ctx
-            .active_runs
-            .get(id)
-            .map(|run| (run.status.as_str(), run.stage.as_str()))
-            .unwrap_or(("unknown", ""));
+        let kind = ctx
+            .watch_ids
+            .iter()
+            .find(|member| member.as_str() == id)
+            .map(|member| ctx.watch_run_kind(member));
+        let status = match kind {
+            Some(WatchRunKind::Listed(run)) => (run.status.as_str(), run.stage.as_str()),
+            Some(WatchRunKind::ReservedSession) => ("idle", ""),
+            Some(WatchRunKind::Temporary) => ("running", ""),
+            None => ("unknown", ""),
+        };
         let finished = status.0 != "running";
         let stream_error = ctx.watch_follow_error;
 
@@ -1664,11 +1690,7 @@ impl RunsView {
                     .add_modifier(Modifier::BOLD),
             ),
         ];
-        let selected = ctx.watch_tree.and_then(|tree| match &tree.cursor {
-            crate::tui::stage_tree::RowKey::Stage(path)
-            | crate::tui::stage_tree::RowKey::Child(path) => Some(path.as_str()),
-            _ => None,
-        });
+        let selected = ctx.watch_tree.and_then(|tree| tree.selected_label());
         header_spans.push(Span::styled(
             "  stage: ",
             Style::default().fg(DEFAULT_THEME.subtle),
@@ -1847,6 +1869,13 @@ impl LiveAreaWidget for RunsView {
             return;
         }
 
+        let area = if let Some(id) = ctx.watch_following {
+            let (content, legend) = self.split_legend_layout(area, ctx, id);
+            self.render_legend(content, legend, buf);
+            content
+        } else {
+            area
+        };
         match (ctx.watch_following, watch_panes(area)) {
             (Some(following), Some((tree_area, stream_area))) => {
                 self.render_stage_tree(tree_area, buf, ctx);
@@ -1894,16 +1923,31 @@ mod tests {
                 for _ in 0..100 {
                     live.push_watch_line("z".into());
                 }
-                let before = live.curr.clone();
-                let measured = crate::tui::screen_app::watch_body_height(&live, &app);
-                assert_eq!(live.curr, before);
-                assert!(live.scrollback().is_empty());
-                compose(&mut live, &app, None).unwrap();
-                let buffer = live.backend().buffer();
-                let painted = (0..height)
-                    .filter(|&y| (width / 2..width).any(|x| buffer[(x, y)].symbol() == "z"))
-                    .count();
-                assert_eq!(measured, painted, "{width}x{height} {status}");
+                let mut closed_rows = 0;
+                for legend_open in [false, true] {
+                    live.runs_view_mut().unwrap().legend_open = legend_open;
+                    let before = live.curr.clone();
+                    let measured = crate::tui::screen_app::watch_body_height(&live, &app);
+                    assert_eq!(live.curr, before);
+                    assert!(live.scrollback().is_empty());
+                    compose(&mut live, &app, None).unwrap();
+                    let buffer = live.backend().buffer();
+                    let painted = (0..height)
+                        .filter(|&y| (width / 2..width).any(|x| buffer[(x, y)].symbol() == "z"))
+                        .count();
+                    assert_eq!(
+                        measured, painted,
+                        "{width}x{height} {status}, legend={legend_open}"
+                    );
+                    if !legend_open {
+                        closed_rows = painted;
+                    } else if (width, height, status) == (160, 45, "running") {
+                        let rendered = dump_buffer(buffer);
+                        assert!(rendered.contains("↑ uncached input (prompt minus cached)"));
+                        assert!(rendered.contains("$ cost in USD"));
+                        assert!(painted < closed_rows);
+                    }
+                }
             }
         }
     }
@@ -2083,27 +2127,66 @@ mod tests {
     }
 
     #[test]
-    fn watch_snapshot_table_jumps_retain_wrapped_invocation_window() {
+    fn watch_stream_status_tracks_overview_membership() {
+        let mut app = App::new();
+        app.set_chat_run_id("session".into());
+        for id in ["session", "temporary", "listed", "owner.child"] {
+            app.live_executions.insert(
+                id.into(),
+                LiveExecution {
+                    run_id: id.into(),
+                    stage: "live-stage".into(),
+                    stage_type: "agent".into(),
+                    stage_run_id: format!("{id}-turn"),
+                },
+            );
+        }
+        let mut listed = ActiveRun::new("stopped");
+        listed.stage = "recorded-stage".into();
+        app.active_runs.insert("listed".into(), listed);
+        app.active_runs
+            .insert("owner".into(), ActiveRun::new("running"));
+        let view = RunsView::new();
+        let area = Rect::new(0, 0, 240, 10);
+        for (id, status, stage) in [
+            ("session", "idle", None),
+            ("temporary", "running", None),
+            ("listed", "stopped", Some("recorded-stage")),
+            ("owner.child", "unknown", None),
+        ] {
+            let mut ctx = render_context(&app, "0");
+            ctx.watch_ids = app.watch_ids();
+            let mut buf = Buffer::empty(area);
+            view.render_stream(area, &mut buf, &ctx, id);
+            let text = dump_buffer(&buf);
+            assert!(text.contains(&format!("status: {status}")), "{text}");
+            assert_eq!(text.contains("current:"), stage.is_some(), "{text}");
+            if let Some(stage) = stage {
+                assert!(text.contains(stage), "{text}");
+            }
+        }
+        app.live_executions.remove("temporary");
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = app.watch_ids();
+        let mut buf = Buffer::empty(area);
+        view.render_stream(area, &mut buf, &ctx, "temporary");
+        let text = dump_buffer(&buf);
+        assert!(text.contains("status: unknown"), "{text}");
+    }
+
+    #[test]
+    fn watch_snapshot_table_jumps_retain_run_window() {
         let mut app = App::new();
         for id in ["0", "a", "b", "c", "d", "e", "f"] {
             app.active_runs.insert(id.into(), ActiveRun::new("running"));
         }
-        app.live_executions.insert(
-            "c".into(),
-            LiveExecution {
-                run_id: "b".into(),
-                stage: "wrapped".into(),
-                stage_type: "exec".into(),
-                stage_run_id: "x".repeat(260),
-            },
-        );
         let mut ctx = render_context(&app, "0");
         ctx.watch_ids = ["0", "a", "b", "c", "d", "e", "f"]
             .map(String::from)
             .to_vec();
         ctx.watch_selection = Some("d");
-        // Leave six body rows for three runs and the wrapped invocation.
-        let area = Rect::new(0, 0, 240, 10);
+        // Leave four body rows for adjacent run identities.
+        let area = Rect::new(0, 0, 240, 8);
         let mut buf = Buffer::empty(area);
         let mut view = RunsView::new();
         view.render_table(area, &mut buf, &ctx);
@@ -2121,7 +2204,7 @@ mod tests {
         view.release_jump_window();
         assert!(!view.viewport.borrow().pinned);
         view.jump_target('H');
-        view.render_table(Rect::new(0, 0, 240, 8), &mut buf, &ctx);
+        view.render_table(Rect::new(0, 0, 240, 6), &mut buf, &ctx);
         assert!(!view.viewport.borrow().pinned);
         assert_eq!(
             view.viewport.borrow().visible,
@@ -2138,43 +2221,72 @@ mod tests {
     }
 
     #[test]
-    fn watch_snapshot_clipping_unknown_rows_and_height_changes() {
+    fn watch_snapshot_clipping_run_rows_and_height_changes() {
         let mut app = App::new();
+        app.active_runs
+            .insert("listed".into(), ActiveRun::new("running"));
+        for attempt in ["one", "two"] {
+            app.live_executions.insert(
+                attempt.into(),
+                LiveExecution {
+                    run_id: "orphan".into(),
+                    stage: "stage".into(),
+                    stage_type: "exec".into(),
+                    stage_run_id: attempt.into(),
+                },
+            );
+        }
+        let mut view = RunsView::new();
+        let area = Rect::new(0, 0, 240, 8);
+        let mut buf = Buffer::empty(area);
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = vec!["listed".into(), "orphan".into()];
+        ctx.watch_selection = Some("orphan");
+        let expected = vec![
+            WatchRow::List("listed".into()),
+            WatchRow::List("orphan".into()),
+        ];
+        view.render_table(area, &mut buf, &ctx);
+        assert_eq!(view.viewport.borrow().visible, expected);
+        let text = dump_buffer(&buf);
+        assert!(text.contains("2 running · 2 total"), "{text}");
+        assert_eq!(text.matches("orphan").count(), 1, "{text}");
+        assert_eq!(view.jump_target('L'), Some(WatchRow::List("orphan".into())));
+        for width in [24, 240] {
+            view.render_table(Rect::new(0, 0, width, 8), &mut buf, &ctx);
+            assert_eq!(view.viewport.borrow().visible, expected);
+            assert_eq!(view.jump_target('L'), Some(WatchRow::List("orphan".into())));
+        }
+        drop(ctx);
         app.live_executions.insert(
-            "inv".into(),
+            "third-turn".into(),
             LiveExecution {
-                run_id: "root".into(),
+                run_id: "third".into(),
                 stage: "stage".into(),
                 stage_type: "exec".into(),
-                stage_run_id: "x".repeat(700),
+                stage_run_id: "third-turn".into(),
             },
         );
-        let mut view = RunsView::new();
-        let area = Rect::new(0, 0, 240, 5);
-        let mut buf = Buffer::empty(area);
-        {
-            let mut ctx = render_context(&app, "0");
-            ctx.watch_ids = vec!["unknown".into(), "inv".into()];
-            ctx.watch_selection = Some("inv");
-            view.render_table(area, &mut buf, &ctx);
-            assert_eq!(
-                view.viewport.borrow().visible,
-                vec![WatchRow::List("inv".into())]
-            );
-            assert_eq!(view.jump_target('M'), Some(WatchRow::List("inv".into())));
-        }
-        app.live_executions.get_mut("inv").unwrap().stage_run_id = "short".into();
         let mut ctx = render_context(&app, "0");
-        ctx.watch_ids = vec!["unknown".into(), "inv".into()];
-        ctx.watch_selection = Some("inv");
+        ctx.watch_ids = vec!["listed".into(), "orphan".into(), "third".into()];
+        ctx.watch_selection = Some("orphan");
         view.render_table(area, &mut buf, &ctx);
-        assert!(!view.viewport.borrow().pinned);
+        let text = dump_buffer(&buf);
+        assert!(text.contains("third"), "{text}");
+        assert!(text.contains("3 running · 3 total"), "{text}");
+        assert_eq!(view.jump_target('H'), Some(WatchRow::List("listed".into())));
+        assert_eq!(view.jump_target('L'), Some(WatchRow::List("third".into())));
         view.render_table(Rect::new(0, 0, 240, 1), &mut buf, &ctx);
         assert_eq!(view.jump_target('H'), None);
-        ctx.watch_ids = vec!["unknown".into()];
-        ctx.watch_selection = Some("unknown");
+        drop(ctx);
+        app.active_runs
+            .insert("orphan".into(), ActiveRun::new("running"));
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = vec!["listed".into(), "orphan".into()];
+        ctx.watch_selection = Some("orphan");
         view.render_table(area, &mut buf, &ctx);
-        assert_eq!(view.jump_target('L'), None);
+        assert_eq!(view.viewport.borrow().visible, expected);
+        assert_eq!(view.jump_target('L'), Some(WatchRow::List("orphan".into())));
     }
 
     #[test]
@@ -2315,7 +2427,7 @@ mod tests {
                     let header = row(area.y);
                     assert_eq!(
                         header.split_whitespace().collect::<Vec<_>>().join(" "),
-                        "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"
+                        "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"
                     );
                     assert!(!row(area.y + 1).contains("root"));
                 } else {
@@ -2395,7 +2507,7 @@ mod tests {
             let header = row(pane.y);
             assert_eq!(
                 header.split_whitespace().collect::<Vec<_>>().join(" "),
-                "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"
+                "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"
             );
             let selected = row(pane.bottom() - 1);
             for (label, value) in [
@@ -2455,8 +2567,8 @@ mod tests {
         ctx.watch_following = Some("root");
         for split in [false, true] {
             for (pane_width, expected) in [
-                (27, "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"),
-                (26, "Run / stage ↑ ↓ ∴ % Σ↑ ↻"),
+                (29, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"),
+                (28, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"),
                 (11, "Run / stage"),
             ] {
                 let area = Rect::new(5, 2, pane_width * 2, 4);
@@ -3834,6 +3946,7 @@ mod tests {
                 cost_usd: None,
                 last_prompt_tokens: None,
                 last_cached_input_tokens: None,
+                ..Default::default()
             },
         );
 
@@ -4090,6 +4203,7 @@ mod tests {
                 cost_usd: None,
                 last_prompt_tokens: None,
                 last_cached_input_tokens: None,
+                ..Default::default()
             },
         );
         (live, app)
@@ -4254,100 +4368,27 @@ mod tests {
     }
 
     #[test]
-    fn watch_invocations_render_in_selection_order_with_full_identity() {
-        use crate::tui::app::LiveExecution;
-
-        let mut live = new_live(160, 20);
-        let mut app = App::new();
-        app.chat_run_id = None;
-        app.active_runs
-            .insert("runner".into(), ActiveRun::new("running"));
-        app.active_runs
-            .insert("finished".into(), ActiveRun::new("done"));
-        for (key, stage, kind, id) in [
-            (
-                "inv-a",
-                "build",
-                "agent",
-                "full-invocation-shared-prefix-0001",
-            ),
-            (
-                "inv-b",
-                "build",
-                "agent",
-                "full-invocation-shared-prefix-0002",
-            ),
-            ("inv-c", "test", "exec", "full-invocation-test-0003"),
-        ] {
-            app.live_executions.insert(
-                key.into(),
-                LiveExecution {
-                    run_id: "runner".into(),
-                    stage: stage.into(),
-                    stage_type: kind.into(),
-                    stage_run_id: id.into(),
-                },
-            );
-        }
-        app.live_executions.insert(
-            "orphan".into(),
-            LiveExecution {
-                run_id: "missing-parent".into(),
-                stage: "orphan-stage".into(),
-                stage_type: "exec".into(),
-                stage_run_id: "orphan-exact-id".into(),
-            },
-        );
-        app.screen = Screen::Runs;
-        live.show_runs();
-        compose(&mut live, &app, None).unwrap();
-        let visible = dump_buffer(live.backend().buffer());
-        let mut last = 0;
-        for key in app.watch_ids() {
-            let needle = app
-                .live_executions
-                .get(&key)
-                .map(|execution| execution.stage_run_id.as_str())
-                .unwrap_or(&key);
-            let offset = visible[last..]
-                .find(needle)
-                .unwrap_or_else(|| panic!("missing or out-of-order {needle}:\n{visible}"));
-            last += offset + needle.len();
-        }
-        assert!(visible.contains("build [agent]"));
-        assert!(visible.contains("test [exec]"));
-        assert!(visible.contains("1 running · 2 total"));
-        assert!(visible.contains(motif::glyph::DONE), "{visible}");
-
-        app.watch_selection = Some("inv-b".into());
-        let mut live = new_live(160, 6);
-        live.show_runs();
-        compose(&mut live, &app, None).unwrap();
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("▶   ↳ build [agent] full-invocation-shared-prefix-0002"),
-            "{visible}"
-        );
-
-        app.live_executions.remove("inv-b");
-        app.ensure_watch_selection();
-        compose(&mut live, &app, None).unwrap();
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(!visible.contains("full-invocation-shared-prefix-0002"));
-    }
-
-    #[test]
     fn watch_table_cumulative_metrics_align_wide_narrow_and_restored() {
         use unicode_width::UnicodeWidthStr;
 
         let mut app = App::new();
         app.chat_run_id = None;
         let stage = "構築🦀e\u{301}長いステージ".repeat(3);
-        for (id, prompt, cached, output, reasoning, turns, cost) in [
-            ("g1", 1_000, 260, 36, 5, 4, 0.25),
-            ("g2", 90_000, 90_000, 7, 123, 12, 12.5),
+        for (id, started_at, prompt, cached, output, reasoning, turns, cost) in [
+            ("g1", "2025-01-01T12:13:26Z", 1_000, 260, 36, 5, 4, 0.25),
+            (
+                "g2",
+                "2025-01-01T12:02:55Z",
+                90_000,
+                90_000,
+                7,
+                123,
+                12,
+                12.5,
+            ),
         ] {
             let mut run = ActiveRun::new("running");
+            run.started_at = started_at.into();
             run.stage = stage.clone();
             run.definition = "definition".into();
             run.prompt_tokens = Some(prompt);
@@ -4364,6 +4405,7 @@ mod tests {
         }
         app.watch_selection = Some("g1".into());
         let mut ctx = render_context(&app, "0");
+        ctx.now = "2025-01-01T12:15:00Z".parse().unwrap();
         ctx.watch_ids = ["g1", "g2"].map(String::from).to_vec();
         ctx.watch_selection = Some("g1");
         let view = RunsView::new();
@@ -4372,8 +4414,15 @@ mod tests {
             ["0", "7", "123", "100%", "90k", "12", "$12.5000"],
         ];
         let mut wide = None;
-        // At 40 cells exactly the first four metrics fit beside identity minima.
-        for (width, metric_count) in [(240, 7), (40, 4), (240, 7), (4, 0)] {
+        // Duration survives after usage is dropped, but yields to identity minima.
+        for (width, metric_count, show_duration) in [
+            (240, 7, true),
+            (42, 3, true),
+            (28, 0, true),
+            (27, 0, false),
+            (240, 7, true),
+            (4, 0, false),
+        ] {
             let area = Rect::new(0, 0, width, 20);
             let mut buf = Buffer::empty(area);
             view.render_table(area, &mut buf, &ctx);
@@ -4388,11 +4437,7 @@ mod tests {
                 }
                 text.trim_end().to_owned()
             };
-            let header = if metric_count == 0 {
-                String::new()
-            } else {
-                row(1)
-            };
+            let header = if width == 4 { String::new() } else { row(1) };
             let first = (0..area.height)
                 .find(|&y| row(y).contains("g1"))
                 .expect("first run remains visible");
@@ -4416,20 +4461,33 @@ mod tests {
             assert!(rows[0].starts_with("▶ "), "{rows:?}");
             assert!(rows[0].contains("g1"), "{rows:?}");
             assert!(rows[1].contains("g2"), "{rows:?}");
-            assert_eq!(view.viewport.borrow().heights, [1, 1]);
             assert_eq!(row(first + 2), "");
             for text in [&header, &rows[0], &rows[1]] {
                 assert!(UnicodeWidthStr::width(text.as_str()) <= width as usize);
             }
             assert_eq!(
                 header.split_whitespace().skip(3).collect::<Vec<_>>(),
-                &USAGE_HEADERS[..metric_count],
+                std::iter::once("◷")
+                    .take(usize::from(show_duration))
+                    .chain(USAGE_HEADERS[..metric_count].iter().copied())
+                    .collect::<Vec<_>>(),
                 "{header}"
             );
-            for (text, values) in rows.iter().zip(expected) {
-                if metric_count == 0 {
+            for ((text, values), duration) in rows.iter().zip(expected).zip(["1m34s", "12m05s"]) {
+                if width == 4 {
                     assert_eq!(text, if text == &rows[0] { "▶ g1" } else { "  g2" });
                     continue;
+                }
+                if show_duration {
+                    let duration_value = text.split_whitespace().rev().nth(metric_count).unwrap();
+                    assert_eq!(duration_value, duration, "{text}");
+                    let header_end = header.find('◷').unwrap() + '◷'.len_utf8();
+                    let duration_end = text.rfind(duration).unwrap() + duration.len();
+                    assert_eq!(
+                        UnicodeWidthStr::width(&header[..header_end]),
+                        UnicodeWidthStr::width(&text[..duration_end]),
+                        "width={width}, duration: {text}"
+                    );
                 }
                 assert_eq!(
                     text.split_whitespace()
@@ -5104,12 +5162,6 @@ mod tests {
             push_invocation_stream(&mut view, "b", "stream_chunk", "B");
             push_invocation_stream(&mut view, "a", "stream_chunk", " continued");
             view.watch_pending = true;
-            view.watch_execution = Some(LiveExecution {
-                run_id: "run".into(),
-                stage: "agent".into(),
-                stage_type: "agent".into(),
-                stage_run_id: "a".into(),
-            });
             let lines = view.stream_pane.stream_lines.clone();
             let tail_kind = view.stream_pane.stream_tail_kind;
             let tail_open = view.stream_pane.stream_tail_open;
@@ -5117,7 +5169,6 @@ mod tests {
             let invocation = view.stream_pane.stream_invocation.clone();
             let siblings = view.stream_pane.invocation_agent_text.clone();
             let pending = view.watch_pending;
-            let execution = view.watch_execution.clone();
             assert!(!siblings.is_empty());
             assert!(gremlins::log_record::LogRecord::from_value(&record).is_err());
             assert!(matches!(StreamFrame::classify(&record), StreamFrame::Other));
@@ -5144,7 +5195,6 @@ mod tests {
                 "{record}: siblings"
             );
             assert_eq!(view.watch_pending, pending, "{record}: pending");
-            assert_eq!(view.watch_execution, execution, "{record}: execution");
         }
     }
 

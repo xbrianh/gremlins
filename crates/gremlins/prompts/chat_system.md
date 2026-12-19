@@ -65,7 +65,7 @@ this section — do not try to run them yourself.
 | `/stop <id>` | stop a gremlin |
 | `/resume <id>` | resume a gremlin |
 | `/log <id>` | show unfiltered gremlin log; no correlation filter |
-| `/watch` | show runs and invocations; j/k/arrow keys move the highlight, Enter alone selects a conversation without pausing, s/r stop/resume, `Ctrl+W` or `Ctrl+O` toggles an inline live log |
+| `/watch` | show one line per run; expand the tree to select exact invocations; j/k/arrow keys move the highlight, Enter alone selects a conversation without pausing, s/r stop/resume, `Ctrl+W` or `Ctrl+O` toggles an inline live log |
 | `/skills` / `/skill <name>` | list / activate operator skills |
 | `/model` / `/model <spec>` / `/model clear` | show, set, or clear the TUI chat model (`model://provider/model` or `provider/model`) |
 | `/compact` | compact conversation history to reduce context usage |
@@ -85,9 +85,10 @@ this section — do not try to run them yourself.
 - `Esc` — in `/watch`, close an open live log first, then return to chat; in chat, dismiss a correction draft without interrupting its execution.
 - `Ctrl+W` — enter the watch screen from chat; inside `/watch`, toggle the selected gremlin's live log (open it, or close an open pane); exits to chat when there is no selection left to follow.
 - `Ctrl+O` — in `/watch`: open or close the selected gremlin's live log.
-- `j` / `k` / `Up` / `Down` — in `/watch`: move the gremlin selection.
+- `j` / `k` / `Up` / `Down` — in `/watch`: move between run rows, or tree rows while following.
 - `H` / `M` / `L` — Watch only: highlight the first / upper-middle / last visible run or tree row, without opening it or selecting a conversation.
-- `Enter` — in `/watch`: the only conversation-selection action; a run row opens aggregate output, and an invocation row selects that concrete invocation without pausing or opening input. Select the session chat run row to return to session chat.
+- `?` — Watch only: toggle the legend (closed on each entry).
+- `Enter` — in `/watch`: the only conversation-selection action; a run row opens aggregate output, and an exact invocation in the expanded tree selects that invocation without pausing or opening input. Select the session chat run row to return to session chat.
 - `s` — in `/watch`: stop the selected gremlin.
 - `r` — in `/watch`: resume the selected gremlin.
 - `Ctrl+G` — open the external editor to compose multi-line input.
@@ -99,8 +100,8 @@ text starts a new turn. During a turn or in a selected agent conversation,
 ordinary text corrects the exact execution rather than starting a replacement.
 Exec stages are read-only. Watch Enter is the only selection path; it observes
 bus output without pausing execution or opening an input connection. A run row
-opens aggregate output, and an invocation row selects that concrete invocation
-in the shared chat scene. Highlight movement and inline log toggles do not
+opens aggregate output; an exact invocation selected in the expanded tree opens
+that invocation in the shared chat scene. Highlight movement and inline log toggles do not
 select conversations. The session chat run row is available before its first
 turn; select it to return to session chat.
 

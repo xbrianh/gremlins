@@ -43,6 +43,12 @@ pub(super) enum ResultEvent {
         /// independent of any output-tail limit.
         history: WatchHistory,
     },
+    WatchBoundaries {
+        subscription: u64,
+        id: String,
+        generation: u64,
+        result: Result<super::stage_tree::TreeStatuses, String>,
+    },
     WatchUsage {
         subscription: u64,
         id: String,
@@ -110,8 +116,50 @@ pub(crate) struct WatchHistory {
     pub statuses: super::stage_tree::TreeStatuses,
 }
 
+#[derive(Clone, Copy)]
+enum ScanScope {
+    History,
+    Reconnect,
+}
+
+/// Stream lifecycle candidates, batching all observed executions once.
+fn scan_watch_records(
+    gremlin: &Gremlin,
+    tree: &mut super::stage_tree::StageTree,
+    scope: ScanScope,
+) -> Result<(), String> {
+    let blob = gremlin.open_log().map_err(|error| error.to_string())?;
+    let run = gremlin.id.to_string();
+    let mut result = Ok(());
+    tree.batch_executions(|tree| {
+        result = crate::daemon_client::LineFollower::scan(blob, |line| {
+            if !(line.contains("stage_boundary")
+                || (matches!(scope, ScanScope::History)
+                    && (line.contains("\"run_") || line.contains("k:"))))
+            {
+                return;
+            }
+            let Ok(record) = gremlins::log_record::LogRecord::decode(&line) else {
+                return;
+            };
+            if matches!(scope, ScanScope::Reconnect)
+                && (!matches!(
+                    &record.event,
+                    gremlins::events::EventKind::StageBoundary { .. }
+                ) || record.corr_id.run() != Some(run.as_str()))
+            {
+                return;
+            }
+            tree.observe_record(&record);
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    });
+    result
+}
+
 /// Replay lifecycle records from the whole persisted log by streaming,
-/// retaining only per-row statuses.
+/// retaining per-row lifecycle state, including execution timestamps and task/model metadata.
 fn watch_history(
     gremlin: &Gremlin,
     definition: &gremlins::definition::StaticDefinition,
@@ -120,25 +168,37 @@ fn watch_history(
     let mut tree = super::stage_tree::StageTree::new(gremlin.id.to_string());
     tree.load(definition);
     tree.set_tries(tries.as_ref());
-    tree.batch_executions(|tree| {
-        if let Ok(blob) = gremlin.open_log() {
-            let _ = crate::daemon_client::LineFollower::scan(blob, |line| {
-                if !(line.contains("stage_boundary")
-                    || line.contains("\"run_")
-                    || line.contains("k:"))
-                {
-                    return;
-                }
-                if let Ok(record) = gremlins::log_record::LogRecord::decode(&line) {
-                    tree.observe_record(&record);
-                }
-            });
-        }
-    });
+    let _ = scan_watch_records(gremlin, &mut tree, ScanScope::History);
     WatchHistory {
         tries,
         statuses: tree.statuses(),
     }
+}
+
+/// Reconnect scans only the followed run's stage boundaries, never chat or Task history.
+pub(super) fn fetch_watch_boundaries(
+    sender: &mpsc::UnboundedSender<ResultEvent>,
+    subscription: u64,
+    id: String,
+    generation: u64,
+    mut tree: super::stage_tree::StageTree,
+) {
+    let sender = sender.clone();
+    tokio::task::spawn_blocking(move || {
+        let run = id.clone();
+        let result = store_read("watch boundaries", move || {
+            let gremlin = Gremlin::from(&run).map_err(|error| error.to_string())?;
+            scan_watch_records(&gremlin, &mut tree, ScanScope::Reconnect)?;
+            Ok(tree.boundary_history())
+        })
+        .and_then(|result| result);
+        let _ = sender.send(ResultEvent::WatchBoundaries {
+            subscription,
+            id,
+            generation,
+            result,
+        });
+    });
 }
 
 pub(super) fn fetch_watch_tries(
@@ -310,13 +370,9 @@ pub(super) fn reconcile_store_snapshot(
         app.on_run_removed(id);
     }
     for run in runs {
-        app.update_run_status(&run.view.id, &run.view.status);
-        if let Some(active) = app.active_runs.get_mut(&run.view.id) {
-            active.replace_usage(&run.view.usage);
-        } else {
-            app.upsert_run_from_listing(run);
-        }
+        app.refresh_run_from_listing(run);
     }
+    app.ensure_watch_selection();
     removed
 }
 
@@ -477,7 +533,11 @@ mod tests {
             level: LogLevel::Info,
             line: "task: begin".into(),
         };
-        let records = [
+        let noon = chrono::DateTime::parse_from_rfc3339("2026-01-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let timestamp = |seconds: i64| (noon.timestamp_millis() + seconds * 1000) as u64;
+        let mut records = [
             record(boundary(true), None, None, Some("model://openai/stage")),
             record(
                 begin(),
@@ -504,6 +564,9 @@ mod tests {
             ),
             record(boundary(false), None, None, None),
         ];
+        for (record, seconds) in records.iter_mut().zip([0, 1, 2, 3, 4, 94]) {
+            record.ts = timestamp(seconds);
+        }
         let lines: Vec<_> = records
             .iter()
             .map(|record| serde_json::to_string(record).unwrap())
@@ -524,16 +587,19 @@ mod tests {
 
         let gremlin = Gremlin::from(&id).unwrap();
         let history = watch_history(&gremlin, &definition);
-        assert!(history.statuses.statuses.contains(&(
+        assert!(history.statuses.flat_statuses().contains(&(
             RowKey::Execution {
                 path: "work".into(),
                 stage_run_id: "invocation".into(),
             },
             Status::Done,
         )));
-        let mut seeded = StageTree::new(id);
+        // A live close can arrive before the definition and history. History must
+        // fill the missing start without discarding the already observed end.
+        let mut seeded = StageTree::new(id.clone());
+        seeded.observe_record(records.last().unwrap());
         seeded.load(&definition);
-        seeded.seed(history.statuses);
+        seeded.seed(history.statuses.clone());
         let task_row = |task: &str| {
             seeded
                 .rows
@@ -560,13 +626,15 @@ mod tests {
         let app = super::super::app::App::new();
         let mut ctx = super::super::screen_app::render_context(&app, "0");
         ctx.watch_tree = Some(&seeded);
+        ctx.now = noon + chrono::Duration::seconds(123);
         // Leave room for full model labels, usage columns and the pinned header.
         let area = ratatui::layout::Rect::new(0, 0, 240, seeded.rows.len() as u16 + 1);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         super::super::stage_tree::view::render(area, &mut buffer, &ctx);
         let name_width = ("Run / stage".len() as u16..area.width)
             .find(|&x| buffer[(x, 0)].symbol() != " ")
-            .expect("usage header follows the name column");
+            .expect("duration header follows the name column")
+            - ("1m34s".len() as u16 - 1);
         for (key, expected) in [
             (RowKey::Stage("work".into()), "work (openai/stage)"),
             (
@@ -583,6 +651,156 @@ mod tests {
                 .trim_start_matches(super::super::motif::glyph::KIND_AGENT)
                 .trim_start();
             assert_eq!(name.trim_end(), expected, "{line}");
+        }
+
+        // Read the rendered duration cells, including the pinned header, rather
+        // than reproducing duration arithmetic from the storage representation.
+        let render = |tree: &StageTree, app: &App, seconds, width, height| {
+            let area = ratatui::layout::Rect::new(0, 0, width, height);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            let mut ctx = super::super::screen_app::render_context(app, "0");
+            ctx.watch_tree = Some(tree);
+            ctx.now = noon + chrono::Duration::seconds(seconds);
+            let keys = super::super::stage_tree::view::render_window(area, &mut buffer, &ctx, None);
+            let text = |y| -> String { (0..width).map(|x| buffer[(x, y)].symbol()).collect() };
+            let header = text(0);
+            let duration_end = (0..width)
+                .find(|&x| buffer[(x, 0)].symbol() == crate::presentation::DURATION_HEADER)
+                .expect("duration survives before usage columns");
+            let cells: HashMap<_, _> = keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    let prefix: String = (0..=duration_end)
+                        .map(|x| buffer[(x, i as u16 + 1)].symbol())
+                        .collect();
+                    (key, prefix.split_whitespace().last().unwrap().to_owned())
+                })
+                .collect();
+            (cells, header, duration_end)
+        };
+        let stage = RowKey::Stage("work".into());
+        let execution = |name: &str| RowKey::Execution {
+            path: "work".into(),
+            stage_run_id: name.into(),
+        };
+        let height = seeded.rows.len() as u16 + 3;
+        for now in [123, 124] {
+            let (cells, _, _) = render(&seeded, &app, now, 240, height);
+            assert_eq!(cells[&RowKey::Root], "-");
+            assert_eq!(cells[&stage], "1m34s");
+        }
+
+        let live_boundary = |name: &str, active, seconds| {
+            let mut frame = record(
+                EventKind::StageBoundary {
+                    stage: "work".into(),
+                    stage_run_id: name.into(),
+                    stage_type: "agent".into(),
+                    active,
+                },
+                None,
+                None,
+                None,
+            );
+            frame.corr_id = CorrId::new()
+                .with_run(id.as_str())
+                .with_stage("work")
+                .with_stage_run_id(name);
+            frame.ts = timestamp(seconds);
+            frame
+        };
+        let mut running = App::new();
+        running.on_run_started(id.clone(), String::new(), String::new());
+        running.show_runs();
+        running.watch_following = Some(id.clone());
+        seeded.observe_record(&live_boundary("b", true, 120));
+        for (now, span, expected) in [(123, "2m03s", "3s"), (124, "2m04s", "4s")] {
+            let (cells, _, _) = render(&seeded, &running, now, 240, height);
+            assert_eq!(cells[&stage], span);
+            assert_eq!(cells[&execution("invocation")], "1m34s");
+            assert_eq!(cells[&execution("b")], expected);
+        }
+        seeded.observe_record(&live_boundary("b", false, 125));
+        for now in [125, 600] {
+            let (cells, _, _) = render(&seeded, &running, now, 240, height);
+            assert_eq!(cells[&stage], "2m05s");
+            assert_eq!(cells[&execution("b")], "5s");
+            assert_eq!(cells[&execution("invocation")], "1m34s");
+        }
+
+        // An overlapping stale historical close must not stop a live start.
+        // No subsequent log frame is required for the duration to advance.
+        let exec_definition = StaticDefinition::from_expanded_bytes(
+            br#"{"default_model": "cmd/true", "stages": [{"name": "work", "type": "exec", "options": {"cmds": ["true"]}}]}"#,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut silent = StageTree::new(id.clone());
+        let mut exec_start = records[0].clone();
+        if let EventKind::StageBoundary { stage_type, .. } = &mut exec_start.event {
+            *stage_type = "exec".into();
+        }
+        silent.observe_record(&exec_start);
+        silent.seed(history.statuses.clone());
+        silent.load(&exec_definition);
+        for (now, expected) in [(123, "2m03s"), (124, "2m04s")] {
+            let (cells, _, _) = render(&silent, &running, now, 240, height);
+            assert_eq!(cells[&stage], expected);
+        }
+        running.on_run_stopped(id.clone());
+        for now in [125, 600] {
+            let (cells, _, _) = render(&silent, &running, now, 240, height);
+            assert_eq!(cells[&stage], "-");
+        }
+
+        // A long completed attempt sizes duration even when it is offscreen.
+        seeded.observe_record(&live_boundary("long", true, 200));
+        seeded.observe_record(&live_boundary("long", false, 200 + 123 * 86400));
+        seeded.cursor = RowKey::Root;
+        let (_, full_header, full_column) = render(&seeded, &app, 600, 240, 30);
+        let (top, top_header, top_column) = render(&seeded, &app, 600, 240, 3);
+        assert!(!top.contains_key(&execution("long")));
+        assert_eq!(top[&RowKey::Root], "-");
+        assert_eq!(full_header, top_header);
+        assert_eq!(full_column, top_column);
+        seeded.cursor = execution("long");
+        let (bottom, bottom_header, bottom_column) = render(&seeded, &app, 600, 240, 3);
+        assert_eq!(bottom[&execution("long")], "123d00h");
+        assert_eq!(top_header, bottom_header);
+        assert_eq!(top_column, bottom_column);
+        let (narrow, header, _) = render(&seeded, &app, 600, 20, 3);
+        assert_eq!(narrow[&execution("long")], "123d00h");
+        for usage in crate::presentation::USAGE_HEADERS {
+            assert!(!header.contains(usage), "{header}");
+        }
+
+        // Exercise the existing view toggle without a terminal or key loop.
+        use super::super::{screen::RunsView, widgets::LiveAreaWidget};
+        let mut view = RunsView::new();
+        let mut app = App::new();
+        let legend_area = ratatui::layout::Rect::new(0, 0, 240, 30);
+        for watch in [false, true] {
+            app.watch_following = watch.then(|| id.clone());
+            let mut ctx = super::super::screen_app::render_context(&app, "0");
+            ctx.watch_tree = Some(&seeded);
+            ctx.now = noon + chrono::Duration::seconds(600);
+            for open in [false, true, false] {
+                view.legend_open = open;
+                let mut buffer = ratatui::buffer::Buffer::empty(legend_area);
+                LiveAreaWidget::render(&mut view, legend_area, &mut buffer, &ctx);
+                let text: String = (0..legend_area.height)
+                    .flat_map(|y| (0..legend_area.width).map(move |x| (x, y)))
+                    .map(|position| buffer[position].symbol())
+                    .collect();
+                let label = if watch {
+                    "root: whole run; stage: span incl. gaps; attempt: elapsed"
+                } else {
+                    crate::presentation::DURATION_LABEL
+                };
+                assert_eq!(text.contains(label), open, "watch={watch}, open={open}");
+            }
         }
     }
 
@@ -612,7 +830,24 @@ mod tests {
             .unwrap()
             .iter()
             .map(|entry| {
-                let mut view = gremlin.status_view();
+                let mut view = if let Some(ended_at) = entry["ended_at"].as_str() {
+                    // Read the private recorded fields through the persisted-state API.
+                    let sandbox = Sandbox::new();
+                    sandbox.run("fixture-ended", "done", "2026-01-01", RunUsage::default());
+                    let initial = serde_json::json!({
+                        "status": entry["status"],
+                        "started_at": entry["started_at"],
+                        "ended_at": ended_at,
+                    });
+                    let state =
+                        gremlins::executor::state::StateData::open("fixture-ended").unwrap();
+                    state.patch(&[], initial.as_object().unwrap());
+                    gremlins::executor::gremlin::GremlinView::from("fixture-ended")
+                        .unwrap()
+                        .status_view()
+                } else {
+                    gremlin.status_view()
+                };
                 let text = |key: &str| entry[key].as_str().unwrap_or("").to_owned();
                 view.id = text("id");
                 view.status = text("status");
@@ -636,6 +871,108 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn reconciled_duration_ticks_in_overview_and_tree_then_freezes_at_recorded_end() {
+        use super::super::{
+            screen::RunsView, screen_app::render_context, stage_tree::StageTree,
+            widgets::LiveAreaWidget,
+        };
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let mut app = App::new();
+        let running = listing_fixture(&serde_json::json!({"gremlins": [{
+            "id": "clock-run", "status": "running", "revision": 7,
+            "started_at": "2026-01-01T12:00:00Z", "prompt_tokens": 12000
+        }]}));
+        reconcile_store_snapshot(&mut app, 0, 0, &running);
+        assert!(!app.watch_clock_running());
+        app.show_runs();
+        assert!(app.watch_clock_running());
+        app.watch_following = Some("clock-run".into());
+        assert!(app.watch_clock_running());
+        app.watch_following = Some("missing".into());
+        assert!(!app.watch_clock_running());
+        app.watch_following = None;
+        let tree = StageTree::new("clock-run".into());
+        let mut overview = RunsView::new();
+        let area = Rect::new(0, 0, 240, 8);
+        let mut assert_duration = |app: &App, now: &str, expected: &str| {
+            let mut ctx = render_context(app, "1");
+            ctx.now = chrono::DateTime::parse_from_rfc3339(now)
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+            let mut buffer = Buffer::empty(area);
+            LiveAreaWidget::render(&mut overview, area, &mut buffer, &ctx);
+            let row_text = |buffer: &Buffer, y| -> String {
+                (0..area.width).map(|x| buffer[(x, y)].symbol()).collect()
+            };
+            let overview_row = (0..area.height)
+                .map(|y| row_text(&buffer, y))
+                .find(|row| row.contains("clock-run"))
+                .expect("overview run row");
+            assert!(
+                overview_row.split_whitespace().any(|cell| cell == expected),
+                "overview at {now}: {overview_row}"
+            );
+
+            ctx.watch_tree = Some(&tree);
+            let mut buffer = Buffer::empty(area);
+            super::super::stage_tree::view::render(area, &mut buffer, &ctx);
+            let root = row_text(&buffer, 1);
+            assert!(root.contains("clock-run"), "{root}");
+            assert!(
+                root.split_whitespace().any(|cell| cell == expected),
+                "tree root at {now}: {root}"
+            );
+        };
+        assert_duration(&app, "2026-01-01T12:01:34Z", "1m34s");
+        assert_duration(&app, "2026-01-01T12:01:35Z", "1m35s");
+
+        // Lifecycle metadata must refresh even when usage has not advanced.
+        let done = listing_fixture(&serde_json::json!({"gremlins": [{
+            "id": "clock-run", "status": "done", "revision": 7,
+            "started_at": "2026-01-01T12:00:00Z",
+            "ended_at": "2026-01-01T12:01:36Z", "prompt_tokens": 12000
+        }]}));
+        reconcile_store_snapshot(&mut app, 1, 1, &done);
+        assert_eq!(app.active_runs["clock-run"].status, "done");
+        assert_eq!(app.active_runs["clock-run"].usage_revision, Some(7));
+        assert_duration(&app, "2026-01-01T12:05:00Z", "1m36s");
+
+        for (status, terminal) in [
+            ("done", App::on_run_completed as fn(&mut App, String)),
+            ("failed", App::on_run_failed),
+            ("stopped", App::on_run_stopped),
+        ] {
+            let mut terminal_listing = done.clone();
+            terminal_listing[0].view.status = status.into();
+            for listing_first in [false, true] {
+                reconcile_store_snapshot(&mut app, 2, 2, &running);
+                if listing_first {
+                    reconcile_store_snapshot(&mut app, 3, 3, &terminal_listing);
+                }
+                terminal(&mut app, "clock-run".into());
+                assert!(!app.watch_clock_running());
+                app.watch_following = Some("clock-run".into());
+                app.on_run_started("other".into(), String::new(), String::new());
+                assert!(!app.watch_clock_running());
+                app.watch_following = Some("missing".into());
+                assert!(!app.watch_clock_running());
+                app.on_run_removed("other");
+                app.watch_following = None;
+                assert_duration(
+                    &app,
+                    "2026-01-01T12:05:00Z",
+                    if listing_first { "1m36s" } else { "-" },
+                );
+                if !listing_first {
+                    reconcile_store_snapshot(&mut app, 3, 3, &terminal_listing);
+                }
+                assert_duration(&app, "2026-01-01T12:06:00Z", "1m36s");
+            }
+        }
     }
 
     #[test]

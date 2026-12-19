@@ -266,22 +266,6 @@ fn parent_id(task: &str) -> Option<&str> {
         .map(|(parent, _)| parent)
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct TreeStatuses {
-    pub statuses: Vec<(RowKey, Status)>,
-    pub(super) tasks: Vec<Task>,
-    pub(super) models: super::models::StageModels,
-}
-impl From<Vec<(RowKey, Status)>> for TreeStatuses {
-    fn from(statuses: Vec<(RowKey, Status)>) -> Self {
-        Self {
-            statuses,
-            tasks: Vec::new(),
-            models: Default::default(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Task, TaskOutcome, Tasks, MAX_PENDING_KEY_BYTES, MAX_PENDING_STATUSES};
