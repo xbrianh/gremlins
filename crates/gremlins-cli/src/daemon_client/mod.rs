@@ -152,7 +152,9 @@ pub(crate) enum SessionRequest {
         uri: Option<String>,
         json_path: Option<String>,
     },
-    Config,
+    Config {
+        project_root: String,
+    },
     Launch {
         project_root: String,
         definition: String,
@@ -540,7 +542,9 @@ impl DaemonSession {
                 }
                 (true, request)
             }
-            SessionRequest::Config => (true, json!({"op":"config"})),
+            SessionRequest::Config { project_root } => {
+                (true, json!({"op":"config","project_root":project_root}))
+            }
             SessionRequest::Launch {
                 definition,
                 args,

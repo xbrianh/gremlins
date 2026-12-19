@@ -455,6 +455,8 @@ current scripts.
 Commit `settings.yaml` beside your gremlin definitions in the project's overlay
 (normally `.gremlins/settings.yaml`). It configures models and limits for that
 project's runs and chat, layered over `~/.config/gremlins/settings.yaml`.
+Use `/config` in the TUI to show the settings in effect for the current project
+and the files they were read from.
 
 The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
 `default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,

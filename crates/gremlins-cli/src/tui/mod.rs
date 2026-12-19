@@ -136,7 +136,11 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
             uri: payload["artifact"].as_str().map(str::to_owned),
             json_path: payload["json_path"].as_str().map(str::to_owned),
         }),
-        "config" => Ok(SessionRequest::Config),
+        "config" => Ok(SessionRequest::Config {
+            project_root: gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
+        }),
         "stop" => Ok(SessionRequest::Stop { id: id()? }),
         "resume" => Ok(SessionRequest::Resume { id: id()? }),
         "compact" => Ok(SessionRequest::Compact),
@@ -2845,6 +2849,10 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     }
 
     match op {
+        "config" => match resp.get("text").and_then(|v| v.as_str()) {
+            Some(text) => text.lines().map(String::from).collect(),
+            None => vec!["error: invalid config response: missing text".to_string()],
+        },
         "stop" => {
             let id = resp.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -3725,7 +3733,7 @@ mod tests {
         );
         assert!(matches!(
             typed_socket_operation("config", &json!({})),
-            Ok(SessionRequest::Config)
+            Ok(SessionRequest::Config { project_root }) if project_root == gremlins::config::project_root().to_string_lossy()
         ));
         assert!(matches!(
             typed_socket_operation("launch", &json!({"definition":"demo", "args":[]})),
@@ -3862,6 +3870,15 @@ mod tests {
         let resp = serde_json::json!({ "id": "gr-1", "content": "line one\nline two\n" });
         let lines = format_socket_response("artifact", &resp);
         assert_eq!(lines, vec!["line one", "line two", ""]);
+    }
+
+    #[test]
+    fn format_config_response_splits_text_lines() {
+        let resp = serde_json::json!({"text": "project: /repo\n  model: cmd/echo\n"});
+        assert_eq!(
+            format_socket_response("config", &resp),
+            vec!["project: /repo", "  model: cmd/echo"]
+        );
     }
 
     #[test]

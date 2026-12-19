@@ -227,6 +227,10 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                 ]))
             }
         }
+        "config" => Some(CommandResult::SocketOp {
+            op: "config".to_string(),
+            payload: serde_json::json!({"op": "config"}),
+        }),
         "model" => {
             if args.is_empty() {
                 return Some(CommandResult::SocketOp {
@@ -311,6 +315,7 @@ fn help_text() -> Vec<String> {
             .to_string(),
         "  /model           — show, set (/model <spec>), or clear (/model clear) the TUI chat model"
             .to_string(),
+        "  /config          — show this project's effective settings and the files read".to_string(),
         "  /skills          — list available operator skills".to_string(),
         "  /skill <name>    — activate a skill for the chat session".to_string(),
         "  /compact         — compact conversation history to reduce context usage".to_string(),
@@ -396,6 +401,16 @@ mod tests {
     }
 
     #[test]
+    fn config_dispatches_and_ignores_arguments() {
+        for input in ["/config", "/config ignored --args"] {
+            assert!(matches!(
+                dispatch(input),
+                Some(CommandResult::SocketOp { op, .. }) if op == "config"
+            ));
+        }
+    }
+
+    #[test]
     fn ls_builds_local_store_query() {
         assert!(matches!(
             dispatch("/ls"),
@@ -440,6 +455,7 @@ mod tests {
             "/log",
             "/watch",
             "/model",
+            "/config",
             "/skills",
             "/skill",
             "/compact",

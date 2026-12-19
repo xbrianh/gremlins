@@ -31,18 +31,34 @@ pub struct PathOverrides {
 }
 
 /// The `paths` section of settings.yaml.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathsSection {
-    #[serde(rename = "state-root", default)]
+    #[serde(
+        rename = "state-root",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     state_root: Option<StrictString>,
-    #[serde(rename = "work-root", default)]
+    #[serde(rename = "work-root", default, skip_serializing_if = "Option::is_none")]
     work_root: Option<StrictString>,
-    #[serde(rename = "config-root", default)]
+    #[serde(
+        rename = "config-root",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     config_root: Option<StrictString>,
-    #[serde(rename = "project-root", default)]
+    #[serde(
+        rename = "project-root",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     project_root: Option<StrictString>,
-    #[serde(rename = "overlay-dir", default)]
+    #[serde(
+        rename = "overlay-dir",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     overlay_dir: Option<StrictString>,
 }
 
@@ -207,7 +223,7 @@ impl Serialize for StrictString {
 }
 
 /// The `compaction` section of settings.yaml.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompactionSection {
     /// Headless (pipeline) soft trigger in tokens.
@@ -226,13 +242,14 @@ struct ConfigFile {
 // user settings so diagnostics keep their field context and YAML locations.
 macro_rules! settings_schemas {
     (
+        config: $config:ident;
         project {
-            $( $(#[$model_attr:meta])* $model:ident: $model_type:ty, )*
+            $( $(#[$model_attr:meta])* $model:ident: $model_type:ty => $model_output:ident $(($model_projection:expr))?, )*
             ;
-            $( $(#[$limit_attr:meta])* $limit:ident: $limit_type:ty, )*
+            $( $(#[$limit_attr:meta])* $limit:ident: $limit_type:ty => effective($limit_projection:expr), )*
         }
         daemon {
-            $( $(#[$daemon_attr:meta])* $daemon:ident: $daemon_type:ty, )*
+            $( $(#[$daemon_attr:meta])* $daemon:ident: $daemon_type:ty => $daemon_output:ident $(($daemon_projection:expr))?, )*
         }
     ) => {
         #[derive(Debug, Clone, Default, Deserialize)]
@@ -248,12 +265,23 @@ macro_rules! settings_schemas {
             $( $(#[$daemon_attr])* $daemon: $daemon_type, )*
         }
 
-        #[derive(Deserialize)]
+        #[derive(Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct UserConfigFile {
-            $( $(#[$model_attr])* $model: $model_type, )*
-            $( $(#[$daemon_attr])* $daemon: $daemon_type, )*
-            $( $(#[$limit_attr])* $limit: $limit_type, )*
+            $( $(#[$model_attr])* #[serde(skip_serializing_if = "Option::is_none")] $model: $model_type, )*
+            $( $(#[$daemon_attr])* #[serde(skip_serializing_if = "Option::is_none")] $daemon: $daemon_type, )*
+            $( $(#[$limit_attr])* #[serde(skip_serializing_if = "Option::is_none")] $limit: $limit_type, )*
+        }
+
+        impl ConfigFile {
+            /// Render effective settings while preserving raw model references and paths.
+            fn settings_yaml(self, $config: &Config) -> Result<String, serde_yaml::Error> {
+                serde_yaml::to_string(&UserConfigFile {
+                    $( $model: settings_schemas!(@output self.project.$model, $model_output $(($model_projection))?), )*
+                    $( $daemon: settings_schemas!(@output self.daemon.$daemon, $daemon_output $(($daemon_projection))?), )*
+                    $( $limit: $limit_projection, )*
+                })
+            }
         }
 
         impl<'de> Deserialize<'de> for ConfigFile {
@@ -271,34 +299,49 @@ macro_rules! settings_schemas {
             }
         }
     };
+    (@output $raw:expr, raw) => { $raw };
+    (@output $raw:expr, effective($projection:expr)) => { $projection };
 }
 
 settings_schemas! {
+    config: config;
     project {
         #[serde(rename = "default-model")]
-        default_model: Option<StrictString>,
+        default_model: Option<StrictString> => effective(config.default_model.clone().map(StrictString)),
         #[serde(rename = "tui-model")]
-        tui_model: Option<StrictString>,
+        tui_model: Option<StrictString> => effective(config.tui_model.clone().map(StrictString)),
         #[serde(rename = "default-model-by-stage")]
-        default_model_by_stage: Option<IndexMap<String, StrictString>>,
+        default_model_by_stage: Option<IndexMap<String, StrictString>> => raw,
         #[serde(rename = "default-task-models")]
-        default_task_models: Option<IndexMap<String, StrictString>>,
+        default_task_models: Option<IndexMap<String, StrictString>> => raw,
         #[serde(rename = "model-profiles")]
-        model_profiles: Option<IndexMap<String, ProfileFile>>,
+        model_profiles: Option<IndexMap<String, ProfileFile>> => raw,
         #[serde(rename = "skill-overrides")]
-        skill_overrides: Option<IndexMap<String, SkillOverride>>,
+        skill_overrides: Option<IndexMap<String, SkillOverride>> => raw,
         ;
         #[serde(rename = "max-tool-output-bytes", default)]
-        max_tool_output_bytes: Option<u64>,
+        max_tool_output_bytes: Option<u64> => effective(Some(config.limits.max_tool_output_bytes)),
         #[serde(default)]
-        compaction: Option<CompactionSection>,
+        compaction: Option<CompactionSection> => effective(Some(CompactionSection {
+            threshold_tokens: Some(config.limits.compaction_threshold_tokens),
+        })),
         #[serde(rename = "max-prompt-bytes", default)]
-        max_prompt_bytes: Option<u64>,
-        backoff: Option<BackoffSection>,
-        landscape: Option<LandscapeSection>,
+        max_prompt_bytes: Option<u64> => effective(Some(config.limits.max_prompt_bytes)),
+        backoff: Option<BackoffSection> => effective(Some(BackoffSection {
+            turn_retry: Some(config.limits.turn_retry_backoff.clone()),
+            timeout_retry: Some(config.limits.timeout_retry_backoff.clone()),
+        })),
+        landscape: Option<LandscapeSection> => effective(config.limits.max_landscape_tool_tokens.map(|max_tool_tokens| LandscapeSection {
+            max_tool_tokens: Some(max_tool_tokens),
+            _max_tokens: None,
+            _signals: None,
+            _tool_ledger_pruning: None,
+            _stage_profiles: None,
+            _diff_stat: None,
+        })),
     }
     daemon {
-        paths: Option<PathsSection>,
+        paths: Option<PathsSection> => raw,
     }
 }
 
@@ -354,7 +397,7 @@ impl ProjectConfigFile {
 }
 
 /// The `backoff` section of settings.yaml.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackoffSection {
     #[serde(rename = "turn-retry", default)]
@@ -370,7 +413,7 @@ struct BackoffSection {
 /// ignored) here so an existing settings file degrades instead of failing the
 /// whole config parse — `deny_unknown_fields` still rejects genuinely
 /// misspelled keys.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LandscapeSection {
     /// Preferred key: `max-tool-tokens` under `landscape:`.
@@ -379,30 +422,39 @@ struct LandscapeSection {
 
     // ── deprecated, tolerated, ignored ─────────────────────────────────
     /// Formerly capped the system-prompt landscape block.
-    #[serde(rename = "max-tokens", default)]
+    #[serde(rename = "max-tokens", default, skip_serializing)]
     _max_tokens: Option<u64>,
     /// Formerly enabled heuristic landscape signal sections.
-    #[serde(rename = "signals", default)]
+    #[serde(rename = "signals", default, skip_serializing)]
     _signals: Option<bool>,
     /// Formerly pruned signal sections against the tool ledger.
-    #[serde(rename = "tool-ledger-pruning", default)]
+    #[serde(rename = "tool-ledger-pruning", default, skip_serializing)]
     _tool_ledger_pruning: Option<bool>,
     /// Formerly enabled stage-derived signal profiles.
-    #[serde(rename = "stage-profiles", default)]
+    #[serde(rename = "stage-profiles", default, skip_serializing)]
     _stage_profiles: Option<bool>,
     /// Formerly emitted a `git diff --numstat` summary section.
-    #[serde(rename = "diff-stat", default)]
+    #[serde(rename = "diff-stat", default, skip_serializing)]
     _diff_stat: Option<bool>,
 }
 
 /// A single `model-profiles` entry as it appears in `settings.yaml`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<StrictString>,
-    #[serde(rename = "task-models", default)]
+    #[serde(
+        rename = "task-models",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     task_models: Option<IndexMap<String, StrictString>>,
-    #[serde(rename = "model-by-stage", default)]
+    #[serde(
+        rename = "model-by-stage",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     model_by_stage: Option<IndexMap<String, StrictString>>,
 }
 
@@ -464,13 +516,31 @@ impl Config {
     /// Load user settings and then the selected overlay's `settings.yaml`.
     /// Project settings cannot redirect paths. Missing project settings are optional.
     pub fn load_for_overlay(overlay: &Path) -> Result<Self, ConfigError> {
+        Self::load_for_overlay_with_snapshot(overlay, |_| ()).map(|(config, ())| config)
+    }
+
+    /// Load once, keeping raw settings only for inspection.
+    pub(crate) fn inspect_for_overlay(
+        overlay: &Path,
+    ) -> Result<(Self, Result<String, serde_yaml::Error>), ConfigError> {
+        let (config, file) = Self::load_for_overlay_with_snapshot(overlay, ConfigFile::clone)?;
+        let yaml = file.settings_yaml(&config);
+        Ok((config, yaml))
+    }
+
+    fn load_for_overlay_with_snapshot<T>(
+        overlay: &Path,
+        snapshot: impl FnOnce(&ConfigFile) -> T,
+    ) -> Result<(Self, T), ConfigError> {
         let user_path = resolve_user_config_root(None).join("settings.yaml");
         let mut file = Self::load_user_file(&user_path)?;
         let user = Self::from_file(file.clone())?;
         let project_path = overlay.join("settings.yaml");
         let content = match std::fs::read_to_string(&project_path) {
             Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(user),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((user, snapshot(&file)));
+            }
             Err(error) => return Err(ConfigError::Io(error).at_path(&project_path)),
         };
         let value: serde_yaml::Value = serde_yaml::from_str(&content)
@@ -487,7 +557,9 @@ impl Config {
         let project: ProjectConfigFile = serde_yaml::from_value(value)
             .map_err(|error| ConfigError::Yaml(error).at_path(&project_path))?;
         file.project.merge_project(project);
-        Self::from_file(file).map_err(|error| error.at_path(&project_path))
+        let snapshot = snapshot(&file);
+        let config = Self::from_file(file).map_err(|error| error.at_path(&project_path))?;
+        Ok((config, snapshot))
     }
 
     fn from_file(file: ConfigFile) -> Result<Self, ConfigError> {

@@ -498,7 +498,13 @@ async fn bounded_events_preserve_request_results_across_a_full_queue() {
                 true,
                 json!({"op":"model", "model":"model", "project_root":"/project"}),
             ),
-            3 => (SessionRequest::Config, true, json!({"op":"config"})),
+            3 => (
+                SessionRequest::Config {
+                    project_root: "/project".into(),
+                },
+                true,
+                json!({"op":"config", "project_root":"/project"}),
+            ),
             4 => (
                 SessionRequest::ClearModel {
                     project_root: "/project".into(),

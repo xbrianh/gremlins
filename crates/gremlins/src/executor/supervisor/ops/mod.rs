@@ -5,6 +5,7 @@ pub(crate) mod control;
 pub(crate) mod log_level;
 pub(crate) mod model;
 pub(crate) mod query;
+mod settings;
 
 #[cfg(test)]
 pub(crate) use control::parallel_runtime_keys;
@@ -107,6 +108,8 @@ pub(crate) async fn handle_create_session(
 pub(crate) use query::{handle_artifact, handle_snapshot, handle_status};
 
 pub(crate) use log_level::handle_log_level;
+
+pub(crate) use settings::handle_config;
 
 // Model ops
 pub(crate) use model::{handle_chat_model, handle_compact, handle_model};
