@@ -309,12 +309,10 @@ impl Gremlin {
 
     fn clean_command_env(&self) -> HashMap<String, String> {
         // Build env with system vars.
-        let state_dir = self.state.state_dir();
         let system = system_env(
             self.id.as_str(),
             &self.project_root,
             self.workdir.as_ref().map(|w| w.path()),
-            &state_dir,
         );
         let mut env: HashMap<String, String> = if self.env.is_empty() {
             self.runtime_config.base_process_env.clone()

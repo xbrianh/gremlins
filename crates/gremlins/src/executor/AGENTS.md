@@ -201,9 +201,11 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
 - **Done markers are resume-stable.** `parallel.rs` strips the per-stage
   attempt suffix from `loop_iter` before computing the group scope, so
   completed children are recognized after resume.
-- **Environment rules.** `resolve_env` seeds the five `GREMLIN*` system
-  variables before sourcing `bootstrap.env`, then re-asserts them on top —
-  bootstrap can shape the environment but cannot redirect harness paths.
+- **Environment rules.** `resolve_env` seeds the `GREMLIN*` system variables
+  for the run ID, project root and workdir before sourcing `bootstrap.env`,
+  then re-asserts them on top — bootstrap can shape the environment but cannot
+  redirect harness paths. Definition authors should use declared artifact
+  bindings for file exchange and the worktree for disposable installs.
 - **Bootstrap/exec failures must not crash the daemon.** They surface as
   `RunError::BootstrapFailed` / `RunError::StageFailed`, recorded via
   `record_stage_error`, and the run finishes with a terminal state.

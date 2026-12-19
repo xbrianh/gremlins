@@ -1545,7 +1545,6 @@ async fn land(id: &str) -> Result<(), String> {
     let gremlin = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
     let view = gremlin.status_view();
-    let state_dir = &view.state_dir;
 
     let default_model = config::global_config()
         .ok()
@@ -1594,7 +1593,7 @@ async fn land(id: &str) -> Result<(), String> {
         std::env::current_dir().map_err(|e| format!("failed to get current directory: {e}"))?;
 
     let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.extend(system_env(id, project_root, worktree, state_dir));
+    env.extend(system_env(id, project_root, worktree));
     for (k, v) in &prepared.substitution_env {
         env.insert(k.clone(), v.clone());
     }
