@@ -487,9 +487,9 @@ file; invalid project settings prevent launch or resume, and fail the current
 chat turn without preventing a later turn from rereading the corrected file.
 
 Definition settings and `--model` keep their existing precedence over these
-settings. The model choice saved by `/model` in `tui.json` overrides both
-files' `tui-model` across projects. Chat still disables automatic compaction
-unless `GREMLINS_COMPACTION_THRESHOLD_TOKENS` is set.
+settings. `/model` saves a choice per project in `tui.json` in the user config
+directory. That choice overrides both files' `tui-model` for that project.
+Chat still disables automatic compaction unless `GREMLINS_COMPACTION_THRESHOLD_TOKENS` is set.
 
 Inspection and control commands (`ls`, `info`, `log`, `stop`, `clean`, `land`,
 and `/watch`) and opening the TUI do not read the project file, so broken

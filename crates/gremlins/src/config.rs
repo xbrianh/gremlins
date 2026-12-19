@@ -899,34 +899,57 @@ fn tui_model_override_path() -> PathBuf {
     resolve_user_config_root(None).join("tui.json")
 }
 
-/// One `tui.json` override file. This file is written by the supervisor's
-/// `/model` op and is never hand-managed by the operator. The model may be a
-/// concrete provider/model spec or a `profile/<name>` reference.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+/// Per-project choices in `tui.json`, written by the supervisor's `/model` op.
+/// Each model may be a concrete spec or a `profile/<name>` reference.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TuiModelOverrideFile {
-    model: String,
+    projects: HashMap<String, String>,
+}
+
+fn tui_model_project_key(project_root: &Path) -> String {
+    project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 static TUI_MODEL_OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Read the gremlins-managed TUI model override, if one exists.
+/// Read the project's gremlins-managed TUI model choice, if one exists.
 ///
 /// A missing, unparsable, or non-UTF-8 `tui.json` is treated as "no
 /// override" (logged, never fatal to chat). A present-but-unreadable file is
 /// surfaced as an error so callers do not silently fall through to a
 /// different model.
-pub(crate) fn load_tui_model_override() -> Result<Option<String>, String> {
+pub(crate) fn load_tui_model_override(project_root: &Path) -> Result<Option<String>, String> {
+    let mut file = read_tui_model_overrides()?;
+    match file.projects.remove(&tui_model_project_key(project_root)) {
+        Some(model) if model.trim().is_empty() => {
+            log::warn!(
+                "tui model override in {} is empty; ignoring",
+                tui_model_override_path().display()
+            );
+            Ok(None)
+        }
+        model => Ok(model),
+    }
+}
+
+fn read_tui_model_overrides() -> Result<TuiModelOverrideFile, String> {
     let path = tui_model_override_path();
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TuiModelOverrideFile::default())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
             log::warn!(
                 "ignoring non-UTF-8 tui model override at {}: {e}",
                 path.display()
             );
-            return Ok(None);
+            return Ok(TuiModelOverrideFile::default());
         }
         Err(e) => {
             return Err(format!(
@@ -936,20 +959,13 @@ pub(crate) fn load_tui_model_override() -> Result<Option<String>, String> {
         }
     };
     match serde_json::from_str::<TuiModelOverrideFile>(&content) {
-        Ok(file) if file.model.trim().is_empty() => {
-            log::warn!(
-                "tui model override in {} is empty; ignoring",
-                path.display()
-            );
-            Ok(None)
-        }
-        Ok(file) => Ok(Some(file.model)),
+        Ok(file) => Ok(file),
         Err(e) => {
             log::warn!(
                 "ignoring unparsable tui model override at {}: {e}",
                 path.display()
             );
-            Ok(None)
+            Ok(TuiModelOverrideFile::default())
         }
     }
 }
@@ -958,10 +974,17 @@ pub(crate) fn load_tui_model_override() -> Result<Option<String>, String> {
 ///
 /// The daemon resolves and validates a spec before calling this, but preserves
 /// profile references so their task-model defaults remain available.
-pub(crate) fn write_tui_model_override(spec: &str) -> Result<(), String> {
+pub(crate) fn write_tui_model_override(project_root: &Path, spec: &str) -> Result<(), String> {
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut file = read_tui_model_overrides()?;
+    file.projects
+        .insert(tui_model_project_key(project_root), spec.to_string());
+    install_tui_model_overrides(&file)
+}
+
+fn install_tui_model_overrides(file: &TuiModelOverrideFile) -> Result<(), String> {
     let path = tui_model_override_path();
     let dir = path
         .parent()
@@ -969,10 +992,7 @@ pub(crate) fn write_tui_model_override(spec: &str) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create config dir {}: {e}", dir.display()))?;
 
-    let file = TuiModelOverrideFile {
-        model: spec.to_string(),
-    };
-    let data = serde_json::to_vec_pretty(&file)
+    let data = serde_json::to_vec_pretty(file)
         .map_err(|e| format!("failed to encode tui model override: {e}"))?;
     let tmp = dir.join("tui.json.tmp");
     std::fs::write(&tmp, data).map_err(|e| {
@@ -991,23 +1011,21 @@ pub(crate) fn write_tui_model_override(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the gremlins-managed TUI model override, if present.
-///
-/// A missing file is not an error; any other removal failure is returned so
-/// `/model clear` can report that the override may still be active.
-pub(crate) fn clear_tui_model_override() -> Result<(), String> {
+/// Atomically remove only this project's choice, if present.
+/// A project without an entry leaves the file untouched.
+pub(crate) fn clear_tui_model_override(project_root: &Path) -> Result<(), String> {
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = tui_model_override_path();
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "failed to clear tui model override {}: {e}",
-            path.display()
-        )),
+    let mut file = read_tui_model_overrides()?;
+    if file
+        .projects
+        .remove(&tui_model_project_key(project_root))
+        .is_none()
+    {
+        return Ok(());
     }
+    install_tui_model_overrides(&file)
 }
 
 /// Which settings layer produced the effective TUI chat model.
@@ -1044,8 +1062,11 @@ pub(crate) type TuiChatModel = (
 /// [`Config::default_model`]. Returns the layer, concrete model, effective
 /// task-model map, and profile name from the same selected spec. Profile task
 /// entries override global defaults at every layer.
-pub(crate) fn resolve_tui_chat_model(config: &Config) -> Result<Option<TuiChatModel>, String> {
-    let override_spec = load_tui_model_override()?;
+pub(crate) fn resolve_tui_chat_model(
+    config: &Config,
+    project_root: &Path,
+) -> Result<Option<TuiChatModel>, String> {
+    let override_spec = load_tui_model_override(project_root)?;
     let layers = [
         (TuiModelLayer::Override, override_spec),
         (
@@ -1784,7 +1805,7 @@ tui-model: "model://xai/grok-4?reasoning=low""#,
         let path = resolve_user_config_root(None).join("tui.json");
         fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
 
-        assert_eq!(load_tui_model_override().unwrap(), None);
+        assert_eq!(load_tui_model_override(_sandbox.path()).unwrap(), None);
     }
 
     #[test]
@@ -1800,23 +1821,29 @@ model-profiles:
         let cfg = Config::load().unwrap();
 
         // No override: tui-model beats default-model.
-        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
         assert_eq!(spec, "cmd/tui");
 
         // A written override wins over both settings layers.
-        write_tui_model_override("cmd/override").unwrap();
-        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        write_tui_model_override(_sandbox.path(), "cmd/override").unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::Override);
         assert_eq!(spec, "cmd/override");
 
         // Clearing the override restores the settings precedence.
-        clear_tui_model_override().unwrap();
-        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        clear_tui_model_override(_sandbox.path()).unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
@@ -1828,7 +1855,9 @@ model-profiles:
         let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
         let cfg = Config::load().unwrap();
 
-        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::DefaultModel);
@@ -1866,14 +1895,16 @@ default-task-models:
                 TuiModelLayer::DefaultModel => {}
                 TuiModelLayer::TuiModel => cfg.tui_model = Some("profile/chat".to_string()),
                 TuiModelLayer::Override => {
-                    write_tui_model_override("profile/chat").unwrap();
+                    write_tui_model_override(_sandbox.path(), "profile/chat").unwrap();
                     assert_eq!(
-                        load_tui_model_override().unwrap().as_deref(),
+                        load_tui_model_override(_sandbox.path()).unwrap().as_deref(),
                         Some("profile/chat")
                     );
                 }
             }
-            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+                .unwrap()
+                .unwrap();
             assert_eq!(profile.as_deref(), Some("chat"));
             assert_eq!(source, layer);
             assert_eq!(model, "cmd/chat");
@@ -1902,9 +1933,13 @@ default-task-models:
             match layer {
                 TuiModelLayer::DefaultModel => {}
                 TuiModelLayer::TuiModel => cfg.tui_model = Some("cmd/default".to_string()),
-                TuiModelLayer::Override => write_tui_model_override("cmd/default").unwrap(),
+                TuiModelLayer::Override => {
+                    write_tui_model_override(_sandbox.path(), "cmd/default").unwrap()
+                }
             }
-            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+                .unwrap()
+                .unwrap();
             assert_eq!(profile, None);
             assert_eq!(source, layer);
             assert_eq!(model, "cmd/default");
@@ -1925,22 +1960,28 @@ default-task-models:
             ("Scout".to_string(), "openai/s".to_string()),
             ("Implement".to_string(), "openai/i".to_string()),
         ]);
-        write_tui_model_override("profile/fast").unwrap();
-        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        write_tui_model_override(_sandbox.path(), "profile/fast").unwrap();
+        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile.as_deref(), Some("fast"));
         assert_eq!(layer, TuiModelLayer::Override);
         assert_eq!(model, "openai/a");
         assert_eq!(tasks, Some(profile_tasks.clone()));
 
-        clear_tui_model_override().unwrap();
-        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        clear_tui_model_override(_sandbox.path()).unwrap();
+        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile.as_deref(), Some("fast"));
         assert_eq!(layer, TuiModelLayer::TuiModel);
         assert_eq!(model, "openai/a");
         assert_eq!(tasks, Some(profile_tasks));
 
-        write_tui_model_override("openai/concrete").unwrap();
-        let (_, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        write_tui_model_override(_sandbox.path(), "openai/concrete").unwrap();
+        let (_, model, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(profile, None);
         assert_eq!(model, "openai/concrete");
         assert_eq!(
@@ -1957,17 +1998,17 @@ default-task-models:
         let _sandbox =
             Sandbox::with_config(Some("default-model: cmd/default\ntui-model: cmd/tui\n"));
         let mut cfg = Config::load().unwrap();
-        write_tui_model_override("profile/missing").unwrap();
+        write_tui_model_override(_sandbox.path(), "profile/missing").unwrap();
         assert_eq!(
-            resolve_tui_chat_model(&cfg).unwrap_err(),
+            resolve_tui_chat_model(&cfg, _sandbox.path()).unwrap_err(),
             "unknown model profile \"missing\""
         );
-        clear_tui_model_override().unwrap();
+        clear_tui_model_override(_sandbox.path()).unwrap();
         cfg.tui_model = Some("profile/missing".to_string());
-        assert!(resolve_tui_chat_model(&cfg).is_err());
+        assert!(resolve_tui_chat_model(&cfg, _sandbox.path()).is_err());
         cfg.tui_model = None;
         cfg.default_model = Some("profile/missing".to_string());
-        assert!(resolve_tui_chat_model(&cfg).is_err());
+        assert!(resolve_tui_chat_model(&cfg, _sandbox.path()).is_err());
     }
 
     #[test]
@@ -1979,7 +2020,7 @@ default-task-models:
             "profile/missing".to_string(),
         )]));
         assert_eq!(
-            resolve_tui_chat_model(&cfg).unwrap_err(),
+            resolve_tui_chat_model(&cfg, _sandbox.path()).unwrap_err(),
             "unknown model profile \"missing\""
         );
     }

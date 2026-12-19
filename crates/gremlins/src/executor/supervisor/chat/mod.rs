@@ -208,7 +208,7 @@ pub(crate) async fn handle_chat(
     //    concrete spec (profile references already resolved), so only the
     //    `ModelURI` shape check remains before the spec goes into the
     //    per-turn chat definition.
-    let (chat_model, task_models) = match config::resolve_tui_chat_model(&cfg) {
+    let (chat_model, task_models) = match config::resolve_tui_chat_model(&cfg, &project_root) {
         Ok(Some((_source, spec, task_models, _profile))) => match ModelURI::parse(&spec) {
             Ok(uri) => (uri, task_models),
             Err(e) => {

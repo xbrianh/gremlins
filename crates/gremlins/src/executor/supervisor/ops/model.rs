@@ -34,7 +34,7 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
         .unwrap_or(false);
 
     if clear {
-        if let Err(e) = config::clear_tui_model_override() {
+        if let Err(e) = config::clear_tui_model_override(&project_root) {
             return error_response(&e);
         }
     } else if let Some(spec) = request.get("model").and_then(|v| v.as_str()) {
@@ -51,12 +51,12 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
         if let Err(e) = LlmClient::parse(&resolved) {
             return error_response(&format!("invalid model spec {resolved:?}: {e}"));
         }
-        if let Err(e) = config::write_tui_model_override(spec) {
+        if let Err(e) = config::write_tui_model_override(&project_root, spec) {
             return error_response(&e);
         }
     }
 
-    match config::resolve_tui_chat_model(&cfg) {
+    match config::resolve_tui_chat_model(&cfg, &project_root) {
         Ok(Some((source, spec, task_models, profile))) => ok_response(serde_json::json!({
             "model": spec,
             "source": source.as_str(),

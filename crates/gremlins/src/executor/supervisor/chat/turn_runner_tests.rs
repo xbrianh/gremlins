@@ -593,7 +593,7 @@ async fn chat_profile_scout_model_is_used_and_reset_on_reused_and_resumed_turns(
 
     for (index, expected_requests) in [2, 5, 8].into_iter().enumerate() {
         if index == 1 {
-            config::write_tui_model_override(&parent_spec).unwrap();
+            config::write_tui_model_override(sandbox.path(), &parent_spec).unwrap();
         }
         if index == 2 {
             let handle = session.get_chat_handle().await.unwrap();
