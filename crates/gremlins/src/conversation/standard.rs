@@ -30,6 +30,7 @@ use crate::events::CorrId;
 use async_trait::async_trait;
 use rig_core::completion::message::{Origin, Reasoning, ToolCall};
 use rig_core::completion::Message;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::clients::agent::done_helpers::done_user_message;
@@ -77,6 +78,25 @@ fn default_local_summarizer<'a>(
     ))
 }
 
+/// Monotonic permission shared by reconstructed conversations in a live chat.
+/// This flag does not synchronize any conversation data.
+#[derive(Debug, Clone)]
+pub(crate) struct AutomaticCompactionGate(Arc<AtomicBool>);
+
+impl AutomaticCompactionGate {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn disable(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 /// The standard [`Conversation`] implementation.
 pub(crate) struct StandardConversation {
     prompt_cache_key: PromptCacheKey,
@@ -107,7 +127,7 @@ pub(crate) struct StandardConversation {
     /// messages in older per-turn artifacts.
     compacted_prefix: bool,
     limits: RunLimits,
-    automatic_compaction: bool,
+    automatic_compaction: AutomaticCompactionGate,
     task_prompt: String,
     awaiting_compaction_tokens: bool,
 }
@@ -133,7 +153,7 @@ impl StandardConversation {
             request_context: None,
             local_summarizer: default_local_summarizer,
             compacted_prefix: false,
-            automatic_compaction: true,
+            automatic_compaction: AutomaticCompactionGate::new(),
             task_prompt: prompt.to_owned(),
             awaiting_compaction_tokens: false,
             limits,
@@ -143,6 +163,12 @@ impl StandardConversation {
     /// Rejoin an existing logical chat after reloading its durable transcript.
     pub(crate) fn with_prompt_cache_key(mut self, key: PromptCacheKey) -> Self {
         self.prompt_cache_key = key;
+        self
+    }
+
+    /// Rejoin the automatic-compaction policy of an existing live chat.
+    pub(crate) fn with_automatic_compaction_gate(mut self, gate: AutomaticCompactionGate) -> Self {
+        self.automatic_compaction = gate;
         self
     }
 
@@ -157,7 +183,7 @@ impl StandardConversation {
     /// Disable automatic compaction for this conversation, but not its subagents.
     /// Manual compaction remains available.
     pub(crate) fn disable_automatic_compaction(&mut self) {
-        self.automatic_compaction = false;
+        self.automatic_compaction.disable();
     }
 
     /// The loop installs usage attribution with its request context. Restored
@@ -379,7 +405,7 @@ impl Conversation for StandardConversation {
             last_prompt_tokens: self.last_prompt_tokens,
             finalized_messages: self.finalized_messages.clone(),
             compacted_prefix: self.compacted_prefix,
-            automatic_compaction: self.automatic_compaction,
+            automatic_compaction: self.automatic_compaction.clone(),
             task_prompt: self.task_prompt.clone(),
             awaiting_compaction_tokens: self.awaiting_compaction_tokens,
             limits: self.limits.clone(),
@@ -398,6 +424,11 @@ impl Conversation for StandardConversation {
         self.request_context = Some(context);
     }
 
+    #[cfg(test)]
+    fn as_standard_mut(&mut self) -> Option<&mut StandardConversation> {
+        Some(self)
+    }
+
     fn request_provider(&self) -> Option<&str> {
         self.backend.as_ref().map(|backend| backend.name())
     }
@@ -409,6 +440,23 @@ impl Conversation for StandardConversation {
     fn record_prose(&mut self, text: &str) {
         if !text.is_empty() {
             self.last_text = text.to_string();
+        }
+    }
+
+    fn observe_prompt_tokens(&mut self, input_tokens: Option<u64>) {
+        let Some(tokens) = input_tokens else {
+            return;
+        };
+        self.last_prompt_tokens = Some(tokens);
+        if self.awaiting_compaction_tokens {
+            self.awaiting_compaction_tokens = false;
+            if tokens > self.limits.compaction_threshold_tokens {
+                self.automatic_compaction.disable();
+                log::warn!(
+                    "compaction: run={:?} automatic disabled: compacted prompt still exceeds threshold",
+                    self.loop_corr_id().and_then(CorrId::run)
+                );
+            }
         }
     }
 
@@ -428,16 +476,7 @@ impl Conversation for StandardConversation {
             origin,
         );
         self.next_prompt.commit(&mut self.history, response);
-        self.last_prompt_tokens = input_tokens;
-        if std::mem::take(&mut self.awaiting_compaction_tokens)
-            && input_tokens.is_some_and(|tokens| tokens > self.limits.compaction_threshold_tokens)
-        {
-            self.automatic_compaction = false;
-            log::warn!(
-                "compaction: run={:?} automatic disabled: compacted prompt still exceeds threshold",
-                self.loop_corr_id().and_then(CorrId::run)
-            );
-        }
+        self.observe_prompt_tokens(input_tokens);
     }
 
     fn finish_turn(&mut self, results: Vec<Message>) {
@@ -464,7 +503,7 @@ impl Conversation for StandardConversation {
         // configured token threshold, before the byte-size gate below.
         let threshold = self.limits.compaction_threshold_tokens;
         if let Some(tokens) = self.last_prompt_tokens {
-            if self.automatic_compaction && tokens > threshold {
+            if self.automatic_compaction.is_enabled() && tokens > threshold {
                 let corr_id = self.loop_corr_id().cloned();
                 let (tool_results, remaining) = self.next_prompt.split_tool_results();
                 let mut messages = self.history.clone();
@@ -489,7 +528,7 @@ impl Conversation for StandardConversation {
                         self.next_prompt = remaining;
                     }
                     Err(_) => {
-                        self.automatic_compaction = false;
+                        self.automatic_compaction.disable();
                     }
                 }
                 self.last_prompt_tokens = None;
@@ -601,7 +640,7 @@ impl Conversation for StandardConversation {
             last_prompt_tokens: None,
             finalized_messages: None,
             compacted_prefix: false,
-            automatic_compaction: true,
+            automatic_compaction: AutomaticCompactionGate::new(),
             task_prompt: String::new(),
             awaiting_compaction_tokens: false,
             limits: self.limits.clone(),
@@ -646,13 +685,7 @@ impl Conversation for StandardConversation {
         results: Vec<Message>,
         next_prompt: Message,
     ) {
-        self.record_turn(
-            text,
-            reasoning_items,
-            tool_calls,
-            self.last_prompt_tokens,
-            None,
-        );
+        self.record_turn(text, reasoning_items, tool_calls, None, None);
         self.history.extend(results);
         self.next_prompt = PendingPrompt::new(next_prompt);
     }

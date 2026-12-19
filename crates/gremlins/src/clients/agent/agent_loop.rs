@@ -1228,6 +1228,11 @@ pub(crate) async fn run_agent_loop_core(
             turn_start,
             turn_usage,
         };
+        state.conv.observe_prompt_tokens(
+            turn.turn_usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens),
+        );
         let totals = state.usage.local();
 
         // Only outer turns publish the current context-window observation.

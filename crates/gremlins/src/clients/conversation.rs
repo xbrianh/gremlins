@@ -224,6 +224,9 @@ pub(crate) trait Conversation: Send + Sync {
     /// whether to record or reject the turn).
     fn record_prose(&mut self, text: &str);
 
+    /// Observe completed-response usage before completion handling, if reported.
+    fn observe_prompt_tokens(&mut self, _input_tokens: Option<u64>) {}
+
     /// Record the assistant turn (text, reasoning, tool calls) into history.
     /// Implementations commit the pending user prompt before the assistant
     /// message so the transcript maintains the invariant that every assistant
@@ -329,6 +332,13 @@ pub(crate) trait Conversation: Send + Sync {
         &mut self,
         _context: crate::clients::compaction::ResolvedRequestContext,
     ) {
+    }
+
+    #[cfg(test)]
+    fn as_standard_mut(
+        &mut self,
+    ) -> Option<&mut crate::conversation::standard::StandardConversation> {
+        None
     }
 
     /// Provider responsible for this conversation's requests.

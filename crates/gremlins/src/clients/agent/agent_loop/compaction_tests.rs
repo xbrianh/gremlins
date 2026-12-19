@@ -29,6 +29,106 @@ impl crate::clients::backend::Backend for LocalBackend {
 }
 
 #[tokio::test]
+async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut fixture = LoopFixture::new();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let observed_checks = checks.clone();
+    let completion_probe = Arc::new(Mutex::new(None::<Box<dyn Conversation>>));
+    let probe = completion_probe.clone();
+    fixture.assess(
+        1,
+        DoneAssessment {
+            check: Some(DoneCheck::new(move |_| {
+                let attempt = observed_checks.fetch_add(1, Ordering::SeqCst);
+                let probe = probe.lock().unwrap().take();
+                async move {
+                    if let Some(mut conversation) = probe {
+                        // A snapshot of the same conversation must already
+                        // honor suppression when the Done check runs.
+                        conversation.record_turn("probe", &[], &[], Some(11), None);
+                        conversation.finish_turn(vec![]);
+                        conversation.render_turn(false, None).await.unwrap();
+                    }
+                    if attempt == 0 {
+                        DoneVerdict::Retry("verify the remaining work".into())
+                    } else {
+                        DoneVerdict::Accept
+                    }
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    ATTEMPTS.store(0, Ordering::SeqCst);
+    let mut conversation = StandardConversation::new(
+        "finish the task",
+        false,
+        None,
+        Some(Arc::new(LocalBackend)),
+        crate::config::RunLimits {
+            compaction_threshold_tokens: 10,
+            ..Default::default()
+        },
+    );
+    conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+        ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok((Message::user("compact handoff"), None, None)) })
+    });
+    conversation.set_request_context(crate::clients::compaction::ResolvedRequestContext {
+        usage_attribution: Some(crate::clients::compaction::UsageAttribution {
+            route: crate::events::EventRoute::new(
+                CorrId::new().with_run("compaction-effectiveness"),
+                crate::events::EventContext::default(),
+            ),
+            agent_id: "test".into(),
+        }),
+        prompt_cache_key: None,
+        provider: "mock".into(),
+        model: "mock".into(),
+        system: None,
+        tools: vec![],
+        extra: None,
+        temperature: None,
+        max_tokens: None,
+    });
+    let mut snapshot = conversation.clone_box();
+    snapshot.record_turn("earlier work", &[], &[], None, None);
+    *completion_probe.lock().unwrap() = Some(snapshot);
+    fixture.conversation(Box::new(conversation));
+    let measured = |event| {
+        vec![
+            event,
+            MockStreamEvent::final_response(Usage::new().input_tokens(11).output_tokens(1)),
+        ]
+    };
+    let completed = fixture
+        .run(
+            "finish the task",
+            [
+                measured(bash_call("initial-work", "printf evidence")),
+                // A completed response without input usage must leave the
+                // post-compaction effectiveness check pending.
+                vec![
+                    bash_call("unmeasured-work", "printf more"),
+                    MockStreamEvent::final_response(Usage::new().output_tokens(1)),
+                ],
+                measured(done_call("rejected", "all done")),
+                measured(bash_call("remaining-work", "printf verified")),
+                measured(done_call("accepted", "all done")),
+            ],
+        )
+        .await;
+
+    assert_eq!(completed.exit_code, 0);
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.model.requests().len(), 5);
+}
+
+#[tokio::test]
 async fn mid_run_compaction_absorbs_pending_result_once_and_preserves_fork_promise() {
     // Exercise both direct completion and the real Task(kind=Fork) snapshot path.
     for fork in [false, true] {
