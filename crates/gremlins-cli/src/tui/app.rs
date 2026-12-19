@@ -440,7 +440,6 @@ impl App {
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     turns: None,
-                    cost_usd: None,
                     last_prompt_tokens: None,
                     last_cached_input_tokens: None,
                 });
@@ -479,7 +478,6 @@ impl App {
                     cached_input_tokens: run.cached_input_tokens,
                     cache_creation_input_tokens: run.cache_creation_input_tokens,
                     turns: run.turns.map(|turns| turns as u64),
-                    cost_usd: run.cost_usd,
                 });
             }
         }
@@ -1202,7 +1200,6 @@ mod tests {
                 cached_input_tokens: Some(0),
                 cache_creation_input_tokens: Some(2),
                 turns: Some(3),
-                cost_usd: Some(0.25),
                 ..Default::default()
             },
         );
@@ -1216,7 +1213,6 @@ mod tests {
         assert_eq!(retained.cached_input_tokens, Some(0));
         assert_eq!(retained.cache_creation_input_tokens, Some(2));
         assert_eq!(retained.turns, Some(3));
-        assert_eq!(retained.cost_usd, Some(0.25));
         let mut unrelated = listing();
         unrelated.view.definition = "renamed".into();
         app.upsert_run_from_listing(&unrelated);
@@ -1285,7 +1281,6 @@ mod tests {
             cached_input_tokens: Some(30),
             cache_creation_input_tokens: Some(10),
             turns: Some(2),
-            cost_usd: Some(0.5),
             revision: 0,
         };
         app.upsert_run_from_listing(&listing);
@@ -1299,7 +1294,6 @@ mod tests {
         listing.view.project_root.clear();
         listing.view.usage = RunUsage {
             completion_tokens: Some(0),
-            cost_usd: Some(0.0),
             ..Default::default()
         };
         app.upsert_run_from_listing(&listing);
@@ -1315,7 +1309,6 @@ mod tests {
         assert_eq!(run.cached_input_tokens, Some(30));
         assert_eq!(run.cache_creation_input_tokens, Some(10));
         assert_eq!(run.turns, Some(2));
-        assert_eq!(run.cost_usd, Some(0.0));
         assert_eq!(run.last_prompt_tokens, Some(40));
         assert_eq!(run.last_cached_input_tokens, Some(15));
     }
@@ -1389,7 +1382,6 @@ mod tests {
         assert_eq!(run.cached_input_tokens, None);
         assert_eq!(run.cache_creation_input_tokens, None);
         assert_eq!(run.turns, None);
-        assert_eq!(run.cost_usd, None);
         listing.view.status = "done".into();
         listing.view.stage = "finish".into();
         listing.view.definition = "updated".into();
@@ -1872,7 +1864,6 @@ mod tests {
         // Live events do not populate cumulative fields.
         assert_eq!(run.prompt_tokens, None);
         assert_eq!(run.cached_input_tokens, None);
-        assert_eq!(run.cost_usd, None);
         // Last-turn fields must also preserve the earlier Some values.
         assert_eq!(
             run.last_prompt_tokens,

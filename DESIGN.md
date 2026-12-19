@@ -171,7 +171,7 @@ The cost of this exception:
   accumulated check output. Per-attempt agent output is in the run log,
   with check output in the session directory (`verify-attempt-N.log`)
   so post-hoc cost analysis can resolve a loopy stage from a one-shot
-  one; the per-stage `total_cost_usd` rollup cannot.
+  one; the per-stage token totals cannot.
 - A self-healing stage is the one place where an agent invocation sees
   content the *same stage* produced earlier — the failing check output
   following its own fix. The isolation rules in §3 still hold across
@@ -684,9 +684,7 @@ Per-gremlin cost is dominated by two things:
   reads from the worktree. Bounded by §3 — small prompts, scoped agents.
 - **Number of stages × per-stage volume.** Bounded by the Markdown definition.
 
-We measure cost per run via `cost_usd` reported by the backend and
-token usage accumulated in `state.json`. That number is the unit we
-optimize against.
+Token usage accumulated in `state.json` is the unit we optimize against.
 
 The cost knobs we *do* use:
 

@@ -290,7 +290,6 @@ fn task_models_stay_local_and_rendered_usage_columns_remain_aligned() {
                     prompt_tokens: Some(123),
                     completion_tokens: Some(45),
                     turns: Some(6),
-                    cost_usd: Some(0.12),
                     ..RunUsage::default()
                 },
             )

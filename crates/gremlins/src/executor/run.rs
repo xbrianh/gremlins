@@ -2217,7 +2217,6 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let rows_path = state_dir.join("token_usage.jsonl");
         let original_state = std::fs::read(&state_path).unwrap();
         let record = crate::executor::accounting::UsageRecord {
-            kind: crate::executor::accounting::UsageRecordKind::Request,
             corr_id: CorrId::new()
                 .with_run(gremlin.id.as_str())
                 .with_stage("pipeline.agent")

@@ -62,7 +62,6 @@ fn completed_run(
         text_result: text,
         finish_reason,
         summary,
-        cost_usd: None,
         token_usage: Some(usage),
         conversation,
         evidence,

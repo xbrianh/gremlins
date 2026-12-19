@@ -101,13 +101,12 @@ impl WorkDir {
 
 /// State keys that describe *this* run's live execution and must never leak
 /// into a forked child, which starts its own from scratch.
-pub(crate) const FORK_TRANSIENT: [&str; 15] = [
+pub(crate) const FORK_TRANSIENT: [&str; 14] = [
     "workdir",
     "parallel_attempts",
     "active_invocations",
     "active_children",
     "token_usage",
-    "total_cost_usd",
     "stage",
     "stage_updated_at",
     "sub_stage",

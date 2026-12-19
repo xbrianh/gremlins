@@ -5,7 +5,7 @@ use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
 use crate::clients::agent::scripted::{done, Scripted, Step};
 use crate::clients::backend::Backend;
 use crate::clients::client::install_test_backend;
-use crate::clients::protocol::{CompletedRun, UsageStats};
+use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
 use crate::events::Recv;
 use crate::executor::gremlin::list_runs;
@@ -13,66 +13,6 @@ use crate::executor::test_harness::GremlinBuilder;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Notify;
-
-#[test]
-fn stage_aggregate_sanitizes_cost_without_inventing_tokens() {
-    let usage: UsageStats = serde_json::from_value(serde_json::json!({"turns": 0})).unwrap();
-    for cost in [
-        None,
-        Some(-0.5),
-        Some(f64::NAN),
-        Some(f64::INFINITY),
-        Some(f64::NEG_INFINITY),
-    ] {
-        assert!(crate::events::ModelCallUsage::stage_aggregate(
-            "stage", "cmd", "model", "agent", true, &usage, cost,
-        )
-        .is_none());
-        let with_tokens = command_usage(1, 1);
-        let aggregate = crate::events::ModelCallUsage::stage_aggregate(
-            "stage",
-            "cmd",
-            "model",
-            "agent",
-            true,
-            &with_tokens,
-            cost,
-        )
-        .unwrap();
-        assert_eq!(aggregate.cost_usd, None);
-        assert!(aggregate.reported);
-    }
-    for cost in [0.0, 0.5] {
-        let aggregate = crate::events::ModelCallUsage::stage_aggregate(
-            "stage",
-            "cmd",
-            "model",
-            "agent",
-            true,
-            &usage,
-            Some(cost),
-        )
-        .unwrap();
-        assert_eq!(aggregate.cost_usd, Some(cost));
-        assert!(!aggregate.reported);
-        assert_eq!(
-            serde_json::to_value(&aggregate.usage).unwrap(),
-            serde_json::json!({"turns": 0})
-        );
-    }
-}
-
-fn command_usage(tokens: u64, turns: usize) -> UsageStats {
-    serde_json::from_value(serde_json::json!({
-        "prompt_tokens": tokens,
-        "completion_tokens": tokens / 10,
-        "cached_input_tokens": 3,
-        "cache_creation_input_tokens": 2,
-        "reasoning_tokens": 1,
-        "turns": turns
-    }))
-    .unwrap()
-}
 
 struct PipelineBackend {
     scripted: Scripted,

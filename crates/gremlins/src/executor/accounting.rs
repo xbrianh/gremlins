@@ -1,11 +1,9 @@
-//! Durable request and reported-aggregate accounting attributed by run-scoped CorrIds.
+//! Durable request accounting attributed by run-scoped CorrIds.
 //! Start before backend execution, then await `flush` after it returns (including errors).
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::events::{
-    CorrId, DispatchEvent, EventKind, ModelCallUsage, Recv, Subscriber, UsageStats,
-};
+use crate::events::{CorrId, DispatchEvent, EventKind, Recv, Subscriber};
 
 use super::run_log::RunLog;
 use super::state::contracts::{StateError, StateStore};
@@ -16,54 +14,7 @@ use super::state::usage_projection::validate_identity;
 mod ledger;
 pub use ledger::UsageLedger;
 
-pub use crate::usage_record::{UsageRecord, UsageRecordKind};
-
-impl ModelCallUsage {
-    /// Build a stage aggregate without inventing absent token counters.
-    /// Failed runs journal an empty, unreported row to commit failure accounting.
-    #[allow(dead_code)]
-    pub(crate) fn stage_aggregate(
-        stage_run_id: &str,
-        provider: &str,
-        model: &str,
-        agent: &str,
-        completed: bool,
-        usage: &UsageStats,
-        cost_usd: Option<f64>,
-    ) -> Option<Self> {
-        let empty = UsageStats::default();
-        let (usage, cost_usd) = if completed {
-            (usage, cost_usd)
-        } else {
-            (&empty, None)
-        };
-        let reported = [
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            usage.cached_input_tokens,
-            usage.cache_creation_input_tokens,
-            usage.reasoning_tokens,
-        ]
-        .iter()
-        .any(|tokens| tokens.is_some());
-        let cost_usd = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0);
-        if completed && !reported && usage.turns == 0 && cost_usd.is_none() {
-            return None;
-        }
-        Some(Self {
-            request_id: format!("{stage_run_id}:aggregate"),
-            request_kind: "stage_aggregate".into(),
-            provider: provider.into(),
-            model: model.into(),
-            agent_id: agent.into(),
-            reported,
-            completed,
-            cost_usd,
-            raw: serde_json::Value::Null,
-            usage: usage.clone(),
-        })
-    }
-}
+pub use crate::usage_record::UsageRecord;
 
 type Registry = Mutex<HashMap<String, Weak<AccountingCollector>>>;
 fn registry() -> &'static Registry {
@@ -194,12 +145,11 @@ async fn capture(
     {
         return Ok(());
     }
-    let Some((kind, usage)) = event.kind().usage_record_parts() else {
+    let Some(usage) = event.kind().model_call_usage() else {
         return Ok(());
     };
     validate_identity(event.corr_id())?;
     let record = UsageRecord {
-        kind,
         corr_id: event.corr_id().clone(),
         usage: usage.clone(),
     };

@@ -531,7 +531,6 @@ impl StateStore for FileSystemStateStore {
         checkpoint: Option<Vec<u8>>,
         jsonl: Vec<u8>,
         token_usage: Value,
-        cost: Option<f64>,
         revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError> {
         let sf = self.state_file();
@@ -547,14 +546,6 @@ impl StateStore for FileSystemStateStore {
                 }
                 durable_replace(&root.join(TOKEN_USAGE_JSONL), &jsonl)?;
                 state.insert("token_usage".into(), token_usage);
-                match cost {
-                    Some(cost) => {
-                        state.insert("total_cost_usd".into(), serde_json::to_value(cost)?);
-                    }
-                    None => {
-                        state.remove("total_cost_usd");
-                    }
-                }
                 state.insert("usage_revision".into(), Value::from(revision));
                 durable_replace(&sf, &serde_json::to_vec(&state)?)?;
                 Ok(crate::usage::RunUsage::from_tree(&state))

@@ -383,7 +383,6 @@ async fn off_only_filters_log_lines_not_lifecycle_stream_exec_errors_or_usage() 
                 agent_id: run.clone(),
                 reported: true,
                 completed: true,
-                cost_usd: Some(0.01),
                 raw: serde_json::json!({"tokens": 17}),
                 usage: usage(),
             },

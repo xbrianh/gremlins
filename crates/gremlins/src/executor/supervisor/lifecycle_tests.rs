@@ -87,7 +87,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 agent_id: "agent".into(),
                 reported: true,
                 completed: true,
-                cost_usd: None,
                 raw: serde_json::json!({"tokens": 13}),
                 usage: usage(),
             },
@@ -161,14 +160,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             turn: Some("turn".into()),
         },
     ];
-    let aggregate = events
-        .iter()
-        .find_map(|event| match event {
-            EventKind::ModelCallUsage { usage } => Some(usage.clone()),
-            _ => None,
-        })
-        .unwrap();
-    events.push(EventKind::ReportedAggregate { usage: aggregate });
     for outcome in [
         crate::events::TaskOutcome::Succeeded,
         crate::events::TaskOutcome::Failed,
@@ -208,7 +199,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | Error { .. }
                 | SystemWarning { .. } => true,
                 EventKind::BackgroundStarted { .. } | EventKind::BackgroundExited { .. } => true,
-                EventKind::ModelCallUsage { .. } | EventKind::ReportedAggregate { .. } => false,
+                EventKind::ModelCallUsage { .. } => false,
             };
             (event, persisted)
         })

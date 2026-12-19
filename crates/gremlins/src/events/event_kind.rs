@@ -42,13 +42,6 @@ impl From<LogLevel> for log::Level {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UsageRecordKind {
-    Request,
-    ReportedAggregate,
-}
-
 /// Terminal outcome of a nested Task execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,9 +121,6 @@ pub enum EventKind {
 
     /// Per-request accounting, not a chat or display event.
     ModelCallUsage { usage: ModelCallUsage },
-
-    /// Provider-reported aggregate accounting, not a chat or stream event.
-    ReportedAggregate { usage: ModelCallUsage },
 
     /// Signals that usage accounting has been committed; not a chat or stream event.
     #[serde(rename = "usage_committed")]
@@ -229,13 +219,12 @@ pub enum EventKind {
 
 impl EventKind {
     pub(crate) fn is_usage(&self) -> bool {
-        self.usage_record_parts().is_some()
+        self.model_call_usage().is_some()
     }
 
-    pub(crate) fn usage_record_parts(&self) -> Option<(UsageRecordKind, &ModelCallUsage)> {
+    pub(crate) fn model_call_usage(&self) -> Option<&ModelCallUsage> {
         match self {
-            Self::ModelCallUsage { usage } => Some((UsageRecordKind::Request, usage)),
-            Self::ReportedAggregate { usage } => Some((UsageRecordKind::ReportedAggregate, usage)),
+            Self::ModelCallUsage { usage } => Some(usage),
             _ => None,
         }
     }
@@ -452,35 +441,6 @@ mod tests {
         assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
         assert!(!event.is_chat_event());
         assert!(!event.is_stream_event());
-    }
-
-    #[test]
-    fn reported_aggregate_round_trips_and_is_not_chat_or_stream() {
-        let payload = serde_json::json!({
-            "request_id": "aggregate-1",
-            "request_kind": "workflow",
-            "provider": "provider",
-            "model": "model",
-            "agent_id": "agent-1",
-            "reported": true,
-            "completed": true,
-            "raw": {"input_tokens": 12, "details": {"cached": 3}},
-            "usage": {
-                "prompt_tokens": 12,
-                "completion_tokens": 0,
-                "cached_input_tokens": 3,
-                "turns": 0
-            }
-        });
-        let usage: ModelCallUsage = serde_json::from_value(payload.clone()).unwrap();
-        let event = EventKind::ReportedAggregate { usage };
-        let expected = serde_json::json!({"type": "reported_aggregate", "usage": payload});
-        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
-        let decoded: EventKind = serde_json::from_value(expected.clone()).unwrap();
-        assert!(matches!(&decoded, EventKind::ReportedAggregate { .. }));
-        assert!(!decoded.is_chat_event());
-        assert!(!decoded.is_stream_event());
-        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
     }
 
     #[test]

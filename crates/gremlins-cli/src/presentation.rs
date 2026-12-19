@@ -8,19 +8,19 @@ use crate::display::ColumnSpec;
 pub(crate) const DURATION_HEADER: &str = "◷";
 pub(crate) const DURATION_LABEL: &str = "whole run including pauses";
 
-pub(crate) const USAGE_HEADERS: [&str; 7] = ["↑", "↓", "∴", "%", "Σ↑", "↻", "$"];
+pub(crate) const USAGE_HEADERS: [&str; 6] = ["↑", "↓", "∴", "%", "Σ↑", "↻"];
+pub(crate) const USAGE_COLUMN_COUNT: usize = USAGE_HEADERS.len();
 
-pub(crate) const USAGE_LABELS: [&str; 7] = [
+pub(crate) const USAGE_LABELS: [&str; USAGE_COLUMN_COUNT] = [
     "uncached input (prompt minus cached)",
     "completion tokens",
     "reasoning tokens",
     "cached input / prompt",
     "prompt including cached",
     "turns",
-    "cost in USD",
 ];
 
-pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
+pub(crate) const LIST_COLUMNS: [ColumnSpec; 13] = {
     use ColumnSpec::{ClampedLeft, Left, Right};
     [
         Left("ID"),
@@ -35,7 +35,6 @@ pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
         Right(USAGE_HEADERS[3]),
         Right(USAGE_HEADERS[4]),
         Right(USAGE_HEADERS[5]),
-        Right(USAGE_HEADERS[6]),
         ClampedLeft("LAUNCH"),
     ]
 };
@@ -116,7 +115,6 @@ pub(crate) struct Usage {
     pub cached_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub turns: Option<u64>,
-    pub cost_usd: Option<f64>,
 }
 
 impl From<RunUsage> for Usage {
@@ -128,14 +126,12 @@ impl From<RunUsage> for Usage {
             cached_input_tokens: usage.cached_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             turns: usage.turns,
-            cost_usd: usage.cost_usd,
         }
     }
 }
 
 impl Usage {
-    /// Cost is supplied separately because callers may store it outside usage.
-    pub fn from_json(usage: Option<&serde_json::Value>, cost: Option<f64>) -> Self {
+    pub fn from_json(usage: Option<&serde_json::Value>) -> Self {
         Self {
             prompt_tokens: usage_field(usage, "prompt_tokens"),
             completion_tokens: usage_field(usage, "completion_tokens"),
@@ -143,12 +139,11 @@ impl Usage {
             cached_input_tokens: usage_field(usage, "cached_input_tokens"),
             cache_creation_input_tokens: usage_field(usage, "cache_creation_input_tokens"),
             turns: usage_field(usage, "turns"),
-            cost_usd: cost,
         }
     }
 
-    /// Uncached input, completion, reasoning, cache ratio, cumulative prompt, turns, cost.
-    pub fn listing_cells(&self) -> [String; 7] {
+    /// Uncached input, completion, reasoning, cache ratio, cumulative prompt, turns.
+    pub fn listing_cells(&self) -> [String; USAGE_COLUMN_COUNT] {
         let uncached_input = self
             .prompt_tokens
             .zip(self.cached_input_tokens)
@@ -160,7 +155,6 @@ impl Usage {
             format_cache_pct(self.prompt_tokens, self.cached_input_tokens),
             listing_tokens(self.prompt_tokens),
             listing_tokens(self.turns),
-            format_cost_usd(self.cost_usd),
         ]
     }
 }
@@ -169,13 +163,6 @@ pub(crate) fn format_cache_pct(prompt: Option<u64>, cached: Option<u64>) -> Stri
     match (prompt, cached) {
         (Some(p), Some(c)) if p > 0 => format!("{:.0}%", (c as f64 / p as f64) * 100.0),
         _ => "-".to_string(),
-    }
-}
-
-pub(crate) fn format_cost_usd(v: Option<f64>) -> String {
-    match v {
-        Some(c) => format!("${c:.4}"),
-        None => "-".to_string(),
     }
 }
 
@@ -263,10 +250,7 @@ pub(crate) fn usage_title_part(
     usage: Option<&serde_json::Value>,
     total: Option<&serde_json::Value>,
 ) -> String {
-    usage_title_from_counts(
-        &Usage::from_json(usage, None),
-        &Usage::from_json(total, None),
-    )
+    usage_title_from_counts(&Usage::from_json(usage), &Usage::from_json(total))
 }
 
 /// Format per-turn prompt/cache and cumulative completion/reasoning counters.
@@ -351,8 +335,8 @@ pub(crate) fn home_stats_title(
     stats: Option<&serde_json::Value>,
     totals: Option<&serde_json::Value>,
 ) -> String {
-    let stats = Usage::from_json(stats, None);
-    let mut totals = Usage::from_json(totals, None);
+    let stats = Usage::from_json(stats);
+    let mut totals = Usage::from_json(totals);
     totals.completion_tokens = totals.completion_tokens.or(stats.completion_tokens);
     totals.reasoning_tokens = totals.reasoning_tokens.or(stats.reasoning_tokens);
     format!(
@@ -383,25 +367,14 @@ mod tests {
     #[test]
     fn missing_and_malformed_counters_are_absent() {
         for value in [json!(null), json!(false), json!(42), json!([]), json!({})] {
-            assert_eq!(Usage::from_json(Some(&value), None), Usage::default());
+            assert_eq!(Usage::from_json(Some(&value)), Usage::default());
         }
-        assert_eq!(Usage::from_json(None, None), Usage::default());
+        assert_eq!(Usage::from_json(None), Usage::default());
         let malformed = json!({
             "prompt_tokens": -1, "completion_tokens": "12", "reasoning_tokens": 1.5,
-            "cached_input_tokens": false, "cache_creation_input_tokens": [], "turns": null,
-            "cost_usd": 99
+            "cached_input_tokens": false, "cache_creation_input_tokens": [], "turns": null
         });
-        assert_eq!(Usage::from_json(Some(&malformed), None), Usage::default());
-    }
-
-    #[test]
-    fn zero_is_not_missing_and_cost_is_supplied_separately() {
-        let value = json!({
-            "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0,
-            "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0
-        });
-        let usage = Usage::from_json(Some(&value), Some(0.0));
-        assert_eq!(usage.cached_input_tokens, Some(0));
+        assert_eq!(Usage::from_json(Some(&malformed)), Usage::default());
     }
 
     #[test]
@@ -410,10 +383,10 @@ mod tests {
             "prompt_tokens": 1000, "completion_tokens": 2000, "reasoning_tokens": 3000,
             "cached_input_tokens": 250, "cache_creation_input_tokens": 4000, "turns": 5000
         });
-        let usage = Usage::from_json(Some(&value), Some(1.25));
+        let usage = Usage::from_json(Some(&value));
         assert_eq!(
             usage.listing_cells(),
-            ["750", "2k", "3k", "25%", "1k", "5k", "$1.2500"]
+            ["750", "2k", "3k", "25%", "1k", "5k"]
         );
         assert_eq!(format_cache_pct(Some(3), Some(1)), "33%");
         assert_eq!(format_cache_pct(Some(10), Some(15)), "150%");
@@ -505,7 +478,5 @@ mod tests {
             assert_eq!(compact_tokens(Some(value)), expected);
         }
         assert_eq!(compact_tokens(None), "-");
-        assert_eq!(format_cost_usd(Some(1.23456)), "$1.2346");
-        assert_eq!(format_cost_usd(None), "-");
     }
 }

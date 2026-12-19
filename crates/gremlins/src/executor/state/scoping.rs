@@ -185,11 +185,10 @@ impl StateStore for ScopedFileSystemStateStore {
         checkpoint: Option<Vec<u8>>,
         jsonl: Vec<u8>,
         token_usage: Value,
-        cost: Option<f64>,
         revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError> {
         self.inner
-            .write_usage_projections(checkpoint, jsonl, token_usage, cost, revision)
+            .write_usage_projections(checkpoint, jsonl, token_usage, revision)
             .await
     }
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));

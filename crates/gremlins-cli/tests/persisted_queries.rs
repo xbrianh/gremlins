@@ -150,7 +150,6 @@ fn finished_status_and_info_preserve_keys_and_exit_code_without_socket() {
         "attempt",
         "kind",
         "token_usage",
-        "total_cost_usd",
         "log_file",
         "bail_info",
         "active_invocations",
@@ -246,8 +245,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
             "started_at": "2026-01-01T10:00:00Z",
             "ended_at": "2026-01-01T10:01:34Z",
             "metadata": {"cli": {"launch_cmd": "gremlins launch fixture"}},
-            "token_usage": {"prompt_tokens": 60000, "completion_tokens": 2000, "reasoning_tokens": 500, "cached_input_tokens": 40000, "cache_creation_input_tokens": 10000, "turns": 3},
-            "total_cost_usd": 1.25
+            "token_usage": {"prompt_tokens": 60000, "completion_tokens": 2000, "reasoning_tokens": 500, "cached_input_tokens": 40000, "cache_creation_input_tokens": 10000, "turns": 3}
         }),
     );
     fixture(
@@ -268,8 +266,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
         "gr-zero-fixture",
         json!({
             "started_at": "2026-01-01T08:00:00Z",
-            "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0},
-            "total_cost_usd": 0.0
+            "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0}
         }),
     );
     let closed = fixture(root.path(), "gr-closed-fixture", json!({}));
@@ -284,7 +281,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
     assert_eq!(
         cells(all.lines().next().unwrap()),
         [
-            "ID", "STATUS", "STAGE", "DATE", "PROJECT", "◷", "↑", "↓", "∴", "%", "Σ↑", "↻", "$",
+            "ID", "STATUS", "STAGE", "DATE", "PROJECT", "◷", "↑", "↓", "∴", "%", "Σ↑", "↻",
             "LAUNCH"
         ]
     );
@@ -324,20 +321,13 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
             "67%",
             "60k",
             "3",
-            "$1.2500",
             "gremlins launch fixture"
         ]
     );
     assert_eq!(rows[0][4], project);
-    assert_eq!(
-        &rows[0][5..13],
-        ["-", "0", "0", "0", "-", "0", "0", "$0.0000"]
-    );
+    assert_eq!(&rows[0][5..12], ["-", "0", "0", "0", "-", "0", "0"]);
     assert_eq!(rows[2][4], project);
-    assert_eq!(
-        &rows[2][5..13],
-        ["-", "20k", "-", "-", "67%", "60k", "-", "-"]
-    );
+    assert_eq!(&rows[2][5..12], ["-", "20k", "-", "-", "67%", "60k", "-"]);
 }
 
 #[test]

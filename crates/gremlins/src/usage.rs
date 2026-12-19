@@ -13,7 +13,6 @@ pub struct RunUsage {
     pub cached_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub turns: Option<u64>,
-    pub cost_usd: Option<f64>,
 }
 
 impl RunUsage {
@@ -24,17 +23,12 @@ impl RunUsage {
             tree.get("usage_revision")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
-            tree.get("total_cost_usd").and_then(Value::as_f64),
             count,
         )
     }
 
     /// Convert known counters without replacing missing values with zero.
-    pub(crate) fn from_counters(
-        revision: u64,
-        cost_usd: Option<f64>,
-        count: impl Fn(&str) -> Option<u64>,
-    ) -> Self {
+    pub(crate) fn from_counters(revision: u64, count: impl Fn(&str) -> Option<u64>) -> Self {
         Self {
             revision,
             prompt_tokens: count("prompt_tokens"),
@@ -43,7 +37,6 @@ impl RunUsage {
             cached_input_tokens: count("cached_input_tokens"),
             cache_creation_input_tokens: count("cache_creation_input_tokens"),
             turns: count("turns"),
-            cost_usd,
         }
     }
 }
@@ -56,7 +49,6 @@ mod tests {
     fn counter_conversion_matches_projection() {
         let tree = serde_json::json!({
             "usage_revision": 7,
-            "total_cost_usd": 0.0,
             "token_usage": {
                 "prompt_tokens": 0,
                 "completion_tokens": 12,
@@ -68,9 +60,7 @@ mod tests {
             }
         });
         let counters = tree["token_usage"].as_object().unwrap();
-        let usage = RunUsage::from_counters(7, Some(0.0), |key| {
-            counters.get(key).and_then(Value::as_u64)
-        });
+        let usage = RunUsage::from_counters(7, |key| counters.get(key).and_then(Value::as_u64));
         assert_eq!(usage, RunUsage::from_tree(tree.as_object().unwrap()));
         assert_eq!(
             usage,
@@ -82,7 +72,6 @@ mod tests {
                 cached_input_tokens: Some(4),
                 cache_creation_input_tokens: Some(5),
                 turns: Some(2),
-                cost_usd: Some(0.0),
             }
         );
     }

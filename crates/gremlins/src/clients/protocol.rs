@@ -146,7 +146,6 @@ pub struct CompletedRun {
     /// The `Done` tool's `summary` argument, preserved distinctly from
     /// `text_result` so the chat TUI can append it at turn end.
     pub summary: Option<String>,
-    pub cost_usd: Option<f64>,
     pub token_usage: Option<UsageStats>,
     /// The agent loop's final conversation, when the backend captures it.
     /// Used by the chat gremlin to persist full model context between stages
@@ -173,7 +172,6 @@ impl Clone for CompletedRun {
             text_result: self.text_result.clone(),
             finish_reason: self.finish_reason.clone(),
             summary: self.summary.clone(),
-            cost_usd: self.cost_usd,
             token_usage: self.token_usage.clone(),
             conversation: self.conversation.clone(),
             evidence: self.evidence.clone(),

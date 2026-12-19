@@ -55,7 +55,6 @@ impl UsageLedger {
 
     fn sum_matching(&self, matches: impl Fn(&CorrId) -> bool) -> RunUsage {
         let mut totals = BTreeMap::new();
-        let mut cost = None;
         for record in self
             .records
             .iter()
@@ -66,10 +65,7 @@ impl UsageLedger {
                 counters(record).expect("validated ledger counters"),
             )
             .expect("validated ledger totals");
-            if let Some(value) = record.usage.cost_usd {
-                cost = Some(cost.unwrap_or(0.0) + value);
-            }
         }
-        RunUsage::from_counters(self.revision(), cost, |key| totals.get(key).copied())
+        RunUsage::from_counters(self.revision(), |key| totals.get(key).copied())
     }
 }

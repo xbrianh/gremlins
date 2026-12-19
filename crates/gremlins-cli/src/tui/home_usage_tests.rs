@@ -317,8 +317,7 @@ fn live_token_usage_and_outer_turn_complete_cannot_regress_committed_totals() {
     home.bus(
         &id,
         json!({
-            "type":"token_usage", "prompt_tokens":100, "turns":1,
-            "cost_usd":null, "last_prompt_tokens":100, "last_cached_input_tokens":80
+            "type":"token_usage", "prompt_tokens":100, "turns":1, "last_prompt_tokens":100, "last_cached_input_tokens":80
         }),
     );
     home.assert_cumulative();

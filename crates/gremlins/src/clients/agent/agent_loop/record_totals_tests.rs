@@ -77,7 +77,6 @@ fn history() -> ModelCallUsage {
         agent_id: String::new(),
         reported: true,
         completed: true,
-        cost_usd: None,
         raw: serde_json::Value::Null,
         usage: UsageStats {
             prompt_tokens: Some(100),

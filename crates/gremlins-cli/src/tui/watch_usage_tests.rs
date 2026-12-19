@@ -9,7 +9,7 @@ use super::{
 };
 use gremlins::{
     definition::StaticDefinition,
-    events::{EventKind, TaskOutcome, UsageRecordKind},
+    events::{EventKind, TaskOutcome},
     executor::{
         accounting::UsageRecord,
         gremlin::{Gremlin, GremlinConfig, RunListing},
@@ -131,12 +131,10 @@ impl Fixture {
 
     fn commit_scoped(&self, corr_id: CorrId, request: &str, tokens: u64) {
         let record = UsageRecord {
-            kind: UsageRecordKind::Request,
             corr_id,
             usage: serde_json::from_value(json!({
                 "request_id": request, "provider": "test", "model": "test", "agent_id": "agent",
                 "request_kind": "", "reported": true, "completed": true, "raw": {},
-                "cost_usd": 0.125,
                 "usage": {"prompt_tokens": tokens, "completion_tokens": 10, "turns": 1}
             }))
             .unwrap(),
@@ -151,13 +149,8 @@ impl Fixture {
             corr_id: record.corr_id.clone(),
             model: None,
             task_kind: None,
-            event: match record.kind {
-                UsageRecordKind::Request => EventKind::ModelCallUsage {
-                    usage: record.usage.clone(),
-                },
-                UsageRecordKind::ReportedAggregate => EventKind::ReportedAggregate {
-                    usage: record.usage.clone(),
-                },
+            event: EventKind::ModelCallUsage {
+                usage: record.usage.clone(),
             },
         };
         let line = format!("{}\n", serde_json::to_string(&log).unwrap());
@@ -172,12 +165,11 @@ impl Fixture {
             .unwrap();
     }
 
-    fn seed_status_usage(&self, token_usage: serde_json::Value, cost: f64, revision: u64) {
+    fn seed_status_usage(&self, token_usage: serde_json::Value, revision: u64) {
         let path = self.gremlin.status_view().state_dir.join("state.json");
         let mut state: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         state["token_usage"] = token_usage;
-        state["total_cost_usd"] = json!(cost);
         state["usage_revision"] = json!(revision);
         std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
     }
@@ -272,7 +264,6 @@ fn task_usage_is_inclusive_and_survives_completion() {
     assert_eq!(f.tokens(RowKey::Root), Some(110));
     f.seed_status_usage(
         json!({"prompt_tokens": 110, "completion_tokens": 20, "turns": 2}),
-        0.25,
         2,
     );
     assert_eq!(
@@ -289,7 +280,6 @@ fn task_usage_is_inclusive_and_survives_completion() {
             prompt_tokens: Some(115),
             completion_tokens: Some(30),
             turns: Some(3),
-            cost_usd: Some(0.375),
             revision: 3,
             ..Default::default()
         },
@@ -353,7 +343,6 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
     assert_eq!(f.tokens(RowKey::Root), Some(1300));
     f.seed_status_usage(
         json!({"prompt_tokens": 1300, "completion_tokens": 20, "turns": 2}),
-        0.25,
         2,
     );
     assert_eq!(
@@ -368,7 +357,6 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
             prompt_tokens: Some(1350),
             completion_tokens: Some(30),
             turns: Some(3),
-            cost_usd: Some(0.375),
             revision: 3,
             ..Default::default()
         },
@@ -382,7 +370,6 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
     assert_eq!(f.tokens(RowKey::Root), Some(1350));
     f.seed_status_usage(
         json!({"prompt_tokens": 1350, "completion_tokens": 30, "turns": 3}),
-        0.375,
         3,
     );
     assert_eq!(
@@ -669,8 +656,7 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
         completion_tokens: Some(36),
         reasoning_tokens: Some(5),
         turns: Some(4),
-        cost_usd: Some(0.25),
-        revision: 2,
+        revision: 4,
         ..Default::default()
     };
     for (request, corr_id, prompt, cached, output, reasoning, turns, expected) in [
@@ -688,32 +674,36 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
                 completion_tokens: Some(12),
                 reasoning_tokens: Some(2),
                 turns: Some(1),
-                cost_usd: Some(0.125),
                 revision: 1,
                 ..Default::default()
             },
         ),
         ("task", task.corr_id, 900, 180, 24, 3, 3, committed),
     ] {
-        f.persist_usage(UsageRecord {
-            kind: UsageRecordKind::ReportedAggregate,
-            corr_id,
-            usage: serde_json::from_value(json!({
-                "request_id": request, "provider": "test", "model": "test",
-                "agent_id": "agent", "request_kind": "", "reported": true,
-                "completed": true, "raw": {}, "cost_usd": 0.125,
-                "usage": {"prompt_tokens": prompt, "cached_input_tokens": cached,
-                    "completion_tokens": output, "reasoning_tokens": reasoning, "turns": turns}
-            }))
-            .unwrap(),
-        });
+        for turn in 0..turns {
+            let (prompt, cached, output, reasoning) = if turn == 0 {
+                (prompt, cached, output, reasoning)
+            } else {
+                (0, 0, 0, 0)
+            };
+            f.persist_usage(UsageRecord {
+                corr_id: corr_id.clone(),
+                usage: serde_json::from_value(json!({
+                    "request_id": format!("{request}-{turn}"), "provider": "test", "model": "test",
+                    "agent_id": "agent", "request_kind": "", "reported": true,
+                    "completed": true, "raw": {},
+                    "usage": {"prompt_tokens": prompt, "cached_input_tokens": cached,
+                        "completion_tokens": output, "reasoning_tokens": reasoning, "turns": 1}
+                }))
+                .unwrap(),
+            });
+        }
         f.pushed(&id, expected);
     }
     f.seed_status_usage(
         json!({"prompt_tokens": 1000, "cached_input_tokens": 260,
             "completion_tokens": 36, "reasoning_tokens": 5, "turns": 4}),
-        0.25,
-        2,
+        4,
     );
     assert_eq!(committed.prompt_tokens, Some(1000));
     assert_eq!(committed.cached_input_tokens, Some(260));
@@ -735,14 +725,14 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     let rows = rendered_usage(&f.app, 320);
     // The pinned header precedes the root; narrow names may omit the full run ID.
     let root = &rows[1];
-    let root_cells = ["740", "36", "5", "26%", "1k", "4", "$0.2500"];
+    let root_cells = ["740", "36", "5", "26%", "1k", "4"];
     assert!(
         root.split('◆')
             .next()
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>()
-            .windows(7)
+            .windows(6)
             .any(|cells| cells == root_cells),
         "{rows:?}"
     );
@@ -750,8 +740,8 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     assert!(
         task.split_whitespace()
             .collect::<Vec<_>>()
-            .windows(7)
-            .any(|cells| cells == ["720", "24", "3", "20%", "900", "3", "$0.1250"]),
+            .windows(6)
+            .any(|cells| cells == ["720", "24", "3", "20%", "900", "3"]),
         "{rows:?}"
     );
 
@@ -772,13 +762,13 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     let collapsed = rows.iter().find(|row| row.contains(&id)).unwrap();
     let ls = crate::ls_row(listing, chrono::Utc::now());
     // ls reports uncached input: 1,000 prompt tokens minus 260 cached tokens.
-    assert_eq!(&ls[6..13], ["740", "36", "5", "26%", "1k", "4", "$0.2500"]);
+    assert_eq!(&ls[6..12], ["740", "36", "5", "26%", "1k", "4"]);
     assert!(
         collapsed
             .split_whitespace()
             .collect::<Vec<_>>()
-            .windows(7)
-            .any(|cells| cells == &ls[6..13]),
+            .windows(6)
+            .any(|cells| cells == &ls[6..12]),
         "{rows:?}"
     );
 }
@@ -804,7 +794,6 @@ fn parallel_total_includes_both_children_and_its_own_usage() {
     let parallel = tree.usage.totals[&stage("inspect.fork")];
     assert_eq!(parallel.completion_tokens, Some(30));
     assert_eq!(parallel.turns, Some(3));
-    assert_eq!(parallel.cost_usd, Some(0.375));
     assert_eq!(
         tree.usage.totals[&RowKey::Child(right)].prompt_tokens,
         Some(200)
@@ -843,7 +832,6 @@ fn descendant_commit_refreshes_and_stale_snapshot_cannot_regress_rows() {
             prompt_tokens: Some(12800),
             completion_tokens: Some(20),
             turns: Some(2),
-            cost_usd: Some(0.25),
             revision: 2,
             ..Default::default()
         },
@@ -935,7 +923,6 @@ fn three_commits_during_read_coalesce_into_one_followup() {
                 prompt_tokens: Some(12000),
                 completion_tokens: Some(10),
                 turns: Some(1),
-                cost_usd: Some(0.125),
                 revision: 1,
                 ..Default::default()
             },
@@ -947,7 +934,6 @@ fn three_commits_during_read_coalesce_into_one_followup() {
                 prompt_tokens: Some(12800),
                 completion_tokens: Some(20),
                 turns: Some(2),
-                cost_usd: Some(0.25),
                 revision: 2,
                 ..Default::default()
             },
@@ -959,7 +945,6 @@ fn three_commits_during_read_coalesce_into_one_followup() {
                 prompt_tokens: Some(12900),
                 completion_tokens: Some(30),
                 turns: Some(3),
-                cost_usd: Some(0.375),
                 revision: 3,
                 ..Default::default()
             },
