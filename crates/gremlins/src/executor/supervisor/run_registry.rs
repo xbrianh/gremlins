@@ -183,7 +183,7 @@ pub(crate) struct RunRegistry {
     runs: RwLock<HashMap<String, RunHandle>>,
     /// Open control/session connections (the old `CONNECTION_COUNT`).
     connection_count: AtomicUsize,
-    /// Fires `true` to stop the accept loop.
+    /// Prompts the accept loop to recheck idle state; repeated sends notify again.
     shutdown_tx: watch::Sender<bool>,
     /// Per-id async mutexes that serialize `rm`/`resume`/`snapshot`.
     id_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -278,6 +278,12 @@ impl RunRegistry {
         if prev == 1 {
             self.check_idle();
         }
+    }
+
+    /// Recheck liveness when the accept loop receives an idle notification.
+    pub(super) async fn is_idle(&self) -> bool {
+        let runs = self.runs.read().await;
+        self.connection_count.load(Ordering::Relaxed) == 0 && runs.is_empty()
     }
 
     /// Check for idle shutdown: fire when connection count is zero and run map

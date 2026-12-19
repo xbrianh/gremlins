@@ -1,5 +1,6 @@
 //! Tests for the supervisor module.
 
+mod idle_shutdown;
 mod markdown_launch;
 mod resume_context;
 mod resume_dispatch;

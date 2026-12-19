@@ -105,7 +105,7 @@ pub async fn run_supervisor(listener: UnixListener, state_root: PathBuf) {
 }
 
 async fn accept_loop(
-    listener: UnixListener,
+    mut listener: UnixListener,
     state_root: PathBuf,
     registry: Arc<RunRegistry>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -116,32 +116,58 @@ async fn accept_loop(
     let _ = base_process_env();
     let sessions: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
 
-    loop {
+    'accept: loop {
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+                let shutdown_requested = *shutdown_rx.borrow_and_update();
+                if !shutdown_requested || !registry.is_idle().await {
+                    continue;
+                }
+
+                // Close admission before draining: later clients must wait for
+                // the daemon lock rather than join a backlog we're abandoning.
+                socket::unlink_socket(&state_root);
+                let mut waiting = Vec::new();
+                if let Err(error) = drain_backlog(listener, &mut waiting) {
+                    log::error!("supervisor: backlog drain error: {error}");
+                }
+                if waiting.is_empty() {
                     break;
                 }
+                for stream in waiting {
+                    spawn_connection(stream, &registry, &sessions);
+                }
+
+                // Rescued connections must remain usable while admission recovers.
+                listener = loop {
+                    match socket::bind_socket(&state_root) {
+                        Ok(listener) => break listener,
+                        Err(error) => log::error!("supervisor: {error}"),
+                    }
+                    let retry = tokio::time::sleep(std::time::Duration::from_secs(1));
+                    tokio::pin!(retry);
+                    loop {
+                        if registry.is_idle().await {
+                            break 'accept;
+                        }
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                // Notifications are hints, not proof of idleness.
+                                shutdown_rx.borrow_and_update();
+                            }
+                            _ = &mut retry => break,
+                        }
+                    }
+                    if registry.is_idle().await {
+                        break 'accept;
+                    }
+                };
             }
             result = listener.accept() => {
                 match result {
                     Ok((stream, _addr)) => {
-                        log::info!("supervisor: accepted connection");
-                        let registry = Arc::clone(&registry);
-                        let sessions = Arc::clone(&sessions);
-                        tokio::spawn(async move {
-                            let _guard = {
-                                let registry = Arc::clone(&registry);
-                                connection::ConnectionGuard::new(
-                                    {
-                                        let registry = Arc::clone(&registry);
-                                        move || registry.connection_up()
-                                    },
-                                    move || registry.connection_down(),
-                                )
-                            };
-                            handle_connection(stream, registry, sessions).await;
-                        });
+                        spawn_connection(stream, &registry, &sessions);
                     }
                     Err(e) => {
                         log::error!("supervisor: accept error: {e}");
@@ -164,6 +190,49 @@ async fn accept_loop(
     }
 
     socket::unlink_socket(&state_root);
+}
+
+/// Consume the unlinked listener without waiting for new connections.
+fn drain_backlog(
+    listener: UnixListener,
+    waiting: &mut Vec<tokio::net::UnixStream>,
+) -> std::io::Result<()> {
+    let listener = listener.into_std()?;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true)?;
+                waiting.push(tokio::net::UnixStream::from_std(stream)?);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn spawn_connection(
+    stream: tokio::net::UnixStream,
+    registry: &Arc<RunRegistry>,
+    sessions: &SessionRegistry,
+) {
+    log::info!("supervisor: accepted connection");
+    let guard = connection::ConnectionGuard::new(
+        {
+            let registry = Arc::clone(registry);
+            move || registry.connection_up()
+        },
+        {
+            let registry = Arc::clone(registry);
+            move || registry.connection_down()
+        },
+    );
+    let registry = Arc::clone(registry);
+    let sessions = Arc::clone(sessions);
+    tokio::spawn(async move {
+        let _guard = guard;
+        handle_connection(stream, registry, sessions).await;
+    });
 }
 
 async fn handle_connection(
