@@ -193,7 +193,12 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
         })).unwrap(),
     )
     .unwrap();
-    let definition = StaticDefinition::from_source_file(&definition_path, None, None).unwrap();
+    let definition = StaticDefinition::from_source_file(
+        &definition_path,
+        None,
+        &gremlins::config::Config::default(),
+    )
+    .unwrap();
     let mut run = Gremlin::init(
         &format!("agent-log-{phase}"),
         &definition_path,
@@ -201,6 +206,7 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
         &HashMap::new(),
         None,
         &GremlinConfig::default(),
+        std::sync::Arc::new(gremlins::config::Config::default()),
     )
     .unwrap();
     // Direct Gremlin::run does not start the supervisor's run-log writer.

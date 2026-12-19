@@ -12,13 +12,9 @@ use super::super::{error_response, ok_response};
 
 /// Show, set, or clear the TUI chat model override.
 pub(crate) async fn handle_model(request: &Value) -> Value {
-    if let Err(e) = config::init_global() {
-        return error_response(&format!("config init: {e}"));
-    }
-
-    let cfg = match config::global_config() {
+    let cfg = match config::init_global() {
         Ok(cfg) => cfg,
-        Err(e) => return error_response(&format!("config error: {e}")),
+        Err(e) => return error_response(&format!("config init: {e}")),
     };
 
     let clear = request

@@ -12,10 +12,11 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     let source = sandbox.join("pipeline.json");
     let original = r#"{"default_model": "cmd/true", "stages": [{"name": "old", "type": "exec", "options": {"cmds": ["true"]}}]}"#;
     fs::write(&source, original).unwrap();
-    let bytes = StaticDefinition::from_source_file(&source, None, None)
-        .unwrap()
-        .serialize()
-        .unwrap();
+    let bytes =
+        StaticDefinition::from_source_file(&source, None, &crate::config::Config::default())
+            .unwrap()
+            .serialize()
+            .unwrap();
     let dir = sandbox.join("state/gr-snapshot-0001");
     fs::create_dir_all(&dir).unwrap();
     let store = FileSystemStateStore::from_path(dir.clone());
@@ -36,10 +37,11 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     let registry = Arc::new(RunRegistry::new(tx));
     for (index, name) in ["new", "newer"].iter().enumerate() {
         fs::write(&source, original.replace("old", name)).unwrap();
-        let expected_bytes = StaticDefinition::from_source_file(&source, None, None)
-            .unwrap()
-            .serialize()
-            .unwrap();
+        let expected_bytes =
+            StaticDefinition::from_source_file(&source, None, &crate::config::Config::default())
+                .unwrap()
+                .serialize()
+                .unwrap();
         let response = handle_snapshot(&json!({"id": "gr-snapshot"}), &registry).await;
         assert_eq!(response["type"], "ok", "{response}");
         let tree = store.state_tree();

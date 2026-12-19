@@ -94,7 +94,7 @@ async fn run() -> Result<(), String> {
 
     // Initialize config early so cache path resolution (and --clear-cache)
     // respect any configured state-root overrides.
-    gremlins::config::init_global().map_err(|e| e.to_string())?;
+    let settings = gremlins::config::init_global().map_err(|e| e.to_string())?;
 
     // ── resolve cache path (--clear-cache needs it) ──
     let cache_path: PathBuf = match &config.cache {
@@ -188,7 +188,8 @@ async fn run() -> Result<(), String> {
     }
 
     // ── resolve model & cache path early (both needed for key computation) ──
-    let model_spec = comp_agent::resolve_comprehensibility_model(config.model.as_deref())?;
+    let model_spec =
+        comp_agent::resolve_comprehensibility_model(config.model.as_deref(), &settings)?;
 
     let cache_map = cache::load_cache(&cache_path)?;
     eprintln!(
@@ -392,6 +393,7 @@ async fn run() -> Result<(), String> {
         &config.comprehensibility,
         &comp_config_hash,
         Arc::clone(&scoring_sem),
+        Arc::clone(&settings),
     )
     .await?;
 
@@ -452,6 +454,7 @@ async fn run() -> Result<(), String> {
                 &config.maintainability,
                 &maint_config_hash,
                 Arc::clone(&scoring_sem),
+                Arc::clone(&settings),
             )
             .await?;
             (maint_scores, skipped_dirs)

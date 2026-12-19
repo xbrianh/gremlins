@@ -592,12 +592,12 @@ impl<'a> ParallelGroup<'a> {
                 "child {child_id} has no resume cursor"
             )));
         }
+        child.install_config(gremlin.runtime_config.settings.clone());
         if cursor.as_ref().is_none_or(|f| f["done"] != true) {
             if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
                 propagate_selection(&mut child, selection)?;
             }
         }
-        child.runtime_config.limits = gremlin.runtime_config.limits.clone();
         child.runtime_config.registry = Some(registry.clone());
         // Fork snapshots need no external source path, but runtime
         // initialization still requires a display path.

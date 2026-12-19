@@ -164,11 +164,13 @@ pub fn validate_gremlin_id(id: &str) -> Result<GremlinId, String> {
     Ok(GremlinId(id.to_string()))
 }
 
-/// Snapshot of process-global configuration needed by the run loop.
+/// Run-owned settings and environment needed by the run loop.
 /// Populated once at construction time so multiple `Gremlin::run()`
 /// invocations can coexist in one process without reading global state.
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeConfig {
+    /// The settings loaded by the handler that started or resumed this run.
+    pub(crate) settings: Arc<config::Config>,
     pub limits: config::RunLimits,
     /// Explicit resume replacement, already resolved and independent of config.
     pub resolved_model_selection: Option<ResolvedModelSelection>,
@@ -201,15 +203,14 @@ impl RuntimeConfig {
         definition: &StaticDefinition,
         model_override: Option<&str>,
     ) -> Value {
-        let cfg = config::get_global();
+        let cfg = &self.settings;
         let fallback = definition.default_model.to_string();
         let requested = model_override
             .filter(|value| !value.is_empty())
             .or(self.default_model.as_deref())
             .unwrap_or(&fallback);
-        let profile = cfg.as_ref().and_then(|cfg| {
-            config::profile_name(requested).and_then(|name| cfg.model_profiles().get(name))
-        });
+        let profile =
+            config::profile_name(requested).and_then(|name| cfg.model_profiles().get(name));
         let mut exact = self.stage_models_exact.clone();
         exact.extend(self.profile_stage_models_exact.clone());
         let mut prefix = self.stage_models_prefix.clone();
@@ -223,9 +224,8 @@ impl RuntimeConfig {
             models
                 .into_iter()
                 .map(|(key, model)| {
-                    let resolved = cfg
-                        .as_ref()
-                        .and_then(|cfg| config::resolve_model_reference(&model, cfg).ok())
+                    let resolved = config::resolve_model_reference(&model, cfg)
+                        .ok()
                         .unwrap_or(model);
                     (key, resolved)
                 })
@@ -247,52 +247,38 @@ impl RuntimeConfig {
 
     /// Snapshot config and environment, merging CLI profile stage mappings
     /// over the global default profile without changing dispatch precedence.
-    pub(crate) fn snapshot(model_override: Option<&str>) -> Self {
-        let cfg = config::get_global();
-        let (stage_exact, stage_prefix) = cfg
-            .as_ref()
-            .map(|c| c.default_model_by_stage())
-            .map(|(e, p)| (e.clone(), p.clone()))
-            .unwrap_or_default();
+    pub(crate) fn snapshot(cfg: Arc<config::Config>, model_override: Option<&str>) -> Self {
+        let mut runtime = Self {
+            base_process_env: std::env::vars().collect(),
+            ..Self::default()
+        };
+        runtime.apply_settings(cfg, model_override);
+        runtime
+    }
 
-        // Start with the global default profile's model-by-stage (if any).
-        let (mut profile_stage_exact, mut profile_stage_prefix) = cfg
-            .as_ref()
-            .map(|c| c.profile_model_by_stage())
-            .map(|(e, p)| (e.clone(), p.clone()))
-            .unwrap_or_default();
+    fn apply_settings(&mut self, cfg: Arc<config::Config>, model_override: Option<&str>) {
+        let (stage_exact, stage_prefix) = cfg.default_model_by_stage();
+        let (stage_exact, stage_prefix) = (stage_exact.clone(), stage_prefix.clone());
+        let (profile_exact, profile_prefix) = cfg.profile_model_by_stage();
+        let mut profile_stage_exact = profile_exact.clone();
+        let mut profile_stage_prefix = profile_prefix.clone();
 
-        // If the CLI override is `profile/<name>`, merge that profile's
-        // model-by-stage on top (override wins on conflict).
-        if let Some(raw) = model_override {
-            if let Some(profile_name) = config::profile_name(raw) {
-                if let Some(cfg) = cfg.as_ref() {
-                    if let Some(map) = cfg.model_by_stage_for_profile(profile_name) {
-                        let (ov_exact, ov_prefix) = config::parse_stage_models(Some(map));
-                        profile_stage_exact.extend(ov_exact);
-                        profile_stage_prefix.extend(ov_prefix);
-                    }
-                }
+        if let Some(profile_name) = model_override.and_then(config::profile_name) {
+            if let Some(map) = cfg.model_by_stage_for_profile(profile_name) {
+                let (exact, prefix) = config::parse_stage_models(Some(map));
+                profile_stage_exact.extend(exact);
+                profile_stage_prefix.extend(prefix);
             }
         }
 
-        let default_model = cfg
-            .as_ref()
-            .and_then(|c| c.default_model().map(String::from));
-        let default_task_models = cfg.as_ref().and_then(|c| c.default_task_models().cloned());
-        let base_process_env: HashMap<String, String> = std::env::vars().collect();
-        Self {
-            limits: cfg.as_ref().map(|c| c.limits().clone()).unwrap_or_default(),
-            resolved_model_selection: None,
-            stage_models_exact: stage_exact,
-            stage_models_prefix: stage_prefix,
-            profile_stage_models_exact: profile_stage_exact,
-            profile_stage_models_prefix: profile_stage_prefix,
-            default_model,
-            default_task_models,
-            base_process_env,
-            registry: None,
-        }
+        self.limits = cfg.limits().clone();
+        self.default_model = cfg.default_model().map(String::from);
+        self.default_task_models = cfg.default_task_models().cloned();
+        self.settings = cfg;
+        self.stage_models_exact = stage_exact;
+        self.stage_models_prefix = stage_prefix;
+        self.profile_stage_models_exact = profile_stage_exact;
+        self.profile_stage_models_prefix = profile_stage_prefix;
     }
 }
 
@@ -593,12 +579,10 @@ impl Gremlin {
             }
         };
 
-        // Snapshot the runtime config before gremlin_id is moved.
-        let selection_profile = raw
-            .get("model_selection_profile")
-            .map(|value| value.as_str().unwrap_or(""))
-            .unwrap_or_else(|| model_override.as_deref().unwrap_or(""));
-        let runtime_config = RuntimeConfig::snapshot(Some(selection_profile));
+        let runtime_config = RuntimeConfig {
+            base_process_env: std::env::vars().collect(),
+            ..RuntimeConfig::default()
+        };
         let enclosing_model = raw
             .get("enclosing_model")
             .and_then(Value::as_str)
@@ -641,6 +625,17 @@ impl Gremlin {
             run_log: None,
             resume_cursor: None,
         })
+    }
+
+    /// Install the settings selected by the handler reopening this run.
+    pub(crate) fn install_config(&mut self, config: Arc<config::Config>) {
+        let selection_profile = self
+            .state
+            .read_field("model_selection_profile")
+            .map(|value| value.as_str().unwrap_or("").to_owned())
+            .unwrap_or_else(|| self.model_override.clone().unwrap_or_default());
+        self.runtime_config
+            .apply_settings(config, Some(&selection_profile));
     }
 
     /// Load only the clean commands from the run's hermetic `definition.json`
@@ -1206,7 +1201,8 @@ mod tests {
     }
 
     fn load_definition(fx: &GitSandbox) -> StaticDefinition {
-        StaticDefinition::from_source_file(fx.definition_path(), None, None).unwrap()
+        StaticDefinition::from_source_file(fx.definition_path(), None, &config::Config::default())
+            .unwrap()
     }
 
     fn init_definition(
@@ -1225,6 +1221,7 @@ mod tests {
                 ephemeral,
                 ..Default::default()
             },
+            Arc::new(config::Config::default()),
         )
     }
 
@@ -2051,7 +2048,7 @@ mod tests {
        Implement: profile/task
  "#,
         ));
-        config::init_global().unwrap();
+        let settings = Arc::new(config::Config::load().unwrap());
         let path = sandbox.join("demo.json");
         std::fs::write(
             &path,
@@ -2062,8 +2059,7 @@ mod tests {
         )
         .unwrap();
         let definition =
-            StaticDefinition::from_source_file(&path, Some("profile/launch"), Some("profile/base"))
-                .unwrap();
+            StaticDefinition::from_source_file(&path, Some("profile/launch"), &settings).unwrap();
         let mut gremlin = Gremlin::init(
             "audit",
             &path,
@@ -2071,6 +2067,7 @@ mod tests {
             &HashMap::new(),
             Some("profile/launch"),
             &GremlinConfig::default(),
+            settings,
         )
         .unwrap();
         let state = gremlin.state.state_tree();
@@ -2107,7 +2104,6 @@ mod tests {
         assert_eq!(client.model(), "enclosing");
         let client = gremlin.resolve_client(&unpinned, None).unwrap();
         assert_eq!(client.model(), "profile-plan");
-        config::clear_global();
     }
 
     // --- RuntimeConfig::snapshot model-override merge ---
@@ -2129,7 +2125,7 @@ model-profiles:
       compile: cmd/drag-compile
 "#,
         ));
-        config::init_global().unwrap();
+        let settings = Arc::new(config::Config::load().unwrap());
 
         for (selection, expected) in [
             (
@@ -2149,7 +2145,7 @@ model-profiles:
                 vec![("plan", "cmd/deep-plan"), ("review", "cmd/deep-review")],
             ),
         ] {
-            let config = RuntimeConfig::snapshot(selection);
+            let config = RuntimeConfig::snapshot(settings.clone(), selection);
             for (stage, model) in expected {
                 assert_eq!(
                     config.profile_stage_models_exact.get(stage).unwrap(),
@@ -2161,7 +2157,5 @@ model-profiles:
                 assert!(!config.profile_stage_models_exact.contains_key("compile"));
             }
         }
-
-        config::clear_global();
     }
 }

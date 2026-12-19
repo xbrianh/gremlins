@@ -237,14 +237,16 @@ model-profiles:
         .unwrap()
         .remove("model_selection_profile");
     state::write_state(&dir, legacy.as_object().unwrap()).unwrap();
-    let legacy_worker = Gremlin::from(&id).unwrap();
+    let mut legacy_worker = Gremlin::from(&id).unwrap();
+    legacy_worker.install_config(crate::config::init_global().unwrap());
     assert_eq!(
         legacy_worker.runtime_config.profile_stage_models_exact["mapped"],
         "cmd/echo launch-mapped"
     );
     legacy["model_selection_profile"] = json!("");
     state::write_state(&dir, legacy.as_object().unwrap()).unwrap();
-    let empty_worker = Gremlin::from(&id).unwrap();
+    let mut empty_worker = Gremlin::from(&id).unwrap();
+    empty_worker.install_config(crate::config::init_global().unwrap());
     assert!(!empty_worker
         .runtime_config
         .profile_stage_models_exact
@@ -258,6 +260,7 @@ model-profiles:
         Value::Null
     );
     let mut flagged = Gremlin::from(&id).unwrap();
+    flagged.install_config(crate::config::init_global().unwrap());
     flagged.init_runtime(None).await.unwrap();
     for expected in [
         "cmd/echo unwanted",
@@ -281,6 +284,7 @@ model-profiles:
     resume(&registry, &id, None).await;
     assert_eq!(fs::read(dir.join("definition.json")).unwrap(), snapshot);
     let mut worker = Gremlin::from(&id).unwrap();
+    worker.install_config(crate::config::init_global().unwrap());
     assert_eq!(
         worker.model_override.as_deref(),
         Some("cmd/echo replacement")

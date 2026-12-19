@@ -67,10 +67,9 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     let reload = |cap| {
         std::fs::write(&settings_path, format!("max-tool-output-bytes: {cap}\n")).unwrap();
-        config::init_global().unwrap();
+        Arc::new(config::Config::load().unwrap())
     };
-    reload(256);
-    small.runtime_config = RuntimeConfig::snapshot(None);
+    small.runtime_config = RuntimeConfig::snapshot(reload(256), None);
 
     let large_dir = sandbox.join("large-state");
     std::fs::create_dir_all(large_dir.join("artifacts")).unwrap();
@@ -81,13 +80,13 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
             .unwrap(),
     )
     .unwrap();
-    reload(4096);
+    let large_settings = reload(4096);
     let mut large = GremlinBuilder::new([]).id("gr-large-limits").at(
         large_dir,
         None,
         sandbox.path().to_path_buf(),
     );
-    large.runtime_config = RuntimeConfig::snapshot(None);
+    large.runtime_config = RuntimeConfig::snapshot(large_settings, None);
 
     let payload = format!("cap-probe-{}", "x".repeat(8192));
     let path = sandbox.join("probe.txt");
@@ -114,7 +113,8 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     }
 
     // A third configuration must affect neither already-created runtime.
-    reload(64);
+    let _ = reload(64);
+    config::init_global().unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             execute(&mut small, &small_spec),

@@ -503,6 +503,7 @@ mod tests {
                 ephemeral: true,
                 ..Default::default()
             },
+            std::sync::Arc::new(gremlins::config::Config::default()),
         )
         .unwrap();
         let id = fixture.id.to_string();
@@ -823,6 +824,7 @@ mod tests {
                 ephemeral: true,
                 ..Default::default()
             },
+            std::sync::Arc::new(gremlins::config::Config::default()),
         )
         .unwrap();
         resp["gremlins"]

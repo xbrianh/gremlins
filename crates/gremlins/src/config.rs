@@ -977,12 +977,6 @@ pub fn resolve_model_reference(spec: &str, config: &Config) -> Result<String, St
     Ok(profile.model.clone())
 }
 
-/// Resolve a `model:` / `default-model:` value through the global config.
-pub fn resolve_model_with_global(spec: &str) -> Result<String, String> {
-    let config = global_config().map_err(|e| e.to_string())?;
-    resolve_model_reference(spec, &config)
-}
-
 /// Merge a stage-level `task-models` map over the global
 /// `default-task-models`, and resolve every value through profiles.
 ///

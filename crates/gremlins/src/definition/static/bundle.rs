@@ -91,7 +91,9 @@ mod tests {
             bundled["stages"][0]["prompt"],
             json!(["Review from custom overlay"])
         );
-        let loaded = StaticDefinition::from_source_file(&path, None, None).unwrap();
+        let loaded =
+            StaticDefinition::from_source_file(&path, None, &crate::config::Config::default())
+                .unwrap();
         assert_eq!(
             loaded.to_expanded_json()["stages"][0]["prompt"],
             bundled["stages"][0]["prompt"]
@@ -122,9 +124,10 @@ mod tests {
         let json_path = sandbox.join("bundle.json");
         fs::write(&json_path, serde_json::to_vec(&bundled).unwrap()).unwrap();
         assert_eq!(bundle_definition(&json_path).unwrap(), bundled);
-        let loaded = StaticDefinition::from_source_file(&json_path, None, None).unwrap();
+        let settings = crate::config::Config::load().unwrap();
+        let loaded = StaticDefinition::from_source_file(&json_path, None, &settings).unwrap();
         let snapshot = loaded.to_expanded_json();
-        let source = StaticDefinition::from_source_file(&path, None, None).unwrap();
+        let source = StaticDefinition::from_source_file(&path, None, &settings).unwrap();
         assert_eq!(snapshot["stages"], source.to_expanded_json()["stages"]);
         assert_eq!(
             snapshot["default_task_models"],

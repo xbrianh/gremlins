@@ -404,6 +404,7 @@ async fn run_producer(
             ephemeral: true,
             ..Default::default()
         },
+        Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     // A same-named file outside the producer's artifact checkout must not satisfy Done.
@@ -537,6 +538,7 @@ fn init_gremlin(
             ephemeral: true,
             ..Default::default()
         },
+        Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     // A same-named file outside the producer's artifact checkout must not satisfy Done.
@@ -701,7 +703,7 @@ fn callers_resolve_baseline_producer_and_consumer_to_one_key() {
         let path = overlay.join(format!("{name}.gremlin.md"));
         fs::copy(source.join(format!("{name}.gremlin.md")), &path).unwrap();
         let def =
-            crate::definition::StaticDefinition::from_source_file(&path, Some("cmd/true"), None)
+            crate::definition::StaticDefinition::from_source_file(&path, Some("cmd/true"), &crate::config::Config::default())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
         let json = def.to_expanded_json();
         let (mut captures, mut implements) = (Vec::new(), Vec::new());

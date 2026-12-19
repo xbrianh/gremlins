@@ -23,6 +23,7 @@ impl Fixture {
             "helpful",
             sandbox.path(),
             &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         gremlin

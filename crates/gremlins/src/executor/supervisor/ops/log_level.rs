@@ -106,6 +106,7 @@ mod tests {
             "helpful",
             project.path(),
             &HashMap::new(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let store = gremlin.state.store_handle();

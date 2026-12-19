@@ -610,6 +610,7 @@ async fn handle_artifact_reads_live_run_map_store() {
         "helpful",
         &project_root,
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let id = gremlin.id.to_string();
@@ -772,6 +773,7 @@ fn create_chat_gremlin_seeds_project_root() {
         "you are helpful",
         &project_root,
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
 
@@ -813,6 +815,7 @@ fn create_chat_gremlin_seeds_environment() {
         "you are helpful",
         &project_root,
         &env,
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
 
@@ -833,6 +836,7 @@ async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
         "helpful",
         sandbox.path(),
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let dir = gremlin.state.state_dir();
@@ -924,6 +928,7 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
         "helpful",
         &project_root,
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let id = gremlin.id.to_string();

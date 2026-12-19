@@ -49,9 +49,15 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     let suffix = crate::executor::state::token_hex(8);
     let id = format!("chat-interrupt-{suffix}");
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-    let gremlin =
-        super::super::create_chat_gremlin(&id, &model, "", sandbox.path(), &Default::default())
-            .unwrap();
+    let gremlin = super::super::create_chat_gremlin(
+        &id,
+        &model,
+        "",
+        sandbox.path(),
+        &Default::default(),
+        std::sync::Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
     let checkpoint = gremlin.definition.clone_box();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
@@ -162,6 +168,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         "",
         sandbox.path(),
         &Default::default(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
@@ -309,6 +316,7 @@ async fn background_notices_follow_wake_delivery() {
         "",
         sandbox.path(),
         &Default::default(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();

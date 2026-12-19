@@ -68,6 +68,7 @@ impl Fixture {
                 ephemeral: true,
                 ..Default::default()
             },
+            std::sync::Arc::new(gremlins::config::Config::default()),
         )
         .unwrap();
         let id = gremlin.id.to_string();

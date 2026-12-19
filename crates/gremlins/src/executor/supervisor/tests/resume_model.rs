@@ -54,7 +54,9 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
     fs::create_dir_all(project.join(".gremlins")).unwrap();
     let source = project.join(".gremlins/demo.json");
     fs::write(&source, SOURCE).unwrap();
-    let definition = StaticDefinition::from_source_file(&source, None, None).unwrap();
+    let definition =
+        StaticDefinition::from_source_file(&source, None, &crate::config::Config::default())
+            .unwrap();
     let dir = sandbox.join(format!("state/{ID}-0001"));
     fs::create_dir_all(dir.join("artifacts")).unwrap();
     fs::write(dir.join("definition.json"), definition.serialize().unwrap()).unwrap();

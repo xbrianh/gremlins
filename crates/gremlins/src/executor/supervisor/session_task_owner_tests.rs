@@ -18,6 +18,7 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
             "helpful",
             dir.path(),
             &HashMap::new(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let cancel = CancelToken::new();
@@ -247,6 +248,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         "helpful",
         dir.path(),
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     live.state.patch(
@@ -265,6 +267,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         "helpful",
         dir.path(),
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     parked.state.patch(
@@ -325,6 +328,7 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
         "helpful",
         dir.path(),
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let run_cancel = CancelToken::new();

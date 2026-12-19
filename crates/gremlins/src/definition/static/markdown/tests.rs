@@ -19,8 +19,12 @@ fn repository_markdown_pipelines_load() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     for name in ["local", "gh", "qa", "undrag", "drag-optimizer"] {
         let path = root.join(".gremlins").join(format!("{name}.gremlin.md"));
-        StaticDefinition::from_source_file(&path, Some("cmd/true"), None)
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        StaticDefinition::from_source_file(
+            &path,
+            Some("cmd/true"),
+            &crate::config::Config::default(),
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     }
 }
 
@@ -141,7 +145,8 @@ printf clean
             "land":{"options":{"timeout":10},"land_cmds":["printf land"],"clean_cmds":["printf clean"]}
         })
     );
-    let definition = StaticDefinition::from_source_file(&path, None, None).unwrap();
+    let definition =
+        StaticDefinition::from_source_file(&path, None, &crate::config::Config::default()).unwrap();
     let snapshot = definition.to_expanded_json();
     assert_eq!(snapshot["name"], "demo");
     assert_eq!(snapshot["default_model"], "cmd/true");
@@ -202,7 +207,7 @@ fn markdown_bind_validation_reports_binding_location() {
             "---\ndescription: Bind validation\nmodel: cmd/true\narguments.brief: filepath?\narguments.issue: string?\narguments.review_notes: string?\n{bindings}\n"
         );
         let (path, _) = write(&sandbox, &source);
-        let error = StaticDefinition::from_source_file(&path, None, None)
+        let error = StaticDefinition::from_source_file(&path, None, &crate::config::Config::default())
             .unwrap_err()
             .to_string();
         assert!(
@@ -219,7 +224,9 @@ fn markdown_header_task_model_profile() {
         "model-profiles:\n  reviewer:\n    model: openai/reviewer\n",
     ));
     let (path, _) = write(&sandbox, "---\ndescription: Review\nmodel: cmd/true\ntask-models.Scout: profile/reviewer\n---\nReview the work.");
-    let definition = StaticDefinition::from_source_file(&path, None, None).unwrap();
+    let definition =
+        StaticDefinition::from_source_file(&path, None, &crate::config::Config::load().unwrap())
+            .unwrap();
     assert_eq!(
         definition.to_expanded_json()["default_task_models"],
         json!({"Scout":"openai/reviewer"})
@@ -239,7 +246,12 @@ fn markdown_description_and_prose() {
             {"type":"agent","name":"agent","prompt":["Read the brief.\n\nThen implement it."]}
         ])
     );
-    let definition = StaticDefinition::from_source_file(&path, Some("cmd/true"), None).unwrap();
+    let definition = StaticDefinition::from_source_file(
+        &path,
+        Some("cmd/true"),
+        &crate::config::Config::default(),
+    )
+    .unwrap();
     assert_eq!(
         definition.to_expanded_json()["stages"][0]["prompt"],
         json!(["Read the brief.\n\nThen implement it."])
@@ -295,7 +307,7 @@ fn markdown_exact_payload_strings() {
             &stage["options"]["cmds"]
         };
         assert_eq!(actual, &json!([expected]), "{body}");
-        StaticDefinition::from_source_file(&path, None, None).unwrap();
+        StaticDefinition::from_source_file(&path, None, &crate::config::Config::default()).unwrap();
     }
 }
 
@@ -319,7 +331,8 @@ fn markdown_prompt_files_precede_inline_body() {
         parse(&path, &overlay).unwrap()["stages"][0]["prompt"],
         expected
     );
-    let definition = StaticDefinition::from_source_file(&path, None, None).unwrap();
+    let definition =
+        StaticDefinition::from_source_file(&path, None, &crate::config::Config::default()).unwrap();
     assert_eq!(
         definition.to_expanded_json()["stages"][0]["prompt"],
         expected

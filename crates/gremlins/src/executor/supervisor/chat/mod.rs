@@ -183,22 +183,16 @@ pub(crate) async fn handle_chat(
     }
 
     // 1. Init config
-    if let Err(e) = config::init_global() {
-        let resp = error_response(&format!("config init: {e}"));
-        let _ = writer.write_json_line(&resp).await;
-        return;
-    }
-
-    let project_root = project_root.unwrap_or_else(config::project_root);
-
-    let cfg = match config::global_config() {
+    let cfg = match config::init_global() {
         Ok(cfg) => cfg,
         Err(e) => {
-            let resp = error_response(&format!("config error: {e}"));
+            let resp = error_response(&format!("config init: {e}"));
             let _ = writer.write_json_line(&resp).await;
             return;
         }
     };
+
+    let project_root = project_root.unwrap_or_else(config::project_root);
 
     // 2. Resolve the chat model through the TUI model resolver:
     //    tui.json -> tui-model -> default-model. The resolver returns a
@@ -247,6 +241,7 @@ pub(crate) async fn handle_chat(
         &system_prompt,
         &project_root,
         &env,
+        Arc::clone(&cfg),
     )
     .await
     {
@@ -343,6 +338,7 @@ pub(super) async fn resolve_chat_handle(
     system_prompt: &str,
     project_root: &Path,
     env: &HashMap<String, String>,
+    cfg: Arc<config::Config>,
 ) -> Result<ChatGremlinHandle, Value> {
     // Run-map reads (`contains_run`, `reserve_chat_id`) go through the
     // registry; every session-scoped operation uses `session_task`.
@@ -382,6 +378,7 @@ pub(super) async fn resolve_chat_handle(
         system_prompt,
         project_root,
         env,
+        Arc::clone(&cfg),
     )
     .await
 }
@@ -414,6 +411,7 @@ async fn spawn_fresh_chat_gremlin(
     system_prompt: &str,
     project_root: &Path,
     env: &HashMap<String, String>,
+    cfg: Arc<config::Config>,
 ) -> Result<ChatGremlinHandle, Value> {
     let chat_run_id = session_task.get_chat_run_id().await;
     let id = match &chat_run_id {
@@ -425,7 +423,7 @@ async fn spawn_fresh_chat_gremlin(
     };
     // Parking commits the reservation atomically; every setup failure leaves
     // the advertised identity owned by the session until retry or teardown.
-    let gremlin = create_chat_gremlin(&id, chat_model, system_prompt, project_root, env)
+    let gremlin = create_chat_gremlin(&id, chat_model, system_prompt, project_root, env, cfg)
         .map_err(|error| error_response(&error))?;
     if session_task.is_closed().await {
         return Err(error_response("session closed"));
@@ -500,6 +498,7 @@ pub(crate) fn create_chat_gremlin(
     system_prompt: &str,
     project_root: &Path,
     env: &HashMap<String, String>,
+    cfg: Arc<config::Config>,
 ) -> Result<Gremlin, String> {
     use crate::executor::gremlin::RuntimeConfig;
     use crate::executor::state::StateData;
@@ -541,7 +540,7 @@ pub(crate) fn create_chat_gremlin(
 
     // Chat definitions are never serialized — skip the definition.json blob.
 
-    let runtime_config = RuntimeConfig::snapshot(None);
+    let runtime_config = RuntimeConfig::snapshot(cfg, None);
     let client = ModelClient::from_uri(default_model.clone())
         .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
 

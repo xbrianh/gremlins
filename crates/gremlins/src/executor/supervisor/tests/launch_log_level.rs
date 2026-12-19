@@ -32,6 +32,7 @@ async fn launch_rejects_failed_options_write_before_registration() {
         "helpful",
         &sandbox.join("project"),
         &HashMap::new(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let dir = gremlin.state.state_dir();

@@ -1772,8 +1772,10 @@ mod tests {
             format!("---\ndescription: Runtime integration\nmodel: cmd/true\n---\n{source}"),
         )
         .unwrap();
-        gremlin.definition =
-            Box::new(StaticDefinition::from_source_file(&path, None, None).unwrap());
+        gremlin.definition = Box::new(
+            StaticDefinition::from_source_file(&path, None, &crate::config::Config::default())
+                .unwrap(),
+        );
         gremlin.definition_path = Some(path);
         gremlin
             .state
@@ -2408,8 +2410,12 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             return;
         }
 
-        let definition =
-            StaticDefinition::from_source_file(fx.definition_path(), None, None).unwrap();
+        let definition = StaticDefinition::from_source_file(
+            fx.definition_path(),
+            None,
+            &crate::config::Config::default(),
+        )
+        .unwrap();
         let mut gremlin = Gremlin::init(
             "gr-e2e",
             fx.definition_path(),
@@ -2417,6 +2423,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             &HashMap::new(),
             None,
             &GremlinConfig::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let code = gremlin.run(None).await.unwrap();

@@ -34,6 +34,7 @@ impl Gremlin {
         stage_inputs: &HashMap<String, String>,
         model_override: Option<&str>,
         config: &GremlinConfig,
+        settings: std::sync::Arc<config::Config>,
     ) -> Result<Gremlin, RunError> {
         let has_native_stage = validate_launch(definition_name, _definition, config)?;
         let gremlin_id = reserve_launch(definition_name, config)?;
@@ -57,7 +58,7 @@ impl Gremlin {
             config,
         )?;
 
-        let runtime_config = RuntimeConfig::snapshot(model_override);
+        let runtime_config = RuntimeConfig::snapshot(settings, model_override);
 
         write_launch_snapshot(
             _definition,

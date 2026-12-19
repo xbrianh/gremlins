@@ -295,6 +295,7 @@ async fn race(stop: bool) {
         "helpful",
         sandbox.path(),
         &Default::default(),
+        std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
     let terminal_writes = Arc::new(AtomicUsize::new(0));
@@ -395,6 +396,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             "helpful",
             sandbox.path(),
             &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let commands = gremlin.background_commands.clone().unwrap();

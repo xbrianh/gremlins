@@ -48,10 +48,10 @@ impl StaticDefinition {
     pub fn from_source_file(
         path: &Path,
         model_override: Option<&str>,
-        config_default_model: Option<&str>,
+        settings: &config::Config,
     ) -> Result<Self, SchemaError> {
         if markdown_definition_name(path).is_none() {
-            return Self::from_json_file(path, model_override, config_default_model);
+            return Self::from_json_file(path, model_override, settings);
         }
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if !path.is_file() {
@@ -61,14 +61,12 @@ impl StaticDefinition {
         }
         let overlay = overlay_for(&path);
         let (expanded, sources) = super::markdown::parse_with_sources(&path, &overlay)?;
-        let settings = config::global_config()
-            .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;
         let mut definition = from_expanded_value(
             expanded.clone(),
             &path,
             model_override,
-            config_default_model,
-            Some(&settings),
+            settings.default_model(),
+            Some(settings),
         )
         .map_err(|error| contextual_error(error, &sources, &path))?;
         definition.warnings = super::markdown::diagnostics::check(&expanded, &sources)?;
@@ -80,7 +78,7 @@ impl StaticDefinition {
     fn from_json_file(
         path: &Path,
         model_override: Option<&str>,
-        config_default_model: Option<&str>,
+        settings: &config::Config,
     ) -> Result<Self, SchemaError> {
         if path.extension().is_none_or(|extension| extension != "json") {
             return Err(SchemaError::Generic(format!(
@@ -103,14 +101,12 @@ impl StaticDefinition {
             msg: error.to_string(),
         })?;
 
-        let settings = config::global_config()
-            .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;
         from_expanded_value(
             expanded,
             &path,
             model_override,
-            config_default_model,
-            Some(&settings),
+            settings.default_model(),
+            Some(settings),
         )
         .map_err(json_stage_error)
     }
@@ -1400,7 +1396,11 @@ model-profiles:
                     for (loader, result) in [
                         (
                             "file",
-                            StaticDefinition::from_source_file(&path, None, None),
+                            StaticDefinition::from_source_file(
+                                &path,
+                                None,
+                                &crate::config::Config::default(),
+                            ),
                         ),
                         (
                             "expanded",
@@ -1433,14 +1433,15 @@ model-profiles:
         model_override: Option<&str>,
         config_default_model: Option<&str>,
     ) -> (Sandbox, StaticDefinition) {
-        let sandbox = Sandbox::with_config(Some(PROFILE_SETTINGS));
+        let settings_yaml = match config_default_model {
+            Some(model) => format!("{PROFILE_SETTINGS}\ndefault-model: {model}\n"),
+            None => PROFILE_SETTINGS.to_owned(),
+        };
+        let sandbox = Sandbox::with_config(Some(&settings_yaml));
+        let settings = config::Config::load().unwrap();
         let definition_path = write_definition(&sandbox, definition_json);
-        let def = StaticDefinition::from_source_file(
-            &definition_path,
-            model_override,
-            config_default_model,
-        )
-        .expect("profile reference must resolve through the JSON loader");
+        let def = StaticDefinition::from_source_file(&definition_path, model_override, &settings)
+            .expect("profile reference must resolve through the JSON loader");
         (sandbox, def)
     }
 
@@ -1885,8 +1886,12 @@ model-profiles:
             let definition_path =
                 write_definition(&sandbox, r#"{ "default_model": "cmd/true", "stages": [] }"#);
 
-            let err = StaticDefinition::from_source_file(&definition_path, None, None)
-                .expect_err("an invalid settings default-task-models spec must fail the load");
+            let err = StaticDefinition::from_source_file(
+                &definition_path,
+                None,
+                &crate::config::Config::load().unwrap(),
+            )
+            .expect_err("an invalid settings default-task-models spec must fail the load");
             let msg = err.to_string();
             assert!(
                 msg.contains("invalid default-task-models entry"),
@@ -1954,7 +1959,12 @@ model-profiles:
         let sandbox = Sandbox::with_config(Some(settings));
         let definition_path = write_definition(&sandbox, definition);
 
-        let err = StaticDefinition::from_source_file(&definition_path, None, None).expect_err(
+        let err = StaticDefinition::from_source_file(
+            &definition_path,
+            None,
+            &crate::config::Config::load().unwrap(),
+        )
+        .expect_err(
             "an invalid profile task-model overridden by a stage entry must still be rejected",
         );
         let msg = err.to_string();

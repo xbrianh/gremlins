@@ -16,8 +16,11 @@ impl Project {
             "local.gremlin.md",
             &format!("---\ndescription: Test\nmodel: cmd/true\n---\n{body}"),
         );
-        let definition =
-            crate::definition::r#static::StaticDefinition::from_source_file(&path, None, None)?;
+        let definition = crate::definition::r#static::StaticDefinition::from_source_file(
+            &path,
+            None,
+            &crate::config::Config::default(),
+        )?;
         Ok(definition.warnings().to_vec())
     }
 }

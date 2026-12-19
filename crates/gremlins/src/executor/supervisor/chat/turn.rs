@@ -589,6 +589,7 @@ mod tests {
             "",
             tmp.path(),
             &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let (shutdown, _) = watch::channel(false);
@@ -633,6 +634,7 @@ mod tests {
             "",
             tmp.path(),
             &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let (shutdown, _) = watch::channel(false);
@@ -736,6 +738,7 @@ mod tests {
             "",
             tmp.path(),
             &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let (shutdown, _) = watch::channel(false);
@@ -781,6 +784,7 @@ mod tests {
             "",
             tmp.path(),
             &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
         let store = gremlin.state.store_handle();

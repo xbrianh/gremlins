@@ -70,7 +70,7 @@ async fn session_background_lifecycle() {
             "helpful",
             sandbox.path(),
             &Default::default(),
-        )
+         std::sync::Arc::new(crate::config::Config::default()))
         .unwrap();
         let commands = gremlin.background_commands.clone().unwrap();
         let streams = CommandStreams::new(gremlin.state.store_handle());
