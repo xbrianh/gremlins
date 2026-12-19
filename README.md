@@ -457,7 +457,7 @@ Commit `settings.yaml` beside your gremlin definitions in the project's overlay
 project's runs and chat, layered over `~/.config/gremlins/settings.yaml`.
 
 The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
-`default-task-models`, `model-profiles`, `max-tool-output-bytes`,
+`default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
 `max-prompt-bytes`, `compaction`, `landscape`, and `backoff`. Unknown keys are
 errors. `paths` configures the daemon and is an error in a project file, with
 any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
@@ -465,8 +465,8 @@ any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
 For each setting, precedence is project file, user file, environment variable,
 then built-in default, with these merge rules:
 
-- `default-model-by-stage` and `default-task-models` merge entry by entry;
-  project entries win.
+- `default-model-by-stage`, `default-task-models`, and `skill-overrides` merge
+  entry by entry; project entries win.
 - `model-profiles` merge by name. A project profile replaces the entire user
   profile of that name, rather than inheriting its fields. A project can refer
   to a profile defined only in the user file.
@@ -1060,6 +1060,43 @@ backoff:
 |---|---|---|
 | `turn-retry` | `[2.0, 5.0, 10.0, 60.0, 120.0]` | Per-attempt backoff, in seconds, for retryable stream errors (429 / 5xx / no-HTTP-status) retried against the same turn. |
 | `timeout-retry` | `[5.0, 15.0, 30.0]` | Per-attempt backoff, in seconds, for stream idle-timeout retries. |
+
+### settings.yaml skill overrides
+
+Use `skill-overrides:` in `~/.config/gremlins/settings.yaml` or
+[project settings](#project-settings) to override individual skills by name:
+
+```yaml
+skill-overrides:
+  code-review: on
+  deploy: name-only
+  release: user-invocable-only
+  legacy: off
+```
+
+| Value | Model's skill index and `LoadSkill` | `/skills` and `/skill` |
+|---|---|---|
+| `on` | As the skill's own `SKILL.md` says | As `SKILL.md` says |
+| `name-only` | Listed by name with no description; `LoadSkill` works | As `SKILL.md` says |
+| `user-invocable-only` | Not listed; `LoadSkill` refuses it | As `SKILL.md` says |
+| `off` | Not found | Not found |
+
+`name-only` does not expose a skill whose `SKILL.md` disables model invocation.
+`user-invocable-only` acts like `disable-model-invocation: true`. Other values
+are errors. Skills remain a chat feature, unavailable to pipeline stages and
+`Task` workers.
+
+Omitted skills retain their declared behavior. Overrides merge by skill name:
+project entries replace matching user entries; omitted project entries inherit
+user overrides. A project can use `on` to restore a skill disabled by the user
+file. An empty map does not clear inherited overrides. Unknown skill names have
+no effect and produce no warning.
+
+Overrides apply after project skills replace user skills of the same name, so
+turning off a project skill does not reveal its user-global counterpart. Project
+skills live in `skills/` under the configured overlay directory. `/skills` and
+`/skill` reread the merged settings when typed; invalid settings report an error
+without listing or activating a skill.
 
 ### settings.yaml landscape settings
 

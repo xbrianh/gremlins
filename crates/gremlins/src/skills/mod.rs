@@ -1,7 +1,7 @@
 //! Operator-defined chat skills (Claude Code `SKILL.md` format).
 //!
 //! Skills are markdown files with YAML frontmatter, placed under
-//! `.gremlins/skills/<name>/SKILL.md` (project) or
+//! `skills/<name>/SKILL.md` under the configured project overlay or
 //! `~/.config/gremlins/skills/<name>/SKILL.md` (user-global). Project skills shadow
 //! user-global skills on name collision.
 //!
@@ -57,6 +57,10 @@ pub struct Skill {
     #[serde(default)]
     pub disable_model_invocation: bool,
 
+    /// List only the name in the model index, preserving operator metadata.
+    #[serde(skip)]
+    pub(crate) model_name_only: bool,
+
     /// When `false`, `/skill <name>` and `/skills` hide this skill from the
     /// operator. Claude Code compatibility field.
     #[serde(alias = "user-invocable", deserialize_with = "deser_bool")]
@@ -96,6 +100,7 @@ impl Default for Skill {
             homepage: String::new(),
             license: String::new(),
             disable_model_invocation: false,
+            model_name_only: false,
             user_invocable: true,
             allowed_tools: Vec::new(),
             body: String::new(),
@@ -405,10 +410,9 @@ pub struct LoadedSkill {
     pub files: Vec<PathBuf>,
 }
 
-/// Discover all skills under `project_root/.gremlins/skills/` and
-/// `~/.config/gremlins/skills/`. Project skills shadow user-global skills on name
-/// collision.
-pub fn discover(project_root: &Path) -> Vec<LoadedSkill> {
+/// Discover skills under the configured project overlay and user config root.
+/// Project skills shadow user-global skills before settings overrides apply.
+pub fn discover(project_root: &Path, config: &crate::config::Config) -> Vec<LoadedSkill> {
     let mut by_name: HashMap<String, LoadedSkill> = HashMap::new();
 
     // User-global skills first.
@@ -418,10 +422,21 @@ pub fn discover(project_root: &Path) -> Vec<LoadedSkill> {
     }
 
     // Project skills second (shadow user-global).
-    let project_dir = project_root.join(".gremlins").join("skills");
+    let project_dir = crate::config::project_overlay_dir(project_root).join("skills");
     for loaded in scan_skills_dir(&project_dir, SkillSource::Project) {
         by_name.insert(loaded.skill.name.clone(), loaded);
     }
+
+    by_name.retain(|name, loaded| {
+        use crate::config::SkillOverride;
+        match config.skill_overrides().get(name) {
+            Some(SkillOverride::Off) => return false,
+            Some(SkillOverride::UserInvocableOnly) => loaded.skill.disable_model_invocation = true,
+            Some(SkillOverride::NameOnly) => loaded.skill.model_name_only = true,
+            Some(SkillOverride::On) | None => {}
+        }
+        true
+    });
 
     let mut skills: Vec<LoadedSkill> = by_name.into_values().collect();
     skills.sort_by(|a, b| a.skill.name.cmp(&b.skill.name));
@@ -515,10 +530,7 @@ pub fn render_index(skills: &[LoadedSkill]) -> String {
     if !project.is_empty() {
         out.push_str("## Project skills\n\n");
         for s in &project {
-            out.push_str(&format!(
-                "- **{}** — {}\n",
-                s.skill.name, s.skill.description
-            ));
+            render_model_entry(&mut out, &s.skill);
         }
         out.push('\n');
     }
@@ -526,10 +538,7 @@ pub fn render_index(skills: &[LoadedSkill]) -> String {
     if !user.is_empty() {
         out.push_str("## User-global skills\n\n");
         for s in &user {
-            out.push_str(&format!(
-                "- **{}** — {}\n",
-                s.skill.name, s.skill.description
-            ));
+            render_model_entry(&mut out, &s.skill);
         }
         out.push('\n');
     }
@@ -539,6 +548,14 @@ pub fn render_index(skills: &[LoadedSkill]) -> String {
     }
 
     out
+}
+
+fn render_model_entry(out: &mut String, skill: &Skill) {
+    if skill.model_name_only {
+        out.push_str(&format!("- **{}**\n", skill.name));
+    } else {
+        out.push_str(&format!("- **{}** — {}\n", skill.name, skill.description));
+    }
 }
 
 /// Render the skill index for the operator's `/skills` command. Hides skills
@@ -949,7 +966,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = discover(&project_root);
+        let loaded = discover(&project_root, &crate::config::Config::default());
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].skill.name, "my-skill");
         assert_eq!(loaded[0].skill.body.trim(), "Do the thing.");
@@ -1000,7 +1017,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = discover(&project_root);
+        let loaded = discover(&project_root, &crate::config::Config::default());
         let shared: Vec<_> = loaded.iter().filter(|s| s.skill.name == "shared").collect();
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].skill.description, "project version");
@@ -1008,6 +1025,76 @@ mod tests {
         assert!(matches!(shared[0].skill.source, SkillSource::Project));
         // User-only skill must be visible (proves user-global discovery ran).
         assert!(loaded.iter().any(|s| s.skill.name == "user-only"));
+    }
+
+    #[test]
+    fn settings_control_skill_visibility_in_the_configured_overlay() {
+        use crate::config::{self, Config};
+
+        let sandbox = crate::test_support::Sandbox::new();
+        let project_root = sandbox.join("project");
+        let overlay = project_root.join("chat-overlay");
+        let user_root = sandbox.join("config");
+        std::fs::create_dir_all(&user_root).unwrap();
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            user_root.join("settings.yaml"),
+            format!(
+                "paths:\n  overlay-dir: {}\nskill-overrides:\n  restored: off\n  terse: name-only\n  manual: user-invocable-only\n  absent: off\n",
+                overlay.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            overlay.join("settings.yaml"),
+            "skill-overrides:\n  restored: on\n  shared: off\n  hidden: name-only\n  private: on\n  missing: off\n",
+        )
+        .unwrap();
+
+        for (root, name, description, flags) in [
+            (user_root.join("skills"), "shared", "User shared", ""),
+            (overlay.join("skills"), "shared", "Project shared", ""),
+            (overlay.join("skills"), "restored", "Restored", ""),
+            (overlay.join("skills"), "terse", "Full description", ""),
+            (overlay.join("skills"), "manual", "Operator only", ""),
+            (overlay.join("skills"), "absent", "Disabled", ""),
+            (
+                overlay.join("skills"),
+                "hidden",
+                "Hidden by skill",
+                "disable-model-invocation: true\n",
+            ),
+            (
+                overlay.join("skills"),
+                "private",
+                "Model only",
+                "user-invocable: false\n",
+            ),
+        ] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n{flags}---\nSkill body\n"),
+            )
+            .unwrap();
+        }
+
+        config::init_global().unwrap();
+        let config = Config::load_for_overlay(&config::project_overlay_dir(&project_root)).unwrap();
+        let skills = discover(&project_root, &config);
+        assert_eq!(
+            render_index(&skills),
+            "## Project skills\n\n- **private** — Model only\n- **restored** — Restored\n- **terse**\n\n"
+        );
+        assert_eq!(
+            render_operator_index(&skills),
+            "project skills:\n  hidden — Hidden by skill\n  manual — Operator only\n  restored — Restored\n  terse — Full description\n"
+        );
+        assert!(find_skill(&skills, "restored", false).is_some());
+        assert!(find_skill(&skills, "manual", false).is_some());
+        assert!(find_skill(&skills, "shared", true).is_none());
+        assert!(find_skill(&skills, "absent", true).is_none());
     }
 
     #[test]

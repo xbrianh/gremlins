@@ -1592,6 +1592,15 @@ pub async fn run() -> Result<(), RunError> {
     Ok(())
 }
 
+fn discover_current_project_skills(
+) -> Result<Vec<gremlins::skills::LoadedSkill>, gremlins::config::ConfigError> {
+    use gremlins::config::{self, Config};
+
+    let root = config::project_root();
+    let config = Config::load_for_overlay(&config::project_overlay_dir(&root))?;
+    Ok(gremlins::skills::discover(&root, &config))
+}
+
 /// Path to the persisted input history file, under `$state_root/tui/`.
 fn history_path() -> std::path::PathBuf {
     gremlins::config::state_root()
@@ -2338,9 +2347,13 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         break;
                                     }
                                     CommandResult::ActivateSkill(name) => {
-                                        // Discover skills to validate the name.
-                                        let project_root = gremlins::config::project_root();
-                                        let skills = gremlins::skills::discover(&project_root);
+                                        let skills = match discover_current_project_skills() {
+                                            Ok(skills) => skills,
+                                            Err(error) => {
+                                                live_area.push_transcript_line(format!("error: {error}"));
+                                                continue;
+                                            }
+                                        };
                                         match gremlins::skills::find_skill(&skills, &name, false) {
                                             Some(_) => {
                                                 if !app.active_skills.contains(&name) {
@@ -2358,8 +2371,13 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         }
                                     }
                                     CommandResult::ListSkills => {
-                                        let project_root = gremlins::config::project_root();
-                                        let skills = gremlins::skills::discover(&project_root);
+                                        let skills = match discover_current_project_skills() {
+                                            Ok(skills) => skills,
+                                            Err(error) => {
+                                                live_area.push_transcript_line(format!("error: {error}"));
+                                                continue;
+                                            }
+                                        };
                                         let index = gremlins::skills::render_operator_index(&skills);
                                         let mut lines: Vec<String> = vec!["> /skills".to_string()];
                                         lines.extend(index.lines().map(String::from));

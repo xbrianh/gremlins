@@ -62,6 +62,16 @@ impl From<PathsSection> for PathOverrides {
 // Config
 // ---------------------------------------------------------------------------
 
+/// Per-skill visibility and invocation override from `settings.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkillOverride {
+    On,
+    NameOnly,
+    UserInvocableOnly,
+    Off,
+}
+
 /// A named model profile from `settings.yaml`.
 ///
 /// A profile is flat: one concrete `model:` spec and an optional
@@ -124,6 +134,7 @@ pub struct Config {
     profile_prefix_stage_models: HashMap<String, String>,
     default_task_models: Option<IndexMap<String, String>>,
     model_profiles: IndexMap<String, ModelProfile>,
+    skill_overrides: IndexMap<String, SkillOverride>,
     path_overrides: PathOverrides,
     limits: RunLimits,
 }
@@ -274,6 +285,8 @@ settings_schemas! {
         default_task_models: Option<IndexMap<String, StrictString>>,
         #[serde(rename = "model-profiles")]
         model_profiles: Option<IndexMap<String, ProfileFile>>,
+        #[serde(rename = "skill-overrides")]
+        skill_overrides: Option<IndexMap<String, SkillOverride>>,
         ;
         #[serde(rename = "max-tool-output-bytes", default)]
         max_tool_output_bytes: Option<u64>,
@@ -315,6 +328,7 @@ impl ProjectConfigFile {
             project.default_model_by_stage,
         );
         merge_settings_map(&mut self.default_task_models, project.default_task_models);
+        merge_settings_map(&mut self.skill_overrides, project.skill_overrides);
         // Profiles are replaced as complete entries, never inherited field by field.
         merge_settings_map(&mut self.model_profiles, project.model_profiles);
         if let Some(mut section) = project.backoff {
@@ -645,6 +659,7 @@ impl Config {
             profile_prefix_stage_models,
             default_task_models: task_models,
             model_profiles,
+            skill_overrides: cfg_file.skill_overrides.unwrap_or_default(),
             path_overrides,
             limits: RunLimits {
                 max_tool_output_bytes,
@@ -696,6 +711,11 @@ impl Config {
     /// The flat model-profile lookup table.
     pub fn model_profiles(&self) -> &IndexMap<String, ModelProfile> {
         &self.model_profiles
+    }
+
+    /// Per-skill overrides, in declaration order.
+    pub fn skill_overrides(&self) -> &IndexMap<String, SkillOverride> {
+        &self.skill_overrides
     }
 
     pub fn path_overrides(&self) -> &PathOverrides {

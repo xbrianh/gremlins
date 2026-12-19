@@ -231,10 +231,13 @@ pub(crate) async fn handle_chat(
 
     // 3. Gather per-turn inputs: skills and system prompt.
     let project_root_for_skills = project_root.clone();
+    let config_for_skills = Arc::clone(&cfg);
     let all_skills = Arc::new(
-        tokio::task::spawn_blocking(move || crate::skills::discover(&project_root_for_skills))
-            .await
-            .unwrap_or_default(),
+        tokio::task::spawn_blocking(move || {
+            crate::skills::discover(&project_root_for_skills, &config_for_skills)
+        })
+        .await
+        .unwrap_or_default(),
     );
     let system_prompt =
         crate::executor::supervisor::chat_system_prompt::chat_system_prompt().to_string();
