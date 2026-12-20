@@ -104,145 +104,217 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
     assert_eq!(app.watch_selection.as_ref(), Some(&ids[1]));
 }
 
-#[test]
-fn live_siblings_keep_exact_selection_and_follow_ownership() {
-    use stage_tree::RowKey;
-    let (mut app, mut live) = fixture();
-    let selected_conversation = app.selected_target.clone();
-    for source in ["run.branch.1.left", "run.branch.1.right"] {
-        let mut boundary = frame(
-            "review",
-            json!({"type":"stage_boundary", "stage":"review",
-            "stage_run_id":"same", "stage_type":"agent", "active":true}),
-        );
-        boundary["corr_id"] = json!(format!("r:{source}:s:review:x:same"));
-        app.observe_lifecycle_frame(&boundary);
-    }
-    for source in ["run.branch.1.left", "run.branch.1.right"] {
-        move_watch_cursor(&mut app, 1);
-        assert_eq!(
-            app.watch_target(),
-            Some(Target::invocation(source, "review", "same"))
-        );
-        assert_eq!(app.selected_target, selected_conversation);
-        let text = rendered(&app, &mut live);
-        assert!(
-            text.contains(&format!("stage: {source} review same")),
-            "{text}"
-        );
-    }
-    app.on_run_started("run.branch.1.left".into(), "branch".into(), String::new());
-    assert!(!app.watch_tree.as_ref().unwrap().rows.iter().any(
-        |row| matches!(&row.key, RowKey::Live { source, .. } if source == "run.branch.1.left")
-    ));
-    app.open_watch_follow("run.branch.1.left".into());
-    move_watch_cursor(&mut app, 1);
-    assert_eq!(
-        app.watch_target(),
-        Some(Target::invocation("run.branch.1.left", "review", "same"))
-    );
+fn sequence_definition() -> StaticDefinition {
+    StaticDefinition::deserialize_owned(
+        &serde_json::to_vec(&json!({
+            "name":"saved", "default_model":"openai/true", "stages":[
+                {"name":"verify-chunk", "type":"sequence", "body":[
+                    {"name":"cmd", "type":"exec", "options":{"cmds":["true"]}}
+                ]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+}
 
-    // An unlisted source can be followed with its existing live identity.
-    let mut boundary = frame(
-        "review",
-        json!({"type":"stage_boundary", "stage":"review",
-        "stage_run_id":"same", "stage_type":"agent", "active":true}),
-    );
-    boundary["corr_id"] = json!("r:orphan:s:review:x:same");
-    app.observe_lifecycle_frame(&boundary);
-    app.open_watch_follow("orphan".into());
-    move_watch_cursor(&mut app, 1);
-    assert_eq!(
-        app.watch_target(),
-        Some(Target::invocation("orphan", "review", "same"))
-    );
-    rendered(&app, &mut live);
-    let leaf_line = live
-        .backend()
+fn sequence_boundary(path: &str, id: &str, active: bool, seconds: u64) -> Value {
+    json!({"ts":seconds * 1000, "seq":seconds,
+        "corr_id":format!("r:run:s:{path}:x:{id}"),
+        "event":{"type":"stage_boundary", "stage":path, "stage_run_id":id,
+            "stage_type":if path == "verify-chunk" { "sequence" } else { "exec" }, "active":active}})
+}
+
+fn sequence_lines(app: &App, live: &mut TestArea) -> Vec<String> {
+    screen_app::compose(live, app, None).unwrap();
+    live.backend()
         .buffer()
         .content
         .chunks(120)
-        .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
-        .find(|line| line.contains("▶ orphan review same"))
-        .expect("orphan leaf is visible");
-    let metrics = leaf_line.split_once("orphan review same").unwrap().1;
-    assert!(!metrics.trim().is_empty(), "metric columns are visible");
-    assert!(
-        metrics.split_whitespace().all(|value| value == "-"),
-        "{leaf_line}"
-    );
-    boundary["event"]["active"] = json!(false);
-    app.observe_lifecycle_frame(&boundary);
-    assert_eq!(app.watch_target(), Some(Target::from_run("orphan")));
-    assert_eq!(app.watch_tree.as_ref().unwrap().cursor, RowKey::Root);
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .skip_while(|line| !line.contains('◷'))
+        .skip(1)
+        .take(app.watch_tree.as_ref().unwrap().rows.len())
+        .collect()
 }
 
 #[test]
-fn live_selection_reconciles_while_definition_is_loading() {
-    use stage_tree::{RowKey, Status};
-    let (mut app, mut live) = fixture();
-    let boundary = frame(
-        "publish",
-        json!({"type":"stage_boundary", "stage":"publish",
-        "stage_run_id":"inv", "stage_type":"agent", "active":true}),
-    );
-    // Lifecycle identities arrive before the followed definition result.
-    app.observe_lifecycle_frame(&boundary);
-    move_watch_cursor(&mut app, 1);
-    let target = Target::invocation("run", "publish", "inv");
-    assert_eq!(app.watch_target(), Some(target.clone()));
-    assert!(matches!(
-        app.watch_tree.as_ref().unwrap().cursor,
-        RowKey::Live { .. }
-    ));
-    app.apply_watch_definition(
-        true,
-        "run",
-        Ok(Box::new(
-            StaticDefinition::deserialize_owned(&definition_bytes()).unwrap(),
-        )),
-        store_queries::WatchHistory {
-            tries: None,
-            statuses: vec![(
-                RowKey::Execution {
-                    path: "publish".into(),
-                    stage_run_id: "inv".into(),
-                },
-                Status::Running,
-            )]
-            .into(),
-        },
-    );
-    assert_eq!(app.watch_target(), Some(target.clone()));
-    assert_eq!(
-        app.watch_tree.as_ref().unwrap().cursor,
-        RowKey::Stage("publish".into())
-    );
-    assert!(!app
-        .watch_tree
-        .as_ref()
-        .unwrap()
-        .rows
-        .iter()
-        .any(|row| matches!(row.key, RowKey::Live { .. })));
-
-    // Reopening with an unreadable definition retains the same live identity.
-    app.open_watch_follow("run".into());
-    move_watch_cursor(&mut app, 1);
-    app.apply_watch_definition(
-        true,
-        "run",
-        Err("definition unavailable".into()),
-        Default::default(),
-    );
-    assert_eq!(app.watch_target(), Some(target));
-    let text = rendered(&app, &mut live);
-    assert!(text.contains("stream error"), "{text}");
-    assert!(text.contains("▶ run publish inv"), "{text}");
-    let mut ended = boundary;
-    ended["event"]["active"] = json!(false);
-    app.observe_lifecycle_frame(&ended);
-    assert_eq!(app.watch_tree.as_ref().unwrap().cursor, RowKey::Root);
+fn saved_sequence_repeated_execs_match_before_after_load_and_reconnect() {
+    use stage_tree::{RowKey, StageTree, Status};
+    let execution = |id: &str| RowKey::Execution {
+        path: "verify-chunk.cmd".into(),
+        stage_run_id: id.into(),
+    };
+    let base = chrono::Utc::now().timestamp() - 20;
+    let mut events = [
+        sequence_boundary("verify-chunk", "sequence", true, 1),
+        sequence_boundary("verify-chunk.cmd", "first", true, 2),
+        sequence_boundary("verify-chunk.cmd", "second", true, 4),
+        sequence_boundary("verify-chunk.cmd", "second", false, 7),
+        sequence_boundary("verify-chunk.cmd", "first", false, 10),
+        sequence_boundary("verify-chunk", "sequence", false, 12),
+    ];
+    for event in &mut events {
+        event["ts"] = json!(base * 1000 + event["ts"].as_i64().unwrap());
+    }
+    let mut snapshots = Vec::new();
+    for preload in [false, true] {
+        let (mut app, mut live) = fixture();
+        let mut history = StageTree::new("run".into());
+        history.load(&sequence_definition());
+        if !preload {
+            app.apply_watch_definition(
+                true,
+                "run",
+                Ok(Box::new(sequence_definition())),
+                Default::default(),
+            );
+        }
+        let mut transitions = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            app.observe_lifecycle_frame(event);
+            apply_watch_frame(&mut app, &mut live, event, 7, &Some(7));
+            history.observe(event);
+            if preload && index == 2 {
+                assert_eq!(app.watch_tree.as_ref().unwrap().rows.len(), 1);
+                assert_eq!(app.watch_tree.as_ref().unwrap().cursor, RowKey::Root);
+                assert_eq!(app.watch_target(), Some(Target::from_run("run")));
+                app.apply_watch_definition(
+                    true,
+                    "run",
+                    Ok(Box::new(sequence_definition())),
+                    store_queries::WatchHistory {
+                        tries: None,
+                        statuses: history.statuses(),
+                    },
+                );
+            }
+            if preload && index < 2 {
+                continue;
+            }
+            let tree = app.watch_tree.as_ref().unwrap();
+            let mut expected = vec![
+                (RowKey::Root, 0),
+                (RowKey::Stage("verify-chunk".into()), 1),
+                (RowKey::Stage("verify-chunk.cmd".into()), 2),
+            ];
+            if index >= 2 {
+                expected.extend([(execution("first"), 3), (execution("second"), 3)]);
+            }
+            assert_eq!(
+                tree.rows
+                    .iter()
+                    .map(|r| (r.key.clone(), r.depth))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                tree.cursor,
+                if index >= 3 {
+                    execution("first")
+                } else {
+                    RowKey::Root
+                }
+            );
+            assert_eq!(
+                tree.rows[1].status,
+                if index == 5 {
+                    Status::Done
+                } else {
+                    Status::Running
+                }
+            );
+            assert_eq!(
+                tree.rows[2].status,
+                if index >= 3 {
+                    Status::Done
+                } else if index >= 1 {
+                    Status::Running
+                } else {
+                    Status::Pending
+                }
+            );
+            let before_render = chrono::Utc::now().timestamp() - base;
+            let lines = sequence_lines(&app, &mut live);
+            let after_render = chrono::Utc::now().timestamp() - base;
+            let assert_duration = |row: usize, start: i64, end: Option<i64>| {
+                let ends = end.map_or(before_render..=after_render, |end| end..=end);
+                assert!(
+                    ends.into_iter().any(|end| lines[row]
+                        .split_whitespace()
+                        .any(|cell| cell == format!("{}s", end - start))),
+                    "{}",
+                    lines[row]
+                );
+            };
+            assert_duration(1, 1, (index == 5).then_some(12));
+            if index < 2 {
+                if index == 0 {
+                    assert!(lines[2].split_whitespace().any(|cell| cell == "-"));
+                } else {
+                    assert_duration(2, 2, None);
+                }
+            }
+            if index >= 2 {
+                transitions.push(tree.rows.clone());
+                assert_eq!(
+                    tree.rows[3].status,
+                    if index >= 4 {
+                        Status::Done
+                    } else {
+                        Status::Running
+                    }
+                );
+                assert_eq!(
+                    tree.rows[4].status,
+                    if index >= 3 {
+                        Status::Done
+                    } else {
+                        Status::Running
+                    }
+                );
+                assert_duration(3, 2, (index >= 4).then_some(10));
+                assert_duration(4, 4, (index >= 3).then_some(7));
+                app.watch_tree.as_mut().unwrap().cursor = execution("first");
+                assert_eq!(
+                    app.watch_target(),
+                    Some(Target::invocation("run", "verify-chunk.cmd", "first"))
+                );
+            }
+        }
+        let before = app.watch_tree.as_ref().unwrap().rows.clone();
+        apply_watch_frame(
+            &mut app,
+            &mut live,
+            &json!({"type":"reconnected"}),
+            7,
+            &Some(7),
+        );
+        let generation = app.watch_tree.as_mut().unwrap().take_refresh().unwrap();
+        app.apply_watch_boundaries(true, "run", generation, Ok(history.statuses()));
+        assert_eq!(app.watch_tree.as_ref().unwrap().rows, before);
+        assert_eq!(app.watch_tree.as_ref().unwrap().cursor, execution("first"));
+        for id in ["first", "second"] {
+            app.watch_tree.as_mut().unwrap().cursor = execution(id);
+            assert_eq!(
+                app.watch_target(),
+                Some(Target::invocation("run", "verify-chunk.cmd", id))
+            );
+        }
+        app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("verify-chunk.cmd".into());
+        assert_eq!(app.watch_target(), None);
+        app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("verify-chunk".into());
+        assert_eq!(app.watch_target(), None);
+        snapshots.push((
+            transitions,
+            app.watch_tree.as_ref().unwrap().rows.clone(),
+            sequence_lines(&app, &mut live)
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>(),
+        ));
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
 }
 
 #[test]

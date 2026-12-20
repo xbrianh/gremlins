@@ -2,6 +2,7 @@
 use gremlins::events::TaskOutcome;
 use std::collections::HashMap;
 
+use super::executions::RowInterval;
 use super::{RowKey, RowKind, StageRow, Status, MAX_PENDING_KEY_BYTES, MAX_PENDING_STATUSES};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,13 +12,34 @@ pub(super) struct Task {
     pub task: String,
     pub kind: Option<String>,
     pub model: Option<String>,
-    pub outcome: Option<TaskOutcome>,
+    start: Option<u64>,
+    finish: Option<(TaskOutcome, u64)>,
     pub inferred_stopped: bool,
 }
 
 impl Task {
+    pub(super) fn observation(
+        (path, execution, id): (&str, &str, &str),
+        kind: Option<String>,
+        model: Option<String>,
+        outcome: Option<TaskOutcome>,
+        inferred_stopped: bool,
+        timestamp: u64,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            stage_run_id: execution.into(),
+            task: id.into(),
+            kind,
+            model,
+            start: outcome.is_none().then_some(timestamp),
+            finish: outcome.map(|outcome| (outcome, timestamp)),
+            inferred_stopped,
+        }
+    }
+
     pub fn status(&self) -> Status {
-        match self.outcome {
+        match self.finish.map(|(outcome, _)| outcome) {
             Some(TaskOutcome::Succeeded) => Status::Done,
             Some(TaskOutcome::Failed) => Status::Failed,
             Some(TaskOutcome::Cancelled) => Status::Stopped,
@@ -77,6 +99,19 @@ impl Tasks {
         &self.entries
     }
 
+    pub fn intervals(&self) -> impl Iterator<Item = (RowKey, RowInterval)> + '_ {
+        self.entries.iter().map(|task| {
+            (
+                task.key(),
+                RowInterval {
+                    start: task.start,
+                    end: task.finish.map(|(_, timestamp)| timestamp),
+                    running: task.status() == Status::Running,
+                },
+            )
+        })
+    }
+
     pub fn model(&self, path: &str, execution: &str, task: &str) -> Option<&str> {
         let index = self.identities.get(path)?.get(execution)?.get(task)?;
         self.entries[*index].model.as_deref()
@@ -99,12 +134,15 @@ impl Tasks {
     pub fn record(&mut self, task: Task) -> bool {
         if let Some(index) = self.position(&task) {
             let existing = &mut self.entries[index];
-            let changed = (task.outcome.is_some() && existing.outcome != task.outcome)
+            let changed = (task.finish.is_some()
+                && existing.finish.map(|(outcome, _)| outcome)
+                    != task.finish.map(|(outcome, _)| outcome))
                 || (!existing.inferred_stopped && task.inferred_stopped)
                 || (existing.kind.is_none() && task.kind.is_some())
                 || (task.model.is_some() && existing.model != task.model);
-            if task.outcome.is_some() {
-                existing.outcome = task.outcome;
+            existing.start = existing.start.into_iter().chain(task.start).min();
+            if task.finish.is_some() {
+                existing.finish = task.finish;
             }
             if task.model.is_some() {
                 existing.model = task.model;
@@ -166,7 +204,8 @@ impl Tasks {
         for mut task in history {
             if let Some(index) = live.position(&task) {
                 let existing = &live.entries[index];
-                task.outcome = existing.outcome.or(task.outcome);
+                task.start = task.start.into_iter().chain(existing.start).min();
+                task.finish = existing.finish.or(task.finish);
                 task.model = existing.model.clone().or(task.model);
                 task.inferred_stopped |= existing.inferred_stopped;
                 if task.kind.is_none() {
@@ -271,15 +310,23 @@ mod tests {
     use super::{Task, TaskOutcome, Tasks, MAX_PENDING_KEY_BYTES, MAX_PENDING_STATUSES};
 
     fn task(id: &str) -> Task {
-        Task {
-            path: "stage".into(),
-            stage_run_id: "run".into(),
-            task: id.into(),
-            kind: None,
-            model: None,
-            outcome: None,
-            inferred_stopped: false,
-        }
+        Task::observation(("stage", "run", id), None, None, None, false, 2)
+    }
+
+    // Preserve activity in expected merged records without fabricating a finish start.
+    fn completed(activity: Task, outcome: TaskOutcome) -> Task {
+        let finish = Task::observation(
+            (&activity.path, &activity.stage_run_id, &activity.task),
+            None,
+            None,
+            Some(outcome),
+            false,
+            8,
+        );
+        let mut tasks = Tasks::default();
+        tasks.record(activity);
+        tasks.record(finish);
+        tasks.drain_pending().pop().unwrap()
     }
 
     #[test]
@@ -333,8 +380,7 @@ mod tests {
             tasks.record(task("a"));
             tasks.close("stage", "run");
             assert_eq!(tasks.entries()[0].status(), super::Status::Stopped);
-            let mut explicit = task("a");
-            explicit.outcome = Some(outcome);
+            let explicit = completed(task("a"), outcome);
             tasks.record(explicit);
             tasks.record(task("a"));
             assert_eq!(tasks.entries()[0].status(), status);
@@ -351,8 +397,7 @@ mod tests {
         assert!(!tasks.buffer(task("a"), other_pending));
         assert!(tasks.buffer(task("b"), other_pending));
         assert!(!tasks.buffer(task("c"), other_pending));
-        let mut completed = task("a");
-        completed.outcome = Some(TaskOutcome::Succeeded);
+        let mut completed = completed(task("a"), TaskOutcome::Succeeded);
         completed.kind = Some("Build".into());
         assert!(tasks.buffer(completed.clone(), usize::MAX));
         assert!(!tasks.buffer(task("c"), usize::MAX));
@@ -379,7 +424,7 @@ mod tests {
             oversized.task.push('x');
             assert!(!tasks.buffer(oversized.clone(), 0));
             tasks.record(oversized.clone());
-            oversized.outcome = Some(TaskOutcome::Succeeded);
+            oversized = completed(oversized, TaskOutcome::Succeeded);
             assert!(tasks.buffer(oversized.clone(), MAX_PENDING_STATUSES));
             assert_eq!(tasks.entries(), &[boundary, oversized]);
         }
@@ -388,13 +433,11 @@ mod tests {
     #[test]
     fn buffered_seed_counts_only_new_identities_and_preserves_outcomes() {
         let mut tasks = Tasks::default();
-        let mut live = task("live");
-        live.outcome = Some(TaskOutcome::Succeeded);
+        let mut live = completed(task("live"), TaskOutcome::Succeeded);
         live.kind = Some("Build".into());
         tasks.record(live.clone());
         tasks.record(task("live-only"));
-        let mut completed = task("new");
-        completed.outcome = Some(TaskOutcome::Succeeded);
+        let mut completed = completed(task("new"), TaskOutcome::Succeeded);
         completed.kind = Some("Exec".into());
         tasks.buffer_seed(
             vec![
@@ -426,7 +469,7 @@ mod tests {
         tasks.buffer_seed(vec![oversized.clone(), task("accepted")], 0);
         assert_eq!(tasks.entries(), &[task("accepted")]);
         tasks.record(oversized.clone());
-        oversized.outcome = Some(TaskOutcome::Succeeded);
+        oversized = completed(oversized, TaskOutcome::Succeeded);
         tasks.buffer_seed(vec![oversized.clone(), oversized.clone()], usize::MAX);
         assert_eq!(tasks.entries(), &[oversized.clone(), task("accepted")]);
         assert_eq!(tasks.drain_pending().len(), 2);
@@ -445,8 +488,7 @@ mod tests {
         assert!(tasks.record(task("a")));
         assert!(tasks.record(task("b")));
         assert!(!tasks.record(task("a")));
-        let mut completed = task("a");
-        completed.outcome = Some(TaskOutcome::Succeeded);
+        let mut completed = completed(task("a"), TaskOutcome::Succeeded);
         completed.kind = Some("Build".into());
         assert!(tasks.record(completed.clone()));
         assert!(!tasks.record(task("a")));
@@ -467,8 +509,7 @@ mod tests {
     #[test]
     fn seed_preserves_history_order_and_live_outcomes() {
         let mut tasks = Tasks::default();
-        let mut live = task("a");
-        live.outcome = Some(TaskOutcome::Succeeded);
+        let mut live = completed(task("a"), TaskOutcome::Succeeded);
         live.kind = Some("Build".into());
         tasks.record(live.clone());
         tasks.record(task("live-only"));

@@ -236,9 +236,6 @@ impl App {
         self.conversations
             .set_session_chat_target(Target::from_run(run_id.clone()));
         self.chat_run_id = Some(run_id);
-        if changed {
-            self.reconcile_watch_live();
-        }
     }
 
     /// Install an authoritative enqueue identity without retiring the acknowledged turn.
@@ -269,7 +266,6 @@ impl App {
         }
         self.chat_run_id = Some(run_id);
         self.conversations.migrate_session_chat_target(new);
-        self.reconcile_watch_live();
     }
 
     pub fn set_conversation_status(&mut self, target: Target, status: ConversationStatus) {
@@ -358,7 +354,6 @@ impl App {
         let retained = (self.chat_run_id.as_deref() == Some(id))
             .then_some(self.retained_chat_usage.as_ref())
             .flatten();
-        let count = self.active_runs.len();
         self.active_runs.entry(id.to_owned()).or_insert_with(|| {
             let mut run = ActiveRun::default();
             if let Some(usage) = retained {
@@ -366,9 +361,6 @@ impl App {
             }
             run
         });
-        if self.active_runs.len() != count {
-            self.reconcile_watch_live();
-        }
         self.active_runs.get_mut(id).expect("run was inserted")
     }
 
@@ -444,7 +436,6 @@ impl App {
                     last_prompt_tokens: None,
                     last_cached_input_tokens: None,
                 });
-                self.reconcile_watch_live();
             }
         }
         self.ensure_watch_selection();
@@ -467,8 +458,6 @@ impl App {
 
     /// Remove a run from the watch table entirely (the gremlin was rm'd).
     pub fn on_run_removed(&mut self, id: &str) {
-        let listed_count = self.active_runs.len();
-        let live_count = self.live_executions.len();
         if let Some(run) = self.active_runs.remove(id) {
             if self.chat_run_id.as_deref() == Some(id) {
                 self.retained_chat_usage = Some(gremlins::executor::gremlin::RunUsage {
@@ -490,9 +479,6 @@ impl App {
         if self.watch_following.as_deref() == Some(id) {
             self.watch_following = None;
             self.watch_follow_error = None;
-        }
-        if self.active_runs.len() != listed_count || self.live_executions.len() != live_count {
-            self.reconcile_watch_live();
         }
         self.ensure_watch_selection();
     }
@@ -545,7 +531,6 @@ impl App {
                     last_cached_input_tokens,
                     ..Default::default()
                 });
-                self.reconcile_watch_live();
                 self.ensure_watch_selection();
             }
         }
@@ -572,11 +557,7 @@ impl App {
 
     /// Apply valid live lifecycle boundaries immediately.
     pub fn observe_lifecycle_frame(&mut self, frame: &serde_json::Value) {
-        let count = self.live_executions.len();
         if lifecycle::apply_boundary(&mut self.live_executions, frame) {
-            if self.live_executions.len() != count {
-                self.reconcile_watch_live();
-            }
             self.ensure_watch_selection();
         }
     }
@@ -639,34 +620,10 @@ impl App {
         )
     }
 
-    fn live_tree_targets(&self, run_id: &str) -> Vec<Target> {
-        self.live_executions
-            .values()
-            .filter(|execution| match self.live_owner(&execution.run_id) {
-                Some(owner) => owner == run_id,
-                None => execution.run_id == run_id,
-            })
-            .map(|execution| execution.target())
-            .collect()
-    }
-
     pub(super) fn open_watch_follow(&mut self, id: String) {
         self.watch_tree = Some(super::stage_tree::StageTree::new(id.clone()));
         self.watch_following = Some(id);
         self.watch_follow_error = None;
-        self.reconcile_watch_live();
-    }
-
-    pub(super) fn reconcile_watch_live(&mut self) {
-        let Some(run_id) = self.watch_following.as_deref() else {
-            return;
-        };
-        let targets = self.live_tree_targets(run_id);
-        if let Some(tree) = &mut self.watch_tree {
-            if tree.run_id == run_id {
-                tree.reconcile_live(targets);
-            }
-        }
     }
 
     pub fn watch_target(&self) -> Option<Target> {
@@ -675,13 +632,7 @@ impl App {
             if tree.run_id != *run_id {
                 return None;
             }
-            let target = tree.cursor_target()?;
-            if matches!(tree.cursor, super::stage_tree::RowKey::Live { .. })
-                && !self.live_tree_targets(run_id).contains(&target)
-            {
-                return None;
-            }
-            return Some(target);
+            return tree.cursor_target();
         }
         let id = self.watch_selection.as_deref()?;
         self.watch_run_id(id)?;
