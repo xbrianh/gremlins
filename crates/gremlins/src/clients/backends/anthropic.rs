@@ -294,7 +294,6 @@ impl Backend for AnthropicBackend {
         &self,
         messages: &[rig_core::completion::Message],
         context: &crate::clients::compaction::ResolvedRequestContext,
-        instructions: Option<&str>,
     ) -> Result<Option<CompactionResult>, ClientError> {
         use rig_core::http_client::HttpClientExt;
         use rig_core::wire::{Body, Mode, Operation, Wire};
@@ -320,16 +319,11 @@ impl Backend for AnthropicBackend {
             }
         };
         let mut context = context.clone();
-        let mut compaction = serde_json::Map::new();
-        compaction.insert("type".into(), "summarize".into());
-        if let Some(inst) = instructions {
-            compaction.insert("instructions".into(), inst.into());
-        }
         let extra = context.extra.get_or_insert_with(|| serde_json::json!({}));
         let extra = extra.as_object_mut().ok_or_else(|| ClientError::Runtime {
             message: "Anthropic compaction provider parameters must be an object".into(),
         })?;
-        extra.insert("compaction".into(), compaction.into());
+        extra.insert("compaction".into(), serde_json::json!({"type": "summarize"}));
         let request = <Completion as Operation>::prepare(
             context.request(messages.to_vec()),
             &driver.wire.describe(),
@@ -838,9 +832,7 @@ mod tests {
             )
             .unwrap()
         };
-        let result = backend
-            .compact(&messages, &context, Some("keep decisions"))
-            .await;
+        let result = backend.compact(&messages, &context).await;
         if http_failure || unreadable {
             let Err(ClientError::ApiServerError { message }) = result else {
                 panic!("expected HTTP status error, got {result:?}");
@@ -893,7 +885,7 @@ mod tests {
             "caller-value"
         );
         // Streaming and compaction must carry the same resolved inputs and
-        // exact history; only transport mode and compaction instructions differ.
+        // exact history; only transport mode and the compaction directive differ.
         for field in [
             "model",
             "system",
@@ -911,10 +903,7 @@ mod tests {
         assert_eq!(body.get("cache_control"), streaming.get("cache_control"));
         // Compaction remains unary even though the reference uses streaming.
         assert!(body.get("stream").is_none() || body["stream"] == false);
-        assert_eq!(
-            body["compaction"],
-            json!({"type": "summarize", "instructions": "keep decisions"})
-        );
+        assert_eq!(body["compaction"], json!({"type": "summarize"}));
         assert!(headers.starts_with("POST /gateway/v1/messages HTTP/1.1\r\n"));
         let headers = headers.to_lowercase();
         assert!(headers.contains("anthropic-version: 2023-06-01"));

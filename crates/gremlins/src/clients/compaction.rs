@@ -433,7 +433,6 @@ mod tests {
             &self,
             messages: &[Message],
             context: &ResolvedRequestContext,
-            instructions: Option<&str>,
         ) -> Result<Option<CompactionResult>, ClientError> {
             assert_eq!(context.system.as_deref(), Some("system"));
             assert_eq!(context.model, MODEL);
@@ -441,7 +440,6 @@ mod tests {
                 serde_json::to_value(context).unwrap(),
                 serde_json::to_value(crate::clients::compaction::tests::context()).unwrap()
             );
-            assert_eq!(instructions, None);
             *self.received.lock().unwrap() = messages.to_vec();
             match self.behavior {
                 ServerBehavior::Declined => return Ok(None),
@@ -623,7 +621,7 @@ mod tests {
             conv.set_request_context(context());
             conv.record_turn("last answer", &[], &[], Some(2), None);
             let before = conv.committed_history();
-            conv.set_local_summarizer(|_, _, _, _, _, _, _: &crate::config::RunLimits| {
+            conv.set_local_summarizer(|_, _, _, _, _, _: &crate::config::RunLimits| {
                 panic!("local compaction must not run without a caller route")
             });
 
@@ -757,20 +755,15 @@ mod tests {
                 resolved.provider = provider.into();
                 conv.set_request_context(resolved);
             }
-            conv.set_local_summarizer(|spec, messages, protected, instructions, system, _, _| {
+            conv.set_local_summarizer(|spec, messages, protected, system, _, _| {
                 assert!(spec.ends_with("/configured-model-not-effective-model"));
                 assert_eq!(messages, full_history());
                 assert_eq!(protected, 0);
-                assert_eq!(instructions, Some("instructions"));
                 assert_eq!(system, Some("system"));
                 Box::pin(async { Ok((Message::assistant("LOCAL SUMMARY"), Some(67), Some(8))) })
             });
             let report = conv
-                .compact(
-                    Some("system"),
-                    Some("instructions"),
-                    &CorrId::new().with_run("compaction-test"),
-                )
+                .compact(Some("system"), &CorrId::new().with_run("compaction-test"))
                 .await
                 .expect("server or local summary");
             let server = decision == "applied";
@@ -793,7 +786,6 @@ mod tests {
             }
             assert!(original.received.lock().unwrap().is_empty());
             assert_eq!(report.messages_compacted, history.len());
-            assert_eq!(report.messages_kept, 0);
             assert_eq!(report.compaction_block.is_some(), server);
             assert_eq!(
                 report.compaction_input_tokens,

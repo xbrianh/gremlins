@@ -48,8 +48,6 @@ impl std::fmt::Display for ServerDecision {
 /// Why local compaction could not produce a usable summary.
 #[derive(Debug, Clone)]
 pub(crate) enum LocalCompactionReason {
-    NoBackend,
-    NothingToCompact,
     NoRunCorrId,
     TooLarge { actual: u64, limit: u64 },
     RequestFailed(String),
@@ -60,8 +58,6 @@ pub(crate) enum LocalCompactionReason {
 impl std::fmt::Display for LocalCompactionReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoBackend => f.write_str("no backend"),
-            Self::NothingToCompact => f.write_str("nothing to compact"),
             Self::NoRunCorrId => f.write_str("caller has no run CorrId"),
             Self::TooLarge { actual, limit } => write!(
                 f,
@@ -76,18 +72,28 @@ impl std::fmt::Display for LocalCompactionReason {
 
 /// A failed compaction attempt leaves the original history intact.
 #[derive(Debug, Clone)]
-pub(crate) struct CompactionFailure {
-    pub server_decision: ServerDecision,
-    pub local_reason: LocalCompactionReason,
+pub(crate) enum CompactionFailure {
+    NothingToCompact,
+    NoBackend,
+    LocalSummaryFailed {
+        server_decision: ServerDecision,
+        local_reason: LocalCompactionReason,
+    },
 }
 
 impl std::fmt::Display for CompactionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "compaction failed: {}; server {}",
-            self.local_reason, self.server_decision
-        )
+        match self {
+            Self::NothingToCompact => f.write_str("nothing to compact"),
+            Self::NoBackend => f.write_str("compaction failed: no backend"),
+            Self::LocalSummaryFailed {
+                server_decision,
+                local_reason,
+            } => write!(
+                f,
+                "compaction failed: {local_reason}; server {server_decision}"
+            ),
+        }
     }
 }
 
@@ -102,8 +108,6 @@ pub(crate) struct CompactionReport {
     pub server_decision: ServerDecision,
     /// How many messages were replaced.
     pub messages_compacted: usize,
-    /// How many messages were kept verbatim.
-    pub messages_kept: usize,
     /// Input tokens consumed by the compaction call itself.
     pub compaction_input_tokens: Option<u64>,
     /// Output tokens produced by the compaction call.
@@ -114,8 +118,8 @@ pub(crate) struct CompactionReport {
 
 // ── Local compaction ─────────────────────────────────────────────────
 
-/// Default instructions for local compaction when none are configured.
-const DEFAULT_LOCAL_COMPACTION_PROMPT: &str = "\
+/// Instructions for local compaction.
+const LOCAL_COMPACTION_INSTRUCTIONS: &str = "\
 Create a self-contained handoff for an assistant continuing this conversation.
 Preserve the user's current task, constraints, and latest open request; completed
 work and its results; key decisions and rejected approaches with the reasons for
@@ -288,18 +292,15 @@ pub(crate) async fn run_local_compaction(
     spec: &str,
     to_compact: &[Message],
     protected_suffix: usize,
-    instructions: Option<&str>,
     system_prompt: Option<&str>,
     corr_id: &CorrId,
     limits: &crate::config::RunLimits,
 ) -> Result<(Message, Option<u64>, Option<u64>), LocalCompactionReason> {
-    let summarization_instructions = instructions.unwrap_or(DEFAULT_LOCAL_COMPACTION_PROMPT);
-
     let preamble = match system_prompt {
         Some(sys) if !sys.is_empty() => {
-            format!("{sys}\n\n{summarization_instructions}")
+            format!("{sys}\n\n{LOCAL_COMPACTION_INSTRUCTIONS}")
         }
-        _ => summarization_instructions.to_string(),
+        _ => LOCAL_COMPACTION_INSTRUCTIONS.to_string(),
     };
 
     let truncated = truncate_for_summarization(to_compact, protected_suffix);
@@ -431,7 +432,6 @@ mod tests {
                 &history,
                 0,
                 None,
-                None,
                 &corr_id,
                 &crate::config::RunLimits::default(),
             ),
@@ -471,7 +471,6 @@ mod tests {
             &spec,
             &history,
             0,
-            None,
             None,
             &corr_id,
             &crate::config::RunLimits::default(),

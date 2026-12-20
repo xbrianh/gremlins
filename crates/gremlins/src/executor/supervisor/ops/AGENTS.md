@@ -58,10 +58,11 @@ whole committed history, including short chats; no recent-turn tail is retained.
 
 `handle_compact` accepts `Result<CompactionReport, CompactionFailure>` from the
 conversation. Persist only `Ok` reports. Reinsert the parked gremlin on both
-paths. Only the exact local reason `nothing to compact` maps to an `ok` no-op;
-all other failures become error responses via `CompactionFailure::Display`,
-which includes both the server decision and local failure reason. Reports retain
-`server_decision` for the TUI's local-fallback explanation.
+paths. `NothingToCompact` returns an `ok` no-op with `{"compacted": false,
+"reason": "nothing to compact"}`. `NoBackend` returns an error containing
+`compaction failed: no backend`. `LocalSummaryFailed` returns an error via
+`CompactionFailure::Display`, including both the local failure reason and server
+decision. Reports retain `server_decision` for the TUI's local-fallback explanation.
 
 ## Key invariants
 

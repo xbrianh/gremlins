@@ -3994,7 +3994,7 @@ mod tests {
         use serde_json::json;
         let mut report = json!({"type":"ok", "compacted":true,
             "strategy":"Server", "server_decision":{"kind":"applied"},
-            "messages_compacted":12, "messages_kept":4});
+            "messages_compacted":12});
         assert_eq!(
             format_socket_response("compact", &report),
             ["compacted 12 messages (server)"]
