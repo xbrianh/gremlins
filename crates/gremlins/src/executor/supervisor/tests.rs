@@ -689,6 +689,94 @@ async fn handle_artifact_put_waits_for_claim_and_round_trips_persisted_binding()
 }
 
 #[tokio::test]
+async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
+    let sandbox = Sandbox::new();
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let registered = create_chat_gremlin(
+        "remove-registered",
+        &model("openai/echo"),
+        "helpful",
+        sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    let registered_id = registered.id.to_string();
+    let registered = registry
+        .register_chat_gremlin(registered_id.clone(), registered, super::CancelToken::new())
+        .await;
+    let rejected = super::handle_rm(
+        &serde_json::json!({"id": registered_id, "purge": true}),
+        &registry,
+    )
+    .await;
+    assert_eq!(rejected["type"], "error");
+    assert_eq!(
+        rejected["message"],
+        format!("gremlin {registered_id} is running — use `gremlins stop {registered_id}` first")
+    );
+    let _ = registry.stop_run(&registered_id).await;
+    drop(registered);
+
+    let id = "remove-serialized";
+    let workspace = sandbox.join("remove-workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let marker = sandbox.join("cleanup-observed-workspace");
+    let initial = serde_json::json!({
+        "id": id, "status": "stopped", "workdir": workspace,
+    });
+    let state =
+        crate::executor::state::StateData::new(id, initial.as_object().unwrap(), false).unwrap();
+    let state_dir = state.state_dir();
+    let definition = serde_json::json!({
+        "default_model": "unavailable/cleanup-needs-no-client",
+        "stages": [],
+        "land": {"clean_cmds": [format!(
+            "test -d '{}' && test -f '{}' && test -f '{}' && touch '{}'",
+            workspace.display(), state_dir.join("state.json").display(),
+            state_dir.join("closed").display(), marker.display()
+        )]}
+    });
+    state
+        .store_handle()
+        .initialize_definition(&serde_json::to_vec(&definition).unwrap())
+        .unwrap();
+    drop(state);
+    let (subscription, mut events) = crate::events::subscribe_run(id);
+    let claim = registry.acquire_id_lock(id).await;
+    let request = serde_json::json!({"id": id, "purge": false});
+    let removal = super::handle_rm(&request, &registry);
+    tokio::pin!(removal);
+    assert!(futures::poll!(&mut removal).is_pending());
+    assert!(workspace.exists());
+    assert!(!marker.exists());
+    drop(claim);
+    let response = removal.await;
+    assert_eq!(response["type"], "ok");
+    assert_eq!(response["removed"], true);
+    assert!(
+        marker.exists(),
+        "clean commands observe assets before teardown"
+    );
+    assert!(!workspace.exists());
+    assert!(state_dir.join("state.json").is_file());
+    assert!(state_dir.join("closed").is_file());
+
+    drop(subscription);
+    let mut removed = 0;
+    while let crate::events::Recv::Event(event) = events.recv().await {
+        if matches!(event.kind(), crate::events::EventKind::RunRemoved {}) {
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1);
+
+    let purged = super::handle_rm(&serde_json::json!({"id": id, "purge": true}), &registry).await;
+    assert_eq!(purged["removed"], true);
+    assert!(!state_dir.exists());
+}
+
+#[tokio::test]
 async fn handle_artifact_reads_live_run_map_store() {
     let _sandbox = Sandbox::new();
     let (actor_tx, _shutdown) = spawn_test_actor().await;

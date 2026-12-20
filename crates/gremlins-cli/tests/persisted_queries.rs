@@ -331,31 +331,6 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
 }
 
 #[test]
-fn removing_running_run_refuses_without_daemon() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = fixture(
-        root.path(),
-        "gr-running-fixture",
-        json!({"status": "running"}),
-    );
-    let before = fs::read(dir.join("state.json")).unwrap();
-    let output = cli(root.path(), &["rm", "gr-running-fixture"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("running"));
-    assert_eq!(fs::read(dir.join("state.json")).unwrap(), before);
-    assert!(!dir.join("closed").exists());
-}
-
-#[test]
-fn clean_done_purges_without_daemon() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = fixture(root.path(), "gr-clean-fixture", json!({}));
-    fs::write(dir.join("finished"), "").unwrap();
-    success(cli(root.path(), &["clean", "gr-clean-fixture"]));
-    assert!(!dir.exists());
-}
-
-#[test]
 fn land_definition_rejects_malformed_revision_with_original_error() {
     for revision in [Value::Null, json!(42)] {
         let root = tempfile::tempdir().unwrap();

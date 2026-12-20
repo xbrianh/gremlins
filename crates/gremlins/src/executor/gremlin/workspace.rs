@@ -1,11 +1,26 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::{system_env, Gremlin};
+use super::{system_env, Gremlin, InactiveRunClaim};
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::executor::{vars, RunError};
 
 impl Gremlin {
+    /// Remove only the persisted run identified by registry-checked authority.
+    /// Loading cleanup commands does not initialize the execution runtime.
+    pub(in crate::executor) async fn remove_claimed(
+        claim: &InactiveRunClaim,
+        purge: bool,
+    ) -> Result<(), String> {
+        let id = claim.id();
+        let mut gremlin = Self::from(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        if let Err(e) = gremlin.attach_clean_cmds() {
+            log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
+        }
+        gremlin.clean(purge).await;
+        Ok(())
+    }
+
     /// Run fork commands against a child workspace that was already created
     /// (by [`fork`]) but not yet populated.
     ///
@@ -207,7 +222,7 @@ impl Gremlin {
         // Run clean commands before removing workspace.
         // Forked children inherit the pipeline's clean commands; their own
         // definition (a StageSpec) has none.
-        // CLI rm / clean paths load commands into the definition but not
+        // Claimed removal loads commands into the definition but not
         // the clean_cmds cache — fall back when the cache is empty.
         if !self.clean_cmds.is_empty() {
             self.run_clean_cmds(&self.clean_cmds).await;

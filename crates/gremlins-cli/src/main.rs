@@ -1284,82 +1284,39 @@ async fn debug_gremlin(id: &str, stage_run_id: &str) -> Result<(), String> {
 // rm
 // ---------------------------------------------------------------------------
 
-/// Remove a single gremlin by id.
-/// Routes through the daemon when reachable so it can broadcast RunRemoved.
-/// Falls back to direct `Gremlin::clean(purge)` only when the daemon is down.
-async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
+/// Ask the daemon to serialize teardown against mutations for this run.
+async fn remove_request(id: &str, purge: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
-
     validate_gremlin_id(id).map_err(|_| {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let handle = Gremlin::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = handle.status_view().state_dir;
-    let state_file = state_dir.join("state.json");
-
-    // Try the daemon first so it broadcasts RunRemoved.
-    match spawn::connect().await {
-        Ok(session) => {
-            let response = session
-                .execute(SessionRequest::CliRemove {
-                    id: id.to_owned(),
-                    purge,
-                })
-                .await;
-            session.close().await;
-            match response {
-                Ok(resp) => {
-                    if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
-                        let msg = resp
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown error");
-                        return Err(msg.to_string());
-                    }
-                    // Verify the expected success shape.
-                    if resp.get("removed").and_then(|v| v.as_bool()) != Some(true) {
-                        return Err("daemon returned unexpected response".to_string());
-                    }
-                    println!("gremlin {id} removed");
-                    return Ok(());
-                }
-                Err(_) => {
-                    // Daemon dropped the connection mid-request.
-                    // If the state dir is gone the daemon already completed the op.
-                    if !state_dir.is_dir() || !state_file.is_file() {
-                        println!("gremlin {id} removed");
-                        return Ok(());
-                    }
-                    return Err("daemon connection lost during rm request".to_string());
-                }
-            }
-        }
-        Err(_) => {
-            // Daemon unreachable — fall through to direct path.
-        }
+    let session = spawn::connect()
+        .await
+        .map_err(|e| format!("cannot reach executor daemon to remove gremlin {id}: {e}"))?;
+    let response = session
+        .execute(SessionRequest::CliRemove {
+            id: id.to_owned(),
+            purge,
+        })
+        .await;
+    session.close().await;
+    let response = response.map_err(|e| {
+        format!("daemon removal request for gremlin {id} could not be confirmed: {e}")
+    })?;
+    check_error(&response)?;
+    if response["type"].as_str() != Some("ok")
+        || response["id"].as_str() != Some(id)
+        || response["removed"].as_bool() != Some(true)
+    {
+        return Err("daemon returned unexpected removal response".to_string());
     }
+    Ok(())
+}
 
-    // Direct fallback: daemon is unreachable.
-    // Check status from state.json — if it still says "running", the daemon
-    // crashed mid-run. Refuse removal to avoid surprise data loss.
-    if !state_dir.is_dir() || !state_file.is_file() {
-        return Err(format!("gremlin {id} is already removed"));
-    }
-    let mut gremlin = handle;
-
-    if gremlin.status_view().status == "running" {
-        return Err(format!(
-            "gremlin {id} shows running in state — daemon may have crashed; use `gremlins stop {id}` first if the daemon is still running"
-        ));
-    }
-
-    if let Err(e) = gremlin.attach_clean_cmds() {
-        log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
-    }
-
-    gremlin.clean(purge).await;
+/// Remove a single gremlin only after the daemon confirms teardown.
+async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
+    remove_request(id, purge).await?;
     println!("gremlin {id} removed");
     Ok(())
 }
@@ -1486,43 +1443,7 @@ async fn is_live_in_executor(id: &str) -> Result<bool, String> {
 // ---------------------------------------------------------------------------
 
 async fn clean(id: &str, keep: bool) -> Result<(), String> {
-    config::init_global().map_err(|e| e.to_string())?;
-
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
-
-    let handle = Gremlin::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = handle.status_view().state_dir;
-    let state_file = state_dir.join("state.json");
-
-    if !state_dir.is_dir() || !state_file.is_file() {
-        println!("gremlin {id} is already cleaned");
-        return Ok(());
-    }
-    let mut gremlin = handle;
-
-    if gremlin.status_view().status == "running" {
-        match is_live_in_executor(id).await {
-            Ok(true) => {
-                return Err(format!(
-                    "gremlin {id} is running — use `gremlins stop {id}` first"
-                ));
-            }
-            Err(e) => return Err(e),
-            Ok(false) => {}
-        }
-    }
-
-    // Load clean_cmds from the run's hermetic definition snapshot — no
-    // bootstrap.env sourcing, no client build, no stage traversal. Clean
-    // commands must run even when the full runtime init would fail.
-    if let Err(e) = gremlin.attach_clean_cmds() {
-        log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
-    }
-
-    gremlin.clean(!keep).await;
+    remove_request(id, !keep).await?;
     println!("gremlin {id} cleaned");
     Ok(())
 }

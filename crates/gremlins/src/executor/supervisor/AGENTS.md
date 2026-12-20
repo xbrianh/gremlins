@@ -55,12 +55,19 @@ releasing the lock-table lock before waiting.
 
 Artifact puts call `RunRegistry::put_artifact`, which acquires that claim and
 rejects registered runs before opening backing, even if disk says terminal.
-It transfers a distinct checked `ArtifactPutClaim` directly to
+It transfers the shared checked `InactiveRunClaim` directly to
 `Gremlin::put_claimed_artifact`. Only the registry can construct this authority;
 Gremlin borrows its identity to open persisted backing without runtime setup or
 recovery, checks `done`/`stopped`, validates the URI, and publishes through
 `StateData::write_into_registry` while retaining the claim across the await.
 Handlers receive only the path or an owned error string, never storage authority.
+
+Removal uses `RunRegistry::remove_run` and the same checked inactive-run claim.
+The registry lends that authority to `Gremlin::remove_claimed`, which opens only
+its identity, loads cleanup commands without runtime initialization, and consumes
+the run in teardown. The registry retains the claim through cleanup and emits
+`RunRemoved` once before unlocking. Rejection and open failures emit nothing.
+Both CLI `rm` and `clean` require this daemon operation; neither cleans locally.
 Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle

@@ -66,7 +66,7 @@ use crate::definition::{
 use crate::executor::state::contracts::{StateError, StateStore, FINISHED_MARKER};
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
-use crate::executor::supervisor::run_registry::ArtifactPutClaim;
+use crate::executor::supervisor::run_registry::InactiveRunClaim;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
@@ -396,7 +396,7 @@ pub struct Gremlin {
 impl Gremlin {
     /// Publish to persisted terminal backing while retaining registry authority.
     pub(in crate::executor) async fn put_claimed_artifact(
-        claim: ArtifactPutClaim,
+        claim: InactiveRunClaim,
         artifact: &str,
         content: &str,
     ) -> Result<String, String> {
@@ -736,7 +736,7 @@ impl Gremlin {
     /// success. A missing or unparseable snapshot is an error; the caller
     /// keeps the handle's previous (stub) definition and decides whether to
     /// continue teardown without clean commands.
-    pub fn attach_clean_cmds(&mut self) -> Result<(), RunError> {
+    fn attach_clean_cmds(&mut self) -> Result<(), RunError> {
         if self.state.read_field("definition_revision").is_none() {
             return Err(RunError::Message(format!(
                 "gremlin {}: definition snapshot not found",

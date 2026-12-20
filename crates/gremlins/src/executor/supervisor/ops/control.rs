@@ -842,29 +842,10 @@ pub(crate) async fn handle_rm(request: &Value, registry: &Arc<RunRegistry>) -> V
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let _guard = registry.acquire_id_lock(id).await;
-
-    if registry.contains_run(id).await {
-        return error_response(&format!(
-            "gremlin {id} is running — use `gremlins stop {id}` first"
-        ));
+    match registry.remove_run(id, purge).await {
+        Ok(()) => ok_response(serde_json::json!({"id": id, "removed": true})),
+        Err(error) => error_response(&error),
     }
-
-    let gremlin = match Gremlin::from(id) {
-        Ok(g) => g,
-        Err(e) => return error_response(&format!("gremlin {id}: {e}")),
-    };
-
-    let mut gremlin = gremlin;
-    if let Err(e) = gremlin.attach_clean_cmds() {
-        log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
-    }
-
-    gremlin.clean(purge).await;
-
-    emit_corr_event(&CorrId::new().with_run(id), EventKind::RunRemoved {});
-
-    ok_response(serde_json::json!({"id": id, "removed": true}))
 }
 
 pub(crate) fn shell_escape(arg: &str) -> String {

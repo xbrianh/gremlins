@@ -386,7 +386,7 @@ description lives in the CLI dispatch table.
 | `resume` | Re-spawn an existing gremlin from its recorded stage |
 | `stop` | Send SIGTERM to a running gremlin and wait for it to exit |
 | `land` | Land a finished gremlin onto the current branch, then clean up |
-| `rm` | Delete a gremlin's state directory and worktree |
+| `rm` | Ask the daemon to remove a gremlin's workspace and scratchpad; `--purge` also deletes state |
 | `close` | Mark a gremlin as closed (hidden from default view) |
 | `log RUN [--corr PREFIX]` | Read recorded log history with optional correlation filtering; does not change capture verbosity |
 | `log-level [LEVEL]` | Query the daemon level, or set it to `off`, `error`, `warn`, `info`, `debug` without restarting |
@@ -399,7 +399,16 @@ description lives in the CLI dispatch table.
 | `queue` | Manage the gremlin launch queue |
 | `prompt-for-assistant` | Print the assistant setup prompt to stdout |
 | `artifacts` | Inspect artifact keys and bindings |
-| `clean` | Clean finished gremlin state directories |
+| `clean` | Ask the daemon to remove a gremlin's filesystem assets; `--keep` preserves closed state |
+
+`rm` and `clean` require a running daemon and refuse registered runs; stop the
+run first. Both use the same daemon teardown operation, serialized against other
+mutations for that run ID. Clean commands from the recorded definition run before
+the workspace and scratchpad are removed. By default, `rm` retains state with a
+`closed` marker, while `clean` purges state; use `rm --purge` or `clean --keep` to
+change that choice. Connection failures and unconfirmed replies are errors: neither
+command cleans up locally or reports success without daemon confirmation.
+`rm --all` continues past ineligible runs and individual removal errors.
 
 For example, filter log history to a stage subtree:
 

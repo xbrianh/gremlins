@@ -181,12 +181,12 @@ pub(in crate::executor) struct RunIdClaim {
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
-/// Publication authority after live membership was checked under serialization.
-pub(in crate::executor) struct ArtifactPutClaim {
+/// Inactive-run authority after membership was checked under exact-ID serialization.
+pub(in crate::executor) struct InactiveRunClaim {
     claim: RunIdClaim,
 }
 
-impl ArtifactPutClaim {
+impl InactiveRunClaim {
     pub(in crate::executor) fn id(&self) -> &str {
         &self.claim.id
     }
@@ -405,14 +405,33 @@ impl RunRegistry {
         artifact: &str,
         content: &str,
     ) -> Result<String, String> {
+        let claim = self.claim_inactive_run(id).await.map_err(|()| {
+            format!("gremlin {id} is running — cannot write artifacts to an active gremlin")
+        })?;
+        Gremlin::put_claimed_artifact(claim, artifact, content).await
+    }
+
+    /// Check membership only while holding serialization for the claimed identity.
+    async fn claim_inactive_run(&self, id: &str) -> Result<InactiveRunClaim, ()> {
         let claim = self.acquire_id_lock(id).await;
         if self.contains_run(&claim.id).await {
-            return Err(format!(
-                "gremlin {} is running — cannot write artifacts to an active gremlin",
-                claim.id
-            ));
+            return Err(());
         }
-        Gremlin::put_claimed_artifact(ArtifactPutClaim { claim }, artifact, content).await
+        Ok(InactiveRunClaim { claim })
+    }
+
+    /// Retain removal authority through teardown and its lifecycle notification.
+    pub(crate) async fn remove_run(&self, id: &str, purge: bool) -> Result<(), String> {
+        let claim = self
+            .claim_inactive_run(id)
+            .await
+            .map_err(|()| format!("gremlin {id} is running — use `gremlins stop {id}` first"))?;
+        Gremlin::remove_claimed(&claim, purge).await?;
+        emit_corr_event(
+            &CorrId::new().with_run(claim.id()),
+            EventKind::RunRemoved {},
+        );
+        Ok(())
     }
 
     // ── Chat ids ────────────────────────────────────────────────────────

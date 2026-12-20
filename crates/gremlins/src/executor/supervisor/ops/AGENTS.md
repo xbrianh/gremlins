@@ -44,6 +44,15 @@ shared writer.
 `handle_resume` reconstructs a `Gremlin` from persisted state, collects
 parallel runtime keys (`parallel_runtime_keys`), and re-spawns the runner.
 
+### Removal flow
+
+`handle_rm` validates wire fields and calls `RunRegistry::remove_run`. The
+registry excludes membership under the exact ID lock, lends its checked
+`InactiveRunClaim` to Gremlin for cleanup, and publishes `RunRemoved` before
+releasing authority. Gremlin alone opens the claimed identity and loads clean
+commands without runtime initialization. The handler only formats the reply;
+it receives neither a writable run nor a claim.
+
 ### Query path
 
 `handle_status` uses `state_view_for_id`: registered `GremlinView::status_view`
