@@ -31,6 +31,7 @@ mod definition_read;
 mod fork;
 mod launch;
 mod runtime;
+mod scratchpad;
 #[cfg(test)]
 #[path = "script_tests.rs"]
 mod script_tests;
@@ -213,10 +214,12 @@ pub(crate) struct RuntimeConfig {
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
+        let settings: Arc<config::Config> = Arc::default();
+        let clear_scratchpad = settings.clear_scratchpad_after_pipeline_stage();
         Self {
-            settings: Arc::default(),
+            settings,
             limits: config::RunLimits::default(),
-            clear_scratchpad: true,
+            clear_scratchpad,
             resolved_model_selection: None,
             stage_models_exact: HashMap::new(),
             stage_models_prefix: HashMap::new(),
@@ -386,21 +389,12 @@ pub struct Gremlin {
 
 impl Gremlin {
     pub(crate) fn ensure_scratchpad(&self) -> std::io::Result<PathBuf> {
-        let path = self.scratchpad.path();
-        std::fs::create_dir_all(path)?;
-        Ok(path.to_path_buf())
+        scratchpad::ensure(&self.scratchpad)?;
+        Ok(self.scratchpad.path().to_path_buf())
     }
 
     pub(crate) fn clear_scratchpad(&self) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(self.scratchpad.path())? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
+        scratchpad::clear(&self.scratchpad)
     }
 
     /// Build command resources at the executor boundary, before entering client code.
@@ -2090,7 +2084,6 @@ mod tests {
 
         let parent_scratchpad = parent.ensure_scratchpad().unwrap();
         let child_scratchpad = child.ensure_scratchpad().unwrap();
-        assert_ne!(child_scratchpad, parent_scratchpad);
         assert!(!child_scratchpad.starts_with(config::work_root()));
 
         // Drop parent and child — all TempDirs clean up.

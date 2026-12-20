@@ -40,7 +40,7 @@ pub struct AgentPrepared {
     pub(crate) output_uris: Vec<(String, String, bool)>,
     pub expected_artifact_paths: Vec<String>,
     pub cwd: String,
-    pub scratchpad: String,
+    pub(super) scratchpad: String,
     pub artifact_dir: String,
     /// Whether the stage opted out of tool-path sandboxing via the hidden
     /// [`SANDBOX_ALLOW_ALL_KEY`] option.

@@ -223,7 +223,10 @@ pub(crate) async fn run_agent_with_client(
     // local state store can create files under it.
     std::fs::create_dir_all(&artifact_dir)?;
     let scratchpad = gremlin.ensure_scratchpad()?;
-    prepared.scratchpad = scratchpad.to_string_lossy().into_owned();
+    prepared.scratchpad = scratchpad
+        .to_str()
+        .ok_or_else(|| RunError::Message("scratchpad path cannot be represented as UTF-8".into()))?
+        .to_owned();
 
     let system_prompt = prepared.system_prompt();
 

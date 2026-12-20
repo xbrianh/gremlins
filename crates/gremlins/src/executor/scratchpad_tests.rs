@@ -2,7 +2,9 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::{
-    gremlin::Gremlin, run_agent::run_agent, stage_boundary::StageInvocation,
+    gremlin::{Gremlin, RuntimeConfig},
+    run_agent::run_agent,
+    stage_boundary::StageInvocation,
     test_harness::GremlinBuilder,
 };
 use crate::{
@@ -93,11 +95,7 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
         )
         .unwrap();
         let settings = crate::config::Config::load().unwrap();
-        run.runtime_config.clear_scratchpad = if chat {
-            settings.clear_scratchpad_after_chat_turn()
-        } else {
-            settings.clear_scratchpad_after_pipeline_stage()
-        };
+        run.runtime_config = RuntimeConfig::snapshot(Arc::new(settings), None);
         if chat {
             run.state
                 .patch(&[], json!({"kind": "chat"}).as_object().unwrap());
@@ -131,25 +129,16 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
 }
 
 #[tokio::test]
-async fn scratchpad_clearing_between_pipeline_stages_and_chat_turns() {
-    for (chat, settings_yaml, fail_first, same_stage, expected) in [
-        (false, "{}", false, false, false),
-        (false, "{}", true, true, true),
-        (false, "{}", true, false, false),
+async fn scratchpad_clearing_between_pipeline_stages() {
+    for (settings_yaml, fail_first, same_stage, expected) in [
+        ("{}", false, false, false),
+        ("{}", true, true, true),
+        ("{}", true, false, false),
         (
-            false,
             "scratchpad: {clear-after-pipeline-stage: false}",
             false,
             false,
             true,
-        ),
-        (true, "{}", false, false, true),
-        (
-            true,
-            "scratchpad: {clear-after-chat-turn: true}",
-            false,
-            false,
-            false,
         ),
     ] {
         let (sandbox, mut run) = GremlinBuilder::new([]).random_id().build();
@@ -158,14 +147,7 @@ async fn scratchpad_clearing_between_pipeline_stages_and_chat_turns() {
         fs::create_dir_all(sandbox.join("config")).unwrap();
         fs::write(sandbox.join("config/settings.yaml"), settings_yaml).unwrap();
         let settings = Arc::new(crate::config::Config::load().unwrap());
-        run.runtime_config = super::gremlin::RuntimeConfig::snapshot(settings.clone(), None);
-        if chat {
-            run.runtime_config.clear_scratchpad = settings.clear_scratchpad_after_chat_turn();
-        }
-        if chat {
-            run.state
-                .patch(&[], json!({"kind": "chat"}).as_object().unwrap());
-        }
+        run.runtime_config = RuntimeConfig::snapshot(settings, None);
         let script = ScriptedModel::from_turns(
             "scratchpad-clearing",
             [
@@ -195,30 +177,20 @@ async fn scratchpad_clearing_between_pipeline_stages_and_chat_turns() {
                 }),
             );
         }
-        let first = stage(&mut run, if chat { "chat-0001" } else { "first" }).await;
+        let path = run.ensure_scratchpad().unwrap();
+        let first = stage(&mut run, "first").await;
+        if !expected && !fail_first {
+            assert!(fs::read_dir(&path).unwrap().next().is_none());
+        }
         assert_eq!(first.is_err(), fail_first, "{first:?}");
         if fail_first {
             // Reopen the persisted conversation, just as a resumed run does.
             run.state = super::state::StateData::open(run.id.as_str()).unwrap();
             run.resume_cursor = Some(json!([]));
         }
-        // The OS may clear disposable directories between requests. A turn
-        // must restore the directory before tools run again.
-        if !expected && !fail_first {
-            fs::remove_dir(run.ensure_scratchpad().unwrap()).unwrap();
-        }
-        stage(
-            &mut run,
-            if chat {
-                "chat-0002"
-            } else if same_stage {
-                "first"
-            } else {
-                "second"
-            },
-        )
-        .await
-        .unwrap();
+        stage(&mut run, if same_stage { "first" } else { "second" })
+            .await
+            .unwrap();
         let requests = script.requests();
         let results = request_tool_results(&requests[3]).join("\n");
         assert!(

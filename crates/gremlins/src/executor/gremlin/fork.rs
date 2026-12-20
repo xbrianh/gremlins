@@ -98,10 +98,6 @@ impl Gremlin {
         .map_err(|error| {
             RunError::Message(format!("failed to allocate child scratchpad: {error}"))
         })?;
-        let mut runtime_config = self.runtime_config.clone();
-        runtime_config.clear_scratchpad = runtime_config
-            .settings
-            .clear_scratchpad_after_pipeline_stage();
         Ok(Gremlin {
             scratchpad,
             session_access: Default::default(),
@@ -120,7 +116,7 @@ impl Gremlin {
             // A child inherits the parent's source values: its bootstrap binds
             // the same inputs the parent launched with.
             stage_inputs: self.stage_inputs.clone(),
-            runtime_config,
+            runtime_config: self.runtime_config.clone(),
             cancel_token: self.cancel_token.clone(),
             background_commands: None,
             interactive_sessions: None,

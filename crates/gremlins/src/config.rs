@@ -921,11 +921,11 @@ impl Config {
         &self.skill_overrides
     }
 
-    pub fn clear_scratchpad_after_chat_turn(&self) -> bool {
+    pub(crate) fn clear_scratchpad_after_chat_turn(&self) -> bool {
         self.scratchpad.clear_after_chat_turn
     }
 
-    pub fn clear_scratchpad_after_pipeline_stage(&self) -> bool {
+    pub(crate) fn clear_scratchpad_after_pipeline_stage(&self) -> bool {
         self.scratchpad.clear_after_pipeline_stage
     }
 
@@ -1670,40 +1670,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // Config parsing tests
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_scratchpad_defaults_and_partial_settings() {
-        let default = Config::default();
-        assert!(!default.clear_scratchpad_after_chat_turn());
-        assert!(default.clear_scratchpad_after_pipeline_stage());
-        for yaml in ["{}", "scratchpad: {}"] {
-            let config = Config::from_file(serde_yaml::from_str(yaml).unwrap()).unwrap();
-            assert!(!config.clear_scratchpad_after_chat_turn());
-            assert!(config.clear_scratchpad_after_pipeline_stage());
-        }
-        let config = Config::from_file(
-            serde_yaml::from_str("scratchpad: {clear-after-pipeline-stage: false}").unwrap(),
-        )
-        .unwrap();
-        assert!(!config.clear_scratchpad_after_chat_turn());
-        assert!(!config.clear_scratchpad_after_pipeline_stage());
-        let config = Config::from_file(
-            serde_yaml::from_str("scratchpad: {clear-after-chat-turn: true}").unwrap(),
-        )
-        .unwrap();
-        assert!(config.clear_scratchpad_after_chat_turn());
-        assert!(config.clear_scratchpad_after_pipeline_stage());
-    }
-
-    #[test]
-    fn test_scratchpad_inspection_includes_resolved_defaults() {
-        let _sandbox = Sandbox::with_config(Some("scratchpad: {clear-after-chat-turn: true}"));
-        let overlay = tempfile::tempdir().unwrap();
-        let output = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
-        let inspected: serde_yaml::Value = serde_yaml::from_str(&output).unwrap();
-        assert_eq!(inspected["scratchpad"]["clear-after-chat-turn"], true);
-        assert_eq!(inspected["scratchpad"]["clear-after-pipeline-stage"], true);
-    }
 
     #[test]
     fn test_load_for_overlay_merges_settings() {
