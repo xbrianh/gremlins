@@ -644,10 +644,6 @@ mod compaction_policy_tests {
             (Some(0), None, None),
             (None, None, None),
         ] {
-            let pipeline_limits = config::RunLimits {
-                compaction_threshold_tokens: Some(5),
-                ..Default::default()
-            };
             let request = serde_json::json!({"env": override_value.map(|value| {
                 HashMap::from([("GREMLINS_COMPACTION_THRESHOLD_TOKENS", value)])
             }).unwrap_or_default()});
@@ -656,10 +652,7 @@ mod compaction_policy_tests {
                 "999".to_owned(),
             )]);
             let env = resolve_chat_env(&request, &baseline);
-            let mut limits = pipeline_limits.clone();
-            limits.compaction_threshold_tokens = resolve_chat_compaction_threshold(&env, setting);
-            assert_eq!(limits.compaction_threshold_tokens, expected);
-            assert_eq!(pipeline_limits.compaction_threshold_tokens, Some(5));
+            assert_eq!(resolve_chat_compaction_threshold(&env, setting), expected);
         }
     }
 }

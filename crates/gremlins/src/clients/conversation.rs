@@ -23,16 +23,6 @@ impl PendingPrompt {
         self.0.clone().unwrap_or_else(Self::continuation)
     }
 
-    /// Whether the request prompt already supplies this exact text block.
-    pub(crate) fn contains_text(&self, text: &str) -> bool {
-        match self.for_request() {
-            Message::User { content } => content
-                .iter()
-                .any(|block| matches!(block, UserContent::Text(block) if block.text == text)),
-            _ => false,
-        }
-    }
-
     /// Separate unseen results without changing the pending prompt.
     pub(crate) fn split_tool_results(&self) -> (Option<Message>, Self) {
         let Some(Message::User { content }) = &self.0 else {
@@ -234,8 +224,14 @@ impl CompactionState {
         self.0.lock().unwrap().prompt_tokens = Some(tokens);
     }
 
-    pub(crate) fn prompt_tokens(&self) -> Option<u64> {
-        self.0.lock().unwrap().prompt_tokens
+    /// Claim an eligible observation before awaiting compaction.
+    pub(crate) fn consume_if(&self, predicate: impl FnOnce(u64) -> bool) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.suppressed || !state.prompt_tokens.is_some_and(predicate) {
+            return false;
+        }
+        state.prompt_tokens = None;
+        true
     }
 
     pub(crate) fn clear(&self) {
@@ -730,6 +726,48 @@ mod transcript_tests {
             );
         }
         assert!(conv.messages_from(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn compaction_observation_consume_preserves_ineligible_counts() {
+        let state = super::CompactionState::new();
+        assert!(!state.consume_if(|_| panic!("absent observation")));
+        state.observe(10);
+        assert!(!state.consume_if(|_| false));
+        assert!(!state.consume_if(|tokens| tokens > 10));
+        assert_eq!(state.0.lock().unwrap().prompt_tokens, Some(10));
+        state.observe(11);
+        assert!(state.consume_if(|tokens| tokens > 10));
+        assert!(!state.consume_if(|_| panic!("consumed observation")));
+        state.observe(12);
+        state.suppress();
+        assert!(!state.consume_if(|_| panic!("suppressed observation")));
+        assert_eq!(state.0.lock().unwrap().prompt_tokens, Some(12));
+    }
+
+    #[test]
+    fn compaction_observation_has_one_concurrent_consumer() {
+        let state = super::CompactionState::new();
+        state.observe(11);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    state.consume_if(|tokens| tokens > 10)
+                })
+            })
+            .collect();
+        let consumed = handles
+            .into_iter()
+            .map(|handle| usize::from(handle.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(consumed, 1);
+        assert!(!state.consume_if(|_| true));
+        state.observe(20);
+        assert!(state.consume_if(|tokens| tokens > 10));
     }
 
     #[test]

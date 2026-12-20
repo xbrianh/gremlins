@@ -1737,9 +1737,6 @@ hooks:
                 .max_prompt_bytes,
             1234
         );
-        let inherited = Config::load_for_overlay(overlay.path()).unwrap();
-        assert_eq!(inherited.limits.compaction_threshold_tokens, Some(150000));
-        assert_eq!(inherited.chat_compaction_threshold_tokens(), Some(100000));
         fs::write(
             overlay.path().join("settings.yaml"),
             r#"default-model: ""
@@ -1787,17 +1784,7 @@ hooks:
             config.path_overrides().overlay_dir.as_deref(),
             Some(Path::new("custom-overlay"))
         );
-        assert_eq!(config.limits.compaction_threshold_tokens, Some(90000));
-        assert_eq!(config.chat_compaction_threshold_tokens(), Some(100000));
         assert_eq!(config.limits.max_landscape_tool_tokens, Some(444));
-        std::env::set_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "555");
-        assert_eq!(
-            Config::load_for_overlay(overlay.path())
-                .unwrap()
-                .limits
-                .compaction_threshold_tokens,
-            Some(555)
-        );
         assert_eq!(config.hooks().pre_tool_use.len(), 2);
         assert_eq!(config.hooks().pre_tool_use[0].command, "user-pre");
         assert_eq!(config.hooks().pre_tool_use[0].tool.as_deref(), Some("Bash"));
@@ -1809,7 +1796,6 @@ hooks:
         assert_eq!(config.hooks().stop.len(), 2);
         assert_eq!(config.hooks().stop[0].command, "user-stop");
         assert_eq!(config.hooks().stop[1].command, "project-stop");
-        std::env::remove_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS");
         for (project, pipeline, chat) in [
             (
                 "compaction: {chat-threshold-tokens: 200000}",

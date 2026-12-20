@@ -25,12 +25,13 @@ use crate::executor::agent_runner::{
 };
 use crate::executor::chat_conversation::{
     chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
-    persist_chat_conversation_turn_with_context, persist_compacted_conversation_with_context,
-    restore_chat_snapshot,
+    persist_chat_conversation_replacement_with_context,
+    persist_chat_conversation_turn_with_context, restore_chat_snapshot, ChatTurnHistory,
 };
 #[cfg(test)]
 use crate::executor::chat_conversation::{
-    conversation_uri, persist_chat_conversation_turn, read_chat_conversation_with_context,
+    conversation_uri, persist_chat_conversation_turn, persist_compacted_conversation_with_context,
+    read_chat_conversation_with_context,
 };
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::contracts::Checkout;
@@ -256,6 +257,7 @@ pub(crate) async fn run_agent_with_client(
 
     // Messages from turns before the current one — the canonical baseline
     // used for diff computation on rollback.
+    let mut current_replacement = false;
     let mut canonical_prefix: Vec<Message> = Vec::new();
     let mut initial_retained_content = Vec::new();
     let verbatim_history = if is_chat {
@@ -268,7 +270,8 @@ pub(crate) async fn run_agent_with_client(
 
         let (messages, prefix_len, retained) =
             restore_chat_snapshot(gremlin.state.store_ref(), current_turn).await?;
-        canonical_prefix.extend_from_slice(&messages[..prefix_len]);
+        current_replacement = matches!(prefix_len, ChatTurnHistory::Replacement);
+        canonical_prefix.extend_from_slice(&messages[..prefix_len.committed_prefix_len()]);
         initial_retained_content = retained;
         (!messages.is_empty()).then_some(messages)
     } else if gremlin.resume_cursor.is_some() {
@@ -495,14 +498,11 @@ pub(crate) async fn run_agent_with_client(
 
         if is_chat {
             if let (Some(conversation), Some(turn_num)) = (&completed.conversation, chat_turn) {
-                if conversation.compacted_prefix() {
-                    // Compaction replaced the prefix — write the full compacted
-                    // transcript as turn 0001 and clear all other per-turn
-                    // artifacts so the next submission does not reload
-                    // compacted-away messages or duplicate retained ones.
+                if conversation.compacted_prefix() || current_replacement {
                     let messages = conversation.messages();
-                    if let Err(e) = persist_compacted_conversation_with_context(
+                    if let Err(e) = persist_chat_conversation_replacement_with_context(
                         gremlin.state.store_ref(),
+                        turn_num,
                         &messages,
                         conversation.request_context(),
                         conversation.retained_content(),

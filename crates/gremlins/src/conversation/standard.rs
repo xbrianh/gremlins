@@ -322,7 +322,12 @@ impl StandardConversation {
                     let signed = r.block.unwrap();
                     let summary = compaction_block_as_message(&signed, &context.model);
                     self.commit_compaction(summary);
-                    log::info!("compaction: run={run} applied strategy=server messages={} input_tokens={:?} output_tokens={:?}", to_compact.len(), r.input_tokens, r.output_tokens);
+                    log::info!(
+                        "compaction: run={run} applied strategy=server messages={} input_tokens={:?} output_tokens={:?}",
+                        to_compact.len(),
+                        r.input_tokens,
+                        r.output_tokens
+                    );
                     return Ok(CompactionReport {
                         strategy: CompactionStrategy::Server,
                         server_decision: ServerDecision::Applied,
@@ -373,7 +378,10 @@ impl StandardConversation {
             }
         })?;
         self.commit_compaction(summary_msg);
-        log::info!("compaction: run={run} applied strategy=local messages={} input_tokens={input_tokens:?} output_tokens={output_tokens:?}", to_compact.len());
+        log::info!(
+            "compaction: run={run} applied strategy=local messages={} input_tokens={input_tokens:?} output_tokens={output_tokens:?}",
+            to_compact.len()
+        );
         Ok(CompactionReport {
             strategy: CompactionStrategy::Local,
             server_decision,
@@ -382,6 +390,15 @@ impl StandardConversation {
             compaction_output_tokens: output_tokens,
             compaction_block: None,
         })
+    }
+}
+
+fn contains_exact_user_text(message: &Message, text: &str) -> bool {
+    match message {
+        Message::User { content } => content.iter().any(|block| {
+            matches!(block, rig_core::completion::message::UserContent::Text(block) if block.text == text)
+        }),
+        _ => false,
     }
 }
 
@@ -527,41 +544,42 @@ impl Conversation for StandardConversation {
         let mut absorbed_tool_results = None;
         // Auto-compact when the previous turn's prompt grew past the
         // configured token threshold, before the byte-size gate below.
-        let threshold = self.limits.compaction_threshold_tokens;
-        if let (Some(threshold), Some(tokens)) = (threshold, self.compaction_state.prompt_tokens())
+        if self
+            .limits
+            .compaction_threshold_tokens
+            .is_some_and(|threshold| {
+                self.compaction_state
+                    .consume_if(|tokens| tokens > threshold)
+            })
         {
-            if !self.compaction_state.is_suppressed() && tokens > threshold {
-                // Consume before awaiting: cancellation must not retry this observation.
-                self.compaction_state.clear();
-                let corr_id = self.loop_corr_id().cloned();
-                let (tool_results, remaining) = self.next_prompt.split_tool_results();
-                let mut messages = self.history.clone();
-                messages.extend(tool_results.iter().cloned());
-                let protected_suffix = usize::from(tool_results.is_some());
-                match self
-                    .compact_messages(
-                        messages,
-                        protected_suffix,
-                        true,
-                        combined_system.as_deref(),
-                        corr_id.as_ref(),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        self.compacted_prefix = true;
-                        self.awaiting_compaction_tokens = true;
-                        absorbed_tool_results = tool_results;
-                        if !remaining.contains_text(&self.task_prompt) {
-                            self.history.push(Message::user(&self.task_prompt));
-                        }
-                        self.next_prompt = remaining;
+            let corr_id = self.loop_corr_id().cloned();
+            let (tool_results, remaining) = self.next_prompt.split_tool_results();
+            let mut messages = self.history.clone();
+            messages.extend(tool_results.iter().cloned());
+            let protected_suffix = usize::from(tool_results.is_some());
+            match self
+                .compact_messages(
+                    messages,
+                    protected_suffix,
+                    true,
+                    combined_system.as_deref(),
+                    corr_id.as_ref(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.compacted_prefix = true;
+                    self.awaiting_compaction_tokens = true;
+                    absorbed_tool_results = tool_results;
+                    if !contains_exact_user_text(&remaining.for_request(), &self.task_prompt) {
+                        self.history.push(Message::user(&self.task_prompt));
                     }
-                    Err(failure) => {
-                        self.compaction_state.suppress();
-                        let run = format!("{:?}", corr_id.as_ref().and_then(CorrId::run));
-                        log::warn!("compaction: run={run} automatic disabled: {failure}");
-                    }
+                    self.next_prompt = remaining;
+                }
+                Err(failure) => {
+                    self.compaction_state.suppress();
+                    let run = format!("{:?}", corr_id.as_ref().and_then(CorrId::run));
+                    log::warn!("compaction: run={run} automatic disabled: {failure}");
                 }
             }
         }

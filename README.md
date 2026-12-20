@@ -497,8 +497,10 @@ then built-in default, with these merge rules:
   `scratchpad` key are individual values; a project's value wins.
 - Empty `default-model` and `tui-model` values count as unset, so the user's
   value still applies. `paths` always comes from the user file.
-- `GREMLINS_COMPACTION_THRESHOLD_TOKENS` is the exception to file precedence:
-  it overrides both files.
+- Pipeline config loading applies a valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS`
+  override to the merged pipeline value; pipeline execution retains its stage
+  override. Chat resolves this variable separately from each submission's
+  environment, as described below.
 
 Settings are read once at launch, again at resume, and on every chat turn.
 Runs read the file from the overlay their definition comes from, never from
@@ -516,9 +518,12 @@ session chat and all its subagents (disabled by default). Both accept unsigned
 token counts. Omitting a project key inherits the user value; setting the chat
 key to `0` explicitly disables automatic compaction, even when the user enables
 it. Pipeline `0` remains an active zero-token threshold, not a disable switch.
-A valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS` overrides either scope; for chat,
-its value comes from the submission's environment, and `0` disables compaction.
-An invalid value is ignored. `/config` shows the merged file value for chat
+For each chat submission, a supplied environment map replaces the captured daemon
+baseline, even when the map is empty. Only an omitted map uses that baseline.
+A valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS` in the resolved map overrides the
+merged chat setting; `0` disables chat compaction. There is no second lookup in
+the daemon's environment. An invalid value is ignored.
+`/config` shows the merged file value for chat
 (`0` when disabled), not an environment override of that value.
 
 For example, with user settings:
@@ -1399,10 +1404,13 @@ Use `compaction.threshold-tokens` for pipelines (default `150000`) and
 merges the two keys independently over the user file. An omitted chat key
 inherits; an explicit `0` disables automatic compaction. A valid
 `GREMLINS_COMPACTION_THRESHOLD_TOKENS` takes precedence, with `0` disabling chat
-compaction only. Pipeline `0` keeps an active zero-token threshold. Chat resolves
-its policy from each submission's environment and settings, not the daemon's
-environment. The last observed prompt count carries across chat submissions,
-including while automatic compaction is disabled.
+compaction only. Pipeline `0` keeps an active zero-token threshold; pipeline
+execution retains its stage override over the loaded config value. For chat, a
+supplied submission environment map replaces the captured daemon baseline—even an
+empty map. An omitted map uses that baseline. A valid override in the resolved map
+wins over the merged chat setting, with no second daemon-environment lookup.
+`/config` remains file-only for the chat value. The last observed prompt count
+carries across chat submissions, including while automatic compaction is disabled.
 
 Use `/compact` in an idle TUI chat to compact manually, independently of the
 automatic threshold. The command immediately echoes `/compact` and shows
