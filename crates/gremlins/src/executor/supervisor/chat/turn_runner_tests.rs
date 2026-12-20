@@ -172,17 +172,20 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
     .unwrap();
     let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
     let runtime = AgentLoopRuntime {
-        limits: Default::default(),
+        max_landscape_tool_tokens: None,
         route: EventRoute::new(
             CorrId::new().with_run(gremlin.id.to_string()),
             EventContext::default(),
         ),
-        cwd: Some(sandbox.path().to_path_buf()),
+        command_context: crate::clients::tools::CommandContext {
+            cwd: Some(sandbox.path().to_path_buf()),
+            command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
+            background_commands: Some(commands.clone()),
+            extra_env: None,
+            base_env: None,
+            max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
+        },
         tool_hooks: None,
-        command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
-        background_commands: Some(commands.clone()),
-        extra_env: None,
-        base_env: None,
         sandbox: SandboxMode::AllowAll,
         allowed_tools: None,
         task_fn: None,
@@ -323,17 +326,20 @@ async fn background_notices_follow_wake_delivery() {
     .unwrap();
     let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
     let runtime = AgentLoopRuntime {
-        limits: Default::default(),
+        max_landscape_tool_tokens: None,
         route: EventRoute::new(
             CorrId::new().with_run(gremlin.id.to_string()),
             EventContext::default(),
         ),
-        cwd: Some(sandbox.path().to_path_buf()),
+        command_context: crate::clients::tools::CommandContext {
+            cwd: Some(sandbox.path().to_path_buf()),
+            command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
+            background_commands: Some(commands.clone()),
+            extra_env: None,
+            base_env: None,
+            max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
+        },
         tool_hooks: None,
-        command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
-        background_commands: Some(commands.clone()),
-        extra_env: None,
-        base_env: None,
         sandbox: SandboxMode::AllowAll,
         allowed_tools: None,
         task_fn: None,

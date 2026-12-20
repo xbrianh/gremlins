@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -76,14 +75,9 @@ impl SandboxMode {
 
 #[derive(Clone)]
 pub(crate) struct AgentLoopRuntime {
-    pub(crate) limits: crate::config::RunLimits,
-    pub cwd: Option<PathBuf>,
+    pub(crate) max_landscape_tool_tokens: Option<u64>,
+    pub(crate) command_context: super::CommandContext,
     pub(crate) tool_hooks: Option<crate::config::ToolHooks>,
-    /// Store-backed command output shared with nested tasks.
-    pub(crate) command_streams: Option<super::command_streams::CommandStreams>,
-    pub(crate) background_commands: Option<super::BackgroundCommands>,
-    pub extra_env: Option<HashMap<String, String>>,
-    pub(crate) base_env: Option<HashMap<String, String>>,
     pub(crate) sandbox: SandboxMode,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) task_fn: Option<TaskFn>,

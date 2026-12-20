@@ -3,23 +3,27 @@ use crate::clients::conversation::ConversationStub;
 use crate::clients::tools::background_commands::BackgroundCommands;
 use crate::clients::tools::dispatch::{invoke, invoke_with_conversation};
 use crate::clients::tools::runtime::SandboxMode;
+use crate::clients::tools::CommandContext;
 use crate::events::{CorrId, EventContext, EventRoute};
 use crate::executor::state::memory_store::MemoryStore;
 use std::sync::Arc;
 
 fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime {
     AgentLoopRuntime {
-        limits: crate::config::RunLimits::default(),
+        max_landscape_tool_tokens: crate::config::RunLimits::default().max_landscape_tool_tokens,
         route: EventRoute::new(
             CorrId::new().with_run("bash-running-test"),
             EventContext::default(),
         ),
-        cwd: Some(std::env::temp_dir()),
         tool_hooks: None,
-        command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
-        background_commands,
-        extra_env: None,
-        base_env: None,
+        command_context: CommandContext {
+            cwd: Some(std::env::temp_dir()),
+            base_env: None,
+            extra_env: None,
+            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            background_commands,
+            max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
+        },
         sandbox: SandboxMode::AllowAll,
         allowed_tools: None,
         task_fn: None,
@@ -70,7 +74,7 @@ async fn background_survives_dropping_turn_future() {
     let dir = tempfile::tempdir().unwrap();
     let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
-    ctx.cwd = Some(dir.path().to_path_buf());
+    ctx.command_context.cwd = Some(dir.path().to_path_buf());
     let turn_ctx = ctx.clone();
     let (sender, receiver) = oneshot::channel();
     let mut turn = Box::pin(async move {
@@ -110,8 +114,8 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
     let dir = tempfile::tempdir().unwrap();
     let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
-    ctx.cwd = Some(dir.path().to_path_buf());
-    ctx.command_streams = Some(CommandStreams::new(Arc::new(
+    ctx.command_context.cwd = Some(dir.path().to_path_buf());
+    ctx.command_context.command_streams = Some(CommandStreams::new(Arc::new(
         crate::executor::state::FileSystemStateStore::from_path(dir.path().join("store")),
     )));
     let outcome = bash_invoke(
@@ -138,7 +142,7 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
 async fn explicit_background_metadata_honors_five_byte_budget() {
     let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
-    ctx.limits.max_tool_output_bytes = 5;
+    ctx.command_context.max_tool_output_bytes = 5;
     let outcome = bash_invoke(
         &ctx,
         r#"{"command":"sleep 10","run_in_background":true}"#,
@@ -147,7 +151,7 @@ async fn explicit_background_metadata_honors_five_byte_budget() {
     .await;
     assert!(outcome.text.len() <= 5, "{:?}", outcome.text);
     assert_eq!(outcome.status, ToolStatus::Running);
-    ctx.limits.max_tool_output_bytes = 0;
+    ctx.command_context.max_tool_output_bytes = 0;
     let id = commands.list()[0]["id"].as_str().unwrap().to_owned();
     let output = commands.output(&id).await.unwrap();
     assert!(
@@ -162,7 +166,7 @@ async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once(
     let dir = tempfile::tempdir().unwrap();
     let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
-    ctx.cwd = Some(dir.path().to_path_buf());
+    ctx.command_context.cwd = Some(dir.path().to_path_buf());
     let conv = ConversationStub::new("");
     let args = serde_json::json!({"command": GATED_COMMAND, "timeout": 1}).to_string();
     let result = tokio::time::timeout(

@@ -73,7 +73,7 @@ Done's primary summary detail is truncated to 200 characters.
   or `Some(error)` (denied). The sandbox module (`sandbox.rs`) provides the
   building blocks (`bash_check`, `within_worktree`, etc.) but the per-tool
   policy of which args to check stays with the handler.
-- **Command references are not paths.** Read and Grep accept `bash://<id>` before sandbox/path resolution and use `AgentLoopRuntime.command_streams` for synchronous full-range reads on the blocking pool. Invalid or unknown IDs cannot fall back to filesystem access; errors name the ID. Ordinary filesystem containment is unchanged.
+- **Command references are not paths.** Read and Grep accept `bash://<id>` before sandbox/path resolution and use `AgentLoopRuntime.command_context.command_streams` for synchronous full-range reads on the blocking pool. Invalid or unknown IDs cannot fall back to filesystem access; errors name the ID. Ordinary filesystem containment is unchanged.
 - **Bash owns its pump.** Stdout and stderr share one pipe; `LineScanner`
   emits live lines while bytes go to a run-store stream opened before spawn.
   Timeouts kill the process group, reap the shell, and drain queued bytes without

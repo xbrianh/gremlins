@@ -1,0 +1,164 @@
+use super::command_output::{cap_plain, stored_result};
+use super::running_command::{self, Completion, RunningCommand};
+use super::CommandContext;
+use crate::events::ToolStatus;
+use std::time::Duration;
+
+pub(super) struct CommandResult {
+    pub(super) text: String,
+    pub(super) status: ToolStatus,
+}
+
+impl CommandResult {
+    fn failed(text: String) -> Self {
+        Self {
+            text,
+            status: ToolStatus::Failed,
+        }
+    }
+}
+
+pub(super) async fn run_shell_command(
+    ctx: &CommandContext,
+    command: &str,
+    live: Option<running_command::LiveOutputTarget>,
+    timeout: u64,
+    explicit: bool,
+) -> CommandResult {
+    if explicit && ctx.background_commands.is_none() {
+        return CommandResult::failed(cap_plain(
+            "Error: background command table unavailable".to_owned(),
+            ctx.max_tool_output_bytes,
+        ));
+    }
+    let mut running = match RunningCommand::new(ctx, command, live, explicit).await {
+        Ok(running) => running,
+        Err(error) => {
+            return CommandResult::failed(cap_plain(error, ctx.max_tool_output_bytes));
+        }
+    };
+    if explicit {
+        return handoff_command(ctx, running, false).await;
+    }
+    let pump = tokio::select! {
+        biased;
+        pump = running.execution() => Some(pump),
+        _ = tokio::time::sleep(Duration::from_secs(timeout)) => None,
+    };
+    match pump {
+        Some(pump) => completion_result(pump.close().await, ctx.max_tool_output_bytes).await,
+        None if ctx.background_commands.is_some() => handoff_command(ctx, running, true).await,
+        None => {
+            running.control().request_stop();
+            let pump = running.into_execution().await;
+            completion_result(pump.close().await, ctx.max_tool_output_bytes).await
+        }
+    }
+}
+
+async fn handoff_command(
+    ctx: &CommandContext,
+    running: RunningCommand,
+    expired: bool,
+) -> CommandResult {
+    let cap = ctx.max_tool_output_bytes;
+    let label = if expired {
+        "still running in background"
+    } else {
+        "running in background"
+    };
+    let mut prefix = format!(
+        "[{label}]\nbash://{}\n[process group: {}]\n",
+        running.stream_id(),
+        running.pgid().unwrap_or(0)
+    );
+    let stream_id = running.stream_id().to_owned();
+    let preview = expired.then(|| running.control().snapshot());
+    ctx.background_commands
+        .as_ref()
+        .expect("validated background table")
+        .start(running, cap);
+    let Some(preview) = preview else {
+        return CommandResult {
+            text: cap_plain(prefix, cap),
+            status: ToolStatus::Running,
+        };
+    };
+    let snapshot = match preview.await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            prefix.push_str(&format!("[output incomplete: {error}]\n"));
+            return CommandResult {
+                text: cap_plain(prefix, cap),
+                status: ToolStatus::Running,
+            };
+        }
+    };
+    if let Some(error) = snapshot.incomplete {
+        prefix.push_str(&format!("[output incomplete: {error}]\n"));
+    }
+    let streams = ctx
+        .command_streams
+        .as_ref()
+        .expect("validated store")
+        .clone();
+    let text = super::util::blocking_result(move || {
+        Ok(stored_result(
+            &streams,
+            &stream_id,
+            &prefix,
+            Some(snapshot.len),
+            cap,
+        ))
+    })
+    .await;
+    match text {
+        Ok(text) => CommandResult {
+            text,
+            status: ToolStatus::Running,
+        },
+        Err(error) => CommandResult::failed(error),
+    }
+}
+
+async fn completion_result(completion: Completion, cap: u64) -> CommandResult {
+    let status = if completion.status.is_none() {
+        ToolStatus::Failed
+    } else if completion.timed_out {
+        ToolStatus::TimedOut
+    } else {
+        match completion.status.and_then(|status| status.code()) {
+            Some(0) => ToolStatus::Succeeded,
+            _ => ToolStatus::Failed,
+        }
+    };
+    let code = if completion.timed_out {
+        None
+    } else {
+        completion.status.map(|s| s.code().unwrap_or(1))
+    };
+    let mut prefix = if completion.timed_out {
+        "[timeout]\n".to_owned()
+    } else {
+        code.filter(|c| *c != 0)
+            .map(|c| format!("[exit {c}]\n"))
+            .unwrap_or_default()
+    };
+    if let Some(error) = completion.incomplete {
+        prefix.push_str(&format!("[output incomplete: {error}]\n"));
+    }
+    let text = super::util::blocking_result(move || {
+        Ok(stored_result(
+            &completion.streams,
+            &completion.stream_id,
+            &prefix,
+            None,
+            cap,
+        ))
+    })
+    .await;
+    match text {
+        Ok(text) => CommandResult { text, status },
+        Err(error) => CommandResult::failed(error),
+    }
+}

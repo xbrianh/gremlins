@@ -1,4 +1,5 @@
 pub(crate) mod background_commands;
+mod command_context;
 mod command_output;
 pub(crate) mod command_streams;
 pub(crate) mod defaults;
@@ -11,11 +12,13 @@ mod running_command;
 pub(crate) mod runtime;
 pub(crate) mod sandbox;
 pub(crate) mod schema;
+mod shell_command;
 pub(crate) mod tool_specs;
 pub(crate) mod util;
 
 // Re-exports for crate-internal consumers that use `tools::`-prefixed paths.
 pub(crate) use background_commands::BackgroundCommands;
+pub(crate) use command_context::CommandContext;
 pub(crate) use defaults::{
     display_truncation, is_completion, max_per_message, secondary_args, title_detail,
 };

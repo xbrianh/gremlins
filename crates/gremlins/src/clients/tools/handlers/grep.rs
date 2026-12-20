@@ -54,7 +54,7 @@ impl ToolHandler for GrepTool {
         enforce(
             roots,
             args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
-            ctx.cwd.as_deref(),
+            ctx.command_context.cwd.as_deref(),
         )
     }
 
@@ -263,9 +263,9 @@ fn walk_grep(
 }
 
 pub(crate) async fn grep_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Result<String, String> {
-    let cwd = ctx.cwd.clone();
+    let cwd = ctx.command_context.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
-    let streams = ctx.command_streams.clone();
+    let streams = ctx.command_context.command_streams.clone();
     let args_json = args_json.to_string();
     blocking_result(move || {
         grep_sync(

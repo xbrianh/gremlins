@@ -22,7 +22,7 @@ impl ToolHandler for WriteTool {
             args.get("file_path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("."),
-            ctx.cwd.as_deref(),
+            ctx.command_context.cwd.as_deref(),
         )
     }
 
@@ -41,7 +41,7 @@ pub(crate) async fn write_invoke(
     ctx: &AgentLoopRuntime,
     args_json: &str,
 ) -> Result<String, String> {
-    let cwd = ctx.cwd.clone();
+    let cwd = ctx.command_context.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let args_json = args_json.to_string();
     blocking_result(move || write_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await

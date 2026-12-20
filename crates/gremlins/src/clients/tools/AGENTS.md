@@ -12,12 +12,15 @@ from individual tool implementations (in `handlers/`).
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and crate-internal re-exports. Centralizes the public surface the agent loop and executor consume. |
+| `command_context.rs` | `CommandContext`: working directory, base and extra environment, command streams, background table, and output byte limit. Allows shell execution without an agent runtime. |
+| `shell_command.rs` | `run_shell_command` is the only way to run a shell command for a tool. Owns starting, waiting, background handoff, timeout stopping, and final text/status. |
+| `running_command.rs` | Private process, output storage, and optional live-output pumping. Live targets carry only an event route, prefixed call ID, and call text. |
 | `command_streams.rs` | Run-store-backed command output handles. Allocates opaque IDs and reads byte ranges without exposing store paths. |
 | `defaults.rs` | Global `ToolRegistry` singleton (`OnceLock`), plus forwarding helpers (`max_per_message`, `display_truncation`, `is_completion`, `title_detail`, `secondary_args`) that look up a tool by name and delegate to its trait method. |
 | `definitions.rs` | Produces model-facing `ToolDefinition` JSON schemas from `ToolSpec` tables. Handles tool filtering, chat-only omission, and the `{TASK_MAX_PER_TURN}` / `{MAX_CONCURRENT_TOOLS}` placeholder substitution. |
 | `dispatch.rs` | The main tool-call pipeline: `invoke_with_conversation` is the single entry point. Sequence: chat-only gate → tool-filter gate → JSON parse → handler auto-repair → schema validation → sandbox check → handler invoke → output cap. |
 | `registry.rs` | `ToolHandler` trait (the interface every handler implements) and `ToolRegistry` (name→handler map). Also contains presentation helpers (`str_detail`, `push_u64_arg`, `push_str_arg`) shared by handlers and the agent loop. |
-| `runtime.rs` | `ToolOutcome` (model-facing text + `ToolStatus`), `SandboxMode` (Roots vs AllowAll), `AgentLoopRuntime` (the per-stage context: cwd, env, sandbox, tool filter, task callback, telemetry channels, skills, id prefix, log channel), `AgentLoopTelemetry` (stream events + live tool-output sender), `ToolOutputLine` (one live-display chunk), and `TaskFn` (the callback type for spawning nested agent loops). |
+| `runtime.rs` | `ToolOutcome` (model-facing text + `ToolStatus`), `SandboxMode` (Roots vs AllowAll), `AgentLoopRuntime` (the per-stage context: command context, sandbox, tool filter, task callback, event route, skills, and id prefix), `AgentLoopTelemetry` (stream events + live tool-output sender), `ToolOutputLine` (one live-display chunk), and `TaskFn` (the callback type for spawning nested agent loops). |
 | `sandbox.rs` | Path containment enforcement. `check_tool` delegates per-tool sandbox checks to each handler via `sandbox_check()`. `bash_check` does pre-flight static analysis of shell commands — it splits on `;`/`&&`/`||`, tracks simulated `cd` state, strips heredocs and subshells, and validates every path-looking token against canonical containment roots. Also contains the `check_ln_symlink` defense-in-depth check. |
 | `schema.rs` | Argument validation. `validate_tool_args` checks required fields and types against each tool's `ToolSpec` parameter schema, plus Edit-nested constraints (non-empty edits array, required `old_string`/`new_string`, integer scope fields). |
 | `tool_specs.rs` | `ToolSpec` and `FieldSpec` tables — the single source of truth for every tool's name, description, parameter names/types/descriptions/requiredness, and per-field validation flags. Also `ToolMode` (Full vs NoTools), `MAX_CONCURRENT_TOOLS` (8), `TASK_MAX_PER_TURN` (8), and `always_available()` (Task + Done). |
@@ -56,6 +59,15 @@ status through output capping. Cached Landscape outlines are `Succeeded`.
    Glob, Landscape, WebSearch), dispatch truncates output to
    `max_tool_output_bytes()` with a per-tool marker suffix if it exceeds the
    budget. Read owns its cap in its handler. Bash also owns its cap, preserving process status and returning a head/tail preview with total size and a `bash://<id>` reference to complete run-store output. Its shared stdout/stderr pipe preserves write order; timeouts kill the process group and retain output so far. The run-store handle survives stage checkouts and is cloned into nested tasks and later chat turns.
+
+### Shell commands
+
+`CommandContext` contains only command execution resources; it has no conversation,
+sandbox, hooks, skills, or event route. Nested tasks share its stream store but clear
+their own background table. The Bash handler validates arguments and sandbox policy,
+then calls `shell_command::run_shell_command`. An optional live target is separate
+from the context; omitting it suppresses live events without losing stored output.
+Hooks retain their separate process runner.
 
 ### ToolHandler trait
 
@@ -97,7 +109,7 @@ Two layers, both in `sandbox.rs`:
   tracked (conservative). This is a heuristic — Bash subprocess I/O is not
   constrained by `io_enforce`, which only covers the file-tool handlers.
 
-- **Command references** — Read and Grep recognize `bash://<id>` before path resolution and containment checks. They read through `AgentLoopRuntime.command_streams`, never through a filesystem path. Missing, invalid, and unavailable IDs produce errors naming the ID. Read retains line pagination and continuation hints; Grep retains context, match limits, and the literal URI as its result path.
+- **Command references** — Read and Grep recognize `bash://<id>` before path resolution and containment checks. They read through `AgentLoopRuntime.command_context.command_streams`, never through a filesystem path. Missing, invalid, and unavailable IDs produce errors naming the ID. Read retains line pagination and continuation hints; Grep retains context, match limits, and the literal URI as its result path.
 
 - **`io_enforce`** — application-level path containment function in
   `core/paths.rs`. Each file-tool handler (Read, Write, Edit, Glob, Grep,

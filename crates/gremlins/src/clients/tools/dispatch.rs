@@ -51,7 +51,11 @@ pub(crate) async fn invoke_with_conversation(
         Some(outcome) => outcome,
         None => {
             let mut outcome = handler.invoke(id, ctx, conv, args_json).await?;
-            outcome.text = cap_output(name, outcome.text, ctx.limits.max_tool_output_bytes);
+            outcome.text = cap_output(
+                name,
+                outcome.text,
+                ctx.command_context.max_tool_output_bytes,
+            );
             outcome
         }
     };
@@ -118,7 +122,7 @@ pub(crate) fn cap_output(name: &str, output: String, cap: u64) -> String {
 fn path_context_serve(ctx: &AgentLoopRuntime, args_json: &str) -> Option<ToolOutcome> {
     let args: serde_json::Value = serde_json::from_str(args_json).ok()?;
     let file_path = req_str(&args, "file_path").ok()?;
-    let cwd: Option<&std::path::Path> = ctx.cwd.as_deref();
+    let cwd: Option<&std::path::Path> = ctx.command_context.cwd.as_deref();
     let resolved = resolve(file_path, cwd);
 
     let outline = ctx.path_context.get(&resolved)?;

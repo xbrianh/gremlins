@@ -48,6 +48,7 @@ pub(crate) async fn load_skill_invoke(
     }
     let arguments = args.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
     let project_root = ctx
+        .command_context
         .cwd
         .as_deref()
         .ok_or("Error: missing working directory for LoadSkill tool")?;

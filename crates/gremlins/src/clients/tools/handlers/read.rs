@@ -49,7 +49,7 @@ impl ToolHandler for ReadTool {
             args.get("file_path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("."),
-            ctx.cwd.as_deref(),
+            ctx.command_context.cwd.as_deref(),
         )
     }
 
@@ -72,10 +72,10 @@ impl ToolHandler for ReadTool {
 }
 
 pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Result<String, String> {
-    let cwd = ctx.cwd.clone();
+    let cwd = ctx.command_context.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
-    let streams = ctx.command_streams.clone();
-    let cap = ctx.limits.max_tool_output_bytes;
+    let streams = ctx.command_context.command_streams.clone();
+    let cap = ctx.command_context.max_tool_output_bytes;
     let args_json = args_json.to_string();
     blocking_result(move || {
         read_sync(

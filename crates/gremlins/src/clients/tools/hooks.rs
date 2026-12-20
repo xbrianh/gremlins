@@ -54,7 +54,7 @@ pub(crate) async fn run_stop_hooks(ctx: &AgentLoopRuntime) -> Result<Option<Stri
     };
     let input = serde_json::json!({
         "hook_event_name": "stop",
-        "cwd": ctx.cwd.clone().unwrap_or_else(crate::config::project_root),
+        "cwd": ctx.command_context.cwd.clone().unwrap_or_else(crate::config::project_root),
         "run_id": ctx.route.corr_id.run().unwrap_or_default(),
         "stage": ctx.route.corr_id.stage().unwrap_or_default(),
     });
@@ -94,7 +94,11 @@ async fn run_hook(
     args_json: &str,
     outcome: Option<&ToolOutcome>,
 ) -> Result<Option<String>, String> {
-    let cwd = ctx.cwd.clone().unwrap_or_else(crate::config::project_root);
+    let cwd = ctx
+        .command_context
+        .cwd
+        .clone()
+        .unwrap_or_else(crate::config::project_root);
     let mut input = serde_json::json!({
         "hook_event_name": event,
         "cwd": cwd,
@@ -117,10 +121,14 @@ async fn run_command(
     command: &str,
     input: &serde_json::Value,
 ) -> Result<Option<String>, String> {
-    let cwd = ctx.cwd.clone().unwrap_or_else(crate::config::project_root);
+    let cwd = ctx
+        .command_context
+        .cwd
+        .clone()
+        .unwrap_or_else(crate::config::project_root);
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(command);
-    apply_env_to_command(&mut cmd, ctx);
+    apply_env_to_command(&mut cmd, &ctx.command_context);
     cmd.env("GREMLINS_PROJECT_ROOT", project_root);
     let output = run_process(
         cmd,
