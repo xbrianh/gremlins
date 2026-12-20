@@ -238,7 +238,10 @@ async fn serve(
                 continue;
             }
             if let Some(record) = crate::log_record::LogRecord::for_run(&event, &run_id) {
-                bytes.extend(record.encode_line()?.as_bytes());
+                match record.encode_line() {
+                    Ok(line) => bytes.extend(line.as_bytes()),
+                    Err(error) => log::warn!("run log {run_id}: {error}"),
+                }
             }
         }
         if !bytes.is_empty() {

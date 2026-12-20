@@ -79,19 +79,22 @@ impl Harness {
         }
     }
     fn emit(&mut self, owner: &CorrId, kind: Option<&str>, model: Option<&str>, event: Value) {
-        let frame = json!({"ts":1,"seq":1,"corr_id":owner.to_string(),"model":model,"task_kind":kind,"event":event});
-        gremlins::log_record::LogRecord::from_value(&frame).unwrap();
         if self.session {
-            let (event, turn, route, context) = crate::daemon_client::chat::forward_record(
-                serde_json::from_value(frame).unwrap(),
-                "session",
-            )
-            .unwrap();
+            let event: EventKind = serde_json::from_value(event).unwrap();
+            let turn = owner.turn_token().map(str::to_owned);
+            let context = Some(ChatContext {
+                corr_id: owner.clone(),
+                context: EventContext {
+                    model: model.map(str::to_owned),
+                    task_kind: kind.map(str::to_owned),
+                    ..EventContext::default()
+                },
+            });
             let (app, live) = (&mut self.app, &mut self.live);
             let mut interrupt = SessionChatInterrupt::default();
-            apply_routed_chat_event(app, live, &mut interrupt, event, turn, route, context)
-                .unwrap();
+            apply_routed_chat_event(app, live, &mut interrupt, event, turn, None, context).unwrap();
         } else {
+            let frame = json!({"ts":1,"seq":1,"corr_id":owner.to_string(),"model":model,"task_kind":kind,"event":event});
             render_execution_frame(&mut self.live, &self.target, &frame);
         }
     }

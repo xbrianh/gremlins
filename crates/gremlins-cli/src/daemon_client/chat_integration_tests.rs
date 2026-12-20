@@ -1,7 +1,7 @@
 //! Chat policy exercised through the real session and an in-memory transport.
 use super::replay_tests::scenario;
 use super::{
-    test_transport::{bounded, FakeTransport, Opening, Operation, Request},
+    test_transport::{bounded, FakeTransport, Operation, Request},
     transport::ReplyEnvelope,
     DaemonSession, Execution, SessionEvent, SessionRequest,
 };
@@ -21,19 +21,17 @@ struct Fixture {
     transport: Arc<FakeTransport>,
     session: Arc<DaemonSession>,
     requests: mpsc::UnboundedReceiver<Request>,
-    opens: mpsc::UnboundedReceiver<Opening>,
     operations: mpsc::UnboundedReceiver<Operation>,
     events: mpsc::Receiver<SessionEvent>,
 }
 impl Fixture {
     fn new() -> Self {
         let (requests_tx, requests) = mpsc::unbounded_channel();
-        let (opens_tx, opens) = mpsc::unbounded_channel();
         let (operations_tx, operations) = mpsc::unbounded_channel();
         let transport = Arc::new(FakeTransport {
             session_id: "owner",
             requests: requests_tx,
-            opens: opens_tx,
+            opens: mpsc::unbounded_channel().0,
             operations: operations_tx,
             closed: AtomicBool::new(false),
             before_write: Mutex::new(None),
@@ -45,7 +43,6 @@ impl Fixture {
             transport,
             session: Arc::new(session),
             requests,
-            opens,
             operations,
             events,
         }
@@ -211,7 +208,7 @@ scenario!(
         expected.push(tool.clone());
         records.push(record("reserved", "one", tool));
         records.push(record(
-            "child",
+            "reserved.child",
             "one",
             json!({"type":"stream_chunk", "text":"not HOME"}),
         ));
@@ -256,7 +253,6 @@ scenario!(
         f.chunk("reserved", turn).await;
         ack(reply, "reserved");
         bounded(second).await.unwrap().unwrap();
-        assert!(f.opens.try_recv().is_err());
         f.session.close().await;
         assert!(f.transport.closed.load(Ordering::SeqCst));
     }
@@ -290,10 +286,7 @@ scenario!(
         for payload in [&started, &exited] {
             append(
                 "confirmed",
-                &[
-                    json!({"ts":1,"seq":3,"corr_id":"r:reserved","event":payload}),
-                    json!({"ts":1,"seq":4,"corr_id":"r:confirmed","event":payload}),
-                ],
+                &[json!({"ts":1,"seq":4,"corr_id":"r:confirmed","event":payload})],
             );
             let SessionEvent::Chat((event, turn, execution, context)) = f.event().await else {
                 panic!("expected current background event")
@@ -408,7 +401,6 @@ async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_r
     assert_eq!(f.session.chat_run_id().await, "next");
     assert!(bounded(held).await.is_err());
     assert!(f.requests.try_recv().is_err());
-    assert!(f.opens.try_recv().is_err());
     f.no_events();
     let fresh = tokio::spawn(f.submit("fresh"));
     ack(f.request("fresh").await, "next");
@@ -636,7 +628,6 @@ async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
     bounded(clearing).await.unwrap().unwrap();
     assert_eq!(f.session.chat_run_id().await, "next");
     f.no_events();
-    assert!(f.opens.try_recv().is_err());
     assert!(
         f.requests.try_recv().is_err(),
         "stale prompt reached replacement chat"

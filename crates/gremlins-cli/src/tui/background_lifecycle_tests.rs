@@ -4,7 +4,8 @@ use super::{
     screen::LiveArea,
     screen_app, Attachment, SessionChatInterrupt,
 };
-use crate::daemon_client::{chat::forward_record, SessionRequest};
+use crate::daemon_client::{ChatContext, SessionRequest};
+use gremlins::events::{CorrId, EventContext, EventKind};
 use ratatui::backend::TestBackend;
 use serde_json::{json, Value};
 
@@ -47,17 +48,18 @@ fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
         .join("\n")
 }
 
-fn route(app: &mut App, live: &mut LiveArea<TestBackend>, run: &str, frame: Value) {
-    let (event, turn, route, context) =
-        forward_record(serde_json::from_value(frame).unwrap(), run).unwrap();
+fn route(app: &mut App, live: &mut LiveArea<TestBackend>, corr: CorrId, event: EventKind) {
     apply_routed_chat_event(
         app,
         live,
         &mut SessionChatInterrupt::default(),
         event,
-        turn,
-        route,
-        context,
+        corr.turn_token().map(str::to_owned),
+        None,
+        Some(ChatContext {
+            corr_id: corr,
+            context: EventContext::default(),
+        }),
     )
     .unwrap();
 }
@@ -240,11 +242,18 @@ async fn background_wake_decisions() {
                 Exit | Stopped => route(
                     &mut app,
                     &mut live,
-                    "home",
-                    json!({"ts":0,"seq":seq,"corr_id":"r:home","event":{
-                        "type":"background_exited","id":format!("job-{seq}"),"command":"true",
-                        "state":if matches!(step, Stopped) { "stopped" } else { "exit 0" },
-                        "duration_secs":1.0}}),
+                    CorrId::new().with_run("home"),
+                    EventKind::BackgroundExited {
+                        id: format!("job-{seq}"),
+                        command: "true".into(),
+                        state: if matches!(step, Stopped) {
+                            "stopped"
+                        } else {
+                            "exit 0"
+                        }
+                        .into(),
+                        duration_secs: 1.0,
+                    },
                 ),
                 TaskDone => {
                     let turn = app
@@ -260,9 +269,10 @@ async fn background_wake_decisions() {
                     route(
                         &mut app,
                         &mut live,
-                        "home",
-                        json!({"ts":0,"seq":seq,"corr_id":corr.to_string(),"event":{
-                            "type":"done","text":"task answer","summary":"task finished"}}),
+                        corr,
+                        serde_json::from_value(json!({
+                            "type":"done","text":"task answer","summary":"task finished"}))
+                        .unwrap(),
                     );
                     assert_eq!(
                         app.conversations.session_chat_turn(),
@@ -307,8 +317,8 @@ async fn background_wake_decisions() {
                     route(
                         &mut app,
                         &mut live,
-                        "home",
-                        json!({"ts":0,"seq":seq,"corr_id":gremlins::events::CorrId::new().with_run("home").with_turn_token(&turn).to_string(),"event":event}),
+                        CorrId::new().with_run("home").with_turn_token(&turn),
+                        serde_json::from_value(event).unwrap(),
                     );
                     assert!(app.conversations.session_chat_turn().is_none(), "{name}");
                     if retired_token.as_deref() == Some(turn.as_str()) {
@@ -357,8 +367,8 @@ fn background_lifecycle_turnless_notifications_use_routed_event_path() {
             route(
                 &mut app,
                 &mut live,
-                run,
-                json!({"ts":0, "seq":1, "corr_id":format!("r:{run}"), "event":event}),
+                CorrId::new().with_run(run),
+                serde_json::from_value(event).unwrap(),
             );
             assert_eq!(app.selected_target, other);
             assert_eq!(app.background.count(), 3);

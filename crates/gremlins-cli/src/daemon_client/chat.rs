@@ -3,7 +3,7 @@ use super::{line_follower::LineFollower, ChatContext, Execution};
 use super::{transport::SessionTransport, ChatEvent, SessionEvent};
 use gremlins::{
     events::{EventKind, LogLevel},
-    executor::gremlin::Gremlin,
+    executor::{gremlin::Gremlin, state::contracts::StateError},
     log_record::LogRecord,
     StreamReader,
 };
@@ -236,13 +236,17 @@ async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
         let result = tokio::task::spawn_blocking(move || {
             if follower.is_none() {
                 // The reserved run and its log may not exist until enqueue runs.
-                follower = Gremlin::from(read_run.as_str())
-                    .ok()
-                    .and_then(|gremlin| gremlin.open_log().ok())
-                    .map(LineFollower::new);
+                if let Ok(gremlin) = Gremlin::from(read_run.as_str()) {
+                    match gremlin.open_log() {
+                        Ok(blob) => follower = Some(LineFollower::new(blob)),
+                        Err(StateError::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return (follower, Vec::new(), Err(error.to_string())),
+                    }
+                }
             }
             let mut records = Vec::new();
-            let mut outcome = Ok(false);
+            let mut outcome = Ok(None);
             if let Some(reader) = follower.as_mut() {
                 for _ in 0..128 {
                     match reader.next_line() {
@@ -261,14 +265,14 @@ async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
                                     error
                                 ),
                             }
-                            outcome = Ok(true);
+                            outcome = Ok(Some(true));
                         }
                         Ok(None) => {
-                            outcome = Ok(false);
+                            outcome = Ok(Some(false));
                             break;
                         }
                         Err(error) => {
-                            outcome = Err(error);
+                            outcome = Err(error.to_string());
                             break;
                         }
                     }
@@ -289,12 +293,13 @@ async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
             }
         }
         match outcome {
-            Ok(more) => {
+            Ok(Some(more)) => {
                 warned = false;
                 if more {
                     continue;
                 }
             }
+            Ok(None) => {}
             Err(error) => {
                 if !warned {
                     log::warn!("chat log {}: {}", run, error);
@@ -306,7 +311,7 @@ async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
     }
 }
 
-pub(crate) fn forward_record(record: LogRecord, run: &str) -> Option<ChatEvent> {
+fn forward_record(record: LogRecord, run: &str) -> Option<ChatEvent> {
     let corr = &record.corr_id;
     let visible_log = matches!(
         record.event,
