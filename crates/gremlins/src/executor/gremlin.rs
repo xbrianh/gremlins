@@ -66,6 +66,7 @@ use crate::definition::{
 use crate::executor::state::contracts::{StateError, StateStore, FINISHED_MARKER};
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
+use crate::executor::supervisor::run_registry::ArtifactPutClaim;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
@@ -393,6 +394,33 @@ pub struct Gremlin {
 }
 
 impl Gremlin {
+    /// Publish to persisted terminal backing while retaining registry authority.
+    pub(in crate::executor) async fn put_claimed_artifact(
+        claim: ArtifactPutClaim,
+        artifact: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let id = claim.id();
+        let state = StateData::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        let status = state.read_str("status");
+        if status != "done" && status != "stopped" {
+            return Err(format!(
+                "gremlin {id}: status is {status:?} — artifact writes require done or stopped"
+            ));
+        }
+        if artifact.is_empty() {
+            return Err("missing 'artifact' field".to_owned());
+        }
+        let uri =
+            Uri::parse(artifact).map_err(|e| format!("invalid artifact URI {artifact:?}: {e}"))?;
+        let result = state
+            .write_into_registry(&uri, content)
+            .await
+            .map_err(|e| format!("failed to write artifact {artifact:?}: {e}"));
+        drop(claim);
+        result
+    }
+
     pub(crate) fn ensure_scratchpad(&self) -> std::io::Result<PathBuf> {
         scratchpad::ensure(&self.scratchpad)?;
         Ok(self.scratchpad.path().to_path_buf())

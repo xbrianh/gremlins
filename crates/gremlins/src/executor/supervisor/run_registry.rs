@@ -175,6 +175,23 @@ impl Drop for ControllerClaim {
     }
 }
 
+/// Serialization for one exact registry key. Only the registry can issue it.
+pub(in crate::executor) struct RunIdClaim {
+    id: String,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Publication authority after live membership was checked under serialization.
+pub(in crate::executor) struct ArtifactPutClaim {
+    claim: RunIdClaim,
+}
+
+impl ArtifactPutClaim {
+    pub(in crate::executor) fn id(&self) -> &str {
+        &self.claim.id
+    }
+}
+
 // ── RunRegistry ─────────────────────────────────────────────────────────
 
 /// Shared registry owning the run map, connection counter, per-id locks, and
@@ -369,15 +386,33 @@ impl RunRegistry {
 
     /// Acquire the per-id lock. The registry lock is released before the caller
     /// awaits the mutex guard, so no deadlock.
-    pub(crate) async fn acquire_id_lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
+    pub(in crate::executor) async fn acquire_id_lock(&self, id: &str) -> RunIdClaim {
+        let (id, lock) = {
             let mut locks = self.id_locks.write().await;
-            locks
-                .entry(id.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
+            let entry = locks.entry(id.to_string());
+            let key = entry.key().clone();
+            let lock = entry.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
+            (key, lock.clone())
         };
-        lock.lock_owned().await
+        let guard = lock.lock_owned().await;
+        RunIdClaim { id, _guard: guard }
+    }
+
+    /// Publish only after excluding registered runs under the exact ID claim.
+    pub(crate) async fn put_artifact(
+        &self,
+        id: &str,
+        artifact: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let claim = self.acquire_id_lock(id).await;
+        if self.contains_run(&claim.id).await {
+            return Err(format!(
+                "gremlin {} is running — cannot write artifacts to an active gremlin",
+                claim.id
+            ));
+        }
+        Gremlin::put_claimed_artifact(ArtifactPutClaim { claim }, artifact, content).await
     }
 
     // ── Chat ids ────────────────────────────────────────────────────────

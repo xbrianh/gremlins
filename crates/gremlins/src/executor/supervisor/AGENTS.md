@@ -48,7 +48,19 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 The shared `RunRegistry` owns a lock-protected `HashMap<String, RunHandle>`
 and is the single source of truth for running gremlins. It also owns the
 connection counter, per-id locks, chat-id sequence, and pending-output scopes.
-`stop`, `resume`, and `rm` hold the per-ID lock for the whole operation.
+`stop`, `resume`, and `rm` hold a non-cloneable per-ID claim for the whole
+operation; snapshot refresh uses the same serialization. The registry alone
+constructs claims, binding the exact map key to the owned mutex guard after
+releasing the lock-table lock before waiting.
+
+Artifact puts call `RunRegistry::put_artifact`, which acquires that claim and
+rejects registered runs before opening backing, even if disk says terminal.
+It transfers a distinct checked `ArtifactPutClaim` directly to
+`Gremlin::put_claimed_artifact`. Only the registry can construct this authority;
+Gremlin borrows its identity to open persisted backing without runtime setup or
+recovery, checks `done`/`stopped`, validates the URI, and publishes through
+`StateData::write_into_registry` while retaining the claim across the await.
+Handlers receive only the path or an owned error string, never storage authority.
 Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle

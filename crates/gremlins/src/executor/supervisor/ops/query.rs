@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
 use crate::executor::gremlin::{Gremlin, GremlinStatus, GremlinView};
+#[cfg(test)]
 use crate::executor::state;
 #[cfg(test)]
 use crate::executor::state::FileSystemStateStore;
@@ -131,50 +132,17 @@ pub(crate) async fn handle_artifact(request: &Value, registry: &Arc<RunRegistry>
         return error_response("'scope' requires 'exists'");
     }
 
-    if request.get("put").and_then(|v| v.as_str()).is_some() {
-        let _guard = registry.acquire_id_lock(id).await;
-
-        let is_running = registry.contains_run(id).await;
-        if is_running {
-            return error_response(&format!(
-                "gremlin {id} is running — cannot write artifacts to an active gremlin"
-            ));
-        }
-
-        let store = match state::StateData::open(id).map(|sd| sd.store_handle()) {
-            Ok(s) => s,
-            Err(e) => return error_response(&format!("gremlin {id}: {e}")),
-        };
-
-        let status = store.read_str("status");
-        if status != "done" && status != "stopped" {
-            return error_response(&format!(
-                "gremlin {id}: status is {status:?} — artifact writes require done or stopped"
-            ));
-        }
-
+    if let Some(content) = request.get("put").and_then(|v| v.as_str()) {
         let artifact = request
             .get("artifact")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if artifact.is_empty() {
-            return error_response("missing 'artifact' field");
-        }
-        let content = request.get("put").and_then(|v| v.as_str()).unwrap();
-        let uri = match crate::artifacts::uri::Uri::parse(artifact) {
-            Ok(uri) => uri,
-            Err(e) => return error_response(&format!("invalid artifact URI {artifact:?}: {e}")),
-        };
-        match store.write_into_registry(&uri, content).await {
+        return match registry.put_artifact(id, artifact, content).await {
             Ok(path) => {
-                return ok_response(
-                    serde_json::json!({ "id": id, "artifact": artifact, "path": path }),
-                )
+                ok_response(serde_json::json!({ "id": id, "artifact": artifact, "path": path }))
             }
-            Err(e) => {
-                return error_response(&format!("failed to write artifact {artifact:?}: {e}"))
-            }
-        }
+            Err(error) => error_response(&error),
+        };
     }
 
     let view = match resolve_view_for_id(id, registry).await {

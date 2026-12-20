@@ -60,8 +60,14 @@ Definition reads use the same resolver and call `definition_bytes` in a blocking
 task. These readers do not open mutable state or downcast stores.
 
 `handle_snapshot` is a mutation: it reconstructs the persisted `Gremlin` and
-conditionally publishes a new definition revision. Artifact writes likewise
-retain their separate mutable path and per-ID lock.
+conditionally publishes a new definition revision. Artifact puts only decode
+wire fields and call `RunRegistry::put_artifact`, formatting its path or owned
+error string. The registry serializes by exact ID and rejects live membership
+before transferring a checked claim directly to `Gremlin::put_claimed_artifact`.
+Gremlin alone opens backing by that claim's identity, requires persisted `done`
+or `stopped` before checking the artifact spelling, parses the URI, and awaits
+publication with authority retained. The handler must not open stores, decide
+terminal eligibility, parse put URIs, or receive a write claim.
 
 ## Manual compaction
 
@@ -81,8 +87,9 @@ decision. Reports retain `server_decision` for the TUI's local-fallback explanat
 
 - **Controls mutate; queries inspect.** Control ops change `RunRegistry` and
   gremlin state. Query ops are read-only (except `handle_artifact`'s write
-  path, which rejects registered runs and requires persisted `done` or `stopped`
-  status; `handle_snapshot` also publishes state and requires those statuses).
+  path, whose registry operation rejects registered runs and whose Gremlin owner
+  requires persisted `done` or `stopped` status; `handle_snapshot` also publishes
+  state and requires those statuses).
 - **`handle_session_stop` stops both session-owned and run-map gremlins.**
   It first cancels any in-flight turn in the session, then delegates to
   `handle_stop` for the run-map path.

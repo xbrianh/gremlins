@@ -638,20 +638,29 @@ async fn handle_artifact_returns_unknown_gremlin_for_missing_state() {
 }
 
 #[tokio::test]
-async fn handle_artifact_lists_keys_and_reads_content_from_persisted_state() {
+async fn handle_artifact_put_waits_for_claim_and_round_trips_persisted_binding() {
     let _sandbox = Sandbox::new();
     let (actor_tx, _shutdown) = spawn_test_actor().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
-    let store =
-        crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
-    store
-        .write_into_registry(
-            &crate::artifacts::uri::Uri::parse("artifact://out").unwrap(),
-            "hello from artifact",
-        )
-        .await
-        .unwrap();
+    initial.insert("status".into(), Value::String("done".into()));
+    crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
+    let claim = actor_tx.acquire_id_lock("gr-1").await;
+    let request = serde_json::json!({
+        "op": "artifact", "id": "gr-1", "artifact": "artifact://out",
+        "put": "hello from artifact"
+    });
+    let put = handle_artifact(&request, &actor_tx);
+    tokio::pin!(put);
+    assert!(futures::poll!(&mut put).is_pending());
+    drop(claim);
+    let response = put.await;
+    assert_eq!(response["type"], "ok");
+    assert_eq!(response["id"], "gr-1");
+    assert_eq!(response["artifact"], "artifact://out");
+    let path = std::path::Path::new(response["path"].as_str().expect("put returns a path"));
+    assert!(path.is_absolute());
+    assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("out"));
 
     let list_resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-1", "list": true}),
