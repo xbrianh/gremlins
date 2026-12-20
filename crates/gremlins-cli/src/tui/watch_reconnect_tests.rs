@@ -66,83 +66,184 @@ fn snapshot(records: &[Value]) -> TreeStatuses {
     tree.boundary_history()
 }
 
-#[tokio::test]
+struct Coordinator {
+    app: App,
+    live: LiveArea<TestBackend>,
+    session: Arc<DaemonSession>,
+    follow: WatchFollow,
+    store_tx: mpsc::UnboundedSender<store_queries::ResultEvent>,
+    store_rx: mpsc::UnboundedReceiver<store_queries::ResultEvent>,
+    status_reads: store_queries::StatusReads,
+    seeds: watch_seed::WatchSeeds,
+    log: watch_log::WatchLog,
+    log_tx: mpsc::UnboundedSender<watch_log::ResultEvent>,
+    _log_rx: mpsc::UnboundedReceiver<watch_log::ResultEvent>,
+}
+
+impl Coordinator {
+    async fn event(&mut self, event: crate::daemon_client::SessionEvent) {
+        handle_watch_coordinator_event(
+            event,
+            &mut self.app,
+            &mut self.live,
+            &self.session,
+            &mut self.follow,
+            &self.store_tx,
+            &mut self.status_reads,
+            &mut self.seeds,
+            &mut self.log,
+            &self.log_tx,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn bus(&mut self, event: Value) {
+        let record = gremlins::log_record::LogRecord::decode(
+            &json!({"ts":0,"seq":1,"corr_id":format!("r:{RUN}"),"event":event}).to_string(),
+        )
+        .unwrap();
+        self.event(crate::daemon_client::SessionEvent::Bus(record))
+            .await;
+    }
+
+    async fn frames(&mut self, id: u64, frames: Vec<Value>) {
+        self.event(crate::daemon_client::SessionEvent::Subscription { id, frames })
+            .await;
+    }
+
+    async fn requested_subscription(&mut self) -> u64 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let store_queries::ResultEvent::WatchDefinition {
+                    subscription, id, ..
+                } = self.store_rx.recv().await.unwrap()
+                {
+                    assert_eq!(id, RUN);
+                    return subscription;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn resumed_watch_keeps_selection_and_receives_new_attempts() {
+    let _sandbox = Sandbox::new();
+    gremlins::config::init_global().unwrap();
     for terminal in [
         json!({"type":"run_failed", "exit_code":1, "error":"failed"}),
         json!({"type":"run_stopped"}),
     ] {
         for completion_first in [true, false] {
-            let (mut app, mut live) = fixture(true);
+            use crate::daemon_client::SessionEvent;
+            let (app, live) = fixture(false);
             let (session, _release) = DaemonSession::with_withheld_chat_events();
-            let session = Arc::new(session);
-            let (sender, _receiver) = mpsc::unbounded_channel();
-            let mut seeds = watch_seed::WatchSeeds::default();
-            let mut handle = Some(SUB);
-            let mut selector = Some((SUB, Target::from_run(RUN)));
-            let cursor = RowKey::Stage("sequence.work".into());
-            app.watch_tree.as_mut().unwrap().cursor = cursor.clone();
-            let record = |event| {
-                gremlins::log_record::LogRecord::decode(
-                    &json!({"ts":0,"seq":1,"corr_id":format!("r:{RUN}"),"event":event}).to_string(),
-                )
-                .unwrap()
+            let (store_tx, store_rx) = mpsc::unbounded_channel();
+            let (log_tx, log_rx) = mpsc::unbounded_channel();
+            let mut coordinator = Coordinator {
+                app,
+                live,
+                session: Arc::new(session),
+                follow: WatchFollow::default(),
+                store_tx,
+                store_rx,
+                status_reads: store_queries::StatusReads::default(),
+                seeds: watch_seed::WatchSeeds::default(),
+                log: watch_log::WatchLog::default(),
+                log_tx,
+                _log_rx: log_rx,
             };
-            bus_events::apply(&mut app, &mut seeds, record(terminal.clone()));
+            start_watch_follow(
+                &mut coordinator.app,
+                &mut coordinator.live,
+                &coordinator.session,
+                RUN.into(),
+                &mut coordinator.follow,
+                &coordinator.store_tx,
+            )
+            .await;
+            let original = coordinator.requested_subscription().await;
+            coordinator
+                .app
+                .watch_tree
+                .as_mut()
+                .unwrap()
+                .load(&definition());
+            let cursor = RowKey::Stage("sequence.work".into());
+            coordinator.app.watch_tree.as_mut().unwrap().cursor = cursor.clone();
+            coordinator
+                .frames(original, vec![json!({"type":"watched"})])
+                .await;
+
+            // A delayed start on an already healthy follow must not replace it.
+            let started = json!({
+                "type":"run_started", "definition":"saved", "stage":"sequence.work"
+            });
+            coordinator.bus(started.clone()).await;
+            coordinator
+                .frames(
+                    original,
+                    vec![boundary("sequence.work", "original", 2, true)],
+                )
+                .await;
+            assert_row(&coordinator.app, &cursor, Status::Running, 7, "5s");
+            assert_eq!(coordinator.app.watch_tree.as_ref().unwrap().cursor, cursor);
+            coordinator
+                .frames(
+                    original,
+                    vec![boundary("sequence.work", "original", 7, false)],
+                )
+                .await;
+            coordinator.bus(terminal.clone()).await;
             if completion_first {
-                complete_watch_follow(SUB, &mut handle);
-                assert!(handle.is_none());
-                assert!(app.watch_tree.is_some());
+                coordinator
+                    .event(SessionEvent::SubscriptionCompleted { id: original })
+                    .await;
+                assert!(coordinator.app.watch_tree.is_some());
             }
-            // The bus is also the entry point for resumes outside the TUI.
-            let effects = bus_events::apply(
-                &mut app,
-                &mut seeds,
-                record(json!({
-                    "type":"run_started", "definition":"saved", "stage":"sequence.work"
-                })),
+            // External resume: no keypress or test-owned subscription renewal.
+            coordinator.bus(started).await;
+            let renewed = coordinator.requested_subscription().await;
+            if !completion_first {
+                coordinator
+                    .event(SessionEvent::SubscriptionCompleted { id: original })
+                    .await;
+            }
+            coordinator
+                .frames(
+                    renewed,
+                    vec![
+                        json!({"type":"watched"}),
+                        boundary("sequence.work", "resumed", 20, true),
+                    ],
+                )
+                .await;
+            assert_eq!(coordinator.app.watch_tree.as_ref().unwrap().cursor, cursor);
+            assert_row(
+                &coordinator.app,
+                &execution("resumed"),
+                Status::Running,
+                30,
+                "10s",
             );
-            assert!(effects.renew_follow);
-            subscribe_watch_follow(
-                &mut app,
-                &mut live,
-                &session,
-                &mut handle,
-                &mut selector,
-                &sender,
-            );
-            let renewed = handle.unwrap();
-            assert_ne!(renewed, SUB);
-            complete_watch_follow(SUB, &mut handle);
-            assert_eq!(handle, Some(renewed));
-            apply_watch_frame(
-                &mut app,
-                &mut live,
-                &json!({"type":"watched"}),
-                renewed,
-                &handle,
-            );
-            apply_watch_frame(
-                &mut app,
-                &mut live,
-                &boundary("sequence.work", "resumed", 20, true),
-                renewed,
-                &handle,
-            );
-            let tree = app.watch_tree.as_ref().unwrap();
-            assert_eq!(tree.cursor, cursor);
-            assert_row(&app, &cursor, Status::Running, 30, "10s");
-            assert_eq!(app.watch_selection.as_deref(), Some(RUN));
-            complete_watch_follow(renewed, &mut handle);
-            assert!(dismiss_non_chat_layer(
-                &mut app,
-                &mut live,
-                &session,
-                &mut handle
+            assert_eq!(coordinator.app.watch_selection.as_deref(), Some(RUN));
+            assert_eq!(coordinator.app.watch_following.as_deref(), Some(RUN));
+            coordinator
+                .event(SessionEvent::SubscriptionCompleted { id: renewed })
+                .await;
+            assert!(coordinator.app.watch_tree.is_some());
+            assert!(handle_esc_reset(
+                &mut coordinator.app,
+                &mut coordinator.live,
+                &coordinator.session,
+                &mut coordinator.follow,
             ));
-            assert!(app.watch_tree.is_none());
-            assert!(app.watch_following.is_none());
-            session.close().await;
+            assert!(coordinator.app.watch_tree.is_none());
+            assert!(coordinator.app.watch_following.is_none());
+            coordinator.session.close().await;
         }
     }
 }

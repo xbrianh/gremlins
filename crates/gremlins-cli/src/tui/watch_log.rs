@@ -142,7 +142,6 @@ impl WatchLog {
     pub(super) fn reconcile(
         &mut self,
         app: &App,
-        _subscription: Option<u64>,
         sender: &mpsc::UnboundedSender<ResultEvent>,
         live: &mut LiveArea<impl ratatui::backend::Backend>,
     ) {
@@ -853,7 +852,7 @@ mod tests {
                 live.show_runs();
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let mut watch = WatchLog::default();
-                watch.reconcile(&app, Some(7), &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                     .await
                     .unwrap()
@@ -864,7 +863,7 @@ mod tests {
                 assert!(small_height > 0);
                 live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
                 live.show_runs();
-                watch.reconcile(&app, Some(7), &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 assert!(watch.body_height > small_height);
                 assert!(watch.generation > generation);
                 let expanded_height = watch.body_height;
@@ -878,10 +877,10 @@ mod tests {
                     assert!(painted.contains(row), "missing {row}: {painted}");
                 }
                 let generation = watch.generation;
-                watch.reconcile(&app, Some(7), &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
                 live.show_runs();
-                watch.reconcile(&app, Some(7), &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 assert_eq!(watch.generation, generation);
                 assert!(rx.try_recv().is_err());
             });
@@ -1203,13 +1202,13 @@ mod tests {
                         let cancelled = watch.cancelled.clone();
                         if close {
                             app.watch_following = None;
-                            watch.reconcile(&app, None, &tx, &mut live);
+                            watch.reconcile(&app, &tx, &mut live);
                             // Keep the pane visible when checking late cancellation errors.
                             app.watch_following = Some("R".into());
                         } else {
                             app.watch_tree.as_mut().unwrap().cursor =
                                 RowKey::Stage("publish".into());
-                            watch.reconcile(&app, Some(7), &tx, &mut live);
+                            watch.reconcile(&app, &tx, &mut live);
                             let fresh = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                                 .await
                                 .unwrap()
@@ -1309,16 +1308,16 @@ mod tests {
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let mut watch = WatchLog::default();
                 app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("inspect".into());
-                watch.reconcile(&app, Some(7), &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                     .await
                     .unwrap()
                     .unwrap();
-                watch.reconcile(&app, Some(7), &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 assert!(rx.try_recv().is_err());
                 let superseded = watch.cancelled.clone();
                 app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("publish".into());
-                watch.reconcile(&app, Some(7), &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 assert!(superseded.load(Ordering::Relaxed));
                 assert!(!watch.cancelled.load(Ordering::Relaxed));
                 assert!(watch.pending && watch.is_active());
@@ -1339,7 +1338,7 @@ mod tests {
                 let height = watch.body_height;
                 // A layout change that does not grow the body does not reload.
                 app.watch_follow_error = Some("layout change".into());
-                watch.reconcile(&app, Some(7), &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 assert_eq!(watch.body_height, height);
                 assert_eq!(watch.generation, second_generation);
                 // Replace an outstanding read, then deliver its successful stale result last.
@@ -1373,7 +1372,7 @@ mod tests {
                 assert_eq!(rendered(&app, &mut live), refreshed);
                 let closed = watch.cancelled.clone();
                 app.watch_following = None;
-                watch.reconcile(&app, None, &tx, &mut live);
+                watch.reconcile(&app, &tx, &mut live);
                 assert!(closed.load(Ordering::Relaxed));
                 assert!(watch.selection.is_none() && watch.follow.is_none());
                 assert!(watch.generation > second_generation);

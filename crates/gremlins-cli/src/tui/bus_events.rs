@@ -5,11 +5,19 @@ use gremlins::{events::EventKind, log_record::LogRecord};
 use super::app::App;
 use super::watch_seed::WatchSeeds;
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum FollowLifecycle {
+    #[default]
+    None,
+    Started,
+    Terminal,
+    Removed,
+}
+
 /// Coordinator effects that require resources outside the run-list model.
 #[derive(Default)]
 pub(super) struct BusEffects {
-    pub(super) close_follow: bool,
-    pub(super) renew_follow: bool,
+    pub(super) follow_lifecycle: FollowLifecycle,
     pub(super) refresh_status: bool,
 }
 
@@ -34,7 +42,9 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
     match record.event {
         EventKind::RunStarted { definition, stage } => {
             log::info!("[run started] ({definition}) stage={stage}");
-            effects.renew_follow = following;
+            if following {
+                effects.follow_lifecycle = FollowLifecycle::Started;
+            }
             app.on_run_started(run, definition, stage);
             effects.refresh_status = true;
         }
@@ -43,6 +53,9 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
                 app.watch_follow_error = None;
             }
             log::info!("[run completed] (exit {exit_code})");
+            if following {
+                effects.follow_lifecycle = FollowLifecycle::Terminal;
+            }
             app.on_run_completed(run);
             effects.refresh_status = true;
         }
@@ -56,6 +69,9 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
             } else {
                 log::info!("[run failed] (exit {exit_code}): {err_detail}");
             }
+            if following {
+                effects.follow_lifecycle = FollowLifecycle::Terminal;
+            }
             app.on_run_failed(run);
             effects.refresh_status = true;
         }
@@ -64,12 +80,17 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
                 app.watch_follow_error = None;
             }
             log::info!("[run stopped]");
+            if following {
+                effects.follow_lifecycle = FollowLifecycle::Terminal;
+            }
             app.on_run_stopped(run);
             effects.refresh_status = true;
         }
         EventKind::RunRemoved {} => {
             log::info!("[run removed]");
-            effects.close_follow = following;
+            if following {
+                effects.follow_lifecycle = FollowLifecycle::Removed;
+            }
             app.on_run_removed(&run);
             effects.refresh_status = true;
         }
@@ -163,7 +184,7 @@ mod bus_record_tests {
             record("A", serde_json::json!({"type":"run_removed"})),
         );
         assert!(effects.refresh_status);
-        assert!(effects.close_follow);
+        assert_eq!(effects.follow_lifecycle, FollowLifecycle::Removed);
         assert!(!app.active_runs.contains_key("A"));
     }
 
@@ -201,7 +222,7 @@ mod bus_record_tests {
 
     fn assert_no_effects(effects: BusEffects) {
         assert!(!effects.refresh_status);
-        assert!(!effects.close_follow);
+        assert_eq!(effects.follow_lifecycle, FollowLifecycle::None);
     }
 
     fn assert_live_context_preserved(app: &App) {
@@ -361,7 +382,7 @@ mod bus_record_tests {
         let mut seeds = WatchSeeds::default();
         for invocation in ["one", "two"] {
             let effects = apply(&mut app, &mut seeds, boundary("A", invocation, true));
-            assert!(!effects.close_follow);
+            assert_eq!(effects.follow_lifecycle, FollowLifecycle::None);
             assert!(!effects.refresh_status);
         }
         assert_eq!(app.live_executions.len(), 2);
@@ -390,7 +411,7 @@ mod bus_record_tests {
             ),
         );
         assert!(effects.refresh_status);
-        assert!(!effects.close_follow);
+        assert_eq!(effects.follow_lifecycle, FollowLifecycle::None);
         assert_eq!(app.active_runs["A"].status, "running");
         app.watch_following = Some("A".into());
         let effects = apply(
@@ -404,8 +425,46 @@ mod bus_record_tests {
             ),
         );
         assert!(effects.refresh_status);
-        assert!(effects.close_follow);
+        assert_eq!(effects.follow_lifecycle, FollowLifecycle::Removed);
         assert!(!app.active_runs.contains_key("A"));
+    }
+
+    #[test]
+    fn follow_lifecycle_is_correlated_to_the_followed_run() {
+        for (event, expected) in [
+            (
+                serde_json::json!({"type":"run_started", "definition":"def", "stage":"work"}),
+                FollowLifecycle::Started,
+            ),
+            (
+                serde_json::json!({"type":"run_completed", "exit_code":0}),
+                FollowLifecycle::Terminal,
+            ),
+            (
+                serde_json::json!({"type":"run_failed", "exit_code":1, "error":"failure"}),
+                FollowLifecycle::Terminal,
+            ),
+            (
+                serde_json::json!({"type":"run_stopped"}),
+                FollowLifecycle::Terminal,
+            ),
+            (
+                serde_json::json!({"type":"run_removed"}),
+                FollowLifecycle::Removed,
+            ),
+        ] {
+            for followed in [None, Some("B"), Some("A")] {
+                let mut app = App::new();
+                app.watch_following = followed.map(str::to_owned);
+                let effects = apply_bus_record(&mut app, record("A", event.clone()));
+                assert!(effects.refresh_status);
+                if followed == Some("A") {
+                    assert_eq!(effects.follow_lifecycle, expected);
+                } else {
+                    assert_eq!(effects.follow_lifecycle, FollowLifecycle::None);
+                }
+            }
+        }
     }
 
     #[tokio::test]

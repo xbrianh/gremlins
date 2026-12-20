@@ -312,48 +312,58 @@ async fn store_results() {
         &definition_bytes(),
     )
     .unwrap();
-    let saved = Gremlin::from("gr-tree")
+    // Verify the persisted fixture before following its real run ID.
+    Gremlin::from("gr-tree")
         .unwrap()
         .definition_snapshot()
         .unwrap();
     let (session, server) = session().await;
     let (mut app, mut live) = fixture();
-    let (tx, _rx) = mpsc::unbounded_channel();
+    app.on_run_started("gr-tree".into(), "saved".into(), String::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mut pending = false;
     let mut seeds = watch_seed::WatchSeeds::default();
-    let mut handle = Some(8);
-    app.watch_definition_subscription = Some(8);
-    let mut apply = |app: &mut App,
-                     live: &mut TestArea,
-                     handle: &mut Option<u64>,
-                     subscription,
-                     id: &str,
-                     definition| {
+    let mut follow = WatchFollow::default();
+    let mut apply = |app: &mut App, live: &mut TestArea, follow: &mut WatchFollow, event| {
         handle_store_result(
-            store_queries::ResultEvent::WatchDefinition {
-                subscription,
-                id: id.into(),
-                definition,
-                history: Default::default(),
-            },
+            event,
             app,
             live,
             &session,
-            handle,
+            follow,
             &tx,
             &mut pending,
             &mut store_queries::StatusReads::default(),
             &mut seeds,
         );
     };
-    apply(
+    start_watch_follow(
         &mut app,
         &mut live,
-        &mut handle,
-        8,
-        "run",
-        Ok(Box::new(saved)),
-    );
+        &session,
+        "gr-tree".into(),
+        &mut follow,
+        &tx,
+    )
+    .await;
+    let held = rx.recv().await.unwrap();
+    let store_queries::ResultEvent::WatchDefinition {
+        subscription,
+        ref id,
+        ref definition,
+        ..
+    } = held
+    else {
+        panic!("expected definition result");
+    };
+    assert_eq!(id, "gr-tree");
+    assert!(definition.is_ok());
+    assert_eq!(follow.live_id(), Some(subscription));
+    // Transport completion must not discard the outstanding successful read.
+    follow.complete(subscription);
+    assert_eq!(follow.live_id(), None);
+    apply(&mut app, &mut live, &mut follow, held);
+    assert!(app.watch_follow_error.is_none());
     assert_eq!(
         app.watch_tree
             .as_ref()
@@ -370,26 +380,69 @@ async fn store_results() {
             ("publish", 1)
         ]
     );
-    for (following, current) in [
-        (None, None),
-        (Some("other"), Some(8)),
-        (Some("run"), Some(9)),
-        (Some("run"), None),
-    ] {
-        app.watch_following = following.map(str::to_owned);
-        app.watch_tree = following.map(|id| stage_tree::StageTree::new(id.into()));
-        handle = current;
-        app.watch_definition_subscription = current;
-        for definition in [
-            Ok(Box::new(
-                StaticDefinition::deserialize_owned(&definition_bytes()).unwrap(),
-            )),
-            Err("stale error".into()),
-        ] {
-            apply(&mut app, &mut live, &mut handle, 8, "run", definition);
-            assert!(app.watch_follow_error.is_none());
-            if let Some(tree) = &app.watch_tree {
-                assert_eq!(tree.rows.len(), 1);
+    for transition in ["close", "switch", "reopen"] {
+        start_watch_follow(
+            &mut app,
+            &mut live,
+            &session,
+            "gr-tree".into(),
+            &mut follow,
+            &tx,
+        )
+        .await;
+        let held = rx.recv().await.unwrap();
+        let store_queries::ResultEvent::WatchDefinition {
+            subscription,
+            ref id,
+            ref definition,
+            ..
+        } = held
+        else {
+            panic!("expected definition result");
+        };
+        assert_eq!(id, "gr-tree");
+        assert!(definition.is_ok());
+        let stale_error = store_queries::ResultEvent::WatchDefinition {
+            subscription,
+            id: id.clone(),
+            definition: Err("stale error".into()),
+            history: Default::default(),
+        };
+        if transition == "close" {
+            close_watch_follow(&mut app, &mut live, &session, &mut follow);
+            assert_eq!(follow.live_id(), None);
+            assert!(app.watch_following.is_none());
+            assert!(app.watch_tree.is_none());
+        } else {
+            let next = if transition == "switch" {
+                "other"
+            } else {
+                "gr-tree"
+            };
+            start_watch_follow(&mut app, &mut live, &session, next.into(), &mut follow, &tx).await;
+            // Hold the new owner's result too, leaving its tree unloaded.
+            let current = rx.recv().await.unwrap();
+            let store_queries::ResultEvent::WatchDefinition {
+                subscription: current_subscription,
+                id: current_id,
+                ..
+            } = current
+            else {
+                panic!("expected definition result");
+            };
+            assert_ne!(subscription, current_subscription);
+            assert_eq!(current_id, next);
+            assert_eq!(follow.live_id(), Some(current_subscription));
+            assert_eq!(app.watch_following.as_deref(), Some(next));
+        }
+        for event in [held, stale_error] {
+            apply(&mut app, &mut live, &mut follow, event);
+            assert!(app.watch_follow_error.is_none(), "{transition}");
+            assert!(!rendered(&app, &mut live).contains("stale error"));
+            if transition == "close" {
+                assert!(app.watch_tree.is_none());
+            } else {
+                assert_eq!(app.watch_tree.as_ref().unwrap().rows.len(), 1);
             }
         }
     }
@@ -406,17 +459,29 @@ async fn store_results() {
         .definition_snapshot()
         .unwrap_err()
         .to_string();
-    // A completed transport must not discard its outstanding definition read.
-    app.watch_definition_subscription = Some(9);
-    handle = None;
-    apply(
+    start_watch_follow(
         &mut app,
         &mut live,
-        &mut handle,
-        9,
-        "run",
-        Err(error.clone()),
-    );
+        &session,
+        "gr-tree".into(),
+        &mut follow,
+        &tx,
+    )
+    .await;
+    let current = rx.recv().await.unwrap();
+    let store_queries::ResultEvent::WatchDefinition {
+        subscription,
+        ref id,
+        ref definition,
+        ..
+    } = current
+    else {
+        panic!("expected definition result");
+    };
+    assert_eq!(id, "gr-tree");
+    assert_eq!(follow.live_id(), Some(subscription));
+    assert_eq!(definition.as_ref().unwrap_err(), &error);
+    apply(&mut app, &mut live, &mut follow, current);
     assert_eq!(app.watch_tree.as_ref().unwrap().rows.len(), 1);
     assert_eq!(app.watch_follow_error.as_deref(), Some(error.as_str()));
     assert!(rendered(&app, &mut live).contains("stream error"));
