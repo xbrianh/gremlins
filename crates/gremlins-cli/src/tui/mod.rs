@@ -359,9 +359,7 @@ fn install_reset_reply<B: ratatui::backend::Backend>(
             let selected = app.selected_target == previous;
             app.set_chat_run_id(new_chat_id);
             live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
-                for line in motif::banner() {
-                    transcript.push_styled_line(line);
-                }
+                transcript.push_styled_block(motif::banner());
             });
             if selected {
                 screen_app::select_conversation(live, app, app.session_chat_target());

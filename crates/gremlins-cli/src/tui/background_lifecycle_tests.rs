@@ -461,6 +461,7 @@ fn background_lifecycle_reset_reply_clears_count_refreshes_and_rejects_old_list(
             );
             assert!(!app.session_recreating);
             if success && !switch_selection {
+                assert_eq!(app.selected_target, Target::from_run("replacement"));
                 let text = rendered(&app, &mut live);
                 assert_eq!(text.matches("type /help for commands").count(), 1, "{text}");
             }
