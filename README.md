@@ -1396,7 +1396,7 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 | `temperature` | `f64` (e.g. `0.7`) | all native backends |
 | `max_tokens` | `u64` (e.g. `4096`) | all native backends |
 | `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `azure-openai` |
-| `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic` |
+| `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic`, `openrouter` |
 | `intent` | `edits` / `panel` | `copilot` |
 | `route` | `responses` / `chat` (default: automatic discovery) | `copilot` |
 | `strict_tools` | `bool` | `copilot` |

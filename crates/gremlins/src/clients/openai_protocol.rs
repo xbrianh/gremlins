@@ -20,10 +20,9 @@ use crate::model_uri::provider_and_model;
 
 /// Shared state for OpenAI-protocol backends.
 ///
-/// Every field that was duplicated between `OpenAiBackend` and
-/// `OpenRouterBackend` lives here.  The two backends differ only in their
-/// error classifier and provider name, which are passed as parameters to
-/// [`run_openai_compat`] and [`reap_openai_compat`].
+/// OpenAI, OpenRouter, and xAI store their shared runtime state here.
+/// Backends choose their transport dialect and resolve parameters at build
+/// time; the run helper receives their error classifier and provider name.
 pub(crate) struct OpenAiRunState {
     pub(crate) client: OpenAI,
     pub(crate) model: String,
@@ -70,9 +69,9 @@ impl OpenAiRunState {
 /// Execute a full run through an OpenAI-compatible backend.
 ///
 /// This is the single retry-loop + cancel-token implementation shared by
-/// [`OpenAiBackend`] and [`OpenRouterBackend`].  The two differ only in
-/// `classify_error` (the per-attempt error classifier passed through to
-/// [`run_with_agent_loop`]) and `provider_name` (the fallback request provider).
+/// OpenAI, OpenRouter, and xAI. Backend-specific parameters are already
+/// resolved in `state`; `classify_error` is the per-attempt error classifier
+/// and `provider_name` is the fallback request provider.
 pub(crate) async fn run_openai_compat(
     state: &OpenAiRunState,
     params: RunParams,

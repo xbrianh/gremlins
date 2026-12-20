@@ -42,6 +42,9 @@ pub(crate) struct BackendEntry {
 ///
 /// The classifier expression is either `None` or `Some(path::to::fn)`; the
 /// generated `run` coerces it to `Option<ErrorClassifier>`.
+/// An optional trailing `resolver: path::to::fn` supplies a function with the
+/// signature of `Backend::resolve_params`; otherwise shared OpenAI-protocol
+/// parameter resolution is used.
 macro_rules! declare_openai_backend {
     (
         struct $backend:ident,
@@ -51,7 +54,8 @@ macro_rules! declare_openai_backend {
         base_url: $base_url:expr,
         default_model: $default_model:expr,
         dialect: $dialect:path,
-        classifier: $classifier:expr $(,)?
+        classifier: $classifier:expr
+        $(, resolver: $resolver:path)? $(,)?
     ) => {
         /// OpenAI-protocol backend wrapper.
         pub struct $backend {
@@ -138,7 +142,7 @@ macro_rules! declare_openai_backend {
             fn resolve_params(
                 raw: &indexmap::IndexMap<String, String>,
             ) -> Result<$crate::clients::params::ResolvedParams, String> {
-                $crate::clients::openai_protocol::resolve_openai_protocol($provider, raw)
+                $crate::clients::backends::declare_openai_backend!(@resolve $provider, raw $(, $resolver)?)
             }
 
             fn model(&self) -> &str {
@@ -149,6 +153,12 @@ macro_rules! declare_openai_backend {
                 $provider
             }
         }
+    };
+    (@resolve $provider:expr, $raw:expr, $resolver:path) => {
+        $resolver($raw)
+    };
+    (@resolve $provider:expr, $raw:expr) => {
+        $crate::clients::openai_protocol::resolve_openai_protocol($provider, $raw)
     };
 }
 pub(crate) use declare_openai_backend;
