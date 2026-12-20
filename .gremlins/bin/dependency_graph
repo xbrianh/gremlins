@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Report dependencies between the modules of this Rust workspace.
+
+dependency_graph show [NAME ...]   edges in the working tree, optionally only
+                                   those whose source or target contains NAME
+dependency_graph diff BASE [HEAD]  what changed between two commits: new and
+                                   removed edges, downcasts, wider visibility,
+                                   new public fields and new trait methods
+
+Edges run from a module to the item it names, through `use` or an inline path.
+Re-exports are followed to the definition. Test code is left out. The scan reads
+source text: it does not expand macros or see types that are only inferred.
+"""
+import argparse
+import posixpath
+import re
+import subprocess
+import tomllib
+from collections import Counter, defaultdict
+
+LITERAL = re.compile(
+    r"//[^\n]*"
+    r"|/\*.*?\*/"
+    r'|\bb?r(#*)".*?"\1'
+    r'|b?"(?:\\.|[^"\\])*"'
+    r"|b?'(?:\\(?:x..|u\{[^}]*\}|.)|[^\\'\n])'",
+    re.S,
+)
+TEST_ATTR = re.compile(r"#\[cfg\((?:test\)|all\(test\b[^\]]*\))\]|#\[(?:\w+::)*test(?:\([^\]]*\))?\]")
+TEST_FILE = re.compile(r"(^|/)(tests|test_support|benches)(/|\.rs$)|_tests?\.rs$|_test_support\.rs$")
+VIS = r"(?:(pub(?:\([^)]*\))?)\s+)?"
+ITEM = re.compile(
+    r"^[ \t]*" + VIS + r"(?:(?:default|async|unsafe|const|extern\s+\"[^\"]*\")\s+)*"
+    r"(fn|struct|enum|trait|type|const|static|union)\s+(\w+)", re.M)
+FIELD = re.compile(r"^[ \t]*" + VIS + r"(\w+)\s*:(?!:)", re.M)
+IMPL = re.compile(r"^[ \t]*(?:unsafe\s+)?impl\b([^{;]*)\{", re.M)
+USE = re.compile(r"^[ \t]*" + VIS + r"use\s+([^;]+);", re.M)
+PATH = re.compile(r"(?<![\w:])(?:::)?([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)")
+DOWNCAST = re.compile(r"\bdowncast(?:_ref|_mut)?\s*::\s*<([^()]*?)>\s*\(")
+
+
+def blank(text):
+    return re.sub(r"[^\n]", " ", text)
+
+
+def block_end(code, start):
+    """Offset just past the brace block that opens at or after `start`."""
+    depth = 0
+    for match in re.compile(r"[{}]").finditer(code, start):
+        depth += 1 if match[0] == "{" else -1
+        if depth == 0:
+            return match.end()
+    return len(code)
+
+
+def item_end(code, start):
+    """Offset just past the item, field or statement beginning at `start`."""
+    while attr := re.compile(r"\s*#\[").match(code, start):
+        depth, start = 1, attr.end()
+        while depth and start < len(code):
+            depth += {"[": 1, "]": -1}.get(code[start], 0)
+            start += 1
+    keyword = re.compile(
+        r"\s*(?:pub(?:\([^)]*\))?\s+)?(fn|async|unsafe|impl|mod|struct|enum|trait|use|const|static|type|let|macro_rules)\b"
+    ).match(code, start)
+    to_semicolon = keyword and keyword[1] in ("use", "static", "type", "let")
+    depth = 0
+    for pos in range(start, len(code)):
+        char = code[pos]
+        if char in "([{":
+            if char == "{" and depth == 0 and keyword and not to_semicolon:
+                return block_end(code, pos)
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                return pos
+            depth -= 1
+        elif depth == 0 and (char == ";" or (char == "," and not keyword)):
+            return pos + 1
+    return len(code)
+
+
+def use_paths(tree):
+    """Yield (path, local name) for every leaf of a use tree."""
+    tree = tree.strip()
+    if "{" not in tree:
+        path, _, alias = re.sub(r"\s+", " ", tree).partition(" as ")
+        path = path.replace(" ", "").removeprefix("::")
+        if path.endswith("::self"):
+            path = path[:-6]
+        if path:
+            yield path, alias or path.rsplit("::", 1)[-1]
+        return
+    prefix, rest = tree.split("{", 1)
+    depth, part = 0, ""
+    for char in rest[: rest.rindex("}")] + ",":
+        if char == "," and depth == 0:
+            if part.strip():
+                yield from use_paths(prefix + part.strip())
+            part = ""
+            continue
+        depth += {"{": 1, "}": -1}.get(char, 0)
+        part += char
+
+
+class Source:
+    """One non-test file with comments, literals and test code blanked out."""
+
+    def __init__(self, path, module, text):
+        self.path, self.module = path, module
+        text = re.sub(r"\br#(?=[A-Za-z_])", "", text)
+        self.code = LITERAL.sub(lambda m: blank(m[0]), text)
+        self.test_modules = []
+        while attr := TEST_ATTR.search(self.code):
+            end = item_end(self.code, attr.start())
+            item = self.code[attr.start():end]
+            if mod := re.search(r"\bmod\s+(\w+)\s*;", item):
+                named = re.search(r'path\s*=\s*"([^"]+)"', text[attr.start():end])
+                self.test_modules.append((mod[1], named and named[1]))
+            end = max(end, attr.end())
+            self.code = self.code[:attr.start()] + blank(self.code[attr.start():end]) + self.code[end:]
+
+    def site(self, offset):
+        return f"{self.path}:{self.code.count(chr(10), 0, offset) + 1}"
+
+
+class Workspace:
+    def __init__(self, files):
+        self.crates, self.libs = {}, {}
+        for path, text in files.items():
+            if posixpath.basename(path) == "Cargo.toml" and "[package]" in text:
+                manifest, root = tomllib.loads(text), posixpath.dirname(path)
+                label = manifest["package"]["name"].replace("-", "_")
+                self.crates[posixpath.join(root, "src") + "/"] = label
+                if posixpath.join(root, "src/lib.rs") in files:
+                    self.libs[manifest.get("lib", {}).get("name", label)] = label
+        sources = [
+            Source(path, module, files[path])
+            for path in sorted(files)
+            if path.endswith(".rs") and not TEST_FILE.search(path) and (module := self.module_of(path))
+        ]
+        tests = {name for source in sources for name in self.test_files(source)}
+        self.sources = [
+            s for s in sources
+            if s.path not in tests and not any(s.path.startswith(t[:-3] + "/") for t in tests)
+        ]
+        self.modules = set()
+        for source in self.sources:
+            parts = source.module.split("::")
+            self.modules.update("::".join(parts[:n]) for n in range(1, len(parts) + 1))
+        self.items, self.members, self.implements = {}, {}, defaultdict(set)
+        self.reexports, self.globs = {}, defaultdict(list)
+        self.downcasts = defaultdict(list)
+        for source in self.sources:
+            self.read_items(source)
+        self.imports = {s.path: self.read_imports(s) for s in self.sources}
+        self.edges = defaultdict(lambda: defaultdict(list))
+        for source in self.sources:
+            self.read_edges(source)
+        self.users = defaultdict(set)
+        self.links = set()
+        for module, target in self.edges:
+            self.users[target].add(module)
+            self.links.add((module, self.home(target)))
+
+    def module_of(self, path):
+        for root, label in self.crates.items():
+            if path.startswith(root):
+                parts = path[len(root):-3].split("/")
+                if parts[-1] == "mod" or parts in (["lib"], ["main"]):
+                    parts.pop()
+                return "::".join([label, *parts])
+        return None
+
+    @staticmethod
+    def test_files(source):
+        folder, stem = posixpath.split(source.path[:-3])
+        nested = folder if stem in ("mod", "lib", "main") else posixpath.join(folder, stem)
+        for name, named in source.test_modules:
+            if named:
+                yield posixpath.normpath(posixpath.join(folder, named))
+            else:
+                yield posixpath.join(nested, name + ".rs")
+                yield posixpath.join(nested, name, "mod.rs")
+
+    def read_items(self, source):
+        code, spans = source.code, []
+        for match in IMPL.finditer(code):
+            head = re.sub(r"\bwhere\b.*", "", match[1], flags=re.S)
+            trait, _, owner = head.rpartition(" for ")
+            owner = re.findall(r"[A-Z]\w*", re.sub(r"<.*", "", owner.strip(), flags=re.S) or owner)
+            if trait and owner:
+                name = re.sub(r"<.*", "", re.sub(r"^\s*<[^>]*>", "", trait).strip(), flags=re.S)
+                self.implements[f"{source.module}::{owner[-1]}"].add(name.rsplit("::", 1)[-1])
+            spans.append((match.end(), block_end(code, match.end() - 1), "impl", owner[-1] if owner else "?"))
+        for match in ITEM.finditer(code):
+            if match[2] in ("struct", "trait", "union"):
+                stop = re.compile(r"[{;]").search(code, match.end())
+                if stop and stop[0] == "{":
+                    spans.append((stop.end(), block_end(code, stop.start()), match[2], match[3]))
+        for match in ITEM.finditer(code):
+            owner = self.enclosing(spans, match.start(3))
+            if owner is None:
+                if code[code.rfind("\n", 0, match.start()) + 1:match.start(2)].startswith(("        ", "\t\t")):
+                    continue
+                self.items[f"{source.module}::{match[3]}"] = match[2]
+                key = (source.module, match[2], match[3])
+            else:
+                key = (source.module, f"{owner[2]} {match[2]}", f"{owner[3]}::{match[3]}")
+            if owner is None or owner[2] == "trait" or match[1]:
+                self.members[key] = (match[1] or "", source.site(match.start(2)))
+        for start, end, kind, name in spans:
+            if kind == "struct":
+                for match in FIELD.finditer(code, start, end):
+                    key = (source.module, "field", f"{name}::{match[2]}")
+                    self.members[key] = (match[1] or "", source.site(match.start(2)))
+
+    @staticmethod
+    def enclosing(spans, offset):
+        inside = [span for span in spans if span[0] <= offset < span[1]]
+        return max(inside) if inside else None
+
+    def absolute(self, path, module, aliases):
+        first, *rest = path.split("::")
+        if first == "crate":
+            base = module.split("::")[0]
+        elif first == "self":
+            base = module
+        elif first == "super":
+            base = module.rpartition("::")[0]
+            while rest and rest[0] == "super":
+                base, rest = base.rpartition("::")[0], rest[1:]
+        elif first in aliases:
+            base = aliases[first]
+        elif f"{module}::{first}" in self.modules:
+            base = f"{module}::{first}"
+        elif first in self.libs:
+            base = self.libs[first]
+        else:
+            return None
+        return "::".join([base, *rest]) if base else None
+
+    def read_imports(self, source):
+        aliases, found = {}, []
+        for match in USE.finditer(source.code):
+            for path, name in use_paths(match[2]):
+                target = self.absolute(path, source.module, {})
+                if target is None:
+                    continue
+                found.append((target, match.start(2)))
+                if name == "*":
+                    if match[1]:
+                        self.globs[source.module].append(target[:-3])
+                    continue
+                aliases[name] = target
+                if match[1]:
+                    self.reexports[f"{source.module}::{name}"] = target
+        return aliases, found
+
+    def home(self, target):
+        while target and target not in self.modules:
+            target = target.rpartition("::")[0]
+        return target
+
+    def canonical(self, path):
+        """The module or item that a written path names, at its definition."""
+        parts = path.split("::")
+        for count in range(1, len(parts)):
+            if "::".join(parts[: count + 1]) not in self.modules:
+                break
+        else:
+            return path
+        name, rest = "::".join(parts[: count + 1]), parts[count + 1:]
+        for _ in range(10):
+            if name in self.items or name in self.modules:
+                break
+            module, _, leaf = name.rpartition("::")
+            if name in self.reexports:
+                name = self.reexports[name]
+            elif origin := next((g for g in self.globs[module] if f"{g}::{leaf}" in self.items), None):
+                name = f"{origin}::{leaf}"
+            else:
+                break
+        if name in self.modules and rest:
+            return self.canonical("::".join([name, *rest])) if name != path else name
+        return name if name in self.items or name in self.modules else None
+
+    def read_edges(self, source):
+        aliases, imports = self.imports[source.path]
+        body = USE.sub(lambda m: blank(m[0]), source.code)
+        written = [(target.removesuffix("::*"), offset) for target, offset in imports]
+        for match in PATH.finditer(body):
+            if not match[1][0].isupper():
+                written.append((self.absolute(match[1], source.module, aliases), match.start(1)))
+        for path, offset in written:
+            target = self.canonical(path) if path else None
+            if target and not self.is_internal(source.module, target):
+                site = source.site(offset)
+                sites = self.edges[source.module, target]
+                if site not in sites:
+                    sites[site] = None
+        for match in DOWNCAST.finditer(source.code):
+            name = re.sub(r"\s+", "", match[1]).rsplit("::", 1)[-1]
+            self.downcasts[source.module, name].append(source.site(match.start()))
+
+    def is_internal(self, module, target):
+        """Same module, an ancestor's item, or a module's own direct child."""
+        home = self.home(target)
+        return (module + "::").startswith(home + "::") or home.rpartition("::")[0] == module
+
+    def describe(self, target):
+        kind = self.items.get(target, "module")
+        traits = {i.rsplit("::", 1)[-1] for i, k in self.items.items() if k == "trait"}
+        via = sorted(self.implements.get(target, set()) & traits)
+        return kind + (f", implements {', '.join(via)}" if via else "")
+
+
+def git(*args, data=None):
+    return subprocess.run(["git", *args], input=data, capture_output=True, check=True).stdout
+
+
+def wanted(path):
+    return path.endswith((".rs", "Cargo.toml"))
+
+
+def read_tree():
+    root = git("rev-parse", "--show-toplevel").decode().strip()
+    files = {}
+    names = git("-C", root, "ls-files", "-z", "-co", "--exclude-standard").decode().split("\0")
+    for name in filter(wanted, names):
+        try:
+            with open(posixpath.join(root, name), encoding="utf-8") as handle:
+                files[name] = handle.read()
+        except FileNotFoundError:
+            pass
+    return files
+
+
+def read_commit(commit):
+    entries = git("ls-tree", "-r", "-z", "--full-tree", commit).decode().split("\0")
+    blobs = [(name, meta.split()[2]) for meta, _, name in (e.partition("\t") for e in entries) if wanted(name)]
+    out = git("cat-file", "--batch", data="".join(f"{sha}\n" for _, sha in blobs).encode())
+    files, pos = {}, 0
+    for name, _ in blobs:
+        end = out.index(b"\n", pos)
+        size = int(out[pos:end].split()[2])
+        files[name] = out[end + 1:end + 1 + size].decode("utf-8", "replace")
+        pos = end + size + 2
+    return files
+
+
+def show(names):
+    tree = Workspace(read_tree())
+    for (module, target), sites in sorted(tree.edges.items()):
+        if not names or any(name in module or name in target for name in names):
+            print(f"{module} -> {target} ({tree.describe(target)}) {next(iter(sites))}")
+
+
+def section(title, lines, empty="None."):
+    print(f"### {title}\n")
+    print("\n".join(lines) if lines else empty)
+    print()
+
+
+def new_edge(old, new, module, target):
+    home, notes = new.home(target), [new.describe(target)]
+    if module not in old.modules:
+        notes.append("from a new module")
+    elif target not in old.items and target not in old.modules:
+        notes.append("to a new item")
+    if module in old.modules and (module, home) not in old.links:
+        notes.append("**modules not linked before**")
+        if (home, module) in new.links:
+            notes.append("**now mutual**")
+    others = len(new.users[target] - {module})
+    notes.append(f"also used by {others} other module{'' if others == 1 else 's'}")
+    sites = list(new.edges[module, target])
+    more = f" and {len(sites) - 3} more" if len(sites) > 3 else ""
+    return f"- `{module}` → `{target}` ({'; '.join(notes)}) at {', '.join(sites[:3])}{more}"
+
+
+def rank(visibility):
+    return {"": 0, "pub": 3, "pub(crate)": 2}.get(visibility, 1)
+
+
+def diff(base, head):
+    old, new = Workspace(read_commit(base)), Workspace(read_commit(head))
+    added = sorted(new.edges.keys() - old.edges.keys())
+    removed = sorted(old.edges.keys() - new.edges.keys())
+    section("New dependencies", [new_edge(old, new, *edge) for edge in added])
+    section("Removed dependencies", [f"- `{module}` → `{target}`" for module, target in removed])
+    before = Counter({key: len(sites) for key, sites in old.downcasts.items()})
+    section("More downcasts than before", [
+        f"- `{module}` to `{name}`: {before[module, name]} → {len(sites)}, now at {', '.join(sites)}"
+        for (module, name), sites in sorted(new.downcasts.items()) if len(sites) > before[module, name]
+    ])
+    wider, fields, methods = [], [], []
+    for (module, kind, name), (visibility, site) in sorted(new.members.items()):
+        owner = f"{module}::{name.split('::')[0]}"
+        if known := old.members.get((module, kind, name)):
+            if rank(visibility) > rank(known[0]):
+                wider.append(f"- {kind} `{module}::{name}`: {known[0] or 'private'} → {visibility} at {site}")
+        elif owner in old.items and kind == "field" and visibility:
+            fields.append(f"- `{module}::{name}` ({visibility}) at {site}")
+        elif owner in old.items and kind == "trait fn":
+            methods.append(f"- `{module}::{name}` at {site}")
+    section("Made more visible", wider)
+    section("New visible fields on existing structs", fields)
+    section("New methods on existing traits", methods)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("show").add_argument("names", nargs="*")
+    compare = commands.add_parser("diff")
+    compare.add_argument("base")
+    compare.add_argument("head", nargs="?", default="HEAD")
+    args = parser.parse_args()
+    if args.command == "show":
+        show(args.names)
+    else:
+        diff(args.base, args.head)
+
+
+if __name__ == "__main__":
+    main()

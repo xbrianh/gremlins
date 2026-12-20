@@ -233,6 +233,11 @@ Two sources are available:
    modules, module trees, and module-level dependency adjacency (edges
    collapsed to `module -> dep1, dep2, …`).
 
+The report's "Dependency changes" section compares this change with its
+base: new and removed dependencies, downcasts, visibility, fields and
+trait methods. Start there. It reads source text, so it misses
+dependencies created inside macros.
+
 The report is your primary evidence. The diff is exhaustive — treat it as
 ground truth. Only read a source file if the diff is genuinely ambiguous
 about something structural, which should be rare.
@@ -252,22 +257,38 @@ about something structural, which should be rare.
 
 In priority order:
 
-1. **Cross-layer / bidirectional coupling**. A lower-layer module
+1. **Broken encapsulation**. Code that reaches around a trait, struct or
+   module instead of asking its owner. Go through every entry under
+   "Dependency changes" and read the cited line. Flag:
+   - a concrete type used where a trait it implements (the report names
+     the trait) or an existing method would do, and every new downcast
+   - a field, method or item made visible, or a trait method added, only
+     so that a caller can reach internals
+   - a mode flag passed through layers (the same new field on several
+     structs is the usual sign), or one policy decided in two places
+   - a new link between modules when the owner of the data could do the
+     work, especially a link marked **now mutual**
+
+   A new dependency is not a finding by itself. Say what it exposes or
+   ties together, and name the owner that should do the work instead. An
+   existing leak of the same kind does not excuse a new one.
+
+2. **Cross-layer / bidirectional coupling**. A lower-layer module
    importing from a higher-layer one (e.g. a data layer importing from
    UI), or two modules importing from each other across a well-defined
    layer boundary. Use the dependency adjacency list to spot these.
 
-2. **Fan-in / fan-out hotspots**. A module that is imported by 10+
+3. **Fan-in / fan-out hotspots**. A module that is imported by 10+
    other modules (fan-in), or a module that imports 10+ others (fan-out).
    High fan-out often means a god module; high fan-in is fine if the
    module is a genuine utility or types crate but worth a second look.
 
-3. **God modules**. A single module containing many public items across
+4. **God modules**. A single module containing many public items across
    unrelated concerns. The module tree shows the hierarchy and visibility
    of every module but not item counts; confirm by reading only if the
    diff suggests unusually broad changes to a single module.
 
-4. **Public API bloat**. Types or functions marked `pub` that are never
+5. **Public API bloat**. Types or functions marked `pub` that are never
    used outside their own crate. The diff alone can suggest this; the
    dependency report is module-level and intra-crate only — confirm
    cross-crate callers by reading or grepping the changed sources.
@@ -280,7 +301,7 @@ findings uniformly):
 
 ```
 ### `path/to/file.rs`, line <N>
-**Category**: Architecture | Coupling | Layering | Fan-in/out | Public API | Module boundaries
+**Category**: Encapsulation | Architecture | Coupling | Layering | Fan-in/out | Public API | Module boundaries
 **Issue**: One sentence describing exactly what is wrong.
 **Fix**: One sentence describing what to change.
 ```
@@ -297,7 +318,7 @@ If there are no structural issues worth flagging, say so explicitly:
 ### No structural findings
 
 The changed modules fit well within the existing architecture.
-No cross-layer coupling, hotspots, god modules, or API bloat detected.
+No broken encapsulation, cross-layer coupling, hotspots, god modules, or API bloat detected.
 ```
 
 End with a 2–4 sentence overall summary of the architecture impact of
