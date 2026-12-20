@@ -38,13 +38,11 @@ Preflight returns a `Result` for tool lookup, gates, and argument checks;
 dispatch converts all pre-handler errors to `Rejected` in one place. Handler results preserve their
 status through output capping. Cached Landscape outlines are `Succeeded`.
 
-1. **Chat-only gate** — chat-only tools (LoadSkill, Mischief, WebSearch) are
-   rejected outside chat turns with "unknown tool" (so the model cannot detect
-   mode via error message differences). The gate uses `is_chat_turn`, not the
-   discovered skills data.
-2. **Tool-filter gate** — when `allowed_tools` is set, only explicitly listed
-   tools pass. `always_available` (Task, Done),
-   and chat-only tools during chat turns bypass the filter.
+1. **Availability policy** — one predicate over the catalog spec handles both
+   advertisement and admission. NoTools denies everything. Chat-only tools require
+   the admission-granted session capability (even with an empty catalog) and bypass
+   the ordinary allowlist. Other tools require no filter, an explicit listing, or
+   the Task/Done exemption. Hidden tools return "unknown tool" before parsing.
 3. **JSON parse** — parse args; invalid JSON returns an error.
 4. **Auto-repair** — handlers with `repair_args()` get a chance to fix common
    argument malformations before validation (only Edit implements this).
@@ -96,7 +94,6 @@ tool-specific logic out of the dispatch layer:
   primary detail plus full, ordered secondary `key=value` args. String values
   are debug quoted without per-string truncation. Done's primary summary
   detail is truncated to 200 characters.
-- `chat_only` — rejection gate outside chat turns
 - `repair_args` — pre-validation argument repair (only Edit)
 
 `ToolStatus` is shared with events and the TUI: `Succeeded`, `Failed`,

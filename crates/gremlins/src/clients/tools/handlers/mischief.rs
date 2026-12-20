@@ -10,10 +10,6 @@ pub(crate) struct MischiefTool;
 
 #[async_trait]
 impl ToolHandler for MischiefTool {
-    fn chat_only(&self) -> bool {
-        true
-    }
-
     async fn invoke(
         &self,
         _id: &str,

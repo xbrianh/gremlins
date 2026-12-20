@@ -16,7 +16,8 @@ mod turn;
 mod turn_runner;
 
 pub(crate) use super::chat_handle::ChatGremlinHandle;
-use super::prompt_msg::{PromptMsg, RequestedSkill};
+use super::prompt_msg::PromptMsg;
+use crate::skills::SkillInvocation;
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;
@@ -82,6 +83,32 @@ pub(crate) fn resolve_chat_env(
     env
 }
 
+fn decode_requested_skills(request: &Value) -> Result<Vec<SkillInvocation>, String> {
+    let Some(value) = request.get("skills") else {
+        return Ok(Vec::new());
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| "skills must be an array".to_owned())?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            if let Some(name) = entry.as_str() {
+                Ok(SkillInvocation {
+                    name: name.to_owned(),
+                    arguments: String::new(),
+                })
+            } else if entry.is_object() {
+                serde_json::from_value(entry.clone())
+                    .map_err(|error| format!("skills[{index}]: {error}"))
+            } else {
+                Err(format!("skills[{index}] must be a string or an object"))
+            }
+        })
+        .collect()
+}
+
 pub(crate) async fn handle_chat(
     request: &Value,
     writer: &SharedWriter,
@@ -129,22 +156,6 @@ pub(crate) async fn handle_chat(
     // only on the in-memory `Gremlin.env` — never persisted to state or logs.
     let env = resolve_chat_env(request, base_process_env());
 
-    // The TUI sends queued skills and arguments once; wakes send none.
-    let requested_skills: Vec<RequestedSkill> = request
-        .get("skills")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| {
-                    Some(RequestedSkill {
-                        name: v.get("name")?.as_str()?.to_owned(),
-                        arguments: v.get("arguments")?.as_str()?.to_owned(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     // ── Targeted message (correction for a live execution) ──────────
     //
     // When `target` is present the operator wants to correct a specific
@@ -155,6 +166,15 @@ pub(crate) async fn handle_chat(
         super::input::handle_correction(request, session_task, writer).await;
         return;
     }
+
+    // Decode the entire payload before admitting any part of an ordinary turn.
+    let requested_skills = match decode_requested_skills(request) {
+        Ok(skills) => skills,
+        Err(message) => {
+            let _ = writer.write_json_line(&error_response(&message)).await;
+            return;
+        }
+    };
 
     // ── Concurrent submission check ─────────────────────────────────
     // Fast-path advisory check: reject a second session chat prompt while a
@@ -590,8 +610,7 @@ pub(crate) fn create_chat_gremlin(
         clean_cmds: Vec::new(),
         enclosing_task_models: None,
         enclosing_model: None,
-        is_chat_turn: false,
-        discovered_skills: Arc::default(),
+        session_access: Default::default(),
         extra_sandbox_roots: Vec::new(),
         native_definition: None,
         resume_cursor: None,

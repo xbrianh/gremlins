@@ -10,6 +10,8 @@ use super::done_check::DoneCheck;
 pub struct Agent {
     pub name: String,
     pub prompts: Vec<String>,
+    /// Already-rendered instructions delivered with these prompts, never interpolated.
+    pub(crate) retained_inputs: Vec<crate::clients::conversation::RetainedContent>,
     pub options: HashMap<String, serde_json::Value>,
     pub interpolation_map: HashMap<String, String>,
     pub outputs_map: HashMap<String, String>,
@@ -45,6 +47,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
 
         assert_eq!(agent.name, "test-agent");

@@ -23,6 +23,7 @@ fn child_runtime(
 ) -> AgentLoopRuntime {
     // Hooks and their project root remain inherited from the parent runtime.
     // The parent's prompt-specific path cache must not short-circuit child discovery.
+    ctx.policy = ctx.policy.restricted_child();
     ctx.path_context = PathContext::default();
     ctx.command_context.background_commands = None;
     ctx.route.context = EventContext {
@@ -39,7 +40,7 @@ fn child_runtime(
 }
 
 /// Build a task runner closure. Called once per backend before the agent loop.
-/// The returned closure captures the model, tool filter, cancel token,
+/// The returned closure captures the model, cancel token,
 /// and the original `AgentLoopRuntime` — everything needed to run
 /// a nested agent loop. Structured event context carries task and model identity.
 ///
@@ -57,7 +58,6 @@ pub(crate) fn make_task_runner(
     model: DynModel<Completion>,
     provider: String,
     task_model_selector: Option<TaskModelSelector>,
-    tool_filter: Option<Vec<String>>,
     cancel: Arc<crate::clients::cancel::CancelToken>,
     ctx: AgentLoopRuntime,
     idle_timeout: f64,
@@ -72,7 +72,6 @@ pub(crate) fn make_task_runner(
         model,
         provider,
         task_model_selector,
-        tool_filter,
         cancel,
         ctx,
         idle_timeout,
@@ -92,7 +91,6 @@ fn make_task_runner_at_depth(
     model: DynModel<Completion>,
     provider: String,
     task_model_selector: Option<TaskModelSelector>,
-    tool_filter: Option<Vec<String>>,
     cancel: Arc<crate::clients::cancel::CancelToken>,
     ctx: AgentLoopRuntime,
     idle_timeout: f64,
@@ -118,7 +116,6 @@ fn make_task_runner_at_depth(
             let model = model.clone();
             let provider = provider.clone();
             let task_model_selector = task_model_selector.clone();
-            let tool_filter = tool_filter.clone();
             let cancel = cancel.clone();
             let child_ctx = ctx.clone();
             let parent_task_id = parent_task_id.clone();
@@ -209,7 +206,6 @@ fn make_task_runner_at_depth(
                     selected_model.clone(),
                     selected_provider.clone(),
                     task_model_selector.clone(),
-                    tool_filter.clone(),
                     cancel.clone(),
                     child_ctx.clone(),
                     idle_timeout,
@@ -242,7 +238,6 @@ fn make_task_runner_at_depth(
                     system_prompt.clone(),
                     &child_ctx,
                     &cancel,
-                    tool_filter.as_deref(),
                     &task_id,
                     idle_timeout,
                     max_turns,
@@ -339,9 +334,11 @@ mod tests {
             ("nested runtime", &child, false),
         ] {
             let defs = tools::tool_definitions(
-                None,
-                false,
-                crate::clients::tools::tool_specs::ToolMode::Full,
+                &crate::clients::tools::runtime::ToolPolicy {
+                    session: Default::default(),
+                    mode: crate::clients::tools::tool_specs::ToolMode::Full,
+                    allowed_tools: None,
+                },
                 runtime.command_context.background_commands.is_some(),
             );
             let bash = defs
@@ -363,6 +360,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("parent.rs"), "fn parent() {}\n").unwrap();
         let mut parent = depth_test_ctx();
+        parent.policy.session = tools::runtime::SessionAccess::Session(Default::default());
+        parent.policy.allowed_tools = Some(vec!["Read".into(), "LoadSkill".into()]);
         parent.path_context = PathContext::new("parent.rs");
         parent.path_context.resolve(tmp.path());
         assert!(!parent.path_context.is_empty());
@@ -385,6 +384,12 @@ mod tests {
             Some("child-model"),
         );
 
+        let definitions = tools::definitions::definitions_for_policy(&child.policy, false);
+        assert!(definitions.iter().any(|tool| tool.name.as_str() == "Read"));
+        assert!(!definitions.iter().any(|tool| tool.name.as_str() == "Bash"));
+        assert!(!definitions
+            .iter()
+            .any(|tool| tool.name.as_str() == "LoadSkill"));
         assert!(child.path_context.is_empty());
         assert!(!parent.path_context.is_empty());
         assert_eq!(
@@ -910,7 +915,6 @@ mod tests {
             },
             String::new(),
             selector,
-            None,
             cancel,
             ctx,
             5.0,
@@ -1134,7 +1138,6 @@ mod tests {
             model,
             String::new(),
             None,
-            None,
             cancel,
             ctx,
             5.0,
@@ -1205,7 +1208,6 @@ mod tests {
             child.clone().erase(),
             String::new(),
             Some(selector),
-            None,
             cancel,
             ctx,
             5.0,
@@ -1322,7 +1324,6 @@ mod tests {
             parent.clone().erase(),
             String::new(),
             Some(selector),
-            None,
             cancel,
             ctx,
             5.0,
@@ -1463,7 +1464,6 @@ mod tests {
             stage.clone().erase(),
             String::new(),
             Some(selector),
-            None,
             crate::clients::cancel::CancelToken::new(),
             ctx,
             5.0,
@@ -1648,7 +1648,6 @@ mod tests {
             parent.clone().erase(),
             String::new(),
             Some(selector),
-            None,
             cancel,
             ctx,
             5.0,
@@ -1696,7 +1695,6 @@ mod tests {
         let runner = make_task_runner_at_depth(
             model,
             String::new(),
-            None,
             None,
             cancel,
             ctx,
@@ -1751,7 +1749,6 @@ mod tests {
             model,
             String::new(),
             None,
-            None,
             cancel,
             ctx,
             5.0,
@@ -1798,7 +1795,6 @@ mod tests {
         let runner = make_task_runner(
             model.clone().erase(),
             String::new(),
-            None,
             None,
             cancel,
             ctx,
@@ -1861,7 +1857,6 @@ mod tests {
         let runner = make_task_runner(
             model,
             String::new(),
-            None,
             None,
             cancel,
             ctx,
@@ -1966,7 +1961,6 @@ mod tests {
             let runner = make_task_runner(
                 rig_core::test_utils::MockCompletionModel::from_stream_turns(turns).erase(),
                 String::new(),
-                None,
                 None,
                 crate::clients::cancel::CancelToken::new(),
                 ctx,
@@ -2150,8 +2144,7 @@ mod tests {
                 Some("system".to_string()),
                 &ctx,
                 &crate::clients::cancel::CancelToken::new(),
-                None,
-                "1.0001",
+                "task-prefix",
                 5.0,
                 10,
                 0,

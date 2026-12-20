@@ -1,6 +1,6 @@
 /// A literal skill fragment or a command to execute before assembly.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SkillPiece {
+pub(super) enum SkillPiece {
     Text(String),
     Command(String),
 }
@@ -136,6 +136,12 @@ fn last_command(line: &str) -> &str {
                 start = chars.next().unwrap().0 + 1;
                 in_word = false;
             }
+            '&' if !line[..index].ends_with(['>', '<'])
+                && !chars.peek().is_some_and(|(_, next)| *next == '>') =>
+            {
+                start = index + 1;
+                in_word = false;
+            }
             ' ' | '\t' | '<' | '>' | '(' | ')' | '&' => in_word = false,
             _ => in_word = true,
         }
@@ -157,6 +163,8 @@ mod tests {
             ("echo x|grep y", true),
             ("echo x || rg y", true),
             ("echo x&&test -f a", true),
+            ("echo x & grep y", true),
+            ("grep y >&2", true),
             ("echo x;diff a b", true),
             ("grep x | cat", false),
             ("false # | grep", false),

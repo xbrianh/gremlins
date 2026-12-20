@@ -355,8 +355,8 @@ async fn run_turn(
     // later turn's environment / project root must replace the earlier ones.
     gremlin.project_root = project_root;
     gremlin.env = env;
-    gremlin.is_chat_turn = true;
-    gremlin.discovered_skills = Arc::clone(&all_skills);
+    gremlin.session_access =
+        crate::clients::tools::runtime::SessionAccess::Session(Arc::clone(&all_skills));
     // Checkpoint before set_pending consumes a prior interruption notice.
     // Restore it if cancellation wins before stage execution, including after
     // next_stage has advanced the conversation artifact slot.
@@ -370,16 +370,7 @@ async fn run_turn(
         .set_run_cancel(&runner.id, runner.turn_cancel.clone())
         .await;
     if !wake {
-        let command_context = crate::clients::tools::CommandContext {
-            cwd: Some(gremlin.cwd()),
-            base_env: Some(gremlin.env.clone()),
-            extra_env: Some(gremlin.env.clone()),
-            command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
-                gremlin.state.store_handle(),
-            )),
-            background_commands: gremlin.background_commands.clone(),
-            max_tool_output_bytes: gremlin.runtime_config.limits.max_tool_output_bytes,
-        };
+        let command_context = gremlin.command_context(Some(gremlin.env.clone()));
         for requested in &requested_skills {
             let Some(loaded) = crate::skills::find_skill(&all_skills, &requested.name, false)
             else {
@@ -951,10 +942,34 @@ mod tests {
         let (_, output) = server.into_split();
         let writer = ReplyWriter::new(output);
         let mut replies = BufReader::new(client).lines();
+        // A malformed list is rejected atomically, before a valid prefix can
+        // start a turn or execute its skill command.
+        for (skills, field) in [
+            (
+                json!(["review", {"name": "review", "arguments": 42}]),
+                "skills[1]",
+            ),
+            (json!(["review", ["review", "raw arguments"]]), "skills[1]"),
+            (json!({"name": "review"}), "skills"),
+        ] {
+            handle_chat(
+                &json!({"text": "Do not admit", "project_root": sandbox.path(), "skills": skills}),
+                &writer,
+                &registry,
+                &session,
+            )
+            .await;
+            let reply: serde_json::Value =
+                serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(reply["type"], "error", "{reply}");
+            assert!(reply.to_string().contains(field), "{reply}");
+            assert!(script.requests().is_empty());
+            assert!(session.is_idle_for_chat().await);
+        }
         let mut id = String::new();
         for (index, skills) in [
             vec![json!({"name": "review", "arguments": FIRST_ARGUMENTS})],
-            vec![],
+            vec![json!("review")],
             vec![json!({"name": "review", "arguments": REPLACEMENT_ARGUMENTS})],
         ]
         .into_iter()
@@ -1046,7 +1061,8 @@ mod tests {
         assert!(body.contains("skill-command-output"));
         assert!(!body.contains("!`printf"));
         assert_eq!(operator, "Operator message 0");
-        assert!(!operator_messages[1].contains("Inspect every public interface"));
+        assert!(operator_messages[1].contains(&BODY.replace("$ARGUMENTS", "")));
+        assert!(operator_messages[1].contains("skill-command-output"));
         assert!(!operator_messages[1].contains(FIRST_ARGUMENTS));
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].key, "review");

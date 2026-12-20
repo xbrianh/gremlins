@@ -73,13 +73,63 @@ impl SandboxMode {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) enum SessionAccess {
+    #[default]
+    Ordinary,
+    Session(Arc<Vec<crate::skills::LoadedSkill>>),
+}
+impl SessionAccess {
+    pub(crate) fn catalog(&self) -> &[crate::skills::LoadedSkill] {
+        match self {
+            Self::Ordinary => &[],
+            Self::Session(catalog) => catalog,
+        }
+    }
+}
+#[derive(Clone)]
+pub(crate) struct ToolPolicy {
+    pub(crate) session: SessionAccess,
+    pub(crate) mode: super::tool_specs::ToolMode,
+    pub(crate) allowed_tools: Option<Vec<String>>,
+}
+impl Default for ToolPolicy {
+    fn default() -> Self {
+        Self {
+            session: SessionAccess::Ordinary,
+            mode: super::tool_specs::ToolMode::Full,
+            allowed_tools: None,
+        }
+    }
+}
+impl ToolPolicy {
+    pub(crate) fn allows(&self, spec: &crate::tool_catalog::ToolSpec) -> bool {
+        if self.mode == super::tool_specs::ToolMode::NoTools {
+            return false;
+        }
+        if spec.chat_only {
+            return matches!(self.session, SessionAccess::Session(_));
+        }
+        self.allowed_tools.as_ref().is_none_or(|names| {
+            super::tool_specs::always_available(spec.name)
+                || names.iter().any(|name| name == spec.name)
+        })
+    }
+    pub(crate) fn restricted_child(&self) -> Self {
+        Self {
+            session: SessionAccess::Ordinary,
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AgentLoopRuntime {
     pub(crate) max_landscape_tool_tokens: Option<u64>,
     pub(crate) command_context: super::CommandContext,
     pub(crate) tool_hooks: Option<crate::config::ToolHooks>,
     pub(crate) sandbox: SandboxMode,
-    pub(crate) allowed_tools: Option<Vec<String>>,
+    pub(crate) policy: ToolPolicy,
     pub(crate) task_fn: Option<TaskFn>,
     /// Turn of the loop currently dispatching tools.
     pub(crate) turn: usize,
@@ -96,29 +146,40 @@ pub(crate) struct AgentLoopRuntime {
     pub(crate) event_payload_id: String,
     /// Event attribution, independent of payload and nested tool-call IDs.
     pub(crate) route: EventRoute,
-    /// Discovered skills for this session. Session-bound so concurrent chat
-    /// sessions resolve their own project's skills instead of a shared slot.
-    pub(crate) discovered_skills: Arc<Vec<crate::skills::LoadedSkill>>,
-    /// Whether this run is a chat turn and may use chat-only tools.
-    pub(crate) is_chat_turn: bool,
     /// Pre-resolved file-path context for short-circuiting discovery tools.
     /// Populated by the chat supervisor from the operator prompt and project
     /// root; empty for headless pipelines.
     pub(crate) path_context: PathContext,
 }
 
-impl AgentLoopRuntime {
-    /// Emit one live tool-output chunk with this runtime's correlation.
-    /// The chunk id carries `id_prefix` so nested
-    /// task loops keep their IDs unique on the shared stream.
-    pub(crate) async fn emit_output(&self, id: &str, name: &str, call: &str, text: &str) {
+pub(super) struct LiveOutputTarget {
+    route: EventRoute,
+    id: String,
+    name: String,
+    call: String,
+}
+impl LiveOutputTarget {
+    pub(super) async fn emit(&self, text: &str) {
         self.route
             .emit_async(EventKind::ToolOutputChunk {
-                id: format!("{}{}", self.id_prefix, id),
-                name: name.to_string(),
-                call: call.to_string(),
-                text: text.to_string(),
+                id: self.id.clone(),
+                name: self.name.clone(),
+                call: self.call.clone(),
+                text: text.to_owned(),
             })
             .await;
+    }
+}
+impl AgentLoopRuntime {
+    pub(super) fn output_target(&self, id: &str, name: &str, call: &str) -> LiveOutputTarget {
+        LiveOutputTarget {
+            route: self.route.clone(),
+            id: format!("{}{}", self.id_prefix, id),
+            name: name.to_owned(),
+            call: call.to_owned(),
+        }
+    }
+    pub(crate) async fn emit_output(&self, id: &str, name: &str, call: &str, text: &str) {
+        self.output_target(id, name, call).emit(text).await;
     }
 }

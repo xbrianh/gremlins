@@ -20,8 +20,8 @@ pub struct CompletionState {
     /// `absolutes[i]` is the absolute path corresponding to `candidates[i]`.
     /// For commands and skills it is identical to the display candidate.
     pub absolutes: Vec<String>,
-    /// Logical slash-name prefix, computed before shell quoting; absent for paths.
-    pub name_prefix: Option<String>,
+    /// Quoted slash-name prefix, computed from logical names; absent for paths.
+    name_prefix: Option<String>,
     /// Index of the currently selected candidate.
     pub index: usize,
     /// Byte range in the pre-completion input that the selected candidate
@@ -31,6 +31,17 @@ pub struct CompletionState {
 }
 
 impl CompletionState {
+    /// Display and substitution prefixes for the current candidate set.
+    pub fn common_prefixes(&self) -> (String, String) {
+        match &self.name_prefix {
+            Some(prefix) => (prefix.clone(), prefix.clone()),
+            None => (
+                common_prefix(&self.candidates),
+                common_prefix(&self.absolutes),
+            ),
+        }
+    }
+
     /// The candidate currently selected.
     pub fn current(&self) -> &str {
         &self.candidates[self.index]
@@ -552,7 +563,12 @@ mod tests {
             let names: Vec<String> = names.into_iter().map(String::from).collect();
             let state = complete(&input, cursor, &names).expect(label);
             assert_eq!(state.candidates, expected, "{label}");
-            assert_eq!(state.name_prefix.as_deref(), prefix, "{label}");
+            let expected_prefix = prefix.unwrap_or(&expected[0]);
+            assert_eq!(
+                state.common_prefixes(),
+                (expected_prefix.to_owned(), expected_prefix.to_owned()),
+                "{label}"
+            );
             if let Some(expected_line) = replacement {
                 let mut line = input.clone();
                 line.replace_range(state.span.clone(), &state.candidates[0]);
@@ -614,6 +630,10 @@ mod tests {
         assert_eq!(state.candidates, vec!["crates/gremlins-cli".to_string()]);
         assert!(state.absolutes.iter().all(|c| Path::new(c).is_absolute()));
         assert!(state.absolutes.iter().all(|c| !c.contains("/./")));
+        assert_eq!(
+            state.common_prefixes(),
+            ("crates/gremlins-cli".to_owned(), state.absolutes[0].clone())
+        );
 
         // A bare filename resolves against the working directory; the display
         // candidate stays bare while the absolute path is fully qualified.

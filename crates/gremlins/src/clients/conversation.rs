@@ -234,6 +234,20 @@ pub(crate) trait Conversation: Send + Sync {
         &[]
     }
 
+    /// Find the latest delivered rendering without changing its recency.
+    fn retained_by_key(&self, key: &str) -> Option<&RetainedContent> {
+        self.retained_content()
+            .iter()
+            .rev()
+            .find(|item| item.key == key)
+    }
+
+    /// Whether this exact rendering has already been delivered for its key.
+    fn contains_retained(&self, item: &RetainedContent) -> bool {
+        self.retained_by_key(&item.key)
+            .is_some_and(|old| old == item)
+    }
+
     /// Note assistant prose without committing an assistant turn to history
     /// (used to update `last_text` before completion classification decides
     /// whether to record or reject the turn).

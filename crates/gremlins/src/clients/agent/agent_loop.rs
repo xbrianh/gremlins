@@ -23,6 +23,7 @@ use crate::clients::format::{format_tool_call_parts, trunc};
 #[cfg(test)]
 use crate::clients::path_context::PathContext;
 use crate::clients::protocol::{CompletedRun, TurnStats, UsageStats};
+#[cfg(test)]
 use crate::clients::tools::tool_specs::ToolMode;
 use crate::clients::tools::{self, AgentLoopRuntime, ToolOutcome};
 #[cfg(test)]
@@ -837,7 +838,12 @@ pub(crate) async fn run_agent_loop(
     opts: LoopOpts<'_>,
     interactive: InteractiveSession,
 ) -> Result<CompletedRun, ClientError> {
-    let cwd = ctx.params.cwd.clone();
+    let cwd = ctx
+        .params
+        .command_context
+        .as_ref()
+        .and_then(|command| command.cwd.clone())
+        .or_else(|| ctx.params.cwd.clone());
     let extra_env = ctx.params.extra_env.clone();
     let idle_timeout = ctx.idle_timeout;
     let cwd_display = cwd
@@ -884,17 +890,33 @@ pub(crate) async fn run_agent_loop(
             .prepopulated_conversation
             .limits()
             .max_landscape_tool_tokens,
-        command_context: tools::CommandContext {
-            cwd: cwd.clone(),
-            command_streams: ctx.params.command_streams.clone(),
-            background_commands: ctx.params.background_commands.clone(),
-            extra_env,
-            base_env: ctx.params.base_env.clone(),
-            max_tool_output_bytes: ctx.prepopulated_conversation.limits().max_tool_output_bytes,
+        command_context: {
+            let mut command =
+                ctx.params
+                    .command_context
+                    .clone()
+                    .unwrap_or_else(|| tools::CommandContext {
+                        cwd: cwd.clone(),
+                        command_streams: None,
+                        background_commands: None,
+                        extra_env,
+                        base_env: ctx.params.base_env.clone(),
+                        max_tool_output_bytes: ctx
+                            .prepopulated_conversation
+                            .limits()
+                            .max_tool_output_bytes,
+                    });
+            command.max_tool_output_bytes =
+                ctx.prepopulated_conversation.limits().max_tool_output_bytes;
+            command
         },
         tool_hooks: ctx.params.tool_hooks.clone(),
         sandbox,
-        allowed_tools: opts.tool_filter.map(|s| s.to_vec()),
+        policy: tools::runtime::ToolPolicy {
+            session: ctx.params.session_access.clone(),
+            mode: opts.tool_mode,
+            allowed_tools: opts.tool_filter.map(<[String]>::to_vec),
+        },
         task_fn: None,
         turn: 0,
         id_prefix: String::new(),
@@ -906,14 +928,10 @@ pub(crate) async fn run_agent_loop(
                 task_kind: None,
             },
         ),
-        discovered_skills: ctx.params.discovered_skills.clone(),
-        is_chat_turn: ctx.params.is_chat_turn,
         path_context: ctx.params.path_context.clone(),
     };
-    let tool_defs = tools::tool_definitions(
-        opts.tool_filter,
-        ctx.params.is_chat_turn,
-        opts.tool_mode,
+    let tool_defs = tools::definitions::definitions_for_policy(
+        &tool_ctx.policy,
         tool_ctx.command_context.background_commands.is_some(),
     );
 
@@ -929,7 +947,6 @@ pub(crate) async fn run_agent_loop(
             .unwrap_or(opts.provider)
             .to_owned(),
         ctx.params.task_models.clone(),
-        opts.tool_filter.map(|f| f.to_vec()),
         cancel.clone(),
         task_ctx,
         idle_timeout,
@@ -986,7 +1003,6 @@ pub(crate) async fn run_agent_loop_nested(
     system_prompt: Option<String>,
     tool_ctx: &AgentLoopRuntime,
     cancel: &CancelToken,
-    tool_filter: Option<&[String]>,
     task_id: &str,
     idle_timeout: f64,
     max_turns: usize,
@@ -1024,8 +1040,8 @@ pub(crate) async fn run_agent_loop_nested(
     let opts = LoopOpts {
         provider,
         extra,
-        tool_filter,
-        tool_mode: crate::clients::tools::tool_specs::ToolMode::Full,
+        tool_filter: tool_ctx.policy.allowed_tools.as_deref(),
+        tool_mode: tool_ctx.policy.mode,
         classify_error: None,
         temperature,
         max_tokens,
@@ -1034,13 +1050,9 @@ pub(crate) async fn run_agent_loop_nested(
         single_turn: false,
         compaction: false,
     };
-    // Nested loops never expose chat-only tools. Omit their definitions and
-    // disable them at dispatch so workers cannot activate skills for the parent.
-    let tool_defs = tools::tool_definitions(tool_filter, false, ToolMode::Full, false);
+    // child_runtime has already restricted the policy for both admission and schemas.
+    let tool_defs = tools::definitions::definitions_for_policy(&tool_ctx.policy, false);
     let mut nested_tool_ctx = tool_ctx.clone();
-    nested_tool_ctx.is_chat_turn = false;
-    nested_tool_ctx.discovered_skills = Arc::default();
-    nested_tool_ctx.command_context.background_commands = None;
     // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
     // live slots. Model history keeps the original IDs.
@@ -1435,9 +1447,16 @@ pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
             prompt: "hi".into(),
             label: "t".into(),
             model: Some("mock".into()),
-            cwd,
+            cwd: cwd.clone(),
             idle_timeout: Some(0.05),
-            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            command_context: Some(tools::CommandContext {
+                cwd,
+                base_env: None,
+                extra_env: None,
+                command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+                background_commands: None,
+                max_tool_output_bytes: 0,
+            }),
             prepopulated_conversation: conv.clone(),
             ..crate::clients::backend::RunParams::empty(CorrId::new().with_run("agent-loop-test"))
         },
@@ -1466,7 +1485,10 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
         },
         tool_hooks: None,
         sandbox: crate::clients::tools::SandboxMode::Roots(vec![]),
-        allowed_tools: None,
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            allowed_tools: None,
+            ..Default::default()
+        },
         task_fn: None,
         turn: 0,
         id_prefix: String::new(),
@@ -1475,8 +1497,6 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
             CorrId::new().with_run("agent-loop-tool-test"),
             EventContext::default(),
         ),
-        discovered_skills: Arc::default(),
-        is_chat_turn: false,
         path_context: PathContext::default(),
     }
 }

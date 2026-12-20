@@ -11,12 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::model_uri::ModelURI;
-use crate::skills::LoadedSkill;
-
-pub(crate) struct RequestedSkill {
-    pub(crate) name: String,
-    pub(crate) arguments: String,
-}
+use crate::skills::{LoadedSkill, SkillInvocation};
 
 pub(crate) enum WakeDecision {
     Empty,
@@ -56,7 +51,7 @@ pub(crate) struct PromptMsg {
     /// The operator's environment for this turn.
     pub(crate) env: HashMap<String, String>,
     /// Skills and raw arguments accompanying the operator's next message.
-    pub(crate) requested_skills: Vec<RequestedSkill>,
+    pub(crate) requested_skills: Vec<SkillInvocation>,
     /// Every skill discovered under the project root this turn.
     pub(crate) all_skills: Arc<Vec<LoadedSkill>>,
 }

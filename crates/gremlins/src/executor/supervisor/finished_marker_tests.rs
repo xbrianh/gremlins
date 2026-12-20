@@ -426,13 +426,14 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             },
             tool_hooks: None,
             sandbox: SandboxMode::AllowAll,
-            allowed_tools: None,
+            policy: crate::clients::tools::runtime::ToolPolicy {
+                allowed_tools: None,
+                ..Default::default()
+            },
             task_fn: None,
             turn: 0,
             id_prefix: String::new(),
             event_payload_id: String::new(),
-            is_chat_turn: false,
-            discovered_skills: Arc::default(),
             path_context: Default::default(),
         };
         // exec preserves the printed PID, so ESRCH proves the direct child was

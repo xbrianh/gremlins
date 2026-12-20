@@ -1,6 +1,6 @@
+use super::runtime::LiveOutputTarget;
 use super::{command_streams::CommandStreams, CommandContext};
 use crate::core::paths::project_root;
-use crate::events::{EventKind, EventRoute};
 use crate::executor::state::contracts::StreamWriter;
 use std::{
     future::{poll_fn, Future},
@@ -19,12 +19,6 @@ use tokio::{
     process::Command,
     sync::{oneshot, Notify},
 };
-pub(super) struct LiveOutputTarget {
-    pub(super) route: EventRoute,
-    pub(super) id: String,
-    pub(super) call: String,
-}
-
 /// Kills the command's process group when the tool future is dropped or the
 /// timeout elapses. `tokio::process::Child::kill_on_drop` only reaches the
 /// direct `bash` process; a process group guard is what stops descendants
@@ -85,7 +79,6 @@ impl LineScanner {
 
 pub(in crate::clients::tools) async fn emit_live_lines(
     target: &LiveOutputTarget,
-    name: &str,
     bytes: &[u8],
     scanner: &mut LineScanner,
     flush: bool,
@@ -111,15 +104,7 @@ pub(in crate::clients::tools) async fn emit_live_lines(
         scanner.scan = bytes.len();
     }
     if !merged.is_empty() {
-        target
-            .route
-            .emit_async(EventKind::ToolOutputChunk {
-                id: target.id.clone(),
-                name: name.to_owned(),
-                call: target.call.clone(),
-                text: merged,
-            })
-            .await;
+        target.emit(&merged).await;
     }
 }
 
@@ -188,6 +173,7 @@ pub(in crate::clients::tools) fn apply_env_to_command(cmd: &mut Command, ctx: &C
 fn spawn_command(
     ctx: &CommandContext,
     command: &str,
+    bindings: &[(String, String)],
 ) -> std::io::Result<(tokio::process::Child, AsyncFd<std::fs::File>)> {
     let (reader, write_fd) = output_pipe()?;
     let stderr_fd = write_fd.try_clone()?;
@@ -208,6 +194,7 @@ fn spawn_command(
         cmd.current_dir(project_root());
     }
     apply_env_to_command(&mut cmd, ctx);
+    cmd.envs(bindings.iter().map(|(key, value)| (key, value)));
     let child = cmd.spawn()?;
     // Command retains its configured descriptors after spawn; close our copies.
     drop(cmd);
@@ -296,6 +283,7 @@ impl RunningCommand {
         command: &str,
         live: Option<LiveOutputTarget>,
         explicit: bool,
+        bindings: &[(String, String)],
     ) -> Result<Self, String> {
         let streams = ctx
             .command_streams
@@ -307,7 +295,7 @@ impl RunningCommand {
             .await
             .map_err(|e| format!("Error: opening command output: {e}"))?;
         let started = Instant::now();
-        let (child, reader) = match spawn_command(ctx, command) {
+        let (child, reader) = match spawn_command(ctx, command, bindings) {
             Ok(value) => value,
             Err(e) => {
                 let _ = writer.close().await;
@@ -557,7 +545,7 @@ impl Pump {
                 tokio::select! {
                     biased;
                     _ = self.handoff.notified() => {}
-                    _ = emit_live_lines(target, "Bash",
+                    _ = emit_live_lines(target,
                         &self.pending, &mut self.scanner, flush) => { return; }
                 }
             }
