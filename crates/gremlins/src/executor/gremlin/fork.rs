@@ -91,7 +91,15 @@ impl Gremlin {
 
         log::debug!("fork: child {child_id} ready (parent {parent_id})");
 
+        let scratchpad = super::scratchpad(
+            &child_gremlin_id,
+            matches!(&self.scratchpad, WorkDir::Temp(_)),
+        )
+        .map_err(|error| {
+            RunError::Message(format!("failed to allocate child scratchpad: {error}"))
+        })?;
         Ok(Gremlin {
+            scratchpad,
             session_access: Default::default(),
             id: child_gremlin_id,
             definition_path: child_definition_path

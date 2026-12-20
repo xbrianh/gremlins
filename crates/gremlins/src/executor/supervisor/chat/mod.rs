@@ -307,6 +307,7 @@ pub(crate) async fn handle_chat(
         chat_model: chat_model.clone(),
         task_models,
         limits: cfg.limits().clone(),
+        clear_scratchpad: cfg.clear_scratchpad_after_chat_turn(),
         tool_hooks: (!cfg.hooks().is_empty())
             .then(|| crate::config::StageHooks::Settings(cfg.hooks().clone())),
         system_prompt,
@@ -577,6 +578,9 @@ pub(crate) fn create_chat_gremlin(
     ModelClient::from_uri(default_model.clone())
         .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
 
+    let scratchpad = crate::executor::gremlin::scratchpad(&gremlin_id, false)
+        .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
+
     Ok(Gremlin {
         id: gremlin_id,
         definition_path: None,
@@ -588,6 +592,7 @@ pub(crate) fn create_chat_gremlin(
             system_prompt.to_string(),
         )),
         workdir: None,
+        scratchpad,
         project_root,
         state,
         env: env.clone(),

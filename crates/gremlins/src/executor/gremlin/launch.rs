@@ -74,7 +74,11 @@ impl Gremlin {
         stub.path = definition_path.clone();
         let stub: Box<dyn GremlinDefinition> = Box::new(stub);
 
+        let scratchpad = super::scratchpad(&gremlin_id, config.ephemeral).map_err(|error| {
+            RunError::Message(format!("failed to allocate scratchpad: {error}"))
+        })?;
         let gremlin = Gremlin {
+            scratchpad,
             id: gremlin_id,
             definition_path: Some(definition_path),
             model_override: model_override.map(String::from),

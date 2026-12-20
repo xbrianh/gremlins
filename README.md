@@ -475,8 +475,8 @@ choose other models.
 
 The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
 `default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
-`max-prompt-bytes`, `compaction`, `landscape`, `backoff`, and `hooks`. Unknown keys are
-errors. `paths` configures the daemon and is an error in a project file, with
+`max-prompt-bytes`, `compaction`, `landscape`, `backoff`, `hooks`, and `scratchpad`.
+Unknown keys are errors. `paths` configures the daemon and is an error in a project file, with
 any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
 
 For each setting, precedence is project file, user file, environment variable,
@@ -492,8 +492,8 @@ then built-in default, with these merge rules:
   project lists do not remove user hooks.
 - `backoff.turn-retry` and `backoff.timeout-retry` merge separately. Each
   project's list replaces the corresponding user's list.
-- `compaction.threshold-tokens` and `landscape.max-tool-tokens` are individual
-  values; a project's value wins.
+- `compaction.threshold-tokens`, `landscape.max-tool-tokens`, and each
+  `scratchpad` key are individual values; a project's value wins.
 - Empty `default-model` and `tui-model` values count as unset, so the user's
   value still applies. `paths` always comes from the user file.
 - `GREMLINS_COMPACTION_THRESHOLD_TOKENS` is the exception to file precedence:
@@ -1294,6 +1294,33 @@ Deprecated keys (`max-tokens`, `signals`, `tool-ledger-pruning`, `stage-profiles
 `diff-stat`) are still accepted and silently ignored, so an existing settings
 file keeps loading.
 
+### Scratchpad
+
+`GREMLINS_SCRATCHPAD` points to a harness-managed directory outside the project
+for disposable agent files. It is available to pipeline agents, chat, their
+Task workers, and commands they run, not to bootstrap, exec, fork/join, or land
+commands. It is not a stage binding or an artifact: use declared artifact
+bindings to pass files between stages. Read, Write, Edit, Grep, Glob, Landscape,
+and Bash can reach the scratchpad without changing the agent's project cwd.
+Use an absolute scratchpad path for file tools; they do not expand shell variables.
+
+Configure cleanup in user or [project settings](#project-settings):
+
+```yaml
+scratchpad:
+  clear-after-chat-turn: false
+  clear-after-pipeline-stage: true
+```
+
+These are the defaults. Chat retains scratch files across turns so an ongoing
+conversation can reuse them. Pipelines clear by default because the definition
+decides what stages share, through artifacts and what it puts in the workdir;
+the harness must not add another channel between stages. Each project key independently
+overrides the user value; an omitted key inherits it. Unknown keys are errors.
+There is no environment-variable override. Disabling cleanup does not
+make the scratchpad a supported handoff mechanism. `gremlins rm <id>` removes the
+run's scratchpad along with its state, regardless of these settings.
+
 ### Structural landscape and token budgets
 
 The `Landscape` tool is the primary discovery tool for every agent.  It
@@ -1466,13 +1493,14 @@ These are set by the launcher or executor and should not be set manually:
 | `GREMLINS_GREMLIN_ID` | Launcher | The current gremlin's unique ID. Stages and state bookkeeping no-op without it. |
 | `GREMLIN_WORKDIR` | Executor | The gremlin's workspace directory. Always created by the harness before any stage runs. Referenced in the agent stage's system prompt preamble. |
 | `GREMLINS_BOOTSTRAP_CWD` | Launcher | The original cwd captured at launch time. |
+| `GREMLINS_SCRATCHPAD` | Agent runtime | Harness-managed directory outside the project for disposable files, available to agents, chat, Task workers, and their commands only. Cleared according to the `scratchpad` settings and deleted by `gremlins rm`. See [Scratchpad](#scratchpad). |
 | `GREMLINS_BIN` | Executor / land | Temporary directory containing the run's captured scripts. Available to bootstrap, stages, and land commands; do not persist this path. Use `export PATH="${GREMLINS_BIN}:${PATH}"` to invoke scripts by name. |
 
 ## What can a gremlin do to my machine?
 
 Gremlins are restricted to an allowlist of tools (Read, Edit, Write, Bash,
-Grep, Glob, Landscape) and their Bash commands are path-scoped to the gremlin's git
-worktree.
+Grep, Glob, Landscape). Their file tools and Bash commands can reach the gremlin's
+git worktree and its scratchpad for temporary files.
 
 | Tool | Description |
 |---|---|

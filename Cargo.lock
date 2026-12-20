@@ -1263,6 +1263,7 @@ dependencies = [
  "reqwest",
  "rig-core",
  "rig-reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",

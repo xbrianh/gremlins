@@ -284,6 +284,7 @@ pub struct Config {
     hooks: Hooks,
     path_overrides: PathOverrides,
     limits: RunLimits,
+    scratchpad: ScratchpadConfig,
 }
 
 /// A string newtype that rejects non-string YAML scalars (numbers,
@@ -351,6 +352,29 @@ impl Serialize for StrictString {
     {
         serializer.serialize_str(&self.0)
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct ScratchpadConfig {
+    clear_after_chat_turn: bool,
+    clear_after_pipeline_stage: bool,
+}
+
+impl Default for ScratchpadConfig {
+    fn default() -> Self {
+        Self {
+            clear_after_chat_turn: false,
+            clear_after_pipeline_stage: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct ScratchpadSection {
+    clear_after_chat_turn: Option<bool>,
+    clear_after_pipeline_stage: Option<bool>,
 }
 
 /// The `compaction` section of settings.yaml.
@@ -433,6 +457,8 @@ settings_schemas! {
         max_tool_output_bytes: Option<u64>,
         #[serde(default)]
         compaction: Option<CompactionSection>,
+        #[serde(default)]
+        scratchpad: Option<ScratchpadSection>,
         #[serde(rename = "max-prompt-bytes", default)]
         max_prompt_bytes: Option<u64>,
         #[serde(default)]
@@ -483,6 +509,16 @@ impl ProjectConfigFile {
                 section.timeout_retry = section.timeout_retry.or(base.timeout_retry);
             }
             self.backoff = Some(section);
+        }
+        if let Some(mut section) = project.scratchpad {
+            if let Some(base) = self.scratchpad.take() {
+                section.clear_after_chat_turn =
+                    section.clear_after_chat_turn.or(base.clear_after_chat_turn);
+                section.clear_after_pipeline_stage = section
+                    .clear_after_pipeline_stage
+                    .or(base.clear_after_pipeline_stage);
+            }
+            self.scratchpad = Some(section);
         }
         if let Some(mut section) = project.compaction {
             if let Some(base) = self.compaction.take() {
@@ -798,7 +834,19 @@ impl Config {
                     .and_then(|v| v.parse().ok())
             });
 
+        let section = cfg_file.scratchpad.unwrap_or_default();
+        let defaults = ScratchpadConfig::default();
+        let scratchpad = ScratchpadConfig {
+            clear_after_chat_turn: section
+                .clear_after_chat_turn
+                .unwrap_or(defaults.clear_after_chat_turn),
+            clear_after_pipeline_stage: section
+                .clear_after_pipeline_stage
+                .unwrap_or(defaults.clear_after_pipeline_stage),
+        };
+
         Ok(Config {
+            scratchpad,
             default_model,
             tui_model,
             stage_models: stage_models.unwrap_or_default(),
@@ -871,6 +919,14 @@ impl Config {
     /// Per-skill overrides, in declaration order.
     pub fn skill_overrides(&self) -> &IndexMap<String, SkillOverride> {
         &self.skill_overrides
+    }
+
+    pub(crate) fn clear_scratchpad_after_chat_turn(&self) -> bool {
+        self.scratchpad.clear_after_chat_turn
+    }
+
+    pub(crate) fn clear_scratchpad_after_pipeline_stage(&self) -> bool {
+        self.scratchpad.clear_after_pipeline_stage
     }
 
     pub fn path_overrides(&self) -> &PathOverrides {
@@ -1620,6 +1676,9 @@ mod tests {
         let _sandbox = Sandbox::with_config(Some(
             r#"default-model: profile/shared
 tui-model: user:tui
+scratchpad:
+  clear-after-chat-turn: true
+  clear-after-pipeline-stage: false
 paths:
   overlay-dir: custom-overlay
 compaction:
@@ -1665,6 +1724,8 @@ hooks:
             overlay.path().join("settings.yaml"),
             r#"default-model: ""
 tui-model: ""
+scratchpad:
+  clear-after-chat-turn: false
 compaction:
   threshold-tokens: 333
 landscape:
@@ -1694,6 +1755,8 @@ hooks:
         let config = Config::load_for_overlay(overlay.path()).unwrap();
         assert_eq!(config.default_model(), Some("profile/shared"));
         assert_eq!(config.tui_model(), Some("user:tui"));
+        assert!(!config.clear_scratchpad_after_chat_turn());
+        assert!(!config.clear_scratchpad_after_pipeline_stage());
         assert_eq!(config.model_profiles["shared"].model, "project:model");
         assert!(config.model_profiles["shared"].task_models.is_none());
         assert!(config.model_profiles.contains_key("retained"));
@@ -1742,6 +1805,8 @@ hooks:
         let config = Config::load_for_overlay(overlay.path()).unwrap();
         assert_eq!(config.default_model(), Some("project:model"));
         assert_eq!(config.tui_model(), Some("project:tui"));
+        assert!(config.clear_scratchpad_after_chat_turn());
+        assert!(!config.clear_scratchpad_after_pipeline_stage());
         assert_eq!(config.limits.max_prompt_bytes, 4321);
         assert_eq!(config.hooks().pre_tool_use.len(), 1);
         assert_eq!(config.hooks().post_tool_use.len(), 1);

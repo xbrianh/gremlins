@@ -42,6 +42,8 @@ pub(crate) struct PromptMsg {
     pub(crate) task_models: Option<indexmap::IndexMap<String, String>>,
     /// Resource limits reloaded for this turn.
     pub(crate) limits: crate::config::RunLimits,
+    /// Whether to clear temporary files around this turn.
+    pub(crate) clear_scratchpad: bool,
     /// Effective user/project hooks snapshotted for this turn.
     pub(crate) tool_hooks: Option<crate::config::StageHooks>,
     /// The base system prompt for this turn.

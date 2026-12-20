@@ -155,6 +155,8 @@ pub mod run;
 pub mod run_agent;
 pub mod run_exec;
 pub(crate) mod run_log;
+#[cfg(test)]
+mod scratchpad_tests;
 pub mod socket;
 pub(crate) mod stage_boundary;
 #[cfg(test)]

@@ -249,6 +249,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
                 chat_model: turn_model,
                 task_models: None,
                 limits: Default::default(),
+                clear_scratchpad: false,
                 tool_hooks: None,
                 system_prompt: String::new(),
                 project_root: sandbox.path().to_path_buf(),
@@ -751,6 +752,99 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
         large.contains(&payload),
         "next turn must use the reloaded cap"
     );
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn chat_scratchpad_persists_until_next_request_enables_clearing() {
+    use crate::clients::agent::scripted::bash_call;
+    use crate::clients::client::install_test_backend;
+    use crate::executor::supervisor::{
+        chat::handle_chat, rpc::ReplyWriter, run_registry::RunRegistry,
+        session_task::spawn_session_task,
+    };
+    use crate::test_support::Sandbox;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = crate::executor::state::token_hex(8);
+    let spec = format!("openai/chat-scratchpad-{suffix}");
+    let settings = format!("tui-model: {spec}\n");
+    let sandbox = Sandbox::with_config(Some(&settings));
+    let probe = "if test -f \"$GREMLINS_SCRATCHPAD/note\"; then cat \"$GREMLINS_SCRATCHPAD/note\"; else echo scratchpad-note-missing; fi";
+    let script = named_mock(
+        "chat-scratchpad",
+        [
+            scripted_turn([bash_call(
+                "write-note",
+                "printf scratchpad-distinctive-memory > \"$GREMLINS_SCRATCHPAD/note\"",
+            )]),
+            reply_turn("Stored the note.", "done"),
+            scripted_turn([bash_call("read-note", probe)]),
+            reply_turn("Read the note.", "done"),
+            scripted_turn([bash_call("probe-cleared-note", probe)]),
+            reply_turn("Checked the cleared note.", "done"),
+        ],
+    );
+    install_test_backend(
+        &crate::model_uri::ModelURI::parse(&spec)
+            .unwrap()
+            .to_string(),
+        Arc::new(ScriptedBackend(script.clone())),
+    );
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    let mut chat_id = None;
+    for index in 0..3 {
+        if index == 2 {
+            std::fs::write(
+                sandbox.join("config/settings.yaml"),
+                format!("{settings}scratchpad: {{clear-after-chat-turn: true}}\n"),
+            )
+            .unwrap();
+        }
+        handle_chat(
+            &json!({"text": "Use the scratchpad note", "turn": format!("scratchpad-{index}"), "project_root": sandbox.path()}),
+            &writer, &registry, &session,
+        ).await;
+        let reply: serde_json::Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["type"], "ok", "{reply}");
+        let id = reply["chat_run_id"].as_str().unwrap().to_owned();
+        assert_eq!(chat_id.get_or_insert(id.clone()), &id);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while script.requests().len() < (index + 1) * 2 || !session.is_idle_for_chat().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scripted chat turn must finish");
+        if index > 0 {
+            let requests = script.requests();
+            let results = request_tool_results(&requests[(index + 1) * 2 - 1]);
+            let latest = results.last().expect("probe must return a Bash result");
+            if index == 1 {
+                assert!(latest.contains("scratchpad-distinctive-memory"), "{latest}");
+            } else {
+                assert!(latest.contains("scratchpad-note-missing"), "{latest}");
+                assert!(
+                    !latest.contains("scratchpad-distinctive-memory"),
+                    "{latest}"
+                );
+            }
+        }
+    }
     session.teardown(true).await;
 }
 
