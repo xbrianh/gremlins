@@ -920,7 +920,8 @@ mod tests {
             [
                 reply_turn("First answer", "done"),
                 reply_turn("Second answer", "done"),
-                reply_turn("Third answer", "done"),
+                reply_turn("Legacy skill answer", "done"),
+                reply_turn("Replacement skill answer", "done"),
                 reply_turn("Recovery answer", "done"),
             ],
         );
@@ -969,6 +970,7 @@ mod tests {
         let mut id = String::new();
         for (index, skills) in [
             vec![json!({"name": "review", "arguments": FIRST_ARGUMENTS})],
+            vec![],
             vec![json!("review")],
             vec![json!({"name": "review", "arguments": REPLACEMENT_ARGUMENTS})],
         ]
@@ -1011,7 +1013,7 @@ mod tests {
         .await
         .expect("failing skill must end the turn with an error");
         assert!(session.is_idle_for_chat().await);
-        assert_eq!(script.requests().len(), 3);
+        assert_eq!(script.requests().len(), 4);
         handle_chat(
             &json!({"text": "Operator message after failure", "turn": "recovery-turn", "project_root": sandbox.path()}),
             &writer, &registry, &session,
@@ -1021,7 +1023,7 @@ mod tests {
         assert_eq!(reply["type"], "ok", "{reply}");
         assert_eq!(reply["chat_run_id"], id);
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while script.requests().len() != 4 || !session.is_idle_for_chat().await {
+            while script.requests().len() != 5 || !session.is_idle_for_chat().await {
                 tokio::task::yield_now().await;
             }
         })
@@ -1051,7 +1053,7 @@ mod tests {
         let saved_history = serde_json::to_string(&messages).unwrap();
         assert!(!saved_history.contains("Failed operator message"));
         assert!(!saved_history.contains("skill-command-failed"));
-        assert_eq!(operator_messages.len(), 4);
+        assert_eq!(operator_messages.len(), 5);
         let (preamble, remainder) = operator_messages[0].split_once("\n---\n").unwrap();
         let (body, operator) = remainder.rsplit_once("\n---\n").unwrap();
         assert!(!preamble.contains(BODY));
@@ -1061,14 +1063,16 @@ mod tests {
         assert!(body.contains("skill-command-output"));
         assert!(!body.contains("!`printf"));
         assert_eq!(operator, "Operator message 0");
-        assert!(operator_messages[1].contains(&BODY.replace("$ARGUMENTS", "")));
-        assert!(operator_messages[1].contains("skill-command-output"));
-        assert!(!operator_messages[1].contains(FIRST_ARGUMENTS));
+        assert!(!operator_messages[1].contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
+        assert!(!operator_messages[1].contains("skill-command-output"));
+        assert!(operator_messages[2].contains(&BODY.replace("$ARGUMENTS", "")));
+        assert!(operator_messages[2].contains("skill-command-output"));
+        assert!(!operator_messages[2].contains(FIRST_ARGUMENTS));
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].key, "review");
-        let (_, remainder) = operator_messages[2].split_once("\n---\n").unwrap();
+        let (_, remainder) = operator_messages[3].split_once("\n---\n").unwrap();
         let (replacement_body, operator) = remainder.rsplit_once("\n---\n").unwrap();
-        assert_eq!(operator, "Operator message 2");
+        assert_eq!(operator, "Operator message 3");
         assert!(replacement_body.contains(&BODY.replace("$ARGUMENTS", REPLACEMENT_ARGUMENTS)));
         assert!(!replacement_body.contains(FIRST_ARGUMENTS));
         assert!(replacement_body.contains("skill-command-output"));
