@@ -124,7 +124,11 @@ async fn regression(nested: bool) {
         .unwrap();
     parent.cancel_token = Some(crate::clients::CancelToken::new());
     let registry = seed.runtime_config.registry.clone().unwrap();
-    let launched = registry.launch_child(parent).await;
+    let claim = registry
+        .claim_child_preparation(parent.id.as_str())
+        .await
+        .unwrap();
+    let launched = registry.launch_claimed_child(claim, parent).await.unwrap();
     until(|| {
         assert_eq!(
             launched.state_rx.borrow().status,
@@ -238,9 +242,17 @@ async fn regression(nested: bool) {
     resumed.state.clear_finished().unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
     resumed.runtime_config.registry = Some(registry.clone());
+    let claim = registry
+        .claim_child_preparation(resumed.id.as_str())
+        .await
+        .unwrap();
     let _finished = tokio::time::timeout(
         Duration::from_secs(20),
-        registry.launch_child(resumed).await.gremlin_rx,
+        registry
+            .launch_claimed_child(claim, resumed)
+            .await
+            .unwrap()
+            .gremlin_rx,
     )
     .await
     .unwrap()

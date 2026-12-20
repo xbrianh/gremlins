@@ -165,7 +165,15 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
 interactive handle, state store, and shared `RunLog` handle).
-`RunRegistry::launch_child` registers a run and spawns its task;
+`RunRegistry::claim_child_preparation(id)` grants an exact-ID
+`ChildPreparationClaim` before child preparation. Hold it through preparation
+and `launch_claimed_child(claim, gremlin)` registration, or through completed-child
+publication when no launch is needed. Launch consumes the claim and checks both
+the Gremlin identity and issuing registry. Claim acquisition is a cancellable
+wait; parallel callers must keep it responsive to parent cancellation. Standalone
+parallel groups use the same registry for claiming and launching, including nested
+children.
+`RunRegistry::launch_claimed_child` registers a run and spawns its task;
 `handle_run_finished` removes it, publishes the terminal `RunState`, emits
 the terminal bus event, and closes the run log. Stop paths
 perform their own terminal cleanup.

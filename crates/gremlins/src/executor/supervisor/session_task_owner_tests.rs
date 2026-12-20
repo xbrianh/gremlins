@@ -167,7 +167,11 @@ async fn nested_stage_input_requires_exact_path() {
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
-    let mut launched = registry.launch_child(gremlin).await;
+    let claim = registry
+        .claim_child_preparation(gremlin.id.as_str())
+        .await
+        .unwrap();
+    let mut launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
     // Backend readiness follows the executor's real inbox registration.
     let events = bus
         .until(

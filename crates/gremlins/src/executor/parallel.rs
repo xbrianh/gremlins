@@ -2,7 +2,7 @@
 //!
 //! [`run_parallel`] destructures a [`StageSpec::Parallel`], guards against
 //! already-completed groups, forks one child gremlin per stage via
-//! [`Gremlin::fork`], launches each through [`supervisor::launch_child`] so
+//! [`Gremlin::fork`], launches each through [`supervisor::run_registry::RunRegistry::launch_claimed_child`] so
 //! they appear in `gremlins ls` with live status, awaits completion via
 //! [`watch::Receiver<RunState>`] channels, applies the group's
 //! [`ErrorPolicy`], merges artifacts from successful children into the parent
@@ -27,6 +27,7 @@ use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::stage_key;
 use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
+use crate::executor::supervisor::run_registry::ChildPreparationClaim;
 use crate::executor::supervisor::{self, LaunchResult, RunState};
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
@@ -473,9 +474,24 @@ impl<'a> ParallelGroup<'a> {
                     let child_id = entry.recorded.clone().unwrap_or_else(|| {
                         child_id(gremlin.id.as_str(), group_name, ordinal, &child_name)
                     });
+                    if child_id == gremlin.id.as_str() {
+                        return Err(RunError::Message(format!(
+                            "parallel branch '{child_name}' has invalid parent target '{child_id}'"
+                        )));
+                    }
+                    let claim = tokio::select! {
+                        biased;
+                        _ = async {
+                            match &gremlin.cancel_token {
+                                Some(token) => token.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => return Err(RunError::Message("parallel group cancelled".into())),
+                        claim = registry.claim_child_preparation(&child_id) => claim?,
+                    };
                     let completed = entry.completed;
                     let child = self
-                        .prepare_child(gremlin, entry, &child_id, &child_name)
+                        .prepare_child(gremlin, entry, &claim, &child_name)
                         .await?;
                     if completed
                         || (child.is_finished() && child.exit_code() == Some(0))
@@ -493,12 +509,13 @@ impl<'a> ParallelGroup<'a> {
                             outcome: Ok(()),
                             gremlin: Some(child),
                         });
+                        drop(claim);
                         continue;
                     }
                     let LaunchResult {
                         state_rx,
                         gremlin_rx,
-                    } = registry.launch_child(child).await;
+                    } = registry.launch_claimed_child(claim, child).await?;
                     active.insert(child_id.clone());
                     futs.push(wait_child(child_name, child_id, state_rx, gremlin_rx));
                 }
@@ -555,22 +572,23 @@ impl<'a> ParallelGroup<'a> {
         &self,
         gremlin: &Gremlin,
         entry: PendingChild<'_>,
-        child_id: &str,
+        claim: &ChildPreparationClaim,
         child_name: &str,
     ) -> Result<Gremlin, RunError> {
         if entry.recorded.is_some() {
-            self.restore_child(gremlin, child_id, entry.completed).await
+            self.restore_child(gremlin, claim, entry.completed).await
         } else {
-            self.fork_child(gremlin, entry.definition, entry.seed, child_id, child_name)
+            self.fork_child(gremlin, entry.definition, entry.seed, claim, child_name)
                 .await
         }
     }
     async fn restore_child(
         &self,
         gremlin: &Gremlin,
-        child_id: &str,
+        claim: &ChildPreparationClaim,
         completed: bool,
     ) -> Result<Gremlin, RunError> {
+        let child_id = claim.id();
         let registry = &self.registry;
         let mut child = Gremlin::from(child_id)?;
         child.scripts = gremlin.scripts.clone();
@@ -625,9 +643,10 @@ impl<'a> ParallelGroup<'a> {
         gremlin: &Gremlin,
         definition: &dyn GremlinDefinition,
         seed: Option<RewindSeed>,
-        child_id: &str,
+        claim: &ChildPreparationClaim,
         child_name: &str,
     ) -> Result<Gremlin, RunError> {
+        let child_id = claim.id();
         let group_name = self.name;
         let usage_scope = self.usage_scope;
         let fork = self.fork;
@@ -1549,9 +1568,21 @@ mod tests {
             .build()
             .unwrap()];
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
-
-        let result = run_group(&stage, &mut gremlin).await;
-        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        let id = child_id(gremlin.id.as_str(), "group", 1, "writer");
+        let claim = registry.claim_child_preparation(&id).await.unwrap();
+        {
+            let dispatch = run_group(&stage, &mut gremlin);
+            tokio::pin!(dispatch);
+            assert!(futures::poll!(&mut dispatch).is_pending());
+            assert!(
+                Gremlin::from(&id).is_err(),
+                "preparation must wait for authority"
+            );
+            drop(claim);
+            let result = dispatch.await;
+            assert!(result.is_ok(), "expected Ok, got {result:?}");
+        }
 
         let merged_key = "writer/out.txt";
         let registered = gremlin
@@ -1647,7 +1678,11 @@ mod tests {
                 CorrId::new().with_run(&parent),
             ))
             .unwrap();
-        let mut launched = registry.launch_child(gremlin).await;
+        let claim = registry
+            .claim_child_preparation(gremlin.id.as_str())
+            .await
+            .unwrap();
+        let mut launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
         let ids = [&child, &grandchild];
         let paths = [&child_gate, &grandchild_gate];
         let mut injected = [false; 2];

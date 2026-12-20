@@ -53,6 +53,15 @@ operation; snapshot refresh uses the same serialization. The registry alone
 constructs claims, binding the exact map key to the owned mutex guard after
 releasing the lock-table lock before waiting.
 
+Parallel children acquire `RunRegistry::claim_child_preparation(id)` before
+preparation. The non-cloneable `ChildPreparationClaim` covers preparation through
+`launch_claimed_child(claim, gremlin)` registration or completed-child publication
+without launching. Launch consumes the claim and rejects a mismatched Gremlin
+identity or issuing registry. Waiting for the claim is cancellable; parallel
+callers must select against parent cancellation rather than stall behind another
+owner. Standalone parallel execution must share the same registry for claims and
+launches, including nested children.
+
 Resume uses `RunRegistry::resume_run`: acquire one exact-ID `InactiveRunClaim`,
 reject live membership before config/storage access, then lend it to
 `Gremlin::prepare_resume_claimed`. Gremlin owns config, recovery, one full
@@ -259,7 +268,7 @@ Retired-run events and stale replies must be ignored.
 | You want to … | Look at |
 |---|---|
 | Add a new op handler | Add a function in the appropriate `ops/` sub-module, wire it in `dispatch_op` (`mod.rs`). |
-| Change child launch/stop | `run_registry.rs::RunRegistry::launch_child` / `stop_and_reap` |
+| Change child preparation/launch/stop | `run_registry.rs::RunRegistry::claim_child_preparation` / `launch_claimed_child` / `stop_and_reap` |
 | Change claimed resume | `run_registry.rs::RunRegistry::resume_run`, `../gremlin/resume.rs::Gremlin::prepare_resume_claimed` |
 | Change the event bus | `gremlins::events` (`events/concrete.rs`: `init_bus`, subscriptions, emitters); generic routing in `gremlins-magic-bus` |
 | Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |
