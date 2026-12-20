@@ -295,9 +295,9 @@ pub(crate) async fn run_agent_with_client(
     if !is_chat {
         if let Some(threshold) = stage_env
             .get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-            .and_then(|value| value.parse().ok())
+            .and_then(|value| value.parse::<u64>().ok())
         {
-            limits.compaction_threshold_tokens = Some(threshold);
+            limits.compaction_threshold_tokens = std::num::NonZeroU64::new(threshold);
         }
     }
     let mut conv = crate::conversation::standard::StandardConversation::new(

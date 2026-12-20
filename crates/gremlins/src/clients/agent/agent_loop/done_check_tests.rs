@@ -108,7 +108,7 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
         Some(history),
         Some(backend),
         crate::config::RunLimits {
-            compaction_threshold_tokens: Some(0),
+            compaction_threshold_tokens: std::num::NonZeroU64::new(1),
             ..Default::default()
         },
     );
@@ -119,7 +119,7 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
         .map(|index| {
             vec![
                 MockStreamEvent::text(format!("answer {index}")),
-                MockStreamEvent::final_response(Usage::new().input_tokens(1).output_tokens(1)),
+                MockStreamEvent::final_response(Usage::new().input_tokens(2).output_tokens(1)),
             ]
         })
         .collect();

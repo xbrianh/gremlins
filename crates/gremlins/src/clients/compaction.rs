@@ -614,7 +614,7 @@ mod tests {
                 Some(history),
                 Some(backend.clone()),
                 crate::config::RunLimits {
-                    compaction_threshold_tokens: Some(1),
+                    compaction_threshold_tokens: std::num::NonZeroU64::new(1),
                     ..Default::default()
                 },
             );
@@ -813,7 +813,7 @@ mod tests {
             Some(full_history()),
             Some(backend.clone()),
             crate::config::RunLimits {
-                compaction_threshold_tokens: Some(1),
+                compaction_threshold_tokens: std::num::NonZeroU64::new(1),
                 ..Default::default()
             },
         );
