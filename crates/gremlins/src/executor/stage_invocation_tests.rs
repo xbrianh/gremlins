@@ -29,7 +29,7 @@ use crate::{
     definition::{ExecutorStage, StageSpec},
     events::{CorrId, DispatchEvent, EventKind, EventKind::*},
     model_uri::ModelURI,
-    test_support::{assert_contains, position, within, Sandbox, Subscription},
+    test_support::{assert_contains, position, within, ClosureBackend, Sandbox, Subscription},
 };
 use gremlins_magic_bus::HIERARCHY_SEPARATOR;
 use serde_json::{json, to_value, Map, Value};
@@ -356,13 +356,12 @@ fn agent(name: &str, spec: &str) -> StageSpec {
         .model(ModelURI::parse(spec).unwrap())
         .prompt("hi"))
 }
-fn backend(name: &str, outcome: Outcome, readonly: bool, chat: bool) -> (StageSpec, Arc<Notify>) {
+fn backend(name: &str, outcome: Outcome, chat: bool) -> (StageSpec, Arc<Notify>) {
     let release = Arc::new(Notify::new());
     let spec = format!("model://anthropic/invocation-{}", state::token_hex(8));
     let backend = ChatBackend {
         release: chat.then(|| release.clone()),
         outcome,
-        readonly,
     };
     install_test_backend(&spec, Arc::new(backend));
     (agent(name, &spec), release)
@@ -370,7 +369,6 @@ fn backend(name: &str, outcome: Outcome, readonly: bool, chat: bool) -> (StageSp
 struct ChatBackend {
     release: Option<Arc<Notify>>,
     outcome: Outcome,
-    readonly: bool,
 }
 #[async_trait::async_trait]
 impl Backend for ChatBackend {
@@ -380,7 +378,6 @@ impl Backend for ChatBackend {
         interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
         let session = interactive.snapshot();
-        assert_eq!(session.accepts_commands(), !self.readonly);
         let (kind, line) = match &self.release {
             Some(_) => {
                 let id = session.stage_run_id().unwrap();
@@ -411,9 +408,6 @@ impl Backend for ChatBackend {
     }
     fn model(&self) -> &str {
         "invocation-chat-test"
-    }
-    fn accepts_commands(&self) -> bool {
-        !self.readonly
     }
 }
 #[tokio::test]
@@ -561,13 +555,12 @@ async fn exec_and_preparation_failures_close_leaf_and_enclosing_sequence() {
 }
 #[tokio::test]
 async fn backend_invocation_outcome_cases() {
-    for (case, outcome, readonly) in [
-        ("backend failure", Some(Failure), false),
-        ("cancellation", Some(Cancel), false),
-        ("task abort", None, false),
-        ("readonly native backend", Some(Cancel), true),
+    for (case, outcome) in [
+        ("backend failure", Some(Failure)),
+        ("cancellation", Some(Cancel)),
+        ("task abort", None),
     ] {
-        let (stage, _) = backend("agent", outcome.unwrap_or(Cancel), readonly, false);
+        let (stage, _) = backend("agent", outcome.unwrap_or(Cancel), false);
         let mut fx = Fixture::new(sequence(OUTER, [stage]), false).await;
         let interactive = fx.pipeline_sessions();
         fx.spawn();
@@ -575,10 +568,9 @@ async fn backend_invocation_outcome_cases() {
         if matches!(outcome, Some(Cancel) | None) {
             fx.assert_active(case, 2);
             let target = interactive.target();
-            let expected = (!readonly, marker.corr_id().stage_run_id());
             assert_eq!(
-                (target.accepts_commands(), target.stage_run_id()),
-                expected,
+                target.stage_run_id(),
+                marker.corr_id().stage_run_id(),
                 "{case}: target"
             );
         }
@@ -593,7 +585,7 @@ async fn backend_invocation_outcome_cases() {
 async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cancellation() {
     let mut releases = Vec::new();
     let stages = [("first", Success), ("second", Cancel)].map(|(name, outcome)| {
-        let (stage, release) = backend(name, outcome, false, true);
+        let (stage, release) = backend(name, outcome, true);
         releases.push(release);
         stage
     });
@@ -639,7 +631,7 @@ async fn chat_input_and_output_use_invocation_identity() {
             Some(outcome) => format!("{outcome:?}"),
             None => "Abort".to_owned(),
         };
-        let (stage, release) = backend(TURN, outcome.unwrap_or(Cancel), false, true);
+        let (stage, release) = backend(TURN, outcome.unwrap_or(Cancel), true);
         let fx = Fixture::new(stage, true).await;
         let handle = fx.handle.as_ref().unwrap().clone();
         let mut fixture = Some(fx);
@@ -708,23 +700,36 @@ async fn chat_input_and_output_use_invocation_identity() {
 }
 #[tokio::test]
 async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() {
-    // A valid model URI whose command cannot be parsed fails during backend construction.
-    let mut fx = Fixture::new(sequence(OUTER, [agent("bad", "cmd/\"")]), false).await;
+    // An unconfigured provider fails during backend construction, before publishing a session.
+    let mut fx = Fixture::new(
+        sequence(
+            OUTER,
+            [agent("bad", "openai/stage-invocation-no-credentials")],
+        ),
+        false,
+    )
+    .await;
     let interactive = fx.pipeline_sessions();
     let before = interactive.target();
     assert_eq!(before.stage_run_id(), None);
     let (result, trace) = fx.dispatch().await;
     trace.nested("bad", "agent");
-    assert_contains(result.unwrap_err(), "failed to parse command");
+    assert_contains(result.unwrap_err(), "no API key for provider 'openai'");
     let after = interactive.target();
     assert_eq!(after.stage_run_id(), None);
     assert_eq!(after.nonce(), before.nonce());
-    assert!(!after.accepts_commands());
 }
 #[tokio::test]
 async fn missing_output_bail_closes_leaf_and_enclosing_sequence() {
+    let model = ModelURI::parse("openai/stage-invocation-missing-output").unwrap();
+    install_test_backend(
+        &model.to_string(),
+        Arc::new(ClosureBackend::new(model.model().to_owned(), |_| {
+            Ok(serde_json::from_value(json!({"exit_code": 0})).unwrap())
+        })),
+    );
     let writer = built!(Agent::new("writer")
-        .model(ModelURI::parse("cmd/sh -c 'cat >/dev/null'").unwrap())
+        .model(model)
         .output("out", output("artifact://out.md"))
         .prompt("write {out}"));
     let result = Fixture::nested(writer, "writer", "agent").await;

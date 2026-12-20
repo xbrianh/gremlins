@@ -14,6 +14,7 @@ use crate::clients::agent::done_assess::DoneAssessment;
 use crate::clients::backend::{ClientError, RunParams};
 #[cfg(test)]
 use crate::clients::compaction::ResolvedRequestContext;
+#[cfg(test)]
 use crate::clients::protocol::UsageStats;
 use crate::config;
 use crate::definition::ExecutorStage;
@@ -75,36 +76,6 @@ async fn pipeline_history(
         Err(error) => Err(RunError::Message(format!(
             "failed to read conversation artifact {uri}: {error}"
         ))),
-    }
-}
-
-struct CommandUsageBackend<'a> {
-    provider: &'a str,
-    model: &'a str,
-    agent_name: &'a str,
-}
-
-fn publish_cmd_aggregate(
-    result: &Result<crate::clients::protocol::CompletedRun, ClientError>,
-    corr_id: &crate::events::CorrId,
-    backend: CommandUsageBackend<'_>,
-) {
-    let (usage, cost_usd) = match result {
-        Ok(completed) => (completed.token_usage.as_ref(), completed.cost_usd),
-        Err(_) => (None, None),
-    };
-    let stage_run_id = corr_id.stage_run_id().unwrap_or("unknown");
-    let aggregate = crate::events::ModelCallUsage::stage_aggregate(
-        stage_run_id,
-        backend.provider,
-        backend.model,
-        backend.agent_name,
-        result.is_ok(),
-        usage.unwrap_or(&UsageStats::default()),
-        cost_usd,
-    );
-    if let Some(usage) = aggregate {
-        emit_corr_event(corr_id, EventKind::ReportedAggregate { usage });
     }
 }
 
@@ -185,20 +156,15 @@ pub(crate) async fn run_agent_with_client(
         client,
         preparation,
     } = client;
-    // Resolve the actual backend before preparing a session. Lookup failures
-    // are real stage failures; don't silently publish a command-disabled
-    // session and then retry backend selection inside Client::run.
+    // Resolve the backend before registering input so lookup failures remain stage failures.
     let backend = client
         .get_or_build_backend()
         .map_err(|error| stage_failed(&agent.name, error))?;
-    let accepts_commands = backend.accepts_commands();
     // Input and output share the actual invocation identity.
-    let mut interactive =
-        gremlin.next_pipeline_interactive_session(&invocation.stage_run_id, accepts_commands);
+    let mut interactive = gremlin.next_pipeline_interactive_session(&invocation.stage_run_id);
     interactive.bind_input(
         &gremlin.execution_inputs,
         invocation.input_identity(),
-        accepts_commands,
         gremlin.cancel_token.as_deref(),
     );
     let corr_id = invocation.corr_id();
@@ -421,8 +387,7 @@ pub(crate) async fn run_agent_with_client(
             artifact: artifact_check,
         });
 
-    let is_native = client.provider() != "cmd";
-    let usage_history = if is_chat && is_native {
+    let usage_history = if is_chat {
         gremlin
             .usage_ledger()
             .map_err(|error| RunError::Message(format!("session_chat usage journal: {error}")))?
@@ -434,7 +399,7 @@ pub(crate) async fn run_agent_with_client(
         .ensure_accounting()
         .map_err(|error| stage_failed(&agent.name, error))?;
     let params = RunParams {
-        defer_done: is_chat || is_native,
+        defer_done: true,
         event_model: None,
         output_corr_id: corr_id.clone(),
         usage_history,
@@ -474,10 +439,6 @@ pub(crate) async fn run_agent_with_client(
         },
     };
 
-    let effective_model = params
-        .model
-        .clone()
-        .unwrap_or_else(|| client.model().to_string());
     let route = EventRoute::new(
         corr_id.clone(),
         EventContext {
@@ -496,17 +457,6 @@ pub(crate) async fn run_agent_with_client(
 
     let result = async {
         let run_result = client.run(params, interactive).await;
-        if !is_native {
-            publish_cmd_aggregate(
-                &run_result,
-                &corr_id,
-                CommandUsageBackend {
-                    provider: client.provider(),
-                    model: &effective_model,
-                    agent_name: &agent.name,
-                },
-            );
-        }
         accounting
             .flush()
             .await
@@ -616,15 +566,6 @@ pub(crate) async fn run_agent_with_client(
             return Err(RunError::Cancelled);
         }
 
-        // Backends normally report failure as ClientError (including Bail).
-        // A completed nonzero result is still failure, not permission to publish;
-        // return a stage error so the enclosing sequence retains its retry policy.
-        if completed.exit_code != 0 {
-            return Err(RunError::stage_failed(
-                &prepared.name,
-                format!("agent exited with status {}", completed.exit_code),
-            ));
-        }
         let produced_keys = commit_agent(&prepared, local_registry.as_ref())
             .await
             .map_err(|error| agent_commit_err(error, &prepared.name))?;
@@ -649,17 +590,15 @@ pub(crate) async fn run_agent_with_client(
             .await
             .map_err(|error| stage_failed(&prepared.name, error))?;
 
-        // Native completion (including attachment output) must follow durable
+        // Completion (including attachment output) must follow durable
         // accounting, artifact commit, and registry merge, not just the model loop.
-        if (is_chat || is_native) && completed.exit_code == 0 {
-            emit_corr_event(
-                &corr_id,
-                EventKind::Done {
-                    text: completed.text_result.unwrap_or_default(),
-                    summary: completed.summary.unwrap_or_default(),
-                },
-            );
-        }
+        emit_corr_event(
+            &corr_id,
+            EventKind::Done {
+                text: completed.text_result.unwrap_or_default(),
+                summary: completed.summary.unwrap_or_default(),
+            },
+        );
 
         Ok(())
     }
@@ -709,7 +648,7 @@ mod tests {
     use crate::clients::agent::scripted::Scripted;
     use crate::clients::agent::task::TaskModel;
     use crate::clients::backend::Backend;
-    use crate::clients::client::{install_test_backend, Client};
+    use crate::clients::client::install_test_backend;
     use crate::clients::protocol::CompletedRun;
     use crate::clients::InteractiveSession;
     use crate::definition::{GremlinDefinition, ResolvedModelSelection, StaticDefinition};
@@ -721,115 +660,6 @@ mod tests {
     use fixtures::*;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
-
-    #[tokio::test]
-    async fn cmd_usage_missing_execution_fails_at_barrier_without_panicking() {
-        use crate::clients::protocol::UsageStats;
-
-        let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
-        let collector = gremlin.ensure_accounting().unwrap();
-        publish_cmd_aggregate(
-            &Ok(crate::clients::protocol::CompletedRun {
-                exit_code: 0,
-                text_result: None,
-                finish_reason: None,
-                summary: None,
-                cost_usd: None,
-                token_usage: Some(UsageStats {
-                    prompt_tokens: Some(17),
-                    ..Default::default()
-                }),
-                conversation: None,
-                evidence: String::new(),
-            }),
-            &CorrId::new()
-                .with_run(gremlin.id.as_str())
-                .with_stage("command"),
-            CommandUsageBackend {
-                provider: "cmd",
-                model: "test",
-                agent_name: "command",
-            },
-        );
-        assert!(collector
-            .flush()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("x:"));
-        assert!(!gremlin
-            .state
-            .state_dir()
-            .join(crate::executor::state::contracts::RUN_LOG_BLOB)
-            .exists());
-    }
-
-    #[tokio::test]
-    async fn cmd_usage_commit_observes_persisted_totals() {
-        use crate::clients::protocol::UsageStats;
-        use crate::events::{init_bus, SubscriberRegistration};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        {
-            let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
-            let path = gremlin.state.state_dir();
-            let invocation = StageInvocation::enter(gremlin.id.as_str(), "outer.command", "agent");
-            let collector = gremlin.ensure_accounting().unwrap();
-            let expected_corr = crate::events::CorrId::new().with_run(gremlin.id.as_str());
-            let commits = Arc::new(AtomicUsize::new(0));
-            let observed = commits.clone();
-            let (_subscriber, _receiver) = init_bus()
-                .subscribe_filtered(
-                    SubscriberRegistration::lossless(expected_corr.clone()),
-                    move |event| {
-                        if event.corr_id() == &expected_corr
-                            && matches!(event.kind(), EventKind::UsageCommitted { .. })
-                        {
-                            let totals: serde_json::Value = serde_json::from_slice(
-                                &std::fs::read(path.join("state.json")).unwrap(),
-                            )
-                            .unwrap();
-                            assert_eq!(totals["token_usage"]["prompt_tokens"], 17);
-                            assert_eq!(totals["token_usage"]["turns"], 2);
-                            assert!(path.join("usage_checkpoint.json").exists());
-                            let journal = crate::executor::accounting_test_support::records(&path);
-                            assert_eq!(journal.len(), 1);
-                            assert_eq!(
-                                journal[0].kind,
-                                crate::executor::accounting::UsageRecordKind::ReportedAggregate
-                            );
-                            observed.fetch_add(1, Ordering::SeqCst);
-                        }
-                        true
-                    },
-                )
-                .unwrap();
-            publish_cmd_aggregate(
-                &Ok(crate::clients::protocol::CompletedRun {
-                    exit_code: 0,
-                    text_result: None,
-                    finish_reason: None,
-                    summary: None,
-                    cost_usd: None,
-                    token_usage: Some(UsageStats {
-                        prompt_tokens: Some(17),
-                        turns: 2,
-                        ..Default::default()
-                    }),
-                    conversation: None,
-                    evidence: String::new(),
-                }),
-                &invocation.corr_id(),
-                CommandUsageBackend {
-                    provider: "cmd",
-                    model: "test",
-                    agent_name: "command",
-                },
-            );
-            collector.flush().await.unwrap();
-            assert_eq!(commits.load(Ordering::SeqCst), 1);
-        }
-    }
 
     #[tokio::test]
     async fn chat_request_context_tracks_committed_history() {
@@ -882,7 +712,7 @@ mod tests {
         _sandbox: Sandbox,
     }
 
-    fn usage_backend(mode: UsageMode, outcome: CmdOutcome) -> Arc<UsageBackend> {
+    fn usage_backend(mode: UsageMode, outcome: Outcome) -> Arc<UsageBackend> {
         Arc::new(UsageBackend::new(mode, outcome))
     }
 
@@ -1004,7 +834,9 @@ mod tests {
 
     fn select_model(gremlin: &mut Gremlin, spec: &str) {
         gremlin.model_override = Some(spec.into());
-        gremlin.client = Client::parse(spec).unwrap();
+        gremlin
+            .definition
+            .with_model(&ModelURI::parse(spec).unwrap());
     }
 
     fn assert_json_eq(actual: impl serde::Serialize, expected: impl serde::Serialize) {
@@ -1044,24 +876,6 @@ mod tests {
 
     const CAPTURED: &str = "deliberate run_agent dispatch capture";
 
-    fn assert_failed_cmd_ledger(gremlin: &Gremlin) {
-        let records = crate::executor::accounting_test_support::records(&gremlin.state.state_dir());
-        assert_eq!(records.len(), 1);
-        let record = &records[0];
-        assert_eq!(
-            record.kind,
-            crate::executor::accounting::UsageRecordKind::ReportedAggregate
-        );
-        assert!(!record.usage.reported);
-        assert!(!record.usage.completed);
-        assert_eq!(
-            serde_json::to_value(&record.usage.usage).unwrap(),
-            json!({"turns": 0})
-        );
-        assert_eq!(recorded_rows(gremlin).len(), 1);
-        assert_eq!(recorded_rows(gremlin)[0]["turns"], 0);
-    }
-
     #[tokio::test]
     async fn debug_agent_stages_persist_usage_without_dump_files() {
         struct RestoreLogLevel(Option<std::ffi::OsString>);
@@ -1075,8 +889,8 @@ mod tests {
         }
 
         for (mode, outcome, expected_tokens) in [
-            (UsageMode::Native(None), CmdOutcome::Success, 180),
-            (UsageMode::Reported, CmdOutcome::Failure, 306),
+            (UsageMode::Native(None), Outcome::Success, 180),
+            (UsageMode::Reported, Outcome::Failure, 306),
         ] {
             // Sandbox owns the environment lock until after the restore guard drops.
             let mut fixture = RunFixture::with_state(false, json!({}));
@@ -1087,7 +901,7 @@ mod tests {
                 usage_backend(mode, outcome),
             );
             let result = fixture.run(1).await;
-            assert_eq!(result.is_ok(), matches!(outcome, CmdOutcome::Success));
+            assert_eq!(result.is_ok(), matches!(outcome, Outcome::Success));
             fixture.reopen();
             assert_prompt_tokens(
                 "debug stage durable usage",
@@ -1099,90 +913,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn command_aggregate_preserves_invocation_identity_with_different_usage_path() {
-        use crate::executor::accounting_test_support::{records, usage_rows};
-
-        for outcome in [CmdOutcome::Success, CmdOutcome::Failure] {
-            let mut fixture = RunFixture::with_state(false, json!({}));
-            fixture.backend(
-                "cmd/aggregate-invocation-identity",
-                usage_backend(UsageMode::Command(true), outcome),
-            );
-            let (node, _) = fixture.stage(1, CHAT_A).await;
-            let invocation =
-                StageInvocation::enter(fixture.gremlin.id.as_str(), "outer.inner.command", "agent");
-            let expected = invocation.corr_id();
-            let result = fixture.execute(&node, &invocation).await;
-            assert_eq!(result.is_ok(), matches!(outcome, CmdOutcome::Success));
-            let events = fixture.rx.drain();
-            let aggregates: Vec<_> = events
-                .iter()
-                .filter(|event| matches!(event.kind(), EventKind::ReportedAggregate { .. }))
-                .collect();
-            assert_eq!(aggregates.len(), 1);
-            assert_eq!(aggregates[0].corr_id(), &expected);
-
-            let path = fixture.gremlin.state.state_dir();
-            let journal = records(&path);
-            assert_eq!(journal.len(), 1);
-            assert_eq!(journal[0].corr_id, expected);
-            let rows = usage_rows(&path);
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["stage_run_id"], expected.stage_run_id().unwrap());
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_cmd_preserves_request_accounting_without_snapshot_aggregate() {
-        let mut fixture = RunFixture::with_state(false, json!({}));
-        fixture.backend(
-            "cmd/failed-request-accounting",
-            usage_backend(UsageMode::Reported, CmdOutcome::Failure),
-        );
-        let (node, invocation) = fixture.stage(1, CHAT_A).await;
-        assert!(fixture.execute(&node, &invocation).await.is_err());
-        assert_prompt_tokens("failed cmd requests", &fixture.gremlin, "token_usage", 306);
-        let records =
-            crate::executor::accounting_test_support::records(&fixture.gremlin.state.state_dir());
-        assert_eq!(records.len(), 4);
-        let aggregate = records
-            .iter()
-            .find(|record| record.usage.request_kind == "stage_aggregate")
-            .unwrap();
-        assert!(!aggregate.usage.reported);
-        assert!(!aggregate.usage.completed);
-        assert_eq!(aggregate.usage.usage.turns, 0);
-        let events = fixture.rx.drain();
-        assert!(done_events(&events).is_empty());
-        assert!(events
-            .iter()
-            .any(|event| matches!(event.kind(), EventKind::ReportedAggregate { .. })));
-    }
-
-    #[tokio::test]
-    async fn token_usage_on_another_run_corr_id_is_not_counted() {
-        let mut fixture = RunFixture::with_state(true, json!({}));
-        fixture.backend(
-            "cmd/foreign-run-usage",
-            usage_backend(UsageMode::Foreign, CmdOutcome::Failure),
-        );
-        let (node, invocation) = fixture.stage(1, CHAT_A).await;
-        assert!(
-            within(15, "foreign usage", fixture.execute(&node, &invocation))
-                .await
-                .is_err()
-        );
-        assert_failed_cmd_ledger(&fixture.gremlin);
-    }
-
-    #[tokio::test]
     async fn agent_lifecycle_logs_use_model_context_without_text_prefixes() {
         let mut fixture = RunFixture::with_state(true, json!({}));
         fixture.backend(
-            "cmd/lifecycle-log-context",
-            usage_backend(UsageMode::Command(true), CmdOutcome::Success),
+            "openai/lifecycle-log-context",
+            usage_backend(UsageMode::Reported, Outcome::Success),
         );
-        let expected_model = fixture.gremlin.client.to_string();
+        let expected_model = fixture
+            .gremlin
+            .definition
+            .default_model()
+            .unwrap()
+            .to_string();
         let (node, invocation) = fixture.stage(1, CHAT_A).await;
         within(
             15,
@@ -1206,7 +948,7 @@ mod tests {
             logs,
             [
                 ("agent: preparing", Some(expected_model.as_str())),
-                ("agent: completed (turns=2)", Some(expected_model.as_str())),
+                ("agent: completed (turns=1)", Some(expected_model.as_str())),
             ]
         );
     }
@@ -1214,7 +956,8 @@ mod tests {
     #[tokio::test]
     async fn agent_lifecycle_context_uses_resolved_stage_uri_with_params() {
         for selection in ["default", "stage", "profile", "replacement"] {
-            let spec = format!("cmd/lifecycle-{selection}?temperature=0.2,reasoning_effort=high");
+            let spec =
+                format!("openai/lifecycle-{selection}?temperature=0.2,reasoning_effort=high");
             let stage = AgentBuilder::new("review-exact")
                 .prompt("hi")
                 .build()
@@ -1222,12 +965,12 @@ mod tests {
             let default_spec = if selection == "default" {
                 spec.as_str()
             } else {
-                "cmd/unselected-default"
+                "openai/unselected-default"
             };
             let mut fixture =
                 RunFixture::new(GremlinBuilder::new([stage]).model(default_spec).build());
             clear_model_selection(&mut fixture.gremlin);
-            let backend = usage_backend(UsageMode::Command(true), CmdOutcome::Success);
+            let backend = usage_backend(UsageMode::Reported, Outcome::Success);
             install_backend(&spec, backend);
             let mut node = fixture.gremlin.definition.next_stage().await.unwrap();
             match selection {
@@ -1245,11 +988,11 @@ mod tests {
                     let ExecutorStage::Agent { model, .. } = &mut node else {
                         unreachable!()
                     };
-                    *model = Some(ModelURI::parse("cmd/unselected-declared-pin").unwrap());
+                    *model = Some(ModelURI::parse("openai/unselected-declared-pin").unwrap());
                     fixture.gremlin.runtime_config.resolved_model_selection =
                         Some(ResolvedModelSelection {
                             requested: "profile/lifecycle".into(),
-                            default_model: "cmd/unselected-replacement".into(),
+                            default_model: "openai/unselected-replacement".into(),
                             stage_models_exact: [(node.name().into(), spec.clone())].into(),
                             stage_models_prefix: Default::default(),
                             task_models: None,
@@ -1328,7 +1071,7 @@ mod tests {
             }
             install_backend(
                 &expected_spec,
-                usage_backend(UsageMode::Reported, CmdOutcome::Success),
+                usage_backend(UsageMode::Reported, Outcome::Success),
             );
             let node = fixture.gremlin.definition.next_stage().await.unwrap();
             crate::executor::run::run_stage(&node, &mut fixture.gremlin)
@@ -1371,7 +1114,7 @@ mod tests {
             .unwrap();
         let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(base).build());
         clear_model_selection(&mut fixture.gremlin);
-        let backend = usage_backend(UsageMode::Capture, CmdOutcome::Success);
+        let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         install_backend(effective, backend.clone());
         let mut node = fixture.gremlin.definition.next_stage().await.unwrap();
         let resolved = fixture
@@ -1428,14 +1171,11 @@ mod tests {
 
     #[tokio::test]
     async fn announced_client_survives_selection_changes_before_dispatch() {
-        let spec = "cmd/announced-client?temperature=0.2";
+        let spec = "openai/announced-client?temperature=0.2";
         let stage = AgentBuilder::new("announced").prompt("hi").build().unwrap();
         let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build());
         clear_model_selection(&mut fixture.gremlin);
-        install_backend(
-            spec,
-            usage_backend(UsageMode::Command(true), CmdOutcome::Success),
-        );
+        install_backend(spec, usage_backend(UsageMode::Reported, Outcome::Success));
         let node = fixture.gremlin.definition.next_stage().await.unwrap();
         let client = fixture.gremlin.resolve_agent_client(&node, None).await;
         let expected = client.as_ref().unwrap().client.to_string();
@@ -1450,7 +1190,7 @@ mod tests {
         // No backend exists for this new selection. Re-resolving at dispatch
         // would fail instead of running the client announced by the boundary.
         fixture.gremlin.runtime_config.profile_stage_models_exact =
-            [(node.name().into(), "cmd/not-the-announced-client".into())].into();
+            [(node.name().into(), "openai/not-the-announced-client".into())].into();
         crate::executor::run::run_chat_stage_with_client(
             &node,
             &mut fixture.gremlin,
@@ -1519,7 +1259,7 @@ mod tests {
                 RunFixture::with_state(true, json!({"token_usage": {"prompt_tokens": 900}}));
             let backend = usage_backend(
                 UsageMode::Native(Some(fixture.gremlin.execution_inputs.clone())),
-                CmdOutcome::Success,
+                Outcome::Success,
             );
             fixture.backend("anthropic/session_chat-real-loop-usage", backend.clone());
             for (turn, tokens, native_tokens) in [(1, 180, 150), (2, 20, 170)] {
@@ -1569,7 +1309,7 @@ mod tests {
                 [(false, false), (true, false), (false, true), (true, true)]
             {
                 let mut fixture = RunFixture::with_state(is_chat, json!({}));
-                let backend = usage_backend(UsageMode::Native(None), CmdOutcome::Success);
+                let backend = usage_backend(UsageMode::Native(None), Outcome::Success);
                 fixture.backend("anthropic/native-done-barrier", backend);
                 let (mut node, invocation) = fixture.stage(1, CHAT_A).await;
                 let ExecutorStage::Agent { stage, .. } = &mut node else {
@@ -1605,7 +1345,7 @@ mod tests {
     #[tokio::test]
     async fn chat_corrupt_usage_history_fails_before_backend_request() {
         let mut fixture = RunFixture::with_state(true, json!({}));
-        let backend = usage_backend(UsageMode::Capture, CmdOutcome::Success);
+        let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         fixture.backend("anthropic/session-chat-corrupt-history", backend.clone());
         std::fs::write(
             fixture
@@ -1625,7 +1365,7 @@ mod tests {
     async fn chat_native_failure_flushes_corrected_and_task_usage_before_error() {
         within(30, "native failure accounting", async {
             let mut fixture = RunFixture::with_state(true, json!({}));
-            for (outcome, turns) in [(CmdOutcome::Failure, 1), (CmdOutcome::Success, 2)] {
+            for (outcome, turns) in [(Outcome::Failure, 1), (Outcome::Success, 2)] {
                 let backend = usage_backend(UsageMode::Reported, outcome);
                 fixture.backend("anthropic/session_chat-failed-usage", backend.clone());
                 let result = fixture.run(1).await;
@@ -1638,7 +1378,7 @@ mod tests {
                     "token_usage",
                     306 * turns,
                 );
-                if matches!(outcome, CmdOutcome::Failure) {
+                if matches!(outcome, Outcome::Failure) {
                     let error = result.unwrap_err();
                     assert_contains(error, CAPTURED);
                     assert_eq!(native_prompt_tokens(gremlin), Some(6));
@@ -1660,7 +1400,7 @@ mod tests {
             .prompt(CHAT_A)
             .build()
             .unwrap()])
-        .model("cmd/run-agent-old-default")
+        .model("openai/run-agent-old-default")
         .build()
     }
 
@@ -1673,63 +1413,6 @@ mod tests {
         StaticDefinition::stub().convert_stage(builder.build().unwrap())
     }
 
-    #[tokio::test]
-    async fn session_chat_balance_cases() {
-        within(30, "session_chat_balance_cases", async {
-            let name = "ledger native command native";
-            {
-                let mut fixture = RunFixture::with_state(true, json!({}));
-                let totals = [6, 17, 23];
-                let baselines = [0, 17];
-                let spec = "anthropic/session-chat-balance";
-                let cmd = "cmd/session-chat-balance";
-                let backend = usage_backend(UsageMode::Reported, CmdOutcome::Success);
-                install_backend(spec, backend.clone());
-                let command = usage_backend(UsageMode::Command(true), CmdOutcome::Success);
-                install_test_backend(cmd, command.clone());
-                for (index, model) in [spec, cmd, spec].into_iter().enumerate() {
-                    let turn = index + 1;
-                    select_model(&mut fixture.gremlin, model);
-                    fixture.run(turn).await.unwrap();
-                    if turn == 2 {
-                        persist_chat_conversation_turn(
-                            fixture.gremlin.state.store_ref(),
-                            turn,
-                            &[Message::user(CHAT_A)],
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(totals[index]));
-                    assert_no_chat_balances(&fixture.gremlin);
-                    fixture.reopen();
-                    assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(totals[index]));
-                }
-                let gremlin = &fixture.gremlin;
-                // Command backends intentionally receive no native chat history;
-                // a zero baseline does not mean persisted records are missing.
-                assert_eq!(*command.baselines.lock().unwrap(), [0]);
-                assert_eq!(
-                    usage_events(&fixture.rx.drain()).terminal,
-                    totals.len(),
-                    "{name}: Done count"
-                );
-                assert_eq!(
-                    *backend.baselines.lock().unwrap(),
-                    baselines,
-                    "{name}: baselines"
-                );
-                assert_no_chat_balances(gremlin);
-                assert_eq!(
-                    native_prompt_tokens(gremlin),
-                    Some(totals[2]),
-                    "{name}: native balance"
-                );
-            }
-        })
-        .await;
-    }
-
     macro_rules! named_cases {
         ($helper:ident; $($name:ident: $($arg:expr),+;)*) => {$(
             #[tokio::test]
@@ -1739,112 +1422,11 @@ mod tests {
         )*};
     }
 
-    named_cases! { assert_cmd_usage_outcome;
-        cmd_completed_usage_records_one_stage_row_and_one_run_increment: CmdOutcome::Success, true;
-        cmd_failure_ignores_live_usage_snapshots: CmdOutcome::Failure, true;
-        cmd_failure_without_usage_preserves_balances_and_has_zero_row: CmdOutcome::Failure, false;
-        cmd_cancellation_ignores_live_usage_snapshots: CmdOutcome::Cancelled, true;
-        cmd_cancellation_without_usage_preserves_balances_and_has_zero_row: CmdOutcome::Cancelled, false;
-    }
-
-    async fn assert_cmd_usage_outcome(name: &str, outcome: CmdOutcome, snapshots: bool) {
-        use CmdOutcome::*;
-        let spec = format!("cmd/usage-{name}");
-        let succeeds = matches!(outcome, Success);
-        let mut fixture = RunFixture::with_state(true, json!({}));
-        fixture.backend(&spec, usage_backend(UsageMode::Command(snapshots), outcome));
-        let (node, invocation) = fixture.stage(1, CHAT_A).await;
-        let result = within(15, name, fixture.execute(&node, &invocation)).await;
-        let gremlin = &fixture.gremlin;
-        match outcome {
-            Success => result.unwrap_or_else(|error| panic!("{name}: {error}")),
-            Cancelled => assert!(
-                matches!(result, Err(RunError::Cancelled)),
-                "{name}: {result:?}"
-            ),
-            Failure => assert_contains(
-                result.expect_err(name),
-                "command failed after partial usage",
-            ),
-        }
-        assert_no_chat_balances(gremlin);
-        if succeeds && snapshots {
-            assert_eq!(
-                recorded_rows(gremlin),
-                [json!({
-                    "stage": "chat-0001", "run_id": gremlin.id.as_str(),
-                    "stage_run_id": invocation.stage_run_id,
-                    "turns": 2, "prompt_tokens": 11,
-                    "completion_tokens": 7, "cached_input_tokens": 0, "reasoning_tokens": 3
-                })],
-                "{name}: stage usage row"
-            );
-        } else if !succeeds {
-            assert_failed_cmd_ledger(gremlin);
-        }
-        let events = fixture.rx.drain();
-        let done = done_events(&events);
-        let expected = (
-            invocation.corr_id(),
-            json!({"type": "done", "text": "cmd usage reply", "summary": ""}),
-        );
-        assert_eq!(
-            done,
-            vec![expected; usize::from(succeeds)],
-            "{name}: Done events"
-        );
-        if !succeeds {
-            let live = events
-                .iter()
-                .filter(|e| matches!(e.kind(), EventKind::TokenUsage { .. }))
-                .count();
-            let expected_live = usize::from(snapshots) * 2;
-            assert_eq!(live, expected_live, "{name}: live usage events");
-        }
-    }
-
-    named_cases! { assert_cmd_done_events;
-        cmd_chat_success_emits_one_done_with_output_and_invocation: true, true;
-        cmd_chat_failure_emits_no_done: true, false;
-        cmd_pipeline_success_emits_no_done: false, true;
-    }
-
-    async fn assert_cmd_done_events(_name: &str, chat: bool, succeeds: bool) {
-        let mut fixture = RunFixture::with_state(chat, json!({}));
-        clear_model_selection(&mut fixture.gremlin);
-        let spec = if succeeds {
-            "cmd/sh -c 'cat >/dev/null; printf actual\\ command\\ reply'"
-        } else {
-            "cmd/sh -c 'cat >/dev/null; printf failed-command-output; exit 7'"
-        };
-        select_model(&mut fixture.gremlin, spec);
-        let backend = fixture.gremlin.client.get_or_build_backend().unwrap();
-        assert_eq!(backend.name(), "cmd");
-        let (node, invocation) = fixture.stage(1, CHAT_A).await;
-        let run = fixture.execute(&node, &invocation);
-        let result = within(15, "command stage timed out", run).await;
-        if succeeds {
-            result.unwrap();
-        } else {
-            assert_contains(result.unwrap_err(), "exited 7");
-        }
-        let gremlin = &fixture.gremlin;
-        assert_no_chat_balances(gremlin);
-        if !succeeds {
-            assert_eq!(balance(gremlin, "token_usage"), json!({"turns": 0}));
-            assert_failed_cmd_ledger(gremlin);
-        }
-        let done = done_events(&fixture.rx.drain());
-        let payload = json!({"type": "done", "text": "actual command reply", "summary": ""});
-        let expected = (invocation.corr_id(), payload);
-        assert_eq!(done, vec![expected; usize::from(chat && succeeds)]);
-    }
-
     async fn assert_cancelled_chat_recovery(_name: &str, retry: bool) {
         let mut fixture = RunFixture::with_state(true, json!({}));
         clear_model_selection(&mut fixture.gremlin);
         let backend = Arc::new(ChatCancellationBackend::default());
-        fixture.backend("cmd/chat-cancel", backend.clone());
+        fixture.backend(&format!("openai/chat-cancel-{_name}"), backend.clone());
         fixture.run(1).await.unwrap();
         let gremlin = &mut fixture.gremlin;
         let a_json = conversation(gremlin, 1).await;
@@ -1895,7 +1477,7 @@ mod tests {
             .unwrap();
         let mut fixture = RunFixture::new(
             GremlinBuilder::new([stage])
-                .model("cmd/run-agent-old-default")
+                .model("openai/run-agent-old-default")
                 .build(),
         );
         let gremlin = &mut fixture.gremlin;
@@ -1903,15 +1485,16 @@ mod tests {
         gremlin.runtime_config.resolved_model_selection =
             replacement.map(|_| ResolvedModelSelection {
                 requested: "profile/replacement".into(),
-                default_model: "cmd/run-agent-new-default".into(),
-                stage_models_exact: [("review-exact".into(), "cmd/run-agent-new-exact".into())]
+                default_model: "openai/run-agent-new-default".into(),
+                stage_models_exact: [("review-exact".into(), "openai/run-agent-new-exact".into())]
                     .into(),
-                stage_models_prefix: [("review-".into(), "cmd/run-agent-new-prefix".into())].into(),
+                stage_models_prefix: [("review-".into(), "openai/run-agent-new-prefix".into())]
+                    .into(),
                 task_models: None,
             });
-        let backend = usage_backend(UsageMode::Capture, CmdOutcome::Success);
-        let spec = format!("cmd/{}", replacement.unwrap_or("old-prepared-model"));
-        install_test_backend(&spec, backend.clone());
+        let backend = usage_backend(UsageMode::Capture, Outcome::Success);
+        let spec = format!("openai/{}", replacement.unwrap_or("old-prepared-model"));
+        install_backend(&spec, backend.clone());
         let node = gremlin.definition.next_stage().await.unwrap();
         let invocation = StageInvocation::enter(
             gremlin.id.as_str(),
@@ -1926,7 +1509,7 @@ mod tests {
         if replacement.is_some() {
             let selector = params.task_models.expect("replacement installs a selector");
             let parent = task_model(Scripted::new([]).erase("replacement-parent"));
-            // A cmd fallback's error exposes the selected full spec.
+            // The installed backend cannot build task models; its error exposes the fallback spec.
             let selected = selector.model_for(TaskKind::Implement, &parent).await;
             let error = selected.unwrap_err();
             assert!(error.contains(&spec), "case {name}: {error}");

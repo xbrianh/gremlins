@@ -18,7 +18,6 @@ pub fn persist_run(id: &str, status: &str, date: &str, usage: RunUsage) {
             "cache_creation_input_tokens": usage.cache_creation_input_tokens,
             "turns": usage.turns,
         },
-        "total_cost_usd": usage.cost_usd.or(Some(0.125)),
         "metadata": {"cli": {"launch_cmd": "gremlins launch a-very-long-definition.json --model test"}}
     });
     std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();

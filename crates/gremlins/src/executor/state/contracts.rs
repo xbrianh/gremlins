@@ -397,7 +397,6 @@ pub trait StateStore: Send + Sync + Debug {
         checkpoint: Option<Vec<u8>>,
         jsonl: Vec<u8>,
         token_usage: Value,
-        cost: Option<f64>,
         revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError>;
 

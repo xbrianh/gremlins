@@ -68,7 +68,7 @@ pub(crate) async fn score_comprehensibility(
     }
 
     // `model_spec` is already fully resolved by `resolve_comprehensibility_model`.
-    // Diagnostics are best-effort — model construction may fail for cmd/… backends.
+    // Diagnostics are best-effort — model construction may fail.
     if verbose {
         use gremlins::clients::client::Client;
         if let Ok(client) = Client::parse(model_spec) {

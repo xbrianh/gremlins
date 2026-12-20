@@ -14,7 +14,7 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         let id = registry.reserve_chat_id().await.unwrap();
         let gremlin = create_chat_gremlin(
             &id,
-            &ModelURI::parse("cmd/echo").unwrap(),
+            &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
             dir.path(),
             &HashMap::new(),
@@ -146,9 +146,6 @@ async fn nested_stage_input_requires_exact_path() {
         fn model(&self) -> &str {
             "nested-input-test"
         }
-        fn accepts_commands(&self) -> bool {
-            true
-        }
     }
 
     let model = format!(
@@ -244,7 +241,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     let id = registry.reserve_chat_id().await.unwrap();
     let live = create_chat_gremlin(
         &id,
-        &ModelURI::parse("cmd/echo").unwrap(),
+        &ModelURI::parse("openai/echo").unwrap(),
         "helpful",
         dir.path(),
         &HashMap::new(),
@@ -253,7 +250,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     .unwrap();
     live.state.patch(
         &[],
-        serde_json::json!({"model": "cmd/live"})
+        serde_json::json!({"model": "openai/live"})
             .as_object()
             .unwrap(),
     );
@@ -263,7 +260,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     let parked_id = registry.reserve_chat_id().await.unwrap();
     let parked = create_chat_gremlin(
         &parked_id,
-        &ModelURI::parse("cmd/echo").unwrap(),
+        &ModelURI::parse("openai/echo").unwrap(),
         "helpful",
         dir.path(),
         &HashMap::new(),
@@ -272,21 +269,21 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     .unwrap();
     parked.state.patch(
         &[],
-        serde_json::json!({"model": "cmd/parked"})
+        serde_json::json!({"model": "openai/parked"})
             .as_object()
             .unwrap(),
     );
     state.chat_gremlins.insert(id.clone(), parked);
     assert_eq!(
         state.session_chat_model(&registry).await.as_deref(),
-        Some("cmd/parked")
+        Some("openai/parked")
     );
     state.chat_gremlins[&id]
         .state
         .patch(&[], serde_json::json!({"model": ""}).as_object().unwrap());
     assert_eq!(
         state.session_chat_model(&registry).await.as_deref(),
-        Some("cmd/live")
+        Some("openai/live")
     );
     state.chat_gremlins.clear();
     let (_, done) = watch::channel(false);
@@ -299,7 +296,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     });
     assert_eq!(
         state.session_chat_model(&registry).await.as_deref(),
-        Some("cmd/live")
+        Some("openai/live")
     );
     live.state
         .patch(&[], serde_json::json!({"model": ""}).as_object().unwrap());
@@ -324,7 +321,7 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
     assert!(session.reserve_chat_run_id(&id).await);
     let gremlin = create_chat_gremlin(
         &id,
-        &ModelURI::parse("cmd/echo").unwrap(),
+        &ModelURI::parse("openai/echo").unwrap(),
         "helpful",
         dir.path(),
         &HashMap::new(),

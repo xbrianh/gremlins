@@ -156,8 +156,8 @@ impl GremlinDefinition for ChatDefinition {
         &self.name
     }
 
-    fn default_model(&self) -> &ModelURI {
-        &self.default_model
+    fn default_model(&self) -> Option<&ModelURI> {
+        Some(&self.default_model)
     }
 
     fn bootstrap(&self) -> &Bootstrap {
@@ -463,7 +463,10 @@ mod tests {
         // The clone should still have the pending prompt — verify by
         // checking that next_stage() produces a stage rather than Done.
         assert_eq!(cloned.name(), "chat");
-        assert_eq!(cloned.default_model().to_string(), "model://openai/gpt-4");
+        assert_eq!(
+            cloned.default_model().unwrap().to_string(),
+            "model://openai/gpt-4"
+        );
         // is_at_start checks turn counter (0-based), which is still 0
         // because set_pending doesn't increment it.
         assert!(cloned.is_at_start());
@@ -486,7 +489,10 @@ mod tests {
             "sys".into(),
         );
         def.with_model(&model("anthropic/claude"));
-        assert_eq!(def.default_model().to_string(), "model://anthropic/claude");
+        assert_eq!(
+            def.default_model().unwrap().to_string(),
+            "model://anthropic/claude"
+        );
     }
 
     #[test]

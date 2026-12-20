@@ -140,14 +140,12 @@ pub struct CompactionResult {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CompletedRun {
-    pub exit_code: i32,
     pub text_result: Option<String>,
     #[serde(skip)]
     pub finish_reason: Option<rig_core::completion::FinishReason>,
     /// The `Done` tool's `summary` argument, preserved distinctly from
     /// `text_result` so the chat TUI can append it at turn end.
     pub summary: Option<String>,
-    pub cost_usd: Option<f64>,
     pub token_usage: Option<UsageStats>,
     /// The agent loop's final conversation, when the backend captures it.
     /// Used by the chat gremlin to persist full model context between stages
@@ -161,7 +159,6 @@ pub struct CompletedRun {
 
 impl CompletedRun {
     /// The agent loop's final durable message transcript.
-    /// `None` for non-agent backends (e.g. `cmd`, `exec`).
     pub fn messages(&self) -> Option<Vec<Message>> {
         self.conversation.as_ref().map(|conv| conv.messages())
     }
@@ -172,11 +169,9 @@ impl CompletedRun {
 impl Clone for CompletedRun {
     fn clone(&self) -> Self {
         Self {
-            exit_code: self.exit_code,
             text_result: self.text_result.clone(),
             finish_reason: self.finish_reason.clone(),
             summary: self.summary.clone(),
-            cost_usd: self.cost_usd,
             token_usage: self.token_usage.clone(),
             conversation: self.conversation.clone(),
             evidence: self.evidence.clone(),

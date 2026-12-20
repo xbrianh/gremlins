@@ -134,13 +134,12 @@ fn active_invocations_filter_terminal_and_orphan_status() {
 }
 
 #[test]
-fn usage_reads_all_six_counts_and_cost_for_persisted_and_live_status() {
+fn usage_reads_all_six_counts_for_persisted_and_live_status() {
     let tree = json!({
         "token_usage": {
             "prompt_tokens": 101, "completion_tokens": 52, "reasoning_tokens": 23,
             "cached_input_tokens": 74, "cache_creation_input_tokens": 35, "turns": 6
         },
-        "total_cost_usd": 1.25
     });
     let tree = tree.as_object().unwrap();
     let expected = RunUsage {
@@ -151,7 +150,6 @@ fn usage_reads_all_six_counts_and_cost_for_persisted_and_live_status() {
         cached_input_tokens: Some(74),
         cache_creation_input_tokens: Some(35),
         turns: Some(6),
-        cost_usd: Some(1.25),
     };
     for view in [
         GremlinStatus::from_tree("usage", tree, PathBuf::new()),
@@ -186,7 +184,7 @@ fn usage_rejects_invalid_counts() {
             "cached_input_tokens": null, "cache_creation_input_tokens": true, "turns": {}
         }),
     ] {
-        let tree = json!({"token_usage": raw, "total_cost_usd": "1.25"});
+        let tree = json!({"token_usage": raw});
         let view = GremlinStatus::from_tree("usage", tree.as_object().unwrap(), PathBuf::new());
         assert_eq!(view.usage, RunUsage::default());
     }
@@ -198,24 +196,11 @@ fn usage_rejects_invalid_counts() {
 }
 
 #[test]
-fn usage_cost_is_independent_of_token_counts() {
-    let tree = json!({"total_cost_usd": 0.0});
-    let view = GremlinStatus::from_tree("usage", tree.as_object().unwrap(), PathBuf::new());
-    assert_eq!(
-        view.usage,
-        RunUsage {
-            cost_usd: Some(0.0),
-            ..RunUsage::default()
-        }
-    );
-}
-
-#[test]
 fn status_view_is_typed_and_preserves_output_keys() {
     let _sandbox = Sandbox::new();
     let store = create(
         "gr-status",
-        json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}, "total_cost_usd": 1.25}),
+        json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}}),
     );
     std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
     let gremlin = Gremlin::from("gr-status").unwrap();
@@ -228,7 +213,6 @@ fn status_view_is_typed_and_preserves_output_keys() {
     assert_eq!(view.exit_code(), Some(7));
     assert_eq!(view.pid(), Some(123));
     assert_eq!(view.ended_at(), Some("end"));
-    assert_eq!(view.total_cost_usd, Some(1.25));
     assert_eq!(view.artifact_dir(), store.root_dir().join("artifacts"));
     assert_eq!(view.log_file(), store.root_dir().join("log"));
     assert_eq!(
@@ -236,7 +220,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
         view.log_file().to_string_lossy().as_ref()
     );
     let common = view.common_json();
-    assert_eq!(common.len(), 17);
+    assert_eq!(common.len(), 16);
     for output in [view.common_json(), view.info_json()] {
         assert_eq!(output["pid"], 123);
         assert_eq!(output["exit_code"], 7);
@@ -251,7 +235,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
             .as_ref()
     );
     assert!(!common.contains_key("bail_info"));
-    assert_eq!(view.info_json().len(), 19);
+    assert_eq!(view.info_json().len(), 18);
     assert_eq!(view.info_json()["bail_info"], Value::Null);
     assert!(gremlin.definition.is_stub());
     store.patch(
@@ -377,7 +361,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
     let _sandbox = Sandbox::new();
     let store = create("gr-snapshot", json!({}));
     let saved = json!({
-        "name": "saved", "default_model": "cmd/true",
+        "name": "saved", "default_model": "openai/true",
         "stages": [
             {"name": "inspect", "type": "sequence", "body": [
                 {"name": "plan", "type": "exec", "options": {"cmds": ["true"]}},

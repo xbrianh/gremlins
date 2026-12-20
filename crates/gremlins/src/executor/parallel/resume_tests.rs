@@ -216,14 +216,14 @@ async fn regression(nested: bool) {
     resumed.definition_path = Some(resumed.state.state_dir().join("definition.json"));
     let selection = crate::definition::ResolvedModelSelection {
         requested: "replacement".into(),
-        default_model: "cmd/true".into(),
+        default_model: "openai/true".into(),
         stage_models_exact: [(
             "outer/rounds/fanout/slow/inner/leaf".into(),
-            "cmd/false".into(),
+            "openai/parallel-resume-rejected".into(),
         )]
         .into(),
         stage_models_prefix: Default::default(),
-        task_models: Some([("Scout".into(), "cmd/false".into())].into()),
+        task_models: Some([("Scout".into(), "openai/parallel-resume-rejected".into())].into()),
     };
     let completed_id = format!("{id}.fanout.2.done");
     let revision = |id: &str| {
@@ -389,7 +389,7 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
         .unwrap();
     let group = ParallelBuilder::new("group").stage(branch).build().unwrap();
     let definition = GremlinBuilder::new([group])
-        .model("cmd/false")
+        .model("openai/parallel-resume-rejected")
         .at(seed.state.state_dir(), None, root.to_owned())
         .definition;
     let id = format!("{}.program", seed.id);
@@ -422,11 +422,28 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
         .read_field("cursor")
         .is_some());
 
+    for (spec, succeeds) in [
+        ("openai/parallel-resume-selected", true),
+        ("openai/parallel-resume-rejected", false),
+    ] {
+        let model = crate::model_uri::ModelURI::parse(spec).unwrap();
+        crate::clients::client::install_test_backend(
+            &model.to_string(),
+            std::sync::Arc::new(crate::test_support::ClosureBackend::new(spec, move |_| {
+                if !succeeds {
+                    return Err(crate::clients::error::ClientError::Runtime {
+                        message: "rejected resume model".into(),
+                    });
+                }
+                Ok(serde_json::from_value(serde_json::json!({})).unwrap())
+            })),
+        );
+    }
     let settings_path = root.join("config/settings.yaml");
     std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     std::fs::write(
         &settings_path,
-        "default-model-by-stage:\n  review: cmd/true\n",
+        "default-model-by-stage:\n  review: openai/parallel-resume-selected\n",
     )
     .unwrap();
     let resume_settings = config::init_global().unwrap();
@@ -439,7 +456,7 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     // A different handler replaces the daemon's settings before child restore.
     std::fs::write(
         &settings_path,
-        "default-model-by-stage:\n  review: cmd/false\n",
+        "default-model-by-stage:\n  review: openai/parallel-resume-rejected\n",
     )
     .unwrap();
     config::init_global().unwrap();

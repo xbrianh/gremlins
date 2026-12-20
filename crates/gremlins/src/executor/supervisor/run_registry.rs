@@ -1067,7 +1067,7 @@ mod lifecycle_event_tests {
         let _sandbox = crate::test_support::Sandbox::new();
         for result in [0, 7, -1] {
             let root = tempfile::tempdir().unwrap();
-            let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+            let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
             let gremlin = super::super::chat::create_chat_gremlin(
                 &format!("lifecycle-events-{result}"),
                 &model,
@@ -1136,7 +1136,7 @@ mod accounting_barrier_tests {
     async fn stop_waits_for_external_chat_producer_without_holding_registry_lock() {
         let _sandbox = crate::test_support::Sandbox::new();
         let root = tempfile::tempdir().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::chat::create_chat_gremlin(
             "accounting-chat-barrier",
             &model,
@@ -1189,7 +1189,7 @@ mod accounting_barrier_tests {
         let sandbox = crate::test_support::Sandbox::new();
         let gremlin = super::super::chat::create_chat_gremlin(
             "marker-blocking-branch",
-            &crate::model_uri::ModelURI::parse("cmd/true").unwrap(),
+            &crate::model_uri::ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
             &Default::default(),
@@ -1281,7 +1281,7 @@ mod accounting_barrier_tests {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::chat::create_chat_gremlin(
             "accounting-stop-barrier",
             &model,

@@ -77,7 +77,6 @@ fn history() -> ModelCallUsage {
         agent_id: String::new(),
         reported: true,
         completed: true,
-        cost_usd: None,
         raw: serde_json::Value::Null,
         usage: UsageStats {
             prompt_tokens: Some(100),
@@ -104,8 +103,8 @@ async fn interrupted_correction_folds_local_records_before_stage_end_without_col
         stage_run_id: "execution".into(),
     };
     let cancel = CancelToken::new();
-    let mut session = factory.next_session_for_stage(&id.stage_run_id, true, Some(&cancel));
-    session.bind_input(&registry, id.clone(), true, Some(&cancel));
+    let mut session = factory.next_session_for_stage(&id.stage_run_id, Some(&cancel));
+    session.bind_input(&registry, id.clone(), Some(&cancel));
     let sender = handle.input_sender(&id).unwrap();
     let interrupted = Arc::new(Notify::new());
     let transport = Scripted::steps([

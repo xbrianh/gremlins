@@ -86,7 +86,6 @@ async fn run(backend: &dyn Backend, cwd: &Path) {
     .await
     .expect("timed out waiting for Responses run")
     .unwrap();
-    assert_eq!(completed.exit_code, 0);
     assert_eq!(completed.text_result.as_deref(), Some("Hello from ChatGPT"));
 }
 
@@ -627,7 +626,7 @@ async fn standalone_reloaded_dsl_agent_checks_checkout_files() {
 fn implement_project() -> crate::test_support::GitSandbox {
     // GitSandbox only writes this seed; the callers below are the loaded definitions.
     let fx = crate::test_support::GitSandbox::with_definition(
-        r#"{"default_model":"cmd/true","stages":[]}"#,
+        r#"{"default_model":"openai/true","stages":[]}"#,
     );
     assert!(!fx.is_skipped(), "git sandbox setup must succeed");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.gremlins");
@@ -703,7 +702,7 @@ fn callers_resolve_baseline_producer_and_consumer_to_one_key() {
         let path = overlay.join(format!("{name}.gremlin.md"));
         fs::copy(source.join(format!("{name}.gremlin.md")), &path).unwrap();
         let def =
-            crate::definition::StaticDefinition::from_source_file(&path, Some("cmd/true"), &crate::config::Config::default())
+            crate::definition::StaticDefinition::from_source_file(&path, Some("openai/true"), &crate::config::Config::default())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
         let json = def.to_expanded_json();
         let (mut captures, mut implements) = (Vec::new(), Vec::new());

@@ -31,14 +31,12 @@ fn emit_usage(params: &RunParams, usage: UsageStats) {
 
 fn completed(text: &str, usage: Option<UsageStats>) -> CompletedRun {
     serde_json::from_value(json!({
-        "exit_code": 0, "text_result": text, "token_usage": usage
+        "text_result": text, "token_usage": usage
     }))
     .unwrap()
 }
 
 pub(super) enum UsageMode {
-    Command(bool),
-    Foreign,
     Native(Option<InputRegistry>),
     Reported,
     Capture,
@@ -46,14 +44,14 @@ pub(super) enum UsageMode {
 
 pub(super) struct UsageBackend {
     mode: UsageMode,
-    outcome: CmdOutcome,
+    outcome: Outcome,
     pub(super) baselines: Mutex<Vec<u64>>,
     pub(super) locals: Mutex<Vec<u64>>,
     pub(super) captured: Mutex<Option<RunParams>>,
 }
 
 impl UsageBackend {
-    pub(super) fn new(mode: UsageMode, outcome: CmdOutcome) -> Self {
+    pub(super) fn new(mode: UsageMode, outcome: Outcome) -> Self {
         Self {
             mode,
             outcome,
@@ -139,65 +137,36 @@ impl Backend for UsageBackend {
             self.locals.lock().unwrap().push(tokens);
             return Ok(result);
         }
-        let succeeds = matches!(self.outcome, CmdOutcome::Success);
-        match self.mode {
-            UsageMode::Foreign => {
+        let succeeds = matches!(self.outcome, Outcome::Success);
+        if let UsageMode::Reported = self.mode {
+            record_tokens(&self.baselines, &params.usage_history);
+            let corr = &params.output_corr_id;
+            // Live snapshots may be corrected or include Task usage. Only the
+            // final request record is durable, as with the native stream guard.
+            emit_usage(&params, prompt_usage(4));
+            for (request, tokens, request_corr, agent, request_kind) in [
+                ("outer", 6, corr.clone(), "[outer]", "chat"),
+                ("task", 100, corr.clone().with_task("test"), "", "chat"),
+                ("compaction", 200, corr.clone(), "", "compaction"),
+            ] {
+                let usage = prompt_usage(tokens);
+                emit_usage(&params, usage.clone());
                 emit_corr_event(
-                    &CorrId::new().with_run("another-run"),
-                    EventKind::TokenUsage {
-                        last_prompt_tokens: Some(9999),
-                        last_cached_input_tokens: None,
+                    &request_corr,
+                    EventKind::ModelCallUsage {
+                        usage: serde_json::from_value(json!({
+                            "request_id": format!("{}-{request}", corr.stage_run_id().unwrap()),
+                            "provider": "anthropic", "model": self.model(),
+                            "agent_id": agent, "request_kind": request_kind,
+                            "reported": true, "completed": succeeds, "raw": {}, "usage": usage
+                        }))
+                        .unwrap(),
                     },
                 );
             }
-            UsageMode::Command(true) => {
-                record_tokens(&self.baselines, &params.usage_history);
-                let snapshots = [cmd_usage(1, 5, 2, 1), cmd_usage(2, 11, 7, 3)];
-                for usage in snapshots.into_iter().skip(usize::from(succeeds)) {
-                    emit_usage(&params, usage);
-                }
-            }
-            UsageMode::Reported => {
-                record_tokens(&self.baselines, &params.usage_history);
-                let corr = &params.output_corr_id;
-                // Live snapshots may be corrected or include Task usage. Only the
-                // final request record is durable, as with the native stream guard.
-                emit_usage(&params, prompt_usage(4));
-                for (request, tokens, request_corr, agent, request_kind) in [
-                    ("outer", 6, corr.clone(), "[outer]", "chat"),
-                    ("task", 100, corr.clone().with_task("test"), "", "chat"),
-                    ("compaction", 200, corr.clone(), "", "compaction"),
-                ] {
-                    let usage = prompt_usage(tokens);
-                    emit_usage(&params, usage.clone());
-                    emit_corr_event(
-                        &request_corr,
-                        EventKind::ModelCallUsage {
-                            usage: serde_json::from_value(json!({
-                                "request_id": format!("{}-{request}", corr.stage_run_id().unwrap()),
-                                "provider": "anthropic", "model": self.model(),
-                                "agent_id": agent, "request_kind": request_kind,
-                                "reported": true, "completed": succeeds, "raw": {}, "usage": usage
-                            }))
-                            .unwrap(),
-                        },
-                    );
-                }
-            }
-            _ => {}
         }
-        let command = matches!(self.mode, UsageMode::Command(_));
         if !succeeds {
-            return Err(match self.outcome {
-                CmdOutcome::Cancelled => ClientError::Cancelled,
-                _ if command => ClientError::Runtime {
-                    message: "command failed after partial usage".into(),
-                },
-                _ => captured_error(),
-            });
-        }
-        if command {
-            return Ok(completed("cmd usage reply", Some(cmd_usage(2, 11, 7, 3))));
+            return Err(captured_error());
         }
         render_conversation(&mut params).await;
         let conversation = &mut params.prepopulated_conversation;
@@ -214,10 +183,7 @@ impl Backend for UsageBackend {
     }
 
     fn name(&self) -> &'static str {
-        match self.mode {
-            UsageMode::Command(_) | UsageMode::Foreign => "cmd",
-            _ => "unknown",
-        }
+        "unknown"
     }
 }
 
@@ -292,19 +258,7 @@ impl Backend for ChatCancellationBackend {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum CmdOutcome {
+pub(super) enum Outcome {
     Success,
     Failure,
-    Cancelled,
-}
-
-fn cmd_usage(turns: usize, prompt: u64, completion: u64, reasoning: u64) -> UsageStats {
-    UsageStats {
-        turns,
-        prompt_tokens: Some(prompt),
-        completion_tokens: Some(completion),
-        cached_input_tokens: Some(0),
-        reasoning_tokens: Some(reasoning),
-        ..Default::default()
-    }
 }

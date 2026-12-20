@@ -1224,7 +1224,7 @@ mod tests {
         use serde_json::json;
 
         let definition = json!({
-            "name": "example", "default_model": "cmd/echo",
+            "name": "example", "default_model": "openai/echo",
             "bootstrap": {"source": {"plan": {"type": "filepath"}}},
             "stages": [{"name": "outer", "type": "sequence", "body": [
                 {"name": "agent", "type": "agent", "prompt": ["hello"]},
@@ -1293,7 +1293,7 @@ mod tests {
     const PROFILE_SETTINGS: &str = r#"
 model-profiles:
   demo:
-    model: cmd/echo
+    model: openai/echo
     task-models:
       Scout: openai/scout
       Implement: openai/implement
@@ -1332,7 +1332,7 @@ model-profiles:
 
     const DEFINITION_WITH_STAGE_PROFILE: &str = r#"
 {
-  "default_model": "cmd/default",
+  "default_model": "openai/default",
   "stages": [
     {
       "name": "plan",
@@ -1390,7 +1390,7 @@ model-profiles:
                         });
                     }
                     let definition = serde_json::json!({
-                        "default_model": "cmd/echo",
+                        "default_model": "openai/echo",
                         "stages": [stage],
                     });
                     let json = serde_json::to_string(&definition).unwrap();
@@ -1456,7 +1456,7 @@ model-profiles:
         default_model: &str,
         stage_model: Option<&str>,
     ) {
-        assert_eq!(def.default_model().to_string(), default_model);
+        assert_eq!(def.default_model().unwrap().to_string(), default_model);
 
         let stage = &def.stages[0];
         let task_models = stage
@@ -1495,7 +1495,7 @@ model-profiles:
             .expect("serialized definition must be valid JSON");
         let reloaded = StaticDefinition::from_expanded_bytes(&bytes, None, None)
             .expect("baked definition must reload without settings");
-        assert_eq!(reloaded.default_model().to_string(), default_model);
+        assert_eq!(reloaded.default_model().unwrap().to_string(), default_model);
 
         let reloaded_stage = &reloaded.stages[0];
         let reloaded_task_models = reloaded_stage
@@ -1630,7 +1630,7 @@ model-profiles:
             )
             .output("out", output("artifact://out.txt"))
             .option("timeout", "30")
-            .model(model("cmd/true"))
+            .model(model("openai/true"))
             .build()
             .unwrap();
         assert_round_trip(&stage);
@@ -1697,7 +1697,7 @@ model-profiles:
 
         let json = r#"{"name": "resume-me", "default_model": "openai/gpt-4", "stages": []}"#;
         let def = StaticDefinition::from_expanded_bytes(json.as_bytes(), None, None).unwrap();
-        assert_eq!(def.default_model(), &model("openai/gpt-4"));
+        assert_eq!(def.default_model(), Some(&model("openai/gpt-4")));
     }
 
     #[test]
@@ -1835,7 +1835,7 @@ model-profiles:
 
     #[test]
     fn json_task_models_rejects_invalid_specs_without_settings() {
-        for spec in ["no-slash", "fake/model", "cmd/true"] {
+        for spec in ["no-slash", "fake/model"] {
             let mut mapping = Map::new();
             let mut task_models = Map::new();
             task_models.insert("Scout".to_string(), Value::String(spec.into()));
@@ -1857,7 +1857,7 @@ model-profiles:
 
     #[test]
     fn json_default_task_models_rejects_invalid_concrete_specs() {
-        for spec in ["no-slash", "fake/model", "cmd/true"] {
+        for spec in ["no-slash", "fake/model"] {
             let mut root = Map::new();
             let mut task_models = Map::new();
             task_models.insert("Scout".to_string(), Value::String(spec.into()));
@@ -1882,11 +1882,13 @@ model-profiles:
 
     #[test]
     fn settings_default_task_models_invalid_spec_fails_definition_load() {
-        for spec in ["no-slash", "fake/model", "cmd/true"] {
+        for spec in ["no-slash", "fake/model"] {
             let settings = format!("default-task-models:\n  Scout: {spec}\n");
             let sandbox = Sandbox::with_config(Some(&settings));
-            let definition_path =
-                write_definition(&sandbox, r#"{ "default_model": "cmd/true", "stages": [] }"#);
+            let definition_path = write_definition(
+                &sandbox,
+                r#"{ "default_model": "openai/true", "stages": [] }"#,
+            );
 
             let err = StaticDefinition::from_source_file(
                 &definition_path,
@@ -1910,27 +1912,31 @@ model-profiles:
     fn json_loader_resolves_definition_default_profile_task_models() {
         let (_sandbox, def) =
             load_with_profile_settings(DEFINITION_WITH_DEFAULT_PROFILE, None, None);
-        assert_profile_definition_round_trips(&def, "cmd/echo", None);
+        assert_profile_definition_round_trips(&def, "model://openai/echo", None);
     }
 
     #[test]
     fn json_loader_resolves_cli_model_override_profile_task_models() {
         let (_sandbox, def) =
             load_with_profile_settings(DEFINITION_WITHOUT_DEFAULT, Some("profile/demo"), None);
-        assert_profile_definition_round_trips(&def, "cmd/echo", None);
+        assert_profile_definition_round_trips(&def, "model://openai/echo", None);
     }
 
     #[test]
     fn json_loader_resolves_settings_default_profile_task_models() {
         let (_sandbox, def) =
             load_with_profile_settings(DEFINITION_WITHOUT_DEFAULT, None, Some("profile/demo"));
-        assert_profile_definition_round_trips(&def, "cmd/echo", None);
+        assert_profile_definition_round_trips(&def, "model://openai/echo", None);
     }
 
     #[test]
     fn json_loader_resolves_per_stage_profile_task_models() {
         let (_sandbox, def) = load_with_profile_settings(DEFINITION_WITH_STAGE_PROFILE, None, None);
-        assert_profile_definition_round_trips(&def, "cmd/default", Some("cmd/echo"));
+        assert_profile_definition_round_trips(
+            &def,
+            "model://openai/default",
+            Some("model://openai/echo"),
+        );
     }
 
     #[test]
@@ -1938,9 +1944,9 @@ model-profiles:
         let settings = r#"
 model-profiles:
   demo:
-    model: cmd/echo
+    model: openai/echo
     task-models:
-      Scout: cmd/true
+      Scout: unknown/reviewer
 "#;
         let definition = r#"
 {
@@ -1975,7 +1981,7 @@ model-profiles:
             "error must name the bad entry, got: {msg}"
         );
         assert!(
-            msg.contains("Scout") && msg.contains("cmd/true"),
+            msg.contains("Scout") && msg.contains("unknown/reviewer"),
             "error must name the offending key and spec, got: {msg}"
         );
     }

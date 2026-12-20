@@ -291,7 +291,7 @@ fn resolve_filepath_source_values_preserves_missing_relative() {
 
 #[tokio::test]
 async fn handle_launch_resolves_relative_filepath_against_project_root() {
-    let sandbox = Sandbox::with_config(Some(r#"{"default-model": "cmd/echo"}"#));
+    let sandbox = Sandbox::with_config(Some(r#"{"default-model": "openai/echo"}"#));
     let project_root = sandbox.path().join("project");
     std::fs::create_dir_all(&project_root).unwrap();
     std::fs::write(project_root.join("plan.md"), "plan").unwrap();
@@ -301,7 +301,7 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
     std::fs::write(
         &definition_path,
         r#"{
-  "default_model": "cmd/echo",
+  "default_model": "openai/echo",
   "bootstrap": {
     "source": {
       "plan": { "type": "filepath", "optional": true }
@@ -379,22 +379,22 @@ async fn handle_artifact_returns_error_for_invalid_id() {
 #[tokio::test]
 async fn model_op_show_set_clear_round_trip() {
     let sandbox = Sandbox::with_config(Some(
-        r#"default-model: "cmd/default"
-tui-model: "cmd/tui"
+        r#"default-model: "openai/default"
+tui-model: "openai/tui"
 model-profiles:
   fast:
-    model: cmd/echo
+    model: openai/echo
     task-models:
       Implement: profile/worker
   worker:
-    model: cmd/worker
+    model: openai/worker
   broken:
-    model: cmd/echo
+    model: openai/echo
     task-models:
       Scout: profile/missing
 default-task-models:
-  Implement: cmd/global
-  Scout: cmd/scout
+  Implement: openai/global
+  Scout: openai/scout
 "#,
     ));
 
@@ -402,26 +402,26 @@ default-task-models:
     let show =
         handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await;
     assert_eq!(show.get("type").and_then(Value::as_str), Some("ok"));
-    assert_eq!(show["model"], "cmd/tui");
+    assert_eq!(show["model"], "openai/tui");
     assert_eq!(show["source"], "tui-model");
 
     assert_eq!(show["profile"], Value::Null);
     assert_eq!(
         show["task_models"],
         serde_json::json!({
-            "Implement": "cmd/global", "Scout": "cmd/scout"
+            "Implement": "openai/global", "Scout": "openai/scout"
         })
     );
 
     let set = handle_model(&serde_json::json!({"op": "model", "project_root": project_root, "model": "  profile/fast  "})).await;
     assert_eq!(set.get("type").and_then(Value::as_str), Some("ok"));
-    assert_eq!(set["model"], "cmd/echo");
+    assert_eq!(set["model"], "openai/echo");
     assert_eq!(set["source"], "tui.json");
     assert_eq!(set["profile"], "fast");
     assert_eq!(
         set["task_models"],
         serde_json::json!({
-            "Implement": "cmd/worker", "Scout": "cmd/scout"
+            "Implement": "openai/worker", "Scout": "openai/scout"
         })
     );
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
@@ -433,7 +433,7 @@ default-task-models:
 
     let show_after_set =
         handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await;
-    assert_eq!(show_after_set["model"], "cmd/echo");
+    assert_eq!(show_after_set["model"], "openai/echo");
     assert_eq!(show_after_set, set);
     assert_eq!(std::fs::read(&override_path).unwrap(), saved);
 
@@ -465,7 +465,7 @@ default-task-models:
     )
     .await;
     assert_eq!(clear.get("type").and_then(Value::as_str), Some("ok"));
-    assert_eq!(clear["model"], "cmd/tui");
+    assert_eq!(clear["model"], "openai/tui");
     assert_eq!(clear["source"], "tui-model");
     assert_eq!(clear["profile"], Value::Null);
     assert_eq!(clear["task_models"], show["task_models"]);
@@ -476,10 +476,10 @@ default-task-models:
 
 #[tokio::test]
 async fn model_op_overrides_are_isolated_by_project() {
-    let sandbox = Sandbox::with_config(Some("tui-model: cmd/user\n"));
+    let sandbox = Sandbox::with_config(Some("tui-model: openai/user\n"));
     let first = sandbox.join("first-project");
     let second = sandbox.join("second-project");
-    for (root, model) in [(&first, "cmd/first"), (&second, "cmd/second")] {
+    for (root, model) in [(&first, "openai/first"), (&second, "openai/second")] {
         std::fs::create_dir_all(root.join(".gremlins")).unwrap();
         std::fs::write(
             root.join(".gremlins/settings.yaml"),
@@ -492,28 +492,28 @@ async fn model_op_overrides_are_isolated_by_project() {
     let first_settings = handle_model(&first_show).await;
     let second_settings = handle_model(&second_show).await;
     assert_eq!(first_settings["type"], "ok");
-    assert_eq!(first_settings["model"], "cmd/first");
+    assert_eq!(first_settings["model"], "openai/first");
     assert_eq!(first_settings["source"], "tui-model");
     assert_eq!(second_settings["type"], "ok");
-    assert_eq!(second_settings["model"], "cmd/second");
+    assert_eq!(second_settings["model"], "openai/second");
     assert_eq!(second_settings["source"], "tui-model");
 
     let first_set = handle_model(&serde_json::json!({
-        "op": "model", "project_root": first, "model": "cmd/first-override"
+        "op": "model", "project_root": first, "model": "openai/first-override"
     }))
     .await;
     assert_eq!(first_set["type"], "ok");
-    assert_eq!(first_set["model"], "cmd/first-override");
+    assert_eq!(first_set["model"], "openai/first-override");
     assert_eq!(first_set["source"], "tui.json");
     assert_eq!(handle_model(&first_show).await, first_set);
     assert_eq!(handle_model(&second_show).await, second_settings);
 
     let second_set = handle_model(&serde_json::json!({
-        "op": "model", "project_root": second, "model": "cmd/second-override"
+        "op": "model", "project_root": second, "model": "openai/second-override"
     }))
     .await;
     assert_eq!(second_set["type"], "ok");
-    assert_eq!(second_set["model"], "cmd/second-override");
+    assert_eq!(second_set["model"], "openai/second-override");
     assert_eq!(second_set["source"], "tui.json");
     // Writing another project must merge, not replace, the override file.
     assert_eq!(handle_model(&first_show).await, first_set);
@@ -533,15 +533,15 @@ async fn model_op_reports_profile_from_winning_settings_layer() {
     for (settings, source) in [
         ("default-model: profile/fast\n", "default-model"),
         (
-            "default-model: cmd/default\ntui-model: profile/fast\n",
+            "default-model: openai/default\ntui-model: profile/fast\n",
             "tui-model",
         ),
     ] {
-        let settings = format!("{settings}model-profiles:\n  fast:\n    model: cmd/echo\n");
+        let settings = format!("{settings}model-profiles:\n  fast:\n    model: openai/echo\n");
         let _sandbox = Sandbox::with_config(Some(&settings));
         let response = handle_model(&serde_json::json!({"op": "model"})).await;
         assert_eq!(response["type"], "ok");
-        assert_eq!(response["model"], "cmd/echo");
+        assert_eq!(response["model"], "openai/echo");
         assert_eq!(response["source"], source);
         assert_eq!(response["profile"], "fast");
         assert_eq!(response.get("task_models"), Some(&Value::Null));
@@ -560,7 +560,7 @@ async fn model_op_unconfigured_reports_null_fields() {
 
 #[tokio::test]
 async fn model_op_invalid_spec_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
+    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
 
     let resp = handle_model(
@@ -573,7 +573,7 @@ async fn model_op_invalid_spec_does_not_create_override() {
 
 #[tokio::test]
 async fn model_op_unknown_provider_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
+    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
 
     let resp = handle_model(
@@ -586,7 +586,7 @@ async fn model_op_unknown_provider_does_not_create_override() {
 
 #[tokio::test]
 async fn model_op_unknown_profile_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
+    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
 
     let resp = handle_model(&serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "profile/nope"})).await;
@@ -680,7 +680,7 @@ async fn handle_artifact_reads_live_run_map_store() {
 
     let gremlin = create_chat_gremlin(
         "chat-test",
-        &model("cmd/echo"),
+        &model("openai/echo"),
         "helpful",
         &project_root,
         &HashMap::new(),
@@ -843,7 +843,7 @@ fn create_chat_gremlin_seeds_project_root() {
 
     let gremlin = create_chat_gremlin(
         "chat-pr",
-        &model("cmd/echo"),
+        &model("openai/echo"),
         "you are helpful",
         &project_root,
         &HashMap::new(),
@@ -885,7 +885,7 @@ fn create_chat_gremlin_seeds_environment() {
 
     let gremlin = create_chat_gremlin(
         "chat-env",
-        &model("cmd/echo"),
+        &model("openai/echo"),
         "you are helpful",
         &project_root,
         &env,
@@ -906,7 +906,7 @@ async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
     let sandbox = Sandbox::new();
     let gremlin = create_chat_gremlin(
         "chat-persist",
-        &model("cmd/echo"),
+        &model("openai/echo"),
         "helpful",
         sandbox.path(),
         &HashMap::new(),
@@ -996,9 +996,17 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
     let (actor_tx, _shutdown) = spawn_test_actor().await;
     let (_session_id, session_task) = create_session(&actor_tx).await;
 
+    let spec = "openai/compact-empty-chat";
+    crate::clients::client::install_test_backend(
+        &model(spec).to_string(),
+        std::sync::Arc::new(crate::test_support::ClosureBackend::new(
+            "compact-empty-chat",
+            |_| panic!("empty history must not run a model"),
+        )),
+    );
     let gremlin = create_chat_gremlin(
         "chat-cmp",
-        &model("cmd/echo"),
+        &model(spec),
         "helpful",
         &project_root,
         &HashMap::new(),
@@ -1130,6 +1138,100 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
         assert_eq!(read_chat_conversation(store.as_ref(), None).await, original);
     }
     assert_eq!(transport.requests().len(), 1);
+    teardown_session(&session).await;
+}
+
+#[tokio::test]
+async fn handle_compact_after_chat_model_switch_uses_new_backend() {
+    use super::{chat::handle_chat, rpc::ReplyWriter};
+    use crate::clients::agent::scripted::{named_mock, reply_turn, scripted_turn, ScriptedBackend};
+    use crate::clients::client::install_test_backend;
+    use rig_core::test_utils::MockStreamEvent;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = uuid::Uuid::new_v4();
+    let old_name = format!("compact-old-{suffix}");
+    let new_name = format!("compact-new-{suffix}");
+    let old_spec = format!("anthropic/{old_name}");
+    let new_spec = format!("anthropic/{new_name}");
+    let sandbox = Sandbox::with_config(Some(&format!("tui-model: {old_spec}\n")));
+    let summary = "handoff from both chat turns using the new model";
+    let old_script = named_mock(&old_name, [reply_turn("old model answer", "done")]);
+    let new_script = named_mock(
+        &new_name,
+        [
+            reply_turn("new model answer", "done"),
+            scripted_turn([MockStreamEvent::text(summary)]),
+        ],
+    );
+    for (name, spec, script) in [
+        (&old_name, &old_spec, &old_script),
+        (&new_name, &new_spec, &new_script),
+    ] {
+        install_test_backend(
+            &model(spec).to_string(),
+            Arc::new(CompactTestBackend {
+                model: name.clone(),
+                scripted: ScriptedBackend(script.clone()),
+            }),
+        );
+    }
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let (_, session) = create_session(&registry).await;
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    let mut chat_id = None;
+
+    for (index, script) in [&old_script, &new_script].into_iter().enumerate() {
+        if index == 1 {
+            let switched = handle_model(&json!({
+                "model": new_spec, "project_root": sandbox.path()
+            }))
+            .await;
+            assert_eq!(switched["type"], "ok", "{switched}");
+        }
+        handle_chat(
+            &json!({
+                "text": format!("question {index}"),
+                "turn": format!("compact-switch-{index}"),
+                "project_root": sandbox.path()
+            }),
+            &writer,
+            &registry,
+            &session,
+        )
+        .await;
+        let response: Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(response["type"], "ok", "{response}");
+        let id = response["chat_run_id"].as_str().unwrap().to_owned();
+        assert_eq!(chat_id.get_or_insert(id.clone()), &id);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while script.requests().is_empty() || !session.is_idle_for_chat().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scripted chat turn must finish");
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    let response = handle_compact(&Value::Null, &session).await;
+    assert_eq!(response["type"], "ok", "{response}");
+    assert_eq!(
+        old_script.requests().len(),
+        1,
+        "old backend must not compact"
+    );
+    let requests = new_script.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "new backend must handle chat and compact"
+    );
     teardown_session(&session).await;
 }
 

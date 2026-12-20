@@ -9,7 +9,7 @@ type TestArea = LiveArea<TestBackend>;
 
 fn definition_bytes() -> Vec<u8> {
     serde_json::to_vec(&json!({
-        "name":"saved", "default_model":"cmd/true",
+        "name":"saved", "default_model":"openai/true",
         "stages":[
             {"name":"inspect", "type":"sequence", "body":[
                 {"name":"plan", "type":"exec", "options":{"cmds":["true"]}},

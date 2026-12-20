@@ -13,8 +13,8 @@
 //! — a fresh workspace.
 //!
 //! Construction is cheap on purpose. `create` and `from` populate only the
-//! path and identity fields; the definition, the artifact registry, the
-//! client, and the resolved environment are deferred to
+//! path and identity fields; the definition, the artifact registry, and the
+//! resolved environment are deferred to
 //! [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before it drives a
 //! single stage. A caller that only wants a handle — to read metadata, or to
 //! `clean` — never pays for the runtime.
@@ -101,13 +101,12 @@ impl WorkDir {
 
 /// State keys that describe *this* run's live execution and must never leak
 /// into a forked child, which starts its own from scratch.
-pub(crate) const FORK_TRANSIENT: [&str; 15] = [
+pub(crate) const FORK_TRANSIENT: [&str; 14] = [
     "workdir",
     "parallel_attempts",
     "active_invocations",
     "active_children",
     "token_usage",
-    "total_cost_usd",
     "stage",
     "stage_updated_at",
     "sub_stage",
@@ -204,13 +203,14 @@ impl RuntimeConfig {
         model_override: Option<&str>,
     ) -> Value {
         let cfg = &self.settings;
-        let fallback = definition.default_model.to_string();
+        let fallback = definition.default_model.as_ref().map(ToString::to_string);
         let requested = model_override
             .filter(|value| !value.is_empty())
             .or(self.default_model.as_deref())
-            .unwrap_or(&fallback);
-        let profile =
-            config::profile_name(requested).and_then(|name| cfg.model_profiles().get(name));
+            .or(fallback.as_deref());
+        let profile = requested
+            .and_then(config::profile_name)
+            .and_then(|name| cfg.model_profiles().get(name));
         let mut exact = self.stage_models_exact.clone();
         exact.extend(self.profile_stage_models_exact.clone());
         let mut prefix = self.stage_models_prefix.clone();
@@ -233,7 +233,7 @@ impl RuntimeConfig {
         });
         serde_json::json!({
             "requested": requested,
-            "default_model": definition.default_model.to_string(),
+            "default_model": fallback,
             "stage_models_exact": exact,
             "stage_models_prefix": prefix,
             "task_models": tasks,
@@ -297,7 +297,6 @@ pub struct Gremlin {
     pub project_root: PathBuf,
     pub(crate) state: StateData,
     pub env: HashMap<String, String>,
-    pub client: Client,
     pub loop_iter: String,
     /// The CLI/source values this run was launched with, keyed by source name.
     ///
@@ -462,7 +461,6 @@ impl Gremlin {
             self.state.store_ref(),
             self.definition.default_model(),
             enclosing_model,
-            &self.client,
         )
     }
 
@@ -502,20 +500,15 @@ impl Gremlin {
         Ok(())
     }
 
-    /// Bind a pipeline session to the stage run ID with resolved capabilities.
+    /// Bind a pipeline session to the stage run ID.
     pub(crate) fn next_pipeline_interactive_session(
         &mut self,
         stage_run_id: &str,
-        accepts_commands: bool,
     ) -> InteractiveSession {
         self.interactive_sessions
             .as_mut()
             .map_or_else(InteractiveSession::unattached, |sessions| {
-                sessions.next_session_for_stage(
-                    stage_run_id,
-                    accepts_commands,
-                    self.cancel_token.as_deref(),
-                )
+                sessions.next_session_for_stage(stage_run_id, self.cancel_token.as_deref())
             })
     }
 
@@ -606,7 +599,6 @@ impl Gremlin {
             project_root,
             state: state_data,
             env: HashMap::new(),
-            client: Client::parse("cmd/true").expect("'cmd/true' is always a valid model spec"),
             loop_iter: "1".to_string(),
             stage_inputs,
             runtime_config,
@@ -643,10 +635,9 @@ impl Gremlin {
     ///
     /// This is the teardown-only counterpart to [`Gremlin::init_runtime`]: it
     /// reads the same name-validated snapshot blob through the state store and
-    /// parses it with [`StaticDefinition::from_expanded_bytes`]. A no-op model
-    /// fallback is supplied only so an expanded snapshot that omits
-    /// `default_model` still parses: teardown never uses the model, and this
-    /// path performs no profile resolution and reads no settings.yaml. No
+    /// parses it with [`StaticDefinition::from_expanded_bytes`] without a model
+    /// override. Teardown never uses the model, and this path performs no
+    /// profile resolution and reads no settings.yaml. No
     /// bootstrap env sourcing, no client build, and no stage traversal happen
     /// here.
     ///
@@ -668,7 +659,7 @@ impl Gremlin {
             .read_definition()
             .map_err(|error| RunError::Message(error.to_string()))?;
 
-        let definition = StaticDefinition::from_expanded_bytes(&bytes, Some("cmd/true"), None)
+        let definition = StaticDefinition::from_expanded_bytes(&bytes, None, None)
             .map_err(|error| RunError::Message(error.to_string()))?;
 
         let clean_cmds = definition.clean_cmds().to_vec();
@@ -700,7 +691,10 @@ impl Gremlin {
         let mut subs = framework_subs(
             stage_name,
             &self.cwd().to_string_lossy(),
-            self.client.model(),
+            self.definition
+                .default_model()
+                .map(ModelURI::model)
+                .unwrap_or(""),
         );
         subs.insert("kind".to_string(), self.state.read_str("kind"));
         subs
@@ -1253,7 +1247,10 @@ mod tests {
 
     fn assert_definition(gremlin: &Gremlin, name: &str) {
         assert_eq!(gremlin.definition.name(), name);
-        assert_eq!(gremlin.definition.default_model().to_string(), "cmd/true");
+        assert_eq!(
+            gremlin.definition.default_model().unwrap().to_string(),
+            "model://openai/true"
+        );
     }
 
     async fn assert_resumed_stage(gremlin: &mut Gremlin, check_type: bool) {
@@ -1310,7 +1307,7 @@ mod tests {
         assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id.as_str());
         assert!(gremlin.state.artifact_uri_display().ends_with("artifacts"));
         let raw = gremlin.state.state_tree();
-        assert_eq!(raw["model"], "cmd/true");
+        assert_eq!(raw["model"], "model://openai/true");
 
         // Idempotent: a second call is a no-op, not a re-parse.
         let path_before = gremlin.definition.path().to_path_buf();
@@ -1420,7 +1417,7 @@ mod tests {
     async fn reopened_child_keeps_cleanup_without_parent_land_actions() {
         let fx = GitSandbox::with_definition(
             r#"{
-                "default_model": "cmd/true",
+                "default_model": "openai/true",
                 "stages": [],
                 "land": {
                     "land_cmds": ["touch parent-land-ran"],
@@ -1460,8 +1457,8 @@ mod tests {
             .unwrap();
 
         let child_provider: Box<dyn GremlinDefinition> = Box::new(load_definition(&fx));
-        let model = ModelURI::parse("cmd/true").unwrap();
-        let task_models = IndexMap::from([("review".to_string(), "cmd/true".to_string())]);
+        let model = ModelURI::parse("openai/true").unwrap();
+        let task_models = IndexMap::from([("review".to_string(), "openai/true".to_string())]);
         let child = parent
             .fork_with_context(
                 "gr-child",
@@ -1496,8 +1493,8 @@ mod tests {
         let raw = child.state.state_tree();
         assert_eq!(raw["id"], "gr-child");
         assert_eq!(raw["status"], "running");
-        assert_eq!(raw["enclosing_model"], "cmd/true");
-        assert_eq!(raw["enclosing_task_models"]["review"], "cmd/true");
+        assert_eq!(raw["enclosing_model"], "model://openai/true");
+        assert_eq!(raw["enclosing_task_models"]["review"], "openai/true");
         assert!(raw["pid"].is_null());
         assert!(raw.get("token_usage").is_none());
 
@@ -1630,7 +1627,7 @@ mod tests {
 
     /// A minimal self-contained definition JSON that an executor test can write
     /// directly into a state directory.
-    const HERMETIC_DEFINITION: &str = r#"{"default_model": "cmd/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
+    const HERMETIC_DEFINITION: &str = r#"{"default_model": "openai/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
 
     struct ResumeFixture {
         sandbox: Sandbox,
@@ -1725,7 +1722,7 @@ mod tests {
 
         // Write a hermetic definition with clean_cmds.
         let definition_json = format!(
-            r#"{{"default_model": "cmd/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
+            r#"{{"default_model": "openai/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
             marker_path = marker.display(),
         );
         let definition_path = state_dir.join("definition.json");
@@ -1756,7 +1753,7 @@ mod tests {
     async fn attach_clean_cmds_snapshot_cases() {
         let cases = [
             (
-                "loads_snapshot_without_default_model",
+                "loads_snapshot_without_source_definition",
                 "gr-attach-clean",
                 None,
             ),
@@ -1786,9 +1783,9 @@ mod tests {
             let marker = fx.sandbox.join("clean-ran");
             let bootstrap_ran = fx.sandbox.join("bootstrap-ran");
 
-            // Clean-only parsing must not require a default model or settings.
+            // Launch snapshots contain the default model; cleanup needs no settings.
             let definition_json = format!(
-                r#"{{"stages": [{{"name": "run", "type": "exec", "options": {{"cmds": ["echo hello"]}}}}], "land": {{"clean_cmds": ["touch {marker_path}"]}}, "bootstrap": {{"env": "touch {bootstrap_path}\n"}}}}"#,
+                r#"{{"default_model": "openai/true", "stages": [{{"name": "run", "type": "exec", "options": {{"cmds": ["echo hello"]}}}}], "land": {{"clean_cmds": ["touch {marker_path}"]}}, "bootstrap": {{"env": "touch {bootstrap_path}\n"}}}}"#,
                 marker_path = marker.display(),
                 bootstrap_path = bootstrap_ran.display(),
             );
@@ -1897,7 +1894,7 @@ mod tests {
             .stage(agent.build().unwrap())
             .build()
             .unwrap();
-        DefinitionBuilder::new("nested", ModelURI::parse("cmd/true").unwrap())
+        DefinitionBuilder::new("nested", ModelURI::parse("openai/true").unwrap())
             .stage(seq)
             .build()
             .unwrap()
@@ -2029,21 +2026,21 @@ mod tests {
             r#"
  default-model: profile/base
  default-model-by-stage:
-   fallback: cmd/global
+   fallback: openai/global
  default-task-models:
    Scout: profile/task
  model-profiles:
    task:
      model: openrouter/test-task
    base:
-     model: cmd/base
+     model: openai/base
      model-by-stage:
-       inherited: cmd/inherited
+       inherited: openai/inherited
    launch:
-     model: cmd/launch
+     model: openai/launch
      model-by-stage:
-       plan: cmd/profile-plan
-       review*: cmd/profile-review
+       plan: openai/profile-plan
+       review*: openai/profile-review
      task-models:
        Implement: profile/task
  "#,
@@ -2054,7 +2051,7 @@ mod tests {
             &path,
             r#"{
             "name": "demo",
-            "stages": [{"type": "agent", "name": "plan", "model": "cmd/pinned", "prompt": ["test prompt"]}]
+            "stages": [{"type": "agent", "name": "plan", "model": "openai/pinned", "prompt": ["test prompt"]}]
         }"#,
         )
         .unwrap();
@@ -2076,13 +2073,13 @@ mod tests {
         let selection = &audit["resolved_selection"];
         assert_eq!(
             selection["default_model"],
-            definition.default_model.to_string()
+            definition.default_model.as_ref().unwrap().to_string()
         );
         for (map, key, expected) in [
-            ("stage_models_exact", "plan", "cmd/profile-plan"),
-            ("stage_models_exact", "inherited", "cmd/inherited"),
-            ("stage_models_exact", "fallback", "cmd/global"),
-            ("stage_models_prefix", "review", "cmd/profile-review"),
+            ("stage_models_exact", "plan", "openai/profile-plan"),
+            ("stage_models_exact", "inherited", "openai/inherited"),
+            ("stage_models_exact", "fallback", "openai/global"),
+            ("stage_models_prefix", "review", "openai/profile-review"),
             ("task_models", "Scout", "openrouter/test-task"),
             ("task_models", "Implement", "openrouter/test-task"),
         ] {
@@ -2099,7 +2096,7 @@ mod tests {
         if let crate::definition::ExecutorStage::Agent { model, .. } = &mut unpinned {
             *model = None;
         }
-        let enclosing = ModelURI::parse("cmd/enclosing").unwrap();
+        let enclosing = ModelURI::parse("openai/enclosing").unwrap();
         let client = gremlin.resolve_client(&unpinned, Some(&enclosing)).unwrap();
         assert_eq!(client.model(), "enclosing");
         let client = gremlin.resolve_client(&unpinned, None).unwrap();
@@ -2114,15 +2111,15 @@ mod tests {
             r#"default-model: "profile/deep"
 model-profiles:
   deep:
-    model: cmd/deep
+    model: openai/deep
     model-by-stage:
-      plan: cmd/deep-plan
-      review: cmd/deep-review
+      plan: openai/deep-plan
+      review: openai/deep-review
   drag:
-    model: cmd/drag
+    model: openai/drag
     model-by-stage:
-      plan: cmd/drag-plan
-      compile: cmd/drag-compile
+      plan: openai/drag-plan
+      compile: openai/drag-compile
 "#,
         ));
         let settings = Arc::new(config::Config::load().unwrap());
@@ -2131,18 +2128,24 @@ model-profiles:
             (
                 Some("profile/drag"),
                 vec![
-                    ("plan", "cmd/drag-plan"),
-                    ("compile", "cmd/drag-compile"),
-                    ("review", "cmd/deep-review"),
+                    ("plan", "openai/drag-plan"),
+                    ("compile", "openai/drag-compile"),
+                    ("review", "openai/deep-review"),
                 ],
             ),
             (
                 Some("opernouter/anthropic/claude-sonnet-4"),
-                vec![("plan", "cmd/deep-plan"), ("review", "cmd/deep-review")],
+                vec![
+                    ("plan", "openai/deep-plan"),
+                    ("review", "openai/deep-review"),
+                ],
             ),
             (
                 None,
-                vec![("plan", "cmd/deep-plan"), ("review", "cmd/deep-review")],
+                vec![
+                    ("plan", "openai/deep-plan"),
+                    ("review", "openai/deep-review"),
+                ],
             ),
         ] {
             let config = RuntimeConfig::snapshot(settings.clone(), selection);

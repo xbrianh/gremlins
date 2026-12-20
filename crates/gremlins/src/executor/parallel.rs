@@ -1565,8 +1565,23 @@ mod tests {
     /// `plan` mapping would fail the child.
     #[tokio::test]
     async fn parallel_group_model_beats_profile_stage_model() {
+        let selected = "openai/parallel-group-model-beats-profile";
+        let rejected = "openai/parallel-group-rejected-profile";
+        for (spec, succeeds) in [(selected, true), (rejected, false)] {
+            crate::clients::client::install_test_backend(
+                &model(spec).to_string(),
+                std::sync::Arc::new(crate::test_support::ClosureBackend::new(spec, move |_| {
+                    if !succeeds {
+                        return Err(crate::clients::error::ClientError::Runtime {
+                            message: "rejected profile model".into(),
+                        });
+                    }
+                    Ok(serde_json::from_value(serde_json::json!({})).unwrap())
+                })),
+            );
+        }
         let stages = vec![ParallelBuilder::new("group")
-            .model(model("cmd/sh -c 'cat > /dev/null'"))
+            .model(model(selected))
             .stage(AgentBuilder::new("plan").prompt("hi").build().unwrap())
             .build()
             .unwrap()];
@@ -1574,7 +1589,7 @@ mod tests {
         gremlin
             .runtime_config
             .profile_stage_models_exact
-            .insert("plan".to_string(), "cmd/false".to_string());
+            .insert("plan".to_string(), rejected.to_string());
 
         let result = run_group(&stage, &mut gremlin).await;
         assert!(

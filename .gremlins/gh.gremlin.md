@@ -91,7 +91,7 @@ Non-obvious rules the gremlin must respect — gotchas that wouldn't be apparent
 - "Must handle None inputs" (when the type system won't catch it)
 - "No backward-compatibility shims" (project convention)
 - "The error type must follow the pattern in convert.rs" (consistency)
-- "Don't touch cmd_backend.rs or openrouter_backend.rs" (intentional exclusion)
+- "Don't touch xai_backend.rs or openrouter_backend.rs" (intentional exclusion)
 
 Omit constraints that are already obvious from the code or project conventions.
 

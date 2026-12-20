@@ -1289,7 +1289,7 @@ mod tests {
         ctx.idle_timeout = 5.0;
         ctx.params.idle_timeout = Some(5.0);
         let cancel = CancelToken::new();
-        let result = run_agent_loop(
+        run_agent_loop(
             model.clone().erase(),
             "think then finish",
             ctx,
@@ -1299,7 +1299,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.exit_code, 0);
 
         let reqs = model.requests();
         assert_eq!(reqs.len(), 2);

@@ -553,7 +553,7 @@ pub(crate) fn create_chat_gremlin(
     // Chat definitions are never serialized — skip the definition.json blob.
 
     let runtime_config = RuntimeConfig::snapshot(cfg, None);
-    let client = ModelClient::from_uri(default_model.clone())
+    ModelClient::from_uri(default_model.clone())
         .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
 
     Ok(Gremlin {
@@ -570,7 +570,6 @@ pub(crate) fn create_chat_gremlin(
         project_root,
         state,
         env: env.clone(),
-        client,
         loop_iter: "1".to_string(),
         stage_inputs: HashMap::new(),
         runtime_config,

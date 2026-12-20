@@ -949,10 +949,12 @@ pub struct RunsView {
 
 use super::text::truncate_str;
 
-use crate::presentation::{Usage, DURATION_HEADER, DURATION_LABEL, USAGE_HEADERS, USAGE_LABELS};
+use crate::presentation::{
+    Usage, DURATION_HEADER, DURATION_LABEL, USAGE_COLUMN_COUNT, USAGE_HEADERS, USAGE_LABELS,
+};
 use unicode_width::UnicodeWidthStr;
 
-fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
+fn run_usage_cells(run: &ActiveRun) -> [String; USAGE_COLUMN_COUNT] {
     Usage {
         prompt_tokens: run.prompt_tokens,
         completion_tokens: run.completion_tokens,
@@ -960,7 +962,6 @@ fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
         cached_input_tokens: run.cached_input_tokens,
         cache_creation_input_tokens: None,
         turns: run.turns.map(|n| n as u64),
-        cost_usd: run.cost_usd,
     }
     .listing_cells()
 }
@@ -1009,7 +1010,7 @@ impl ColumnWidths {
         cursor: &str,
         identity: [&str; 4],
         duration: &str,
-        metrics: &[String; 7],
+        metrics: &[String; USAGE_COLUMN_COUNT],
     ) -> (String, Option<Range<usize>>) {
         use unicode_segmentation::UnicodeSegmentation;
 
@@ -1795,7 +1796,6 @@ mod tests {
                     } else if (width, height, status) == (160, 45, "running") {
                         let rendered = dump_buffer(buffer);
                         assert!(rendered.contains("↑ uncached input (prompt minus cached)"));
-                        assert!(rendered.contains("$ cost in USD"));
                         assert!(painted < closed_rows);
                     }
                 }
@@ -2278,7 +2278,7 @@ mod tests {
                     let header = row(area.y);
                     assert_eq!(
                         header.split_whitespace().collect::<Vec<_>>().join(" "),
-                        "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"
+                        "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"
                     );
                     assert!(!row(area.y + 1).contains("root"));
                 } else {
@@ -2320,7 +2320,6 @@ mod tests {
                         cached_input_tokens: Some(617),
                         reasoning_tokens: Some(92),
                         turns: Some(8),
-                        cost_usd: Some(0.25),
                         ..RunUsage::default()
                     },
                 ),
@@ -2332,7 +2331,6 @@ mod tests {
                         cached_input_tokens: Some(617),
                         reasoning_tokens: Some(89),
                         turns: Some(7),
-                        cost_usd: Some(0.125),
                         ..RunUsage::default()
                     },
                 ),
@@ -2358,7 +2356,7 @@ mod tests {
             let header = row(pane.y);
             assert_eq!(
                 header.split_whitespace().collect::<Vec<_>>().join(" "),
-                "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"
+                "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"
             );
             let selected = row(pane.bottom() - 1);
             for (label, value) in [
@@ -2368,7 +2366,6 @@ mod tests {
                 ("%", "50%"),
                 ("Σ↑", "1.23k"),
                 ("↻", "7"),
-                ("$", "$0.1250"),
             ] {
                 let end =
                     UnicodeWidthStr::width(&header[..header.find(label).unwrap() + label.len()]);
@@ -2380,13 +2377,10 @@ mod tests {
                 );
                 assert_eq!(cells[end - value.len() - 1], ' ');
             }
-            assert!(header.ends_with('$'), "{header}");
-            assert!(selected.ends_with("$0.1250"), "{selected}");
             assert!(selected.contains('▶'), "{selected}");
             let root = row(pane.y + 1);
             assert!(root.contains("root"), "{root}");
             assert!(!root.contains("stage9"), "split={split}: {root}");
-            assert!(root.ends_with("$0.2500"), "split={split}: {root}");
             for (label, value) in [
                 ("↑", "1.85k"),
                 ("↓", "135"),
@@ -2394,7 +2388,6 @@ mod tests {
                 ("%", "25%"),
                 ("Σ↑", "2.47k"),
                 ("↻", "8"),
-                ("$", "$0.2500"),
             ] {
                 let end =
                     UnicodeWidthStr::width(&header[..header.find(label).unwrap() + label.len()]);
@@ -2416,11 +2409,8 @@ mod tests {
         ctx.watch_tree = Some(&tree);
         ctx.watch_following = Some("root");
         for split in [false, true] {
-            for (pane_width, expected) in [
-                (29, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"),
-                (28, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"),
-                (11, "Run / stage"),
-            ] {
+            for (pane_width, expected) in [(28, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"), (11, "Run / stage")]
+            {
                 let area = Rect::new(5, 2, pane_width * 2, 4);
                 let pane = if split {
                     watch_panes(area).unwrap().0
@@ -3731,7 +3721,6 @@ mod tests {
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
                 turns: None,
-                cost_usd: None,
                 last_prompt_tokens: None,
                 last_cached_input_tokens: None,
                 ..Default::default()
@@ -3991,7 +3980,6 @@ mod tests {
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
                 turns: None,
-                cost_usd: None,
                 last_prompt_tokens: None,
                 last_cached_input_tokens: None,
                 ..Default::default()
@@ -4165,18 +4153,9 @@ mod tests {
         let mut app = App::new();
         app.chat_run_id = None;
         let stage = "構築🦀e\u{301}長いステージ".repeat(3);
-        for (id, started_at, prompt, cached, output, reasoning, turns, cost) in [
-            ("g1", "2025-01-01T12:13:26Z", 1_000, 260, 36, 5, 4, 0.25),
-            (
-                "g2",
-                "2025-01-01T12:02:55Z",
-                90_000,
-                90_000,
-                7,
-                123,
-                12,
-                12.5,
-            ),
+        for (id, started_at, prompt, cached, output, reasoning, turns) in [
+            ("g1", "2025-01-01T12:13:26Z", 1_000, 260, 36, 5, 4),
+            ("g2", "2025-01-01T12:02:55Z", 90_000, 90_000, 7, 123, 12),
         ] {
             let mut run = ActiveRun::new("running");
             run.started_at = started_at.into();
@@ -4187,7 +4166,6 @@ mod tests {
             run.completion_tokens = Some(output);
             run.reasoning_tokens = Some(reasoning);
             run.turns = Some(turns);
-            run.cost_usd = Some(cost);
             // Neither cache creation nor last-turn usage belongs in listing cells.
             run.cache_creation_input_tokens = Some(987_654);
             run.last_prompt_tokens = Some(100);
@@ -4201,17 +4179,17 @@ mod tests {
         ctx.watch_selection = Some("g1");
         let view = RunsView::new();
         let expected = [
-            ["740", "36", "5", "26%", "1k", "4", "$0.2500"],
-            ["0", "7", "123", "100%", "90k", "12", "$12.5000"],
+            ["740", "36", "5", "26%", "1k", "4"],
+            ["0", "7", "123", "100%", "90k", "12"],
         ];
         let mut wide = None;
         // Duration survives after usage is dropped, but yields to identity minima.
         for (width, metric_count, show_duration) in [
-            (240, 7, true),
+            (240, 6, true),
             (42, 3, true),
             (28, 0, true),
             (27, 0, false),
-            (240, 7, true),
+            (240, 6, true),
             (4, 0, false),
         ] {
             let area = Rect::new(0, 0, width, 20);

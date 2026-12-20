@@ -486,7 +486,7 @@ mod tests {
         let path = sandbox._dir.path().join("history.json");
         std::fs::write(
             &path,
-            r#"{"default_model": "cmd/true", "stages": [
+            r#"{"default_model": "openai/true", "stages": [
                 {"name": "work", "type": "agent", "prompt": ["Work"]}]}"#,
         )
         .unwrap();
@@ -733,7 +733,7 @@ mod tests {
         // An overlapping stale historical close must not stop a live start.
         // No subsequent log frame is required for the duration to advance.
         let exec_definition = StaticDefinition::from_expanded_bytes(
-            br#"{"default_model": "cmd/true", "stages": [{"name": "work", "type": "exec", "options": {"cmds": ["true"]}}]}"#,
+            br#"{"default_model": "openai/true", "stages": [{"name": "work", "type": "exec", "options": {"cmds": ["true"]}}]}"#,
             None,
             None,
         )
@@ -810,7 +810,7 @@ mod tests {
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig, RunUsage};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixture.json");
-        std::fs::write(&path, r#"{"default_model": "cmd/true", "stages": []}"#).unwrap();
+        std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
         let definition =
             StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
                 .unwrap();
@@ -864,7 +864,6 @@ mod tests {
                     cached_input_tokens: entry["cached_input_tokens"].as_u64(),
                     cache_creation_input_tokens: entry["cache_creation_input_tokens"].as_u64(),
                     turns: entry["turns"].as_u64(),
-                    cost_usd: entry["cost_usd"].as_f64(),
                 };
                 super::RunListing {
                     root_stage: String::new(),
@@ -1064,7 +1063,7 @@ mod tests {
             let mut app = App::new();
             let mut runs = listing_fixture(&serde_json::json!({"gremlins":[{
                 "id":"run", "status":status, "prompt_tokens":12800,
-                "completion_tokens":200, "turns":16, "cost_usd":0.5
+                "completion_tokens":200, "turns":16
             }]}));
             reconcile_store_snapshot(&mut app, 0, 0, &runs);
             assert_eq!(app.active_runs["run"].prompt_tokens, Some(12800));
@@ -1077,7 +1076,6 @@ mod tests {
             assert_eq!(run.prompt_tokens, Some(13600));
             assert_eq!(run.completion_tokens, Some(200));
             assert_eq!(run.turns, Some(16));
-            assert_eq!(run.cost_usd, Some(0.5));
             assert_eq!(run.last_prompt_tokens, Some(800));
             assert_eq!(run.last_cached_input_tokens, Some(100));
         }
@@ -1178,47 +1176,30 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_without_cost_preserves_known_cost() {
-        let mut app = App::new();
-        let initial = listing_fixture(&serde_json::json!({"gremlins":[{
-            "id":"run", "status":"running", "prompt_tokens":100,
-            "turns":1, "cost_usd":0.125
-        }]}));
-        reconcile_store_snapshot(&mut app, 0, 0, &initial);
-        let refreshed = listing_fixture(&serde_json::json!({"gremlins":[{
-            "id":"run", "status":"done"
-        }]}));
-        reconcile_store_snapshot(&mut app, 1, 1, &refreshed);
-        let run = &app.active_runs["run"];
-        assert_eq!(run.cost_usd, Some(0.125));
-        assert_eq!(run.prompt_tokens, None);
-        assert_eq!(run.turns, Some(0));
-    }
-
-    #[test]
     fn terminal_snapshot_usage_cases() {
         for status in ["done", "failed", "stopped"] {
-            for (case, missing, cost) in [
-                ("store_snapshot_repairs_terminal_usage_preserving_last_turn", false, Some(0.125)),
-                ("terminal_resync_clears_missing_counters_and_merges_cost_preserving_last_turn/no_cost", true, None),
-                ("terminal_resync_clears_missing_counters_and_merges_cost_preserving_last_turn/zero_cost", true, Some(0.0)),
-                ("terminal_resync_clears_missing_counters_and_merges_cost_preserving_last_turn/paid", true, Some(0.25)),
+            for (case, missing) in [
+                ("repairs_terminal_usage", false),
+                ("clears_missing_counters", true),
             ] {
                 let runs = listing_fixture(&if missing {
-                    serde_json::json!({"gremlins":[{"id":"run", "status":status, "cost_usd":cost}]})
+                    serde_json::json!({"gremlins":[{"id":"run", "status":status}]})
                 } else {
                     serde_json::json!({"gremlins":[{
                         "id":"run", "status":status, "prompt_tokens":1000,
                         "completion_tokens":0, "reasoning_tokens":7,
                         "cached_input_tokens":400, "cache_creation_input_tokens":20,
-                        "turns":3, "cost_usd":0.125
+                        "turns":3
                     }]})
                 });
                 let mut app = App::new();
                 if missing {
                     app.on_run_started("run".into(), "pipeline".into(), "work".into());
                     app.on_token_usage("run".into(), Some(80), Some(30));
-                    assert!(super::reconcile_store_snapshot(&mut app, 1, 1, &runs).is_empty(), "{case}/{status}");
+                    assert!(
+                        super::reconcile_store_snapshot(&mut app, 1, 1, &runs).is_empty(),
+                        "{case}/{status}"
+                    );
                 } else {
                     app.upsert_run_from_listing(&runs[0]);
                     let run = app.active_runs.get_mut("run").unwrap();
@@ -1229,12 +1210,22 @@ mod tests {
                 }
                 let run = &app.active_runs["run"];
                 assert_eq!(run.status, status, "{case}/{status}");
-                assert_eq!((run.prompt_tokens, run.completion_tokens, run.reasoning_tokens,
-                    run.cached_input_tokens, run.cache_creation_input_tokens, run.turns),
-                    if missing { (None, None, None, None, None, Some(0)) }
-                    else { (Some(1000), Some(0), Some(7), Some(400), Some(20), Some(3)) },
-                    "{case}/{status}");
-                assert_eq!(run.cost_usd, cost, "{case}/{status}");
+                assert_eq!(
+                    (
+                        run.prompt_tokens,
+                        run.completion_tokens,
+                        run.reasoning_tokens,
+                        run.cached_input_tokens,
+                        run.cache_creation_input_tokens,
+                        run.turns
+                    ),
+                    if missing {
+                        (None, None, None, None, None, Some(0))
+                    } else {
+                        (Some(1000), Some(0), Some(7), Some(400), Some(20), Some(3))
+                    },
+                    "{case}/{status}"
+                );
                 assert_eq!(run.last_prompt_tokens, Some(80), "{case}/{status}");
                 assert_eq!(run.last_cached_input_tokens, Some(30), "{case}/{status}");
             }
@@ -1246,55 +1237,52 @@ mod tests {
         for status in ["done", "failed", "stopped"] {
             for existing in [false, true] {
                 for counters in [false, true] {
-                    for cost in [None, Some(0.0), Some(0.25)] {
-                        let mut runs = listing_fixture(&serde_json::json!({"gremlins":[{
-                            "id":"run", "status":status, "cost_usd":cost
-                        }]}));
-                        let usage = &mut runs[0].view.usage;
-                        if counters {
-                            usage.prompt_tokens = Some(1000);
-                            usage.completion_tokens = Some(0);
-                            usage.reasoning_tokens = Some(50);
-                            usage.cached_input_tokens = Some(400);
-                            usage.cache_creation_input_tokens = Some(20);
-                            usage.turns = Some(3);
-                        }
-                        let mut actual = App::new();
-                        let mut expected = App::new();
-                        for app in [&mut actual, &mut expected] {
-                            if existing {
-                                app.on_run_started("run".into(), "pipeline".into(), "work".into());
-                                app.on_token_usage("run".into(), Some(80), Some(30));
-                            }
-                        }
-
-                        expected.update_run_status("run", status);
-                        expected.on_token_usage("run".into(), None, None);
-                        assert!(reconcile_store_snapshot(&mut actual, 1, 1, &runs).is_empty());
-                        let usage_fields = |run: &super::super::render_context::ActiveRun| {
-                            (
-                                run.prompt_tokens,
-                                run.completion_tokens,
-                                run.reasoning_tokens,
-                                run.cached_input_tokens,
-                                run.cache_creation_input_tokens,
-                                run.turns,
-                                run.cost_usd,
-                                run.last_prompt_tokens,
-                                run.last_cached_input_tokens,
-                            )
-                        };
-                        let expected_run = expected.active_runs.get_mut("run").unwrap();
-                        expected_run.replace_usage(&runs[0].view.usage);
-                        assert_eq!(
-                            usage_fields(&actual.active_runs["run"]),
-                            usage_fields(expected_run),
-                            "status={status}, existing={existing}, counters={counters}, cost={cost:?}",
-                        );
-                        assert_eq!(actual.active_runs["run"].status, status);
-                        assert_eq!(actual.watch_selection, expected.watch_selection);
-                        assert_eq!(actual.watch_selection.as_deref(), Some("run"));
+                    let mut runs = listing_fixture(&serde_json::json!({"gremlins":[{
+                        "id":"run", "status":status
+                    }]}));
+                    let usage = &mut runs[0].view.usage;
+                    if counters {
+                        usage.prompt_tokens = Some(1000);
+                        usage.completion_tokens = Some(0);
+                        usage.reasoning_tokens = Some(50);
+                        usage.cached_input_tokens = Some(400);
+                        usage.cache_creation_input_tokens = Some(20);
+                        usage.turns = Some(3);
                     }
+                    let mut actual = App::new();
+                    let mut expected = App::new();
+                    for app in [&mut actual, &mut expected] {
+                        if existing {
+                            app.on_run_started("run".into(), "pipeline".into(), "work".into());
+                            app.on_token_usage("run".into(), Some(80), Some(30));
+                        }
+                    }
+
+                    expected.update_run_status("run", status);
+                    expected.on_token_usage("run".into(), None, None);
+                    assert!(reconcile_store_snapshot(&mut actual, 1, 1, &runs).is_empty());
+                    let usage_fields = |run: &super::super::render_context::ActiveRun| {
+                        (
+                            run.prompt_tokens,
+                            run.completion_tokens,
+                            run.reasoning_tokens,
+                            run.cached_input_tokens,
+                            run.cache_creation_input_tokens,
+                            run.turns,
+                            run.last_prompt_tokens,
+                            run.last_cached_input_tokens,
+                        )
+                    };
+                    let expected_run = expected.active_runs.get_mut("run").unwrap();
+                    expected_run.replace_usage(&runs[0].view.usage);
+                    assert_eq!(
+                        usage_fields(&actual.active_runs["run"]),
+                        usage_fields(expected_run),
+                        "status={status}, existing={existing}, counters={counters}",
+                    );
+                    assert_eq!(actual.active_runs["run"].status, status);
+                    assert_eq!(actual.watch_selection, expected.watch_selection);
+                    assert_eq!(actual.watch_selection.as_deref(), Some("run"));
                 }
             }
         }
@@ -1389,7 +1377,6 @@ mod tests {
         assert_eq!(done.cached_input_tokens, Some(40));
         assert_eq!(done.cache_creation_input_tokens, Some(5));
         assert_eq!(done.turns, Some(2));
-        assert_eq!(done.cost_usd, Some(0.125));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1430,7 +1417,6 @@ mod tests {
         assert_eq!(run.cached_input_tokens, Some(40));
         assert_eq!(run.cache_creation_input_tokens, Some(5));
         assert_eq!(run.turns, Some(6));
-        assert_eq!(run.cost_usd, Some(0.125));
         fetch_runs(&sender, 2);
         let current_generation = 3;
         let ResultEvent::Snapshot { generation, runs } = receive(&mut receiver).await else {
@@ -1463,7 +1449,6 @@ mod tests {
                 cached_input_tokens: Some(40000),
                 cache_creation_input_tokens: Some(10000),
                 turns: Some(3),
-                cost_usd: Some(1.25),
                 ..Default::default()
             },
         );
@@ -1478,7 +1463,6 @@ mod tests {
                 cache_creation_input_tokens: Some(0),
                 reasoning_tokens: Some(0),
                 turns: Some(0),
-                cost_usd: Some(0.0),
                 ..Default::default()
             },
         );
@@ -1491,11 +1475,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        for (id, ended, cost) in [
-            ("gr-old", Some("2025-01-01T01:02:00Z"), Some(1.25)),
-            ("gr-new", None, None),
-            ("gr-zero", None, Some(0.0)),
-            ("gr-missing-reads", None, None),
+        for (id, ended) in [
+            ("gr-old", Some("2025-01-01T01:02:00Z")),
+            ("gr-new", None),
+            ("gr-zero", None),
+            ("gr-missing-reads", None),
         ] {
             let path = gremlins::config::state_root().join(format!("{id}-0001/state.json"));
             let mut state: serde_json::Value =
@@ -1504,27 +1488,26 @@ mod tests {
                 state["started_at"] = "2025-01-01T00:00:00Z".into();
                 state["ended_at"] = ended.into();
             }
-            state["total_cost_usd"] = serde_json::json!(cost);
             std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
         }
         let mut runs = list_runs();
         runs.reverse(); // Formatting, not discovery, must impose date order.
         let expected = [
-            "ID                STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻        $  LAUNCH                                                  ",
-            "gr-old            done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  20k  2k  500  67%  60k  3  $1.2500  gremlins launch a-very-long-definition.json --model test",
-            "gr-new            done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -        -  gremlins launch a-very-long-definition.json --model test",
-            "gr-zero           done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  $0.0000  gremlins launch a-very-long-definition.json --model test",
-            "gr-missing-reads  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -        -  gremlins launch a-very-long-definition.json --model test",
+            "ID                STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻  LAUNCH                                                  ",
+            "gr-old            done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  20k  2k  500  67%  60k  3  gremlins launch a-very-long-definition.json --model test",
+            "gr-new            done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -  gremlins launch a-very-long-definition.json --model test",
+            "gr-zero           done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  gremlins launch a-very-long-definition.json --model test",
+            "gr-missing-reads  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -  gremlins launch a-very-long-definition.json --model test",
         ];
         assert_eq!(format_listings_with_width(&runs, None), expected);
         let narrow = [
-            "ID                STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻        $  LAUNCH              ",
-            "gr-old            done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  20k  2k  500  67%  60k  3  $1.2500  gremlins launch a-v…",
-            "gr-new            done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -        -  gremlins launch a-v…",
-            "gr-zero           done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  $0.0000  gremlins launch a-v…",
-            "gr-missing-reads  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -        -  gremlins launch a-v…",
+            "ID                STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻  LAUNCH              ",
+            "gr-old            done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  20k  2k  500  67%  60k  3  gremlins launch a-v…",
+            "gr-new            done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -  gremlins launch a-v…",
+            "gr-zero           done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  gremlins launch a-v…",
+            "gr-missing-reads  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -  gremlins launch a-v…",
         ];
-        assert_eq!(format_listings_with_width(&runs, Some(130)), narrow);
+        assert_eq!(format_listings_with_width(&runs, Some(121)), narrow);
         assert_eq!(format_listings(&[]).len(), 1);
         assert!(format_listings(&[])[0].starts_with("ID"));
         let (sender, mut receiver) = mpsc::unbounded_channel();

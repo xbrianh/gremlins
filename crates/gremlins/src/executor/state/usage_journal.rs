@@ -25,8 +25,6 @@ pub(crate) struct NativeJournal {
     #[serde(skip)]
     totals: BTreeMap<String, u64>,
     #[serde(skip)]
-    cost_usd: Option<f64>,
-    #[serde(skip)]
     stages: BTreeMap<(String, String, String), BTreeMap<String, u64>>,
 }
 
@@ -34,7 +32,6 @@ struct PreparedProjection {
     checkpoint: Option<Vec<u8>>,
     rows: Vec<u8>,
     totals: Value,
-    cost: Option<f64>,
     revision: u64,
 }
 
@@ -42,7 +39,6 @@ struct PendingUpdate {
     key: (String, String, String),
     stage: BTreeMap<String, u64>,
     totals: BTreeMap<String, u64>,
-    cost_usd: Option<f64>,
 }
 
 impl NativeJournal {
@@ -71,16 +67,6 @@ impl NativeJournal {
             }
             return Ok(None);
         }
-        let cost_usd = match record.usage.cost_usd {
-            Some(cost) => {
-                let total = self.cost_usd.unwrap_or_default() + cost;
-                if !total.is_finite() {
-                    return Err(StateError::Other("native usage cost overflow".into()));
-                }
-                Some(total)
-            }
-            None => self.cost_usd,
-        };
         let values = counters(record)?;
         let key = (
             record.corr_id.run().unwrap().into(),
@@ -91,12 +77,7 @@ impl NativeJournal {
         let mut totals = self.totals.clone();
         add(&mut stage, values.clone())?;
         add(&mut totals, values)?;
-        Ok(Some(PendingUpdate {
-            key,
-            stage,
-            totals,
-            cost_usd,
-        }))
+        Ok(Some(PendingUpdate { key, stage, totals }))
     }
 
     fn index_record(&mut self, record: &UsageRecord) -> Result<bool, StateError> {
@@ -105,7 +86,6 @@ impl NativeJournal {
         };
         self.stages.insert(update.key, update.stage);
         self.totals = update.totals;
-        self.cost_usd = update.cost_usd;
         self.index
             .insert(record.usage.request_id.clone(), self.records.len());
         self.records.push(record.clone());
@@ -166,7 +146,6 @@ impl NativeJournal {
             };
             let acknowledged = durable_request == Some(parts.usage.request_id.as_str());
             self.index_record(&UsageRecord {
-                kind: parts.kind,
                 corr_id: parts.corr_id,
                 usage: parts.usage,
             })?;
@@ -230,7 +209,6 @@ impl NativeJournal {
                 prepared.checkpoint,
                 prepared.rows,
                 prepared.totals,
-                prepared.cost,
                 prepared.revision,
             )
             .await?;
@@ -252,13 +230,11 @@ impl NativeJournal {
             .then(|| serde_json::to_vec(self))
             .transpose()?;
         let totals = serde_json::to_value(&self.totals)?;
-        let cost = self.cost_usd.filter(|cost| *cost > 0.0);
         let revision = self.revision();
         Ok(PreparedProjection {
             checkpoint,
             rows,
             totals,
-            cost,
             revision,
         })
     }
@@ -276,9 +252,6 @@ fn validate_usage_line(record: &UsageRecord, line: &[u8]) -> Result<(), StateErr
     }
     let parts = crate::log_record::decode_usage_line(line)?
         .ok_or_else(|| StateError::Other("native usage event kind mismatch".into()))?;
-    if parts.kind != record.kind {
-        return Err(StateError::Other("native usage event kind mismatch".into()));
-    }
     if parts.corr_id != record.corr_id
         || serde_json::to_value(&parts.usage)? != serde_json::to_value(&record.usage)?
     {

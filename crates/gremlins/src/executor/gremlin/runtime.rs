@@ -3,12 +3,11 @@ use std::collections::HashMap;
 use serde_json::{Map, Value};
 
 use super::{bootstrap_script, register_stage_inputs, resolve_env, Gremlin};
-use crate::clients::client::Client;
 use crate::definition::{GremlinDefinition, StaticDefinition};
 use crate::executor::RunError;
 
 impl Gremlin {
-    /// Load the definition, build the registry, create the client, and resolve the
+    /// Load the definition, build the registry, and resolve the
     /// environment — everything a handle needs before it can run a stage.
     ///
     /// Deferred out of the constructors so that a handle which is only read (or
@@ -52,18 +51,11 @@ impl Gremlin {
 
         let definition = self.load_runtime_definition(resume_cursor.as_ref())?;
         self.runtime_config.resolved_model_selection = definition.resolved_model_selection.clone();
-        let (client, env) = self
+        let env = self
             .resolve_runtime_inputs(&definition, resume_cursor.is_none())
             .await?;
 
-        self.install_runtime(
-            definition,
-            loop_iter,
-            resume_cursor,
-            resume_from,
-            client,
-            env,
-        );
+        self.install_runtime(definition, loop_iter, resume_cursor, resume_from, env);
         Ok(())
     }
 
@@ -137,18 +129,7 @@ impl Gremlin {
         &self,
         definition: &StaticDefinition,
         register_inputs: bool,
-    ) -> Result<(Client, HashMap<String, String>), RunError> {
-        // An unusable client must not abort a run: the state directory, the
-        // workspace and the artifacts all have to exist before any stage can
-        // run, and failing here would leave the operator with no run at all to
-        // debug. `cmd/true` is the harness's own no-op client, so a bad spec
-        // degrades to a run that does nothing rather than one that never starts,
-        // while the definition's
-        // declared `default_model` stays on record in `state.json`.
-        let client = Client::from_uri(definition.default_model.clone()).unwrap_or_else(|_| {
-            Client::parse("cmd/true").expect("'cmd/true' is always a valid model spec")
-        });
-
+    ) -> Result<HashMap<String, String>, RunError> {
         if register_inputs {
             register_stage_inputs(
                 self.state.store_ref(),
@@ -166,21 +147,23 @@ impl Gremlin {
             &self.runtime_config.base_process_env,
             &self.stage_inputs,
         )?;
-        Ok((client, env))
+        Ok(env)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn install_runtime(
         &mut self,
         mut definition: StaticDefinition,
         loop_iter: String,
         resume_cursor: Option<Value>,
         resume_from: Option<&str>,
-        client: Client,
         env: HashMap<String, String>,
     ) {
         // Nothing below this line can fail, so this is the commit point.
-        let default_model = definition.default_model.to_string();
+        let default_model = definition
+            .default_model
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
         if let Some(name) = resume_from {
             definition.goto(name);
         }
@@ -188,7 +171,6 @@ impl Gremlin {
         self.loop_iter = loop_iter;
         self.resume_cursor = resume_cursor;
         self.native_definition = None;
-        self.client = client;
 
         // Populate clean commands from the definition if not already set
         // (forked children inherit them from the parent).

@@ -3,9 +3,8 @@ use super::*;
 use crate::events::emit_corr_event;
 use crate::executor::run_log::RunLog;
 use crate::executor::state::usage_journal::NativeJournal;
-use crate::executor::state::usage_projection::{counters, projection_path};
+use crate::executor::state::usage_projection::projection_path;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::path::Path;
 
 fn seed(initial: Value) -> (tempfile::TempDir, Arc<FileSystemStateStore>) {
@@ -40,7 +39,6 @@ fn rows(dir: &Path) -> Vec<Value> {
 
 fn record(run: &str, execution: &str, request: &str, tokens: u64) -> UsageRecord {
     UsageRecord {
-        kind: UsageRecordKind::Request,
         corr_id: CorrId::new()
             .with_run(run)
             .with_stage("pipeline.agent")
@@ -177,7 +175,6 @@ fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
     let total = ledger.totals(&[CorrId::new().with_run("run")]);
     assert_eq!(total.prompt_tokens, Some(18));
     assert_eq!(total.turns, Some(2));
-    assert_eq!(total.cost_usd, None);
     assert!(gremlin.definition.is_stub());
     assert_eq!(ledger_files(dir.path()), before);
     std::fs::write(
@@ -195,18 +192,15 @@ fn usage_ledger_prefix_union_and_native_counter_semantics() {
     let (dir, _) = seed(json!({}));
     let mut first = record("run", "one", "first", 0);
     first.corr_id = first.corr_id.with_stage("inspect.left");
-    first.usage.cost_usd = Some(0.0);
     first.usage.usage.turns = 9;
-    let mut aggregate = record("run", "two", "aggregate", 13);
-    aggregate.kind = UsageRecordKind::ReportedAggregate;
-    aggregate.corr_id = aggregate.corr_id.with_stage("inspect.right");
-    aggregate.usage.usage.turns = 4;
-    aggregate.usage.cost_usd = Some(0.25);
+    let mut second = record("run", "two", "second", 13);
+    second.corr_id = second.corr_id.with_stage("inspect.right");
+    second.usage.usage.turns = 4;
     let mut failed = record("run", "three", "failed", 999);
     failed.corr_id = failed.corr_id.with_stage("inspection");
     failed.usage.reported = false;
     failed.usage.completed = false;
-    let bytes: Vec<u8> = [&first, &aggregate, &failed]
+    let bytes: Vec<u8> = [&first, &second, &failed]
         .into_iter()
         .flat_map(log_line)
         .collect();
@@ -222,11 +216,9 @@ fn usage_ledger_prefix_union_and_native_counter_semantics() {
     assert_eq!(total.revision, 3);
     assert_eq!(total.prompt_tokens, Some(13));
     assert_eq!(total.completion_tokens, None);
-    assert_eq!(total.turns, Some(5));
-    assert_eq!(total.cost_usd, Some(0.25));
+    assert_eq!(total.turns, Some(2));
     let zero = ledger.totals(&[first.corr_id]);
     assert_eq!(zero.prompt_tokens, Some(0));
-    assert_eq!(zero.cost_usd, Some(0.0));
     let failed = ledger.totals(&[failed.corr_id]);
     assert_eq!(failed.prompt_tokens, None);
     assert_eq!(failed.turns, Some(0));
@@ -269,7 +261,6 @@ fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
     assert_eq!(total.prompt_tokens, Some(23));
     assert_eq!(total.turns, Some(4));
     assert_eq!(total.completion_tokens, None);
-    assert_eq!(total.cost_usd, None);
     // General prefix totals still include descendant runs with the same stage.
     assert_eq!(
         ledger
@@ -374,7 +365,6 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
     entry.usage.usage.reasoning_tokens = Some(2);
     entry.usage.usage.cached_input_tokens = Some(1);
     entry.usage.usage.cache_creation_input_tokens = Some(4);
-    entry.usage.cost_usd = Some(0.125);
     store.account_event(&entry).unwrap();
     store.recover_usage().unwrap();
     let gremlin = ledger_gremlin(dir.path());
@@ -388,7 +378,6 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
     assert_eq!(expected.reasoning_tokens, Some(2));
     assert_eq!(expected.cached_input_tokens, Some(1));
     assert_eq!(expected.cache_creation_input_tokens, Some(4));
-    assert_eq!(expected.cost_usd, Some(0.125));
     let log_path = dir
         .path()
         .join(super::super::state::contracts::RUN_LOG_BLOB);
@@ -424,8 +413,7 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
 
 #[test]
 fn usage_ledger_empty_legacy_store_ignores_derived_totals() {
-    let (dir, _) =
-        seed(json!({"usage_revision":42,"token_usage":{"prompt_tokens":900},"total_cost_usd":9}));
+    let (dir, _) = seed(json!({"usage_revision":42,"token_usage":{"prompt_tokens":900}}));
     std::fs::write(dir.path().join("token_usage.jsonl"), b"legacy\n").unwrap();
     let before = ledger_files(dir.path());
     let ledger = ledger_gremlin(dir.path()).usage_ledger().unwrap();
@@ -486,19 +474,6 @@ fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
     }
 }
 
-fn aggregate_usage(value: Value, completed: bool) -> Option<ModelCallUsage> {
-    let usage: UsageStats = serde_json::from_value(value).unwrap();
-    ModelCallUsage::stage_aggregate(
-        "execution",
-        "provider",
-        "model",
-        "agent",
-        completed,
-        &usage,
-        None,
-    )
-}
-
 #[test]
 fn shared_execution_projects_each_corr_path_independently_of_record_order() {
     let mut expected = None;
@@ -543,90 +518,6 @@ fn shared_execution_projects_each_corr_path_independently_of_record_order() {
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
         expected = Some(before);
     }
-}
-
-#[test]
-fn cost_overflow_preserves_accepted_accounting_and_recovery() {
-    let (dir, store) = seed(json!({}));
-    let mut first = record("cost-run", "first", "first:aggregate", 10);
-    first.kind = UsageRecordKind::ReportedAggregate;
-    first.usage.cost_usd = Some(1e308);
-    store.account_event(&first).unwrap();
-    // A duplicate must be deduplicated before attempting to sum its cost.
-    store.account_event(&first).unwrap();
-    let state = read_json(dir.path(), "state.json");
-    assert_eq!(state["total_cost_usd"], 1e308);
-    let checkpoint = std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap();
-    let log = std::fs::read(dir.path().join("log")).unwrap();
-    let usage_rows = std::fs::read(dir.path().join("token_usage.jsonl")).unwrap();
-
-    let mut second = record("cost-run", "second", "second:aggregate", 20);
-    second.kind = UsageRecordKind::ReportedAggregate;
-    second.usage.cost_usd = Some(1e308);
-    let error = store.account_event(&second).unwrap_err();
-    assert!(
-        matches!(error, super::super::state::contracts::StateError::Other(ref message)
-        if message == "native usage cost overflow")
-    );
-    assert_eq!(read_json(dir.path(), "state.json"), state);
-    assert_eq!(
-        std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
-        checkpoint
-    );
-    assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
-    assert_eq!(
-        std::fs::read(dir.path().join("token_usage.jsonl")).unwrap(),
-        usage_rows
-    );
-
-    // The rejected request remains available for a valid retry.
-    second.usage.cost_usd = Some(0.0);
-    store.account_event(&second).unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 30);
-    drop(store);
-    let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
-    reopened.recover_usage().unwrap();
-    assert_eq!(read_json(dir.path(), "state.json")["total_cost_usd"], 1e308);
-    assert_eq!(checkpoint_records(dir.path()), 2);
-}
-
-#[test]
-fn cost_projection_replays_log_and_never_writes_zero() {
-    for cost in [0.0, 0.5] {
-        let (dir, store) = seed(json!({"total_cost_usd": 99.0}));
-        store.recover_usage().unwrap();
-        let mut entry = record("cost-run", "execution", "execution:aggregate", 0);
-        entry.kind = UsageRecordKind::ReportedAggregate;
-        entry.usage = ModelCallUsage::stage_aggregate(
-            "execution",
-            "cmd",
-            "model",
-            "agent",
-            true,
-            &serde_json::from_value(json!({"turns": 0})).unwrap(),
-            Some(cost),
-        )
-        .unwrap();
-        // Recover an accepted event beyond the last checkpoint, not its cached projection.
-        std::fs::write(dir.path().join("log"), log_line(&entry)).unwrap();
-        drop(store);
-        let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
-        for _ in 0..2 {
-            reopened.recover_usage().unwrap();
-            let state = read_json(dir.path(), "state.json");
-            if cost == 0.0 {
-                assert!(state.get("total_cost_usd").is_none());
-            } else {
-                assert_eq!(state["total_cost_usd"], cost);
-            }
-        }
-    }
-    let native = record("native", "execution", "request", 10);
-    assert_eq!(native.usage.cost_usd, None);
-    assert!(serde_json::to_value(native.usage)
-        .unwrap()
-        .get("cost_usd")
-        .is_none());
 }
 
 #[tokio::test]
@@ -722,7 +613,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     let grandchild = record(nested, "grandchild-execution", "grandchild-request", 20);
     emit_corr_event(
         &grandchild.corr_id,
-        EventKind::ReportedAggregate {
+        EventKind::ModelCallUsage {
             usage: grandchild.usage.clone(),
         },
     );
@@ -775,7 +666,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     );
     emit_corr_event(
         &grandchild.corr_id,
-        EventKind::ReportedAggregate {
+        EventKind::ModelCallUsage {
             usage: grandchild.usage,
         },
     );
@@ -784,101 +675,6 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     assert_eq!(checkpoint_records(dir.path()), 2);
     assert_eq!(rows(dir.path()), projected);
     assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
-}
-
-#[test]
-fn stage_aggregate_omits_empty_usage() {
-    assert!(aggregate_usage(json!({"turns": 0}), true).is_none());
-    let failed = aggregate_usage(json!({"turns": 0}), false).unwrap();
-    assert!(!failed.reported);
-    assert!(!failed.completed);
-    assert_eq!(
-        serde_json::to_value(failed.usage).unwrap(),
-        json!({"turns": 0})
-    );
-}
-
-#[test]
-fn stage_aggregate_preserves_turns_without_reporting_tokens() {
-    for completed in [false, true] {
-        let aggregate = aggregate_usage(json!({"turns": 7}), completed).unwrap();
-        assert!(!aggregate.reported);
-        assert_eq!(aggregate.completed, completed);
-        assert_eq!(
-            serde_json::to_value(&aggregate.usage).unwrap(),
-            json!({"turns": if completed { 7 } else { 0 }})
-        );
-        let mut record = record("aggregate-turns", "execution", "unused", 0);
-        record.kind = UsageRecordKind::ReportedAggregate;
-        record.usage = aggregate;
-        assert_eq!(
-            counters(&record).unwrap(),
-            BTreeMap::from([("turns".into(), if completed { 7 } else { 0 })])
-        );
-    }
-}
-
-#[test]
-fn stage_aggregate_reports_each_present_token_including_zero() {
-    for field in [
-        "prompt_tokens",
-        "completion_tokens",
-        "cached_input_tokens",
-        "cache_creation_input_tokens",
-        "reasoning_tokens",
-    ] {
-        for tokens in [0, 19] {
-            let mut usage = json!({"turns": 0});
-            usage[field] = json!(tokens);
-            let aggregate = aggregate_usage(usage.clone(), true).unwrap();
-            assert!(aggregate.reported, "{field}={tokens}");
-            assert_eq!(serde_json::to_value(aggregate.usage).unwrap(), usage);
-        }
-    }
-}
-
-#[test]
-fn stage_aggregate_preserves_metadata_completion_and_usage() {
-    let usage: UsageStats = serde_json::from_value(json!({
-        "prompt_tokens": 11,
-        "completion_tokens": 12,
-        "cached_input_tokens": 0,
-        "cache_creation_input_tokens": 14,
-        "reasoning_tokens": 15,
-        "turns": 6
-    }))
-    .unwrap();
-    for completed in [false, true] {
-        let aggregate = ModelCallUsage::stage_aggregate(
-            "stage-run",
-            "backend",
-            "model-name",
-            "agent-name",
-            completed,
-            &usage,
-            if completed { None } else { Some(0.5) },
-        )
-        .unwrap();
-        assert_eq!(aggregate.request_id, "stage-run:aggregate");
-        assert_eq!(aggregate.request_kind, "stage_aggregate");
-        assert_eq!(aggregate.provider, "backend");
-        assert_eq!(aggregate.model, "model-name");
-        assert_eq!(aggregate.agent_id, "agent-name");
-        assert_eq!(aggregate.completed, completed);
-        assert_eq!(aggregate.reported, completed);
-        if !completed {
-            assert_eq!(aggregate.cost_usd, None);
-        }
-        assert!(aggregate.raw.is_null());
-        assert_eq!(
-            serde_json::to_value(aggregate.usage).unwrap(),
-            if completed {
-                serde_json::to_value(&usage).unwrap()
-            } else {
-                json!({"turns": 0})
-            }
-        );
-    }
 }
 
 #[test]
@@ -900,145 +696,6 @@ fn projection_path_requires_stage_and_execution_identity() {
         .with_stage("pipeline.agent")
         .with_stage_run_id("other-execution");
     assert_eq!(projection_path(&unregistered).unwrap(), "pipeline/agent");
-}
-
-#[test]
-fn legacy_record_defaults_to_request_and_aggregate_preserves_turns() {
-    let mut restored = record("kind", "execution", "request", 7);
-    restored.usage.usage.turns = 12;
-    assert_eq!(counters(&restored).unwrap()["turns"], 1);
-    restored.kind = UsageRecordKind::ReportedAggregate;
-    assert_eq!(counters(&restored).unwrap()["turns"], 12);
-    assert_eq!(counters(&restored).unwrap()["prompt_tokens"], 7);
-    let restored: UsageRecord =
-        serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
-    assert_eq!(restored.kind, UsageRecordKind::ReportedAggregate);
-}
-
-#[tokio::test]
-async fn aggregate_duplicate_conflict_and_projection_ordering() {
-    let run = "aggregate-dedup-order";
-    let (dir, store) = seed(json!({"cmd": "keep"}));
-    let collector = AccountingCollector::start(
-        run,
-        store.clone(),
-        RunLog::start(store, run.to_string(), None),
-    )
-    .unwrap();
-    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
-    let mut aggregate = record(run, "e1", "e1:aggregate", 17);
-    aggregate.corr_id = CorrId::new()
-        .with_run(run)
-        .with_stage("outer.cmd")
-        .with_stage_run_id("e1");
-    aggregate.usage.usage.turns = 2;
-    for _ in 0..2 {
-        emit_corr_event(
-            &aggregate.corr_id,
-            EventKind::ReportedAggregate {
-                usage: aggregate.usage.clone(),
-            },
-        );
-        let source = match receiver.recv().await {
-            Recv::Event(event) => event,
-            other => panic!("{other:?}"),
-        };
-        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
-            .await
-            .unwrap();
-        let Recv::Event(committed) = committed else {
-            panic!("missing commit")
-        };
-        assert_committed_snapshot(committed.kind(), dir.path());
-        assert!(committed.seq() > source.seq());
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 17, "turns": 2}));
-        let projected = rows(dir.path());
-        assert_eq!(projected.len(), 1);
-        assert_eq!(projected[0]["turns"], 2);
-        assert_eq!(projected[0]["prompt_tokens"], 17);
-        assert_eq!(projected[0]["run_id"], run);
-        assert_eq!(projected[0]["stage_run_id"], "e1");
-        assert_eq!(projected[0]["stage"], "outer.cmd");
-    }
-    collector.flush().await.unwrap();
-    assert!(receiver.try_recv().is_err());
-    assert_eq!(checkpoint_records(dir.path()), 1);
-    assert_eq!(
-        read_json(dir.path(), "usage_checkpoint.json")["records"][0]["kind"],
-        "reported_aggregate"
-    );
-    let log_before_conflict = std::fs::read(dir.path().join("log")).unwrap();
-    aggregate.usage.usage.prompt_tokens = Some(18);
-    emit_corr_event(
-        &aggregate.corr_id,
-        EventKind::ReportedAggregate {
-            usage: aggregate.usage,
-        },
-    );
-    for _ in 0..2 {
-        assert!(collector
-            .flush()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("conflicting duplicate"));
-    }
-    while let Ok(event) = receiver.try_recv() {
-        assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
-    }
-    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 17, "turns": 2}));
-    assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
-    assert_eq!(
-        std::fs::read(dir.path().join("log")).unwrap(),
-        log_before_conflict
-    );
-}
-
-#[test]
-fn record_kind_conflicts_do_not_charge_again() {
-    let (dir, store) = seed(json!({}));
-    let first = record("kind-conflict", "execution", "shared-id", 5);
-    store.account_event(&first).unwrap();
-    let mut aggregate = first.clone();
-    aggregate.kind = UsageRecordKind::ReportedAggregate;
-    assert!(store
-        .account_event(&aggregate)
-        .unwrap_err()
-        .to_string()
-        .contains("conflicting duplicate"));
-    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 5, "turns": 1}));
-}
-
-#[tokio::test]
-async fn aggregate_missing_execution_fails_without_commit() {
-    let run = "aggregate-missing-execution";
-    let (dir, store) = seed(json!({}));
-    let collector = AccountingCollector::start(
-        run,
-        store.clone(),
-        RunLog::start(store, run.to_string(), None),
-    )
-    .unwrap();
-    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
-    emit_corr_event(
-        &CorrId::new().with_run(run).with_stage("agent"),
-        EventKind::ReportedAggregate {
-            usage: record(run, "execution", "aggregate", 7).usage,
-        },
-    );
-    for _ in 0..2 {
-        assert!(collector
-            .flush()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("x:"));
-    }
-    assert_eq!(checkpoint_records(dir.path()), 0);
-    assert!(!dir.path().join("log").exists());
-    while let Ok(event) = receiver.try_recv() {
-        assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
-    }
 }
 
 #[tokio::test]
@@ -1067,13 +724,8 @@ async fn collector_is_shared_by_exact_run_until_last_owner_drops() {
 }
 
 fn log_line(entry: &UsageRecord) -> Vec<u8> {
-    let event = match entry.kind {
-        UsageRecordKind::Request => EventKind::ModelCallUsage {
-            usage: entry.usage.clone(),
-        },
-        UsageRecordKind::ReportedAggregate => EventKind::ReportedAggregate {
-            usage: entry.usage.clone(),
-        },
+    let event = EventKind::ModelCallUsage {
+        usage: entry.usage.clone(),
     };
     let dispatch = gremlins_magic_bus::DispatchEvent::new(entry.corr_id.clone(), event)
         .with_context(gremlins_magic_bus::EventContext {
@@ -1087,39 +739,36 @@ fn log_line(entry: &UsageRecord) -> Vec<u8> {
 
 #[test]
 fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
-    for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
-        let (dir, store) = seed(json!({"id": "mixed-parent", "cmd": "keep"}));
-        store.recover_usage().unwrap();
-        let mut pending = record("mixed-parent.child", "execution", "pending", 7);
-        pending.kind = kind;
-        pending.corr_id = pending.corr_id.with_stage("inspect.plan");
-        let log = log_line(&pending);
-        std::fs::write(dir.path().join("log"), &log).unwrap();
+    let (dir, store) = seed(json!({"id": "mixed-parent", "cmd": "keep"}));
+    store.recover_usage().unwrap();
+    let mut pending = record("mixed-parent.child", "execution", "pending", 7);
+    pending.corr_id = pending.corr_id.with_stage("inspect.plan");
+    let log = log_line(&pending);
+    std::fs::write(dir.path().join("log"), &log).unwrap();
 
-        let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
-        reopened.recover_usage().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
-        assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
-        let projected = rows(dir.path());
-        assert_eq!(projected.len(), 1);
-        let journal = read_json(dir.path(), "usage_checkpoint.json");
-        assert_eq!(checkpoint_records(dir.path()), 1);
-        assert_eq!(projected[0]["stage"], "inspect.plan");
-        assert_eq!(projected[0]["run_id"], "mixed-parent.child");
-        assert_eq!(projection_path(&pending.corr_id).unwrap(), "inspect/plan");
-        assert!(journal["records"][0].get("stage_path").is_none());
-        let logged: Value = serde_json::from_slice(&log).unwrap();
-        assert!(logged.get("accounting_stage_path").is_none());
-        let files = ["state.json", "token_usage.jsonl", "usage_checkpoint.json"];
-        let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
-        std::fs::remove_file(dir.path().join("usage_checkpoint.json")).unwrap();
-        let recovered = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
-        recovered.recover_usage().unwrap();
-        for (name, bytes) in files.iter().zip(before) {
-            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
-        }
-        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
+    let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    reopened.recover_usage().unwrap();
+    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
+    assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
+    let projected = rows(dir.path());
+    assert_eq!(projected.len(), 1);
+    let journal = read_json(dir.path(), "usage_checkpoint.json");
+    assert_eq!(checkpoint_records(dir.path()), 1);
+    assert_eq!(projected[0]["stage"], "inspect.plan");
+    assert_eq!(projected[0]["run_id"], "mixed-parent.child");
+    assert_eq!(projection_path(&pending.corr_id).unwrap(), "inspect/plan");
+    assert!(journal["records"][0].get("stage_path").is_none());
+    let logged: Value = serde_json::from_slice(&log).unwrap();
+    assert!(logged.get("accounting_stage_path").is_none());
+    let files = ["state.json", "token_usage.jsonl", "usage_checkpoint.json"];
+    let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
+    std::fs::remove_file(dir.path().join("usage_checkpoint.json")).unwrap();
+    let recovered = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    recovered.recover_usage().unwrap();
+    for (name, bytes) in files.iter().zip(before) {
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
     }
+    assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
 }
 
 #[test]
@@ -1219,7 +868,7 @@ fn different_append_does_not_charge_valid_unterminated_usage_tail() {
 #[test]
 fn mismatched_record_and_log_event_rejected_without_disk_changes() {
     for initialized in [false, true] {
-        for mismatch in ["usage", "identity", "kind", "stage"] {
+        for mismatch in ["usage", "identity", "stage"] {
             let (dir, store) = seed(json!({"cmd": "keep"}));
             if initialized {
                 store
@@ -1231,7 +880,6 @@ fn mismatched_record_and_log_event_rejected_without_disk_changes() {
             match mismatch {
                 "usage" => other.usage.usage.prompt_tokens = Some(10),
                 "identity" => other.corr_id = other.corr_id.with_run("other"),
-                "kind" => other.kind = UsageRecordKind::ReportedAggregate,
                 "stage" => other.corr_id = other.corr_id.with_stage("other.agent"),
                 _ => unreachable!(),
             }

@@ -671,7 +671,6 @@ impl LoopFixture {
                 agent_id: String::new(),
                 reported: true,
                 completed: true,
-                cost_usd: None,
                 raw: serde_json::Value::Null,
                 usage,
             };

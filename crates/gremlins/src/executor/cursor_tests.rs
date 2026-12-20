@@ -5,12 +5,13 @@ use crate::{
     builders::{
         agent::AgentBuilder, artifacts::output, composite::SequenceBuilder, exec::ExecBuilder,
     },
-    clients::CancelToken,
+    clients::{client::install_test_backend, error::ClientError, CancelToken},
     definition::StageSpec,
     model_uri::ModelURI,
+    test_support::ClosureBackend,
 };
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 fn snapshot(dir: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap()
@@ -37,11 +38,49 @@ fn writer_with_status(agent: bool, ready: &Path, release: &Path, status: i32) ->
         release.display()
     );
     if agent {
-        let command = format!(
-            "cmd/sh -c 'cat >/dev/null; printf one > \"$3\"/one.txt; printf two > \"$3\"/two.txt; {barrier}'"
+        let model =
+            ModelURI::parse(&format!("openai/cursor-writer-{}", uuid::Uuid::new_v4())).unwrap();
+        let (ready, release) = (ready.to_path_buf(), release.to_path_buf());
+        install_test_backend(
+            &model.to_string(),
+            Arc::new(ClosureBackend::new(
+                model.model().to_owned(),
+                move |params| {
+                    let dir = params.artifact_dir.as_ref().unwrap();
+                    std::fs::write(dir.join("one.txt"), "one").unwrap();
+                    std::fs::write(dir.join("two.txt"), "two").unwrap();
+                    std::fs::write(&ready, "").unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                    while !release.exists() {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(ClientError::Runtime {
+                                message: format!(
+                                    "timed out waiting for release: {}",
+                                    release.display()
+                                ),
+                            });
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    std::fs::write(ready.with_extension("finished"), "").unwrap();
+                    if params
+                        .cancel_token
+                        .as_ref()
+                        .is_some_and(|token| token.is_cancelled())
+                    {
+                        return Err(ClientError::Cancelled);
+                    }
+                    if status != 0 {
+                        return Err(ClientError::Runtime {
+                            message: format!("writer failed with status {status}"),
+                        });
+                    }
+                    Ok(serde_json::from_value(serde_json::json!({})).unwrap())
+                },
+            )),
         );
         AgentBuilder::new("writer")
-            .model(ModelURI::parse(&command).unwrap())
+            .model(model)
             .prompt("write {one} and {two}")
             .output("one", output("artifact://one.txt"))
             .output("two", output("artifact://two.txt"))
@@ -68,7 +107,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
     let mut definition = crate::definition::StaticDefinition::from_builder(
         crate::builders::definition::DefinitionBuilder::new(
             "cursor-test",
-            ModelURI::parse("cmd/true").unwrap(),
+            ModelURI::parse("openai/cursor-default").unwrap(),
         )
         .stage(stage),
     )
@@ -105,8 +144,11 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
         assert_eq!(snapshot(&dir)["cursor"]["name"], "writer");
         assert!(!store.is_registered("artifact://one.txt").await);
         assert!(!store.is_registered("artifact://two.txt").await);
-        // Release any command still being reaped after the future was dropped.
+        // Release the backend or command still running after the future was dropped.
         std::fs::write(&release, "").unwrap();
+        if agent {
+            wait_for(&ready.with_extension("finished")).await;
+        }
     } else {
         assert_eq!(snapshot(&dir)["cursor"]["done"], true);
         assert!(store.is_registered("artifact://one.txt").await);
@@ -143,7 +185,7 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
     let mut definition = crate::definition::StaticDefinition::from_builder(
         crate::builders::definition::DefinitionBuilder::new(
             "cursor-test",
-            ModelURI::parse("cmd/true").unwrap(),
+            ModelURI::parse("openai/cursor-default").unwrap(),
         )
         .stage(writer_with_status(
             agent,
@@ -229,7 +271,7 @@ async fn nested_repeat_cursor_records_iteration_and_zero_based_child() {
     let mut definition = crate::definition::StaticDefinition::from_builder(
         crate::builders::definition::DefinitionBuilder::new(
             "cursor-test",
-            ModelURI::parse("cmd/true").unwrap(),
+            ModelURI::parse("openai/cursor-default").unwrap(),
         )
         .stage(outer),
     )
@@ -277,7 +319,7 @@ async fn duplicate_publication(agent: bool) {
     let mut definition = crate::definition::StaticDefinition::from_builder(
         crate::builders::definition::DefinitionBuilder::new(
             "cursor-test",
-            ModelURI::parse("cmd/true").unwrap(),
+            ModelURI::parse("openai/cursor-default").unwrap(),
         )
         .stage(writer(agent, &ready, &release)),
     )
@@ -296,10 +338,17 @@ async fn duplicate_publication(agent: bool) {
 async fn missing_required_output_does_not_publish_sibling(agent: bool) {
     let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
     let stage = if agent {
+        let model = ModelURI::parse("openai/cursor-missing-required-output").unwrap();
+        install_test_backend(
+            &model.to_string(),
+            Arc::new(ClosureBackend::new(model.model().to_owned(), |params| {
+                let dir = params.artifact_dir.as_ref().unwrap();
+                std::fs::write(dir.join("one.txt"), "one").unwrap();
+                Ok(serde_json::from_value(serde_json::json!({})).unwrap())
+            })),
+        );
         AgentBuilder::new("writer")
-            .model(
-                ModelURI::parse("cmd/sh -c 'cat >/dev/null; printf one > \"$3\"/one.txt'").unwrap(),
-            )
+            .model(model)
             .prompt("write {one} and {two}")
             .output("one", output("artifact://one.txt"))
             .output("two", output("artifact://two.txt"))
@@ -316,7 +365,7 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
     let mut definition = crate::definition::StaticDefinition::from_builder(
         crate::builders::definition::DefinitionBuilder::new(
             "cursor-test",
-            ModelURI::parse("cmd/true").unwrap(),
+            ModelURI::parse("openai/cursor-default").unwrap(),
         )
         .stage(stage),
     )
@@ -350,11 +399,10 @@ async fn missing_required_agent_output_does_not_publish_sibling_or_advance_leaf(
     missing_required_output_does_not_publish_sibling(true).await;
 }
 
-// Exercise Ok(CompletedRun) with a nonzero status, not CmdBackend's Err path.
-struct CompletedStatusBackend(std::sync::atomic::AtomicI32);
+struct FailedOnceBackend(std::sync::atomic::AtomicBool);
 
 #[async_trait::async_trait]
-impl crate::clients::backend::Backend for CompletedStatusBackend {
+impl crate::clients::backend::Backend for FailedOnceBackend {
     async fn run(
         &self,
         params: crate::clients::backend::RunParams,
@@ -363,30 +411,26 @@ impl crate::clients::backend::Backend for CompletedStatusBackend {
         let dir = params.artifact_dir.unwrap();
         std::fs::write(dir.join("one.txt"), "one").unwrap();
         std::fs::write(dir.join("two.txt"), "two").unwrap();
-        Ok(serde_json::from_value(serde_json::json!({
-            "exit_code": self.0.swap(0, std::sync::atomic::Ordering::SeqCst)
-        }))
-        .unwrap())
+        if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ClientError::Runtime {
+                message: "agent failed".into(),
+            });
+        }
+        Ok(serde_json::from_value(serde_json::json!({})).unwrap())
     }
 
     fn model(&self) -> &str {
-        "completed-status"
-    }
-
-    fn accepts_commands(&self) -> bool {
-        false
+        "failed-once"
     }
 }
 
 #[tokio::test]
-async fn completed_nonzero_agent_keeps_outputs_private_and_allows_retry() {
+async fn retrying_failed_agent_publishes_outputs_and_completes_cursor() {
     let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
-    let model = ModelURI::parse("cmd/completed-status-regression").unwrap();
+    let model = ModelURI::parse("openai/failed-agent-regression").unwrap();
     crate::clients::client::install_test_backend(
         &model.to_string(),
-        std::sync::Arc::new(CompletedStatusBackend(std::sync::atomic::AtomicI32::new(
-            23,
-        ))),
+        std::sync::Arc::new(FailedOnceBackend(std::sync::atomic::AtomicBool::new(true))),
     );
     let mut definition = crate::definition::StaticDefinition::from_builder(
         crate::builders::definition::DefinitionBuilder::new("cursor-test", model.clone()).stage(
@@ -408,13 +452,6 @@ async fn completed_nonzero_agent_keeps_outputs_private_and_allows_retry() {
         matches!(result, Err(super::RunError::StageFailed { .. })),
         "{result:?}"
     );
-    assert!(!gremlin.state.is_registered("artifact://one.txt").await);
-    assert!(!gremlin.state.is_registered("artifact://two.txt").await);
-    assert_eq!(
-        snapshot(&gremlin.state.state_dir())["cursor"]["name"],
-        "writer"
-    );
-
     run_stage(&stage, &mut gremlin).await.unwrap();
     assert!(gremlin.state.is_registered("artifact://one.txt").await);
     assert!(gremlin.state.is_registered("artifact://two.txt").await);

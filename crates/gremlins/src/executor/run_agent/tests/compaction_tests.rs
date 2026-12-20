@@ -66,7 +66,7 @@ async fn chat_auto_compaction_policy_survives_clone_but_not_subagents() {
             fixture.gremlin.env.insert(ENV.into(), value.into());
         }
         let backend = Arc::new(CompactionBackend {
-            capture: UsageBackend::new(UsageMode::Capture, CmdOutcome::Success),
+            capture: UsageBackend::new(UsageMode::Capture, Outcome::Success),
         });
         fixture.backend("anthropic/compaction-table", backend.clone());
         assert_contains(fixture.run(1).await.unwrap_err().to_string(), CAPTURED);

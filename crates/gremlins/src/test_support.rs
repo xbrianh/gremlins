@@ -17,6 +17,10 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use crate::clients::backend::{Backend, RunParams};
+use crate::clients::error::ClientError;
+use crate::clients::protocol::CompletedRun;
+use crate::clients::InteractiveSession;
 use crate::config;
 
 #[path = "test_support/event_tests.rs"]
@@ -33,7 +37,46 @@ pub(crate) fn assert_contains(actual: impl std::fmt::Display, expected: &str) {
     );
 }
 
-/// Environment variables the path resolvers read directly.
+/// A synchronous fixture run on the blocking pool, so gates never stall the runtime.
+pub(crate) struct ClosureBackend<F> {
+    model: String,
+    run: std::sync::Arc<F>,
+}
+
+impl<F> ClosureBackend<F>
+where
+    F: Fn(&RunParams) -> Result<CompletedRun, ClientError> + Send + Sync + 'static,
+{
+    pub(crate) fn new(model: impl Into<String>, run: F) -> Self {
+        Self {
+            model: model.into(),
+            run: std::sync::Arc::new(run),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<F> Backend for ClosureBackend<F>
+where
+    F: Fn(&RunParams) -> Result<CompletedRun, ClientError> + Send + Sync + 'static,
+{
+    async fn run(
+        &self,
+        params: RunParams,
+        _interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        let run = self.run.clone();
+        tokio::task::spawn_blocking(move || run(&params))
+            .await
+            .expect("fixture backend panicked")
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+/// Environment variables cleared while a test owns process state.
 const OVERRIDES: &[&str] = &[
     "GREMLINS_SANDBOX_ROOT",
     "GREMLINS_PROJECT_ROOT",
@@ -48,6 +91,15 @@ const OVERRIDES: &[&str] = &[
     "ANTHROPIC_AUTH",
     "ANTHROPIC_AUTH_SCOPE",
     "GREMLINS_AZURE_OPENAI_AUTH_SCOPE",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "XAI_API_KEY",
+    "COPILOT_API_KEY",
+    "GITHUB_COPILOT_API_KEY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "CHATGPT_ACCESS_TOKEN",
+    "CHATGPT_API_KEY",
     "OPENAI_BASE_URL",
     "XAI_BASE_URL",
     "OPENROUTER_BASE_URL",
@@ -196,7 +248,7 @@ pub(crate) struct GitSandbox {
 impl GitSandbox {
     /// A sandbox with a strict expanded definition and empty stages.
     pub(crate) fn new() -> Self {
-        Self::with_definition(r#"{ "default_model": "cmd/true", "stages": [] }"#)
+        Self::with_definition(r#"{ "default_model": "openai/true", "stages": [] }"#)
     }
 
     /// A sandbox whose `.gremlins/demo.json` fixture holds `json`.

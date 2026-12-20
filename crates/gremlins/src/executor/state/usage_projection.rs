@@ -1,10 +1,10 @@
 //! Validation and folding shared by durable accounting and its presentation.
 use super::contracts::StateError;
 use crate::events::CorrId;
-use crate::usage_record::{UsageRecord, UsageRecordKind};
+use crate::usage_record::UsageRecord;
 use std::collections::BTreeMap;
 
-/// Only reported tokens contribute; requests normalize turns, aggregates preserve them.
+/// Only reported tokens contribute. A completed request with a nonzero turn count contributes one turn; every other request contributes zero.
 pub(crate) fn counters(record: &UsageRecord) -> Result<BTreeMap<String, u64>, StateError> {
     let mut counters = BTreeMap::new();
     if record.usage.reported {
@@ -20,12 +20,7 @@ pub(crate) fn counters(record: &UsageRecord) -> Result<BTreeMap<String, u64>, St
     }
     counters.insert(
         "turns".into(),
-        match record.kind {
-            UsageRecordKind::Request => {
-                u64::from(record.usage.completed && record.usage.usage.turns > 0)
-            }
-            UsageRecordKind::ReportedAggregate => record.usage.usage.turns as u64,
-        },
+        u64::from(record.usage.completed && record.usage.usage.turns > 0),
     );
     Ok(counters)
 }

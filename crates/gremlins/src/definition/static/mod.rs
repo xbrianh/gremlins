@@ -17,10 +17,6 @@ use crate::stage_spec::node::StageSpec;
 
 use super::{DefinitionError, ExecutorStage, GremlinDefinition, Sequence, UNLOADED_NAME};
 
-fn default_model_placeholder() -> ModelURI {
-    ModelURI::parse("cmd/true").expect("'cmd/true' is always a valid model spec")
-}
-
 pub(crate) mod bundle;
 pub(crate) mod error;
 pub(crate) mod expanded;
@@ -100,7 +96,8 @@ pub struct StaticDefinition {
     /// Where the definition was loaded from, canonicalised where possible.
     pub path: PathBuf,
     /// Every stage runs with this model unless it declares its own.
-    pub default_model: ModelURI,
+    /// Absent only for unloaded stubs and clean-only definitions.
+    pub default_model: Option<ModelURI>,
     /// Persisted replacement selection; runtime applies it over stage pins.
     pub resolved_model_selection: Option<ResolvedModelSelection>,
     /// Bootstrap commands and input sources.
@@ -150,7 +147,7 @@ impl StaticDefinition {
         StaticDefinition {
             name,
             path,
-            default_model,
+            default_model: Some(default_model),
             resolved_model_selection: None,
             bootstrap,
             stages,
@@ -174,7 +171,7 @@ impl StaticDefinition {
         StaticDefinition {
             name: UNLOADED_NAME.to_string(),
             path: PathBuf::from("."),
-            default_model: default_model_placeholder(),
+            default_model: None,
             bootstrap: Bootstrap::default(),
             stages: Vec::new(),
             stage_names: Vec::new(),
@@ -197,7 +194,7 @@ impl StaticDefinition {
         selection.validate().map_err(DefinitionError::Message)?;
         let default_model =
             ModelURI::parse(&selection.default_model).map_err(DefinitionError::Message)?;
-        self.default_model = default_model;
+        self.default_model = Some(default_model);
         self.default_task_models = selection.task_models.clone();
         self.resolved_model_selection = Some(selection);
         Ok(())
@@ -221,7 +218,7 @@ impl StaticDefinition {
         StaticDefinition {
             name: "clean-loaded".to_string(),
             path,
-            default_model: default_model_placeholder(),
+            default_model: None,
             bootstrap: Bootstrap::default(),
             stages: Vec::new(),
             stage_names: Vec::new(),
@@ -342,11 +339,12 @@ impl StaticDefinition {
         // name — always present, so round-trips preserve definition identity.
         root.insert("name".to_string(), Value::String(self.name.clone()));
 
-        // default_model — always present.
-        root.insert(
-            "default_model".to_string(),
-            Value::String(self.default_model.to_string()),
-        );
+        if let Some(model) = &self.default_model {
+            root.insert(
+                "default_model".to_string(),
+                Value::String(model.to_string()),
+            );
+        }
 
         if let Some(selection) = &self.resolved_model_selection {
             root.insert(
@@ -528,8 +526,8 @@ impl GremlinDefinition for StaticDefinition {
         &self.name
     }
 
-    fn default_model(&self) -> &ModelURI {
-        &self.default_model
+    fn default_model(&self) -> Option<&ModelURI> {
+        self.default_model.as_ref()
     }
 
     fn bootstrap(&self) -> &Bootstrap {
@@ -553,7 +551,7 @@ impl GremlinDefinition for StaticDefinition {
     }
 
     fn with_model(&mut self, model: &ModelURI) {
-        self.default_model = model.clone();
+        self.default_model = Some(model.clone());
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -823,11 +821,11 @@ mod tests {
             json["default_model"] = serde_json::json!("openai/old");
             let loaded =
                 StaticDefinition::deserialize_owned(&serde_json::to_vec(&json).unwrap()).unwrap();
-            assert_eq!(loaded.default_model, model("openai/default"));
+            assert_eq!(loaded.default_model, Some(model("openai/default")));
             assert_eq!(loaded.default_task_models, selection.task_models);
             assert_eq!(loaded.resolved_model_selection, Some(selection));
         }
-        let def = stub_definition();
+        let def = definition_with(Vec::new());
         assert!(def
             .to_expanded_json()
             .get("resolved_model_selection")
@@ -908,7 +906,7 @@ mod tests {
         StaticDefinition {
             name: "test-def".into(),
             path: "/tmp/test.json".into(),
-            default_model: model("openai/gpt-4"),
+            default_model: Some(model("openai/gpt-4")),
             bootstrap: Bootstrap::default(),
             stages,
             stage_names,
@@ -1191,7 +1189,10 @@ mod tests {
                 // (name, default_model, bootstrap).
                 for child in &children {
                     assert_eq!(child.name(), "test-def");
-                    assert_eq!(child.default_model().to_string(), "model://openai/gpt-4");
+                    assert_eq!(
+                        child.default_model().unwrap().to_string(),
+                        "model://openai/gpt-4"
+                    );
                 }
             }
             _ => panic!("expected Parallel"),
@@ -1244,7 +1245,7 @@ mod tests {
         let mut deserialized = StaticDefinition::deserialize(&bytes).unwrap();
         assert_eq!(deserialized.name(), "test-def");
         assert_eq!(
-            deserialized.default_model().to_string(),
+            deserialized.default_model().unwrap().to_string(),
             "model://openai/gpt-4"
         );
         // Stage traversal: all three stages must survive the round-trip.

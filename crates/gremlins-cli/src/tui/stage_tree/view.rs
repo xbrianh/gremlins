@@ -1,7 +1,9 @@
 //! Presentation of the precomputed stage outline.
 
 use super::{executions::RowInterval, RowKey, RowKind, StageKind, StageRow};
-use crate::presentation::{elapsed_duration, Usage, DURATION_HEADER, USAGE_HEADERS};
+use crate::presentation::{
+    elapsed_duration, Usage, DURATION_HEADER, USAGE_COLUMN_COUNT, USAGE_HEADERS,
+};
 use crate::tui::{
     motif::glyph, render_context::RenderContext, text::truncate_str, theme::DEFAULT_THEME,
 };
@@ -131,9 +133,9 @@ fn row_line(
 /// Snapshot-formatted cells; redraws only look up visible rows.
 #[derive(Debug)]
 pub(super) struct UsageCache {
-    cells: HashMap<RowKey, [String; 7]>,
-    unknown: [String; 7],
-    widths: [usize; 7],
+    cells: HashMap<RowKey, [String; USAGE_COLUMN_COUNT]>,
+    unknown: [String; USAGE_COLUMN_COUNT],
+    widths: [usize; USAGE_COLUMN_COUNT],
 }
 
 impl Default for UsageCache {
@@ -168,7 +170,7 @@ impl UsageCache {
         self.widths = widths;
     }
 
-    fn cells(&self, key: &RowKey) -> &[String; 7] {
+    fn cells(&self, key: &RowKey) -> &[String; USAGE_COLUMN_COUNT] {
         if matches!(key, RowKey::Live { .. }) {
             &self.unknown
         } else {
@@ -181,13 +183,13 @@ const MIN_NAME_WIDTH: usize = 12;
 const COLUMN_SEPARATOR_WIDTH: usize = 1;
 
 struct UsageColumns {
-    widths: [usize; 7],
+    widths: [usize; USAGE_COLUMN_COUNT],
     count: usize,
     duration_width: Option<usize>,
 }
 
 impl UsageColumns {
-    fn new(widths: [usize; 7], duration: &str, width: usize) -> Self {
+    fn new(widths: [usize; USAGE_COLUMN_COUNT], duration: &str, width: usize) -> Self {
         let widths = std::array::from_fn(|i| widths[i].max(USAGE_HEADERS[i].width()));
         let duration_width = duration.width().max(DURATION_HEADER.width());
         let duration_reserved = duration_width + COLUMN_SEPARATOR_WIDTH;
@@ -226,7 +228,7 @@ impl UsageColumns {
         is_current: bool,
         is_cursor: bool,
         width: usize,
-        (duration, cells): (&str, &[String; 7]),
+        (duration, cells): (&str, &[String; USAGE_COLUMN_COUNT]),
     ) -> Line<'static> {
         let name_width = width.saturating_sub(self.total_reserved());
         let line = row_line(row, display_name, status, is_current, is_cursor, name_width);
@@ -253,7 +255,7 @@ impl UsageColumns {
         mut line: Line<'static>,
         name_width: usize,
         duration: &str,
-        cells: &[impl AsRef<str>; 7],
+        cells: &[impl AsRef<str>; USAGE_COLUMN_COUNT],
     ) -> Line<'static> {
         let widths = &self.widths[..self.count];
         if self.duration_width.is_some() {
@@ -823,7 +825,7 @@ mod tests {
         (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     }
 
-    fn assert_usage_row(buf: &Buffer, y: u16, values: [&str; 7]) {
+    fn assert_usage_row(buf: &Buffer, y: u16, values: [&str; USAGE_COLUMN_COUNT]) {
         let header = buffer_row(buf, 0);
         let row = buffer_row(buf, y);
         for (label, value) in USAGE_HEADERS.iter().zip(values) {
@@ -841,7 +843,6 @@ mod tests {
             cached_input_tokens: Some(617),
             completion_tokens: Some(56),
             turns: Some(7),
-            cost_usd: Some(0.25),
             ..RunUsage::default()
         }
     }
@@ -852,21 +853,21 @@ mod tests {
         let row = stage("later", vec![false], Status::Done);
         assert_eq!(
             tree.usage_cache.cells(&row.key),
-            &["-", "-", "-", "-", "-", "-", "-"]
+            &["-", "-", "-", "-", "-", "-"]
         );
         tree.apply_usage(2, [(row.key.clone(), sample_usage())]);
         // Values for rows not yet attached do not widen the outline.
-        assert_eq!(tree.usage_cache.widths, [1; 7]);
+        assert_eq!(tree.usage_cache.widths, [1; USAGE_COLUMN_COUNT]);
         tree.rows.push(row);
         tree.rebuild_connectors();
-        assert_eq!(tree.usage_cache.widths, [3, 2, 1, 3, 5, 1, 7]);
+        assert_eq!(tree.usage_cache.widths, [3, 2, 1, 3, 5, 1]);
         assert!(!tree.apply_usage(1, []));
-        assert_eq!(tree.usage_cache.widths, [3, 2, 1, 3, 5, 1, 7]);
+        assert_eq!(tree.usage_cache.widths, [3, 2, 1, 3, 5, 1]);
         tree.apply_usage(2, []);
-        assert_eq!(tree.usage_cache.widths, [1; 7]);
+        assert_eq!(tree.usage_cache.widths, [1; USAGE_COLUMN_COUNT]);
         assert_eq!(
             tree.usage_cache.cells(&tree.rows[1].key),
-            &["-", "-", "-", "-", "-", "-", "-"]
+            &["-", "-", "-", "-", "-", "-"]
         );
     }
 
@@ -893,7 +894,7 @@ mod tests {
         );
         tree.cursor = tree.rows[2].key.clone();
         let first = render_tree(&tree, 120, 3);
-        assert_usage_row(&first, 2, ["1", "2", "-", "0%", "1", "7", "$0.2500"]);
+        assert_usage_row(&first, 2, ["1", "2", "-", "0%", "1", "7"]);
         let scrolled = render_tree(&tree, 120, 2);
         assert_eq!(buffer_row(&first, 0), buffer_row(&scrolled, 0));
         let header = buffer_row(&first, 0);
@@ -908,11 +909,7 @@ mod tests {
         let mut tree = StageTree::new("root".into());
         tree.apply_usage(1, [(tree.rows[0].key.clone(), sample_usage())]);
         // Header labels also determine column widths.
-        for (width, suffix) in [
-            (43, "- 617 56 - 50% 1.23k 7 $0.2500"),
-            (42, "- 617 56 - 50% 1.23k 7"),
-            (15, ""),
-        ] {
+        for (width, suffix) in [(42, "- 617 56 - 50% 1.23k 7"), (15, "")] {
             let buf = render_tree(&tree, width, 1);
             let rendered = text(&buf);
             if suffix.is_empty() {
@@ -940,14 +937,13 @@ mod tests {
                     cached_input_tokens: Some(0),
                     completion_tokens: Some(0),
                     turns: Some(0),
-                    cost_usd: Some(0.0),
                     ..RunUsage::default()
                 },
             )],
         );
         let buf = render_tree(&tree, 110, 3);
-        assert_usage_row(&buf, 1, ["-", "-", "-", "-", "-", "-", "-"]);
-        assert_usage_row(&buf, 2, ["0", "0", "-", "-", "0", "0", "$0.0000"]);
+        assert_usage_row(&buf, 1, ["-", "-", "-", "-", "-", "-"]);
+        assert_usage_row(&buf, 2, ["0", "0", "-", "-", "0", "0"]);
     }
 
     #[test]
@@ -1003,7 +999,7 @@ mod tests {
         for x in [2, 6, 42] {
             assert!(buf[(x, 1)].modifier.contains(Modifier::REVERSED));
         }
-        assert_eq!(buf[(42, 1)].symbol(), "0");
+        assert_eq!(buf[(42, 1)].symbol(), "7");
         assert_eq!(buf[(42, 1)].fg, DEFAULT_THEME.subtle);
     }
 
@@ -1032,7 +1028,6 @@ mod tests {
                         cache_creation_input_tokens: Some(37),
                         reasoning_tokens: Some(19),
                         turns: Some(3),
-                        cost_usd: Some(0.25),
                         ..RunUsage::default()
                     },
                 ),
@@ -1045,7 +1040,6 @@ mod tests {
                         cache_creation_input_tokens: Some(7),
                         reasoning_tokens: Some(5),
                         turns: Some(1),
-                        cost_usd: Some(0.01),
                         ..RunUsage::default()
                     },
                 ),
@@ -1058,17 +1052,16 @@ mod tests {
                         cache_creation_input_tokens: Some(0),
                         reasoning_tokens: Some(0),
                         turns: Some(0),
-                        cost_usd: Some(0.0),
                         ..RunUsage::default()
                     },
                 ),
             ],
         );
         let buf = render_tree(&tree, 120, 5);
-        assert_usage_row(&buf, 1, ["740", "80", "19", "26%", "1k", "3", "$0.2500"]);
-        assert_usage_row(&buf, 2, ["150", "11", "5", "25%", "200", "1", "$0.0100"]);
-        assert_usage_row(&buf, 3, ["0", "0", "0", "-", "0", "0", "$0.0000"]);
-        assert_usage_row(&buf, 4, ["-", "-", "-", "-", "-", "-", "-"]);
+        assert_usage_row(&buf, 1, ["740", "80", "19", "26%", "1k", "3"]);
+        assert_usage_row(&buf, 2, ["150", "11", "5", "25%", "200", "1"]);
+        assert_usage_row(&buf, 3, ["0", "0", "0", "-", "0", "0"]);
+        assert_usage_row(&buf, 4, ["-", "-", "-", "-", "-", "-"]);
         let narrow = render_tree(&tree, 25, 5);
         assert_eq!(
             buffer_row(&narrow, 0)
@@ -1090,17 +1083,13 @@ mod tests {
             assert_eq!(
                 buffer_row(&buf, 0),
                 format!(
-                    "{:<name_width$} ◷   ↑  ↓     ∴   %    Σ↑ ↻       $",
+                    "{:<name_width$} ◷   ↑  ↓     ∴   %    Σ↑ ↻",
                     "Run / stage",
-                    name_width = width as usize - 35,
+                    name_width = width as usize - 27,
                 )
             );
-            assert_usage_row(
-                &buf,
-                1,
-                ["617", "56", "4.32k", "50%", "1.23k", "7", "$0.2500"],
-            );
-            assert!(buffer_row(&buf, 1).ends_with("- 617 56 4.32k 50% 1.23k 7 $0.2500"));
+            assert_usage_row(&buf, 1, ["617", "56", "4.32k", "50%", "1.23k", "7"]);
+            assert!(buffer_row(&buf, 1).ends_with("- 617 56 4.32k 50% 1.23k 7"));
         }
     }
 
@@ -1109,7 +1098,7 @@ mod tests {
         // Duration is the last metric dropped, with its own separator.
         for (duration, boundary) in [("-", 14), ("1m34s", 18), ("23h59m", 19)] {
             for width in [boundary - 1, boundary, boundary + 1] {
-                let columns = UsageColumns::new([1; 7], duration, width);
+                let columns = UsageColumns::new([1; USAGE_COLUMN_COUNT], duration, width);
                 let header = columns.header(width);
                 assert!(header.width() <= width);
                 assert_eq!(
@@ -1123,17 +1112,9 @@ mod tests {
                 );
             }
         }
-        for (boundary, count) in [
-            (16, 1),
-            (18, 2),
-            (20, 3),
-            (22, 4),
-            (25, 5),
-            (27, 6),
-            (29, 7),
-        ] {
+        for (boundary, count) in [(16, 1), (18, 2), (20, 3), (22, 4), (25, 5), (27, 6)] {
             for width in [boundary - 1, boundary, boundary + 1] {
-                let columns = UsageColumns::new([1; 7], "-", width);
+                let columns = UsageColumns::new([1; USAGE_COLUMN_COUNT], "-", width);
                 let expected = if width < boundary { count - 1 } else { count };
                 assert_eq!(columns.count, expected, "width={width}");
                 let header = columns.header(width);

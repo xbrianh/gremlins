@@ -11,7 +11,6 @@ mod text;
 #[derive(Debug)]
 pub(crate) struct UsageRecordParts {
     pub corr_id: CorrId,
-    pub kind: crate::events::UsageRecordKind,
     pub usage: crate::events::ModelCallUsage,
 }
 
@@ -26,16 +25,15 @@ pub(crate) fn decode_usage_line(line: &[u8]) -> serde_json::Result<Option<UsageR
         .and_then(|event| event.get("type"))
         .and_then(serde_json::Value::as_str)
     {
-        Some("model_call_usage" | "reported_aggregate") => {}
+        Some("model_call_usage") => {}
         _ => return Ok(None),
     }
     let record = LogRecord::from_value(&value)?;
-    let Some((kind, usage)) = record.event.usage_record_parts() else {
+    let Some(usage) = record.event.model_call_usage() else {
         return Ok(None);
     };
     Ok(Some(UsageRecordParts {
         corr_id: record.corr_id,
-        kind,
         usage: usage.clone(),
     }))
 }
@@ -163,7 +161,7 @@ mod corr_id_text {
 mod tests {
     use super::*;
 
-    fn usage_dispatch(aggregate: bool) -> DispatchEvent<EventKind> {
+    fn usage_dispatch() -> DispatchEvent<EventKind> {
         let usage = serde_json::from_value(serde_json::json!({
             "request_id": "request", "request_kind": "workflow",
             "provider": "provider", "model": "model", "agent_id": "agent",
@@ -174,36 +172,29 @@ mod tests {
         .unwrap();
         DispatchEvent::new(
             CorrId::new().with_run("codec.child").with_stage("leaf"),
-            if aggregate {
-                EventKind::ReportedAggregate { usage }
-            } else {
-                EventKind::ModelCallUsage { usage }
-            },
+            EventKind::ModelCallUsage { usage },
         )
     }
 
     #[test]
-    fn usage_codec_round_trips_both_kinds() {
-        for aggregate in [false, true] {
-            let dispatch = usage_dispatch(aggregate);
-            let line = encode_usage_line(&dispatch).unwrap();
-            assert_eq!(line.lines().count(), 1);
-            let parts = decode_usage_line(line.as_bytes()).unwrap().unwrap();
-            assert_eq!(&parts.corr_id, dispatch.corr_id());
-            let (kind, usage) = dispatch.kind().usage_record_parts().unwrap();
-            assert_eq!(parts.kind, kind);
-            assert_eq!(
-                serde_json::to_value(parts.usage).unwrap(),
-                serde_json::to_value(usage).unwrap()
-            );
-            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert!(value.get("accounting_stage_path").is_none());
-            assert_eq!(
-                value,
-                serde_json::from_str::<serde_json::Value>(&LogRecord::encode(&dispatch).unwrap())
-                    .unwrap()
-            );
-        }
+    fn usage_codec_round_trips() {
+        let dispatch = usage_dispatch();
+        let line = encode_usage_line(&dispatch).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        let parts = decode_usage_line(line.as_bytes()).unwrap().unwrap();
+        assert_eq!(&parts.corr_id, dispatch.corr_id());
+        let usage = dispatch.kind().model_call_usage().unwrap();
+        assert_eq!(
+            serde_json::to_value(parts.usage).unwrap(),
+            serde_json::to_value(usage).unwrap()
+        );
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(value.get("accounting_stage_path").is_none());
+        assert_eq!(
+            value,
+            serde_json::from_str::<serde_json::Value>(&LogRecord::encode(&dispatch).unwrap())
+                .unwrap()
+        );
         assert!(!EventKind::StreamReset.is_usage());
     }
 
@@ -231,92 +222,49 @@ mod tests {
 
     #[test]
     fn usage_codec_rejects_malformed_recognized_records() {
-        for aggregate in [false, true] {
-            let dispatch = usage_dispatch(aggregate);
-            assert!(dispatch.kind().is_usage());
-            let valid: serde_json::Value =
-                serde_json::from_str(&encode_usage_line(&dispatch).unwrap()).unwrap();
-            for field in ["ts", "seq", "corr_id", "event"] {
-                let mut bad = valid.clone();
-                if field == "event" {
-                    bad["event"].as_object_mut().unwrap().remove("usage");
-                } else {
-                    bad.as_object_mut().unwrap().remove(field);
-                }
-                assert!(
-                    decode_usage_line(bad.to_string().as_bytes()).is_err(),
-                    "{bad}"
-                );
+        let dispatch = usage_dispatch();
+        assert!(dispatch.kind().is_usage());
+        let valid: serde_json::Value =
+            serde_json::from_str(&encode_usage_line(&dispatch).unwrap()).unwrap();
+        for field in ["ts", "seq", "corr_id", "event"] {
+            let mut bad = valid.clone();
+            if field == "event" {
+                bad["event"].as_object_mut().unwrap().remove("usage");
+            } else {
+                bad.as_object_mut().unwrap().remove(field);
             }
-            for usage in [
-                serde_json::Value::Null,
-                serde_json::json!(false),
-                serde_json::json!({}),
-            ] {
-                let mut bad = valid.clone();
-                bad["event"]["usage"] = usage;
-                assert!(
-                    decode_usage_line(bad.to_string().as_bytes()).is_err(),
-                    "{bad}"
-                );
-            }
-            for (field, value) in [
-                ("corr_id", serde_json::Value::Null),
-                ("corr_id", serde_json::json!([])),
-                ("corr_id", serde_json::json!("invalid")),
-                ("model", serde_json::json!(42)),
-                ("task_kind", serde_json::json!(false)),
-                ("ts", serde_json::json!(-1)),
-                ("seq", serde_json::json!("1")),
-            ] {
-                let mut bad = valid.clone();
-                bad[field] = value;
-                assert!(
-                    decode_usage_line(bad.to_string().as_bytes()).is_err(),
-                    "{bad}"
-                );
-            }
+            assert!(
+                decode_usage_line(bad.to_string().as_bytes()).is_err(),
+                "{bad}"
+            );
         }
-    }
-
-    #[test]
-    fn reported_aggregate_round_trips_and_suppresses_text() {
-        let event = serde_json::json!({
-            "type": "reported_aggregate",
-            "usage": {
-                "request_id": "aggregate-1", "request_kind": "workflow",
-                "provider": "provider", "model": "model", "agent_id": "agent-1",
-                "reported": true, "completed": true,
-                "raw": {"input_tokens": 12, "details": {"cached": 3}},
-                "usage": {"prompt_tokens": 12, "completion_tokens": 0, "turns": 0}
-            }
-        });
-        let dispatch = DispatchEvent::new(
-            CorrId::new().with_run("owner.child").with_stage("stage"),
-            serde_json::from_value(event.clone()).unwrap(),
-        )
-        .with_context(gremlins_magic_bus::EventContext {
-            model: Some("model".into()),
-            task_kind: Some("review".into()),
-        });
-        let json = LogRecord::encode(&dispatch).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["event"], event);
-        assert_eq!(
-            LogRecord::for_run(&dispatch, "owner")
-                .unwrap()
-                .encode_line()
-                .unwrap(),
-            format!("{json}\n")
-        );
-        for record in [
-            LogRecord::decode(&json).unwrap(),
-            LogRecord::from_value(&value).unwrap(),
+        for usage in [
+            serde_json::Value::Null,
+            serde_json::json!(false),
+            serde_json::json!({}),
         ] {
-            assert!(matches!(&record.event, EventKind::ReportedAggregate { .. }));
-            assert_eq!(serde_json::to_value(&record).unwrap(), value);
-            assert!(record.render_text("owner").is_empty());
-            assert!(record.render_text_lines("owner").next().is_none());
+            let mut bad = valid.clone();
+            bad["event"]["usage"] = usage;
+            assert!(
+                decode_usage_line(bad.to_string().as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+        for (field, value) in [
+            ("corr_id", serde_json::Value::Null),
+            ("corr_id", serde_json::json!([])),
+            ("corr_id", serde_json::json!("invalid")),
+            ("model", serde_json::json!(42)),
+            ("task_kind", serde_json::json!(false)),
+            ("ts", serde_json::json!(-1)),
+            ("seq", serde_json::json!("1")),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            assert!(
+                decode_usage_line(bad.to_string().as_bytes()).is_err(),
+                "{bad}"
+            );
         }
     }
 

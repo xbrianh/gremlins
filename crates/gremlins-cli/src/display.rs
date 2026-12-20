@@ -228,7 +228,7 @@ mod tests {
             Right("%"),
             Right("Σ↑"),
             Right("↻"),
-            Right("$"),
+            Right("↻"),
             Left("END"),
         ];
         let mut rows = vec![
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(
             render_table(&columns, &mut rows, None, FinalColumn::Pad).collect::<Vec<_>>(),
             vec![
-                ["ID", "  ◷", " ↑", "  ↓", " ∴", "  %", "Σ↑", "  ↻", " $", "END "].join("  "),
+                ["ID", "  ◷", " ↑", "  ↓", " ∴", "  %", "Σ↑", "  ↻", " ↻", "END "].join("  "),
                 ["界", "  1", "22", "  3", "44", "  5", "66", "  7", "界", "x   "].join("  "),
                 ["a ", "222", " 3", "444", " 5", "666", " 7", "888", " 1", "long"].join("  "),
             ]
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn renderer_clamps_launch_and_preserves_other_columns() {
-        let columns = [Left("ID"), Right("↑"), Right("$"), ClampedLeft("LAUNCH")];
+        let columns = [Left("ID"), Right("↑"), Right("↻"), ClampedLeft("LAUNCH")];
         for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
             let mut rows = vec![
                 ["界", "1", "222", "界界界界界界 --flag"]
@@ -269,7 +269,7 @@ mod tests {
                 lines,
                 vec![
                     format!(
-                        "ID    ↑    $  LAUNCH{pad}",
+                        "ID    ↑    ↻  LAUNCH{pad}",
                         pad = if matches!(policy, FinalColumn::Pad) {
                             " "
                         } else {
@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn renderer_does_not_clamp_without_terminal_width() {
-        let columns = [Left("ID"), Right("↑"), Right("$"), ClampedLeft("LAUNCH")];
+        let columns = [Left("ID"), Right("↑"), Right("↻"), ClampedLeft("LAUNCH")];
         for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
             let mut rows = vec![
                 ["界", "1", "222", "界界界界界界 --flag"]
@@ -304,7 +304,7 @@ mod tests {
                 render_table(&columns, &mut rows, None, policy).collect::<Vec<_>>(),
                 vec![
                     format!(
-                        "ID    ↑    $  LAUNCH{}",
+                        "ID    ↑    ↻  LAUNCH{}",
                         if pad { " ".repeat(13) } else { String::new() }
                     ),
                     "界    1  222  界界界界界界 --flag".to_owned(),

@@ -102,7 +102,7 @@ mod tests {
         let id = "chat-log-level-op";
         let gremlin = create_chat_gremlin(
             id,
-            &ModelURI::parse("cmd/echo").unwrap(),
+            &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
             project.path(),
             &HashMap::new(),

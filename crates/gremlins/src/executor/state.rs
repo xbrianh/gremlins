@@ -1991,7 +1991,6 @@ mod tests {
                 _checkpoint: Option<Vec<u8>>,
                 _jsonl: Vec<u8>,
                 _token_usage: Value,
-                _cost: Option<f64>,
                 _revision: u64,
             ) -> Result<crate::usage::RunUsage, StateError> {
                 unimplemented!()
@@ -2135,7 +2134,6 @@ mod native_storage_tests {
                 Some(b"checkpoint".to_vec()),
                 b"rows".to_vec(),
                 serde_json::json!({"input_tokens": 10}),
-                Some(1.0),
                 1,
             ));
             assert!(futures::poll!(write.as_mut()).is_pending());
@@ -2158,7 +2156,7 @@ mod native_storage_tests {
         std::fs::write(&unrelated, "keep").unwrap();
         std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
         FileSystemStateStore::from_path(dir.path().to_path_buf())
-            .write_usage_projections(None, Vec::new(), serde_json::json!({}), None, 0)
+            .write_usage_projections(None, Vec::new(), serde_json::json!({}), 0)
             .await
             .unwrap();
         assert!(unrelated.exists());

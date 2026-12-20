@@ -232,11 +232,11 @@ mod tests {
                 &stage,
                 None,
                 store,
-                Some("cmd/selected".into()),
+                Some("openai/selected".into()),
             );
             assert_eq!(
                 invocation.context.model.as_deref(),
-                matches!(stage, ExecutorStage::Agent { .. }).then_some("cmd/selected")
+                matches!(stage, ExecutorStage::Agent { .. }).then_some("openai/selected")
             );
             assert_eq!(invocation.context.task_kind, None);
         }

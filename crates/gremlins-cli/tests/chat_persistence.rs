@@ -1,6 +1,10 @@
 //! Chat logs survive session closure and remain readable without a daemon.
 #![cfg(unix)]
 
+#[path = "support/scripted_peer.rs"]
+mod scripted_peer;
+use scripted_peer::scripted_peer;
+
 use gremlins::{events::EventKind, executor::socket, log_record::LogRecord};
 use serde_json::{json, Value};
 use std::{
@@ -35,10 +39,11 @@ impl Drop for Daemon {
 #[tokio::test]
 async fn session_chat_persists_stopped_state_and_run_logs_after_close() {
     let root = tempfile::tempdir().unwrap();
+    let (url, peer) = scripted_peer(Some("chat-persistence-reply"));
     fs::create_dir_all(root.path().join("config")).unwrap();
     fs::write(
         root.path().join("config/settings.yaml"),
-        "tui-model: cmd/echo chat-persistence-reply\n",
+        "tui-model: openai/scripted\n",
     )
     .unwrap();
     let state_root = root.path().join("state");
@@ -60,6 +65,8 @@ async fn session_chat_persists_stopped_state_and_run_logs_after_close() {
     let mut daemon = Daemon(
         cli(root.path())
             .args(["serve", &fd.to_string()])
+            .env("OPENAI_BASE_URL", url)
+            .env("OPENAI_API_KEY", "scripted-not-a-secret")
             .stdout(Stdio::piped())
             .stderr(diagnostics.try_clone().unwrap())
             .spawn()
@@ -175,4 +182,5 @@ async fn session_chat_persists_stopped_state_and_run_logs_after_close() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(output.stdout, expected_text.as_bytes());
     }).await.expect("chat session and daemon must drain");
+    peer.join().unwrap();
 }

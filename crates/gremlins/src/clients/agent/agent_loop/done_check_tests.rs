@@ -39,7 +39,7 @@ async fn non_chat_check_sees_current_prompt_text_reasoning_and_done_without_hist
         None,
         crate::config::RunLimits::default(),
     )));
-    let run = fixture
+    let _run = fixture
         .run(
             "current prompt",
             [scripted_turn([
@@ -49,7 +49,6 @@ async fn non_chat_check_sees_current_prompt_text_reasoning_and_done_without_hist
             ])],
         )
         .await;
-    assert_eq!(run.exit_code, 0);
     fixture.assert_request_count(1, "accepting check completes immediately");
     let contexts = observed.lock().unwrap();
     assert_eq!(contexts.len(), 1);
@@ -125,8 +124,7 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
         })
         .collect();
     turns.push(finished_turn("done", "finished"));
-    let run = fixture.run("current prompt", turns).await;
-    assert_eq!(run.exit_code, 0);
+    let _run = fixture.run("current prompt", turns).await;
     assert!(!compactions.lock().unwrap().is_empty(), "must compact");
     let contexts = observed.lock().unwrap();
     assert_eq!(contexts.len(), 1);
@@ -188,7 +186,6 @@ async fn always_retry_accepts_after_budget(budget: usize, id: &str) {
             (0..=budget).map(|i| finished_turn(&format!("done-{i}"), &format!("summary-{i}"))),
         )
         .await;
-    assert_eq!(run.exit_code, 0);
     assert_eq!(
         run.summary.as_deref(),
         Some(format!("summary-{budget}").as_str())
@@ -280,7 +277,6 @@ async fn generated_chat_stage_recovers_saved_answer_with_textless_done() {
             ],
         )
         .await;
-    assert_eq!(run.exit_code, 0);
     assert_eq!(run.text_result.as_deref(), Some(answer));
     assert_eq!(run.summary.as_deref(), Some(summary));
     let diagnostics: Vec<_> = drain_events(&mut rx)
@@ -389,7 +385,6 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
             ],
         )
         .await;
-    assert_eq!(run.exit_code, 0);
     assert_eq!(run.text_result.as_deref(), Some("The answer"));
     assert_eq!(run.summary.as_deref(), Some("x"));
     fixture.assert_request_count(

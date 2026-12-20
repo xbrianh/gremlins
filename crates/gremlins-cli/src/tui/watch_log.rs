@@ -564,7 +564,7 @@ mod tests {
                 &gremlins::definition::r#static::StaticDefinition::deserialize_owned(
                     &serde_json::to_vec(&json!({
                         "name": "tasks",
-                        "default_model": "cmd/true",
+                        "default_model": "openai/true",
                         "stages": [{"name": "inspect:debug\\x", "type": "agent",
                             "prompt": ["inspect"]}]
                     }))
@@ -648,7 +648,6 @@ mod tests {
         [
             json!({"type":"token_usage", "last_prompt_tokens":42}),
             json!({"type":"model_call_usage", "usage":usage}),
-            json!({"type":"reported_aggregate", "usage":usage}),
             json!({"type":"usage_committed", "revision":1,
                 "usage":gremlins::usage::RunUsage::default()}),
         ]
@@ -697,7 +696,9 @@ mod tests {
                     let initial = visible("retained-before-accounting");
                     let hidden = hidden_records(&corr);
                     let mut records = vec![initial.clone()];
-                    records.extend((0..WATCH_STREAM_MAX_LINES + 5).map(|i| hidden[i % 4].clone()));
+                    records.extend(
+                        (0..WATCH_STREAM_MAX_LINES + 5).map(|i| hidden[i % hidden.len()].clone()),
+                    );
                     // Non-root selections must also continue rejecting visible out-of-scope records.
                     let excluded = record("R", "other", "excluded-marker");
                     if row != RowKey::Root {
@@ -731,12 +732,7 @@ mod tests {
                     }
                     let output = rendered(&app, &mut live);
                     assert_eq!(output.matches("visible-after-hidden-tick").count(), 1);
-                    for kind in [
-                        "token_usage",
-                        "model_call_usage",
-                        "reported_aggregate",
-                        "usage_committed",
-                    ] {
+                    for kind in ["token_usage", "model_call_usage", "usage_committed"] {
                         assert!(!output.contains(kind), "{output}");
                     }
                     assert!(follow.tick().lines.is_empty());

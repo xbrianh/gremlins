@@ -52,7 +52,6 @@ can have running gremlins simultaneously without interference.
 
 Hosted providers require credentials. For example, `openai`, `xai`, and `openrouter`
 read `OPENAI_API_KEY`, `XAI_API_KEY`, and `OPENROUTER_API_KEY`, respectively.
-For `cmd/<command>`, the command must be on `PATH`.
 
 **ChatGPT subscription:** Set `model: chatgpt/gpt-5.4` and supply a ChatGPT access
 token via `CHATGPT_ACCESS_TOKEN` or the `chatgpt.token` field in `providers.yaml`.
@@ -843,10 +842,9 @@ to isolate worktrees rather than letting agents edit the same checkout.
 ### Model specifiers
 
 Model selections accept `model://provider/model` or `provider/model`, with
-optional `?key=value,...` parameters. Use `cmd/<command>` for the command
-backend, never `model://cmd/...`; use `profile/<name>` for a settings profile.
+optional `?key=value,...` parameters. Use `profile/<name>` for a settings profile.
 Supported providers include `openai`, `chatgpt`, `xai`, `openrouter`, `anthropic`,
-`azure-openai`, `copilot` and `cmd`.
+`azure-openai`, and `copilot`.
 
 At launch, model precedence is: per-stage model, enclosing composite's explicit
 model, selected default profile's `model-by-stage`, settings
@@ -1272,9 +1270,6 @@ Copilot's `route` option accepts only `responses` or `chat`; invalid values are
 rejected before inference. It overrides endpoint discovery and is never sent in
 the inference payload.
 
-- The `cmd` provider does not parse params — the full string after `cmd/` is
-  treated as the shell command.
-
 ### Filesystem overrides
 
 These are primarily for testing but can be used to redirect gremlins I/O.
@@ -1322,36 +1317,18 @@ agent can invoke. It does not limit *impact within reach*. A gremlin with
 write access to your worktree can make any change inside it. Review landed
 commits before merging.
 
-**Backend differences**: On the `openai`, `xai`, and `openrouter` backends,
-gremlins owns the tool layer and enforces worktree/cwd containment directly.
-On `cmd` backends, the gremlins-layer containment is **not** translated into
-CLI flags or settings — the underlying command reads the operator's ambient
-config and enforces whatever the operator has configured there. See "Backend
-config inheritance" below.
+For all providers, gremlins owns the tool layer and enforces worktree/cwd
+containment directly.
 
-### Backend config inheritance
+Gremlin worktrees live under a stable, gremlins-scoped prefix in the system
+temp directory. Discover it at runtime:
 
-The `cmd` backend runs the specified command as a subprocess. It does *not*
-materialize a per-gremlin config dir. Whatever the operator has configured
-for their interactive session is exactly what the subprocess sees:
+```sh
+gremlins paths work-root
+```
 
-- **Settings** — the subprocess reads whatever config files it normally would.
-  The gremlins-layer
-  `allowed_tools` / `disallowed_tools` block has no effect on `cmd` runs;
-  configure tool permissions via your own settings.
-
-  Gremlin worktrees — where the `cmd` subprocess does its file edits —
-  live under a stable, gremlins-scoped prefix in the system temp directory.
-  Discover it at runtime:
-
-  ```
-  gremlins paths work-root
-  ```
-
-  On Linux/macOS this is `/tmp/gremlins`; the OS reclaims orphaned
-  worktrees on reboot.
-- **MCP servers and hooks** — inherited from the user's config.
-- **Auth** — follows whatever auth the subprocess command normally uses.
+On Linux/macOS this is `/tmp/gremlins`; the OS reclaims orphaned worktrees
+on reboot.
 
 ### Local environment overrides
 

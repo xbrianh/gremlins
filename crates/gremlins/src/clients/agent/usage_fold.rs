@@ -130,7 +130,6 @@ mod tests {
             agent_id: String::new(),
             reported: prompt_tokens.is_some(),
             completed: true,
-            cost_usd: None,
             raw: serde_json::Value::Null,
             usage: UsageStats {
                 prompt_tokens,

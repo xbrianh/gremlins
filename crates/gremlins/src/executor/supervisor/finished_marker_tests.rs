@@ -165,11 +165,10 @@ impl StateStore for CountingStore {
         checkpoint: Option<Vec<u8>>,
         jsonl: Vec<u8>,
         token_usage: Value,
-        cost: Option<f64>,
         revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError> {
         self.inner
-            .write_usage_projections(checkpoint, jsonl, token_usage, cost, revision)
+            .write_usage_projections(checkpoint, jsonl, token_usage, revision)
             .await
     }
     delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
@@ -232,7 +231,7 @@ impl GremlinDefinition for WritingDefinition {
     fn name(&self) -> &str {
         self.inner.name()
     }
-    fn default_model(&self) -> &ModelURI {
+    fn default_model(&self) -> Option<&ModelURI> {
         self.inner.default_model()
     }
     fn bootstrap(&self) -> &Bootstrap {
@@ -291,7 +290,7 @@ async fn race(stop: bool) {
     let id = format!("marker-race-{}", crate::executor::state::token_hex(8));
     let mut gremlin = create_chat_gremlin(
         &id,
-        &ModelURI::parse("cmd/true").unwrap(),
+        &ModelURI::parse("openai/true").unwrap(),
         "helpful",
         sandbox.path(),
         &Default::default(),
@@ -392,7 +391,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let id = format!("background-marker-{}", crate::executor::state::token_hex(8));
         let mut gremlin = create_chat_gremlin(
             &id,
-            &ModelURI::parse("cmd/true").unwrap(),
+            &ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
             &Default::default(),

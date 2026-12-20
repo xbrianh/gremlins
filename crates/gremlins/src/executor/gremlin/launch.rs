@@ -7,7 +7,6 @@ use super::{
     project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId, RuntimeConfig,
     WorkDir,
 };
-use crate::clients::client::Client;
 use crate::clients::execution_input::InputRegistry;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
@@ -83,7 +82,6 @@ impl Gremlin {
             project_root: project_root.to_path_buf(),
             state,
             env: HashMap::new(),
-            client: Client::parse("cmd/true").expect("'cmd/true' is always a valid model spec"),
             loop_iter: "1".to_string(),
             stage_inputs: stage_inputs.clone(),
             runtime_config,

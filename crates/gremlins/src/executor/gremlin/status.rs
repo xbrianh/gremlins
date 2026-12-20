@@ -92,7 +92,6 @@ pub struct GremlinStatus {
     pub usage: RunUsage,
     /// Raw recorded usage for JSON/CLI consumers.
     pub token_usage: Option<Value>,
-    pub total_cost_usd: Option<f64>,
     recorded: Map<String, Value>,
 }
 
@@ -123,7 +122,6 @@ impl GremlinStatus {
             bail_info: None,
             usage: RunUsage::from_tree(tree),
             token_usage: tree.get("token_usage").cloned(),
-            total_cost_usd: tree.get("total_cost_usd").and_then(Value::as_f64),
             recorded: ["ended_at", "exit_code", "pid"]
                 .into_iter()
                 .map(|key| {
@@ -201,7 +199,6 @@ impl GremlinStatus {
             "started_at": self.started_at, "ended_at": self.recorded["ended_at"],
             "exit_code": self.recorded["exit_code"], "pid": self.recorded["pid"], "model": self.model,
             "attempt": self.attempt, "kind": self.kind, "token_usage": self.token_usage,
-            "total_cost_usd": self.total_cost_usd,
         });
         value
             .as_object()

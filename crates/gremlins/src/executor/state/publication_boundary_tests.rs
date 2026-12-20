@@ -6,7 +6,7 @@ use serde_json::json;
 
 fn initialize_resume_definition(store: &dyn StateStore, source: &std::path::Path) {
     let bytes = serde_json::to_vec(&json!({
-        "default_model": "cmd/true",
+        "default_model": "openai/true",
         "stages": [{"name": "work", "type": "agent", "prompt": ["Do not dispatch."]}]
     }))
     .unwrap();
@@ -32,7 +32,7 @@ fn registered_memory(source: &std::path::Path) -> (String, MemoryStore, Registra
                 "id": id, "kind": "boundary", "status": "stopped",
                 "stage": "work", "attempt": "original", "stage_inputs": {},
                 "ended_at": "original-end", "exit_code": 17,
-                "model": "cmd/true", "model_override": "cmd/true",
+                "model": "openai/true", "model_override": "openai/true",
                 "model_selection_profile": ""
             })
             .as_object()
@@ -86,17 +86,17 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                 for (model, fault, message) in [
                     ("profile/nonexistent-boundary-profile", None, "profile"),
                     (
-                        "cmd/true",
+                        "openai/true",
                         Some("snapshot"),
                         "failed to publish resume state",
                     ),
                     (
-                        "cmd/true",
+                        "openai/true",
                         Some("metadata"),
                         "failed to publish resume state",
                     ),
                     (
-                        "cmd/true",
+                        "openai/true",
                         Some("terminal-marker"),
                         "failed to publish resume state",
                     ),
@@ -161,7 +161,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     let (shutdown, _receiver) = tokio::sync::watch::channel(false);
                     let registry = Arc::new(RunRegistry::new(shutdown));
                     let response =
-                        handle_resume(&json!({"id": id, "model": "cmd/true"}), &registry).await;
+                        handle_resume(&json!({"id": id, "model": "openai/true"}), &registry).await;
                     assert_eq!(response["type"], "error", "{response}");
                     assert!(response.to_string().contains("cursor"), "{response}");
                     assert!(
@@ -197,7 +197,7 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                         "id": id, "kind": "boundary", "status": "stopped",
                         "stage": "work", "attempt": 1, "stage_inputs": {},
                         "ended_at": "original-end", "exit_code": 17,
-                        "model": "cmd/true", "model_override": "cmd/true",
+                        "model": "openai/true", "model_override": "openai/true",
                         "model_selection_profile": ""
                     });
                     let store =
@@ -214,7 +214,7 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     set_resume_write_failure(Some(fault));
                     let reset = ResetFailure;
                     let response =
-                        handle_resume(&json!({"id": id, "model": "cmd/true"}), &registry).await;
+                        handle_resume(&json!({"id": id, "model": "openai/true"}), &registry).await;
                     drop(reset);
                     assert_eq!(response["type"], "error", "{response}");
                     let message = if fault == "commit-sync" {

@@ -128,7 +128,6 @@ pub struct ActiveRun {
     pub cached_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub turns: Option<usize>,
-    pub cost_usd: Option<f64>,
     pub last_prompt_tokens: Option<u64>,
     pub last_cached_input_tokens: Option<u64>,
 }
@@ -209,11 +208,9 @@ impl ActiveRun {
             .turns
             .and_then(|turns| usize::try_from(turns).ok())
             .or(self.turns);
-        self.cost_usd = usage.cost_usd.or(self.cost_usd);
     }
 
     /// Replace cumulative totals without changing live last-turn context.
-    /// Preserve known cost when the listing omits it, as `merge_usage` does.
     pub fn replace_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
         if !self.accepts_revision(usage.revision, false) {
             return;

@@ -28,8 +28,6 @@ pub struct ModelCallUsage {
     pub agent_id: String,
     pub reported: bool,
     pub completed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_usd: Option<f64>,
     /// Provider usage metadata only; never request or response content.
     pub raw: serde_json::Value,
     pub usage: UsageStats,

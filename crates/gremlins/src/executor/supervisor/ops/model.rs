@@ -112,7 +112,19 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
         return error_response("cannot compact an interrupted chat turn");
     }
 
-    let client = gremlin.client.clone();
+    let client = match gremlin.definition.default_model().cloned() {
+        Some(model) => match LlmClient::from_uri(model) {
+            Ok(client) => client,
+            Err(error) => {
+                session_task.reinsert_gremlin(&id, gremlin).await;
+                return error_response(&format!("failed to build backend for compaction: {error}"));
+            }
+        },
+        None => {
+            session_task.reinsert_gremlin(&id, gremlin).await;
+            return error_response("no default model configured for compaction");
+        }
+    };
     let (verbatim_history, request_context) =
         crate::executor::chat_conversation::read_chat_conversation_with_context(
             gremlin.state.store_ref(),
@@ -135,7 +147,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
     );
     let system_prompt = manual_compaction_system(conv.request_context());
 
-    let corr_id = match register_compaction_route(&mut gremlin, client.provider() != "cmd") {
+    let corr_id = match register_compaction_route(&mut gremlin) {
         Ok(corr_id) => corr_id,
         Err(error) => {
             session_task.reinsert_gremlin(&id, gremlin).await;
@@ -186,16 +198,13 @@ fn compaction_failure_response(
     }
 }
 
-/// Manual compaction is its own invocation. Start the native collector before
+/// Manual compaction is its own invocation. Start the accounting collector before
 /// the summary request; its correlation supplies the accounting stage.
 fn register_compaction_route(
     gremlin: &mut crate::executor::gremlin::Gremlin,
-    native: bool,
 ) -> Result<CorrId, crate::executor::state::contracts::StateError> {
     let stage_run_id = uuid::Uuid::new_v4().to_string();
-    if native {
-        gremlin.ensure_accounting()?;
-    }
+    gremlin.ensure_accounting()?;
     Ok(CorrId::new()
         .with_run(gremlin.id.as_str())
         .with_stage("compact")
@@ -433,7 +442,7 @@ mod tests {
             .build();
         // A prior chat turn left the collector live.
         let collector = gremlin.ensure_accounting().unwrap();
-        let corr = register_compaction_route(&mut gremlin, true).unwrap();
+        let corr = register_compaction_route(&mut gremlin).unwrap();
         assert!(corr.stage_run_id().is_some());
         let mut usage = crate::clients::request_usage::RequestUsage::new(
             &crate::events::EventRoute::new(corr, Default::default()),

@@ -262,7 +262,6 @@ impl StateStore for MemoryStore {
         checkpoint: Option<Vec<u8>>,
         jsonl: Vec<u8>,
         token_usage: Value,
-        cost: Option<f64>,
         revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError> {
         let mut data = self.0.lock().unwrap();
@@ -272,15 +271,6 @@ impl StateStore for MemoryStore {
         data.blobs
             .insert(super::contracts::TOKEN_USAGE_JSONL.into(), jsonl);
         data.state.insert("token_usage".into(), token_usage);
-        match cost {
-            Some(cost) => {
-                data.state
-                    .insert("total_cost_usd".into(), serde_json::to_value(cost)?);
-            }
-            None => {
-                data.state.remove("total_cost_usd");
-            }
-        }
         data.state
             .insert("usage_revision".into(), Value::from(revision));
         Ok(crate::usage::RunUsage::from_tree(&data.state))

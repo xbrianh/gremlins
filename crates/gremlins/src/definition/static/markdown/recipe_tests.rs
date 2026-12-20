@@ -27,7 +27,7 @@ impl Project {
     fn pipeline(&self, body: &str) -> PathBuf {
         self.write(
             "local.gremlin.md",
-            &format!("---\ndescription: Test pipeline\nmodel: cmd/true\n---\n{body}"),
+            &format!("---\ndescription: Test pipeline\nmodel: openai/true\n---\n{body}"),
         )
     }
 
@@ -49,8 +49,8 @@ fn nested_recipes_expand_inline_with_sibling_names_models_limits_and_prompts() {
     project.write("prompts/shared.md", "Shared prompt");
     project.write("prompts/caller.md", "Caller prompt");
     project.write("stages/verify.gremlin.md", "---\noptions.cmds[]: string\noptions.max_iterations: integer = 3\nrequired-prompt: true\n---\n# @sequence verify\n```config\nmax-iterations: {{options.max_iterations}}\n```\n## @exec commands\n```run\n{{options.cmds}}\n```\n## @agent repair\n```config\nprompt-files[]: {{prompt}}\n```\n");
-    project.write("stages/check-and-fix.gremlin.md", "---\noptions.cmds[]: string\n---\n# @exec format\n```config\nmodel: cmd/formatter\n```\n```run\necho format\n```\n# @use verify\n```config\noptions.cmds[]: {{options.cmds}}\nprompt-files[]: shared.md\nprompt-files[]: {{prompt}}\n```\n# @exec commit\n```run\necho commit\n```\n");
-    let path = project.pipeline("# @use check-and-fix\n```config\nmodel: cmd/implementation\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nImplementation prompt\n# @use check-and-fix\n```config\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nAddress prompt\n# @agent check-and-fix\nLocal prompt.\n");
+    project.write("stages/check-and-fix.gremlin.md", "---\noptions.cmds[]: string\n---\n# @exec format\n```config\nmodel: openai/formatter\n```\n```run\necho format\n```\n# @use verify\n```config\noptions.cmds[]: {{options.cmds}}\nprompt-files[]: shared.md\nprompt-files[]: {{prompt}}\n```\n# @exec commit\n```run\necho commit\n```\n");
+    let path = project.pipeline("# @use check-and-fix\n```config\nmodel: openai/implementation\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nImplementation prompt\n# @use check-and-fix\n```config\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nAddress prompt\n# @agent check-and-fix\nLocal prompt.\n");
     let expanded = project.parse(&path);
     let stages = expanded["stages"].as_array().unwrap();
     assert_eq!(
@@ -69,10 +69,10 @@ fn nested_recipes_expand_inline_with_sibling_names_models_limits_and_prompts() {
         ]
     );
     for (offset, prompt) in [(0, "Implementation prompt"), (3, "Address prompt")] {
-        assert_eq!(stages[offset]["model"], "cmd/formatter");
+        assert_eq!(stages[offset]["model"], "openai/formatter");
         for stage in &stages[offset + 1..offset + 3] {
             if offset == 0 {
-                assert_eq!(stage["model"], "cmd/implementation");
+                assert_eq!(stage["model"], "openai/implementation");
             } else {
                 assert!(stage.get("model").is_none());
             }
@@ -149,7 +149,7 @@ fn recipe_without_stages_is_an_error() {
 #[test]
 fn recipe_generated_names_preserve_typed_settings() {
     let project = Project::new();
-    project.write("stages/work.gremlin.md", "---\noptions.limit: integer\noptions.tool: boolean\n---\n# @sequence sequence-2\n```config\nmax-iterations: {{options.limit}}\n```\n## @agent worker\n```config\nmodel: \"cmd/{{options.tool}}\"\n```\nWork\n");
+    project.write("stages/work.gremlin.md", "---\noptions.limit: integer\noptions.tool: boolean\n---\n# @sequence sequence-2\n```config\nmax-iterations: {{options.limit}}\n```\n## @agent worker\n```config\nmodel: \"openai/{{options.tool}}\"\n```\nWork\n");
     let path = project.pipeline("# @sequence\n## @exec first\n```run\ntrue\n```\n# @sequence\n## @exec second\n```run\ntrue\n```\n# @use work\n```config\noptions.limit: 4\noptions.tool: true\n```\n");
     let expanded = project.parse(&path);
     let stages = expanded["stages"].as_array().unwrap();
@@ -161,7 +161,7 @@ fn recipe_generated_names_preserve_typed_settings() {
         ["sequence", "sequence-3", "sequence-2"]
     );
     assert_eq!(stages[2]["max-iterations"], 4);
-    assert_eq!(stages[2]["body"][0]["model"], "cmd/true");
+    assert_eq!(stages[2]["body"][0]["model"], "openai/true");
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn parallel_recipes_group_multiple_stages_but_not_single_stages() {
         "---\n---\n# @exec only\n```run\necho only\n```\n",
     );
     let path = project.pipeline(
-        "# @parallel together\n## @use multi\n```config\nmodel: cmd/call\n```\n## @use single\n",
+        "# @parallel together\n## @use multi\n```config\nmodel: openai/call\n```\n## @use single\n",
     );
     let expanded = project.parse(&path);
     let children = expanded["stages"][0]["body"].as_array().unwrap();
@@ -250,7 +250,7 @@ fn parallel_recipes_group_multiple_stages_but_not_single_stages() {
     assert_eq!(children[0]["name"], "multi");
     assert!(children[0].get("model").is_none());
     for stage in children[0]["body"].as_array().unwrap() {
-        assert_eq!(stage["model"], "cmd/call");
+        assert_eq!(stage["model"], "openai/call");
     }
     assert_eq!(children[0]["body"][0]["name"], "one");
     assert_eq!(children[0]["body"][1]["name"], "two");
@@ -304,7 +304,7 @@ fn nested_recipe_errors_report_source_and_each_call_site() {
     project.write("stages/outer.gremlin.md", "---\n---\n# @use inner\n");
     project.write(
         "stages/inner.gremlin.md",
-        "---\n---\n# @agent broken\n```config\nmodle: cmd/true\n```\nPrompt\n",
+        "---\n---\n# @agent broken\n```config\nmodle: openai/true\n```\nPrompt\n",
     );
     let path = project.pipeline("# @use outer\n");
     let error = super::parse(&path, &project.overlay)

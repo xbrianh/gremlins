@@ -54,7 +54,6 @@ impl Backend for BailBackend {
                     request_kind: String::new(),
                     reported: true,
                     completed: false,
-                    cost_usd: None,
                     raw: serde_json::json!({}),
                     usage: UsageStats {
                         turns: 0,
@@ -131,7 +130,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         .build()
         .unwrap();
     let (_sandbox, mut gremlin) = GremlinBuilder::new([stage])
-        .model("cmd/run-agent-old-default")
+        .model("openai/run-agent-old-default")
         .build();
     if chat {
         gremlin.state.patch(

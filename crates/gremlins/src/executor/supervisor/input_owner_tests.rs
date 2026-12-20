@@ -19,7 +19,7 @@ impl Fixture {
         let run_id = format!("owner-{}", uuid::Uuid::new_v4());
         let gremlin = chat::create_chat_gremlin(
             &run_id,
-            &ModelURI::parse("cmd/echo").unwrap(),
+            &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
             sandbox.path(),
             &Default::default(),

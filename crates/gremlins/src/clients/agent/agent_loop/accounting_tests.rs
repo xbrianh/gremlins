@@ -118,7 +118,6 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
     let done = serde_json::to_value(done_events[0].kind()).unwrap();
     assert_eq!(done.as_object().unwrap().len(), 3);
     assert!(done.get("usage").is_none());
-    assert!(done.get("cost_usd").is_none());
     let (_, live) = usage_events(events);
     assert_eq!(
         live,

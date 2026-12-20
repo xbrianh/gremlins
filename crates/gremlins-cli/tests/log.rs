@@ -38,7 +38,7 @@ async fn finished_run_log_matches_blob_without_daemon() {
     fs::write(
         &definition,
         r#"{
-        "default_model": "cmd/true",
+        "default_model": "openai/true",
         "stages": [{"name": "produce", "type": "exec", "options": {
             "cmds": ["printf 'first line\\nsecond line\\nlast line\\n'"]
         }}]

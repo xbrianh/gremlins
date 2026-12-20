@@ -5,7 +5,11 @@ use super::*;
 async fn launch_wait_immediate_executor_result_is_retained() {
     let sandbox = crate::test_support::Sandbox::new();
     let definition = sandbox.join("immediate.json");
-    std::fs::write(&definition, r#"{"default_model":"cmd/true","stages":[]}"#).unwrap();
+    std::fs::write(
+        &definition,
+        r#"{"default_model":"openai/true","stages":[]}"#,
+    )
+    .unwrap();
     let definition = crate::definition::StaticDefinition::from_source_file(
         &definition,
         None,

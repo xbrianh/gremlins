@@ -43,7 +43,7 @@ mod tests {
     fn validation_tree_shows_loops_parallel_children_and_land() {
         let definition = StaticDefinition::from_expanded_bytes(
             br#"{
-                "name": "demo", "default_model": "cmd/true",
+                "name": "demo", "default_model": "openai/true",
                 "stages": [
                     {"type":"agent", "name":"plan", "prompt":["Plan."]},
                     {"type":"sequence", "name":"implement", "max-iterations":11,

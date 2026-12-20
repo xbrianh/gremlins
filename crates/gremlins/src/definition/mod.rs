@@ -167,7 +167,8 @@ pub trait GremlinDefinition: Send + Sync {
     fn name(&self) -> &str;
 
     /// The model every stage uses unless it declares its own.
-    fn default_model(&self) -> &ModelURI;
+    /// Absent for unloaded stubs and clean-only definitions.
+    fn default_model(&self) -> Option<&ModelURI>;
 
     /// Bootstrap commands and input sources.
     fn bootstrap(&self) -> &Bootstrap;
@@ -261,7 +262,7 @@ impl GremlinDefinition for Box<dyn GremlinDefinition> {
         self.as_ref().name()
     }
 
-    fn default_model(&self) -> &ModelURI {
+    fn default_model(&self) -> Option<&ModelURI> {
         self.as_ref().default_model()
     }
 

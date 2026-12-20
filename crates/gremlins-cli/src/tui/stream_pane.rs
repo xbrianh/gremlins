@@ -105,7 +105,6 @@ pub(super) fn watch_record_visible(record: &gremlins::log_record::LogRecord) -> 
         | EventKind::Ended { .. }
         | EventKind::TokenUsage { .. }
         | EventKind::ModelCallUsage { .. }
-        | EventKind::ReportedAggregate { .. }
         | EventKind::UsageCommitted { .. }
         | EventKind::TurnStarted { .. } => false,
     }
@@ -439,9 +438,6 @@ mod tests {
         for event in [
             json!({"type":"token_usage","prompt_tokens":42,"turns":1,"last_prompt_tokens":7}),
             json!({"type":"model_call_usage","usage":{
-                "request_id":"1","provider":"test","model":"test","agent_id":"agent",
-                "reported":true,"completed":true,"raw":{},"usage":{"turns":1}}}),
-            json!({"type":"reported_aggregate","usage":{
                 "request_id":"1","provider":"test","model":"test","agent_id":"agent",
                 "reported":true,"completed":true,"raw":{},"usage":{"turns":1}}}),
             json!({"type":"usage_committed","revision":1,"usage":{"revision":1}}),

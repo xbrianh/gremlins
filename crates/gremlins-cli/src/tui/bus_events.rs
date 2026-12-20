@@ -132,8 +132,7 @@ mod bus_record_tests {
             record(
                 "A",
                 serde_json::json!({
-                    "type":"token_usage","prompt_tokens":42,"turns":1,
-                    "cost_usd":null,"last_prompt_tokens":null,"last_cached_input_tokens":null
+                    "type":"token_usage","prompt_tokens":42,"turns":1,"last_prompt_tokens":null,"last_cached_input_tokens":null
                 }),
             ),
         );
@@ -173,7 +172,7 @@ mod bus_record_tests {
                 "revision":revision,
                 "prompt_tokens":100, "completion_tokens":20, "reasoning_tokens":5,
                 "cached_input_tokens":40, "cache_creation_input_tokens":10,
-                "turns":3, "cost_usd":0.25
+                "turns":3
             }
         })
     }
@@ -192,7 +191,6 @@ mod bus_record_tests {
             cached_input_tokens: Some(4),
             cache_creation_input_tokens: Some(5),
             turns: Some(6),
-            cost_usd: Some(0.5),
             last_prompt_tokens: Some(80),
             last_cached_input_tokens: Some(30),
             ..Default::default()
@@ -232,7 +230,6 @@ mod bus_record_tests {
         assert_eq!(run.cached_input_tokens, Some(40));
         assert_eq!(run.cache_creation_input_tokens, Some(10));
         assert_eq!(run.turns, Some(3));
-        assert_eq!(run.cost_usd, Some(0.25));
         assert_live_context_preserved(&app);
 
         assert_no_effects(apply_bus_record(
@@ -249,10 +246,9 @@ mod bus_record_tests {
         assert_eq!(run.reasoning_tokens, None);
         assert_eq!(run.cached_input_tokens, None);
         assert_eq!(run.cache_creation_input_tokens, None);
-        // Replacement resets unknown turns to zero but preserves known cost,
+        // Replacement resets unknown turns to zero,
         // matching the existing listing replacement semantics.
         assert_eq!(run.turns, Some(0));
-        assert_eq!(run.cost_usd, Some(0.25));
         assert_live_context_preserved(&app);
     }
 
@@ -309,7 +305,6 @@ mod bus_record_tests {
         assert_eq!(run.cached_input_tokens, Some(40));
         assert_eq!(run.cache_creation_input_tokens, Some(10));
         assert_eq!(run.turns, Some(3));
-        assert_eq!(run.cost_usd, Some(0.25));
         assert!(run.status.is_empty());
         assert!(run.stage.is_empty());
         assert!(run.sub_stage.is_empty());

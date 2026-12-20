@@ -339,11 +339,11 @@ async fn run_turn(
         notice_receipt,
     });
 
-    // Rebuild the parsed model handle for the reused gremlin so a `/model`
+    // Refresh the reused gremlin's definition so a `/model`
     // change takes effect on the next turn rather than only after the chat
     // gremlin is recreated.
-    let llm_client = match (llm_client, backend) {
-        (Ok(client), Ok(_backend)) => client,
+    match (llm_client, backend) {
+        (Ok(_), Ok(_)) => {}
         (Err(error), _) => {
             let msg = format!("invalid chat model '{chat_model}': {error}");
             runner.abort(gremlin, &msg).await;
@@ -355,7 +355,7 @@ async fn run_turn(
             return;
         }
     };
-    gremlin.client = llm_client;
+    gremlin.definition.with_model(&chat_model);
     // Refresh per-turn fields: the chat gremlin is persistent and reused, so a
     // later turn's environment / project root must replace the earlier ones.
     gremlin.project_root = project_root;
@@ -582,7 +582,7 @@ mod tests {
     async fn permanent_cancel_retires_run() {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(
             "chat-permanent-cancel",
             &model,
@@ -627,7 +627,7 @@ mod tests {
     async fn redrive_preserves_accounting_and_bus_log_through_teardown() {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(
             "chat-redrive",
             &model,
@@ -731,7 +731,7 @@ mod tests {
     async fn redrive_does_not_resurrect_a_removed_parked_run() {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(
             "chat-removed-redrive",
             &model,
@@ -777,7 +777,7 @@ mod tests {
     async fn spawn_clears_stale_active_invocations_without_a_turn() {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
-        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(
             "chat-stale-invocations",
             &model,
