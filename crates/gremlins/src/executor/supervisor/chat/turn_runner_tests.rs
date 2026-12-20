@@ -784,7 +784,15 @@ async fn chat_worker_inherits_user_and_project_hooks_in_requested_root() {
         format!("tui-model: {spec}\n{}", hooks("user")),
     )
     .unwrap();
-    std::fs::write(project.join(".gremlins/settings.yaml"), hooks("project")).unwrap();
+    std::fs::write(
+        project.join(".gremlins/settings.yaml"),
+        format!(
+            "{}  stop:\n    - command: {}\n",
+            hooks("project"),
+            hook_command("parent-stop")
+        ),
+    )
+    .unwrap();
 
     let parent_file = project.join("parent-output.txt");
     let child_file = project.join("worker-output.txt");
@@ -843,16 +851,17 @@ async fn chat_worker_inherits_user_and_project_hooks_in_requested_root() {
         std::fs::read_to_string(&child_file).unwrap(),
         "worker succeeded"
     );
-    let expected_trace: String = ["user-pre", "project-pre", "user-post", "project-post"]
+    let mut expected_trace: String = ["user-pre", "project-pre", "user-post", "project-post"]
         .into_iter()
         .cycle()
         .take(8)
         .map(|label| format!("{label}:{}\n", project.display()))
         .collect();
+    expected_trace.push_str(&format!("parent-stop:{}\n", project.display()));
     assert_eq!(
         std::fs::read_to_string(&trace).unwrap(),
         expected_trace,
-        "chat and Implement hooks must merge user before project and run in the requested project root"
+        "tool hooks merge user before project for chat and Implement; stop runs once for the chat agent only"
     );
     assert!(
         request_tool_results(&script.requests()[4])

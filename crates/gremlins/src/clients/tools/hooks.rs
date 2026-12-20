@@ -50,6 +50,31 @@ pub(super) async fn run_hooks(
     None
 }
 
+pub(crate) async fn run_stop_hooks(ctx: &AgentLoopRuntime) -> Option<String> {
+    let chat_hooks = ctx.chat_hooks.as_ref()?;
+    let input = serde_json::json!({
+        "hook_event_name": "stop",
+        "cwd": ctx.cwd.clone().unwrap_or_else(crate::config::project_root),
+        "run_id": ctx.route.corr_id.run().unwrap_or_default(),
+        "stage": ctx.route.corr_id.stage().unwrap_or_default(),
+    });
+    for hook in &chat_hooks.settings.stop {
+        match run_command(ctx, &chat_hooks.project_root, "stop", &hook.command, &input).await {
+            Ok(Some(reason)) => return Some(reason),
+            Ok(None) => {}
+            Err(error) => {
+                ctx.route
+                    .emit_async(EventKind::log_line(
+                        LogLevel::Warn,
+                        format!("stop hook {:?}: {error}", hook.command),
+                    ))
+                    .await;
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_hook(
     ctx: &AgentLoopRuntime,
@@ -73,8 +98,19 @@ async fn run_hook(
         input["tool_output"] = serde_json::json!(outcome.text);
         input["status"] = serde_json::json!(outcome.status);
     }
+    run_command(ctx, project_root, event, &hook.command, &input).await
+}
+
+async fn run_command(
+    ctx: &AgentLoopRuntime,
+    project_root: &Path,
+    event: &str,
+    command: &str,
+    input: &serde_json::Value,
+) -> Result<Option<String>, String> {
+    let cwd = ctx.cwd.clone().unwrap_or_else(crate::config::project_root);
     let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c").arg(&hook.command);
+    cmd.arg("-c").arg(command);
     apply_env_to_command(&mut cmd, ctx);
     cmd.env("GREMLINS_PROJECT_ROOT", project_root);
     let output = run_process(
@@ -83,14 +119,21 @@ async fn run_hook(
         std::future::pending::<()>(),
         event,
         CHECK_TIMEOUT,
-        &serde_json::to_vec(&input).map_err(|e| e.to_string())?,
+        &serde_json::to_vec(input).map_err(|e| e.to_string())?,
     )
     .await?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     match output.status.code() {
         Some(0) => Ok(None),
         Some(2) => Ok(Some(if stderr.is_empty() {
-            format!("{event} hook {:?} blocked the tool call", hook.command)
+            format!(
+                "{event} hook {command:?} blocked {}",
+                if event == "stop" {
+                    "the turn from ending"
+                } else {
+                    "the tool call"
+                }
+            )
         } else {
             stderr
         })),

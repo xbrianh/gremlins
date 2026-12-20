@@ -21,6 +21,7 @@ pub(crate) use defaults::{
 };
 pub(crate) use definitions::tool_definitions;
 pub(crate) use dispatch::invoke_with_conversation;
+pub(crate) use hooks::run_stop_hooks;
 pub(crate) use runtime::{AgentLoopRuntime, SandboxMode, TaskFn, TaskLaunch, ToolOutcome};
 pub(crate) use tool_specs::MAX_CONCURRENT_TOOLS;
 pub(crate) use util::preview_str;

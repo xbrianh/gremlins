@@ -141,19 +141,21 @@ impl Default for RunLimits {
     }
 }
 
-/// Ordered tool hooks from user and project settings.
+/// Ordered shell hooks from user and project settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct Hooks {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_tool_use: Vec<Hook>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_tool_use: Vec<Hook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<StopHook>,
 }
 
 impl Hooks {
     pub(crate) fn is_empty(&self) -> bool {
-        self.pre_tool_use.is_empty() && self.post_tool_use.is_empty()
+        self.pre_tool_use.is_empty() && self.post_tool_use.is_empty() && self.stop.is_empty()
     }
 }
 
@@ -162,6 +164,22 @@ impl Hooks {
 pub(crate) struct ChatHooks {
     pub(crate) settings: Hooks,
     pub(crate) project_root: PathBuf,
+}
+
+/// A shell command run before the chat agent ends its turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopHook {
+    #[serde(deserialize_with = "hook_command")]
+    pub command: String,
+}
+
+fn hook_command<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let command = StrictString::deserialize(deserializer)?.0;
+    if command.trim().is_empty() {
+        return Err(serde::de::Error::custom("hook command must not be blank"));
+    }
+    Ok(command)
 }
 
 /// A shell command run around matching tool calls.
@@ -177,14 +195,12 @@ impl<'de> Deserialize<'de> for Hook {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Entry {
-            command: StrictString,
+            #[serde(deserialize_with = "hook_command")]
+            command: String,
             #[serde(default, deserialize_with = "present_tool")]
             tool: Option<StrictString>,
         }
         let entry = Entry::deserialize(deserializer)?;
-        if entry.command.0.trim().is_empty() {
-            return Err(serde::de::Error::custom("hook command must not be blank"));
-        }
         let tool = entry.tool.map(|tool| tool.0);
         if let Some(name) = tool.as_deref() {
             if !crate::tool_catalog::is_hook_tool(name) {
@@ -194,7 +210,7 @@ impl<'de> Deserialize<'de> for Hook {
             }
         }
         Ok(Self {
-            command: entry.command.0,
+            command: entry.command,
             tool,
         })
     }
@@ -414,6 +430,7 @@ impl ProjectConfigFile {
         merge_settings_map(&mut self.skill_overrides, project.skill_overrides);
         self.hooks.pre_tool_use.extend(project.hooks.pre_tool_use);
         self.hooks.post_tool_use.extend(project.hooks.post_tool_use);
+        self.hooks.stop.extend(project.hooks.stop);
         // Profiles are replaced as complete entries, never inherited field by field.
         merge_settings_map(&mut self.model_profiles, project.model_profiles);
         if let Some(mut section) = project.backoff {
@@ -1588,6 +1605,8 @@ hooks:
       tool: Bash
   post-tool-use:
     - command: user-post
+  stop:
+    - command: user-stop
 "#,
         ));
         let overlay = tempfile::tempdir().unwrap();
@@ -1623,6 +1642,8 @@ hooks:
   post-tool-use:
     - command: project-post
       tool: Read
+  stop:
+    - command: project-stop
 "#,
         )
         .unwrap();
@@ -1657,6 +1678,9 @@ hooks:
         assert_eq!(config.hooks().post_tool_use.len(), 2);
         assert_eq!(config.hooks().post_tool_use[0].command, "user-post");
         assert_eq!(config.hooks().post_tool_use[1].command, "project-post");
+        assert_eq!(config.hooks().stop.len(), 2);
+        assert_eq!(config.hooks().stop[0].command, "user-stop");
+        assert_eq!(config.hooks().stop[1].command, "project-stop");
         let tasks = config.default_task_models.unwrap();
         assert_eq!(tasks["Scout"], "user:scout");
         assert_eq!(tasks["Implement"], "project:implement");
@@ -1679,12 +1703,13 @@ hooks:
         assert_eq!(config.hooks().post_tool_use.len(), 1);
         fs::write(
             overlay.path().join("settings.yaml"),
-            "hooks: {pre-tool-use: [], post-tool-use: []}",
+            "hooks: {pre-tool-use: [], post-tool-use: [], stop: []}",
         )
         .unwrap();
         let config = Config::load_for_overlay(overlay.path()).unwrap();
         assert_eq!(config.hooks().pre_tool_use[0].command, "user-pre");
         assert_eq!(config.hooks().post_tool_use[0].command, "user-post");
+        assert_eq!(config.hooks().stop[0].command, "user-stop");
     }
 
     #[test]

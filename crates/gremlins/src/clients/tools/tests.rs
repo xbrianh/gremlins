@@ -3512,6 +3512,7 @@ async fn posthook_receives_documented_json_and_environment() {
     runtime.chat_hooks = Some(crate::config::ChatHooks {
         project_root: dir.path().to_path_buf(),
         settings: crate::config::Hooks {
+            stop: vec![],
             pre_tool_use: vec![],
             post_tool_use: vec![crate::config::Hook {
         command: concat!(

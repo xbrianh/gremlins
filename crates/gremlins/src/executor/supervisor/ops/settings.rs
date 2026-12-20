@@ -64,7 +64,7 @@ mod tests {
         std::fs::create_dir_all(&overlay).unwrap();
         std::fs::write(
             overlay.join("settings.yaml"),
-            "max-prompt-bytes: 5678\nskill-overrides:\n  review: name-only\nhooks:\n  pre-tool-use:\n    - command: project-guard\n",
+            "max-prompt-bytes: 5678\nskill-overrides:\n  review: name-only\nhooks:\n  pre-tool-use:\n    - command: project-guard\n  stop:\n    - command: make check\n",
         )
         .unwrap();
 
@@ -77,7 +77,7 @@ mod tests {
              runs:\n  model: chatgpt/run-model\n  profile: simple\n  task-models:\n    Scout: chatgpt/run-scout\n    Implement: chatgpt/heavy\n  model-by-stage:\n    review-*: chatgpt/reviewer\n  default-model-by-stage:\n    review-final: chatgpt/final-reviewer\n    plan: chatgpt/chat-model\n\
              unselected-profiles:\n- heavy\n\
              skill-overrides:\n  review: name-only\n\
-             hooks:\n  pre-tool-use:\n  - command: user-guard\n    tool: Bash\n  - command: project-guard\n  post-tool-use: []\n\
+             hooks:\n  pre-tool-use:\n  - command: user-guard\n    tool: Bash\n  - command: project-guard\n  stop:\n  - command: make check\n\
              paths:\n  state-root: {}\n  work-root: {}\n  config-root: {}\n  project-root: {}\n  overlay-dir: {}\n\
              max-tool-output-bytes: 300000\n\
              compaction:\n  threshold-tokens: 150000\n\

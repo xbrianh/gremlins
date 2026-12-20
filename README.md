@@ -478,9 +478,9 @@ then built-in default, with these merge rules:
 - `model-profiles` merge by name. A project profile replaces the entire user
   profile of that name, rather than inheriting its fields. A project can refer
   to a profile defined only in the user file.
-- `hooks.pre-tool-use` and `hooks.post-tool-use` append separately: user hooks
-  run first, followed by project hooks in declaration order. Empty project lists
-  do not remove user hooks.
+- `hooks.pre-tool-use`, `hooks.post-tool-use`, and `hooks.stop` append separately:
+  user hooks run first, followed by project hooks in declaration order. Empty
+  project lists do not remove user hooks.
 - `backoff.turn-retry` and `backoff.timeout-retry` merge separately. Each
   project's list replaces the corresponding user's list.
 - `compaction.threshold-tokens` and `landscape.max-tool-tokens` are individual
@@ -1077,7 +1077,7 @@ backoff:
 
 ### settings.yaml tool hooks
 
-Configure tool hooks in `~/.config/gremlins/settings.yaml` or
+Configure tool and stop hooks in `~/.config/gremlins/settings.yaml` or
 [project settings](#project-settings):
 
 ```yaml
@@ -1087,37 +1087,56 @@ hooks:
       command: $GREMLINS_PROJECT_ROOT/.gremlins/bin/guard-bash
   post-tool-use:
     - command: ./notify
+  stop:
+    - command: make check
 ```
 
-Each entry requires a nonblank string `command`. The optional `tool` selects
-one exact, case-sensitive registered tool name (for example, `Bash` or `Read`),
+Each entry requires a nonblank string `command`. Stop entries accept only
+`command`; any other field, including `tool`, is a settings error. For the two
+tool lists, the optional `tool` selects one exact, case-sensitive registered tool
+name (for example, `Bash` or `Read`),
 not a glob or regular expression. Omit `tool` to match all eligible tools.
 `Done` is not eligible and cannot be selected. Unknown fields, unknown tool
 names, and blank commands are settings errors.
 
 The event lists default to empty. User entries precede project entries in each
 list; neither an omitted list nor an empty project list clears user hooks.
-`/config` shows both effective lists in execution order, including each command
-and any tool selector. Project hooks are executable repository configuration;
+`/config` shows nonempty effective lists in execution order, including each
+command and any tool selector. Project hooks are executable repository configuration;
 review them before running agents in an unfamiliar project.
 
-Hooks apply only to chat and its `Task` workers, never to pipeline runs (even
-those launched from chat). Settings edits take effect on the next prompt.
+Tool hooks apply only to chat and its `Task` workers. Stop hooks apply only to
+the chat agent itself, never to workers. Neither kind applies to pipeline runs
+(even those launched from chat). Settings edits take effect on the next prompt.
 Commands run with `sh -c` in the agent's working directory, with its Bash
 environment plus `GREMLINS_PROJECT_ROOT` set to the chat's project root.
 Each command has a 300-second limit and receives one JSON object on stdin:
 
-- `hook_event_name`: `pre-tool-use` or `post-tool-use`.
+- `hook_event_name`: `pre-tool-use`, `post-tool-use`, or `stop`.
 - `cwd`, `run_id`, `stage`: agent working directory, run ID, and stage path.
-- `tool_name`, `tool_input`: tool name and repaired arguments as an object.
+- Tool hooks only: `tool_name`, `tool_input` are the tool name and repaired
+  arguments as an object.
 - Post-tool-use only: `tool_output` is the text sent to the model; `status`
   is the event status (`succeeded`, `failed`, or `rejected`).
 
-Exit 0 allows the call. Exit 2 stops the remaining hooks: before a call it
-rejects execution; after a call it appends feedback without changing status.
+Stop hooks receive only `hook_event_name`, `cwd`, `run_id`, and `stage`, never
+the model's answer. They run after existing completion checks accept `Done`, or
+when the agent is about to finish a text-only turn after its nudges run out.
+They do not run for interrupted, cancelled, or failed turns, or for model calls
+outside the agent's turn, such as compaction. Cancelling while a stop hook runs
+kills its process group and ends the turn immediately.
+
+Exit 0 allows the call or turn to finish. Exit 2 stops the remaining hooks:
+before a tool call it rejects execution; after a tool call it appends feedback
+without changing status. For a stop hook, it sends the agent back to work with
+the reason, using the same rejection path as a failed completion check for
+`Done`, or as the next prompt for a text-only turn. Each stop rejection spends
+one unit of the shared reminder budget also used by completion checks and
+required-output reminders. When that budget is exhausted, a blocking stop hook
+logs a warning containing the reason and the turn ends normally.
 The reason is stderr, or an event-and-command message when stderr is empty.
 Other exits, signals, timeouts, and launch failures mean a broken hook:
-a warning is emitted on the agent's route and execution continues. Hooks do
+a warning is emitted on the agent's route and execution continues. Tool hooks do
 not run for `Done` or calls rejected by preflight; post hooks also do not run
 for calls rejected by a pre hook.
 

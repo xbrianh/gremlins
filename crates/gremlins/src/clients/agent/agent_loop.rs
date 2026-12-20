@@ -3628,6 +3628,9 @@ mod task_corr_tests;
 mod done_check_tests;
 
 #[cfg(test)]
+mod stop_hook_tests;
+
+#[cfg(test)]
 mod cache_routing_tests;
 
 #[cfg(test)]
