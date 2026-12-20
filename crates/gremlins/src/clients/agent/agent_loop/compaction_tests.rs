@@ -1,6 +1,7 @@
 use super::*;
 use crate::clients::agent::scripted::{
-    bash_call, done_call, finished_turn, scripted_turn, task_call, LoopFixture, Scripted, Step,
+    bash_call, done_call, finished_turn, request_tool_results, scripted_turn, task_call,
+    LoopFixture, Scripted, Step,
 };
 use crate::clients::execution_input::{Delivery, ExecutionIdentity, InputRegistry};
 use crate::clients::interactive::InteractiveSessionFactory;
@@ -26,6 +27,50 @@ impl crate::clients::backend::Backend for LocalBackend {
     fn model(&self) -> &str {
         "mock"
     }
+}
+
+#[tokio::test]
+async fn oversized_first_prompt_preserves_tool_results_without_compaction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    ATTEMPTS.store(0, Ordering::SeqCst);
+    let mut fixture = LoopFixture::new();
+    let mut conversation = StandardConversation::new(
+        "finish the task",
+        false,
+        None,
+        Some(Arc::new(LocalBackend)),
+        crate::config::RunLimits {
+            compaction_threshold_tokens: 10,
+            ..Default::default()
+        },
+    );
+    conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+        ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok((Message::user("compact handoff"), None, None)) })
+    });
+    fixture.conversation(Box::new(conversation));
+    fixture
+        .run(
+            "finish the task",
+            [
+                vec![
+                    bash_call("evidence", "printf 'original tool evidence'"),
+                    MockStreamEvent::final_response(Usage::new().input_tokens(11).output_tokens(1)),
+                ],
+                finished_turn("done", "completed"),
+            ],
+        )
+        .await;
+
+    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 0);
+    let requests = fixture.model.requests();
+    assert_eq!(requests.len(), 2);
+    let results = request_tool_results(&requests[1]);
+    assert!(results
+        .iter()
+        .any(|result| result.contains("original tool evidence")));
 }
 
 #[tokio::test]
@@ -108,6 +153,10 @@ async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduct
         .run(
             "finish the task",
             [
+                vec![
+                    bash_call("warmup", "printf starting"),
+                    MockStreamEvent::final_response(Usage::new().input_tokens(10).output_tokens(1)),
+                ],
                 measured(bash_call("initial-work", "printf evidence")),
                 // A completed response without input usage must leave the
                 // post-compaction effectiveness check pending.
@@ -124,7 +173,7 @@ async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduct
 
     assert_eq!(checks.load(Ordering::SeqCst), 2);
     assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.model.requests().len(), 5);
+    assert_eq!(fixture.model.requests().len(), 6);
 }
 
 #[tokio::test]
@@ -150,7 +199,10 @@ async fn mid_run_compaction_absorbs_pending_result_once_and_preserves_fork_promi
         let mut conversation = StandardConversation::new(
             "original task promise",
             false,
-            None,
+            Some(vec![
+                Message::user("earlier work"),
+                Message::assistant("ready"),
+            ]),
             Some(backend),
             crate::config::RunLimits {
                 compaction_threshold_tokens: 10,

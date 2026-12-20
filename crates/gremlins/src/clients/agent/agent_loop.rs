@@ -3043,9 +3043,20 @@ mod tests {
             let usage = Usage::new().input_tokens(2).output_tokens(1);
             let turn = |event| vec![event, MockStreamEvent::final_response(usage)];
             let done = || turn(done_call("done", "ok"));
-            // Fork and unmapped tasks use the parent's model. One positive-usage
-            // turn is enough to trigger compaction on the child's next request.
-            let child_turns = || vec![turn(MockStreamEvent::reasoning("thinking")), done()];
+            // Fresh children start below the threshold, then grow enough to
+            // compact; Fork and unmapped tasks use the parent's model.
+            let child_turns = || {
+                vec![
+                    vec![
+                        MockStreamEvent::reasoning("starting"),
+                        MockStreamEvent::final_response(
+                            Usage::new().input_tokens(1).output_tokens(1),
+                        ),
+                    ],
+                    turn(MockStreamEvent::reasoning("thinking")),
+                    done(),
+                ]
+            };
             let call = task_call("task", &kind.to_string(), "work");
             let mut parent_turns = vec![turn(call)];
             if kind == TaskKind::Fork || !mapped {
