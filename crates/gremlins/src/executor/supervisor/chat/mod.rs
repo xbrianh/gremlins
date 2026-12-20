@@ -94,16 +94,11 @@ fn decode_requested_skills(request: &Value) -> Result<Vec<SkillInvocation>, Stri
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            if let Some(name) = entry.as_str() {
-                Ok(SkillInvocation {
-                    name: name.to_owned(),
-                    arguments: String::new(),
-                })
-            } else if entry.is_object() {
+            if entry.is_object() {
                 serde_json::from_value(entry.clone())
                     .map_err(|error| format!("skills[{index}]: {error}"))
             } else {
-                Err(format!("skills[{index}] must be a string or an object"))
+                Err(format!("skills[{index}] must be an object"))
             }
         })
         .collect()
