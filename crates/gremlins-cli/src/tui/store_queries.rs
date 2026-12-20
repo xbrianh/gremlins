@@ -690,6 +690,8 @@ mod tests {
             let (cells, _, _) = render(&seeded, &app, now, 240, height);
             assert_eq!(cells[&RowKey::Root], "-");
             assert_eq!(cells[&stage], "1m34s");
+            assert_eq!(cells[&scout.key], "3s");
+            assert_eq!(cells[&fork.key], "1s");
         }
 
         let live_boundary = |name: &str, active, seconds| {
@@ -715,6 +717,108 @@ mod tests {
         running.on_run_started(id.clone(), String::new(), String::new());
         running.show_runs();
         running.watch_following = Some(id.clone());
+        // Tasks keep their own activity interval before and after numbered
+        // execution rows appear. History can improve a start without a boundary.
+        let activity = |execution: &str, event, seconds| {
+            let mut frame = record(event, Some("1.shared"), Some("Scout"), None);
+            frame.corr_id = CorrId::new()
+                .with_run(id.as_str())
+                .with_stage("work")
+                .with_stage_run_id(execution)
+                .with_task("1.shared");
+            frame.ts = timestamp(seconds);
+            frame
+        };
+        let task_key = |execution: &str| RowKey::Task {
+            path: "work".into(),
+            stage_run_id: execution.into(),
+            task: "1.shared".into(),
+        };
+        let mut tasks = StageTree::new(id.clone());
+        tasks.observe_record(&activity("a", begin(), 5));
+        tasks.load(&definition);
+        let mut task_history = StageTree::new(id.clone());
+        task_history.observe_record(&activity("a", begin(), 2));
+        tasks.seed(task_history.statuses());
+        for (now, expected) in [(9, "7s"), (10, "8s")] {
+            let (cells, _, _) = render(&tasks, &running, now, 240, 20);
+            assert_eq!(cells[&task_key("a")], expected);
+            assert_eq!(cells[&stage], "-");
+        }
+        assert_eq!(render(&tasks, &app, 10, 240, 20).0[&task_key("a")], "-");
+        tasks.observe_record(&activity(
+            "a",
+            EventKind::TaskFinished {
+                outcome: TaskOutcome::Cancelled,
+            },
+            12,
+        ));
+        task_history.observe_record(&activity(
+            "a",
+            EventKind::TaskFinished {
+                outcome: TaskOutcome::Succeeded,
+            },
+            8,
+        ));
+        tasks.seed(task_history.statuses());
+        assert_eq!(
+            render(&tasks, &running, 30, 240, 20).0[&task_key("a")],
+            "10s"
+        );
+        tasks.observe_record(&live_boundary("a", true, 0));
+        tasks.observe_record(&live_boundary("a", false, 13));
+        tasks.observe_record(&live_boundary("b", true, 14));
+        tasks.observe_record(&activity("b", begin(), 15));
+        tasks.observe_record(&live_boundary("b", false, 20));
+        let (cells, _, _) = render(&tasks, &running, 30, 240, 20);
+        assert_eq!(cells[&task_key("a")], "10s");
+        assert_eq!(cells[&task_key("b")], "-");
+        assert_eq!(cells[&execution("a")], "13s");
+        assert_eq!(cells[&execution("b")], "6s");
+        tasks.observe_record(&activity(
+            "b",
+            EventKind::TaskFinished {
+                outcome: TaskOutcome::Failed,
+            },
+            19,
+        ));
+        assert_eq!(render(&tasks, &app, 30, 240, 20).0[&task_key("b")], "4s");
+        // Correcting only the end must paint immediately, without a row rebuild.
+        tasks.observe_record(&activity(
+            "b",
+            EventKind::TaskFinished {
+                outcome: TaskOutcome::Failed,
+            },
+            21,
+        ));
+        assert_eq!(render(&tasks, &app, 30, 240, 20).0[&task_key("b")], "6s");
+        tasks.observe_record(&activity(
+            "finish-only",
+            EventKind::TaskFinished {
+                outcome: TaskOutcome::Succeeded,
+            },
+            22,
+        ));
+        assert_eq!(
+            render(&tasks, &running, 30, 240, 20).0[&task_key("finish-only")],
+            "-"
+        );
+        // A Task, not its parent span, may be the widest offscreen value.
+        tasks.observe_record(&activity(
+            "b",
+            EventKind::TaskFinished {
+                outcome: TaskOutcome::Failed,
+            },
+            15 + 123 * 86400,
+        ));
+        let (_, full_header, full_column) = render(&tasks, &app, 30, 240, 20);
+        let (top, top_header, top_column) = render(&tasks, &app, 30, 240, 2);
+        assert!(!top.contains_key(&task_key("b")));
+        assert_eq!((full_header, full_column), (top_header, top_column));
+        let (cells, _, _) = render(&tasks, &app, 30, 240, 20);
+        assert_eq!(cells[&task_key("b")], "123d00h");
+        assert_eq!(cells[&stage], "20s");
+
         seeded.observe_record(&live_boundary("b", true, 120));
         for (now, span, expected) in [(123, "2m03s", "3s"), (124, "2m04s", "4s")] {
             let (cells, _, _) = render(&seeded, &running, now, 240, height);

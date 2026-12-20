@@ -746,15 +746,14 @@ impl StageTree {
             EventKind::TaskFinished { outcome } => Some(*outcome),
             _ => None,
         };
-        let task = Task {
-            path: path.into(),
-            stage_run_id: execution.into(),
-            task: id.into(),
-            kind: record.task_kind.clone(),
-            model: record.model.clone(),
+        let task = Task::observation(
+            (path, execution, id),
+            record.task_kind.clone(),
+            record.model.clone(),
             outcome,
-            inferred_stopped: self.executions.is_closed(path, execution),
-        };
+            self.executions.is_closed(path, execution),
+            record.ts,
+        );
         if self.loaded {
             if self.accepts_task(path) && self.tasks.record(task) {
                 self.executions_changed();

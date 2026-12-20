@@ -341,6 +341,12 @@ fn durations(ctx: &RenderContext, tree: &super::StageTree) -> HashMap<RowKey, St
         );
         durations.insert(RowKey::Stage(path.into()), interval_duration(span));
     }
+    durations.extend(tree.tasks.intervals().map(|(key, interval)| {
+        (
+            key,
+            interval_duration(execution_interval(interval, running, ctx.now)),
+        )
+    }));
     durations
 }
 
