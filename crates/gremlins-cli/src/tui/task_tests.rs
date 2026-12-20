@@ -87,7 +87,6 @@ impl Harness {
                 context: EventContext {
                     model: model.map(str::to_owned),
                     task_kind: kind.map(str::to_owned),
-                    ..EventContext::default()
                 },
             });
             let (app, live) = (&mut self.app, &mut self.live);
