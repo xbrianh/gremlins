@@ -5,7 +5,8 @@ use serde::Serialize;
 
 use super::{
     merge_task_models, profile_name, resolve_model_reference, resolve_tui_chat_model,
-    BackoffSection, CompactionSection, Config, ConfigError, Hooks, LandscapeSection, SkillOverride,
+    BackoffSection, CompactionSection, Config, ConfigError, Hooks, LandscapeSection,
+    ScratchpadConfig, SkillOverride,
 };
 
 #[derive(Serialize)]
@@ -36,6 +37,7 @@ struct InspectedSettings {
     paths: EffectivePaths,
     max_tool_output_bytes: u64,
     compaction: CompactionSection,
+    scratchpad: ScratchpadConfig,
     max_prompt_bytes: u64,
     backoff: BackoffSection,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,6 +154,7 @@ impl Config {
             compaction: CompactionSection {
                 threshold_tokens: Some(limits.compaction_threshold_tokens),
             },
+            scratchpad: config.scratchpad,
             max_prompt_bytes: limits.max_prompt_bytes,
             backoff: BackoffSection {
                 turn_retry: Some(limits.turn_retry_backoff.clone()),

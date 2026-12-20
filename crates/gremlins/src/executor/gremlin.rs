@@ -103,6 +103,17 @@ impl WorkDir {
     }
 }
 
+/// Allocate run-local temporary storage without persisting its location.
+pub(crate) fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<WorkDir> {
+    if ephemeral {
+        tempfile::TempDir::new().map(WorkDir::Temp)
+    } else {
+        Ok(WorkDir::Persistent(
+            config::work_root().join("scratchpads").join(id.as_str()),
+        ))
+    }
+}
+
 /// State keys that describe *this* run's live execution and must never leak
 /// into a forked child, which starts its own from scratch.
 pub(crate) const FORK_TRANSIENT: [&str; 14] = [
@@ -170,11 +181,12 @@ pub fn validate_gremlin_id(id: &str) -> Result<GremlinId, String> {
 /// Run-owned settings and environment needed by the run loop.
 /// Populated once at construction time so multiple `Gremlin::run()`
 /// invocations can coexist in one process without reading global state.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct RuntimeConfig {
     /// The settings loaded by the handler that started or resumed this run.
     pub(crate) settings: Arc<config::Config>,
     pub limits: config::RunLimits,
+    pub(crate) clear_scratchpad: bool,
     /// Explicit resume replacement, already resolved and independent of config.
     pub resolved_model_selection: Option<ResolvedModelSelection>,
     /// Exact-match stage→client mappings from config.
@@ -197,6 +209,25 @@ pub(crate) struct RuntimeConfig {
     /// The run registry: `launch_child` / `stop_child` and the agent loop
     /// reach through this to register/stop runs without a global lock.
     pub registry: Option<Arc<crate::executor::supervisor::run_registry::RunRegistry>>,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            settings: Arc::default(),
+            limits: config::RunLimits::default(),
+            clear_scratchpad: true,
+            resolved_model_selection: None,
+            stage_models_exact: HashMap::new(),
+            stage_models_prefix: HashMap::new(),
+            profile_stage_models_exact: HashMap::new(),
+            profile_stage_models_prefix: HashMap::new(),
+            default_model: None,
+            default_task_models: None,
+            base_process_env: HashMap::new(),
+            registry: None,
+        }
+    }
 }
 
 impl RuntimeConfig {
@@ -276,6 +307,7 @@ impl RuntimeConfig {
         }
 
         self.limits = cfg.limits().clone();
+        self.clear_scratchpad = cfg.clear_scratchpad_after_pipeline_stage();
         self.default_model = cfg.default_model().map(String::from);
         self.default_task_models = cfg.default_task_models().cloned();
         self.settings = cfg;
@@ -298,6 +330,7 @@ pub struct Gremlin {
     pub model_override: Option<String>,
     pub definition: Box<dyn GremlinDefinition>,
     pub workdir: Option<WorkDir>,
+    pub(crate) scratchpad: WorkDir,
     pub project_root: PathBuf,
     pub(crate) state: StateData,
     pub env: HashMap<String, String>,
@@ -352,6 +385,24 @@ pub struct Gremlin {
 }
 
 impl Gremlin {
+    pub(crate) fn ensure_scratchpad(&self) -> std::io::Result<PathBuf> {
+        let path = self.scratchpad.path();
+        std::fs::create_dir_all(path)?;
+        Ok(path.to_path_buf())
+    }
+
+    pub(crate) fn clear_scratchpad(&self) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(self.scratchpad.path())? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build command resources at the executor boundary, before entering client code.
     pub(crate) fn command_context(
         &self,
@@ -613,7 +664,11 @@ impl Gremlin {
             .transpose()
             .map_err(|e| RunError::Message(format!("invalid enclosing task models: {e}")))?;
 
+        let scratchpad = scratchpad(&gremlin_id, false).map_err(|error| {
+            RunError::Message(format!("failed to allocate scratchpad: {error}"))
+        })?;
         Ok(Gremlin {
+            scratchpad,
             id: gremlin_id,
             definition_path,
             model_override,
@@ -1354,6 +1409,7 @@ mod tests {
         let mut opened = Gremlin::from(&id).unwrap();
 
         assert_eq!(opened.id, launched.id);
+        assert_eq!(opened.scratchpad.path(), launched.scratchpad.path());
         assert_eq!(
             opened.state.state_uri_display(),
             launched.state.state_uri_display()
@@ -1376,6 +1432,7 @@ mod tests {
         let (fx, created) = git_fixture!(false);
         let id = created.id.to_string();
         let workdir = workspace_path(&created);
+        let scratchpad = created.ensure_scratchpad().unwrap();
         drop(created);
 
         // A handle reconstructed purely for cleanup: no `run`, so the
@@ -1386,6 +1443,7 @@ mod tests {
 
         assert!(!fx.join("state").join(&id).exists());
         assert!(!workdir.exists(), "workspace should be gone");
+        assert!(!scratchpad.exists(), "scratchpad should be gone");
     }
 
     #[tokio::test]
@@ -1504,6 +1562,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
         assert!(child.state.exists("definition.json"));
         assert_eq!(child.enclosing_model.as_ref(), Some(&model));
         assert_eq!(child.enclosing_task_models.as_ref(), Some(&task_models));
@@ -2029,10 +2088,17 @@ mod tests {
             "child workdir is temp-backed"
         );
 
+        let parent_scratchpad = parent.ensure_scratchpad().unwrap();
+        let child_scratchpad = child.ensure_scratchpad().unwrap();
+        assert_ne!(child_scratchpad, parent_scratchpad);
+        assert!(!child_scratchpad.starts_with(config::work_root()));
+
         // Drop parent and child — all TempDirs clean up.
         drop(child);
         drop(parent);
         assert!(!child_workdir.exists(), "child workdir cleaned on drop");
+        assert!(!child_scratchpad.exists());
+        assert!(!parent_scratchpad.exists());
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub struct AgentPrepared {
     pub(crate) output_uris: Vec<(String, String, bool)>,
     pub expected_artifact_paths: Vec<String>,
     pub cwd: String,
+    pub scratchpad: String,
     pub artifact_dir: String,
     /// Whether the stage opted out of tool-path sandboxing via the hidden
     /// [`SANDBOX_ALLOW_ALL_KEY`] option.
@@ -265,6 +266,7 @@ pub async fn prepare_agent(
         output_uris,
         expected_artifact_paths,
         cwd: String::new(),
+        scratchpad: String::new(),
         artifact_dir: String::new(),
         allow_all,
         system_prompt,
@@ -310,8 +312,10 @@ pub async fn commit_agent(
 // Workspace preamble assembly
 // ---------------------------------------------------------------------------
 
-pub(crate) fn build_workspace_preamble(cwd: &str) -> String {
-    format!("Your working directory is: {cwd}")
+pub(crate) fn build_workspace_preamble(cwd: &str, scratchpad: &str) -> String {
+    format!(
+        "Your working directory is: {cwd}\nYour scratchpad for temporary files is: {scratchpad}"
+    )
 }
 
 impl AgentPrepared {
@@ -327,7 +331,7 @@ impl AgentPrepared {
 
     /// Workspace preamble + stage prompt (no harness system content).
     pub fn user_prompt(&self) -> String {
-        let preamble = build_workspace_preamble(&self.cwd);
+        let preamble = build_workspace_preamble(&self.cwd, &self.scratchpad);
         format!("{preamble}\n\n{}", self.prompt)
     }
 }
@@ -687,8 +691,11 @@ mod tests {
 
     #[test]
     fn test_build_workspace_preamble_pipeline() {
-        let p = build_workspace_preamble("/work/dir");
-        assert_eq!(p, "Your working directory is: /work/dir");
+        let p = build_workspace_preamble("/work/dir", "/scratch/run");
+        assert_eq!(
+            p,
+            "Your working directory is: /work/dir\nYour scratchpad for temporary files is: /scratch/run"
+        );
     }
 
     fn agent_with_bind(key: &str, uri: &str) -> Agent {

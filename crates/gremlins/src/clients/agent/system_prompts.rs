@@ -8,6 +8,8 @@ const COMPLETION_GUIDANCE: &str = "End each turn with a tool call. Text alone do
 
 const CHILD_COMPLETION_GUIDANCE: &str = "Your audience is the parent agent, not the end user. Return the complete result the parent needs as ordinary assistant text before calling Done. Example: Assistant text: \"The timeout is 30 seconds, set in `config.rs:42`.\" Then call Done(summary=\"Configuration inspected\"). Do not put the result only in Done.summary.";
 
+const SCRATCHPAD_GUIDANCE: &str = "Put temporary files in $GREMLINS_SCRATCHPAD, not in the project. Do not use it to pass anything to another stage.";
+
 /// System prompt injected into every agent stage. Carries the tool roster,
 /// directory layout, and pragmatic guidance (e.g. delegation policy).
 /// Model-specific guidance will need to live here in the future; for now,
@@ -31,6 +33,7 @@ by pattern), Bash (shell commands), Task, Done\n\
 Edit is for code changes (not Bash scripts/sed). Read/Grep/Glob are for file inspection (not shell sed/grep/tail).\n\
 </tools>\n\
 {COMPLETION_GUIDANCE}\n\
+{SCRATCHPAD_GUIDANCE}\n\
 ALWAYS use Landscape first when exploring unknown code — it maps structure without reading files.\n\
 <directories>\n\
 Work root:     {work}\n\
@@ -62,6 +65,7 @@ Edit is for code changes (not Bash scripts/sed). Read/Grep/Glob are for file ins
 </tools>\n\
 {COMPLETION_GUIDANCE}\n\
 {CHILD_COMPLETION_GUIDANCE}\n\
+{SCRATCHPAD_GUIDANCE}\n\
 ALWAYS use Landscape first when exploring unknown code — it maps structure without reading files.\n\
 <directories>\n\
 Work root:     {work}\n\
@@ -85,6 +89,7 @@ by pattern), Bash (shell commands), Done\n\
 </tools>\n\
 {COMPLETION_GUIDANCE}\n\
 {CHILD_COMPLETION_GUIDANCE}\n\
+{SCRATCHPAD_GUIDANCE}\n\
 Use Landscape first when exploring code — it maps structure without reading files.\nThis is a forked child agent with the parent's full context. Do not call \
 Task.\n\
 <directories>\n\

@@ -24,8 +24,10 @@ This needs `gremlins` installed. Work from the project's repository root.
    pick up where this left off.
 3. Find the plans directory: the folder that holds the design, or that folder's
    parent when it holds only designs (for example `designs/`). Plans that have
-   landed go in its `completed/` folder. If the directory is not in a git
-   repository, copy a file to the scratchpad before you overwrite it.
+   landed go in its `completed/` folder. If the plans directory is not in a git
+   repository, copy the design once into a `backups/` folder in the plans
+   directory before the first change to it. Create the folder if needed. Never
+   put backups in the project or in a temporary folder.
 4. Choose the branch:
    - If a branch was given and exists, check it out. If not, create it from the
      default branch.
@@ -60,17 +62,23 @@ Record the steps and waves in the design.
    first plan and follow its write mode for each one, including the check of
    your own draft. Put the plans in the plans directory, named
    `<design>-<n>-<slug>.md`. Each plan stands alone: no links to the design,
-   other plans or this conversation.
+   other plans or this conversation. If an earlier session left a plan for the
+   step, run `/gremplan` in check mode against the current code and fix what it
+   finds before launching it.
 3. **Launch** each one from the repository root as its own background command:
    `gremlins launch --wait <gremlin-def> --plan <plan path>`. It prints the
    gremlin's ID at once and exits when the run first finishes, so you are
    notified per gremlin. Every gremlin in a wave starts from the same commit,
-   so launch them all before the first one can land.
+   so launch them all before the first one can land. After launching the wave
+   and finishing any work that doesn't depend on it, end the turn with a
+   one-line status. You are told when each background command exits. Do not hold
+   the turn open with `sleep`, a loop, or a wait on the process.
 4. **Read the exit code:** `0` done, `1` failed, `3` bailed, `4` stopped,
    `5` launch failed or outcome unknown, `2` bad arguments. For `5`, check
    `gremlins info <id>` before rescuing. `resume` has no `--wait`: after a
    resume, wait with a background command that loops until
-   `gremlins info <id>` no longer shows status `running`. Don't poll in between.
+   `gremlins info <id>` no longer shows status `running`. End the turn after
+   starting that background command too. Don't poll in between.
 5. **Rescue** any that didn't finish `done`:
    - Read `gremlins log <id>` and the bail fields to find out why.
    - If it hit a transient failure, `gremlins resume <id>`.
@@ -87,7 +95,8 @@ Record the steps and waves in the design.
    If it falls short, rescue it as in step 5.
 7. **Land** each gremlin one at a time with `gremlins land <id>`, then check
    that its commit is on the branch. On a merge conflict, resolve it by hand,
-   keeping both changes' intent, and commit.
+   keeping both changes' intent, and commit. Once the landed commit is confirmed
+   on the branch, run `gremlins rm <id>`.
 8. **Check** with the project's format, lint and test commands when the wave
    landed more than one gremlin or you resolved a conflict, because that code
    was never tested together. A single clean landing was already checked by its

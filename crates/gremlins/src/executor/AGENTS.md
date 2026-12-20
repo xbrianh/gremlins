@@ -17,7 +17,7 @@ semantics. Keep those seams intact.
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | `Gremlin` handle. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`from`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin.rs` | `Gremlin` handle. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`from`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |

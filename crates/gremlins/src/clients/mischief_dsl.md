@@ -439,6 +439,20 @@ git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
 | `GREMLINS_PROJECT_ROOT` | Project root (parent of `.gremlins/`) |
 | `GREMLINS_BIN` | Temporary directory containing captured scripts, available in bootstrap, stages, and land; removed when execution ends |
 | `GREMLIN_FORK_WORKDIR` | Isolated worktree for a parallel fork child |
+| `GREMLINS_SCRATCHPAD` | Temporary-file directory for agents' commands; cleared according to the `scratchpad` settings and deleted by `gremlins rm` |
+
+`GREMLINS_SCRATCHPAD` is available only to agents (including chat and Task
+workers) and commands they run. It names a harness-managed directory outside the
+project for disposable files; it is not supplied to bootstrap, exec, fork/join,
+or land commands. It is not a binding and must not carry files between stages:
+use declared artifact bindings instead. File tools can access its absolute path;
+Bash can expand `$GREMLINS_SCRATCHPAD`.
+
+User and project `settings.yaml` accept `scratchpad.clear-after-chat-turn`
+(default `false`) and `scratchpad.clear-after-pipeline-stage` (default `true`).
+Chat keeps scratch files across turns for continuity; pipeline stages clear them
+to prevent hidden stage dependencies. Project keys override user keys
+independently. `gremlins rm` removes the run's scratchpad regardless of settings.
 
 Use `export PATH="${GREMLINS_BIN}:${PATH}"` to invoke captured scripts by name.
 Do not persist the temporary path. Use declared artifact bindings for file

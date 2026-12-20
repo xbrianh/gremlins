@@ -249,6 +249,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
                 chat_model: turn_model,
                 task_models: None,
                 limits: Default::default(),
+                clear_scratchpad: false,
                 tool_hooks: None,
                 system_prompt: String::new(),
                 project_root: sandbox.path().to_path_buf(),

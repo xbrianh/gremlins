@@ -222,10 +222,15 @@ pub(crate) async fn run_agent_with_client(
     // Ensure the checkout artifact directory exists so the agent's
     // local state store can create files under it.
     std::fs::create_dir_all(&artifact_dir)?;
+    let scratchpad = gremlin.ensure_scratchpad()?;
+    prepared.scratchpad = scratchpad.to_string_lossy().into_owned();
 
     let system_prompt = prepared.system_prompt();
 
-    let stage_env = gremlin.env.clone();
+    let mut stage_env = gremlin.env.clone();
+    stage_env.insert("GREMLINS_SCRATCHPAD".into(), prepared.scratchpad.clone());
+    let mut extra_sandbox_roots = gremlin.extra_sandbox_roots.clone();
+    extra_sandbox_roots.push(scratchpad);
 
     let task_model_factory: crate::clients::agent::task::TaskModelFactory =
         std::sync::Arc::new(|spec: &str| {
@@ -273,6 +278,12 @@ pub(crate) async fn run_agent_with_client(
     } else {
         None
     };
+
+    if gremlin.runtime_config.clear_scratchpad
+        && !(gremlin.resume_cursor.is_some() && verbatim_history.is_some())
+    {
+        gremlin.clear_scratchpad()?;
+    }
 
     let threshold_override = stage_env
         .get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
@@ -404,7 +415,7 @@ pub(crate) async fn run_agent_with_client(
         cancel_token: gremlin.cancel_token.clone(),
         prepopulated_conversation,
         session_access: gremlin.session_access.clone(),
-        extra_sandbox_roots: gremlin.extra_sandbox_roots.clone(),
+        extra_sandbox_roots,
         path_context: {
             let mut path_context = crate::clients::path_context::PathContext::new(&prepared.prompt);
             let cwd = prepared.cwd.clone();
@@ -573,6 +584,15 @@ pub(crate) async fn run_agent_with_client(
             )
             .await
             .map_err(|error| stage_failed(&prepared.name, error))?;
+
+        if gremlin.runtime_config.clear_scratchpad {
+            if let Err(error) = gremlin.clear_scratchpad() {
+                log::warn!(
+                    "failed to clear scratchpad after stage '{}': {error}",
+                    prepared.name
+                );
+            }
+        }
 
         // Completion (including attachment output) must follow durable
         // accounting, artifact commit, and registry merge, not just the model loop.

@@ -221,6 +221,7 @@ async fn run_turn(
         chat_model,
         task_models,
         limits,
+        clear_scratchpad,
         tool_hooks,
         system_prompt,
         project_root,
@@ -365,6 +366,7 @@ async fn run_turn(
     // defaults. Do not merge defaults cached when this chat was created.
     gremlin.runtime_config.default_task_models = None;
     gremlin.runtime_config.limits = limits;
+    gremlin.runtime_config.clear_scratchpad = clear_scratchpad;
     runner
         .registry
         .set_run_cancel(&runner.id, runner.turn_cancel.clone())

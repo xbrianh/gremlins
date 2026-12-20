@@ -115,6 +115,8 @@ impl GremlinBuilder {
             )
         };
         Gremlin {
+            scratchpad: super::gremlin::scratchpad(&validate_gremlin_id(&self.id).unwrap(), false)
+                .unwrap(),
             id: validate_gremlin_id(&self.id).unwrap(),
             definition: Box::new(definition),
             definition_path: None,
