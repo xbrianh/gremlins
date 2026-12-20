@@ -6,7 +6,7 @@ use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::running_command::LiveOutputTarget;
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::sandbox::bash_check;
-use crate::clients::tools::shell_command::run_shell_command;
+use crate::clients::tools::shell_command::{run_shell_command, BASH_TIMEOUT_SECS};
 use crate::clients::tools::util::{parse_args, req_str};
 #[cfg(test)]
 use crate::events::ToolStatus;
@@ -15,7 +15,6 @@ use async_trait::async_trait;
 use std::time::Duration;
 #[cfg(test)]
 use tokio::sync::oneshot;
-const BASH_TIMEOUT_SECS: u64 = 120;
 pub(crate) struct BashTool;
 #[cfg(test)]
 #[path = "bash_running_tests.rs"]

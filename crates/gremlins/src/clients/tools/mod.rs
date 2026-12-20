@@ -13,6 +13,7 @@ pub(crate) mod runtime;
 pub(crate) mod sandbox;
 pub(crate) mod schema;
 mod shell_command;
+mod skill_renderer;
 pub(crate) mod tool_specs;
 pub(crate) mod util;
 
@@ -26,6 +27,7 @@ pub(crate) use definitions::tool_definitions;
 pub(crate) use dispatch::invoke_with_conversation;
 pub(crate) use hooks::run_stop_hooks;
 pub(crate) use runtime::{AgentLoopRuntime, SandboxMode, TaskFn, TaskLaunch, ToolOutcome};
+pub(crate) use skill_renderer::render_skill;
 pub(crate) use tool_specs::MAX_CONCURRENT_TOOLS;
 pub(crate) use util::preview_str;
 

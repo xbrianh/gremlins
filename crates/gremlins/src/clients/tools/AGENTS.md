@@ -14,6 +14,7 @@ from individual tool implementations (in `handlers/`).
 | `mod.rs` | Module declarations and crate-internal re-exports. Centralizes the public surface the agent loop and executor consume. |
 | `command_context.rs` | `CommandContext`: working directory, base and extra environment, command streams, background table, and output byte limit. Allows shell execution without an agent runtime. |
 | `shell_command.rs` | `run_shell_command` is the only way to run a shell command for a tool. Owns starting, waiting, background handoff, timeout stopping, and final text/status. |
+| `skill_renderer.rs` | Async `tools::render_skill`: prepares skill fragments, executes commands sequentially without live events, and assembles literal output. Shared by operator loading and LoadSkill. |
 | `running_command.rs` | Private process, output storage, and optional live-output pumping. Live targets carry only an event route, prefixed call ID, and call text. |
 | `command_streams.rs` | Run-store-backed command output handles. Allocates opaque IDs and reads byte ranges without exposing store paths. |
 | `defaults.rs` | Global `ToolRegistry` singleton (`OnceLock`), plus forwarding helpers (`max_per_message`, `display_truncation`, `is_completion`, `title_detail`, `secondary_args`) that look up a tool by name and delegate to its trait method. |
@@ -68,6 +69,14 @@ their own background table. The Bash handler validates arguments and sandbox pol
 then calls `shell_command::run_shell_command`. An optional live target is separate
 from the context; omitting it suppresses live events without losing stored output.
 Hooks retain their separate process runner.
+
+Skill rendering uses the same private runner and shared `BASH_TIMEOUT_SECS` default.
+`CommandResult.exit_code` preserves the actual optional process code independently
+of Bash's display text/status: signals must not become an allowed exit 1.
+`render_skill` accepts running handoffs, exit 0, and the skills API's explicitly
+allowed exit-1 commands. Other failures return command text and prevent retention.
+Commands run on every load; only successful complete rendering reaches duplicate
+retention detection. Output is literal and is never expanded or run again.
 
 ### ToolHandler trait
 

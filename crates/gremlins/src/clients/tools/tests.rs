@@ -1366,6 +1366,14 @@ async fn load_skill_returns_and_retains_full_content() {
             "SECRET SKILL BODY",
             "SECRET SKILL BODY\n\nARGUMENTS: report.pdf",
         ),
+        (
+            "SECRET SKILL BODY: !`printf '%s' $ARGUMENTS`",
+            "SECRET SKILL BODY: report.pdf",
+        ),
+        (
+            "SECRET SKILL BODY: !`test -z $ARGUMENTS`",
+            "SECRET SKILL BODY: [exit 1]",
+        ),
     ] {
         let mut c = ctx(&tmp());
         let skill = crate::skills::Skill {
@@ -1406,6 +1414,32 @@ async fn load_skill_returns_and_retains_full_content() {
         assert_eq!(retained.key, "pdf");
         assert_eq!(retained.text, result.text);
     }
+
+    let mut c = ctx(&tmp());
+    c.is_chat_turn = true;
+    c.discovered_skills = Arc::new(vec![crate::skills::LoadedSkill {
+        skill: crate::skills::Skill {
+            name: "failing".into(),
+            body: "!`printf 'command failed'; exit 7`".into(),
+            ..Default::default()
+        },
+        files: vec![],
+    }]);
+    let conversation = crate::clients::conversation::ConversationStub::new("");
+    let result = invoke_with_conversation(
+        "skill-failure",
+        "LoadSkill",
+        &c,
+        r#"{"name":"failing"}"#,
+        &conversation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.status, ToolStatus::Failed);
+    assert!(result.text.contains("skill \"failing\""));
+    assert!(result.text.contains("printf 'command failed'; exit 7"));
+    assert!(result.text.ends_with("[exit 7]\ncommand failed"));
+    assert!(result.retained_content.is_none());
 }
 
 #[tokio::test]

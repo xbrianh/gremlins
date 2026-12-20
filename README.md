@@ -1194,9 +1194,28 @@ Only the skill body expands these placeholders:
 
 Arguments split with shell quoting, so `"hello world"` is one argument; unbalanced quotes split on blanks instead. `$10` means argument 10. Named placeholders and `$ARGUMENTS` match only when not followed by a letter, digit, or underscore.
 
-One backslash escapes an argument placeholder and is removed: `\$1` becomes literal `$1`. Two backslashes remain and allow replacement. Other backslashes stay, including before `${...}`. Expansion makes one pass: inserted values are not expanded again. Unknown placeholders and `` !`command` `` text stay as written; no commands run.
+One backslash escapes an argument placeholder and is removed: `\$1` becomes literal `$1`. Two backslashes remain and allow replacement. Other backslashes stay, including before `${...}`. Expansion makes one pass: inserted values are not expanded again. Unknown placeholders stay as written.
 
 When arguments are supplied but no placeholder receives one, a blank line and `ARGUMENTS: <raw arguments>` are appended to the body. Descriptions, indexes, and bundled files are never expanded.
+
+### Skill commands
+
+Commands in the skill body run on every load, including repeated `LoadSkill` calls, before the instructions are returned and retained. Use inline `` !`command` `` syntax (at the start of a line or immediately after a space or tab), or a fenced block whose opening line is exactly three backticks followed by `!`:
+
+````markdown
+Current branch: !`git branch --show-current`
+
+```!
+printf '%s\n' "$ARGUMENTS"
+git status --short
+```
+````
+
+Commands run sequentially through Bash in the chat's working directory with its environment, stored-output previews, and default 120-second timeout, without live output. In chat, commands still running at that timeout continue in the background; the skill receives the background handle and preview, not their eventual output. Without background support, a timeout stops the command and fails the load.
+
+A failed command stops the load; no partial skill is returned or retained. Exit 0 succeeds. Exit 1 is also accepted when the final nonblank line's last command is `grep`, `egrep`, `fgrep`, `rg`, `find`, `diff`, `cmp`, `test`, `[`, `git diff`, or `git grep`. Other failures need an explicit `|| true` when intentional. Signal termination is not an accepted exit 1.
+
+Placeholders expand in commands before execution. Arguments are substituted as raw, unquoted text: quote placeholders as appropriate for your command, and do not pass untrusted arguments to shell commands. Expansion does not shell-escape values. Command output is inserted literally and is never expanded or executed again; command-looking text introduced by arguments is not parsed as a new skill command.
 
 ### settings.yaml skill overrides
 

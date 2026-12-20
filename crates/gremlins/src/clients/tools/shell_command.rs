@@ -4,9 +4,12 @@ use super::CommandContext;
 use crate::events::ToolStatus;
 use std::time::Duration;
 
+pub(super) const BASH_TIMEOUT_SECS: u64 = 120;
+
 pub(super) struct CommandResult {
     pub(super) text: String,
     pub(super) status: ToolStatus,
+    pub(super) exit_code: Option<i32>,
 }
 
 impl CommandResult {
@@ -14,6 +17,7 @@ impl CommandResult {
         Self {
             text,
             status: ToolStatus::Failed,
+            exit_code: None,
         }
     }
 }
@@ -82,6 +86,7 @@ async fn handoff_command(
         return CommandResult {
             text: cap_plain(prefix, cap),
             status: ToolStatus::Running,
+            exit_code: None,
         };
     };
     let snapshot = match preview.await {
@@ -91,6 +96,7 @@ async fn handoff_command(
             return CommandResult {
                 text: cap_plain(prefix, cap),
                 status: ToolStatus::Running,
+                exit_code: None,
             };
         }
     };
@@ -116,6 +122,7 @@ async fn handoff_command(
         Ok(text) => CommandResult {
             text,
             status: ToolStatus::Running,
+            exit_code: None,
         },
         Err(error) => CommandResult::failed(error),
     }
@@ -131,6 +138,11 @@ async fn completion_result(completion: Completion, cap: u64) -> CommandResult {
             Some(0) => ToolStatus::Succeeded,
             _ => ToolStatus::Failed,
         }
+    };
+    let exit_code = if completion.timed_out {
+        None
+    } else {
+        completion.status.and_then(|status| status.code())
     };
     let code = if completion.timed_out {
         None
@@ -158,7 +170,11 @@ async fn completion_result(completion: Completion, cap: u64) -> CommandResult {
     })
     .await;
     match text {
-        Ok(text) => CommandResult { text, status },
+        Ok(text) => CommandResult {
+            text,
+            status,
+            exit_code,
+        },
         Err(error) => CommandResult::failed(error),
     }
 }

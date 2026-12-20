@@ -289,34 +289,7 @@ async fn run_turn(
         dynamic_preamble.push_str(&background_notices);
     }
     if wake {
-        text = dynamic_preamble;
-    } else {
-        for requested in &requested_skills {
-            if let Some(loaded) = crate::skills::find_skill(&all_skills, &requested.name, false) {
-                retained_content.push(crate::clients::conversation::RetainedContent {
-                    key: loaded.skill.name.clone(),
-                    text: crate::skills::render_loaded_skill(
-                        loaded,
-                        &requested.arguments,
-                        &project_root,
-                        id,
-                    ),
-                });
-            } else {
-                unresolved_skills.push(requested.name.as_str());
-            }
-        }
-        if !retained_content.is_empty() {
-            let bodies = retained_content
-                .iter()
-                .map(|item| item.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            text = format!("{bodies}\n---\n{text}");
-        }
-        if !dynamic_preamble.is_empty() {
-            text = format!("{dynamic_preamble}\n---\n{text}");
-        }
+        text = dynamic_preamble.clone();
     }
 
     // A fresh per-turn child cancel token.
@@ -392,6 +365,66 @@ async fn run_turn(
     // defaults. Do not merge defaults cached when this chat was created.
     gremlin.runtime_config.default_task_models = None;
     gremlin.runtime_config.limits = limits;
+    runner
+        .registry
+        .set_run_cancel(&runner.id, runner.turn_cancel.clone())
+        .await;
+    if !wake {
+        let command_context = crate::clients::tools::CommandContext {
+            cwd: Some(gremlin.cwd()),
+            base_env: Some(gremlin.env.clone()),
+            extra_env: Some(gremlin.env.clone()),
+            command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
+                gremlin.state.store_handle(),
+            )),
+            background_commands: gremlin.background_commands.clone(),
+            max_tool_output_bytes: gremlin.runtime_config.limits.max_tool_output_bytes,
+        };
+        for requested in &requested_skills {
+            let Some(loaded) = crate::skills::find_skill(&all_skills, &requested.name, false)
+            else {
+                unresolved_skills.push(requested.name.as_str());
+                continue;
+            };
+            let rendered = tokio::select! {
+                biased;
+                _ = persistent.cancelled() => None,
+                _ = runner.turn_cancel.cancelled() => None,
+                result = crate::clients::tools::render_skill(
+                    &command_context, loaded, &requested.arguments, &gremlin.project_root, id,
+                ) => Some(result),
+            };
+            match rendered {
+                None => {
+                    runner
+                        .stop_before_stage(gremlin, definition_checkpoint)
+                        .await;
+                    return;
+                }
+                Some(Err(error)) => {
+                    runner.abort(gremlin, &error).await;
+                    return;
+                }
+                Some(Ok(text)) => {
+                    retained_content.push(crate::clients::conversation::RetainedContent {
+                        key: loaded.skill.name.clone(),
+                        text,
+                    })
+                }
+            }
+        }
+        if !retained_content.is_empty() {
+            let bodies = retained_content
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            text = format!("{bodies}\n---\n{text}");
+        }
+        if !dynamic_preamble.is_empty() {
+            text = format!("{dynamic_preamble}\n---\n{text}");
+        }
+    }
     // Queue this turn's prompt onto the ChatDefinition so `next_stage()` builds
     // the agent stage on demand.
     let definition = gremlin
@@ -412,13 +445,6 @@ async fn run_turn(
     if let Some(fields) = state_patch.as_object() {
         gremlin.state.patch(&[], fields);
     }
-    // Point the run-map handle's cancel token at this turn so `stop` cancels
-    // the in-flight stage rather than the persistent token.
-    runner
-        .registry
-        .set_run_cancel(&runner.id, runner.turn_cancel.clone())
-        .await;
-
     // ── Drive the event loop ───────────────────────────────────────────
 
     if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
@@ -888,7 +914,14 @@ mod tests {
         const REPLACEMENT_ARGUMENTS: &str = "replacement interface";
         std::fs::write(
             directory.join("SKILL.md"),
-            format!("---\nname: review\ndescription: Review interfaces\n---\n{BODY}\n"),
+            format!("---\nname: review\ndescription: Review interfaces\n---\n{BODY}\n!`printf 'skill-command-output'`\n"),
+        )
+        .unwrap();
+        let failing_directory = sandbox.join(".gremlins/skills/failing");
+        std::fs::create_dir_all(&failing_directory).unwrap();
+        std::fs::write(
+            failing_directory.join("SKILL.md"),
+            "---\nname: failing\ndescription: Fail deliberately\n---\n!`printf 'skill-command-failed'; exit 7`\n",
         )
         .unwrap();
         let script = named_mock(
@@ -897,6 +930,7 @@ mod tests {
                 reply_turn("First answer", "done"),
                 reply_turn("Second answer", "done"),
                 reply_turn("Third answer", "done"),
+                reply_turn("Recovery answer", "done"),
             ],
         );
         crate::clients::client::install_test_backend(
@@ -939,6 +973,45 @@ mod tests {
             .await
             .expect("chat turn must finish");
         }
+        use crate::events::{subscribe_run, Recv};
+        let (_subscription, mut events) = subscribe_run(&id);
+        handle_chat(
+            &json!({"text": "Failed operator message", "turn": "failed-turn", "project_root": sandbox.path(), "skills": [{"name": "failing", "arguments": ""}]}),
+            &writer, &registry, &session,
+        ).await;
+        let reply: serde_json::Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["type"], "ok", "{reply}");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let Recv::Event(event) = events.recv().await else {
+                    panic!("event stream closed")
+                };
+                if let EventKind::Error { message, .. } = event.into_kind() {
+                    assert!(message.contains("skill-command-failed"), "{message}");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("failing skill must end the turn with an error");
+        assert!(session.is_idle_for_chat().await);
+        assert_eq!(script.requests().len(), 3);
+        handle_chat(
+            &json!({"text": "Operator message after failure", "turn": "recovery-turn", "project_root": sandbox.path()}),
+            &writer, &registry, &session,
+        ).await;
+        let reply: serde_json::Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["type"], "ok", "{reply}");
+        assert_eq!(reply["chat_run_id"], id);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while script.requests().len() != 4 || !session.is_idle_for_chat().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("chat must recover after a failed skill");
         let gremlin = session.take_gremlin(&id).await.unwrap();
         let (messages, _, retained) =
             chat_conversation::read_chat_conversation_with_context(gremlin.state.store_ref(), None)
@@ -960,13 +1033,18 @@ mod tests {
                 text.contains("Operator message").then_some(text)
             })
             .collect();
-        assert_eq!(operator_messages.len(), 3);
+        let saved_history = serde_json::to_string(&messages).unwrap();
+        assert!(!saved_history.contains("Failed operator message"));
+        assert!(!saved_history.contains("skill-command-failed"));
+        assert_eq!(operator_messages.len(), 4);
         let (preamble, remainder) = operator_messages[0].split_once("\n---\n").unwrap();
         let (body, operator) = remainder.rsplit_once("\n---\n").unwrap();
         assert!(!preamble.contains(BODY));
         assert!(preamble.contains("Available skills"));
         assert!(body.contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
         assert!(!body.contains("$ARGUMENTS"));
+        assert!(body.contains("skill-command-output"));
+        assert!(!body.contains("!`printf"));
         assert_eq!(operator, "Operator message 0");
         assert!(!operator_messages[1].contains("Inspect every public interface"));
         assert!(!operator_messages[1].contains(FIRST_ARGUMENTS));
@@ -977,8 +1055,131 @@ mod tests {
         assert_eq!(operator, "Operator message 2");
         assert!(replacement_body.contains(&BODY.replace("$ARGUMENTS", REPLACEMENT_ARGUMENTS)));
         assert!(!replacement_body.contains(FIRST_ARGUMENTS));
+        assert!(replacement_body.contains("skill-command-output"));
         assert_eq!(retained[0].text, replacement_body);
         session.reinsert_gremlin(&id, gremlin).await;
+        session.teardown(true).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_requested_skill_reaps_waiting_command() {
+        use crate::clients::agent::scripted::{named_mock, ScriptedBackend};
+        use crate::events::{subscribe_run, Recv};
+        use crate::executor::supervisor::{
+            chat::handle_chat, rpc::ReplyWriter, session_task::spawn_session_task,
+        };
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let suffix = crate::executor::state::token_hex(8);
+        let spec = format!("openai/skill-cancel-{suffix}");
+        let sandbox =
+            crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
+        let directory = sandbox.join(".gremlins/skills/waiting");
+        std::fs::create_dir_all(&directory).unwrap();
+        let fifo = sandbox.join("skill-ready");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: waiting\ndescription: Wait for cancellation\n---\n!`printf '%s\\n' $$ > '{}'; exec sleep 300`\n", fifo.display()),
+        ).unwrap();
+        let ready = tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            use std::os::fd::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo)
+                .unwrap();
+            let mut poll = libc::pollfd {
+                fd: file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(
+                unsafe { libc::poll(&mut poll, 1, 9000) },
+                1,
+                "skill readiness timed out"
+            );
+            let mut line = String::new();
+            std::io::BufReader::new(file).read_line(&mut line).unwrap();
+            line.trim().parse::<libc::pid_t>().unwrap()
+        });
+        let script = named_mock("skill-cancel", []);
+        crate::clients::client::install_test_backend(
+            &crate::model_uri::ModelURI::parse(&spec)
+                .unwrap()
+                .to_string(),
+            Arc::new(ScriptedBackend(script.clone())),
+        );
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let session = spawn_session_task(
+            sandbox.join("sessions"),
+            format!("sess-{suffix}"),
+            registry.clone(),
+            None,
+        );
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        let (_, output) = server.into_split();
+        let writer = ReplyWriter::new(output);
+        let mut replies = BufReader::new(client).lines();
+        handle_chat(
+            &json!({"text": "Cancelled operator message", "turn": "waiting-turn", "project_root": sandbox.path(), "skills": [{"name": "waiting", "arguments": ""}]}),
+            &writer, &registry, &session,
+        ).await;
+        let reply: serde_json::Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["type"], "ok", "{reply}");
+        let id = reply["chat_run_id"].as_str().unwrap();
+        let (_subscription, mut events) = subscribe_run(id);
+        let pid = tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            .await
+            .expect("skill command must signal readiness")
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "command must be running before cancellation"
+        );
+        assert!(session.cancel_turn(Some(id)).await.is_some());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let Recv::Event(event) = events.recv().await else {
+                    panic!("event stream closed")
+                };
+                if let EventKind::Ended { reason } = event.into_kind() {
+                    assert_eq!(reason, "interrupted");
+                    break;
+                }
+            }
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancellation must finish the turn and reap its command");
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "cancelled command must be gone"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(script.requests().is_empty());
+        assert!(session.is_idle_for_chat().await);
+        let gremlin = session.take_gremlin(id).await.unwrap();
+        let (messages, _, retained) =
+            chat_conversation::read_chat_conversation_with_context(gremlin.state.store_ref(), None)
+                .await;
+        assert!(!serde_json::to_string(&messages)
+            .unwrap()
+            .contains("Cancelled operator message"));
+        assert!(retained.is_empty());
+        session.reinsert_gremlin(id, gremlin).await;
         session.teardown(true).await;
     }
 }

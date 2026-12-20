@@ -59,7 +59,14 @@ pub(crate) async fn load_skill_invoke(
         .ok_or("Error: missing run ID for LoadSkill tool")?;
     let item = RetainedContent {
         key: loaded.skill.name.clone(),
-        text: crate::skills::render_loaded_skill(loaded, arguments, project_root, run_id),
+        text: crate::clients::tools::render_skill(
+            &ctx.command_context,
+            loaded,
+            arguments,
+            project_root,
+            run_id,
+        )
+        .await?,
     };
     let already_loaded = conv
         .retained_content()
