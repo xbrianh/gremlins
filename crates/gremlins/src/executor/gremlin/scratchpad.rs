@@ -33,7 +33,7 @@ fn open_root(storage: &WorkDir, component: OpenComponent) -> io::Result<OwnedFd>
             let work_root = parent
                 .parent()
                 .ok_or_else(|| io::Error::other("scratchpad has no work root"))?;
-            let root = fs::open(work_root, DIRECTORY, Mode::empty())?;
+            let root = fs::open(work_root, DIRECTORY - OFlags::NOFOLLOW, Mode::empty())?;
             let managed_parent = component(
                 &root,
                 parent
@@ -43,7 +43,7 @@ fn open_root(storage: &WorkDir, component: OpenComponent) -> io::Result<OwnedFd>
             component(&managed_parent, name)
         }
         WorkDir::Temp(_) => {
-            let parent = fs::open(parent, DIRECTORY, Mode::empty())?;
+            let parent = fs::open(parent, DIRECTORY - OFlags::NOFOLLOW, Mode::empty())?;
             component(&parent, name)
         }
     }
@@ -56,7 +56,7 @@ fn open_component(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
 fn ensure_component(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
     match open_component(parent, name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match fs::mkdirat(parent, name, Mode::RWXU) {
+            match fs::mkdirat(parent, name, Mode::RWXU | Mode::RWXG | Mode::RWXO) {
                 Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                 Err(error) => return Err(error.into()),
             }
