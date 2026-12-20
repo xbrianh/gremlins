@@ -1,4 +1,4 @@
-//! Filepath tab-completion for the main input bar.
+//! Slash-command, skill-name, and filepath tab-completion for the main input bar.
 //!
 //! This module owns all filesystem access for completion. The event loop and
 //! [`App`](crate::tui::app::App) stay I/O-free: they only call
@@ -14,17 +14,19 @@ use std::path::{Path, PathBuf};
 /// filesystem again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionState {
-    /// All matching entries as display-relative path words (directory and file
-    /// entries alike), mirroring the prefix the user typed.
+    /// Matching slash commands, quoted skill names, or display-relative paths.
     pub candidates: Vec<String>,
     /// Absolute path word for each entry, parallel to `candidates`:
     /// `absolutes[i]` is the absolute path corresponding to `candidates[i]`.
+    /// For commands and skills it is identical to the display candidate.
     pub absolutes: Vec<String>,
+    /// Logical slash-name prefix, computed before shell quoting; absent for paths.
+    pub name_prefix: Option<String>,
     /// Index of the currently selected candidate.
     pub index: usize,
     /// Byte range in the pre-completion input that the selected candidate
-    /// replaces. `start` is the first byte of the path word being completed
-    /// and `end` is the cursor offset that produced the completion.
+    /// replaces. Names replace the whole slash word; paths replace only the
+    /// word prefix through the cursor.
     pub span: std::ops::Range<usize>,
 }
 
@@ -86,6 +88,26 @@ pub fn path_word(input: &str, cursor: usize) -> Option<&str> {
         return None;
     }
     Some(word)
+}
+
+/// Extract the bare name prefix and full range of the first slash word.
+///
+/// Leading whitespace is allowed. The cursor must follow the initial slash,
+/// and another slash anywhere in the whole word makes it a path instead.
+pub fn slash_word(input: &str, cursor: usize) -> Option<(&str, std::ops::Range<usize>)> {
+    let word = path_word(input, cursor)?;
+    let start = cursor - word.len();
+    if !input[..start].trim().is_empty() {
+        return None;
+    }
+    let prefix = word.strip_prefix('/')?;
+    let end = input[cursor..]
+        .find(char::is_whitespace)
+        .map_or(input.len(), |offset| cursor + offset);
+    if input[start + 1..end].contains('/') {
+        return None;
+    }
+    Some((prefix, start..end))
 }
 
 /// Compute the longest common prefix of the candidate set.
@@ -213,14 +235,43 @@ fn entry_path_word(dir: &Path, name: &str, is_dir: bool) -> String {
     out
 }
 
-/// Enumerate filesystem entries matching the expanded `word`.
+/// Complete the first slash word using built-ins and supplied skill names.
+///
+/// Names have no leading slash; names with spaces are shell-quoted. No skill
+/// discovery is performed. A second slash, a later word, or no slash matches
+/// falls back to filesystem completion.
 ///
 /// The partial component after the final `/` is matched case-sensitively
 /// against entry names. Directory entries receive a trailing `/` so a later
 /// Tab completes into that directory. Failures are silent and yield an empty
 /// candidate list.
-pub fn complete(input: &str, cursor: usize) -> Option<CompletionState> {
+pub fn complete(input: &str, cursor: usize, skill_names: &[String]) -> Option<CompletionState> {
     let word = path_word(input, cursor)?;
+    if let Some((prefix, span)) = slash_word(input, cursor) {
+        let mut names: Vec<String> = super::commands::BUILTIN_COMMANDS
+            .iter()
+            .filter_map(|command| command.strip_prefix('/'))
+            .chain(skill_names.iter().map(String::as_str))
+            .filter(|name| name.starts_with(prefix) && shlex::try_quote(name).is_ok())
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            let name_prefix = Some(format!("/{}", common_prefix(&names)));
+            let candidates: Vec<String> = names
+                .iter()
+                .map(|name| format!("/{}", shlex::try_quote(name).expect("renderable name")))
+                .collect();
+            return Some(CompletionState {
+                absolutes: candidates.clone(),
+                candidates,
+                name_prefix,
+                index: 0,
+                span,
+            });
+        }
+    }
     // A tilde-prefixed word must expand successfully; otherwise a local
     // directory literally named `~` (or `~user`) could produce candidates.
     let expanded = if word.starts_with('~') {
@@ -275,6 +326,7 @@ pub fn complete(input: &str, cursor: usize) -> Option<CompletionState> {
     Some(CompletionState {
         candidates,
         absolutes,
+        name_prefix: None,
         index: 0,
         span: word_start(input, cursor)..cursor,
     })
@@ -365,6 +417,7 @@ mod tests {
         let mut state = CompletionState {
             candidates: vec!["a".to_string(), "b".to_string(), "c".to_string()],
             absolutes: vec!["/a".to_string(), "/b".to_string(), "/c".to_string()],
+            name_prefix: None,
             index: 2,
             span: 0..1,
         };
@@ -435,6 +488,63 @@ mod tests {
     }
 
     #[test]
+    fn slash_completion_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("needle.txt"), "x").unwrap();
+        let path_prefix = format!("{}/nee", dir.path().display());
+        let path_candidate = format!("{}/needle.txt", dir.path().display());
+        let cases = [
+            (
+                "command and skill prefix",
+                "/hel".to_string(),
+                4,
+                vec!["helper", "help", "helper"],
+                vec!["/help".to_string(), "/helper".to_string()],
+                Some("/help"),
+                None,
+            ),
+            (
+                "single skill",
+                "  /unique-skipping arguments".to_string(),
+                "  /unique-ski".len(),
+                vec!["unique-skill"],
+                vec!["/unique-skill".to_string()],
+                Some("/unique-skill"),
+                Some("  /unique-skill arguments"),
+            ),
+            (
+                "skill with spaces",
+                "/rev".to_string(),
+                "/rev".len(),
+                vec!["review changes", "revert", "review\0invalid"],
+                vec!["/revert".to_string(), "/'review changes'".to_string()],
+                Some("/rev"),
+                None,
+            ),
+            (
+                "second slash uses paths even with matching skill",
+                path_prefix.clone(),
+                path_prefix.len(),
+                vec![path_prefix.strip_prefix('/').unwrap()],
+                vec![path_candidate],
+                None,
+                None,
+            ),
+        ];
+        for (label, input, cursor, names, expected, prefix, replacement) in cases {
+            let names: Vec<String> = names.into_iter().map(String::from).collect();
+            let state = complete(&input, cursor, &names).expect(label);
+            assert_eq!(state.candidates, expected, "{label}");
+            assert_eq!(state.name_prefix.as_deref(), prefix, "{label}");
+            if let Some(expected_line) = replacement {
+                let mut line = input.clone();
+                line.replace_range(state.span.clone(), &state.candidates[0]);
+                assert_eq!(line, expected_line, "{label}");
+            }
+        }
+    }
+
+    #[test]
     fn completion_in_temp_dir_returns_matches() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("apple.txt"), "x").unwrap();
@@ -442,7 +552,7 @@ mod tests {
         std::fs::write(dir.path().join("banana.txt"), "x").unwrap();
 
         let input = format!("{}/ap", dir.path().display());
-        let state = complete(&input, input.len()).unwrap();
+        let state = complete(&input, input.len(), &[]).unwrap();
         let names: Vec<String> = state.candidates.clone();
         assert_eq!(names.len(), 2);
         assert!(names
@@ -457,7 +567,7 @@ mod tests {
         std::fs::write(dir.path().join("unique.txt"), "x").unwrap();
 
         let input = format!("{}/uniq", dir.path().display());
-        let state = complete(&input, input.len()).unwrap();
+        let state = complete(&input, input.len(), &[]).unwrap();
         assert_eq!(state.candidates.len(), 1);
         assert_eq!(
             state.current(),
@@ -468,7 +578,7 @@ mod tests {
     #[test]
     fn completion_failure_is_silent() {
         let input = "/definitely/not/here/pa";
-        assert!(complete(input, input.len()).is_none());
+        assert!(complete(input, input.len(), &[]).is_none());
     }
 
     #[test]
@@ -482,7 +592,7 @@ mod tests {
         // A relative prefix lists from an absolute directory while keeping
         // display candidates relative to the typed prefix.
         let input = "crates/gr";
-        let state = complete(input, input.len()).unwrap();
+        let state = complete(input, input.len(), &[]).unwrap();
         assert!(!state.candidates.is_empty());
         assert_eq!(state.candidates, vec!["crates/gremlins-cli".to_string()]);
         assert!(state.absolutes.iter().all(|c| Path::new(c).is_absolute()));
@@ -491,7 +601,7 @@ mod tests {
         // A bare filename resolves against the working directory; the display
         // candidate stays bare while the absolute path is fully qualified.
         let input = "Cargo";
-        let state = complete(input, input.len()).unwrap();
+        let state = complete(input, input.len(), &[]).unwrap();
         assert_eq!(state.candidates, vec!["Cargo.toml".to_string()]);
         assert_eq!(
             state.absolutes,
@@ -522,7 +632,7 @@ mod tests {
 
         let _cwd = CwdGuard::enter(&work);
         let input = "link/../needle";
-        let state = complete(input, input.len()).unwrap();
+        let state = complete(input, input.len(), &[]).unwrap();
 
         assert_eq!(state.candidates, vec!["link/../needle".to_string()]);
         assert_eq!(

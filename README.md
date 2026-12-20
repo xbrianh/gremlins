@@ -1177,7 +1177,9 @@ for calls rejected by a pre hook.
 
 ### Skill arguments
 
-Pass text with `/skill <name> [arguments]` or the model's `LoadSkill` tool's optional `arguments` string. Quote a skill name containing spaces. In `SKILL.md`, `arguments` declares positional names as a space-separated string, comma-separated string, or YAML list (default: empty).
+Use `/<skill> [arguments]` to send a session-chat message and run a skill right away, or `/skill <name> [arguments]` to queue its instructions and wait for the next message. Builtin commands always win over skill names, including selected-execution controls outside a selection; use `/skill <name>` for a colliding name. Tab completes command and skill names (Shift+Tab cycles back). Quote a skill name containing spaces, for example `/"my skill" "hello world"`. Both forms preserve raw argument quoting, backslashes, and internal spacing. The model's `LoadSkill` tool also accepts an optional `arguments` string.
+
+In `SKILL.md`, `arguments` declares positional names as a space-separated string, comma-separated string, or YAML list (default: empty).
 
 Only the skill body expands these placeholders:
 

@@ -1,5 +1,33 @@
 use super::app::SkillInvocation;
 
+/// Reserved slash commands, including controls for selected executions.
+pub const BUILTIN_COMMANDS: &[&str] = &[
+    "/ls",
+    "/launch",
+    "/info",
+    "/artifact",
+    "/bg",
+    "/stop",
+    "/resume",
+    "/log",
+    "/watch",
+    "/model",
+    "/config",
+    "/skills",
+    "/skill",
+    "/compact",
+    "/chat",
+    "/clear",
+    "/new",
+    "/help",
+    "/quit",
+    "/continue",
+    "/pause",
+    "/step",
+    "/resume-execution",
+    "/bail",
+];
+
 #[derive(Debug)]
 pub enum StoreQuery {
     List,
@@ -28,13 +56,15 @@ pub enum CommandResult {
     ShowRuns,
     /// Send a named skill's instructions with the next operator message.
     ActivateSkill(SkillInvocation),
+    /// Immediately submit a named skill with its raw arguments.
+    RunSkill(SkillInvocation),
     /// List discovered skills grouped by source.
     ListSkills,
     /// Manage Bash background jobs in the current chat session.
     Background { action: String, id: Option<String> },
 }
 
-fn skill_command(rest: &str) -> CommandResult {
+fn skill_invocation(rest: &str) -> Option<SkillInvocation> {
     let rest = rest.trim_start();
     let mut quote = None;
     let mut escaped = false;
@@ -58,12 +88,19 @@ fn skill_command(rest: &str) -> CommandResult {
     if let Some(parts) = shlex::split(&rest[..end]) {
         if let [name] = parts.as_slice() {
             if !name.is_empty() {
-                return CommandResult::ActivateSkill(SkillInvocation {
+                return Some(SkillInvocation {
                     name: name.clone(),
                     arguments: rest[end..].trim_start().to_string(),
                 });
             }
         }
+    }
+    None
+}
+
+fn skill_command(rest: &str) -> CommandResult {
+    if let Some(invocation) = skill_invocation(rest) {
+        return CommandResult::ActivateSkill(invocation);
     }
     CommandResult::Lines(vec![
         "> /skill".to_string(),
@@ -71,18 +108,21 @@ fn skill_command(rest: &str) -> CommandResult {
     ])
 }
 
-/// Parse `input` (minus the leading `/`) and dispatch.
+/// Parse slash-command `input` and dispatch.
 ///
 /// Returns `None` when the input is not a slash command (plain text).
 pub fn dispatch(input: &str) -> Option<CommandResult> {
-    if let Some(rest) = input.trim_start().strip_prefix("/skill") {
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            return Some(skill_command(rest));
-        }
-    }
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
         return None;
+    }
+
+    let raw_body = &input.trim_start()[1..];
+    let invocation = skill_invocation(raw_body);
+    if let Some(invocation) = invocation.as_ref() {
+        if !BUILTIN_COMMANDS.contains(&format!("/{}", invocation.name).as_str()) {
+            return Some(CommandResult::RunSkill(invocation.clone()));
+        }
     }
 
     let body = &trimmed[1..]; // strip the leading '/'
@@ -293,6 +333,9 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                 payload: serde_json::json!({"op": "model", "model": spec}),
             })
         }
+        "skill" if raw_body.split(char::is_whitespace).next() == Some("skill") => {
+            Some(skill_command(&raw_body["skill".len()..]))
+        }
         "skills" => Some(CommandResult::ListSkills),
         "compact" => Some(CommandResult::SocketOp {
             op: "compact".to_string(),
@@ -351,6 +394,7 @@ fn help_text() -> Vec<String> {
         "  /config          — show this project's effective settings and the files read".to_string(),
         "  /skills          — list available operator skills".to_string(),
         "  /skill <name> [arguments] — queue skill instructions and raw arguments for the next message".to_string(),
+        "  /<skill> [arguments] — send a message and run a skill right away; builtins always win".to_string(),
         "  /compact         — compact conversation history to reduce context usage".to_string(),
         "  /chat            — chat is always active (type directly)".to_string(),
         "  /bg              — list this session's background commands".to_string(),
@@ -394,7 +438,7 @@ fn help_text() -> Vec<String> {
         "  Esc              — in /watch: close the live log first, then return to chat; otherwise dismiss draft"
             .to_string(),
         "  Ctrl+G           — open external editor".to_string(),
-        "  Tab              — complete filepaths (Shift+Tab cycles back)".to_string(),
+        "  Tab              — complete command and skill names or filepaths (Shift+Tab cycles back)".to_string(),
         "".to_string(),
         "scrolling: use terminal scrollback / tmux copy mode".to_string(),
     ]
@@ -477,34 +521,7 @@ mod tests {
             .map(|line| line.trim_start().to_string())
             .collect();
 
-        let help_names = [
-            "/ls",
-            "/launch",
-            "/info",
-            "/artifact",
-            "/bg",
-            "/stop",
-            "/resume",
-            "/log",
-            "/watch",
-            "/model",
-            "/config",
-            "/skills",
-            "/skill",
-            "/compact",
-            "/chat",
-            "/clear",
-            "/new",
-            "/help",
-            "/quit",
-            "/continue",
-            "/pause",
-            "/step",
-            "/resume-execution",
-            "/bail",
-        ];
-
-        for cmd in help_names {
+        for &cmd in BUILTIN_COMMANDS {
             assert!(
                 commands.iter().any(|l| l.contains(cmd)),
                 "/help must list {cmd}"

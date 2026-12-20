@@ -128,12 +128,18 @@ impl Conversations {
         }
     }
 
+    pub fn can_start_session_chat(&self, target: &Target) -> bool {
+        target == &self.session_chat_target
+            && self.starting_session_chat.is_none()
+            && !self.live.contains_key(target)
+    }
+
     pub fn submit(&mut self, target: &Target, input: &InputBuffer) -> ComposerAction {
         if input.is_empty() {
             return ComposerAction::Blocked("empty draft");
         }
         let Some(execution) = self.live.get(target) else {
-            return if target == &self.session_chat_target && self.starting_session_chat.is_none() {
+            return if self.can_start_session_chat(target) {
                 ComposerAction::SessionChatPrompt
             } else {
                 ComposerAction::Blocked("this conversation has no writable execution")
