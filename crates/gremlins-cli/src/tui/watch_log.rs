@@ -31,10 +31,6 @@ impl Selection {
         body_height: usize,
         cancelled: Arc<AtomicBool>,
     ) -> Result<(LogFollow, Vec<String>), String> {
-        let source = match &self.row {
-            RowKey::Live { source, .. } => source.as_str(),
-            _ => self.run.as_str(),
-        };
         let (filter, exact_run) = match &self.row {
             // Typed filters keep stage names with `:` or `\\` correctly escaped.
             // Exact-run admission happens during the streaming scan, before the
@@ -58,12 +54,9 @@ impl Selection {
                 true,
             ),
             RowKey::Child(id) => (CorrId::new().with_run(id.as_str()), false),
-            RowKey::Execution { path, stage_run_id }
-            | RowKey::Live {
-                path, stage_run_id, ..
-            } => (
+            RowKey::Execution { path, stage_run_id } => (
                 CorrId::new()
-                    .with_run(source)
+                    .with_run(self.run.as_str())
                     .with_stage(path.as_str())
                     .with_stage_run_id(stage_run_id.as_str()),
                 true,
@@ -81,7 +74,7 @@ impl Selection {
             }
         };
         LogFollow::start_watch_cancellable(
-            source,
+            &self.run,
             body_height,
             Some(filter),
             exact_run,
@@ -445,8 +438,7 @@ mod tests {
                 .unwrap();
             assert_eq!(lines, vec![odd]);
 
-            // Live-only rows read the source's log, not the followed parent's,
-            // and admit only that source's exact invocation before tailing.
+            // Independent runs isolate identical stage and invocation identities.
             let source = "R.branch-a";
             let invocation = |run: &str, stage: &str, attempt: &str, text: &str| {
                 serde_json::to_string(
@@ -483,11 +475,13 @@ mod tests {
                 format!("{}\n", source_records.join("\n")),
             )
             .unwrap();
-            let (_, lines) = selection(RowKey::Live {
-                source: source.into(),
-                path: "build:debug\\x".into(),
-                stage_run_id: "attempt".into(),
-            })
+            let (_, lines) = Selection {
+                run: source.into(),
+                row: RowKey::Execution {
+                    path: "build:debug\\x".into(),
+                    stage_run_id: "attempt".into(),
+                },
+            }
             .start(2010)
             .unwrap();
             assert_eq!(lines, vec![own]);

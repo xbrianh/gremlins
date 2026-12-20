@@ -57,7 +57,6 @@ fn status_modifier(status: &str) -> Modifier {
 fn kind_glyph(kind: &RowKind) -> &'static str {
     match kind {
         RowKind::Run => glyph::KIND_RUN,
-        RowKind::Live => "▶",
         RowKind::Stage(StageKind::Agent) | RowKind::Task => glyph::KIND_AGENT,
         RowKind::Stage(StageKind::Exec) => glyph::KIND_EXEC,
         RowKind::Stage(StageKind::Sequence(_)) => glyph::KIND_SEQUENCE,
@@ -171,11 +170,7 @@ impl UsageCache {
     }
 
     fn cells(&self, key: &RowKey) -> &[String; USAGE_COLUMN_COUNT] {
-        if matches!(key, RowKey::Live { .. }) {
-            &self.unknown
-        } else {
-            self.cells.get(key).unwrap_or(&self.unknown)
-        }
+        self.cells.get(key).unwrap_or(&self.unknown)
     }
 }
 

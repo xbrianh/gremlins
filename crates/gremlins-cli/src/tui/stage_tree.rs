@@ -61,7 +61,6 @@ pub(crate) enum RowKind {
     Stage(StageKind),
     Child,
     Task,
-    Live,
 }
 
 impl RowKind {
@@ -81,7 +80,6 @@ impl fmt::Display for RowKind {
             Self::Stage(kind) => write!(f, "{kind}"),
             Self::Child => f.write_str("child"),
             Self::Task => f.write_str("task"),
-            Self::Live => f.write_str("live"),
         }
     }
 }
@@ -125,11 +123,6 @@ pub(crate) enum RowKey {
         stage_run_id: String,
     },
     Child(String),
-    Live {
-        source: String,
-        path: String,
-        stage_run_id: String,
-    },
     Task {
         path: String,
         stage_run_id: String,
@@ -149,14 +142,6 @@ impl RowKey {
                 .with_stage(path.as_str())
                 .with_stage_run_id(stage_run_id.as_str()),
             Self::Child(run) => CorrId::new().with_run(run.as_str()),
-            Self::Live {
-                source,
-                path,
-                stage_run_id,
-            } => CorrId::new()
-                .with_run(source.as_str())
-                .with_stage(path.as_str())
-                .with_stage_run_id(stage_run_id.as_str()),
             Self::Task {
                 path,
                 stage_run_id,
@@ -249,7 +234,7 @@ pub(crate) struct StageTree {
     pub run_id: String,
     pub rows: Vec<StageRow>,
     pub cursor: RowKey,
-    live_targets: Vec<Target>,
+    warned_unknown_boundary: bool,
     loaded: bool,
     load_failed: bool,
     refresh_window: RefreshWindow,
@@ -290,7 +275,7 @@ impl StageTree {
             }],
             run_id: run_id.clone(),
             cursor: RowKey::Root,
-            live_targets: Vec::new(),
+            warned_unknown_boundary: false,
             loaded: false,
             load_failed: false,
             refresh_window: RefreshWindow::default(),
@@ -321,20 +306,15 @@ impl StageTree {
 
     fn row_target(&self, key: &RowKey) -> Option<Target> {
         let (path, stage_run_id) = match key {
-            RowKey::Live {
-                source,
-                path,
-                stage_run_id,
-            } => {
-                return Some(Target::invocation(
-                    source.as_str(),
-                    path.as_str(),
-                    stage_run_id.as_str(),
-                ));
-            }
             RowKey::Root => return Some(Target::from_run(self.run_id.as_str())),
             RowKey::Execution { path, stage_run_id } => (path.clone(), stage_run_id.clone()),
             RowKey::Stage(path) => {
+                if !self.rows.iter().any(|row| {
+                    row.key == *key
+                        && matches!(row.kind, RowKind::Stage(StageKind::Agent | StageKind::Exec))
+                }) {
+                    return None;
+                }
                 let mut attempts = self.executions.statuses().filter_map(|(key, _)| match key {
                     RowKey::Execution {
                         path: recorded_path,
@@ -351,96 +331,6 @@ impl StageTree {
             RowKey::Task { .. } | RowKey::Child(_) => return None,
         };
         Some(Target::invocation(self.run_id.as_str(), path, stage_run_id))
-    }
-
-    /// Replace the ownership-filtered live identities without creating history or scopes.
-    pub(crate) fn reconcile_live(&mut self, mut targets: Vec<Target>) {
-        targets.sort_by(|a, b| {
-            (a.run(), a.stage(), a.stage_run_id()).cmp(&(b.run(), b.stage(), b.stage_run_id()))
-        });
-        targets.dedup();
-        if self.live_targets == targets {
-            return;
-        }
-        self.live_targets = targets;
-        self.rebuild_live_rows();
-        self.rebuild_connectors();
-    }
-
-    fn rebuild_live_rows(&mut self) {
-        let selected = match &self.cursor {
-            RowKey::Live {
-                source,
-                path,
-                stage_run_id,
-            } => Some(Target::invocation(
-                source.as_str(),
-                path.as_str(),
-                stage_run_id.as_str(),
-            )),
-            _ => None,
-        };
-        self.rows
-            .retain(|row| !matches!(row.key, RowKey::Live { .. }));
-        if self.live_targets.is_empty() && selected.is_none() {
-            return;
-        }
-        let mut exact_attempts: HashMap<String, Option<String>> = HashMap::new();
-        for (key, _) in self.executions.statuses() {
-            if let RowKey::Execution { path, stage_run_id } = key {
-                exact_attempts
-                    .entry(path)
-                    .and_modify(|attempt| *attempt = None)
-                    .or_insert(Some(stage_run_id));
-            }
-        }
-        let mut structural_targets = HashMap::new();
-        for row in &self.rows {
-            let (path, stage_run_id) = match &row.key {
-                RowKey::Execution { path, stage_run_id } => (path, stage_run_id),
-                RowKey::Stage(path) => {
-                    let Some(Some(stage_run_id)) = exact_attempts.get(path) else {
-                        continue;
-                    };
-                    (path, stage_run_id)
-                }
-                _ => continue,
-            };
-            let target =
-                Target::invocation(self.run_id.as_str(), path.as_str(), stage_run_id.as_str());
-            structural_targets
-                .entry(target)
-                .or_insert_with(|| row.key.clone());
-        }
-        for target in &self.live_targets {
-            if structural_targets.contains_key(target) {
-                continue;
-            }
-            let (Some(source), Some(stage_run_id)) = (target.run(), target.stage_run_id()) else {
-                continue;
-            };
-            let path = target.stage().unwrap_or_default();
-            self.rows.push(StageRow {
-                key: RowKey::Live {
-                    source: source.into(),
-                    path: path.into(),
-                    stage_run_id: stage_run_id.into(),
-                },
-                connectors: Vec::new(),
-                path: path.into(),
-                name: format!("{source} {path} {stage_run_id}"),
-                kind: RowKind::Live,
-                depth: 1,
-                status: Status::Running,
-            });
-        }
-        if let Some(target) = selected {
-            if let Some(key) = structural_targets.get(&target) {
-                self.cursor = key.clone();
-            } else if !self.rows.iter().any(|row| row.key == self.cursor) {
-                self.cursor = RowKey::Root;
-            }
-        }
     }
 
     pub(crate) fn load(&mut self, definition: &StaticDefinition) {
@@ -494,7 +384,6 @@ impl StageTree {
         self.rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| !matches!(row.key, RowKey::Live { .. }))
             .map(|(index, row)| {
                 let mut scopes = vec![row.key.scope(&self.run_id)];
                 if matches!(row.key, RowKey::Stage(_)) {
@@ -778,6 +667,34 @@ impl StageTree {
             return;
         };
         if run == self.run_id {
+            if let EventKind::StageBoundary {
+                stage,
+                stage_run_id,
+                stage_type,
+                ..
+            } = &record.event
+            {
+                if self.loaded
+                    && !self.load_failed
+                    && !stage.is_empty()
+                    && !stage_run_id.is_empty()
+                    && !stage_type.is_empty()
+                    && !self
+                        .rows
+                        .iter()
+                        .any(|row| matches!(&row.key, RowKey::Stage(path) if path == stage))
+                {
+                    if !self.warned_unknown_boundary {
+                        log::warn!(
+                            "Ignoring stage boundary absent from the loaded definition: run={} path={}",
+                            self.run_id,
+                            stage
+                        );
+                        self.warned_unknown_boundary = true;
+                    }
+                    return;
+                }
+            }
             self.models.observe(record);
             self.observe_boundary(&record.event, record.ts);
             self.observe_task(record);
@@ -930,10 +847,7 @@ impl StageTree {
             }
             let bytes = match &key {
                 RowKey::Stage(path) | RowKey::Child(path) => path.len(),
-                RowKey::Root
-                | RowKey::Execution { .. }
-                | RowKey::Task { .. }
-                | RowKey::Live { .. } => return false,
+                RowKey::Root | RowKey::Execution { .. } | RowKey::Task { .. } => return false,
             };
             // Keep first-seen identities when full; existing entries still update.
             // Bound key bytes as well as count; never retain JSON/output payloads.
@@ -1151,12 +1065,10 @@ impl StageTree {
     fn rebuild_execution_rows(&mut self) {
         let fallback = self.fallback_cursor_chain();
         let rows = std::mem::take(&mut self.rows);
-        for parent in rows.into_iter().filter(|row| {
-            !matches!(
-                row.key,
-                RowKey::Execution { .. } | RowKey::Task { .. } | RowKey::Live { .. }
-            )
-        }) {
+        for parent in rows
+            .into_iter()
+            .filter(|row| !matches!(row.key, RowKey::Execution { .. } | RowKey::Task { .. }))
+        {
             let executions: Vec<_> = self.executions.rows_for(&parent).collect();
             self.rows.push(parent.clone());
             let displayed: std::collections::HashSet<_> = executions
@@ -1177,7 +1089,6 @@ impl StageTree {
                 }
             }
         }
-        self.rebuild_live_rows();
         if !self.rows.iter().any(|row| row.key == self.cursor) {
             self.cursor = fallback
                 .into_iter()
@@ -1263,11 +1174,6 @@ impl StageTree {
     pub(crate) fn selected_label(&self) -> Option<&str> {
         match &self.cursor {
             RowKey::Stage(path) | RowKey::Child(path) => Some(path),
-            RowKey::Live { .. } => self
-                .rows
-                .iter()
-                .find(|row| row.key == self.cursor)
-                .map(|row| row.name.as_str()),
             _ => None,
         }
     }
@@ -1791,6 +1697,39 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn unknown_nested_boundary_cannot_reopen_completed_sequence_or_seed_models() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        let mut completed = execution_boundary("loop", "sequence", false);
+        completed["event"]["stage_type"] = json!("sequence");
+        tree.observe(&completed);
+        let rows = tree.rows.clone();
+        let scopes = tree.row_scopes();
+        let cursor = tree.cursor_index();
+        let target = tree.cursor_target();
+        assert_eq!(rows[1].status, Status::Done);
+        let names: Vec<_> = tree
+            .rows
+            .iter()
+            .map(|row| tree.display_name(row).into_owned())
+            .collect();
+        let mut unknown = execution_boundary("loop.missing", "unknown", true);
+        unknown["model"] = json!("model://ignored");
+        tree.observe(&unknown);
+        assert_eq!(tree.rows, rows);
+        assert_eq!(tree.row_scopes(), scopes);
+        assert_eq!(tree.cursor_index(), cursor);
+        assert_eq!(tree.cursor_target(), target);
+        assert_eq!(
+            tree.rows
+                .iter()
+                .map(|row| tree.display_name(row).into_owned())
+                .collect::<Vec<_>>(),
+            names
+        );
+    }
+
     fn execution_boundary(path: &str, id: &str, active: bool) -> Value {
         frame(
             "run",
@@ -1817,10 +1756,9 @@ mod tests {
             app.watch_tree.as_mut().unwrap().observe(&start);
         }
         app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("loop.work".into());
-        assert_eq!(
-            app.watch_target(),
-            Some(Target::invocation("run", "loop.work", "a"))
-        );
+        let prior = app.watch_target().unwrap();
+        assert_eq!(prior, Target::invocation("run", "loop.work", "a"));
+        app.select_composer(prior.clone());
 
         for (id, active) in [("a", false), ("b", true)] {
             let boundary = execution_boundary("loop.work", id, active);
@@ -1834,6 +1772,7 @@ mod tests {
                 app.watch_target(),
                 Some(Target::invocation("run", "loop.work", id))
             );
+            assert_eq!(app.selected_target, prior);
         }
 
         app.watch_selection = Some(
@@ -2494,8 +2433,7 @@ mod tests {
         );
         assert!(tree.pending.iter().all(|entry| match &entry.key {
             RowKey::Stage(path) | RowKey::Child(path) => path.len() <= MAX_PENDING_KEY_BYTES,
-            RowKey::Root | RowKey::Execution { .. } | RowKey::Task { .. } | RowKey::Live { .. } =>
-                false,
+            RowKey::Root | RowKey::Execution { .. } | RowKey::Task { .. } => false,
         }));
         tree.load(&definition());
         assert_eq!(status(&tree, "last"), Status::Done);
@@ -2626,7 +2564,7 @@ mod tests {
         })));
         let paths: Vec<_> = tree.rows.iter().map(|row| row.path.as_str()).collect();
         assert_eq!(paths, ["", "a", "a.fork", "b", "b.fork", "A.fork.2.x"]);
-        tree.observe(&boundary("A.fork.1.y", "y", true));
+        tree.observe(&boundary("A.fork.1.y", "x", true));
         let paths: Vec<_> = tree.rows.iter().map(|row| row.path.as_str()).collect();
         assert_eq!(
             paths,

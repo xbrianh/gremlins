@@ -139,9 +139,13 @@ Install it with `sudo apt-get install bats` (Debian/Ubuntu) or
 ## TUI selected conversation
 
 In `/watch`, move with `j`/`k` or the arrow keys and press `Enter` to
-select a conversation. Watch Enter is the only selection path: a run row
-opens aggregate run output, and an invocation row selects that concrete
-invocation. Selection does not pause execution or open input. Select the
+select a conversation. Watch Enter is the only selection path: the overview
+shows one row per run, and Enter opens its aggregate output. In an expanded
+stage tree, the root opens the aggregate; an agent or exec stage with exactly
+one recorded execution selects that invocation. Multiple executions have
+individually selectable numbered rows; their parent stage is inert. Stages
+without executions, other stage types, Task rows, and child rows are inert.
+Selection does not pause execution or open input. Select the
 session chat run row to return to session chat; it is available even before
 its first turn. The CLI `gremlins debug` command below is separate: it sends
 exact invocation input, not TUI selection.
@@ -162,7 +166,12 @@ competing controller. Exec stages are read-only.
 
 The inline watch log pane remains separate: `Ctrl+W` (or `Ctrl+O`) toggles it
 inside `/watch`; `Ctrl+W` from chat enters watch. `Esc` closes the pane first,
-then returns to chat.
+then returns to chat. The stage tree comes only from the run's saved
+`definition.json`. While it loads, only the root is shown; a load failure
+keeps that root and displays an error. Live invocations outside the saved
+structure do not create synthetic leaves. Discovered owned children wait for
+their run listing; only truly unowned live sources appear as temporary run
+aggregates.
 
 ## CLI observation and debug input
 
