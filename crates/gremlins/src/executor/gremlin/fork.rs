@@ -102,6 +102,7 @@ impl Gremlin {
             project_root: self.project_root.clone(),
             state: child_state,
             env: self.env.clone(),
+            scripts: self.scripts.clone(),
             loop_iter: self.loop_iter.clone(),
             // A child inherits the parent's source values: its bootstrap binds
             // the same inputs the parent launched with.

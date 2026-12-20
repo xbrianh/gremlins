@@ -42,6 +42,8 @@ pub(crate) struct PromptMsg {
     pub(crate) task_models: Option<indexmap::IndexMap<String, String>>,
     /// Resource limits reloaded for this turn.
     pub(crate) limits: crate::config::RunLimits,
+    /// Effective user/project hooks snapshotted for this turn.
+    pub(crate) tool_hooks: Option<crate::config::StageHooks>,
     /// The base system prompt for this turn.
     pub(crate) system_prompt: String,
     /// The operator's project root.

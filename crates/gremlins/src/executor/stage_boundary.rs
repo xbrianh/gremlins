@@ -170,6 +170,7 @@ mod tests {
                 outputs_map: Default::default(),
                 landscape: true,
                 done_check: None,
+                tool_hooks: None,
             },
             model: None,
             task_models: None,

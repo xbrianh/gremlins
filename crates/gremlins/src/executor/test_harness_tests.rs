@@ -126,6 +126,7 @@ impl GremlinBuilder {
                 Box::new(FileSystemStateStore::from_path(dir)),
             ),
             env: self.env,
+            scripts: None,
             loop_iter: "1".into(),
             stage_inputs: self.inputs,
             runtime_config,

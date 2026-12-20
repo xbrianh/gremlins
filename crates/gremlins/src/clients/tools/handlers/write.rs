@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 
 use crate::clients::tools::registry::{str_detail, ToolHandler};
-use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{enforce, io_enforce, resolve};
 
@@ -32,8 +32,8 @@ impl ToolHandler for WriteTool {
         ctx: &AgentLoopRuntime,
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
-    ) -> ToolOutcome {
-        ToolOutcome::from(write_invoke(ctx, args_json).await)
+    ) -> ToolResult {
+        Ok(ToolOutcome::from(write_invoke(ctx, args_json).await))
     }
 }
 

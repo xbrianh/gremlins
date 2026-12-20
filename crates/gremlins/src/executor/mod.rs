@@ -113,6 +113,9 @@ impl RunError {
         match error {
             ClientError::Bail { reason } => Self::Bail { reason },
             ClientError::Cancelled => Self::Cancelled,
+            // Preserve the terminal error type rather than treating it as a
+            // stage failure eligible for retry.
+            error @ ClientError::HookFailed { .. } => Self::Client(error),
             other => Self::stage_failed(stage, other),
         }
     }

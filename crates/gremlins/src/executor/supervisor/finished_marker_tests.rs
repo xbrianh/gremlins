@@ -150,6 +150,7 @@ impl StateStore for CountingStore {
             .await
     }
     delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
+    delegate!(inner, fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>);
     delegate!(inner, fn exists(&self, name: &str) -> bool);
     delegate!(inner, fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>);
     delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);
@@ -416,6 +417,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             limits: Default::default(),
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
             cwd: Some(sandbox.path().to_path_buf()),
+            tool_hooks: None,
             command_streams: Some(streams.clone()),
             background_commands: Some(commands.clone()),
             extra_env: None,

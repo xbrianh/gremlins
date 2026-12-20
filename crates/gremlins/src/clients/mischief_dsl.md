@@ -13,8 +13,13 @@ Agents see pipelines as `name — description`.
 `gremlins validate <name>` validates and prints the expanded stage tree.
 `gremlins bundle <name>` prints expanded JSON; a run stores it as
 `definition.json`. A `.json` file can also be launched by path. Expanded JSON is
-machine output, not something to write by hand. Prompt files are captured at
-launch; scripts are not, so resumed runs use the current scripts.
+machine output, not something to write by hand. Like prompt files, scripts under
+the overlay's `bin/` are saved at launch. At runtime, saved scripts are
+materialized into a temporary directory exposed as `${GREMLINS_BIN}`; do not
+hard-code a project or state-directory script path. Resume and `gremlins land`
+use the run's own saved copy, not later overlay edits. To fix a script in a
+stopped run, edit the file under `bin/` in the run's state directory, then
+resume. The project's scripts are unaffected.
 
 ## Header and settings
 
@@ -94,6 +99,49 @@ An argument with a default may always be omitted. Scripts belong in blocks, not
 the header. Description, invocation visibility, license, compatibility and
 metadata are not stored in the snapshot. Pipeline-only keys in recipes, and
 recipe-only keys in pipelines, are errors.
+
+## Pre-tool hooks
+
+The pipeline header and `config` fences on `agent`, `sequence`, `parallel`, and
+`use` accept:
+
+```text
+hooks.pre-tool-use.Bash[]: $GREMLINS_BIN/guard-bash
+hooks.pre-tool-use[]: $GREMLINS_BIN/log-tool
+```
+
+A selector is an exact registered tool name other than `Done`; omitting it
+matches every tool. Blank commands, unknown tools, other events, and hooks on
+other blocks (including recipe headers) are errors with file and line. A scope
+with hooks must have an agent beneath it.
+
+Expansion adds hooks to every descendant agent: header first, enclosing scopes
+outermost first, and agent hooks last. Within each block, declaration order is
+preserved across both key forms. Inner scopes cannot clear or replace hooks.
+Commands receive no binding or loop substitution and do not count as input or
+output uses. Recipe `{{options.x}}` placeholders still expand.
+
+Commands run with `sh -c` in the agent's working directory, with the Bash
+environment and `GREMLINS_PROJECT_ROOT` set to the run's project root. Each has a
+300-second limit and receives JSON on stdin: `hook_event_name` (`pre-tool-use`),
+`cwd`, `run_id`, `stage`, `tool_name`, and `tool_input` (the repaired arguments).
+Exit 0 allows execution. Exit 2 stops the hook list and rejects the call, giving
+the model stderr or a default event-and-command reason. Any other exit, signal,
+timeout, or launch failure prevents execution and fails the stage without retry;
+the error identifies the event, command, and failure. Other tool calls in the turn
+are cancelled. These rules also apply inside `Task` workers at any depth. In
+chat, broken settings hooks warn and continue instead.
+
+Only agents carry hooks in expanded JSON:
+
+```json
+"hooks": {"pre-tool-use": [{"tool": "Bash", "command": "$GREMLINS_BIN/guard-bash"}]}
+```
+
+Omit `tool` to match every tool. Saved definitions retain hooks for resumed runs
+and parallel children. `gremlins validate` lists each agent's hooks in execution
+order. Runs use only their definition's hooks, never hooks from `settings.yaml`,
+even when launched from chat. Definitions do not support post-tool or stop hooks.
 
 ## Stage tree and names
 
@@ -257,7 +305,7 @@ git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD > {base_sha}
 ```
 
 ```env
-export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+export PATH="${GREMLINS_BIN}:${PATH}"
 ```
 ````
 
@@ -389,10 +437,12 @@ git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
 | `GREMLINS_GREMLIN_ID` | Current run ID |
 | `GREMLIN_WORKDIR` | Per-gremlin isolated worktree |
 | `GREMLINS_PROJECT_ROOT` | Project root (parent of `.gremlins/`) |
+| `GREMLINS_BIN` | Temporary directory containing captured scripts, available in bootstrap, stages, and land; removed when execution ends |
 | `GREMLIN_FORK_WORKDIR` | Isolated worktree for a parallel fork child |
 
-Use declared artifact bindings for file exchange and the worktree for disposable
-installs.
+Use `export PATH="${GREMLINS_BIN}:${PATH}"` to invoke captured scripts by name.
+Do not persist the temporary path. Use declared artifact bindings for file
+exchange and the worktree for disposable installs.
 
 Model references are `provider/model` (for example `openai/gpt-4o`), concrete
 model URIs, or `profile/name` settings profiles, resolved at launch. Header

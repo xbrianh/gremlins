@@ -1,5 +1,5 @@
 use super::defaults::global_registry;
-use super::runtime::{AgentLoopRuntime, ToolOutcome};
+use super::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use super::sandbox::check_tool;
 use super::schema::validate_tool_args;
 use super::tool_specs::always_available;
@@ -17,17 +17,24 @@ pub(crate) async fn invoke_with_conversation(
     ctx: &AgentLoopRuntime,
     args_json: &str,
     conv: &dyn Conversation,
-) -> ToolOutcome {
+) -> ToolResult {
     let (handler, repaired_json) = match preflight(name, ctx, args_json) {
         Ok(prepared) => prepared,
         Err(text) => {
-            return ToolOutcome {
+            return Ok(ToolOutcome {
                 text,
                 status: ToolStatus::Rejected,
-            }
+            })
         }
     };
     let args_json = repaired_json.as_deref().unwrap_or(args_json);
+
+    if let Some(text) = super::hooks::run_hooks(ctx, name, args_json, None).await? {
+        return Ok(ToolOutcome {
+            text,
+            status: ToolStatus::Rejected,
+        });
+    }
 
     // Short-circuit Landscape when PathContext has a pre-resolved outline
     // for the requested file path. This runs after skills-gated gating,
@@ -35,16 +42,22 @@ pub(crate) async fn invoke_with_conversation(
     // out-of-sandbox calls still fail normally; only a call that would
     // otherwise be dispatched is served from the cache (skipping the I/O of
     // `outline_file`).
-    if !ctx.path_context.is_empty() && name == "Landscape" {
-        if let Some(outcome) = path_context_serve(ctx, args_json) {
-            return outcome;
+    let cached = (!ctx.path_context.is_empty() && name == "Landscape")
+        .then(|| path_context_serve(ctx, args_json))
+        .flatten();
+    let mut outcome = match cached {
+        Some(outcome) => outcome,
+        None => {
+            let mut outcome = handler.invoke(id, ctx, conv, args_json).await?;
+            outcome.text = cap_output(name, outcome.text, ctx.limits.max_tool_output_bytes);
+            outcome
         }
+    };
+    if let Some(reason) = super::hooks::run_hooks(ctx, name, args_json, Some(&outcome)).await? {
+        outcome.text.push_str("\n\n");
+        outcome.text.push_str(&reason);
     }
-
-    // Dispatch through the registry.
-    let mut outcome = handler.invoke(id, ctx, conv, args_json).await;
-    outcome.text = cap_output(name, outcome.text, ctx.limits.max_tool_output_bytes);
-    outcome
+    Ok(outcome)
 }
 
 fn preflight(
@@ -124,5 +137,6 @@ pub(crate) async fn invoke(
     let conv = Box::new(crate::clients::conversation::ConversationStub::new(""));
     invoke_with_conversation(id, name, ctx, args_json, &*conv)
         .await
+        .unwrap()
         .text
 }

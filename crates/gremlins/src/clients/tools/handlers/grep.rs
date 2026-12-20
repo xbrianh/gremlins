@@ -7,7 +7,7 @@ use regex::Regex;
 
 use crate::clients::tools::command_streams::{CommandSnapshot, CommandStreams};
 use crate::clients::tools::registry::{push_str_arg, push_u64_arg, str_detail, ToolHandler};
-use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{enforce, io_enforce, resolve};
 
@@ -72,8 +72,8 @@ impl ToolHandler for GrepTool {
         ctx: &AgentLoopRuntime,
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
-    ) -> ToolOutcome {
-        ToolOutcome::from(grep_invoke(ctx, args_json).await)
+    ) -> ToolResult {
+        Ok(ToolOutcome::from(grep_invoke(ctx, args_json).await))
     }
 }
 

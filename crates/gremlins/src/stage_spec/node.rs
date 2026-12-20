@@ -446,6 +446,12 @@ fn agent_to_json(
         m.insert("prompt".to_string(), Value::Array(prompts));
     }
     insert_if_nonempty(&mut m, "options", options_to_json(&stage.options));
+    if let Some(crate::config::StageHooks::Definition(hooks)) = &stage.tool_hooks {
+        m.insert(
+            "hooks".to_string(),
+            serde_json::to_value(hooks).expect("definition hooks serialize"),
+        );
+    }
     // Serialize interpolation as {inputs:, outputs:} nested object
     let interp_inputs = string_map_to_json(&stage.interpolation_map);
     let interp_outputs = string_map_to_json(&stage.outputs_map);
@@ -618,6 +624,7 @@ mod tests {
                 outputs_map,
                 landscape: true,
                 done_check: None,
+                tool_hooks: None,
             },
             model: None,
             task_models: None,

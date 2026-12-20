@@ -31,6 +31,10 @@ mod definition_read;
 mod fork;
 mod launch;
 mod runtime;
+#[cfg(test)]
+#[path = "script_tests.rs"]
+mod script_tests;
+mod scripts;
 mod status;
 mod view;
 mod workspace;
@@ -297,6 +301,7 @@ pub struct Gremlin {
     pub project_root: PathBuf,
     pub(crate) state: StateData,
     pub env: HashMap<String, String>,
+    pub(crate) scripts: Option<Arc<tempfile::TempDir>>,
     pub loop_iter: String,
     /// The CLI/source values this run was launched with, keyed by source name.
     ///
@@ -599,6 +604,7 @@ impl Gremlin {
             project_root,
             state: state_data,
             env: HashMap::new(),
+            scripts: None,
             loop_iter: "1".to_string(),
             stage_inputs,
             runtime_config,
@@ -805,6 +811,7 @@ pub fn system_env(
     gremlin_id: &str,
     project_root: &Path,
     workdir: Option<&Path>,
+    bin: &Path,
 ) -> HashMap<String, String> {
     let workdir_path = workdir
         .map(|path| path.to_string_lossy().into_owned())
@@ -817,6 +824,10 @@ pub fn system_env(
         project_root.to_string_lossy().into_owned(),
     );
     vars.insert("GREMLIN_WORKDIR".to_string(), workdir_path);
+    vars.insert(
+        "GREMLINS_BIN".to_string(),
+        bin.to_string_lossy().into_owned(),
+    );
     vars
 }
 
@@ -838,8 +849,9 @@ pub(crate) fn resolve_env(
     workdir: Option<&Path>,
     base_env: &HashMap<String, String>,
     stage_inputs: &HashMap<String, String>,
+    bin: &Path,
 ) -> Result<HashMap<String, String>, RunError> {
-    let system = system_env(gremlin_id, project_root, workdir);
+    let system = system_env(gremlin_id, project_root, workdir, bin);
 
     let mut base: HashMap<String, String> = base_env.clone();
     base.extend(system.clone());
@@ -1074,7 +1086,7 @@ mod tests {
         let _guard = EnvGuard::lock();
         // Pin `env` before the script replaces PATH; the loader uses `env -0`.
         let sourced_script = format!(
-            "export GREMLINS_TEST_SOURCED=yes\nexport PATH=/custom\nhash -p {} env\n",
+            "export GREMLINS_TEST_SOURCED=yes\nexport GREMLINS_BIN=/hijacked\nexport PATH=/custom\nhash -p {} env\n",
             env_binary(),
         );
         let cases = [
@@ -1124,6 +1136,7 @@ mod tests {
                 has_workdir.then_some(workdir.as_path()),
                 &base_env,
                 &stage_inputs,
+                Path::new("/saved/bin"),
             );
             if fails {
                 assert!(
@@ -1139,6 +1152,7 @@ mod tests {
                         ("GREMLINS_GREMLIN_ID", "gr-test".into()),
                         ("GREMLINS_PROJECT_ROOT", project_root.to_string_lossy()),
                         ("GREMLIN_WORKDIR", "".into()),
+                        ("GREMLINS_BIN", "/saved/bin".into()),
                     ] {
                         assert_eq!(env[key], expected, "{name}: {key}");
                     }

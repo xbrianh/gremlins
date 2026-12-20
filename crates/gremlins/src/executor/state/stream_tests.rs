@@ -1,6 +1,83 @@
 use super::contracts::STREAM_PART_SIZE;
 use super::{FileSystemStateStore, MemoryStore, StateStore};
 
+#[test]
+fn blob_listing_for_filesystem_and_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+    let memory = MemoryStore::default();
+    for store in [&filesystem as &dyn StateStore, &memory] {
+        assert!(store.list_blobs("").unwrap().is_empty());
+        for name in [
+            "bin/z",
+            "bin/nested/b",
+            "other/a",
+            "bin/a",
+            "bin/nested/a",
+            "bin/.blob_helpers.tmp/report",
+            "bin/.blob_pending.tmp",
+            "bin/nested/.blob_pending.tmp",
+        ] {
+            store.publish_blob_if_absent(name, b"blob").unwrap();
+        }
+        assert_eq!(
+            store.list_blobs("bin/").unwrap(),
+            [
+                "bin/.blob_helpers.tmp/report",
+                "bin/.blob_pending.tmp",
+                "bin/a",
+                "bin/nested/.blob_pending.tmp",
+                "bin/nested/a",
+                "bin/nested/b",
+                "bin/z",
+            ]
+        );
+        assert_eq!(
+            store.list_blobs("bin/nested/").unwrap(),
+            [
+                "bin/nested/.blob_pending.tmp",
+                "bin/nested/a",
+                "bin/nested/b"
+            ]
+        );
+        assert_eq!(store.list_blobs("bin/nested/b").unwrap(), ["bin/nested/b"]);
+        assert!(store.list_blobs("missing/").unwrap().is_empty());
+        assert!(store.list_blobs("bin/no-match").unwrap().is_empty());
+        assert_eq!(
+            store.list_blobs("").unwrap(),
+            [
+                "bin/.blob_helpers.tmp/report",
+                "bin/.blob_pending.tmp",
+                "bin/a",
+                "bin/nested/.blob_pending.tmp",
+                "bin/nested/a",
+                "bin/nested/b",
+                "bin/z",
+                "other/a",
+            ]
+        );
+    }
+}
+
+#[test]
+fn filesystem_blob_listing_skips_in_flight_publications() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+    std::fs::create_dir_all(dir.path().join("bin/nested")).unwrap();
+    for name in [
+        ".blob_..0123456789abcdef.tmp",
+        "bin/.blob_..0123456789abcdef.tmp",
+        "bin/nested/.blob_..0123456789abcdef.tmp",
+    ] {
+        std::fs::write(dir.path().join(name), b"partial").unwrap();
+        assert!(store.publish_blob_if_absent(name, b"blob").is_err());
+    }
+    store.publish_blob_if_absent("bin/ready", b"blob").unwrap();
+    assert_eq!(store.list_blobs("").unwrap(), ["bin/ready"]);
+    assert_eq!(store.list_blobs("bin/").unwrap(), ["bin/ready"]);
+    assert!(store.list_blobs("bin/nested/").unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn stream_writes_publish_a_part_for_filesystem_and_memory() {
     let dir = tempfile::tempdir().unwrap();

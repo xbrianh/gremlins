@@ -82,7 +82,7 @@ THE_ENV="${GREMLINS_PROJECT_ROOT}/.gremlins/env"
 if [ -f "$THE_ENV" ]; then
     source "$THE_ENV"
 fi
-export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+export PATH="${GREMLINS_BIN}:${PATH}"
 ```
 
 # @exec detect-target

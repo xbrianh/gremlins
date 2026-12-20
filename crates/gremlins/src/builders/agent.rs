@@ -288,6 +288,7 @@ impl AgentBuilder {
             outputs_map: self.outputs_map,
             landscape: self.landscape,
             done_check: self.done_check,
+            tool_hooks: None,
         };
         Ok(StageSpec::Agent {
             skip_if_exists: self.skip_if_exists,

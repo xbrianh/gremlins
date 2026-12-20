@@ -83,6 +83,7 @@ fn tmp() -> PathBuf {
 
 fn ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
+        tool_hooks: None,
         limits: crate::config::RunLimits::default(),
         route: EventRoute::new(
             CorrId::new().with_run("tools-test"),
@@ -2792,7 +2793,7 @@ async fn task_callback_called_when_set() {
         assert_eq!(raw_tool_call_id, "tool-test-id");
         assert_eq!(turn, 42);
         *called2.lock().unwrap() = true;
-        Box::pin(async move { Ok(format!("task result: {kind} / {prompt}")).into() })
+        Box::pin(async move { Ok(Ok(format!("task result: {kind} / {prompt}")).into()) })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2811,7 +2812,7 @@ async fn task_callback_called_when_set() {
 async fn task_empty_prompt_returns_error() {
     let dir = tmp();
     let task_fn: TaskFn = Arc::new(|_launch, _history| {
-        Box::pin(async move { Ok("should not be called".to_string()).into() })
+        Box::pin(async move { Ok(Ok("should not be called".to_string()).into()) })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2835,7 +2836,7 @@ async fn task_unknown_kind_rejected_before_callback() {
     let called2 = called.clone();
     let task_fn: TaskFn = Arc::new(move |_launch, _history| {
         *called2.lock().unwrap() = true;
-        Box::pin(async move { Ok("should not be called".to_string()).into() })
+        Box::pin(async move { Ok(Ok("should not be called".to_string()).into()) })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2855,7 +2856,7 @@ async fn task_unknown_kind_rejected_before_callback() {
 async fn task_result_is_headered_with_kind() {
     let dir = tmp();
     let task_fn: TaskFn =
-        Arc::new(|_launch, _history| Box::pin(async move { Ok("body".to_string()).into() }));
+        Arc::new(|_launch, _history| Box::pin(async move { Ok(Ok("body".to_string()).into()) }));
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
         event_payload_id: String::new(),
@@ -3232,7 +3233,7 @@ async fn invoke_does_not_cap_task() {
     let _env = crate::test_support::EnvGuard::lock();
     let dir = tmp();
     let task_fn: TaskFn =
-        Arc::new(|_launch, _history| Box::pin(async move { Ok("x".repeat(500)).into() }));
+        Arc::new(|_launch, _history| Box::pin(async move { Ok(Ok("x".repeat(500)).into()) }));
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
         event_payload_id: String::new(),
@@ -3315,7 +3316,9 @@ async fn allow_all_permits_out_of_roots_bash() {
     // /etc/passwd is outside every root; bash_check must not deny it.
     let args = serde_json::json!({"command": "cat /etc/passwd"}).to_string();
     let conversation = crate::clients::conversation::ConversationStub::new("");
-    let outcome = invoke_with_conversation("tool-test-id", "Bash", &c, &args, &conversation).await;
+    let outcome = invoke_with_conversation("tool-test-id", "Bash", &c, &args, &conversation)
+        .await
+        .unwrap();
     assert_eq!(outcome.status, ToolStatus::Succeeded);
     assert!(outcome.text.contains("root:"), "got: {}", outcome.text);
 }
@@ -3347,6 +3350,236 @@ fn empty_roots_still_deny_bash_check() {
 }
 
 #[tokio::test]
+async fn hook_dispatch_outcomes() {
+    use crate::config::{Hook, Hooks, ToolHooks};
+
+    // Every command is executed by a real sh, including the nonmatching hook
+    // which would block the call if its exact-name filter were ignored.
+    let cases = [
+        (
+            "allowed",
+            true,
+            "echo hooked > hook-marker; exit 0",
+            "Bash",
+            true,
+            ToolStatus::Succeeded,
+            "",
+        ),
+        (
+            "preblocked",
+            false,
+            "echo preblocked >&2; exit 2",
+            "Bash",
+            false,
+            ToolStatus::Rejected,
+            "preblocked",
+        ),
+        (
+            "postfeedback",
+            true,
+            "echo postfeedback >&2; exit 2",
+            "Bash",
+            true,
+            ToolStatus::Succeeded,
+            "postfeedback",
+        ),
+        (
+            "broken",
+            false,
+            "echo broken-hook >&2; exit 7",
+            "Bash",
+            true,
+            ToolStatus::Succeeded,
+            "",
+        ),
+        (
+            "nonmatch",
+            false,
+            "echo must-not-run >&2; exit 2",
+            "Write",
+            true,
+            ToolStatus::Succeeded,
+            "",
+        ),
+    ];
+    for (label, post, command, tool, ran, status, feedback) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = ctx(dir.path());
+        let run = format!("test.tools.hooks.{label}");
+        runtime.route.corr_id = CorrId::new()
+            .with_run(&run)
+            .with_stage("hook-stage")
+            .with_stage_run_id("hook-execution");
+        runtime.route.context.model = Some("test/hook-model".into());
+        let hook = Hook {
+            command: command.into(),
+            tool: Some(tool.into()),
+        };
+        let mut settings = Hooks::default();
+        if post {
+            settings.post_tool_use.push(hook);
+        } else {
+            settings.pre_tool_use.push(hook);
+        }
+        runtime.tool_hooks = Some(ToolHooks {
+            failure_policy: crate::config::HookFailurePolicy::Warn,
+            settings,
+            project_root: dir.path().to_path_buf(),
+        });
+        let tool_command = if label == "allowed" {
+            runtime.limits.max_tool_output_bytes = 2 * 1024 * 1024;
+            "echo executed > marker; printf '%01048576d' 0"
+        } else {
+            "echo executed > marker; echo tool-output"
+        };
+        let (_sub, mut rx) = subscribe_run(&run);
+        let conversation = crate::clients::conversation::ConversationStub::new("");
+        let outcome = invoke_with_conversation(
+            label,
+            "Bash",
+            &runtime,
+            &serde_json::json!({"command": tool_command}).to_string(),
+            &conversation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, status, "{label}: {}", outcome.text);
+        assert_eq!(dir.path().join("marker").exists(), ran, "{label}");
+        if ran {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("marker")).unwrap(),
+                "executed\n",
+                "{label}"
+            );
+            let expected = match label {
+                "allowed" => "0".repeat(1_048_576),
+                "postfeedback" => "tool-output\n\n\npostfeedback".into(),
+                _ => "tool-output\n".into(),
+            };
+            assert_eq!(outcome.text, expected, "{label}");
+        } else {
+            assert_eq!(outcome.text, feedback, "{label}");
+        }
+        assert_eq!(dir.path().join("hook-marker").exists(), label == "allowed");
+        if label == "allowed" {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("hook-marker")).unwrap(),
+                "hooked\n"
+            );
+            while let Ok(event) = rx.try_recv() {
+                if let EventKind::LogLine { level, line } = event.into_kind() {
+                    assert!(
+                        level != crate::events::LogLevel::Warn || !line.contains("hook"),
+                        "{line}"
+                    );
+                }
+            }
+        }
+        if label == "broken" {
+            loop {
+                let event = next_tool_event(&mut rx).await;
+                assert_eq!(event.corr_id(), &runtime.route.corr_id);
+                assert_eq!(event.context().model.as_deref(), Some("test/hook-model"));
+                if let EventKind::LogLine { level, line } = event.into_kind() {
+                    assert_eq!(level, crate::events::LogLevel::Warn);
+                    assert!(line.contains("pre-tool-use hook"), "{line}");
+                    assert!(line.contains("exited 7: broken-hook"), "{line}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn posthook_receives_documented_json_and_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("working");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut runtime = ctx(&cwd);
+    runtime.route.corr_id = CorrId::new()
+        .with_run("test.tools.hook-json")
+        .with_stage("inspect");
+    runtime.base_env = Some(
+        std::env::vars()
+            .chain([
+                ("HOOK_BASE".into(), "base-value".into()),
+                ("HOOK_OVERRIDE".into(), "base".into()),
+                ("GREMLINS_PROJECT_ROOT".into(), "wrong-root".into()),
+            ])
+            .collect(),
+    );
+    runtime.extra_env = Some(HashMap::from([
+        ("HOOK_EXTRA".into(), "extra-value".into()),
+        ("HOOK_OVERRIDE".into(), "extra-wins".into()),
+    ]));
+    runtime.tool_hooks = Some(crate::config::ToolHooks {
+        failure_policy: crate::config::HookFailurePolicy::Warn,
+        project_root: dir.path().to_path_buf(),
+        settings: crate::config::Hooks {
+            stop: vec![],
+            pre_tool_use: vec![],
+            post_tool_use: vec![crate::config::Hook {
+        command: concat!(
+            "cat > hook-input.json; ",
+            "printf '%s\\n' \"$GREMLINS_PROJECT_ROOT\" \"$HOOK_BASE\" \"$HOOK_EXTRA\" \"$HOOK_OVERRIDE\" > hook-env; ",
+            "pwd -P > hook-cwd"
+        ).into(),
+        tool: Some("Bash".into()),
+            }],
+        },
+    });
+    let input = serde_json::json!({"command": "echo executed > marker; echo tool-output"});
+    let conversation = crate::clients::conversation::ConversationStub::new("");
+    let outcome = invoke_with_conversation(
+        "hook-json",
+        "Bash",
+        &runtime,
+        &input.to_string(),
+        &conversation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.status, ToolStatus::Succeeded);
+    assert_eq!(outcome.text.trim(), "tool-output");
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cwd.join("hook-input.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "hook_event_name": "post-tool-use",
+            "cwd": cwd,
+            "run_id": "test.tools.hook-json",
+            "stage": "inspect",
+            "tool_name": "Bash",
+            "tool_input": input,
+            "tool_output": outcome.text,
+            "status": "succeeded",
+        })
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("marker")).unwrap(),
+        "executed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("hook-env")).unwrap(),
+        format!(
+            "{}\nbase-value\nextra-value\nextra-wins\n",
+            dir.path().display(),
+        )
+    );
+    assert_eq!(
+        PathBuf::from(
+            std::fs::read_to_string(cwd.join("hook-cwd"))
+                .unwrap()
+                .trim()
+        ),
+        std::fs::canonicalize(&cwd).unwrap(),
+    );
+}
+
+#[tokio::test]
 async fn statuses() {
     use crate::clients::conversation::ConversationStub;
     use serde_json::json;
@@ -3356,7 +3589,7 @@ async fn statuses() {
     std::fs::write(dir.path().join("present.txt"), "visible\n").unwrap();
     let mut runtime = ctx(dir.path());
     runtime.task_fn = Some(Arc::new(|_, _| {
-        Box::pin(async { Err("worker failed".to_string()).into() })
+        Box::pin(async { Ok(Err("worker failed".to_string()).into()) })
     }));
     let conversation = ConversationStub::new("");
     let cases = [
@@ -3406,7 +3639,9 @@ async fn statuses() {
             runtime.background_commands = Some(BackgroundCommands::for_run("statuses"));
         }
         let outcome =
-            invoke_with_conversation(label, name, &runtime, &args.to_string(), &conversation).await;
+            invoke_with_conversation(label, name, &runtime, &args.to_string(), &conversation)
+                .await
+                .unwrap();
         if let Some(commands) = &runtime.background_commands {
             commands.stop_all().await;
         }

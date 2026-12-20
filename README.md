@@ -433,7 +433,7 @@ before the first marker becomes documentation that no model sees.
   stages/
     review-change.gremlin.md    # recipe: invoked with @use
   prompts/                       # shared prompt files
-  bin/                           # supporting scripts, on PATH
+  bin/                           # supporting scripts, captured with the definition
 ```
 
 The part before `.gremlin.md` is the definition name. Discovery searches the
@@ -445,9 +445,14 @@ kinds. A definition can also be launched by path.
 
 `gremlins bundle` prints expanded JSON, and a run stores that expanded snapshot
 as `definition.json`. A `.json` file can also be launched by path; expanded JSON
-is machine output, not the authoring format. Prompt files are read at launch
-and captured in the snapshot. Scripts are not captured: resumed runs use the
-current scripts.
+is machine output, not the authoring format. Like prompt files, scripts under
+the overlay's `bin/` are saved at launch. Each execution materializes the saved
+scripts into a temporary directory exposed as `${GREMLINS_BIN}`. Use that
+variable instead of a project or state-directory path; the directory is removed
+when the last run handle is dropped. Resume and `gremlins land` use the run's
+own saved copy, not later edits to the overlay's `bin/`. To fix a script in a
+stopped run, edit the file under `bin/` in that run's state directory, then
+resume. The project's scripts are unaffected.
 
 ### Project settings
 
@@ -461,7 +466,7 @@ choose other models.
 
 The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
 `default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
-`max-prompt-bytes`, `compaction`, `landscape`, and `backoff`. Unknown keys are
+`max-prompt-bytes`, `compaction`, `landscape`, `backoff`, and `hooks`. Unknown keys are
 errors. `paths` configures the daemon and is an error in a project file, with
 any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
 
@@ -473,6 +478,9 @@ then built-in default, with these merge rules:
 - `model-profiles` merge by name. A project profile replaces the entire user
   profile of that name, rather than inheriting its fields. A project can refer
   to a profile defined only in the user file.
+- `hooks.pre-tool-use`, `hooks.post-tool-use`, and `hooks.stop` append separately:
+  user hooks run first, followed by project hooks in declaration order. Empty
+  project lists do not remove user hooks.
 - `backoff.turn-retry` and `backoff.timeout-retry` merge separately. Each
   project's list replaces the corresponding user's list.
 - `compaction.threshold-tokens` and `landscape.max-tool-tokens` are individual
@@ -589,6 +597,38 @@ artifacts per pass. Optional inputs may refer back with `{loop_iter - 1}` (or
 another positive integer); outputs and skip conditions cannot target earlier
 passes. See the reference for nested-loop binding and validation warnings.
 
+### Stage tool hooks
+
+The pipeline header and `config` fences on `agent`, `sequence`, `parallel`, and
+`use` blocks accept ordered pre-tool hooks:
+
+```text
+hooks.pre-tool-use.Bash[]: $GREMLINS_BIN/guard-bash
+hooks.pre-tool-use[]: $GREMLINS_BIN/log-tool
+```
+
+The first form selects an exact tool name; the second selects every tool.
+Unknown tools, `Done`, blank commands, other events, and hooks on other blocks
+(including recipe headers) are errors. A scope declaring hooks must contain an
+agent. Hooks run header first, then enclosing scopes from outermost to innermost,
+then the agent's own hooks. Within a block, line order is preserved across both
+forms. Inner scopes add hooks; they cannot remove or replace outer hooks.
+
+Commands are passed as written, without binding or loop substitution, and do not
+count as input/output uses. Recipe `{{options.x}}` substitution still applies.
+Hooks run with the existing JSON stdin interface described [below](#settingsyaml-tool-hooks),
+with `GREMLINS_PROJECT_ROOT` set to the run's project root. `Task` workers run the
+same stage hooks. Exit 0 allows the call; exit 2 blocks it and sends stderr (or a
+default reason) to the model. Any other exit, signal, timeout, or launch failure
+stops the agent and fails the stage without retry, including failures inside
+nested workers; other calls in the turn are cancelled. The error identifies the
+event, command, and failure.
+
+Expanded JSON stores hooks on agents only; saved definitions retain them for
+resumes and parallel children. `gremlins validate` shows each agent's hooks in run
+order. A run uses only its definition's hooks, never hooks from `settings.yaml`,
+even when launched from chat.
+
 ### Bootstrap and land
 
 Root-only `# @bootstrap` and `# @land` blocks are optional, unnamed and unique.
@@ -613,7 +653,7 @@ git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD > {base_sha}
 ```
 
 ```env
-export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+export PATH="${GREMLINS_BIN}:${PATH}"
 ```
 ````
 
@@ -946,7 +986,10 @@ When a gremlin bails and halts, you have three recovery options:
 **`gremlins resume <id>`** — Re-spawn the bailed gremlin from the stage where it
 bailed. Use this when the cause has been fixed externally (e.g., a code review
 fix has been merged, or a merge conflict has been resolved). The gremlin will
-restart from the bailed stage with the current worktree state. After an explicit
+restart from the bailed stage with the current worktree state, but its captured
+scripts are restored from the run's saved `bin/` blobs. To fix a script, edit
+its file under `bin/` in the run's state directory, then resume; the project's
+scripts are unaffected. After an explicit
 `resume --model` replacement, resume without `--model` reuses that frozen model
 selection, not current settings or changed profile definitions. Runs without an
 explicit replacement retain existing launch-time resolution behavior.
@@ -1063,6 +1106,74 @@ backoff:
 |---|---|---|
 | `turn-retry` | `[2.0, 5.0, 10.0, 60.0, 120.0]` | Per-attempt backoff, in seconds, for retryable stream errors (429 / 5xx / no-HTTP-status) retried against the same turn. |
 | `timeout-retry` | `[5.0, 15.0, 30.0]` | Per-attempt backoff, in seconds, for stream idle-timeout retries. |
+
+### settings.yaml tool hooks
+
+Configure tool and stop hooks in `~/.config/gremlins/settings.yaml` or
+[project settings](#project-settings):
+
+```yaml
+hooks:
+  pre-tool-use:
+    - tool: Bash
+      command: $GREMLINS_PROJECT_ROOT/.gremlins/bin/guard-bash
+  post-tool-use:
+    - command: ./notify
+  stop:
+    - command: make check
+```
+
+Each entry requires a nonblank string `command`. Stop entries accept only
+`command`; any other field, including `tool`, is a settings error. For the two
+tool lists, the optional `tool` selects one exact, case-sensitive registered tool
+name (for example, `Bash` or `Read`),
+not a glob or regular expression. Omit `tool` to match all eligible tools.
+`Done` is not eligible and cannot be selected. Unknown fields, unknown tool
+names, and blank commands are settings errors.
+
+The event lists default to empty. User entries precede project entries in each
+list; neither an omitted list nor an empty project list clears user hooks.
+`/config` shows nonempty effective lists in execution order, including each
+command and any tool selector. Project hooks are executable repository configuration;
+review them before running agents in an unfamiliar project.
+
+Settings tool hooks apply to chat and its `Task` workers. Settings stop hooks
+apply only to the chat agent itself, never to workers. Pipeline runs use only
+their definition's pre-tool hooks, never settings hooks, even when launched from
+chat. Settings edits take effect on the next prompt.
+Commands run with `sh -c` in the agent's working directory, with its Bash
+environment plus `GREMLINS_PROJECT_ROOT` set to the chat's project root.
+Each command has a 300-second limit and receives one JSON object on stdin:
+
+- `hook_event_name`: `pre-tool-use`, `post-tool-use`, or `stop`.
+- `cwd`, `run_id`, `stage`: agent working directory, run ID, and stage path.
+- Tool hooks only: `tool_name`, `tool_input` are the tool name and repaired
+  arguments as an object.
+- Post-tool-use only: `tool_output` is the tool's result, before any hook
+  feedback; `status` is `succeeded`, `failed`, `timed_out`, or `running` (a
+  command that moved to the background; the hook doesn't run again when it ends).
+
+Stop hooks receive only `hook_event_name`, `cwd`, `run_id`, and `stage`, never
+the model's answer. They run after existing completion checks accept `Done`, or
+when the agent is about to finish a text-only turn after its nudges run out.
+They do not run for interrupted, cancelled, or failed turns, or for model calls
+outside the agent's turn, such as compaction. Cancelling while a stop hook runs
+kills its process group and ends the turn immediately.
+
+Exit 0 allows the call or turn to finish. Exit 2 stops the remaining hooks:
+before a tool call it rejects execution; after a tool call it appends feedback
+without changing status. For a stop hook, it sends the agent back to work with
+the reason, using the same rejection path as a failed completion check for
+`Done`, or as the next prompt for a text-only turn. Each stop rejection spends
+one unit of the shared reminder budget also used by completion checks and
+required-output reminders. When that budget is exhausted, a blocking stop hook
+logs a warning containing the reason and the turn ends normally.
+The reason is stderr, or an event-and-command message when stderr is empty.
+Other exits, signals, timeouts, and launch failures mean a broken hook:
+in chat, a warning is emitted on the agent's route and execution continues.
+Definition hooks instead fail the stage without retry. Tool hooks do
+not run for `Done` or calls rejected by preflight; post hooks also do not run
+for calls rejected by a pre hook.
 
 ### settings.yaml skill overrides
 
@@ -1291,6 +1402,7 @@ These are set by the launcher or executor and should not be set manually:
 | `GREMLINS_GREMLIN_ID` | Launcher | The current gremlin's unique ID. Stages and state bookkeeping no-op without it. |
 | `GREMLIN_WORKDIR` | Executor | The gremlin's workspace directory. Always created by the harness before any stage runs. Referenced in the agent stage's system prompt preamble. |
 | `GREMLINS_BOOTSTRAP_CWD` | Launcher | The original cwd captured at launch time. |
+| `GREMLINS_BIN` | Executor / land | Temporary directory containing the run's captured scripts. Available to bootstrap, stages, and land commands; do not persist this path. Use `export PATH="${GREMLINS_BIN}:${PATH}"` to invoke scripts by name. |
 
 ## What can a gremlin do to my machine?
 

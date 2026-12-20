@@ -95,6 +95,67 @@ fn nested_recipes_expand_inline_with_sibling_names_models_limits_and_prompts() {
 }
 
 #[test]
+fn hooks_flatten_in_scope_order_through_recipes_and_roundtrip() {
+    use crate::definition::r#static::StaticDefinition;
+
+    let project = Project::new();
+    project.write(
+        "stages/work.gremlin.md",
+        "---\noptions.label: string\n---\n# @sequence recipe\n```config\nhooks.pre-tool-use[]: echo sequence-{{options.label}}\n```\n## @agent worker\n```config\nhooks.pre-tool-use.Bash[]: echo agent-{{options.label}}\n```\nWork.\n",
+    );
+    let path = project.write(
+        "local.gremlin.md",
+        "---\ndescription: Hook scopes\nmodel: openai/true\nhooks.pre-tool-use[]: echo header\n---\n# @parallel together\n```config\nhooks.pre-tool-use.Bash[]: echo parallel\n```\n## @use work\n```config\noptions.label: chosen\nhooks.pre-tool-use[]: echo use\n```\n## @agent sibling\nSibling.\n# @agent outside\nOutside.\n",
+    );
+    let definition =
+        StaticDefinition::from_source_file(&path, None, &crate::config::Config::default()).unwrap();
+    let expanded = definition.to_expanded_json();
+    let parallel = &expanded["stages"][0];
+    let sequence = &parallel["body"][0];
+    assert!(parallel.get("hooks").is_none());
+    assert_eq!(sequence["type"], "sequence");
+    assert!(sequence.get("hooks").is_none());
+    let inherited = json!([
+        {"command": "echo header"},
+        {"tool": "Bash", "command": "echo parallel"}
+    ]);
+    assert_eq!(parallel["body"][1]["hooks"]["pre-tool-use"], inherited);
+    assert_eq!(
+        sequence["body"][0]["hooks"]["pre-tool-use"],
+        json!([
+            {"command": "echo header"},
+            {"tool": "Bash", "command": "echo parallel"},
+            {"command": "echo use"},
+            {"command": "echo sequence-chosen"},
+            {"tool": "Bash", "command": "echo agent-chosen"}
+        ])
+    );
+    assert_eq!(
+        expanded["stages"][1]["hooks"]["pre-tool-use"],
+        json!([{"command": "echo header"}])
+    );
+    let restored =
+        StaticDefinition::from_expanded_bytes(&serde_json::to_vec(&expanded).unwrap(), None, None)
+            .unwrap();
+    assert_eq!(restored.to_expanded_json(), expanded);
+}
+
+#[test]
+fn markdown_hook_errors_report_source_lines() {
+    for (body, line, message) in [
+        ("# @agent work\n```config\nhooks.pre-tool-use.NotATool[]: true\n```\nWork.\n", 7, "NotATool"),
+        ("# @exec work\n```config\nhooks.pre-tool-use.Bash[]: true\n```\n```run\ntrue\n```\n", 7, "hooks.pre-tool-use.Bash[]"),
+        ("# @sequence work\n```config\nhooks.pre-tool-use[]: true\n```\n## @exec only\n```run\ntrue\n```\n", 7, "agent"),
+    ] {
+        let project = Project::new();
+        let path = project.pipeline(body);
+        let error = super::parse(&path, &project.overlay).unwrap_err().to_string();
+        assert!(error.contains(&format!("local.gremlin.md:{line}:")), "{error}");
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
 fn loop_references_keep_caller_binding_across_recipes() {
     let project = Project::new();
     project.write("stages/forward.gremlin.md", "---\noptions.previous: string\noptions.count: integer = 3\n---\n# @use worker\n```config\noptions.previous: {{options.previous}}\noptions.again: {{options.previous}}\noptions.count: {{options.count}}\n```\n");

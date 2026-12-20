@@ -65,7 +65,7 @@ fi
 # Keep `make install` in this worktree's gitignored target/ so it won't
 # overwrite binaries in /usr/local or interfere with concurrent runs.
 export PREFIX="${GREMLIN_WORKDIR}/target/install"
-export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+export PATH="${GREMLINS_BIN}:${PATH}"
 
 ```
 

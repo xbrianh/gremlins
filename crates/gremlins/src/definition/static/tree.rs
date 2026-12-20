@@ -30,6 +30,24 @@ fn write_stage(tree: &mut String, stage: &StageSpec, depth: usize) {
         }
     }
     tree.push_str(")\n");
+    if let StageSpec::Agent { stage, .. } = stage {
+        if let Some(crate::config::StageHooks::Definition(hooks)) = &stage.tool_hooks {
+            for hook in &hooks.pre_tool_use {
+                let selector = hook
+                    .tool
+                    .as_deref()
+                    .map(|tool| format!(" {tool}"))
+                    .unwrap_or_default();
+                writeln!(
+                    tree,
+                    "{}pre-tool-use{selector}: {}",
+                    "  ".repeat(depth + 1),
+                    hook.command
+                )
+                .expect("writing to a string cannot fail");
+            }
+        }
+    }
     for child in stage.body() {
         write_stage(tree, child, depth + 1);
     }
@@ -45,7 +63,8 @@ mod tests {
             br#"{
                 "name": "demo", "default_model": "openai/true",
                 "stages": [
-                    {"type":"agent", "name":"plan", "prompt":["Plan."]},
+                    {"type":"agent", "name":"plan", "prompt":["Plan."],
+                     "hooks":{"pre-tool-use":[{"tool":"Bash", "command":"true"}, {"command":"echo check"}]}},
                     {"type":"sequence", "name":"implement", "max-iterations":11,
                      "body":[{"type":"agent", "name":"attempt", "prompt":["Implement."]}]},
                     {"type":"parallel", "name":"reviews", "body":[
@@ -63,6 +82,8 @@ mod tests {
             definition.stage_tree(),
             concat!(
                 "plan (agent)\n",
+                "  pre-tool-use Bash: true\n",
+                "  pre-tool-use: echo check\n",
                 "implement (sequence, up to 11 iterations)\n",
                 "  attempt (agent)\n",
                 "reviews (parallel)\n",

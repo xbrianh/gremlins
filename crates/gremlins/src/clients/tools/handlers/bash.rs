@@ -4,7 +4,7 @@ use crate::clients::tools::command_output::{cap_plain, stored_result};
 use crate::clients::tools::command_streams::CommandStreams;
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::running_command::{Completion, RunningCommand};
-use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::sandbox::bash_check;
 use crate::clients::tools::util::{parse_args, req_str};
 use crate::events::ToolStatus;
@@ -49,8 +49,8 @@ impl ToolHandler for BashTool {
         ctx: &AgentLoopRuntime,
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
-    ) -> ToolOutcome {
-        bash_invoke(ctx, args_json, id).await
+    ) -> ToolResult {
+        Ok(bash_invoke(ctx, args_json, id).await)
     }
 }
 pub(crate) async fn bash_invoke(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> ToolOutcome {

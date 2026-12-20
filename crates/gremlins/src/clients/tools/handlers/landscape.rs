@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::ToolHandler;
-use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{enforce, io_enforce, resolve};
 use crate::landscape::{format_landscape_block_tool, format_outline_items, LandscapeExplorer};
@@ -50,7 +50,7 @@ impl ToolHandler for LandscapeTool {
         ctx: &AgentLoopRuntime,
         _conv: &dyn Conversation,
         args_json: &str,
-    ) -> ToolOutcome {
+    ) -> ToolResult {
         // This registry handler only runs when no LandscapeContext served the
         // call. Provide the same directory/file outline behavior as the context
         // so Landscape keeps working even for a stage without that context.
@@ -62,7 +62,7 @@ impl ToolHandler for LandscapeTool {
             landscape_sync(cwd.as_deref(), roots.as_deref(), &args_json, token_budget)
         })
         .await;
-        ToolOutcome::from(out)
+        Ok(ToolOutcome::from(out))
     }
 }
 

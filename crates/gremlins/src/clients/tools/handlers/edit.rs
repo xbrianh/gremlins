@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use async_trait::async_trait;
 
 use crate::clients::tools::registry::{str_detail, ToolHandler};
-use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{canonicalize_or_ancestor, enforce, io_enforce, resolve};
 
@@ -64,8 +64,8 @@ impl ToolHandler for EditTool {
         ctx: &AgentLoopRuntime,
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
-    ) -> ToolOutcome {
-        ToolOutcome::from(edit_invoke(ctx, args_json).await)
+    ) -> ToolResult {
+        Ok(ToolOutcome::from(edit_invoke(ctx, args_json).await))
     }
 }
 

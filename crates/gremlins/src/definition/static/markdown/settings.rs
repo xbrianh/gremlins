@@ -141,11 +141,22 @@ pub(super) fn parse_selected_with_context<'a>(
         if key.is_empty() || key.chars().any(char::is_whitespace) {
             return Err(error(line, format!("invalid setting key '{key}'")));
         }
-        let ty = allowed
-            .iter()
-            .find(|(pattern, _)| matches_key(pattern, key))
-            .map(|(_, ty)| *ty)
-            .ok_or_else(|| error(line, unknown_key(key, kind, allowed)))?;
+        let hook = key.starts_with("hooks.")
+            && matches!(kind, "header" | "agent" | "sequence" | "parallel" | "use");
+        let hook_key = key == "hooks.pre-tool-use[]"
+            || key
+                .strip_prefix("hooks.pre-tool-use.")
+                .and_then(|s| s.strip_suffix("[]"))
+                .is_some_and(|s| !s.is_empty() && !s.contains('.'));
+        let ty = if hook && hook_key {
+            Type::String
+        } else {
+            allowed
+                .iter()
+                .find(|(pattern, _)| matches_key(pattern, key))
+                .map(|(_, ty)| *ty)
+                .ok_or_else(|| error(line, unknown_key(key, kind, allowed)))?
+        };
         let base = key.trim_end_matches("[]");
         if let Some((previous, list)) = seen.get(base) {
             if !key.ends_with("[]") || !list {
@@ -168,6 +179,23 @@ pub(super) fn parse_selected_with_context<'a>(
             parse_value(raw, ty)
         }
         .map_err(|msg| error(line, format!("setting '{key}': {msg}")))?;
+        if hook {
+            let tool = key
+                .strip_prefix("hooks.pre-tool-use.")
+                .and_then(|s| s.strip_suffix("[]"));
+            let values = value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(&value));
+            for command in values {
+                let mut entry = serde_json::json!({"command": command});
+                if let Some(tool) = tool {
+                    entry["tool"] = Value::String(tool.into());
+                }
+                serde_json::from_value::<crate::config::Hook>(entry)
+                    .map_err(|e| error(line, e.to_string()))?;
+            }
+        }
         settings.push(Setting {
             key: key.to_owned(),
             value,
@@ -218,6 +246,11 @@ fn schema(kind: &str) -> Option<&'static [(&'static str, Type)]> {
 }
 
 pub(super) fn is_config_key(kind: &str, key: &str) -> bool {
+    if key.starts_with("hooks.")
+        && matches!(kind, "header" | "agent" | "sequence" | "parallel" | "use")
+    {
+        return true;
+    }
     schema(kind).is_some_and(|allowed| {
         allowed.iter().any(|(pattern, _)| {
             matches_key(pattern, key)

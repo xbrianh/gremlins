@@ -2,7 +2,6 @@ use super::{command_streams::CommandStreams, runtime::AgentLoopRuntime};
 use crate::core::paths::project_root;
 use crate::executor::state::contracts::StreamWriter;
 use std::{
-    collections::HashMap,
     future::{poll_fn, Future},
     io::Read,
     os::fd::{AsRawFd, OwnedFd},
@@ -164,19 +163,13 @@ fn output_pipe() -> std::io::Result<(AsyncFd<std::fs::File>, OwnedFd)> {
     Ok((AsyncFd::new(std::fs::File::from(reader))?, writer))
 }
 
-/// Apply `ctx.base_env` / `ctx.extra_env` to `cmd`, clearing the inherited
-/// environment when either is configured.
+/// Apply a configured base environment, then overlay extra variables.
 pub(in crate::clients::tools) fn apply_env_to_command(cmd: &mut Command, ctx: &AgentLoopRuntime) {
     if let Some(base) = &ctx.base_env {
-        let mut env = base.clone();
-        if let Some(extra) = &ctx.extra_env {
-            env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        cmd.env_clear().envs(env);
-    } else if let Some(extra) = &ctx.extra_env {
-        let mut env: HashMap<String, String> = std::env::vars().collect();
-        env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
-        cmd.env_clear().envs(env);
+        cmd.env_clear().envs(base);
+    }
+    if let Some(extra) = &ctx.extra_env {
+        cmd.envs(extra);
     }
 }
 fn spawn_command(

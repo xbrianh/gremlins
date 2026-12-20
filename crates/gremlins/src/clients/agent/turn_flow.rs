@@ -143,6 +143,31 @@ fn assessment_transcript(
         .collect()
 }
 
+async fn stop_reminder(
+    state: &mut LoopState,
+    context: &RunResolution<'_>,
+) -> Result<Option<String>, ClientError> {
+    if context.nested {
+        return Ok(None);
+    }
+    let reason = tokio::select! {
+        biased;
+        _ = context.cancel.cancelled() => return Err(cancelled_error()),
+        reason = tools::run_stop_hooks(context.tool_ctx) => reason?,
+    };
+    let Some(reason) = reason else {
+        return Ok(None);
+    };
+    if state.reminder_budget == 0 {
+        state.hook_warn(&format!(
+            "Stop hook blocked completion; reminder budget is exhausted; turn was accepted: {reason}"
+        ));
+        return Ok(None);
+    }
+    state.reminder_budget -= 1;
+    Ok(Some(reason))
+}
+
 /// Inspect the assistant's tool calls for a Done signal and act on it.
 pub(super) async fn handle_done_decision(
     state: &mut LoopState,
@@ -216,35 +241,56 @@ pub(super) async fn handle_done_decision(
                 );
                 state.hook_log(&format!("{prefix}tool: {call}"));
             }
-            if let (false, Some(done)) = (nested, done) {
+            let reminder = if let (false, Some(done)) = (nested, done) {
                 let transcript = assessment_transcript(state, turn, saved_answer.as_deref());
-                match assess(done, tool_ctx.cwd.as_deref(), &done_summary, &transcript, cancel).await? {
-                    Assessment::Accept => {}
+                match assess(
+                    done,
+                    tool_ctx.cwd.as_deref(),
+                    &done_summary,
+                    &transcript,
+                    cancel,
+                )
+                .await?
+                {
+                    Assessment::Accept => None,
                     Assessment::Retry(reminder) if state.reminder_budget > 0 => {
                         state.reminder_budget -= 1;
-                        let rejected_ledger = format!(
-                            "[turn {}]: Done {} (rejected)\n\n{}",
-                            state.turn_num, done_summary, reminder
-                        );
-                        state.conv.done_rejected(
-                            text,
-                            reasoning_items,
-                            std::slice::from_ref(done_tc),
-                            vec![],
-                            done_user_message(
-                                &rejected_ledger,
-                                done_tc.id.clone(),
-                                done_tc.function.name.clone(),
-                                &reminder,
-                            ),
-                        );
-                        return Ok(DoneDecision::RetryNeeded);
+                        Some(reminder)
                     }
-                    Assessment::Retry(diagnostic) => state.hook_warn(&format!(
-                        "Done check was not satisfied; reminder budget is exhausted; Done was accepted: {}",
-                        trunc(&diagnostic, 1000),
-                    )),
+                    Assessment::Retry(diagnostic) => {
+                        state.hook_warn(&format!(
+                            "Done check was not satisfied; reminder budget is exhausted; Done was accepted: {}",
+                            trunc(&diagnostic, 1000),
+                        ));
+                        None
+                    }
                 }
+            } else {
+                None
+            };
+            let reminder = match reminder {
+                Some(reminder) => Some(reminder),
+                None => stop_reminder(state, context).await?,
+            };
+
+            if let Some(reminder) = reminder {
+                let rejected_ledger = format!(
+                    "[turn {}]: Done {} (rejected)\n\n{}",
+                    state.turn_num, done_summary, reminder
+                );
+                state.conv.done_rejected(
+                    text,
+                    reasoning_items,
+                    std::slice::from_ref(done_tc),
+                    vec![],
+                    done_user_message(
+                        &rejected_ledger,
+                        done_tc.id.clone(),
+                        done_tc.function.name.clone(),
+                        &reminder,
+                    ),
+                );
+                return Ok(DoneDecision::RetryNeeded);
             }
 
             let result_text = if answer.trim().is_empty() && !done_summary.is_empty() {
@@ -407,6 +453,14 @@ pub(super) async fn handle_empty_turn(
             .conv
             .record_turn(text, reasoning_items, &[], input_tokens, None);
         state.conv.set_next_prompt(nudge_msg);
+        return Ok(EmptyTurnAction::ContinueLoop);
+    }
+
+    if let Some(reminder) = stop_reminder(state, context).await? {
+        state
+            .conv
+            .record_turn(text, reasoning_items, &[], input_tokens, None);
+        state.conv.set_next_prompt(&reminder);
         return Ok(EmptyTurnAction::ContinueLoop);
     }
 

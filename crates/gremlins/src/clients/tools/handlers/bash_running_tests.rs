@@ -15,6 +15,7 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
             EventContext::default(),
         ),
         cwd: Some(std::env::temp_dir()),
+        tool_hooks: None,
         command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
         background_commands,
         extra_env: None,
@@ -80,7 +81,8 @@ async fn background_survives_dropping_turn_future() {
             &serde_json::json!({"command": GATED_COMMAND, "run_in_background": true}).to_string(),
             &conv,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(result.text.starts_with("[running in background]\n"));
         assert_eq!(result.status, ToolStatus::Running);
         sender.send(result.text).unwrap();
@@ -167,7 +169,8 @@ async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once(
         invoke_with_conversation("chat-timeout", "Bash", &ctx, &args, &conv),
     )
     .await
-    .expect("chat timeout should hand off without waiting for release");
+    .expect("chat timeout should hand off without waiting for release")
+    .unwrap();
     assert!(result.text.starts_with("[still running in background]\n"));
     assert!(result.text.ends_with("]\nbefore\n"), "{}", result.text);
     assert_eq!(result.status, ToolStatus::Running);

@@ -71,13 +71,15 @@ pub(crate) fn resolve_chat_env(
     request: &Value,
     base_env: &HashMap<String, String>,
 ) -> HashMap<String, String> {
-    match request.get("env") {
+    let mut env = match request.get("env") {
         Some(Value::Object(map)) => map
             .iter()
             .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
             .collect(),
         _ => base_env.clone(),
-    }
+    };
+    env.remove("GREMLINS_BIN");
+    env
 }
 
 pub(crate) async fn handle_chat(
@@ -288,6 +290,8 @@ pub(crate) async fn handle_chat(
         chat_model: chat_model.clone(),
         task_models,
         limits: cfg.limits().clone(),
+        tool_hooks: (!cfg.hooks().is_empty())
+            .then(|| crate::config::StageHooks::Settings(cfg.hooks().clone())),
         system_prompt,
         project_root,
         env,
@@ -570,6 +574,7 @@ pub(crate) fn create_chat_gremlin(
         project_root,
         state,
         env: env.clone(),
+        scripts: None,
         loop_iter: "1".to_string(),
         stage_inputs: HashMap::new(),
         runtime_config,
