@@ -29,7 +29,7 @@
 use crate::config::RunLimits;
 use crate::events::CorrId;
 use async_trait::async_trait;
-use rig_core::completion::message::{Origin, Reasoning, ToolCall, UserContent};
+use rig_core::completion::message::{Origin, Reasoning, ToolCall};
 use rig_core::completion::Message;
 use std::sync::Arc;
 
@@ -552,14 +552,7 @@ impl Conversation for StandardConversation {
                         self.compacted_prefix = true;
                         self.awaiting_compaction_tokens = true;
                         absorbed_tool_results = tool_results;
-                        let pending_supplies_task = match remaining.for_request() {
-                            Message::User { content } => content.iter().any(|block| {
-                                matches!(block, UserContent::Text(text)
-                                    if text.text == self.task_prompt)
-                            }),
-                            _ => false,
-                        };
-                        if !pending_supplies_task {
+                        if !remaining.contains_text(&self.task_prompt) {
                             self.history.push(Message::user(&self.task_prompt));
                         }
                         self.next_prompt = remaining;

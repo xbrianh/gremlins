@@ -23,6 +23,16 @@ impl PendingPrompt {
         self.0.clone().unwrap_or_else(Self::continuation)
     }
 
+    /// Whether the request prompt already supplies this exact text block.
+    pub(crate) fn contains_text(&self, text: &str) -> bool {
+        match self.for_request() {
+            Message::User { content } => content
+                .iter()
+                .any(|block| matches!(block, UserContent::Text(block) if block.text == text)),
+            _ => false,
+        }
+    }
+
     /// Separate unseen results without changing the pending prompt.
     pub(crate) fn split_tool_results(&self) -> (Option<Message>, Self) {
         let Some(Message::User { content }) = &self.0 else {

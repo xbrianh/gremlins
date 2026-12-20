@@ -422,27 +422,21 @@ async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_d
         requests: Mutex::new(Vec::new()),
     });
     fixture.backend(spec, backend.clone());
-    fixture.gremlin.definition = Box::new(ChatDefinition::new(
+    let mut chat = ChatDefinition::new(
         "chat".into(),
         "chat.yaml".into(),
         model.clone(),
         "Answer the operator.".into(),
-    ));
+    );
     for (prompt, threshold) in [(CHAT_A, None), (CHAT_B, Some(10))] {
         fixture
             .gremlin
             .runtime_config
             .limits
             .compaction_threshold_tokens = threshold;
-        let chat = fixture
-            .gremlin
-            .definition
-            .as_any_mut()
-            .unwrap()
-            .downcast_mut::<ChatDefinition>()
-            .unwrap();
         chat.set_pending(prompt, &model, "Answer the operator.", None);
-        let node = fixture.gremlin.definition.next_stage().await.unwrap();
+        let node = chat.next_stage().await.unwrap();
+        fixture.gremlin.definition = Box::new(chat.clone());
         let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
         fixture.execute(&node, &invocation).await.unwrap();
     }
