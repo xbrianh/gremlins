@@ -168,6 +168,29 @@ pub(crate) async fn collect_checkout_keys(
     loop_iter: &str,
     framework_subs: &HashMap<String, String>,
 ) -> Result<Vec<String>, ResolveError> {
+    let (mut outputs, inputs) = resolve_checkout_keys(
+        store,
+        interpolation_map,
+        outputs_map,
+        options,
+        loop_iter,
+        framework_subs,
+    )
+    .await?;
+    outputs.extend(inputs);
+    Ok(outputs)
+}
+
+/// Keep output destinations separate from filepath inputs so callers can choose
+/// which absent paths belong in their checkout.
+pub(crate) async fn resolve_checkout_keys(
+    store: &(impl ArtifactRead + ?Sized),
+    interpolation_map: &HashMap<String, String>,
+    outputs_map: &HashMap<String, String>,
+    options: &HashMap<String, serde_json::Value>,
+    loop_iter: &str,
+    framework_subs: &HashMap<String, String>,
+) -> Result<(Vec<String>, Vec<String>), ResolveError> {
     let str_opts = vars::string_options(options);
     let (content_map, filepath_map) = split_interpolation_map(interpolation_map);
     let content_interpolated = resolve_interpolation_map(store, &content_map, loop_iter).await?;
@@ -175,18 +198,16 @@ pub(crate) async fn collect_checkout_keys(
     let mut uri_subs = content_interpolated;
     uri_subs.extend(framework_subs.clone());
 
-    let mut keys: Vec<String> = Vec::new();
-    for raw in outputs_map.values().chain(filepath_map.values()) {
+    let resolve_key = |raw: &String| {
         let resolved = vars::substitute_vars(raw, &str_opts, &uri_subs, framework_subs);
         let resolved = resolved.split('?').next().unwrap_or("");
-        let Some(resolved) = replace_loop_references(resolved, loop_iter) else {
-            continue;
-        };
-        if resolved.starts_with("artifact://") {
-            keys.push(resolved);
-        }
-    }
-    Ok(keys)
+        let resolved = replace_loop_references(resolved, loop_iter)?;
+        resolved.starts_with("artifact://").then_some(resolved)
+    };
+    Ok((
+        outputs_map.values().filter_map(resolve_key).collect(),
+        filepath_map.values().filter_map(resolve_key).collect(),
+    ))
 }
 
 #[cfg(test)]

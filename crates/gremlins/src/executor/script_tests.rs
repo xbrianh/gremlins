@@ -2,7 +2,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use crate::executor::{
-    gremlin::{Gremlin, GremlinConfig},
+    gremlin::{Gremlin, GremlinConfig, LandPreparation},
     supervisor::{handle_resume, run_registry::RunRegistry},
 };
 use crate::{config, definition::StaticDefinition, test_support::GitSandbox};
@@ -177,6 +177,16 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
     assert_output(&output, "parent-saved");
     drop(child);
     drop(parent);
+    let land = LandPreparation::open(&child_id).unwrap();
+    let saved_scripts = land.materialize_scripts().unwrap();
+    let scripts_path = saved_scripts.path().to_path_buf();
+    let result = std::process::Command::new(scripts_path.join("report"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, b"parent-saved\n");
+    drop(saved_scripts);
+    assert!(!scripts_path.exists());
     fs::remove_file(&output).unwrap();
     fs::write(fixture.repo_path().join("release"), "").unwrap();
     resume(&registry, &child_id, None).await;

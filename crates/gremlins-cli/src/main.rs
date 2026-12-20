@@ -16,8 +16,8 @@ use gremlins::core::discovery;
 use gremlins::core::proc::run_shell_async;
 use gremlins::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use gremlins::executor::gremlin::{
-    list_runs, system_env, validate_gremlin_id, DefinitionReadError, Gremlin, GremlinStatus,
-    GremlinView,
+    list_runs, system_env, validate_gremlin_id, DefinitionReadError, GremlinStatus, GremlinView,
+    LandPreparation,
 };
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
 use gremlins::executor::supervisor;
@@ -1453,10 +1453,14 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn read_land_definition(
-    gremlin: &Gremlin,
+    preparation: &LandPreparation,
     default_model: Option<&str>,
 ) -> Result<StaticDefinition, String> {
-    read_land_definition_bytes(gremlin.definition_bytes(), &gremlin.id, default_model)
+    read_land_definition_bytes(
+        preparation.definition_bytes(),
+        &preparation.status_view().id,
+        default_model,
+    )
 }
 
 fn read_land_definition_bytes(
@@ -1487,11 +1491,11 @@ async fn land(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let gremlin = Gremlin::from(id)
+    let preparation = LandPreparation::open(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let view = gremlin.status_view();
+    let view = preparation.status_view();
 
-    let definition = read_land_definition(&gremlin, settings.default_model())?;
+    let definition = read_land_definition(&preparation, settings.default_model())?;
 
     let exec = match definition.land() {
         Some(ExecutorStage::Exec { stage, .. }) => stage,
@@ -1520,25 +1524,25 @@ async fn land(id: &str) -> Result<(), String> {
     let project_root = &view.project_root;
     let worktree = (!view.workdir.as_os_str().is_empty()).then_some(view.workdir.as_path());
 
-    let prepared = gremlin
-        .prepare_land_exec(&exec)
+    let prepared = preparation
+        .prepare(&exec)
         .await
         .map_err(|e| format!("gremlin {id}: {e}"))?;
 
-    if prepared.cmds.is_empty() {
-        return Err(format!("gremlin {id}: land block has no commands"));
+    if prepared.commands().is_empty() {
+        return Ok(());
     }
 
-    let joined = prepared.cmds.join(" && ");
+    let joined = prepared.commands().join(" && ");
     let cwd =
         std::env::current_dir().map_err(|e| format!("failed to get current directory: {e}"))?;
 
-    let scripts = gremlin
+    let scripts = preparation
         .materialize_scripts()
         .map_err(|e| format!("gremlin {id}: land: {e}"))?;
     let mut env: HashMap<String, String> = std::env::vars().collect();
     env.extend(system_env(id, project_root, worktree, scripts.path()));
-    for (k, v) in &prepared.substitution_env {
+    for (k, v) in prepared.substitution_env() {
         env.insert(k.clone(), v.clone());
     }
 
@@ -1546,12 +1550,13 @@ async fn land(id: &str) -> Result<(), String> {
         &joined,
         Some(&cwd),
         Some(&env),
-        prepared.timeout,
+        prepared.timeout(),
         None,
         None,
     )
     .await;
     drop(scripts);
+    drop(prepared);
     let result = result.map_err(|e| format!("gremlin {id}: land: {e}"))?;
 
     {
@@ -2706,7 +2711,7 @@ mod tests {
     }
 
     use super::*;
-    use gremlins::executor::gremlin::GremlinConfig;
+    use gremlins::executor::gremlin::{Gremlin, GremlinConfig};
     use gremlins::schemas::bootstrap::{InputSource, InputSources};
     use std::fs;
 
@@ -2749,22 +2754,18 @@ mod tests {
         }
 
         fn gremlin(&self, with_land: bool) -> Gremlin {
-            let definition = StaticDefinition::from_expanded_bytes(
-                &land_definition_fixture(with_land),
-                None,
-                None,
-            )
-            .unwrap();
+            self.gremlin_with_definition(&land_definition_fixture(with_land))
+        }
+
+        fn gremlin_with_definition(&self, bytes: &[u8]) -> Gremlin {
+            let definition = StaticDefinition::from_expanded_bytes(bytes, None, None).unwrap();
             Gremlin::init(
                 "land-test",
                 &self.root.path().join("land-test.json"),
                 &definition,
                 &HashMap::new(),
                 None,
-                &GremlinConfig {
-                    ephemeral: true,
-                    ..Default::default()
-                },
+                &GremlinConfig::default(),
                 std::sync::Arc::new(gremlins::config::Config::default()),
             )
             .unwrap()
@@ -2785,12 +2786,13 @@ mod tests {
     fn land_definition_reads_initialized_gremlin_snapshot() {
         let sandbox = LandSandbox::new();
         let gremlin = sandbox.gremlin(true);
-        let bytes = gremlin.definition_bytes().unwrap();
+        let preparation = LandPreparation::open(&gremlin.id).unwrap();
+        let bytes = preparation.definition_bytes().unwrap();
         assert!(StaticDefinition::from_expanded_bytes(&bytes, None, None)
             .unwrap()
             .land()
             .is_some());
-        assert!(read_land_definition(&gremlin, None)
+        assert!(read_land_definition(&preparation, None)
             .unwrap()
             .land()
             .is_some());
@@ -2821,16 +2823,184 @@ mod tests {
     }
 
     #[test]
-    fn land_exec_prepares_through_gremlin_handle() {
+    fn land_exec_prepares_through_read_only_checkout() {
         let sandbox = LandSandbox::new();
-        let gremlin = sandbox.gremlin(true);
-        let definition = read_land_definition(&gremlin, None).unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "name": "land-test",
+            "default_model": "openai/gpt-4",
+            "stages": [{
+                "name": "produce",
+                "type": "exec",
+                "interpolation": {"outputs": {
+                    "file": "artifact://payload.bin",
+                    "text": "artifact://message.txt"
+                }},
+                "options": {"cmds": [
+                    "printf 'binary\\000payload\\n' > \"{file}\"",
+                    "printf '%s' \"committed 'text' \\$(must-not-run)\" > \"{text}\""
+                ]}
+            }],
+            "land": {
+                "interpolation": {"inputs": {
+                    "file": "artifact://payload.bin",
+                    "text": "content(\"artifact://message.txt\")"
+                }},
+                "options": {"timeout": 10.0},
+                "land_cmds": [
+                    "cat \"{file}\"",
+                    "printf '%s' \"{text}\"",
+                    "printf edited > \"{file}\""
+                ]
+            }
+        }))
+        .unwrap();
+        let mut gremlin = sandbox.gremlin_with_definition(&bytes);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(gremlin.run(None)).unwrap();
+        let payload = b"binary\0payload\n";
+        let text = "committed 'text' $(must-not-run)";
+        // Preparation must reopen persisted state, not depend on a writer handle.
+        let id = gremlin.id.to_string();
+        drop(gremlin);
+        let preparation = LandPreparation::open(&id).unwrap();
+        let definition = read_land_definition(&preparation, None).unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
             panic!("expected land exec");
         };
+        let prepared = runtime.block_on(preparation.prepare(&stage)).unwrap();
+        assert_eq!(prepared.timeout(), Some(10.0));
+        let checkout_file = prepared
+            .substitution_env()
+            .values()
+            .find(|value| Path::new(value).is_file())
+            .unwrap();
+        let checkout_file = PathBuf::from(checkout_file);
+        assert_eq!(fs::read(&checkout_file).unwrap(), payload);
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.extend(prepared.substitution_env().clone());
+        let result = runtime.block_on(run_shell_async(
+            &prepared.commands().join(" && "),
+            Some(sandbox.root.path()),
+            Some(&env),
+            prepared.timeout(),
+            None,
+            None,
+        ));
+        drop(prepared);
+        let result = result.unwrap();
+        assert_eq!(result.returncode, 0, "{:?}", result.stderr);
+        assert_eq!(
+            result.stdout,
+            [payload.as_slice(), text.as_bytes()].concat()
+        );
+        let reader = Gremlin::from(&id).unwrap();
+        assert_eq!(
+            runtime
+                .block_on(reader.content("artifact://payload.bin", None))
+                .unwrap()
+                .as_bytes(),
+            payload
+        );
+        assert_eq!(
+            runtime
+                .block_on(reader.content("artifact://message.txt", None))
+                .unwrap(),
+            text
+        );
+        assert!(!checkout_file.exists());
+    }
+
+    #[test]
+    fn land_prepares_optional_inputs_and_unregistered_outputs() {
+        let sandbox = LandSandbox::new();
+        let bytes = serde_json::to_vec(&json!({
+            "name": "land-test",
+            "default_model": "openai/gpt-4",
+            "stages": [{
+                "name": "produce",
+                "type": "exec",
+                "interpolation": {"outputs": {"report": "artifact://report"}},
+                "options": {"cmds": ["printf committed > \"{report}\""]}
+            }],
+            "land": {
+                "interpolation": {
+                    "inputs": {
+                        "report": "artifact://report",
+                        "detail": "artifact://report/detail?none"
+                    },
+                    "outputs": {"summary": "artifact://summary"}
+                },
+                "land_cmds": [
+                    "cat \"{report}\"",
+                    "printf '%s' \"{detail}\"",
+                    "printf temporary > \"{summary}\""
+                ]
+            }
+        }))
+        .unwrap();
+        let mut gremlin = sandbox.gremlin_with_definition(&bytes);
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let prepared = runtime.block_on(gremlin.prepare_land_exec(&stage)).unwrap();
-        assert_eq!(prepared.cmds, ["echo committed"]);
+        runtime.block_on(gremlin.run(None)).unwrap();
+        let id = gremlin.id.to_string();
+        drop(gremlin);
+        let preparation = LandPreparation::open(&id).unwrap();
+        let definition = read_land_definition(&preparation, None).unwrap();
+        let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
+            panic!("expected land exec");
+        };
+        let prepared = runtime.block_on(preparation.prepare(&stage)).unwrap();
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.extend(prepared.substitution_env().clone());
+        let result = runtime
+            .block_on(run_shell_async(
+                &prepared.commands().join(" && "),
+                Some(sandbox.root.path()),
+                Some(&env),
+                prepared.timeout(),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(result.returncode, 0, "{:?}", result.stderr);
+        assert_eq!(result.stdout, b"committednone");
+        let summary = prepared
+            .substitution_env()
+            .values()
+            .map(PathBuf::from)
+            .find(|path| fs::read(path).is_ok_and(|bytes| bytes == b"temporary"))
+            .expect("land output must have a writable temporary path");
+        drop(prepared);
+        assert!(!summary.exists());
+        let reader = Gremlin::from(&id).unwrap();
+        assert_eq!(
+            runtime
+                .block_on(reader.content("artifact://report", None))
+                .unwrap(),
+            "committed"
+        );
+        assert!(runtime
+            .block_on(reader.content("artifact://summary", None))
+            .is_err());
+    }
+
+    #[test]
+    fn land_cleanup_only_block_is_a_successful_noop() {
+        let sandbox = LandSandbox::new();
+        let marker = sandbox.root.path().join("cleanup-ran");
+        let bytes = serde_json::to_vec(&json!({
+            "name": "land-test",
+            "default_model": "openai/gpt-4",
+            "stages": [],
+            "land": {"clean_cmds": [format!("touch '{}'", marker.display())]}
+        }))
+        .unwrap();
+        let mut gremlin = sandbox.gremlin_with_definition(&bytes);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(gremlin.run(None)).unwrap();
+        let id = gremlin.id.to_string();
+        drop(gremlin);
+        runtime.block_on(land(&id)).unwrap();
+        assert!(!marker.exists());
     }
 
     #[test]

@@ -29,6 +29,7 @@
 
 mod definition_read;
 mod fork;
+mod land;
 mod launch;
 mod runtime;
 mod scratchpad;
@@ -43,6 +44,7 @@ pub use super::accounting::UsageLedger;
 pub use crate::usage::RunUsage;
 pub(crate) use definition_read::definition_bytes_from_store;
 pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
+pub use land::{LandPreparation, LandPrepared};
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 pub use view::GremlinView;
 
@@ -504,22 +506,6 @@ impl Gremlin {
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
         self.state.content(uri_str, json_path).await
-    }
-
-    /// Resolve a land exec block against this run's artifacts without initializing
-    /// its runtime or exposing its backing state store.
-    pub async fn prepare_land_exec(
-        &self,
-        exec: &crate::definition::Exec,
-    ) -> Result<super::exec_runner::ExecPrepared, super::exec_runner::ExecError> {
-        super::exec_runner::prepare_exec(
-            exec,
-            self.state.store_ref(),
-            self.state.store_ref(),
-            "",
-            &HashMap::new(),
-        )
-        .await
     }
 
     /// True once the finished marker exists. By the finished-marker guarantee,

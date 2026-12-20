@@ -385,7 +385,7 @@ description lives in the CLI dispatch table.
 | `bundle <name>` | Print the expanded definition as JSON |
 | `resume` | Re-spawn an existing gremlin from its recorded stage |
 | `stop` | Send SIGTERM to a running gremlin and wait for it to exit |
-| `land` | Land a finished gremlin onto the current branch, then clean up |
+| `land` | Execute a committed land block from the caller's directory |
 | `rm` | Ask the daemon to remove a gremlin's workspace and scratchpad; `--purge` also deletes state |
 | `close` | Mark a gremlin as closed (hidden from default view) |
 | `log RUN [--corr PREFIX]` | Read recorded log history with optional correlation filtering; does not change capture verbosity |
@@ -830,10 +830,14 @@ receive no argument or output-token substitution.
 
 Land accepts `inputs.*`, `outputs.*`, `model` and `timeout` in config, `run`
 fences for landing commands, and `clean` fences for cleanup. `gremlins land`
-executes these hooks; when no land commands are supplied it performs the default
-cherry-pick. Cleanup runs after a successful land, and also when the gremlin is
-removed. Neither block accepts prose. See the reference for launch bindings and
-the environment variables available to commands.
+executes the committed land commands from the caller's directory without opening
+a writable run or initializing its runtime. A land block with no commands
+succeeds as a no-op without running cleanup commands. Filepath substitutions
+refer to temporary artifact copies, not writable persisted artifacts; changes
+and outputs are never copied back. Copies and saved
+scripts remain available through shell completion and are then removed. Cleanup
+hooks run when the gremlin is removed. Neither block accepts prose. See the
+reference for launch bindings and the environment variables available to commands.
 
 ### Parallel groups
 

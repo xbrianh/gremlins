@@ -154,7 +154,11 @@ impl<S> GremlinView<S> {
     }
 }
 
-fn persisted_status(id: &str, state: &StateData, tree: &Map<String, Value>) -> GremlinStatus {
+pub(super) fn persisted_status(
+    id: &str,
+    state: &StateData,
+    tree: &Map<String, Value>,
+) -> GremlinStatus {
     let mut status = GremlinStatus::from_tree(id, tree, state.state_dir());
     status.project_root = project_root_from_tree(tree);
     status.bail_info = state.stage_error();

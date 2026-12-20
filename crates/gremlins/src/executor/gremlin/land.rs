@@ -1,0 +1,104 @@
+//! Isolated land preparation for one validated, persisted attempt.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::{definition_bytes_from_store, scripts, view, DefinitionReadError, GremlinStatus};
+use crate::artifacts::resolve::resolve_checkout_keys;
+use crate::definition::Exec;
+use crate::executor::exec_runner::{exec_prepare_err, prepare_exec};
+use crate::executor::state::contracts::Checkout;
+use crate::executor::state::StateData;
+use crate::executor::RunError;
+
+/// A selected land attempt, without runtime initialization or recovery.
+/// Its private backing is used for all committed reads and script selection.
+pub struct LandPreparation {
+    state: StateData,
+    status: GremlinStatus,
+}
+
+impl LandPreparation {
+    pub fn open(id: &str) -> Result<Self, RunError> {
+        let (id, state, tree) = view::open_run_state(id)?;
+        let status = view::persisted_status(id.as_str(), &state, &tree);
+        Ok(Self { state, status })
+    }
+
+    /// Status captured when the attempt was selected.
+    pub fn status_view(&self) -> &GremlinStatus {
+        &self.status
+    }
+
+    pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
+        definition_bytes_from_store(self.state.store_ref())
+    }
+
+    pub fn materialize_scripts(&self) -> Result<Arc<tempfile::TempDir>, RunError> {
+        scripts::materialize_scripts(&self.state)
+    }
+
+    /// Resolve commands against committed content and an exact, private checkout.
+    /// Filepath substitutions refer to temporary copies; edits are never published.
+    pub async fn prepare(&self, exec: &Exec) -> Result<LandPrepared, RunError> {
+        let framework_subs = HashMap::new();
+        let (mut keys, inputs) = resolve_checkout_keys(
+            self.state.store_ref(),
+            &exec.interpolation_map,
+            &exec.outputs_map,
+            &exec.options,
+            "",
+            &framework_subs,
+        )
+        .await
+        .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
+        for key in inputs {
+            if self.state.is_registered(&key).await {
+                keys.push(key);
+            }
+        }
+        let checkout = self
+            .state
+            .checkout_registry(&keys)
+            .await
+            .map_err(|error| RunError::stage_failed(&exec.name, error))?;
+        let prepared = prepare_exec(
+            exec,
+            self.state.store_ref(),
+            checkout.store.as_ref(),
+            "",
+            &framework_subs,
+        )
+        .await
+        .map_err(|error| exec_prepare_err(error, &exec.name))?;
+        Ok(LandPrepared {
+            commands: prepared.cmds,
+            substitution_env: prepared.substitution_env,
+            timeout: prepared.timeout,
+            _checkout: checkout,
+        })
+    }
+}
+
+/// Shell parameters and the private temporary files they reference.
+/// Keep this owner alive through shell completion; dropping it removes the checkout.
+pub struct LandPrepared {
+    commands: Vec<String>,
+    substitution_env: HashMap<String, String>,
+    timeout: Option<f64>,
+    _checkout: Checkout,
+}
+
+impl LandPrepared {
+    pub fn commands(&self) -> &[String] {
+        &self.commands
+    }
+
+    pub fn substitution_env(&self) -> &HashMap<String, String> {
+        &self.substitution_env
+    }
+
+    pub fn timeout(&self) -> Option<f64> {
+        self.timeout
+    }
+}

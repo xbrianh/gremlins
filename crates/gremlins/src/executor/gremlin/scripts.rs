@@ -63,40 +63,44 @@ impl Gremlin {
         if let Some(scripts) = &self.scripts {
             return Ok(scripts.clone());
         }
-        let mut ancestor = None;
-        let mut parent = self.state.read_str("parent_id");
-        let mut seen = std::collections::HashSet::new();
-        while !parent.is_empty() {
-            if !seen.insert(parent.clone()) {
-                return Err(RunError::Message("cyclic script ancestry".into()));
-            }
-            let state = StateData::open(&parent)?;
-            parent = state.read_str("parent_id");
-            ancestor = Some(state);
-        }
-        let store = ancestor.as_ref().unwrap_or(&self.state).store_ref();
-        let root = config::work_root();
-        std::fs::create_dir_all(&root)?;
-        let directory = tempfile::Builder::new()
-            .prefix("gremlins-bin-")
-            .tempdir_in(root)?;
-        for name in store.list_blobs("bin/")? {
-            let relative = Path::new(&name)
-                .strip_prefix("bin")
-                .map_err(|e| path_error(Path::new(&name), e))?;
-            if relative
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err(path_error(Path::new(&name), "invalid script path"));
-            }
-            let path = directory.path().join(relative);
-            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| path_error(&path, e))?;
-            std::fs::write(&path, store.read_blob(&name)?).map_err(|e| path_error(&path, e))?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| path_error(&path, e))?;
-        }
-        Ok(Arc::new(directory))
+        materialize_scripts(&self.state)
     }
+}
+
+pub(super) fn materialize_scripts(state: &StateData) -> Result<Arc<tempfile::TempDir>, RunError> {
+    let mut ancestor = None;
+    let mut parent = state.read_str("parent_id");
+    let mut seen = std::collections::HashSet::new();
+    while !parent.is_empty() {
+        if !seen.insert(parent.clone()) {
+            return Err(RunError::Message("cyclic script ancestry".into()));
+        }
+        let state = StateData::open(&parent)?;
+        parent = state.read_str("parent_id");
+        ancestor = Some(state);
+    }
+    let store = ancestor.as_ref().unwrap_or(state).store_ref();
+    let root = config::work_root();
+    std::fs::create_dir_all(&root)?;
+    let directory = tempfile::Builder::new()
+        .prefix("gremlins-bin-")
+        .tempdir_in(root)?;
+    for name in store.list_blobs("bin/")? {
+        let relative = Path::new(&name)
+            .strip_prefix("bin")
+            .map_err(|e| path_error(Path::new(&name), e))?;
+        if relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(path_error(Path::new(&name), "invalid script path"));
+        }
+        let path = directory.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| path_error(&path, e))?;
+        std::fs::write(&path, store.read_blob(&name)?).map_err(|e| path_error(&path, e))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| path_error(&path, e))?;
+    }
+    Ok(Arc::new(directory))
 }
