@@ -51,7 +51,7 @@ Implementing agents take the shortest path to working behavior. They import a co
 For each trait, struct or module the work touches, find out from the code:
 
 - **What it owns and hides**, and which invariant that protects.
-- **Who uses it now**, and whether they go through a trait, a method or a concrete type. Search for imports, constructors and field accesses.
+- **Who uses it now**, and whether they go through a trait, a method or a concrete type. Run `.gremlins/bin/dependency_graph show <name>` from the repository root to list the dependencies whose source or target contains that name, then search for constructors and field accesses.
 - **Which way dependencies point** between the modules involved.
 - **Where the information is already available.** The right home for a decision is usually the place that already has every input to it.
 - **What is already leaking.** An existing downcast or concrete import is not permission to add another.

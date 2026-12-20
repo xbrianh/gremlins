@@ -2,7 +2,8 @@
 # Generate a cargo-modules structural report for review.
 # Usage: cargo_modules_report <base_sha> <report_uri> <report_path> <tree_path> <dot_path> <adjacency_path> [--two-dot]
 # Produces:
-#   <report_path>             — consolidated review report (markdown)
+#   <report_path>             — consolidated review report (markdown), including
+#                               the dependency_graph comparison with the base
 #   <tree_path>               — raw module trees (forensics)
 #   <dot_path>                — raw DOT output (forensics)
 #   <adjacency_path>          — collapsed module-level adjacency list
@@ -39,12 +40,17 @@ fi
 
 # ---------- changed modules ----------
 DIFF_RANGE="${BASE_SHA}...HEAD"
+GRAPH_BASE="$(git -C "$PROJECT_ROOT" merge-base "$BASE_SHA" HEAD)"
 for arg in "${@:7}"; do
     case "$arg" in
-        --two-dot) DIFF_RANGE="${BASE_SHA}..HEAD" ;;
+        --two-dot) DIFF_RANGE="${BASE_SHA}..HEAD"; GRAPH_BASE="$BASE_SHA" ;;
     esac
 done
 CHANGED_FILES="$(git -C "$PROJECT_ROOT" diff --name-only "${DIFF_RANGE}")"
+
+# ---------- dependency changes ----------
+info "comparing dependencies with the base"
+DEPENDENCY_CHANGES="$("$SCRIPT_DIR/dependency_graph" diff "$GRAPH_BASE" HEAD)"
 
 # ---------- helper: strip ANSI (portable across GNU and BSD sed) ----------
 strip_ansi() {
@@ -204,6 +210,12 @@ info "assembling report: $REPORT_FILE"
             fi
         done <<< "$CHANGED_FILES"
     fi
+    echo
+
+    # What this change did to the dependency graph
+    echo "## Dependency changes"
+    echo
+    echo "$DEPENDENCY_CHANGES"
     echo
 
     # Module trees
