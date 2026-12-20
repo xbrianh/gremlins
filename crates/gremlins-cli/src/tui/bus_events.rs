@@ -9,6 +9,7 @@ use super::watch_seed::WatchSeeds;
 #[derive(Default)]
 pub(super) struct BusEffects {
     pub(super) close_follow: bool,
+    pub(super) renew_follow: bool,
     pub(super) refresh_status: bool,
 }
 
@@ -33,6 +34,7 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
     match record.event {
         EventKind::RunStarted { definition, stage } => {
             log::info!("[run started] ({definition}) stage={stage}");
+            effects.renew_follow = following;
             app.on_run_started(run, definition, stage);
             effects.refresh_status = true;
         }

@@ -108,6 +108,7 @@ pub struct App {
     /// Gremlin whose inline watch stream pane is open, if any.
     pub watch_following: Option<String>,
     pub watch_tree: Option<super::stage_tree::StageTree>,
+    pub(super) watch_definition_subscription: Option<u64>,
     /// Error from the current watch follow, if the dedicated socket died
     /// while the run is still reported as running.
     pub watch_follow_error: Option<String>,
@@ -206,6 +207,7 @@ impl App {
             watch_selection: None,
             watch_following: None,
             watch_tree: None,
+            watch_definition_subscription: None,
             watch_follow_error: None,
             input_history: Vec::new(),
             history_cursor: None,

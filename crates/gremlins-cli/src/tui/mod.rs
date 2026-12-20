@@ -905,8 +905,15 @@ fn close_watch_follow<B: ratatui::backend::Backend>(
     abort_watch_follow(session, watch_follow_handle);
     app.watch_following = None;
     app.watch_tree = None;
+    app.watch_definition_subscription = None;
     app.watch_follow_error = None;
     live_area.clear_watch_stream();
+}
+
+fn complete_watch_follow(id: u64, handle: &mut Option<u64>) {
+    if *handle == Some(id) {
+        *handle = None;
+    }
 }
 
 // Ownership and selector lifetime belong to the coordinator, not persisted seeding.
@@ -990,7 +997,7 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             history,
         } => {
             app.apply_watch_definition(
-                *watch_follow_handle == Some(subscription),
+                app.watch_definition_subscription == Some(subscription),
                 &id,
                 definition,
                 history,
@@ -1064,6 +1071,33 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
     };
     close_watch_follow(app, live_area, session, watch_follow_handle);
     app.open_watch_follow(id.clone());
+    subscribe_watch_follow(
+        app,
+        live_area,
+        session,
+        watch_follow_handle,
+        watch_follow_selector,
+        store_tx,
+    );
+}
+
+/// Renew transport ownership without replacing the tree or its selection.
+fn subscribe_watch_follow<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
+    watch_follow_selector: &mut Option<(u64, Target)>,
+    store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
+) {
+    let Some(id) = app.watch_following.clone() else {
+        return;
+    };
+    abort_watch_follow(session, watch_follow_handle);
+    app.watch_follow_error = None;
+    if let Some(tree) = &mut app.watch_tree {
+        tree.reconnect();
+    }
     if let Some(view) = live_area.runs_view_mut() {
         view.watch_pending = true;
     }
@@ -1074,6 +1108,7 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
         (*selector).clone(),
         1000,
     );
+    app.watch_definition_subscription = Some(subscription);
     store_queries::fetch_watch_definition(store_tx, subscription, id);
     *watch_follow_handle = Some(subscription);
     *watch_follow_selector = Some((subscription, selector));
@@ -2654,6 +2689,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     if effects.close_follow {
                         close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                     }
+                    if effects.renew_follow {
+                        subscribe_watch_follow(&mut app, live_area, session,
+                            &mut watch_follow_handle, &mut watch_follow_selector, &store_tx);
+                        watch_log.reconnected(&app, &watch_log_tx, live_area);
+                    }
                     if effects.refresh_status {
                         status_reads.refresh(&store_tx);
                     }
@@ -2682,6 +2722,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
                 crate::daemon_client::SessionEvent::SubscriptionCompleted { id } => {
                     watch_seeds.closed(id);
+                    complete_watch_follow(id, &mut watch_follow_handle);
                     session.close_subscription(id).await;
                 }
                 crate::daemon_client::SessionEvent::SubscriptionOpened { id, tag, result } => {

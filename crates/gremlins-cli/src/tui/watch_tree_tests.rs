@@ -322,6 +322,7 @@ async fn store_results() {
     let mut pending = false;
     let mut seeds = watch_seed::WatchSeeds::default();
     let mut handle = Some(8);
+    app.watch_definition_subscription = Some(8);
     let mut apply = |app: &mut App,
                      live: &mut TestArea,
                      handle: &mut Option<u64>,
@@ -373,10 +374,12 @@ async fn store_results() {
         (None, None),
         (Some("other"), Some(8)),
         (Some("run"), Some(9)),
+        (Some("run"), None),
     ] {
         app.watch_following = following.map(str::to_owned);
         app.watch_tree = following.map(|id| stage_tree::StageTree::new(id.into()));
         handle = current;
+        app.watch_definition_subscription = current;
         for definition in [
             Ok(Box::new(
                 StaticDefinition::deserialize_owned(&definition_bytes()).unwrap(),
@@ -403,6 +406,9 @@ async fn store_results() {
         .definition_snapshot()
         .unwrap_err()
         .to_string();
+    // A completed transport must not discard its outstanding definition read.
+    app.watch_definition_subscription = Some(9);
+    handle = None;
     apply(
         &mut app,
         &mut live,

@@ -66,6 +66,87 @@ fn snapshot(records: &[Value]) -> TreeStatuses {
     tree.boundary_history()
 }
 
+#[tokio::test]
+async fn resumed_watch_keeps_selection_and_receives_new_attempts() {
+    for terminal in [
+        json!({"type":"run_failed", "exit_code":1, "error":"failed"}),
+        json!({"type":"run_stopped"}),
+    ] {
+        for completion_first in [true, false] {
+            let (mut app, mut live) = fixture(true);
+            let (session, _release) = DaemonSession::with_withheld_chat_events();
+            let session = Arc::new(session);
+            let (sender, _receiver) = mpsc::unbounded_channel();
+            let mut seeds = watch_seed::WatchSeeds::default();
+            let mut handle = Some(SUB);
+            let mut selector = Some((SUB, Target::from_run(RUN)));
+            let cursor = RowKey::Stage("sequence.work".into());
+            app.watch_tree.as_mut().unwrap().cursor = cursor.clone();
+            let record = |event| {
+                gremlins::log_record::LogRecord::decode(
+                    &json!({"ts":0,"seq":1,"corr_id":format!("r:{RUN}"),"event":event}).to_string(),
+                )
+                .unwrap()
+            };
+            bus_events::apply(&mut app, &mut seeds, record(terminal.clone()));
+            if completion_first {
+                complete_watch_follow(SUB, &mut handle);
+                assert!(handle.is_none());
+                assert!(app.watch_tree.is_some());
+            }
+            // The bus is also the entry point for resumes outside the TUI.
+            let effects = bus_events::apply(
+                &mut app,
+                &mut seeds,
+                record(json!({
+                    "type":"run_started", "definition":"saved", "stage":"sequence.work"
+                })),
+            );
+            assert!(effects.renew_follow);
+            subscribe_watch_follow(
+                &mut app,
+                &mut live,
+                &session,
+                &mut handle,
+                &mut selector,
+                &sender,
+            );
+            let renewed = handle.unwrap();
+            assert_ne!(renewed, SUB);
+            complete_watch_follow(SUB, &mut handle);
+            assert_eq!(handle, Some(renewed));
+            apply_watch_frame(
+                &mut app,
+                &mut live,
+                &json!({"type":"watched"}),
+                renewed,
+                &handle,
+            );
+            apply_watch_frame(
+                &mut app,
+                &mut live,
+                &boundary("sequence.work", "resumed", 20, true),
+                renewed,
+                &handle,
+            );
+            let tree = app.watch_tree.as_ref().unwrap();
+            assert_eq!(tree.cursor, cursor);
+            assert_row(&app, &cursor, Status::Running, 30, "10s");
+            assert_eq!(app.watch_selection.as_deref(), Some(RUN));
+            complete_watch_follow(renewed, &mut handle);
+            assert!(dismiss_non_chat_layer(
+                &mut app,
+                &mut live,
+                &session,
+                &mut handle
+            ));
+            assert!(app.watch_tree.is_none());
+            assert!(app.watch_following.is_none());
+            session.close().await;
+        }
+    }
+}
+
 fn execution(id: &str) -> RowKey {
     RowKey::Execution {
         path: "sequence.work".into(),

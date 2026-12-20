@@ -142,15 +142,12 @@ impl WatchLog {
     pub(super) fn reconcile(
         &mut self,
         app: &App,
-        subscription: Option<u64>,
+        _subscription: Option<u64>,
         sender: &mpsc::UnboundedSender<ResultEvent>,
         live: &mut LiveArea<impl ratatui::backend::Backend>,
     ) {
-        let selection = subscription.and_then(|subscription| {
+        let selection = app.watch_following.as_ref().and_then(|_| {
             let tree = app.watch_tree.as_ref()?;
-            app.watch_following.as_ref()?;
-            // The subscription only gates activity; a resubscribe keeps the pane.
-            let _ = subscription;
             Some(Selection {
                 run: tree.run_id.clone(),
                 row: tree.cursor.clone(),
