@@ -1,5 +1,5 @@
 use super::command_output::{cap_plain, stored_result};
-use super::running_command::{self, Completion, RunningCommand};
+use super::running_command::{Completion, RunningCommand};
 use super::CommandContext;
 use crate::events::ToolStatus;
 use std::time::Duration;
@@ -25,9 +25,20 @@ impl CommandResult {
 pub(super) async fn run_shell_command(
     ctx: &CommandContext,
     command: &str,
-    live: Option<running_command::LiveOutputTarget>,
+    live: Option<super::runtime::LiveOutputTarget>,
     timeout: u64,
     explicit: bool,
+) -> CommandResult {
+    run_bound_shell_command(ctx, command, live, timeout, explicit, &[]).await
+}
+
+pub(super) async fn run_bound_shell_command(
+    ctx: &CommandContext,
+    command: &str,
+    live: Option<super::runtime::LiveOutputTarget>,
+    timeout: u64,
+    explicit: bool,
+    bindings: &[(String, String)],
 ) -> CommandResult {
     if explicit && ctx.background_commands.is_none() {
         return CommandResult::failed(cap_plain(
@@ -35,7 +46,7 @@ pub(super) async fn run_shell_command(
             ctx.max_tool_output_bytes,
         ));
     }
-    let mut running = match RunningCommand::new(ctx, command, live, explicit).await {
+    let mut running = match RunningCommand::new(ctx, command, live, explicit, bindings).await {
         Ok(running) => running,
         Err(error) => {
             return CommandResult::failed(cap_plain(error, ctx.max_tool_output_bytes));

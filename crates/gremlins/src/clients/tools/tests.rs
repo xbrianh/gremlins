@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::clients::tools::command_streams::CommandStreams;
-use crate::clients::tools::definitions::tool_definitions;
+use crate::clients::tools::definitions::definitions_for_policy as tool_definitions;
 use crate::clients::tools::dispatch::invoke;
 use crate::clients::tools::handlers::{
     bash::bash_invoke,
@@ -98,13 +98,14 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
-        allowed_tools: None,
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            allowed_tools: None,
+            ..Default::default()
+        },
         task_fn: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),
-        is_chat_turn: false,
-        discovered_skills: Arc::default(),
         path_context: crate::clients::path_context::PathContext::default(),
     }
 }
@@ -428,47 +429,6 @@ async fn edit_quoted_valid_json_of_the_wrong_type_remains_a_type_error() {
             format!("Error: 'edits' for Edit must be array, got {actual}")
         );
     }
-}
-
-#[tokio::test]
-async fn command_without_live_target_returns_and_stores_output() {
-    let streams = CommandStreams::new(Arc::new(MemoryStore::default()));
-    let context = CommandContext {
-        cwd: None,
-        base_env: None,
-        extra_env: None,
-        command_streams: Some(streams.clone()),
-        background_commands: None,
-        max_tool_output_bytes: 256,
-    };
-    let result = shell_command::run_shell_command(
-        &context,
-        "printf 'hello\\n'; printf '%01000d' 0",
-        None,
-        10,
-        false,
-    )
-    .await;
-    assert_eq!(result.status, ToolStatus::Succeeded);
-    assert!(
-        result.text.contains("[output: 1006 bytes; bash://"),
-        "{}",
-        result.text
-    );
-    assert!(result.text.contains("hello\n"), "{}", result.text);
-    let id = result
-        .text
-        .split_once("bash://")
-        .unwrap()
-        .1
-        .split(']')
-        .next()
-        .unwrap();
-    let stored = streams.read(id, 0..u64::MAX).unwrap();
-    assert_eq!(
-        stored.bytes,
-        format!("hello\n{}", "0".repeat(1000)).as_bytes()
-    );
 }
 
 #[tokio::test]
@@ -1122,16 +1082,25 @@ async fn websearch_oversized_response_kept_within_cap() {
 
 #[test]
 fn tool_definitions_filter() {
-    let all = tool_definitions(None, false, ToolMode::Full, false);
+    let all = tool_definitions(
+        &crate::clients::tools::runtime::ToolPolicy {
+            session: Default::default(),
+            mode: ToolMode::Full,
+            allowed_tools: None,
+        },
+        false,
+    );
     // Read, Landscape, Edit, Bash, Write, Grep, Glob, Done, Task = 9
     // (chat-only: WebSearch, Mischief, LoadSkill are excluded outside chat)
     assert_eq!(all.len(), 9);
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
     let filtered = tool_definitions(
-        Some(&["Read".into(), "Bash".into()]),
-        false,
-        ToolMode::Full,
+        &crate::clients::tools::runtime::ToolPolicy {
+            session: Default::default(),
+            mode: ToolMode::Full,
+            allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
+        },
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1144,7 +1113,14 @@ fn tool_definitions_filter() {
 
 #[test]
 fn task_and_done_always_available() {
-    let filtered = tool_definitions(Some(&["Read".to_string()]), false, ToolMode::Full, false);
+    let filtered = tool_definitions(
+        &crate::clients::tools::runtime::ToolPolicy {
+            session: Default::default(),
+            mode: ToolMode::Full,
+            allowed_tools: Some(&["Read".to_string()]).map(|names| names.to_vec()),
+        },
+        false,
+    );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"Task"), "got: {names:?}");
     assert!(names.contains(&"Done"), "got: {names:?}");
@@ -1157,9 +1133,11 @@ fn mischief_passes_filter_in_chat() {
     // Mischief and WebSearch are always available in chat
     // even when the default native_block filter does not list them.
     let filtered = tool_definitions(
-        Some(&["Read".into(), "Bash".into()]),
-        true,
-        ToolMode::Full,
+        &crate::clients::tools::runtime::ToolPolicy {
+            session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
+            mode: ToolMode::Full,
+            allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
+        },
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1175,7 +1153,10 @@ async fn mischief_invoke_blocked_in_headless() {
     // omits Mischief must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
-        allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
+            ..Default::default()
+        },
         event_payload_id: String::new(),
         ..ctx(&dir)
     };
@@ -1192,7 +1173,10 @@ async fn websearch_invoke_blocked_in_headless_no_filter() {
     // reject it — the None branch must not open a bypass.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        allowed_tools: None,
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            allowed_tools: None,
+            ..Default::default()
+        },
         event_payload_id: String::new(),
         ..ctx(&dir)
     };
@@ -1215,17 +1199,14 @@ async fn websearch_invoke_blocked_in_headless_explicit_allowlist() {
     // includes it the gate must reject the call.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        allowed_tools: Some(vec!["Read".into(), "WebSearch".into()]),
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            allowed_tools: Some(vec!["Read".into(), "WebSearch".into()]),
+            ..Default::default()
+        },
         event_payload_id: String::new(),
         ..ctx(&dir)
     };
-    let out = invoke(
-        "tool-test-id",
-        "WebSearch",
-        &c,
-        r#"{"url":"https://example.com"}"#,
-    )
-    .await;
+    let out = invoke("tool-test-id", "WebSearch", &c, "not json").await;
     assert!(
         out.contains("unknown tool"),
         "headless WebSearch (explicit allowlist) must be rejected, got: {out}"
@@ -1238,9 +1219,13 @@ async fn mischief_invoke_allowed_in_chat() {
     // even when the allowlist omits it.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
+            allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
+            ..Default::default()
+        },
         event_payload_id: String::new(),
-        is_chat_turn: true,
+
         ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "Mischief", &c, "{}").await;
@@ -1253,7 +1238,14 @@ async fn mischief_invoke_allowed_in_chat() {
 #[test]
 fn load_skill_in_tool_definitions_in_chat() {
     // In chat, LoadSkill must be emitted in the definitions.
-    let defs = tool_definitions(None, true, ToolMode::Full, false);
+    let defs = tool_definitions(
+        &crate::clients::tools::runtime::ToolPolicy {
+            session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
+            mode: ToolMode::Full,
+            allowed_tools: None,
+        },
+        false,
+    );
     assert_eq!(defs.len(), 12);
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"LoadSkill"), "got: {names:?}");
@@ -1262,7 +1254,14 @@ fn load_skill_in_tool_definitions_in_chat() {
 #[test]
 fn load_skill_not_in_tool_definitions_outside_chat() {
     // Outside chat, LoadSkill must be omitted entirely.
-    let defs = tool_definitions(None, false, ToolMode::Full, false);
+    let defs = tool_definitions(
+        &crate::clients::tools::runtime::ToolPolicy {
+            session: Default::default(),
+            mode: ToolMode::Full,
+            allowed_tools: None,
+        },
+        false,
+    );
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(!names.contains(&"LoadSkill"), "got: {names:?}");
 }
@@ -1272,9 +1271,11 @@ fn load_skill_passes_filter_in_chat() {
     // restrictive filter is active — the default native_block filter
     // does not include LoadSkill, and chat turns must always expose it.
     let filtered = tool_definitions(
-        Some(&["Read".into(), "Bash".into()]),
-        true,
-        ToolMode::Full,
+        &crate::clients::tools::runtime::ToolPolicy {
+            session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
+            mode: ToolMode::Full,
+            allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
+        },
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1340,7 +1341,8 @@ async fn load_skill_rejects_disable_model_invocation() {
         skill,
         files: vec![],
     };
-    c.discovered_skills = Arc::new(vec![loaded]);
+    c.policy.session =
+        crate::clients::tools::runtime::SessionAccess::Session(Arc::new(vec![loaded]));
     let result = load_skill_invoke(
         &c,
         &crate::clients::conversation::ConversationStub::new(""),
@@ -1367,15 +1369,20 @@ async fn load_skill_returns_and_retains_full_content() {
             "SECRET SKILL BODY\n\nARGUMENTS: report.pdf",
         ),
         (
-            "SECRET SKILL BODY: !`printf '%s' $ARGUMENTS`",
+            "SECRET SKILL BODY: !`printf '%s' \"$ARGUMENTS\"`",
             "SECRET SKILL BODY: report.pdf",
         ),
         (
             "SECRET SKILL BODY: !`test -z $ARGUMENTS`",
             "SECRET SKILL BODY: [exit 1]",
         ),
+        (
+            "Inline !`printf inline`\n```!\nprintf '%s%s' '$' '0'\n```\nKEY=!`not a command`",
+            "Inline inline\n$0\nKEY=!`not a command`\n\nARGUMENTS: report.pdf",
+        ),
     ] {
         let mut c = ctx(&tmp());
+        c.sandbox = SandboxMode::AllowAll;
         let skill = crate::skills::Skill {
             name: "pdf".into(),
             description: "PDF skill".into(),
@@ -1390,7 +1397,8 @@ async fn load_skill_returns_and_retains_full_content() {
                 PathBuf::from("reference.md"),
             ],
         };
-        c.discovered_skills = Arc::new(vec![loaded]);
+        c.policy.session =
+            crate::clients::tools::runtime::SessionAccess::Session(Arc::new(vec![loaded]));
         let conversation = crate::clients::conversation::ConversationStub::new("");
         let args = serde_json::json!({"name": "pdf", "arguments": "report.pdf"});
         let result = load_skill_invoke(&c, &conversation, &args).await.unwrap();
@@ -1416,15 +1424,19 @@ async fn load_skill_returns_and_retains_full_content() {
     }
 
     let mut c = ctx(&tmp());
-    c.is_chat_turn = true;
-    c.discovered_skills = Arc::new(vec![crate::skills::LoadedSkill {
-        skill: crate::skills::Skill {
-            name: "failing".into(),
-            body: "!`printf 'command failed'; exit 7`".into(),
-            ..Default::default()
+    c.policy.session = crate::clients::tools::runtime::SessionAccess::Session(Default::default());
+    c.policy.session = crate::clients::tools::runtime::SessionAccess::Session(Arc::new(vec![
+        crate::skills::LoadedSkill {
+            skill: crate::skills::Skill {
+                name: "failing".into(),
+                body:
+                    "Partial instructions !`printf 'command failed'; exit 7` !`touch after-failure`"
+                        .into(),
+                ..Default::default()
+            },
+            files: vec![],
         },
-        files: vec![],
-    }]);
+    ]));
     let conversation = crate::clients::conversation::ConversationStub::new("");
     let result = invoke_with_conversation(
         "skill-failure",
@@ -1440,6 +1452,244 @@ async fn load_skill_returns_and_retains_full_content() {
     assert!(result.text.contains("printf 'command failed'; exit 7"));
     assert!(result.text.ends_with("[exit 7]\ncommand failed"));
     assert!(result.retained_content.is_none());
+    assert!(!c
+        .command_context
+        .cwd
+        .as_ref()
+        .unwrap()
+        .join("after-failure")
+        .exists());
+}
+
+#[tokio::test]
+async fn compacted_skills_remain_recallable_after_restore() {
+    use crate::clients::conversation::{Conversation, RetainedContent};
+    use crate::conversation::compaction::CompactionFailure;
+    use crate::conversation::standard::StandardConversation;
+    use crate::executor::chat_conversation::{
+        persist_chat_conversation_turn_with_context, restore_chat_snapshot,
+    };
+    use rig_core::completion::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = ctx(dir.path());
+    runtime.sandbox = SandboxMode::AllowAll;
+    let older = format!(
+        "Operator-provided review instructions: {} END_OLDER",
+        "review ".repeat(3600)
+    );
+    let newer = format!(
+        "Latest build instructions: {} END_NEWER_FOLLOW_THIS",
+        "build ".repeat(4200)
+    );
+    runtime.policy.session =
+        runtime::SessionAccess::Session(Arc::new(vec![crate::skills::LoadedSkill {
+            skill: crate::skills::Skill {
+                name: "build".into(),
+                body: format!("{newer} !`printf rendered; touch marker`"),
+                dir: dir.path().to_owned(),
+                ..Default::default()
+            },
+            files: vec![],
+        }]));
+    let limits = crate::config::RunLimits {
+        compaction_threshold_tokens: 40_000,
+        ..Default::default()
+    };
+    let mut conversation =
+        StandardConversation::new("Continue the work", false, None, None, limits.clone());
+    conversation.retain_content(RetainedContent {
+        key: "operator-review".into(),
+        text: older.clone(),
+    });
+    let loaded = invoke_with_conversation(
+        "load",
+        "LoadSkill",
+        &runtime,
+        r#"{"name":"build"}"#,
+        &conversation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded.status, ToolStatus::Succeeded);
+    let rendered = loaded.text.clone();
+    conversation.retain_content(loaded.retained_content.unwrap());
+    std::fs::remove_file(dir.path().join("marker")).unwrap();
+    conversation.commit_compaction(Message::assistant("Work summary"));
+    let turn = conversation.render_turn(false, None).await.unwrap();
+    let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
+    assert!(request.contains(&newer));
+    assert!(request.contains("END_NEWER_FOLLOW_THIS"));
+    assert!(!request.contains(&older));
+    assert!(request.contains("operator-review"));
+    assert!(request.contains("recall"));
+    assert!(matches!(
+        conversation.compact(None, &CorrId::new()).await,
+        Err(CompactionFailure::NothingToCompact)
+    ));
+
+    let state = tempfile::tempdir().unwrap();
+    let store = FileSystemStateStore::from_path(state.path().to_owned());
+    persist_chat_conversation_turn_with_context(
+        &store,
+        1,
+        &conversation.committed_history(),
+        None,
+        conversation.retained_content(),
+    )
+    .await
+    .unwrap();
+    let (history, _, retained) = restore_chat_snapshot(&store, 2).await.unwrap();
+    let mut restored =
+        StandardConversation::new("Continue the work", false, Some(history), None, limits);
+    for item in retained {
+        restored.retain_content(item);
+    }
+    // Recall is independent of catalog invocation permission and Bash access.
+    runtime.policy.session = runtime::SessionAccess::Session(Default::default());
+    runtime.policy.allowed_tools = Some(vec![]);
+    for (name, expected) in [
+        ("operator-review", older.as_str()),
+        ("build", rendered.as_str()),
+    ] {
+        let recalled = invoke_with_conversation(
+            "recall",
+            "LoadSkill",
+            &runtime,
+            &serde_json::json!({"name":name,"recall":true}).to_string(),
+            &restored,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recalled.status, ToolStatus::Succeeded);
+        assert_eq!(recalled.text, expected);
+        assert!(recalled.retained_content.is_none());
+    }
+    assert!(!dir.path().join("marker").exists());
+    restored.commit_compaction(Message::assistant("Work summary"));
+    let turn = restored.render_turn(false, None).await.unwrap();
+    let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
+    assert!(request.contains("END_NEWER_FOLLOW_THIS"));
+    assert!(
+        !request.contains("END_OLDER"),
+        "recall must not change recency"
+    );
+    restored.install_task_prompt(&format!("Continue with these instructions:\n{rendered}"));
+    restored.commit_compaction(Message::assistant("Work summary"));
+    let turn = restored.render_turn(false, None).await.unwrap();
+    let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
+    assert_eq!(request.matches("END_NEWER_FOLLOW_THIS").count(), 1);
+    for args in [
+        serde_json::json!({"name":"missing","recall":true}),
+        serde_json::json!({"name":"build","recall":true,"arguments":""}),
+        serde_json::json!({"name":"build"}),
+    ] {
+        let result = invoke_with_conversation(
+            "invalid",
+            "LoadSkill",
+            &runtime,
+            &args.to_string(),
+            &restored,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert!(result.retained_content.is_none());
+    }
+}
+
+#[tokio::test]
+async fn load_skill_commands_obey_bash_authorization() {
+    use crate::config::{Hook, Hooks, ToolHooks};
+    for policy in ["denied", "hook", "sandbox", "allowed", "text-only"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = ctx(dir.path());
+        runtime.sandbox = SandboxMode::AllowAll;
+        let body = if policy == "text-only" {
+            "Instructions without commands"
+        } else {
+            "!`printf executed > marker; printf rendered`"
+        };
+        runtime.policy.session =
+            super::runtime::SessionAccess::Session(Arc::new(vec![crate::skills::LoadedSkill {
+                skill: crate::skills::Skill {
+                    name: "instructions".into(),
+                    body: body.into(),
+                    ..Default::default()
+                },
+                files: vec![],
+            }]));
+        if matches!(policy, "denied" | "text-only") {
+            runtime.policy.allowed_tools = Some(vec!["Read".into()]);
+        }
+        if policy == "sandbox" {
+            runtime.sandbox = SandboxMode::Roots(vec![]);
+        }
+        if policy == "hook" {
+            runtime.tool_hooks = Some(ToolHooks {
+                failure_policy: crate::config::HookFailurePolicy::Warn,
+                project_root: dir.path().to_path_buf(),
+                settings: Hooks {
+                    pre_tool_use: vec![Hook {
+                        tool: Some("Bash".into()),
+                        command: "echo rejected >&2; exit 2".into(),
+                    }],
+                    ..Default::default()
+                },
+            });
+        }
+        let conv = crate::clients::conversation::ConversationStub::new("");
+        let outcome = invoke_with_conversation(
+            "skill",
+            "LoadSkill",
+            &runtime,
+            r#"{"name":"instructions"}"#,
+            &conv,
+        )
+        .await
+        .unwrap();
+        let allowed = matches!(policy, "allowed" | "text-only");
+        assert_eq!(
+            outcome.status == ToolStatus::Succeeded,
+            allowed,
+            "{policy}: {}",
+            outcome.text
+        );
+        assert_eq!(outcome.retained_content.is_some(), allowed, "{policy}");
+        assert_eq!(
+            dir.path().join("marker").exists(),
+            policy == "allowed",
+            "{policy}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn load_skill_quoted_arguments_are_literal_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = ctx(dir.path());
+    runtime.sandbox = SandboxMode::AllowAll;
+    runtime.policy.session =
+        super::runtime::SessionAccess::Session(Arc::new(vec![crate::skills::LoadedSkill {
+            skill: crate::skills::Skill {
+                name: "literal".into(),
+                body: "!`printf '%s' \"$0\"`".into(),
+                ..Default::default()
+            },
+            files: vec![],
+        }]));
+    let argument = "spaces ' quotes \" ; $(touch marker) & * $HOME";
+    let args =
+        serde_json::json!({"name": "literal", "arguments": shlex::try_quote(argument).unwrap()});
+    let conv = crate::clients::conversation::ConversationStub::new("");
+    let outcome =
+        invoke_with_conversation("skill", "LoadSkill", &runtime, &args.to_string(), &conv)
+            .await
+            .unwrap();
+    assert_eq!(outcome.status, ToolStatus::Succeeded, "{}", outcome.text);
+    assert!(outcome.text.contains(argument), "{}", outcome.text);
+    assert_eq!(outcome.retained_content.unwrap().text, outcome.text);
+    assert!(!dir.path().join("marker").exists());
 }
 
 #[tokio::test]
@@ -1448,7 +1698,10 @@ async fn load_skill_invoke_blocked_in_headless() {
     // omits LoadSkill must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
-        allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
+            ..Default::default()
+        },
         event_payload_id: String::new(),
         ..ctx(&dir)
     };
@@ -1465,9 +1718,13 @@ async fn load_skill_invoke_allowed_in_chat() {
     // even when the allowlist omits it.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
+            allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
+            ..Default::default()
+        },
         event_payload_id: String::new(),
-        is_chat_turn: true,
+
         ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "LoadSkill", &c, r#"{"name":"pdf"}"#).await;
@@ -2089,7 +2346,10 @@ async fn filtered_tool_does_not_mutate_or_spawn() {
     let dir = tmp();
     let target = dir.join("must-not-exist.txt");
     let c = AgentLoopRuntime {
-        allowed_tools: Some(vec!["Read".into()]),
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            allowed_tools: Some(vec!["Read".into()]),
+            ..Default::default()
+        },
         event_payload_id: String::new(),
         ..ctx(&dir)
     };

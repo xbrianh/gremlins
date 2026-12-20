@@ -203,41 +203,6 @@ impl StandardConversation {
 
     /// Replace the full transcript after successful compaction.
     pub(crate) fn commit_compaction(&mut self, summary: Message) {
-        const MAX_RETAINED_ITEM_BYTES: usize = 20_000;
-        const MAX_RETAINED_CONTENT_BYTES: u64 = 100_000;
-
-        // The budget counts four bytes as a token, so a quarter of the threshold
-        // in tokens is the threshold's own number in bytes.
-        let mut remaining = self
-            .limits
-            .compaction_threshold_tokens
-            .min(MAX_RETAINED_CONTENT_BYTES) as usize;
-        let mut budget_exhausted = false;
-        let mut retained = Vec::new();
-        for mut item in self.retained_content.drain(..).rev() {
-            if !self.task_prompt.contains(&item.text) {
-                let mut end = item.text.len().min(MAX_RETAINED_ITEM_BYTES);
-                while !item.text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                item.text.truncate(end);
-            }
-            if self.task_prompt.contains(&item.text) {
-                retained.push(item);
-                continue;
-            }
-            if budget_exhausted {
-                continue;
-            }
-            if item.text.len() > remaining {
-                budget_exhausted = true;
-                continue;
-            }
-            remaining -= item.text.len();
-            retained.push(item);
-        }
-        retained.reverse();
-        self.retained_content = retained;
         self.history = vec![summary];
         if let Some(message) = self.retained_message() {
             self.history.push(message);
@@ -247,18 +212,42 @@ impl StandardConversation {
     }
 
     fn retained_message(&self) -> Option<Message> {
-        let mut items = self
-            .retained_content
-            .iter()
-            .rev()
-            .filter(|item| !self.task_prompt.contains(&item.text))
-            .peekable();
-        items.peek()?;
-        let mut text =
-            String::from("Instructions loaded earlier in this conversation still apply:");
-        for item in items {
+        const MAX_RETAINED_CONTENT_BYTES: u64 = 100_000;
+        // Four bytes per token, with a quarter of the threshold reserved for
+        // retained instructions. Budget only the prompt, never canonical data.
+        let mut remaining = self
+            .limits
+            .compaction_threshold_tokens
+            .min(MAX_RETAINED_CONTENT_BYTES) as usize;
+        let mut text = String::new();
+        let mut omitted = Vec::new();
+        for item in self.retained_content.iter().rev() {
+            if self.task_prompt.contains(&item.text) {
+                continue;
+            }
+            if item.text.len() > remaining {
+                omitted.push(item.key.as_str());
+                continue;
+            }
+            remaining -= item.text.len();
+            if text.is_empty() {
+                text.push_str("Instructions loaded earlier in this conversation still apply:");
+            }
             text.push_str("\n\n");
             text.push_str(&item.text);
+        }
+        if !omitted.is_empty() {
+            text.push_str("\n\nAdditional retained instructions omitted for space. Retrieve their original rendering with LoadSkill {\"name\": KEY, \"recall\": true}: ");
+            text.push_str(
+                &omitted
+                    .iter()
+                    .map(|key| format!("{key:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        if text.is_empty() {
+            return None;
         }
         Some(Message::user(text))
     }
@@ -981,109 +970,6 @@ mod tests {
         conversation.finalize(2, "finished", &[], None);
         assert_eq!(key, conversation.prompt_cache_key());
         assert_eq!(key, conversation.clone_box().prompt_cache_key());
-    }
-
-    fn retained(key: &str, text: &str) -> crate::clients::conversation::RetainedContent {
-        crate::clients::conversation::RetainedContent {
-            key: key.into(),
-            text: text.into(),
-        }
-    }
-
-    #[tokio::test]
-    async fn retained_content_compaction_budget() {
-        use crate::clients::conversation::Conversation;
-        use crate::conversation::compaction::CompactionFailure;
-
-        for threshold in [45_000, 150_000] {
-            let (mut conversation, _) = compactable();
-            conversation.limits.compaction_threshold_tokens = threshold;
-            for key in ["z", "y", "x", "w", "v", "u", "t"] {
-                let text = if key == "y" {
-                    "y".repeat(100)
-                } else {
-                    "a".repeat(25_000)
-                };
-                conversation.retain_content(retained(key, &text));
-            }
-            conversation.retain_content(retained("z", &"é".repeat(10_001)));
-            conversation.retain_content(retained("newest", &"界".repeat(6_667)));
-            conversation.set_local_summarizer(|_, _, _, _, _, _| {
-                Box::pin(async { Ok((Message::assistant("summary"), None, None)) })
-            });
-            let corr_id = crate::events::CorrId::new().with_run("retained-budget");
-            conversation.compact(Some("base"), &corr_id).await.unwrap();
-            let mut expected = Vec::new();
-            if threshold > 100_000 {
-                for key in ["v", "u", "t"] {
-                    expected.push(retained(key, &"a".repeat(20_000)));
-                }
-            }
-            expected.push(retained("z", &"é".repeat(10_000)));
-            expected.push(retained("newest", &"界".repeat(6_666)));
-            assert_eq!(conversation.retained_content(), expected);
-            let history = conversation.committed_history();
-            assert_eq!(history.len(), 2);
-            assert_eq!(history[0], Message::assistant("summary"));
-            let Message::User { content } = &history[1] else {
-                panic!("expected retained content in a user message");
-            };
-            let contents: Vec<_> = content.iter().collect();
-            let [UserContent::Text(text)] = contents.as_slice() else {
-                panic!("expected one user text");
-            };
-            let mut tail = text.text.as_str();
-            for item in expected.iter().rev() {
-                let start = tail.find(&item.text).expect("missing retained text");
-                tail = &tail[start + item.text.len()..];
-            }
-            assert!(!text.text.contains(&"y".repeat(100)));
-            assert!(matches!(
-                conversation.compact(Some("base"), &corr_id).await,
-                Err(CompactionFailure::NothingToCompact)
-            ));
-            assert_eq!(conversation.retained_content(), expected);
-        }
-
-        let (mut conversation, _) = compactable();
-        let embedded = "Retained instructions in the current message.\n".repeat(1_000);
-        let prefix = "p".repeat(20_000);
-        let prefix_only = format!("{prefix} is not the whole item");
-        conversation.install_task_prompt(&format!(
-            "Preamble\n---\n{embedded}\n{prefix}\n---\nOperator text"
-        ));
-        conversation.retain_content(retained("embedded", &embedded));
-        conversation.retain_content(retained("over-budget", &"x".repeat(25_000)));
-        conversation.retain_content(retained("kept", "older"));
-        conversation.retain_content(retained("prefix-only", &prefix_only));
-        conversation.record_turn("answer", &[], &[], Some(11), None);
-        conversation.finish_turn(vec![]);
-        conversation.set_local_summarizer(|_, _, _, _, _, _| {
-            Box::pin(async { Ok((Message::assistant("summary"), None, None)) })
-        });
-
-        let turn = conversation.render_turn(false, None).await.unwrap();
-        let request = turn
-            .messages
-            .iter()
-            .chain(std::iter::once(&turn.next_user_prompt))
-            .filter_map(|message| match message {
-                Message::User { .. } => Some(user_message_text(message)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(request.matches(&embedded).count(), 1);
-        assert_eq!(request.matches(&prefix).count(), 1);
-        assert!(request.contains("older"));
-        assert_eq!(
-            conversation.retained_content(),
-            vec![
-                retained("embedded", &embedded),
-                retained("kept", "older"),
-                retained("prefix-only", &prefix),
-            ]
-        );
     }
 
     #[tokio::test]

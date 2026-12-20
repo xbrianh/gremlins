@@ -1417,7 +1417,7 @@ fn build_chat_request(
     project_root: &str,
     context: &str,
     env: &HashMap<String, String>,
-    skills: &[app::SkillInvocation],
+    skills: &[gremlins::skills::SkillInvocation],
 ) -> serde_json::Value {
     let mut request = serde_json::json!({
         "op": "chat",
@@ -1430,17 +1430,14 @@ fn build_chat_request(
     }
     // Always send the skills array — even when empty — so the daemon knows
     // the full active set and `/clear` resets it.
-    request["skills"] = skills
-        .iter()
-        .map(|skill| serde_json::json!({"name": skill.name, "arguments": skill.arguments}))
-        .collect();
+    request["skills"] = serde_json::json!(skills);
     request
 }
 
 async fn enrich_chat_request(
     input: String,
     project_root: String,
-    skills: Vec<app::SkillInvocation>,
+    skills: Vec<gremlins::skills::SkillInvocation>,
 ) -> serde_json::Value {
     const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
     let deadline = Instant::now() + CONTEXT_TIMEOUT;
@@ -1491,7 +1488,7 @@ fn send_chat_input<B: ratatui::backend::Backend>(
 
 fn preflight_named_skill(
     app: &App,
-    invocation: app::SkillInvocation,
+    invocation: gremlins::skills::SkillInvocation,
     skills: &[gremlins::skills::LoadedSkill],
 ) -> Result<CommandResult, &'static str> {
     if gremlins::skills::find_skill(skills, &invocation.name, false).is_none() {
@@ -1514,7 +1511,7 @@ fn send_named_skill<B: ratatui::backend::Backend>(
     app: &mut App,
     live: &mut LiveArea<B>,
     session: &Arc<DaemonSession>,
-    invocation: app::SkillInvocation,
+    invocation: gremlins::skills::SkillInvocation,
     display_input: String,
 ) -> io::Result<()> {
     queue_skill(app, invocation);
@@ -1522,7 +1519,7 @@ fn send_named_skill<B: ratatui::backend::Backend>(
 }
 
 /// Queue a validated operator skill without duplicating pending instructions.
-fn queue_skill(app: &mut App, invocation: app::SkillInvocation) -> String {
+fn queue_skill(app: &mut App, invocation: gremlins::skills::SkillInvocation) -> String {
     let name = invocation.name.clone();
     let message =
         format!("> /skill {name}\nskill {name:?} instructions will be sent with the next message");
@@ -2364,11 +2361,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             } else {
                                 let cursor = app.input_cursor.min(app.input.len());
                                 let names: Vec<String> = if completion::slash_word(app.input.text(), cursor).is_some() {
-                                    discover_current_project_skills()
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .filter(|loaded| loaded.skill.user_invocable)
-                                        .map(|loaded| loaded.skill.name)
+                                    let skills = discover_current_project_skills().unwrap_or_default();
+                                    gremlins::skills::operator_visible_skills(&skills)
+                                        .map(|loaded| loaded.skill.name.clone())
                                         .collect()
                                 } else {
                                     Vec::new()
@@ -2384,8 +2379,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     let new_span = span.start..span.start + candidate.len();
                                     app.add_input_substitution(new_span, absolute);
                                 } else {
-                                    let prefix = state.name_prefix.clone().unwrap_or_else(|| completion::common_prefix(&state.candidates));
-                                    let absolute_prefix = state.name_prefix.clone().unwrap_or_else(|| completion::common_prefix(&state.absolutes));
+                                    let (prefix, absolute_prefix) = state.common_prefixes();
                                     let new_span = span.start..span.start + prefix.len();
                                     state.index = 0;
                                     state.span = new_span.clone();
@@ -3854,7 +3848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn named_skill_submits_pending_skills_and_keeps_busy_drafts() {
+    async fn named_skill_submits_in_order_and_rejects_while_busy() {
         use super::{
             commands, preflight_named_skill, queue_skill, screen::LiveArea, send_named_skill,
         };
@@ -3912,14 +3906,10 @@ mod tests {
                 {"name": "code review", "arguments": "\"quoted  arguments\" /b 1  "}
             ])
         );
-        app.replace_input(line);
         let Some(commands::CommandResult::RunSkill(invocation)) = commands::dispatch(line) else {
             panic!("expected named skill")
         };
         assert!(preflight_named_skill(&app, invocation, &skills).is_err());
-        assert_eq!(app.input.text(), line);
-        assert!(app.pending_skills.is_empty());
-        assert!(requests.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -4286,7 +4276,7 @@ mod tests {
         let request = super::enrich_chat_request(
             "hello".into(),
             root.clone(),
-            vec![super::app::SkillInvocation {
+            vec![gremlins::skills::SkillInvocation {
                 name: "pdf".into(),
                 arguments: String::new(),
             }],
@@ -4336,7 +4326,7 @@ mod tests {
             "/p",
             "",
             &env,
-            &[super::app::SkillInvocation {
+            &[gremlins::skills::SkillInvocation {
                 name: "pdf".to_string(),
                 arguments: String::new(),
             }],

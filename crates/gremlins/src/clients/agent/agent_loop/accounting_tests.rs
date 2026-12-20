@@ -388,7 +388,6 @@ async fn delegated_run(
         model.clone(),
         String::new(),
         selector,
-        None,
         cancel.clone(),
         runtime.clone(),
         5.0,
@@ -408,7 +407,14 @@ async fn delegated_run(
             "delegate",
             None,
             &runtime,
-            &tools::tool_definitions(None, false, ToolMode::Full, false),
+            &tools::tool_definitions(
+                &crate::clients::tools::runtime::ToolPolicy {
+                    session: Default::default(),
+                    mode: ToolMode::Full,
+                    allowed_tools: None,
+                },
+                false,
+            ),
             &cancel,
             &loop_opts(None),
             "[plan]",

@@ -97,13 +97,11 @@ async fn session_background_lifecycle() {
             },
             tool_hooks: None,
             sandbox: SandboxMode::AllowAll,
-            allowed_tools: None,
+            policy: crate::clients::tools::runtime::ToolPolicy { allowed_tools: None, ..Default::default() },
             task_fn: None,
             turn: 0,
             id_prefix: String::new(),
             event_payload_id: String::new(),
-            is_chat_turn: false,
-            discovered_skills: Arc::default(),
             path_context: Default::default(),
         };
         let (_subscription, mut events) = crate::events::subscribe_run(&id);

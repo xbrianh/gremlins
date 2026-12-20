@@ -135,10 +135,11 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "LoadSkill",
-        description: "Load a chat skill by name. Use this when a task matches a skill's description from the available skills index. Runs the skill's commands on every load and returns the expanded instructions, directory, and bundled-file listing. The instructions stay in effect for the rest of the conversation, including across compaction. A repeat load returns a short acknowledgement only if the rendered text matches what is retained for that skill; otherwise it returns the full rendered text.",
+        description: "Load a chat skill by name. Use this when a task matches a skill's description from the available skills index. Runs the skill's commands on every load and returns the expanded instructions, directory, and bundled-file listing. The instructions stay in effect for the rest of the conversation, including across compaction. A repeat load returns a short acknowledgement only if the rendered text matches what is retained for that skill; otherwise it returns the full rendered text. To retrieve previously delivered instructions without executing commands, use recall: true with name and no arguments. Recall also works for operator-provided skills omitted during compaction.",
         fields: &[
             FieldSpec { name: "name", description: "Name of the skill to load", ty: "string", required: true, validated: true },
-            FieldSpec { name: "arguments", description: "Raw arguments to pass to the skill", ty: "string", required: false, validated: true },
+            FieldSpec { name: "arguments", description: "Raw arguments to pass to the skill; unavailable with recall", ty: "string", required: false, validated: true },
+            FieldSpec { name: "recall", description: "Return the original retained rendering without loading or executing commands; omit arguments", ty: "boolean", required: false, validated: true },
         ],
         chat_only: true,
     },

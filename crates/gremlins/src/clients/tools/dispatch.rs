@@ -2,7 +2,6 @@ use super::defaults::global_registry;
 use super::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use super::sandbox::check_tool;
 use super::schema::validate_tool_args;
-use super::tool_specs::always_available;
 use super::util::{parse_args, truncate_with_marker};
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::util::req_str;
@@ -18,52 +17,82 @@ pub(crate) async fn invoke_with_conversation(
     args_json: &str,
     conv: &dyn Conversation,
 ) -> ToolResult {
-    let (handler, repaired_json) = match preflight(name, ctx, args_json) {
-        Ok(prepared) => prepared,
-        Err(text) => {
-            return Ok(ToolOutcome {
-                text,
-                status: ToolStatus::Rejected,
-                retained_content: None,
-            })
-        }
-    };
-    let args_json = repaired_json.as_deref().unwrap_or(args_json);
-
-    if let Some(text) = super::hooks::run_hooks(ctx, name, args_json, None).await? {
-        return Ok(ToolOutcome {
+    let result = guarded_operation(name, ctx, args_json, |handler, args_json| async move {
+        // Short-circuit Landscape when PathContext has a pre-resolved outline
+        // for the requested file path. This runs after chat-only gating,
+        // argument parsing/validation, and sandbox checks so malformed or
+        // out-of-sandbox calls still fail normally; only a call that would
+        // otherwise be dispatched is served from the cache (skipping the I/O of
+        // `outline_file`).
+        let cached = (!ctx.path_context.is_empty() && name == "Landscape")
+            .then(|| path_context_serve(ctx, &args_json))
+            .flatten();
+        let outcome = match cached {
+            Some(outcome) => outcome,
+            None => {
+                let mut outcome = handler.invoke(id, ctx, conv, &args_json).await?;
+                outcome.text = cap_output(
+                    name,
+                    outcome.text,
+                    ctx.command_context.max_tool_output_bytes,
+                );
+                outcome
+            }
+        };
+        Ok((outcome, ()))
+    })
+    .await;
+    Ok(match result {
+        Ok((outcome, ())) => outcome,
+        Err(GuardError::Rejected(text)) => ToolOutcome {
             text,
             status: ToolStatus::Rejected,
             retained_content: None,
-        });
-    }
+        },
+        Err(GuardError::Failed(error)) => return Err(error),
+    })
+}
 
-    // Short-circuit Landscape when PathContext has a pre-resolved outline
-    // for the requested file path. This runs after chat-only gating,
-    // argument parsing/validation, and sandbox checks so malformed or
-    // out-of-sandbox calls still fail normally; only a call that would
-    // otherwise be dispatched is served from the cache (skipping the I/O of
-    // `outline_file`).
-    let cached = (!ctx.path_context.is_empty() && name == "Landscape")
-        .then(|| path_context_serve(ctx, args_json))
-        .flatten();
-    let mut outcome = match cached {
-        Some(outcome) => outcome,
-        None => {
-            let mut outcome = handler.invoke(id, ctx, conv, args_json).await?;
-            outcome.text = cap_output(
-                name,
-                outcome.text,
-                ctx.command_context.max_tool_output_bytes,
-            );
-            outcome
+/// The common availability, sandbox and hook boundary for tool-backed operations.
+pub(super) enum GuardError {
+    Rejected(String),
+    Failed(crate::clients::error::ClientError),
+}
+impl From<crate::clients::error::ClientError> for GuardError {
+    fn from(error: crate::clients::error::ClientError) -> Self {
+        Self::Failed(error)
+    }
+}
+impl std::fmt::Display for GuardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(text) => write!(f, "{text}"),
+            Self::Failed(error) => write!(f, "{error}"),
         }
-    };
-    if let Some(reason) = super::hooks::run_hooks(ctx, name, args_json, Some(&outcome)).await? {
+    }
+}
+
+pub(super) async fn guarded_operation<T, F, Fut>(
+    name: &str,
+    ctx: &AgentLoopRuntime,
+    args_json: &str,
+    operation: F,
+) -> Result<(ToolOutcome, T), GuardError>
+where
+    F: FnOnce(&'static dyn super::registry::ToolHandler, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(ToolOutcome, T), crate::clients::error::ClientError>>,
+{
+    let (handler, repaired) = preflight(name, ctx, args_json).map_err(GuardError::Rejected)?;
+    let args_json = repaired.unwrap_or_else(|| args_json.to_owned());
+    if let Some(reason) = super::hooks::run_hooks(ctx, name, &args_json, None).await? {
+        return Err(GuardError::Rejected(reason));
+    }
+    let (mut outcome, value) = operation(handler, args_json.clone()).await?;
+    if let Some(reason) = super::hooks::run_hooks(ctx, name, &args_json, Some(&outcome)).await? {
         outcome.text.push_str("\n\n");
         outcome.text.push_str(&reason);
     }
-    Ok(outcome)
+    Ok((outcome, value))
 }
 
 fn preflight(
@@ -73,16 +102,11 @@ fn preflight(
 ) -> Result<(&'static dyn super::registry::ToolHandler, Option<String>), String> {
     let unknown = || format!("Error: unknown tool {name}");
     let handler = global_registry().handlers.get(name);
-    let is_chat_turn = ctx.is_chat_turn;
-    let chat_only = handler.is_some_and(|handler| handler.chat_only());
-    if chat_only && !is_chat_turn {
+    let spec = crate::tool_catalog::TOOL_SPECS
+        .iter()
+        .find(|spec| spec.name == name);
+    if !spec.is_some_and(|spec| ctx.policy.allows(spec)) {
         return Err(unknown());
-    }
-    if let Some(allowed) = &ctx.allowed_tools {
-        let chat_bypass = chat_only && is_chat_turn;
-        if !always_available(name) && !chat_bypass && !allowed.iter().any(|n| n == name) {
-            return Err(unknown());
-        }
     }
     let mut args = parse_args(args_json).map_err(|_| "Error: invalid arguments".to_string())?;
     let repaired_json = handler

@@ -3,7 +3,7 @@
 use crate::artifacts::uri::Uri;
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::clients::conversation::RetainedContent;
-use crate::executor::state::contracts::{MissingArtifact, StateStore};
+use crate::executor::state::contracts::{optional_content, StateStore};
 use rig_core::completion::Message;
 
 type Conversation = (
@@ -127,9 +127,14 @@ pub(crate) async fn restore_chat_snapshot(
         } else {
             "conversation"
         };
-        let json = match store.content(&uri, None).await {
-            Ok(json) => json,
-            Err(error) if current && error.downcast_ref::<MissingArtifact>().is_some() => break,
+        let json = match optional_content(store, &uri).await {
+            Ok(Some(json)) => json,
+            Ok(None) if current => break,
+            Ok(None) => {
+                return Err(RunError::Message(format!(
+                    "required conversation artifact {uri} is missing"
+                )))
+            }
             Err(error) => {
                 return Err(RunError::Message(format!(
                     "failed to read {kind} artifact {uri}: {error}"
@@ -161,8 +166,8 @@ pub(crate) async fn read_chat_conversation_with_context(
             break;
         }
         let uri = conversation_uri(t);
-        match store.content(&uri, None).await {
-            Ok(json) => match conversation_from_json(&json) {
+        match optional_content(store, &uri).await {
+            Ok(Some(json)) => match conversation_from_json(&json) {
                 Ok((msgs, turn_context, turn_retained_content)) => {
                     if !msgs.is_empty() {
                         context = turn_context;
@@ -175,7 +180,7 @@ pub(crate) async fn read_chat_conversation_with_context(
                     break;
                 }
             },
-            Err(e) if e.downcast_ref::<MissingArtifact>().is_some() => {
+            Ok(None) => {
                 break;
             }
             Err(_) => continue,
@@ -239,10 +244,29 @@ mod tests {
             true,
         )
         .unwrap();
+        assert!(restore_chat_snapshot(&store, 1).await.unwrap().0.is_empty());
+        let missing = restore_chat_snapshot(&store, 2)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains(&conversation_uri(1)), "{missing}");
         let messages = vec![Message::user("original")];
         persist_chat_conversation_turn(&store, 1, &messages)
             .await
             .unwrap();
+        let (restored, prefix_len, _) = restore_chat_snapshot(&store, 2).await.unwrap();
+        assert_eq!(restored, messages);
+        assert_eq!(prefix_len, messages.len());
+        let damaged = Uri::parse(&conversation_uri(2)).unwrap();
+        store
+            .write_into_registry(&damaged, "not json")
+            .await
+            .unwrap();
+        let error = restore_chat_snapshot(&store, 2)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&conversation_uri(2)), "{error}");
         persist_chat_conversation_turn(&store, 1001, &messages)
             .await
             .unwrap();

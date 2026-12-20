@@ -27,16 +27,6 @@ pub(crate) fn always_available(name: &str) -> bool {
     ALWAYS_AVAILABLE.contains(&name)
 }
 
-/// Whether a tool is chat-only, looked up from the [`TOOL_SPECS`] table.
-/// Returns `false` for unknown names.
-pub(super) fn is_chat_only(name: &str) -> bool {
-    TOOL_SPECS
-        .iter()
-        .find(|s| s.name == name)
-        .map(|s| s.chat_only)
-        .unwrap_or(false)
-}
-
 /// Used by `validate_tool_args` to produce rich error messages when
 /// the model sends malformed tool-call arguments. The boolean marks whether
 /// the parameter is required; optional parameters are type-checked only when

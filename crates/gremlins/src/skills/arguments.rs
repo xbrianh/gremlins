@@ -9,6 +9,56 @@ pub(super) fn replace_placeholders(
     project_root: &Path,
     run_id: &str,
 ) -> (String, bool) {
+    expand(
+        text,
+        raw_arguments,
+        names,
+        skill_dir,
+        project_root,
+        run_id,
+        false,
+    )
+    .0
+}
+
+pub(super) fn bind_command(
+    text: &str,
+    raw_arguments: &str,
+    names: &[String],
+    skill_dir: &Path,
+    project_root: &Path,
+    run_id: &str,
+) -> ((String, bool), Vec<(String, String)>) {
+    expand(
+        text,
+        raw_arguments,
+        names,
+        skill_dir,
+        project_root,
+        run_id,
+        true,
+    )
+}
+
+fn expand(
+    text: &str,
+    raw_arguments: &str,
+    names: &[String],
+    skill_dir: &Path,
+    project_root: &Path,
+    run_id: &str,
+    shell: bool,
+) -> ((String, bool), Vec<(String, String)>) {
+    let mut bindings = Vec::new();
+    let mut insert = |output: &mut String, value: &str| {
+        if shell {
+            let key = format!("__GREMLINS_SKILL_INPUT_{}", bindings.len());
+            output.push_str(&format!("${{{key}}}"));
+            bindings.push((key, value.to_owned()));
+        } else {
+            output.push_str(value);
+        }
+    };
     let raw = raw_arguments.trim();
     let arguments =
         shlex::split(raw).unwrap_or_else(|| raw.split_whitespace().map(String::from).collect());
@@ -26,17 +76,27 @@ pub(super) fn replace_placeholders(
                 .take_while(|b| *b == b'\\')
                 .count();
             if backslashes == 1 {
-                output.pop();
+                if !shell {
+                    output.pop();
+                }
                 output.push_str(&rest[..length]);
             } else {
-                output.push_str(value.unwrap_or(&rest[..length]));
+                if let Some(value) = value {
+                    insert(&mut output, value);
+                } else {
+                    output.push_str(&rest[..length]);
+                }
                 received |= takes_argument;
             }
             cursor += length;
             continue;
         }
         if let Some((length, value)) = context_placeholder(rest, skill_dir, project_root, run_id) {
-            output.push_str(&value);
+            if shell && text[..cursor].ends_with('\\') {
+                output.push_str(&rest[..length]);
+            } else {
+                insert(&mut output, &value);
+            }
             cursor += length;
             continue;
         }
@@ -44,7 +104,7 @@ pub(super) fn replace_placeholders(
         output.push(ch);
         cursor += ch.len_utf8();
     }
-    (output, received)
+    ((output, received), bindings)
 }
 
 fn argument_placeholder<'a>(

@@ -25,13 +25,14 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
         sandbox: SandboxMode::AllowAll,
-        allowed_tools: None,
+        policy: crate::clients::tools::runtime::ToolPolicy {
+            allowed_tools: None,
+            ..Default::default()
+        },
         task_fn: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),
-        discovered_skills: Arc::default(),
-        is_chat_turn: false,
         path_context: Default::default(),
     }
 }

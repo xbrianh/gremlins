@@ -880,6 +880,7 @@ mod tests {
                 landscape: true,
                 done_check: None,
                 tool_hooks: None,
+                retained_inputs: Vec::new(),
             },
             model: None,
             task_models: None,

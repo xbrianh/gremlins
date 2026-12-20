@@ -30,8 +30,7 @@ pub struct RunParams {
     /// Lifecycle hooks inherited by this run and its child tasks.
     pub(crate) tool_hooks: Option<crate::config::ToolHooks>,
     pub artifact_dir: Option<PathBuf>,
-    pub(crate) command_streams: Option<super::tools::command_streams::CommandStreams>,
-    pub(crate) background_commands: Option<super::tools::BackgroundCommands>,
+    pub(crate) command_context: Option<super::tools::CommandContext>,
     pub idle_timeout: Option<f64>,
     pub extra_env: Option<HashMap<String, String>>,
     pub expected_artifact_paths: Vec<PathBuf>,
@@ -65,11 +64,7 @@ pub struct RunParams {
     /// roles) is replayed verbatim; the run's `prompt` is applied on top as
     /// the next user message.
     pub(crate) prepopulated_conversation: Box<dyn Conversation>,
-    /// Discovered skills for this session. Session-bound so concurrent chat
-    /// sessions resolve their own project's skills instead of a shared slot.
-    pub(crate) discovered_skills: Arc<Vec<crate::skills::LoadedSkill>>,
-    /// Whether this run is a chat turn and may use chat-only tools.
-    pub(crate) is_chat_turn: bool,
+    pub(crate) session_access: crate::clients::tools::runtime::SessionAccess,
     /// Additional filesystem roots to add to the tool sandbox beyond the
     /// worktree and artifact directory. Threaded from [`GremlinConfig`].
     pub extra_sandbox_roots: Vec<PathBuf>,
@@ -100,8 +95,7 @@ impl RunParams {
             cwd: None,
             tool_hooks: None,
             artifact_dir: None,
-            command_streams: None,
-            background_commands: None,
+            command_context: None,
             idle_timeout: None,
             extra_env: None,
             expected_artifact_paths: Vec::new(),
@@ -114,8 +108,7 @@ impl RunParams {
             task_models: None,
             cancel_token: None,
             prepopulated_conversation: crate::conversation::new_blank_for_run_params(),
-            discovered_skills: Arc::default(),
-            is_chat_turn: false,
+            session_access: Default::default(),
             extra_sandbox_roots: Vec::new(),
             path_context: crate::clients::path_context::PathContext::default(),
         }
@@ -136,8 +129,7 @@ impl Clone for RunParams {
             cwd: self.cwd.clone(),
             tool_hooks: self.tool_hooks.clone(),
             artifact_dir: self.artifact_dir.clone(),
-            command_streams: self.command_streams.clone(),
-            background_commands: self.background_commands.clone(),
+            command_context: self.command_context.clone(),
             idle_timeout: self.idle_timeout,
             extra_env: self.extra_env.clone(),
             expected_artifact_paths: self.expected_artifact_paths.clone(),
@@ -150,8 +142,7 @@ impl Clone for RunParams {
             task_models: self.task_models.clone(),
             cancel_token: self.cancel_token.clone(),
             prepopulated_conversation: self.prepopulated_conversation.clone(),
-            discovered_skills: self.discovered_skills.clone(),
-            is_chat_turn: self.is_chat_turn,
+            session_access: self.session_access.clone(),
             extra_sandbox_roots: self.extra_sandbox_roots.clone(),
             path_context: self.path_context.clone(),
         }

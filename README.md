@@ -1198,7 +1198,17 @@ One backslash escapes an argument placeholder and is removed: `\$1` becomes lite
 
 When arguments are supplied but no placeholder receives one, a blank line and `ARGUMENTS: <raw arguments>` are appended to the body. Descriptions, indexes, and bundled files are never expanded.
 
+Retained skill renderings survive compaction and persistence in full. When the
+compacted prompt cannot fit all instructions, it lists omitted skill names.
+The model can retrieve the exact previously delivered instructions with
+`LoadSkill {"name": "skill-name", "recall": true}` (no `arguments`). Recall
+never reruns commands or changes invocation permissions or recency, and also
+works for operator-provided instructions. An ordinary load still rerenders the
+skill and executes its commands.
+
 ### Skill commands
+
+Unlike prose substitution, command placeholders expand through separately bound shell variables: their contents are data, never shell source. Double-quote a placeholder (for example `printf '%s' "$0"`) to pass one literal argument, including spaces and punctuation. Unquoted expansion still follows ordinary shell word splitting and globbing; single quotes suppress expansion. Escaped placeholders remain literal.
 
 Commands in the skill body run on every load, including repeated `LoadSkill` calls, before the instructions are returned and retained. Use inline `` !`command` `` syntax (at the start of a line or immediately after a space or tab), or a fenced block whose opening line is exactly three backticks followed by `!`:
 
@@ -1215,7 +1225,7 @@ Commands run sequentially through Bash in the chat's working directory with its 
 
 A failed command stops the load; no partial skill is returned or retained. Exit 0 succeeds. Exit 1 is also accepted when the final nonblank line's last command is `grep`, `egrep`, `fgrep`, `rg`, `find`, `diff`, `cmp`, `test`, `[`, `git diff`, or `git grep`. Other failures need an explicit `|| true` when intentional. Signal termination is not an accepted exit 1.
 
-Placeholders expand in commands before execution. Arguments are substituted as raw, unquoted text: quote placeholders as appropriate for your command, and do not pass untrusted arguments to shell commands. Expansion does not shell-escape values. Command output is inserted literally and is never expanded or executed again; command-looking text introduced by arguments is not parsed as a new skill command.
+Command output is inserted literally and is never expanded or executed again. Command-looking text in arguments is not parsed as a new skill command.
 
 ### settings.yaml skill overrides
 

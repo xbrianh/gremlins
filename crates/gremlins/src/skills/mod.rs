@@ -14,10 +14,17 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// A skill name and its unmodified invocation arguments, shared by chat clients.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SkillInvocation {
+    pub name: String,
+    pub arguments: String,
+}
+
 mod arguments;
 mod commands;
 use arguments::replace_placeholders;
-pub(crate) use commands::{command_allows_exit_one, SkillPiece};
+pub(crate) use commands::command_allows_exit_one;
 
 // ---------------------------------------------------------------------------
 // Skill metadata (frontmatter)
@@ -41,7 +48,7 @@ pub struct Skill {
 
     /// Guidance for choosing this skill, appended to the model index description.
     #[serde(default)]
-    pub when_to_use: String,
+    pub(crate) when_to_use: String,
 
     /// Arbitrary version string (Claude Code compatibility).
     #[serde(default)]
@@ -84,7 +91,7 @@ pub struct Skill {
 
     /// Positional argument names, used by named body placeholders.
     #[serde(default, deserialize_with = "deser_name_list")]
-    pub arguments: Vec<String>,
+    pub(crate) arguments: Vec<String>,
 
     /// Raw markdown body (everything after the `---` fence).
     #[serde(skip)]
@@ -621,12 +628,14 @@ fn render_model_entry(out: &mut String, skill: &Skill) {
     out.push('\n');
 }
 
-/// Render the skill index for the operator's `/skills` command. Hides skills
-/// with `user-invocable: false`.
+/// Skills available for operator listing, completion and explicit invocation.
+pub fn operator_visible_skills(skills: &[LoadedSkill]) -> impl Iterator<Item = &LoadedSkill> {
+    skills.iter().filter(|loaded| loaded.skill.user_invocable)
+}
+
+/// Render the operator-visible skill index for `/skills`.
 pub fn render_operator_index(skills: &[LoadedSkill]) -> String {
-    let (project, user): (Vec<_>, Vec<_>) = skills
-        .iter()
-        .filter(|s| s.skill.user_invocable)
+    let (project, user): (Vec<_>, Vec<_>) = operator_visible_skills(skills)
         .partition(|s| matches!(s.skill.source, SkillSource::Project));
 
     let mut out = String::new();
@@ -667,65 +676,64 @@ pub fn find_skill<'a>(
     name: &str,
     allow_not_invocable: bool,
 ) -> Option<&'a LoadedSkill> {
-    skills
-        .iter()
-        .find(|s| s.skill.name == name && (allow_not_invocable || s.skill.user_invocable))
+    if allow_not_invocable {
+        skills.iter().find(|s| s.skill.name == name)
+    } else {
+        operator_visible_skills(skills).find(|s| s.skill.name == name)
+    }
 }
 
-/// Split original commands before expanding each fragment independently.
-pub(crate) fn prepare_loaded_skill(
+/// A shell source template and its separately bound placeholder data.
+pub(crate) struct SkillCommand {
+    pub(crate) source: String,
+    pub(crate) bindings: Vec<(String, String)>,
+}
+
+/// Render once in source order. Command output is literal, never another template.
+pub(crate) async fn render_loaded_skill<F, Fut>(
     loaded: &LoadedSkill,
     raw_arguments: &str,
     project_root: &Path,
     run_id: &str,
-) -> Vec<SkillPiece> {
-    let mut pieces = commands::split_commands(&loaded.skill.body);
-    let mut received = false;
-    for piece in &mut pieces {
-        let (SkillPiece::Text(text) | SkillPiece::Command(text)) = piece;
-        let (expanded, consumed) = replace_placeholders(
-            text,
-            raw_arguments,
-            &loaded.skill.arguments,
-            &loaded.skill.dir,
-            project_root,
-            run_id,
-        );
-        *text = expanded;
-        received |= consumed;
-    }
-    if !raw_arguments.trim().is_empty() && !received {
-        pieces.push(SkillPiece::Text(format!(
-            "\n\nARGUMENTS: {}",
-            raw_arguments.trim()
-        )));
-    }
-    pieces
-}
-
-/// Assemble literal outputs in command order; never expand or execute them.
-/// The caller must provide exactly one output per command.
-pub(crate) fn finish_loaded_skill(
-    loaded: &LoadedSkill,
-    prepared: &[SkillPiece],
-    outputs: &[String],
-) -> String {
-    assert_eq!(
-        prepared
-            .iter()
-            .filter(|p| matches!(p, SkillPiece::Command(_)))
-            .count(),
-        outputs.len()
-    );
-    let mut outputs = outputs.iter();
+    mut run: F,
+) -> Result<String, String>
+where
+    F: FnMut(SkillCommand) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
     let mut out = format!("### {}\n\n", loaded.skill.name);
-    for piece in prepared {
+    let mut received = false;
+    for piece in commands::split_commands(&loaded.skill.body) {
         match piece {
-            SkillPiece::Text(text) => out.push_str(text),
-            SkillPiece::Command(_) => {
-                out.push_str(outputs.next().unwrap().trim_end_matches(['\r', '\n']))
+            commands::SkillPiece::Text(text) => {
+                let (text, consumed) = replace_placeholders(
+                    &text,
+                    raw_arguments,
+                    &loaded.skill.arguments,
+                    &loaded.skill.dir,
+                    project_root,
+                    run_id,
+                );
+                received |= consumed;
+                out.push_str(&text);
+            }
+            commands::SkillPiece::Command(source) => {
+                let ((source, consumed), bindings) = arguments::bind_command(
+                    &source,
+                    raw_arguments,
+                    &loaded.skill.arguments,
+                    &loaded.skill.dir,
+                    project_root,
+                    run_id,
+                );
+                received |= consumed;
+                let output = run(SkillCommand { source, bindings }).await?;
+                out.push_str(output.trim_end_matches(['\r', '\n']));
             }
         }
+    }
+    if !raw_arguments.trim().is_empty() && !received {
+        out.push_str(&format!("\n\nARGUMENTS: {}", raw_arguments.trim()));
     }
     out.push_str(&format!(
         "\n\n**Skill directory:** `{}`\n",
@@ -738,7 +746,7 @@ pub(crate) fn finish_loaded_skill(
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 /// Build the trusted, model-visible skill index for the system prompt.
@@ -764,128 +772,6 @@ pub(crate) fn build_system_prompt_section(all_skills: &[LoadedSkill]) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn skill_preparation_and_assembly_table() {
-        for (body, arguments, expected_commands, outputs, expected_body) in [
-            ("plain", "", vec![], vec![], "plain"),
-            (
-                "!`echo $0`",
-                "hello",
-                vec!["echo hello"],
-                vec!["hello\r\n"],
-                "hello",
-            ),
-            (
-                "before !`one` and !`two`.",
-                "",
-                vec!["one", "two"],
-                vec!["A\n", "B\r\n"],
-                "before A and B.",
-            ),
-            (
-                "é\t!`echo ok`",
-                "",
-                vec!["echo ok"],
-                vec![" yes \n"],
-                "é\t yes ",
-            ),
-            ("x!`no` !`` !`  `", "", vec![], vec![], "x!`no` !`` !`  `"),
-            ("KEY=!`echo text`", "", vec![], vec![], "KEY=!`echo text`"),
-            ("\u{b}!`pwd`", "", vec![], vec![], "\u{b}!`pwd`"),
-            ("!`not\nclosed`", "", vec![], vec![], "!`not\nclosed`"),
-            ("!`unclosed", "", vec![], vec![], "!`unclosed"),
-            (
-                "```!\necho $issue\nrg x\n```\nafter",
-                "hello",
-                vec!["echo hello\nrg x\n"],
-                vec!["result\n"],
-                "result\nafter",
-            ),
-            (
-                "```!\r\necho x\r\n```\r\nafter",
-                "",
-                vec!["echo x\n"],
-                vec!["result\r\n"],
-                "result\nafter",
-            ),
-            ("```!\n\n```", "", vec![], vec![], "```!\n\n```"),
-            (
-                "```!\necho !`not executed`",
-                "",
-                vec![],
-                vec![],
-                "```!\necho !`not executed`",
-            ),
-            (
-                " ```!\necho x\n```",
-                "",
-                vec![],
-                vec![],
-                " ```!\necho x\n```",
-            ),
-            (
-                "```! extra\necho x\n```",
-                "",
-                vec![],
-                vec![],
-                "```! extra\necho x\n```",
-            ),
-            (
-                "$ARGUMENTS",
-                "!`not executed`",
-                vec![],
-                vec![],
-                "!`not executed`",
-            ),
-            (
-                "!`echo ok`",
-                "!`not executed`",
-                vec!["echo ok"],
-                vec!["$0 !`also literal`\r\n"],
-                "$0 !`also literal`\n\nARGUMENTS: !`not executed`",
-            ),
-            (
-                "$9 !`echo $9`",
-                "one",
-                vec!["echo $9"],
-                vec!["out"],
-                "$9 out\n\nARGUMENTS: one",
-            ),
-        ] {
-            let loaded = LoadedSkill {
-                skill: Skill {
-                    name: "example".into(),
-                    body: body.into(),
-                    arguments: vec!["issue".into()],
-                    dir: PathBuf::from("/skills/example"),
-                    ..Default::default()
-                },
-                files: vec![],
-            };
-            let prepared =
-                prepare_loaded_skill(&loaded, arguments, Path::new("/project"), "run-123");
-            let commands: Vec<_> = prepared
-                .iter()
-                .filter_map(|piece| match piece {
-                    SkillPiece::Command(command) => Some(command.as_str()),
-                    SkillPiece::Text(_) => None,
-                })
-                .collect();
-            assert_eq!(commands, expected_commands, "{body:?}");
-            let outputs = outputs.into_iter().map(String::from).collect::<Vec<_>>();
-            let assembled = finish_loaded_skill(&loaded, &prepared, &outputs);
-            let assembled_body = assembled
-                .strip_prefix("### example\n\n")
-                .unwrap()
-                .split_once("\n\n**Skill directory:**")
-                .unwrap()
-                .0;
-            assert_eq!(assembled_body, expected_body, "{body:?}");
-        }
-    }
-
-    // ── Boolean deserialization ──
 
     #[test]
     fn bool_true_variants() {
@@ -915,26 +801,23 @@ mod tests {
 
     #[test]
     fn allowed_tools_space_separated() {
-        let yaml = "allowed-tools: Bash Read Grep\narguments: issue target\n";
+        let yaml = "allowed-tools: Bash Read Grep\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read", "Grep"]);
-        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     #[test]
     fn allowed_tools_comma_separated() {
-        let yaml = "allowed-tools: Bash, Read, Grep\narguments: issue, target\n";
+        let yaml = "allowed-tools: Bash, Read, Grep\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read", "Grep"]);
-        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     #[test]
     fn allowed_tools_yaml_list() {
-        let yaml = "allowed-tools:\n  - Bash\n  - Read\narguments:\n  - issue\n  - target\n";
+        let yaml = "allowed-tools:\n  - Bash\n  - Read\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read"]);
-        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     // ── Frontmatter parsing ──
@@ -942,10 +825,11 @@ mod tests {
     #[test]
     fn parse_with_frontmatter() {
         let text =
-            "---\nname: my-skill\ndescription: does things\n---\n\n# Body\n\nInstructions here.\n";
+            "---\nname: my-skill\ndescription: does things\narguments: issue target\n---\n\n# Body\n\nInstructions here.\n";
         let skill = parse_skill_text(text).unwrap();
         assert_eq!(skill.name, "my-skill");
         assert_eq!(skill.description, "does things");
+        assert_eq!(skill.arguments, vec!["issue", "target"]);
         assert_eq!(skill.body.trim(), "# Body\n\nInstructions here.");
     }
 

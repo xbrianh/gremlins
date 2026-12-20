@@ -1,4 +1,4 @@
-use super::app::SkillInvocation;
+use gremlins::skills::SkillInvocation;
 
 /// Reserved slash commands, including controls for selected executions.
 pub const BUILTIN_COMMANDS: &[&str] = &[

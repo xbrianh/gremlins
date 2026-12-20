@@ -35,6 +35,7 @@ struct PendingTurn {
     system_prompt: String,
     task_models: Option<IndexMap<String, String>>,
     tool_hooks: Option<crate::config::StageHooks>,
+    retained_content: Vec<RetainedContent>,
 }
 
 /// A stage-factory definition for the persistent chat-session gremlin.
@@ -55,8 +56,6 @@ pub struct ChatDefinition {
     prompt_cache_key: PromptCacheKey,
     /// Automatic-compaction permission lasts for this live session only.
     automatic_compaction_gate: AutomaticCompactionGate,
-    /// Content delivered with the current turn that survives compaction.
-    initial_retained_content: Vec<RetainedContent>,
     /// The base system prompt, carrying the repository-context block.
     /// Kept for potential fallback use; currently the supervisor always
     /// provides a per-turn system prompt via [`set_pending`].
@@ -85,7 +84,6 @@ impl ChatDefinition {
             default_model,
             prompt_cache_key: PromptCacheKey::new(),
             automatic_compaction_gate: AutomaticCompactionGate::new(),
-            initial_retained_content: Vec::new(),
             _system_prompt: system_prompt,
             turn: 0,
             pending: None,
@@ -99,10 +97,6 @@ impl ChatDefinition {
 
     pub(crate) fn automatic_compaction_gate(&self) -> AutomaticCompactionGate {
         self.automatic_compaction_gate.clone()
-    }
-
-    pub(crate) fn initial_retained_content(&self) -> &[RetainedContent] {
-        &self.initial_retained_content
     }
 
     /// Store an operator prompt for consumption by the next [`next_stage`] call.
@@ -132,7 +126,6 @@ impl ChatDefinition {
         tool_hooks: Option<crate::config::StageHooks>,
         retained_content: Vec<RetainedContent>,
     ) {
-        self.initial_retained_content = retained_content;
         let text = if self.interrupted {
             self.interrupted = false;
             format!("Your previous response was interrupted.\n\n{prompt}")
@@ -145,6 +138,7 @@ impl ChatDefinition {
             system_prompt: system_prompt.to_string(),
             task_models,
             tool_hooks,
+            retained_content,
         });
     }
 
@@ -266,6 +260,7 @@ impl GremlinDefinition for ChatDefinition {
             system_prompt,
             task_models,
             tool_hooks,
+            retained_content,
         } = match self.pending.take() {
             Some(p) => p,
             None => return Ok(ExecutorStage::Done),
@@ -287,6 +282,7 @@ impl GremlinDefinition for ChatDefinition {
         let agent = Agent {
             name: stage_name.clone(),
             prompts: vec![prompt],
+            retained_inputs: retained_content,
             options,
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
@@ -431,11 +427,37 @@ mod tests {
             model("openai/gpt-4"),
             "sys".into(),
         );
-        def.set_pending("turn 1", &model("openai/gpt-4"), "sys", None);
-        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0001");
+        let instructions = vec![RetainedContent {
+            key: "skill:requested".into(),
+            text: "keep these instructions".into(),
+        }];
+        def.set_pending_with_hooks(
+            "turn 1",
+            &model("openai/gpt-4"),
+            "sys",
+            None,
+            None,
+            instructions.clone(),
+        );
+        let first = def.next_stage().await.unwrap();
+        assert_eq!(first.name(), "chat-0001");
+        let ExecutorStage::Agent { stage, .. } = first else {
+            unreachable!()
+        };
+        assert_eq!(stage.prompts, ["turn 1"]);
+        assert_eq!(stage.retained_inputs, instructions);
+        assert!(matches!(
+            def.next_stage().await.unwrap(),
+            ExecutorStage::Done
+        ));
 
         def.set_pending("turn 2", &model("openai/gpt-4"), "sys", None);
-        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0002");
+        let second = def.next_stage().await.unwrap();
+        assert_eq!(second.name(), "chat-0002");
+        let ExecutorStage::Agent { stage, .. } = second else {
+            unreachable!()
+        };
+        assert!(stage.retained_inputs.is_empty());
 
         def.set_pending("turn 3", &model("openai/gpt-4"), "sys", None);
         assert_eq!(def.next_stage().await.unwrap().name(), "chat-0003");

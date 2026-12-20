@@ -1,3 +1,4 @@
+use gremlins::skills::SkillInvocation;
 use std::collections::HashMap;
 
 use gremlins::definition::StaticDefinition;
@@ -61,12 +62,6 @@ pub(crate) enum WatchRow {
         run_id: String,
         key: super::stage_tree::RowKey,
     },
-}
-
-#[derive(Debug, Clone)]
-pub struct SkillInvocation {
-    pub name: String,
-    pub arguments: String,
 }
 
 /// Application state for the TUI.

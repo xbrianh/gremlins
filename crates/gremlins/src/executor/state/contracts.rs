@@ -60,6 +60,18 @@ pub struct DuplicateArtifact {
     pub incoming: String,
 }
 
+/// Read an optional artifact without hiding storage or decoding failures.
+pub(crate) async fn optional_content(
+    store: &dyn StateStore,
+    uri: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    match store.content(uri, None).await {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.is::<MissingArtifact>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Controls behaviour when a key being merged is already registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Collision {

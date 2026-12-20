@@ -380,6 +380,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -406,6 +407,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -434,6 +436,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let err = prepare_agent(&agent, &store, &store, "", &fw)
@@ -455,6 +458,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         for (reference, scope, expected) in [
             ("{loop_iter@0-0}", "1~outer~3~inner~2", "1~outer~3~inner~2"),
@@ -489,6 +493,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "1~my-agent~3", &fw)
@@ -521,6 +526,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "1~my-agent~2", &fw)
@@ -543,6 +549,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -592,6 +599,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -614,6 +622,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -639,6 +648,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::from([("name".to_string(), "my-agent".to_string())]);
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -666,6 +676,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -690,6 +701,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         }
     }
 
@@ -724,6 +736,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let mut prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
             .await
@@ -755,6 +768,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
             .await
@@ -783,6 +797,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -805,6 +820,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
         let mut prepared = prepare_agent(&agent, &store, &store, "", &fw)
@@ -841,6 +857,7 @@ mod tests {
             landscape: true,
             done_check: None,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         let fw = HashMap::from([
             ("value".to_string(), value.to_string()),

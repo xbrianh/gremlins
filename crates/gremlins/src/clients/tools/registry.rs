@@ -81,13 +81,6 @@ pub(crate) trait ToolHandler: Send + Sync {
         Vec::new()
     }
 
-    /// Whether this tool is available only in chat turns. The dispatch layer
-    /// gates on this instead of comparing tool names. Mischief, WebSearch,
-    /// and LoadSkill return `true`.
-    fn chat_only(&self) -> bool {
-        false
-    }
-
     /// Normalize arguments before schema validation. Return whether they changed,
     /// or a validation diagnostic if they could not be decoded.
     fn repair_args(&self, _args: &mut serde_json::Value) -> Result<bool, String> {

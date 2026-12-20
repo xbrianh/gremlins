@@ -62,20 +62,14 @@ async fn pipeline_history(
     store: &dyn crate::executor::state::contracts::StateStore,
     uri: &str,
 ) -> Result<Option<Vec<Message>>, RunError> {
-    match store.content(uri, None).await {
-        Ok(json) => {
+    match crate::executor::state::contracts::optional_content(store, uri).await {
+        Ok(Some(json)) => {
             let messages = messages_from_conversation(&json).map_err(|error| {
                 RunError::Message(format!("conversation artifact {uri} unparseable: {error}"))
             })?;
             Ok((!messages.is_empty()).then_some(messages))
         }
-        Err(error)
-            if error
-                .downcast_ref::<crate::executor::state::contracts::MissingArtifact>()
-                .is_some() =>
-        {
-            Ok(None)
-        }
+        Ok(None) => Ok(None),
         Err(error) => Err(RunError::Message(format!(
             "failed to read conversation artifact {uri}: {error}"
         ))),
@@ -306,12 +300,12 @@ pub(crate) async fn run_agent_with_client(
             conv = conv
                 .with_prompt_cache_key(chat.prompt_cache_key())
                 .with_automatic_compaction_gate(chat.automatic_compaction_gate());
-            for item in chat.initial_retained_content() {
-                conv.retain_content(item.clone());
-            }
-            initial_retained_content = conv.retained_content().to_vec();
         }
     }
+    for item in &agent.retained_inputs {
+        conv.retain_content(item.clone());
+    }
+    initial_retained_content = conv.retained_content().to_vec();
     if is_chat && threshold_override.is_none() {
         conv.disable_automatic_compaction();
     }
@@ -397,23 +391,19 @@ pub(crate) async fn run_agent_with_client(
             .as_ref()
             .map(|hooks| hooks.bind(gremlin.project_root.clone())),
         artifact_dir: Some(artifact_dir.clone()),
-        command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
-            gremlin.state.store_handle(),
-        )),
+        command_context: Some(gremlin.command_context(Some(stage_env))),
         idle_timeout: None,
-        extra_env: Some(stage_env),
+        extra_env: None,
         expected_artifact_paths: Vec::new(),
         done: done_assessment,
         system_prompt: Some(system_prompt),
         gremlin_id: Some(gremlin.id.to_string()),
-        base_env: Some(gremlin.env.clone()),
+        base_env: None,
         allow_all: prepared.allow_all,
         task_models,
         cancel_token: gremlin.cancel_token.clone(),
-        background_commands: gremlin.background_commands.clone(),
         prepopulated_conversation,
-        is_chat_turn: gremlin.is_chat_turn,
-        discovered_skills: gremlin.discovered_skills.clone(),
+        session_access: gremlin.session_access.clone(),
         extra_sandbox_roots: gremlin.extra_sandbox_roots.clone(),
         path_context: {
             let mut path_context = crate::clients::path_context::PathContext::new(&prepared.prompt);
@@ -666,6 +656,7 @@ mod tests {
         use rig_core::test_utils::MockStreamEvent;
 
         const BODY: &str = "verbatim retained body\n";
+        const REQUESTED: &str = "new instructions delivered with the interrupted turn\n";
         const SUMMARY: &str = "compacted chat summary";
         struct RetentionBackend {
             calls: std::sync::atomic::AtomicUsize,
@@ -712,8 +703,16 @@ mod tests {
                     _ => {
                         assert_eq!(
                             params.prepopulated_conversation.retained_content(),
-                            vec![item]
+                            vec![RetainedContent {
+                                key: item.key,
+                                text: REQUESTED.into()
+                            }]
                         );
+                        let mut conversation = params.prepopulated_conversation;
+                        conversation.retain_content(RetainedContent {
+                            key: "skill:cancelled-tool-load".into(),
+                            text: "must not survive cancellation".into(),
+                        });
                         Err(ClientError::Cancelled)
                     }
                 }
@@ -754,11 +753,25 @@ mod tests {
             first["retained_content"],
             json!([{"key": "retained:example", "text": BODY}])
         );
-        assert!(matches!(fixture.run(2).await, Err(RunError::Cancelled)));
+        let (mut node, invocation) = fixture.stage(2, CHAT_A).await;
+        let ExecutorStage::Agent { stage, .. } = &mut node else {
+            unreachable!()
+        };
+        stage.retained_inputs.push(RetainedContent {
+            key: "retained:example".into(),
+            text: REQUESTED.into(),
+        });
+        assert!(matches!(
+            fixture.execute(&node, &invocation).await,
+            Err(RunError::Cancelled)
+        ));
         fixture.reopen();
         let interrupted: serde_json::Value =
             serde_json::from_str(&conversation(&fixture.gremlin, 2).await).unwrap();
-        assert_eq!(interrupted["retained_content"], first["retained_content"]);
+        assert_eq!(
+            interrupted["retained_content"],
+            json!([{ "key": "retained:example", "text": REQUESTED }])
+        );
         assert!(!interrupted["messages"].as_array().unwrap().is_empty());
 
         // The cancelled stage has persisted its prompt; no turn is active now.
@@ -789,14 +802,14 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&store.content(&conversation_uri(1), None).await.unwrap())
                 .unwrap();
-        assert_eq!(saved["retained_content"], first["retained_content"]);
+        assert_eq!(saved["retained_content"], interrupted["retained_content"]);
         let (history, _, retained) =
             read_chat_conversation_with_context(store.as_ref(), None).await;
         assert_eq!(
             retained,
             vec![RetainedContent {
                 key: "retained:example".into(),
-                text: BODY.into()
+                text: REQUESTED.into()
             }]
         );
         assert_eq!(history.len(), 2);
@@ -808,7 +821,7 @@ mod tests {
         let [rig_core::message::UserContent::Text(text)] = contents.as_slice() else {
             panic!("expected one user text");
         };
-        assert!(text.text.contains(BODY));
+        assert!(text.text.contains(REQUESTED));
         session.teardown(true).await;
     }
 

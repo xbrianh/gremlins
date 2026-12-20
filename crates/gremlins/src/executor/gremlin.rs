@@ -337,10 +337,7 @@ pub struct Gremlin {
     /// parallel group's `model:` (or its outer composite's `model:`) keeps
     /// beating the selected profile's stage map.
     pub(crate) enclosing_model: Option<ModelURI>,
-    /// Whether this run is a chat turn and may use chat-only tools.
-    pub(crate) is_chat_turn: bool,
-    /// Skills discovered for this session at turn start.
-    pub(crate) discovered_skills: Arc<Vec<crate::skills::LoadedSkill>>,
+    pub(crate) session_access: crate::clients::tools::runtime::SessionAccess,
     /// Additional sandbox roots carried forward from [`GremlinConfig`].
     /// Threaded through [`Gremlin::cwd_extra_sandbox_roots`] →
     /// [`crate::clients::backend::RunParams::extra_sandbox_roots`] →
@@ -352,6 +349,25 @@ pub struct Gremlin {
     /// Shared with the supervisor so abort cannot drop queued native usage.
     pub(crate) accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
     pub(crate) run_log: Option<super::run_log::RunLog>,
+}
+
+impl Gremlin {
+    /// Build command resources at the executor boundary, before entering client code.
+    pub(crate) fn command_context(
+        &self,
+        extra_env: Option<std::collections::HashMap<String, String>>,
+    ) -> crate::clients::tools::CommandContext {
+        crate::clients::tools::CommandContext {
+            cwd: Some(self.cwd()),
+            base_env: Some(self.env.clone()),
+            extra_env,
+            command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
+                self.state.store_handle(),
+            )),
+            background_commands: self.background_commands.clone(),
+            max_tool_output_bytes: self.runtime_config.limits.max_tool_output_bytes,
+        }
+    }
 }
 
 impl Gremlin {
@@ -618,8 +634,7 @@ impl Gremlin {
             clean_cmds: Vec::new(),
             enclosing_task_models,
             enclosing_model,
-            is_chat_turn: false,
-            discovered_skills: Arc::default(),
+            session_access: Default::default(),
             extra_sandbox_roots: Vec::new(),
             native_definition: None,
             accounting: Default::default(),

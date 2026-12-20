@@ -19,16 +19,19 @@ async fn loaded_skill_is_available_immediately_and_survives_automatic_compaction
     static SUMMARIES: AtomicUsize = AtomicUsize::new(0);
     SUMMARIES.store(0, Ordering::SeqCst);
     let mut fixture = LoopFixture::new();
-    fixture.ctx.params.is_chat_turn = true;
-    fixture.ctx.params.discovered_skills = Arc::new(vec![crate::skills::LoadedSkill {
-        skill: crate::skills::Skill {
-            name: "pdf".into(),
-            body: BODY.into(),
-            dir: fixture.path.join("pdf-skill"),
-            ..Default::default()
-        },
-        files: vec![std::path::PathBuf::from("scripts/render.py")],
-    }]);
+
+    fixture.ctx.params.session_access =
+        crate::clients::tools::runtime::SessionAccess::Session(Arc::new(vec![
+            crate::skills::LoadedSkill {
+                skill: crate::skills::Skill {
+                    name: "pdf".into(),
+                    body: BODY.into(),
+                    dir: fixture.path.join("pdf-skill"),
+                    ..Default::default()
+                },
+                files: vec![std::path::PathBuf::from("scripts/render.py")],
+            },
+        ]));
     let mut conversation = StandardConversation::new(
         "use the pdf skill",
         false,

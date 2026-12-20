@@ -10,10 +10,6 @@ pub(crate) struct LoadSkillTool;
 
 #[async_trait]
 impl ToolHandler for LoadSkillTool {
-    fn chat_only(&self) -> bool {
-        true
-    }
-
     async fn invoke(
         &self,
         _id: &str,
@@ -39,7 +35,20 @@ pub(crate) async fn load_skill_invoke(
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or("Error: missing 'name' for LoadSkill tool")?;
-    let loaded = crate::skills::find_skill(&ctx.discovered_skills, name, true)
+    if args.get("recall").and_then(|value| value.as_bool()) == Some(true) {
+        if args.get("arguments").is_some() {
+            return Err("Error: LoadSkill recall does not accept arguments".into());
+        }
+        let item = conv
+            .retained_by_key(name)
+            .ok_or_else(|| format!("Error: no retained instructions for skill {name:?}"))?;
+        return Ok(ToolOutcome {
+            text: item.text.clone(),
+            status: ToolStatus::Succeeded,
+            retained_content: None,
+        });
+    }
+    let loaded = crate::skills::find_skill(ctx.policy.session.catalog(), name, true)
         .ok_or_else(|| format!("Error: skill {name:?} not found"))?;
     if loaded.skill.disable_model_invocation {
         return Err(format!(
@@ -59,8 +68,8 @@ pub(crate) async fn load_skill_invoke(
         .ok_or("Error: missing run ID for LoadSkill tool")?;
     let item = RetainedContent {
         key: loaded.skill.name.clone(),
-        text: crate::clients::tools::render_skill(
-            &ctx.command_context,
+        text: crate::clients::tools::skill_renderer::render_model_skill(
+            ctx,
             loaded,
             arguments,
             project_root,
@@ -68,10 +77,7 @@ pub(crate) async fn load_skill_invoke(
         )
         .await?,
     };
-    let already_loaded = conv
-        .retained_content()
-        .iter()
-        .any(|old| old.key == item.key && old.text == item.text);
+    let already_loaded = conv.contains_retained(&item);
     let text = if already_loaded {
         format!(
             "Skill {:?} is already loaded; its instructions still apply.",

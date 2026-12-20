@@ -92,6 +92,7 @@ impl Gremlin {
         log::debug!("fork: child {child_id} ready (parent {parent_id})");
 
         Ok(Gremlin {
+            session_access: Default::default(),
             id: child_gremlin_id,
             definition_path: child_definition_path
                 .map(Path::to_path_buf)
@@ -116,8 +117,6 @@ impl Gremlin {
             clean_cmds: self.clean_cmds.clone(),
             enclosing_task_models: enclosing_task_models.cloned(),
             enclosing_model: effective_model.cloned(),
-            is_chat_turn: false,
-            discovered_skills: Default::default(),
             extra_sandbox_roots: self.extra_sandbox_roots.clone(),
             native_definition: None,
             accounting: Default::default(),

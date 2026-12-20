@@ -11,7 +11,7 @@ use crate::clients::tools::util::{parse_args, req_str};
 use crate::events::ToolStatus;
 
 use crate::clients::tools::running_command::{
-    apply_env_to_command, emit_live_lines, LineScanner, LiveOutputTarget, ProcessGroupGuard,
+    apply_env_to_command, emit_live_lines, LineScanner, ProcessGroupGuard,
 };
 
 const WEBSEARCH_TIMEOUT_SECS: u64 = 30;
@@ -20,10 +20,6 @@ pub(crate) struct WebSearchTool;
 
 #[async_trait]
 impl ToolHandler for WebSearchTool {
-    fn chat_only(&self) -> bool {
-        true
-    }
-
     fn title_detail(&self, args: &serde_json::Value) -> Option<String> {
         str_detail(args, "url")
     }
@@ -143,11 +139,7 @@ async fn try_websearch_invoke_with_cap(
     let args = parse_args(args_json)?;
     let url = req_str(&args, "url")?;
     let call = format_tool_call_parts("WebSearch", &args);
-    let target = LiveOutputTarget {
-        route: ctx.route.clone(),
-        id: format!("{}{}", ctx.id_prefix, id),
-        call,
-    };
+    let target = ctx.output_target(id, "WebSearch", &call);
     let timeout_secs = args
         .get("timeout")
         .and_then(|v| v.as_u64())
@@ -220,7 +212,7 @@ async fn try_websearch_invoke_with_cap(
                             }
                             let take = n.min(remaining);
                             out.extend_from_slice(&out_buf[..take]);
-                            emit_live_lines(&target, "WebSearch", &out, &mut out_scanner, false)
+                            emit_live_lines(&target, &out, &mut out_scanner, false)
                                 .await;
                             if take < n {
                                 capped = true;
@@ -246,7 +238,7 @@ async fn try_websearch_invoke_with_cap(
                             if body_room > 0 {
                                 let take = n.min(err_room);
                                 err.extend_from_slice(&err_buf[..take]);
-                                emit_live_lines(&target, "WebSearch", &err, &mut err_scanner, false)
+                                emit_live_lines(&target, &err, &mut err_scanner, false)
                                     .await;
                             } else if err_room == 0 {
                                 stderr_done = true;
@@ -256,8 +248,8 @@ async fn try_websearch_invoke_with_cap(
                 }
             }
         }
-        emit_live_lines(&target, "WebSearch", &out, &mut out_scanner, true).await;
-        emit_live_lines(&target, "WebSearch", &err, &mut err_scanner, true).await;
+        emit_live_lines(&target, &out, &mut out_scanner, true).await;
+        emit_live_lines(&target, &err, &mut err_scanner, true).await;
         capped
     };
     let capped = match tokio::time::timeout(Duration::from_secs(timeout_secs), read_all).await {

@@ -289,6 +289,7 @@ impl AgentBuilder {
             landscape: self.landscape,
             done_check: self.done_check,
             tool_hooks: None,
+            retained_inputs: Vec::new(),
         };
         Ok(StageSpec::Agent {
             skip_if_exists: self.skip_if_exists,
