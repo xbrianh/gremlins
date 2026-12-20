@@ -82,7 +82,7 @@ struct Coordinator {
 
 impl Coordinator {
     async fn event(&mut self, event: crate::daemon_client::SessionEvent) {
-        handle_watch_coordinator_event(
+        let unhandled = handle_watch_coordinator_event(
             event,
             &mut self.app,
             &mut self.live,
@@ -94,8 +94,8 @@ impl Coordinator {
             &mut self.log,
             &self.log_tx,
         )
-        .await
-        .unwrap();
+        .await;
+        assert!(unhandled.is_none(), "watch event should be handled");
     }
 
     async fn bus(&mut self, event: Value) {

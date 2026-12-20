@@ -1157,7 +1157,7 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     }
 }
 
-/// Handle inline-watch ownership before the remaining session routes.
+/// Handle inline-watch ownership, returning unhandled events for the remaining session routes.
 #[allow(clippy::too_many_arguments)]
 async fn handle_watch_coordinator_event<B: ratatui::backend::Backend>(
     event: crate::daemon_client::SessionEvent,
@@ -1170,7 +1170,7 @@ async fn handle_watch_coordinator_event<B: ratatui::backend::Backend>(
     watch_seeds: &mut watch_seed::WatchSeeds,
     watch_log: &mut watch_log::WatchLog,
     watch_log_tx: &mpsc::UnboundedSender<watch_log::ResultEvent>,
-) -> Result<(), crate::daemon_client::SessionEvent> {
+) -> Option<crate::daemon_client::SessionEvent> {
     use crate::daemon_client::SessionEvent;
     match event {
         SessionEvent::Bus(record) => {
@@ -1225,9 +1225,9 @@ async fn handle_watch_coordinator_event<B: ratatui::backend::Backend>(
                 apply_watch_frame(app, live_area, &raw, id, &follow.live_id());
             }
         }
-        event => return Err(event),
+        event => return Some(event),
     }
-    Ok(())
+    None
 }
 
 /// What a `Ctrl+W` press should do given the current app state.
@@ -2754,8 +2754,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     session_event, &mut app, live_area, session, &mut watch_follow,
                     &store_tx, &mut status_reads, &mut watch_seeds, &mut watch_log, &watch_log_tx,
                 ).await {
-                    Ok(()) => continue,
-                    Err(event) => event,
+                    None => continue,
+                    Some(event) => event,
                 };
                 match session_event {
                 crate::daemon_client::SessionEvent::Bus(_)
