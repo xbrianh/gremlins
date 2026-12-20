@@ -654,6 +654,7 @@ fn agent_from_json(
             "skip_if_exists",
             "type",
             "prompt",
+            "hooks",
             "options",
             "interpolation",
             "model",
@@ -699,7 +700,26 @@ fn agent_from_json(
         builder = builder.task_models(tc);
     }
 
-    builder.build()
+    let hooks = json_agent_hooks(mapping)?;
+    let mut spec = builder.build()?;
+    if let StageSpec::Agent { stage, .. } = &mut spec {
+        stage.tool_hooks = hooks;
+    }
+    Ok(spec)
+}
+
+fn json_agent_hooks(
+    mapping: &Map<String, Value>,
+) -> Result<Option<config::StageHooks>, SchemaError> {
+    let Some(value) = mapping.get("hooks") else {
+        return Ok(None);
+    };
+    if !value.is_object() {
+        return Err(SchemaError::Generic("agent hooks must be an object".into()));
+    }
+    let hooks: config::DefinitionHooks = serde_json::from_value(value.clone())
+        .map_err(|error| SchemaError::Generic(format!("invalid agent hooks: {error}")))?;
+    Ok(Some(config::StageHooks::Definition(hooks)))
 }
 
 /// Build an [`ExecBuilder`] from a JSON stage mapping.

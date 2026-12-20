@@ -153,7 +153,7 @@ async fn stop_reminder(
     let reason = tokio::select! {
         biased;
         _ = context.cancel.cancelled() => return Err(cancelled_error()),
-        reason = tools::run_stop_hooks(context.tool_ctx) => reason,
+        reason = tools::run_stop_hooks(context.tool_ctx) => reason?,
     };
     let Some(reason) = reason else {
         return Ok(None);

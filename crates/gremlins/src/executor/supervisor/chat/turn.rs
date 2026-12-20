@@ -221,7 +221,7 @@ async fn run_turn(
         chat_model,
         task_models,
         limits,
-        chat_hooks,
+        tool_hooks,
         system_prompt,
         project_root,
         env,
@@ -377,7 +377,7 @@ async fn run_turn(
         .as_any_mut()
         .and_then(|a| a.downcast_mut::<ChatDefinition>())
         .expect("chat gremlin must carry a ChatDefinition")
-        .set_pending_with_hooks(&text, &chat_model, &system_prompt, task_models, chat_hooks);
+        .set_pending_with_hooks(&text, &chat_model, &system_prompt, task_models, tool_hooks);
     // Keep the state.json `model` field in sync.
     let state_patch = serde_json::json!({ "model": chat_model.to_string() });
     if let Some(fields) = state_patch.as_object() {

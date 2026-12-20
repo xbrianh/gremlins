@@ -100,6 +100,49 @@ the header. Description, invocation visibility, license, compatibility and
 metadata are not stored in the snapshot. Pipeline-only keys in recipes, and
 recipe-only keys in pipelines, are errors.
 
+## Pre-tool hooks
+
+The pipeline header and `config` fences on `agent`, `sequence`, `parallel`, and
+`use` accept:
+
+```text
+hooks.pre-tool-use.Bash[]: $GREMLINS_BIN/guard-bash
+hooks.pre-tool-use[]: $GREMLINS_BIN/log-tool
+```
+
+A selector is an exact registered tool name other than `Done`; omitting it
+matches every tool. Blank commands, unknown tools, other events, and hooks on
+other blocks (including recipe headers) are errors with file and line. A scope
+with hooks must have an agent beneath it.
+
+Expansion adds hooks to every descendant agent: header first, enclosing scopes
+outermost first, and agent hooks last. Within each block, declaration order is
+preserved across both key forms. Inner scopes cannot clear or replace hooks.
+Commands receive no binding or loop substitution and do not count as input or
+output uses. Recipe `{{options.x}}` placeholders still expand.
+
+Commands run with `sh -c` in the agent's working directory, with the Bash
+environment and `GREMLINS_PROJECT_ROOT` set to the run's project root. Each has a
+300-second limit and receives JSON on stdin: `hook_event_name` (`pre-tool-use`),
+`cwd`, `run_id`, `stage`, `tool_name`, and `tool_input` (the repaired arguments).
+Exit 0 allows execution. Exit 2 stops the hook list and rejects the call, giving
+the model stderr or a default event-and-command reason. Any other exit, signal,
+timeout, or launch failure prevents execution and fails the stage without retry;
+the error identifies the event, command, and failure. Other tool calls in the turn
+are cancelled. These rules also apply inside `Task` workers at any depth. In
+chat, broken settings hooks warn and continue instead.
+
+Only agents carry hooks in expanded JSON:
+
+```json
+"hooks": {"pre-tool-use": [{"tool": "Bash", "command": "$GREMLINS_BIN/guard-bash"}]}
+```
+
+Omit `tool` to match every tool. Saved definitions retain hooks for resumed runs
+and parallel children. `gremlins validate` lists each agent's hooks in execution
+order. Runs use only their definition's hooks, never hooks from `settings.yaml`,
+even when launched from chat. Definitions do not support post-tool or stop hooks.
+
 ## Stage tree and names
 
 An unindented ATX heading `# @kind name` opens a block outside fences. Kinds are

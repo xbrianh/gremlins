@@ -60,6 +60,15 @@ pub(super) fn translate(
             )
         })
         .collect();
+    let header_hooks: Vec<_> = header
+        .iter()
+        .filter(|s| s.key.starts_with("hooks."))
+        .map(|s| Setting {
+            key: s.key.clone(),
+            value: s.value.clone(),
+            line: s.line,
+        })
+        .collect();
     let mut root = translator.header(header)?;
     let mut stages = Vec::new();
     if document.blocks.is_empty() {
@@ -91,6 +100,11 @@ pub(super) fn translate(
             }
         }
     }
+    let mut holder = Map::new();
+    for setting in header_hooks {
+        apply_hook(&mut holder, setting, path);
+    }
+    push_hooks(&mut stages, &holder)?;
     final_names(&mut stages);
     root.insert("stages".into(), Value::Array(stages));
     let mut root = Value::Object(root);
@@ -332,6 +346,15 @@ impl Translator {
             "sequence" | "parallel" => self.collect_children(block, stage, &content, &mut value)?,
             _ => self.collect_payloads(block, stage, &content, &mut value)?,
         }
+        if matches!(block.kind.as_str(), "sequence" | "parallel") {
+            let mut children = value.remove("body").unwrap_or_else(|| json!([]));
+            push_hooks(children.as_array_mut().unwrap(), &value)?;
+            value.remove("hooks");
+            value.insert("body".into(), children);
+        }
+        if block.kind != "use" {
+            value.remove("__hooks_source");
+        }
         self.references.leave_loop(&value);
         Ok(Value::Object(value))
     }
@@ -368,6 +391,10 @@ impl Translator {
                     self.source(setting.line),
                 );
                 put(value, &["outputs", name], setting.value);
+                continue;
+            }
+            if setting.key.starts_with("hooks.") {
+                apply_hook(value, setting, &self.file.path);
                 continue;
             }
             self.bind_setting(&mut setting, stage)?;
@@ -628,6 +655,65 @@ impl Translator {
         }
         Ok(())
     }
+}
+
+fn apply_hook(value: &mut Map<String, Value>, setting: Setting, path: &Path) {
+    value
+        .entry("__hooks_source")
+        .or_insert_with(|| json!({"path":path,"line":setting.line}));
+    let tool = setting
+        .key
+        .strip_prefix("hooks.pre-tool-use.")
+        .and_then(|s| s.strip_suffix("[]"));
+    let commands = match setting.value {
+        Value::Array(items) => items,
+        command => vec![command],
+    };
+    for command in commands {
+        let mut hook = json!({"command":command});
+        if let Some(tool) = tool {
+            hook["tool"] = json!(tool);
+        }
+        append_value(value, &["hooks", "pre-tool-use"], hook);
+    }
+}
+
+pub(super) fn push_hooks(
+    stages: &mut [Value],
+    holder: &Map<String, Value>,
+) -> Result<(), SchemaError> {
+    let Some(hooks) = holder.get("hooks") else {
+        return Ok(());
+    };
+    fn push(stage: &mut Value, hooks: &Value) -> usize {
+        if stage["type"] == "agent" {
+            let mut combined = hooks["pre-tool-use"].as_array().unwrap().clone();
+            if let Some(existing) = stage
+                .get("hooks")
+                .and_then(|h| h["pre-tool-use"].as_array())
+            {
+                combined.extend(existing.iter().cloned());
+            }
+            stage["hooks"] = json!({"pre-tool-use":combined});
+            return 1;
+        }
+        stage
+            .get_mut("body")
+            .and_then(Value::as_array_mut)
+            .map(|children| children.iter_mut().map(|s| push(s, hooks)).sum())
+            .unwrap_or(0)
+    }
+    let count: usize = stages.iter_mut().map(|s| push(s, hooks)).sum();
+    if count == 0 {
+        let source = holder.get("__hooks_source").unwrap_or(&Value::Null);
+        return Err(error(
+            Path::new(source["path"].as_str().unwrap_or("")),
+            source["line"].as_u64().unwrap_or(1) as usize,
+            "",
+            "hooks require at least one descendant agent",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn apply_setting(value: &mut Map<String, Value>, setting: Setting) {

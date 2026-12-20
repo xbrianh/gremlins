@@ -276,6 +276,7 @@ impl Translator {
             }
             stages[0]["skip_if_exists"] = skip.clone();
         }
+        super::translate::push_hooks(&mut stages, &resolved.settings)?;
         Ok(finish_call(stages, resolved, parallel))
     }
 

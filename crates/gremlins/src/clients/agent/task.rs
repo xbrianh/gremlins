@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::clients::error::ClientError;
 use crate::clients::path_context::PathContext;
 use crate::clients::tools::{self, AgentLoopRuntime};
 use crate::events::{EventContext, ToolStatus};
@@ -127,10 +128,10 @@ fn make_task_runner_at_depth(
 
             Box::pin(async move {
                 if depth >= MAX_DEPTH {
-                    return tools::ToolOutcome {
+                    return Ok(tools::ToolOutcome {
                         text: format!("Error: task max depth ({MAX_DEPTH}) exceeded"),
                         status: ToolStatus::Failed,
-                    };
+                    });
                 }
 
                 // A selector, when configured, may swap in a different model
@@ -166,10 +167,10 @@ fn make_task_runner_at_depth(
                 let (selected, selected_spec) = match selection {
                     Ok(selection) => selection,
                     Err(reason) => {
-                        return tools::ToolOutcome {
+                        return Ok(tools::ToolOutcome {
                             text: format!("Task error: {reason}"),
                             status: ToolStatus::Failed,
-                        };
+                        });
                     }
                 };
                 let selected_provider = selected
@@ -278,15 +279,16 @@ fn make_task_runner_at_depth(
                                 format!("{out}\n\n{evidence}")
                             }
                         };
-                        tools::ToolOutcome {
+                        Ok(tools::ToolOutcome {
                             text: output,
                             status: ToolStatus::Succeeded,
-                        }
+                        })
                     }
-                    Err(e) => tools::ToolOutcome {
+                    Err(e @ ClientError::HookFailed { .. }) => Err(e),
+                    Err(e) => Ok(tools::ToolOutcome {
                         text: format!("Task error: {e}"),
                         status: ToolStatus::Failed,
-                    },
+                    }),
                 }
             })
         },
@@ -918,7 +920,8 @@ mod tests {
             },
             Box::new(ConversationStub::new("")),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(output.status, ToolStatus::Succeeded);
         assert!(output.text.contains("nested reply"));
         let mut stream_chain = None;
@@ -1140,7 +1143,8 @@ mod tests {
             },
             conversation,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(output.status, ToolStatus::Failed);
         assert!(
             output.text.starts_with("Task error: prompt size"),
@@ -1212,7 +1216,8 @@ mod tests {
             },
             parent_conversation,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(output.status, ToolStatus::Succeeded);
         assert_eq!(output.text, "fork reply");
@@ -1326,7 +1331,8 @@ mod tests {
             },
             Box::new(ConversationStub::new("")),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(output.status, ToolStatus::Succeeded);
 
         for req in child.requests() {
@@ -1465,7 +1471,8 @@ mod tests {
             },
             Box::new(ConversationStub::new("")),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(output.status, ToolStatus::Succeeded);
         assert_eq!(output.text, "scout result");
         let mut chains = HashSet::new();
@@ -1650,7 +1657,8 @@ mod tests {
             },
             Box::new(ConversationStub::new("")),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(output.status, ToolStatus::Failed);
         assert!(
             output.text.starts_with("Task error: backend build failed"),
@@ -1700,7 +1708,8 @@ mod tests {
             },
             Box::new(ConversationStub::new("")),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(blocked.status, ToolStatus::Failed);
         assert!(
             blocked.text.contains("max depth (3) exceeded"),
@@ -1752,7 +1761,7 @@ mod tests {
             Box::new(ConversationStub::new("")),
         ));
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
-        let output = handle.await.unwrap();
+        let output = handle.await.unwrap().unwrap();
         assert_eq!(output.status, ToolStatus::Succeeded);
         assert_eq!(output.text, "recovered");
     }
@@ -1800,7 +1809,7 @@ mod tests {
             Box::new(ConversationStub::new("")),
         ));
         tokio::time::advance(std::time::Duration::from_secs(200)).await;
-        let output = handle.await.unwrap();
+        let output = handle.await.unwrap().unwrap();
         assert_eq!(output.status, ToolStatus::Failed);
         // Inner loop: 5 turn-level retries (6 attempts) before giving up.
         assert_eq!(
@@ -1869,7 +1878,7 @@ mod tests {
             })
             .collect();
         for h in handles {
-            let out = h.await.unwrap();
+            let out = h.await.unwrap().unwrap();
             assert!(
                 !out.text.contains("max depth"),
                 "sibling at depth 0 must not hit the recursion guard, got: {}",
@@ -2019,7 +2028,8 @@ mod tests {
                     },
                     Box::new(ConversationStub::new("")),
                 )
-                .await;
+                .await
+                .unwrap();
                 runner(
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
@@ -2029,7 +2039,8 @@ mod tests {
                     },
                     Box::new(ConversationStub::new("")),
                 )
-                .await;
+                .await
+                .unwrap();
             });
             let lines = drain_log(&mut log_rx);
             let segments = task_ids(&lines);

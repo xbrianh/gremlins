@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::future::join_all;
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
 use rig_core::completion::message::{CallId, Origin, Reasoning, ToolCall, ToolName};
 use rig_core::completion::{CompletionRequest, Message, ToolDefinition, Usage};
 use rig_core::driver::DynModel;
@@ -479,7 +480,8 @@ impl LoopState {
     }
 
     /// Execute concurrently behind a semaphore, publishing each admitted start
-    /// and individual completion. `join_all` retains request order for history.
+    /// and individual completion. Observe failures in completion order, dropping
+    /// sibling jobs immediately; restore request order only after all succeed.
     /// Cancellation and execution retirement interrupt execution and delivery.
     /// Ordinary input waits for results: replaying a batch can repeat side effects.
     ///
@@ -501,39 +503,52 @@ impl LoopState {
         // can seed child task loops without needing a mutable borrow.
         let conv: &dyn Conversation = &*self.conv;
         let route = &self.route;
-        let exec_fut = join_all(jobs.iter().map(|j| {
-            let ctx = &ctx;
-            let sem = sem.clone();
-            async move {
-                let outcome = if let Some(msg) = &j.over_cap {
-                    ToolOutcome {
-                        text: msg.clone(),
-                        status: ToolStatus::Rejected,
-                    }
-                } else {
-                    let _permit = sem.acquire_owned().await;
-                    ctx.emit_output(&j.id, &j.name, &j.call, "").await;
-                    tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, conv).await
-                };
-                route
-                    .emit_started(EventKind::ToolResult {
-                        id: format!("{}{}", ctx.id_prefix, j.id),
-                        name: j.name.clone(),
-                        call: j.call.clone(),
-                        output: trunc(&outcome.text, tools::display_truncation(&j.name)),
-                        status: outcome.status,
-                    })
-                    .await;
-                outcome
+        let pending: FuturesUnordered<_> = jobs
+            .iter()
+            .enumerate()
+            .map(|(index, j)| {
+                let ctx = &ctx;
+                let sem = sem.clone();
+                async move {
+                    let outcome = if let Some(msg) = &j.over_cap {
+                        ToolOutcome {
+                            text: msg.clone(),
+                            status: ToolStatus::Rejected,
+                        }
+                    } else {
+                        let _permit = sem.acquire_owned().await;
+                        ctx.emit_output(&j.id, &j.name, &j.call, "").await;
+                        tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, conv).await?
+                    };
+                    route
+                        .emit_started(EventKind::ToolResult {
+                            id: format!("{}{}", ctx.id_prefix, j.id),
+                            name: j.name.clone(),
+                            call: j.call.clone(),
+                            output: trunc(&outcome.text, tools::display_truncation(&j.name)),
+                            status: outcome.status,
+                        })
+                        .await;
+                    Ok::<_, ClientError>((index, outcome))
+                }
+            })
+            .collect();
+        let exec_fut = async move {
+            let mut pending = pending;
+            let mut outcomes = Vec::with_capacity(jobs.len());
+            while let Some(outcome) = pending.next().await {
+                outcomes.push(outcome?);
             }
-        }));
+            outcomes.sort_unstable_by_key(|(index, _)| *index);
+            Ok::<_, ClientError>(outcomes.into_iter().map(|(_, outcome)| outcome).collect())
+        };
 
         let outcomes = tokio::select! {
             outcomes = exec_fut => {
-                outcomes
+                outcomes?
             }
             _ = cancel.cancelled() => {
-                // Esc / cancel_chat during a tool batch: drop the join_all
+                // Esc / cancel_chat during a tool batch: drop the aggregate
                 // future (cancelling pending tool futures) and unwind the
                 // turn immediately. This is what lets run_chat_turn::finish
                 // re-insert the chat gremlin without waiting for every tool
@@ -863,7 +878,7 @@ pub(crate) async fn run_agent_loop(
     let mut tool_ctx = AgentLoopRuntime {
         limits: ctx.prepopulated_conversation.limits().clone(),
         cwd: cwd.clone(),
-        chat_hooks: ctx.params.chat_hooks.clone(),
+        tool_hooks: ctx.params.tool_hooks.clone(),
         command_streams: ctx.params.command_streams.clone(),
         background_commands: ctx.params.background_commands.clone(),
         extra_env,
@@ -1427,7 +1442,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     crate::clients::tools::AgentLoopRuntime {
         limits: crate::config::RunLimits::default(),
         cwd: None,
-        chat_hooks: None,
+        tool_hooks: None,
         command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
         background_commands: None,
         extra_env: None,

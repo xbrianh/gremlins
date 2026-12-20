@@ -3,7 +3,7 @@ use async_trait::async_trait;
 
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::{str_detail, ToolHandler};
-use crate::clients::tools::runtime::{AgentLoopRuntime, TaskLaunch, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, TaskLaunch, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{parse_args, preview_str};
 
 /// The Task tool. Fans out to a child agent loop and returns the child's
@@ -27,30 +27,34 @@ impl ToolHandler for TaskTool {
         ctx: &AgentLoopRuntime,
         conv: &dyn Conversation,
         args_json: &str,
-    ) -> ToolOutcome {
+    ) -> ToolResult {
         let args = match parse_args(args_json) {
             Ok(v) => v,
-            Err(e) => return ToolOutcome::from(Err(e)),
+            Err(e) => return Ok(ToolOutcome::from(Err(e))),
         };
 
         let Some(f) = &ctx.task_fn else {
-            return ToolOutcome::from(Err("Error: Task not available for this backend".into()));
+            return Ok(ToolOutcome::from(Err(
+                "Error: Task not available for this backend".into(),
+            )));
         };
 
         let kind_str = args.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
         if prompt.is_empty() {
-            return ToolOutcome::from(Err("Error: Task prompt is required".into()));
+            return Ok(ToolOutcome::from(Err(
+                "Error: Task prompt is required".into()
+            )));
         }
         let Some(kind) = TaskKind::parse(kind_str) else {
-            return ToolOutcome::from(Err(format!(
+            return Ok(ToolOutcome::from(Err(format!(
                 "Error: unknown Task kind {kind_str:?}. Expected one of: {}",
                 TaskKind::ALL
                     .iter()
                     .map(|k| k.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
-            )));
+            ))));
         };
 
         // Seed the child conversation here so the task runner does not
@@ -72,7 +76,7 @@ impl ToolHandler for TaskTool {
             },
             conversation,
         )
-        .await;
+        .await?;
         // Label the result so concurrent Task outputs can be told apart.
         let final_output = format!("# {kind}\n\n{}", child_outcome.text);
         log::info!(
@@ -82,9 +86,9 @@ impl ToolHandler for TaskTool {
             o_len = final_output.len(),
             o_preview = preview_str(&final_output, 300),
         );
-        ToolOutcome {
+        Ok(ToolOutcome {
             text: final_output,
             status: child_outcome.status,
-        }
+        })
     }
 }

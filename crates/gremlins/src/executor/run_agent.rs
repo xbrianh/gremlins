@@ -409,7 +409,10 @@ pub(crate) async fn run_agent_with_client(
         on_timeout_prompt: None,
         max_retries: 3,
         cwd: Some(gremlin.cwd()),
-        chat_hooks: agent.chat_hooks.clone(),
+        tool_hooks: agent
+            .tool_hooks
+            .as_ref()
+            .map(|hooks| hooks.bind(gremlin.project_root.clone())),
         artifact_dir: Some(artifact_dir.clone()),
         command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
             gremlin.state.store_handle(),
@@ -619,6 +622,10 @@ pub(crate) fn done_check_env(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
+
+#[cfg(test)]
+#[path = "run_agent/hook_tests.rs"]
+mod hook_tests;
 
 #[cfg(test)]
 #[path = "run_agent/limits_tests.rs"]

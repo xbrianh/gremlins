@@ -1,6 +1,7 @@
 use super::running_command::apply_env_to_command;
 use super::runtime::{AgentLoopRuntime, ToolOutcome};
-use crate::config::Hook;
+use crate::clients::error::ClientError;
+use crate::config::{Hook, HookFailurePolicy};
 use crate::core::hook_process::{run_process, CHECK_TIMEOUT};
 use crate::events::{EventKind, LogLevel};
 use std::path::Path;
@@ -10,15 +11,17 @@ pub(super) async fn run_hooks(
     name: &str,
     args_json: &str,
     outcome: Option<&ToolOutcome>,
-) -> Option<String> {
+) -> Result<Option<String>, ClientError> {
     if name == "Done" {
-        return None;
+        return Ok(None);
     }
-    let chat_hooks = ctx.chat_hooks.as_ref()?;
+    let Some(tool_hooks) = ctx.tool_hooks.as_ref() else {
+        return Ok(None);
+    };
     let (event, hooks) = if outcome.is_some() {
-        ("post-tool-use", &chat_hooks.settings.post_tool_use)
+        ("post-tool-use", &tool_hooks.settings.post_tool_use)
     } else {
-        ("pre-tool-use", &chat_hooks.settings.pre_tool_use)
+        ("pre-tool-use", &tool_hooks.settings.pre_tool_use)
     };
     for hook in hooks {
         if hook.tool.as_deref().is_some_and(|tool| tool != name) {
@@ -26,7 +29,7 @@ pub(super) async fn run_hooks(
         }
         match run_hook(
             ctx,
-            &chat_hooks.project_root,
+            &tool_hooks.project_root,
             event,
             hook,
             name,
@@ -35,44 +38,50 @@ pub(super) async fn run_hooks(
         )
         .await
         {
-            Ok(Some(reason)) => return Some(reason),
+            Ok(Some(reason)) => return Ok(Some(reason)),
             Ok(None) => {}
             Err(error) => {
-                ctx.route
-                    .emit_async(EventKind::log_line(
-                        LogLevel::Warn,
-                        format!("{event} hook {:?}: {error}", hook.command),
-                    ))
-                    .await;
+                hook_error(ctx, format!("{event} hook {:?}: {error}", hook.command)).await?;
             }
         }
     }
-    None
+    Ok(None)
 }
 
-pub(crate) async fn run_stop_hooks(ctx: &AgentLoopRuntime) -> Option<String> {
-    let chat_hooks = ctx.chat_hooks.as_ref()?;
+pub(crate) async fn run_stop_hooks(ctx: &AgentLoopRuntime) -> Result<Option<String>, ClientError> {
+    let Some(tool_hooks) = ctx.tool_hooks.as_ref() else {
+        return Ok(None);
+    };
     let input = serde_json::json!({
         "hook_event_name": "stop",
         "cwd": ctx.cwd.clone().unwrap_or_else(crate::config::project_root),
         "run_id": ctx.route.corr_id.run().unwrap_or_default(),
         "stage": ctx.route.corr_id.stage().unwrap_or_default(),
     });
-    for hook in &chat_hooks.settings.stop {
-        match run_command(ctx, &chat_hooks.project_root, "stop", &hook.command, &input).await {
-            Ok(Some(reason)) => return Some(reason),
+    for hook in &tool_hooks.settings.stop {
+        match run_command(ctx, &tool_hooks.project_root, "stop", &hook.command, &input).await {
+            Ok(Some(reason)) => return Ok(Some(reason)),
             Ok(None) => {}
             Err(error) => {
-                ctx.route
-                    .emit_async(EventKind::log_line(
-                        LogLevel::Warn,
-                        format!("stop hook {:?}: {error}", hook.command),
-                    ))
-                    .await;
+                hook_error(ctx, format!("stop hook {:?}: {error}", hook.command)).await?;
             }
         }
     }
-    None
+    Ok(None)
+}
+
+async fn hook_error(ctx: &AgentLoopRuntime, message: String) -> Result<(), ClientError> {
+    if ctx
+        .tool_hooks
+        .as_ref()
+        .is_some_and(|hooks| hooks.failure_policy == HookFailurePolicy::Fail)
+    {
+        return Err(ClientError::HookFailed { message });
+    }
+    ctx.route
+        .emit_async(EventKind::log_line(LogLevel::Warn, message))
+        .await;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

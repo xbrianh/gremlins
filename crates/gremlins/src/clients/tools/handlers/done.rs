@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::ToolHandler;
-use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::util::parse_args;
 
 /// The Done tool — the completion signal. Behavior is trivial (echo the
@@ -29,12 +29,12 @@ impl ToolHandler for DoneTool {
         _ctx: &AgentLoopRuntime,
         _conv: &dyn Conversation,
         args_json: &str,
-    ) -> ToolOutcome {
+    ) -> ToolResult {
         let args = match parse_args(args_json) {
             Ok(v) => v,
-            Err(e) => return ToolOutcome::from(Err(e)),
+            Err(e) => return Ok(ToolOutcome::from(Err(e))),
         };
         let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-        ToolOutcome::from(Ok(format!("Done. {summary}")))
+        Ok(ToolOutcome::from(Ok(format!("Done. {summary}"))))
     }
 }

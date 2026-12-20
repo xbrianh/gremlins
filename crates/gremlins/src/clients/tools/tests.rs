@@ -83,7 +83,7 @@ fn tmp() -> PathBuf {
 
 fn ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
-        chat_hooks: None,
+        tool_hooks: None,
         limits: crate::config::RunLimits::default(),
         route: EventRoute::new(
             CorrId::new().with_run("tools-test"),
@@ -2793,7 +2793,7 @@ async fn task_callback_called_when_set() {
         assert_eq!(raw_tool_call_id, "tool-test-id");
         assert_eq!(turn, 42);
         *called2.lock().unwrap() = true;
-        Box::pin(async move { Ok(format!("task result: {kind} / {prompt}")).into() })
+        Box::pin(async move { Ok(Ok(format!("task result: {kind} / {prompt}")).into()) })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2812,7 +2812,7 @@ async fn task_callback_called_when_set() {
 async fn task_empty_prompt_returns_error() {
     let dir = tmp();
     let task_fn: TaskFn = Arc::new(|_launch, _history| {
-        Box::pin(async move { Ok("should not be called".to_string()).into() })
+        Box::pin(async move { Ok(Ok("should not be called".to_string()).into()) })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2836,7 +2836,7 @@ async fn task_unknown_kind_rejected_before_callback() {
     let called2 = called.clone();
     let task_fn: TaskFn = Arc::new(move |_launch, _history| {
         *called2.lock().unwrap() = true;
-        Box::pin(async move { Ok("should not be called".to_string()).into() })
+        Box::pin(async move { Ok(Ok("should not be called".to_string()).into()) })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
@@ -2856,7 +2856,7 @@ async fn task_unknown_kind_rejected_before_callback() {
 async fn task_result_is_headered_with_kind() {
     let dir = tmp();
     let task_fn: TaskFn =
-        Arc::new(|_launch, _history| Box::pin(async move { Ok("body".to_string()).into() }));
+        Arc::new(|_launch, _history| Box::pin(async move { Ok(Ok("body".to_string()).into()) }));
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
         event_payload_id: String::new(),
@@ -3233,7 +3233,7 @@ async fn invoke_does_not_cap_task() {
     let _env = crate::test_support::EnvGuard::lock();
     let dir = tmp();
     let task_fn: TaskFn =
-        Arc::new(|_launch, _history| Box::pin(async move { Ok("x".repeat(500)).into() }));
+        Arc::new(|_launch, _history| Box::pin(async move { Ok(Ok("x".repeat(500)).into()) }));
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
         event_payload_id: String::new(),
@@ -3316,7 +3316,9 @@ async fn allow_all_permits_out_of_roots_bash() {
     // /etc/passwd is outside every root; bash_check must not deny it.
     let args = serde_json::json!({"command": "cat /etc/passwd"}).to_string();
     let conversation = crate::clients::conversation::ConversationStub::new("");
-    let outcome = invoke_with_conversation("tool-test-id", "Bash", &c, &args, &conversation).await;
+    let outcome = invoke_with_conversation("tool-test-id", "Bash", &c, &args, &conversation)
+        .await
+        .unwrap();
     assert_eq!(outcome.status, ToolStatus::Succeeded);
     assert!(outcome.text.contains("root:"), "got: {}", outcome.text);
 }
@@ -3349,7 +3351,7 @@ fn empty_roots_still_deny_bash_check() {
 
 #[tokio::test]
 async fn hook_dispatch_outcomes() {
-    use crate::config::{ChatHooks, Hook, Hooks};
+    use crate::config::{Hook, Hooks, ToolHooks};
 
     // Every command is executed by a real sh, including the nonmatching hook
     // which would block the call if its exact-name filter were ignored.
@@ -3419,7 +3421,8 @@ async fn hook_dispatch_outcomes() {
         } else {
             settings.pre_tool_use.push(hook);
         }
-        runtime.chat_hooks = Some(ChatHooks {
+        runtime.tool_hooks = Some(ToolHooks {
+            failure_policy: crate::config::HookFailurePolicy::Warn,
             settings,
             project_root: dir.path().to_path_buf(),
         });
@@ -3438,7 +3441,8 @@ async fn hook_dispatch_outcomes() {
             &serde_json::json!({"command": tool_command}).to_string(),
             &conversation,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(outcome.status, status, "{label}: {}", outcome.text);
         assert_eq!(dir.path().join("marker").exists(), ran, "{label}");
         if ran {
@@ -3509,7 +3513,8 @@ async fn posthook_receives_documented_json_and_environment() {
         ("HOOK_EXTRA".into(), "extra-value".into()),
         ("HOOK_OVERRIDE".into(), "extra-wins".into()),
     ]));
-    runtime.chat_hooks = Some(crate::config::ChatHooks {
+    runtime.tool_hooks = Some(crate::config::ToolHooks {
+        failure_policy: crate::config::HookFailurePolicy::Warn,
         project_root: dir.path().to_path_buf(),
         settings: crate::config::Hooks {
             stop: vec![],
@@ -3533,7 +3538,8 @@ async fn posthook_receives_documented_json_and_environment() {
         &input.to_string(),
         &conversation,
     )
-    .await;
+    .await
+    .unwrap();
     assert_eq!(outcome.status, ToolStatus::Succeeded);
     assert_eq!(outcome.text.trim(), "tool-output");
     let payload: serde_json::Value =
@@ -3583,7 +3589,7 @@ async fn statuses() {
     std::fs::write(dir.path().join("present.txt"), "visible\n").unwrap();
     let mut runtime = ctx(dir.path());
     runtime.task_fn = Some(Arc::new(|_, _| {
-        Box::pin(async { Err("worker failed".to_string()).into() })
+        Box::pin(async { Ok(Err("worker failed".to_string()).into()) })
     }));
     let conversation = ConversationStub::new("");
     let cases = [
@@ -3633,7 +3639,9 @@ async fn statuses() {
             runtime.background_commands = Some(BackgroundCommands::for_run("statuses"));
         }
         let outcome =
-            invoke_with_conversation(label, name, &runtime, &args.to_string(), &conversation).await;
+            invoke_with_conversation(label, name, &runtime, &args.to_string(), &conversation)
+                .await
+                .unwrap();
         if let Some(commands) = &runtime.background_commands {
             commands.stop_all().await;
         }

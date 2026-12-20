@@ -1,5 +1,5 @@
 use crate::clients::agent::scripted::{finished_turn, scripted_turn, LoopFixture};
-use crate::config::{ChatHooks, Hooks, StopHook};
+use crate::config::{Hooks, StopHook, ToolHooks};
 use crate::events::{subscribe_run, EventKind, LogLevel};
 use crate::test_support::drain_events;
 use rig_core::test_utils::MockStreamEvent;
@@ -10,7 +10,8 @@ fn fixture(id: &str, budget: usize, command: &str) -> LoopFixture {
     fixture.ctx.reminder_budget = budget;
     fixture.ctx.params.output_corr_id =
         fixture.ctx.params.output_corr_id.clone().with_stage("chat");
-    fixture.ctx.params.chat_hooks = Some(ChatHooks {
+    fixture.ctx.params.tool_hooks = Some(ToolHooks {
+        failure_policy: crate::config::HookFailurePolicy::Warn,
         project_root: fixture.path.clone(),
         settings: Hooks {
             stop: vec![StopHook {

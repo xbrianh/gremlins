@@ -34,7 +34,7 @@ struct PendingTurn {
     model: ModelURI,
     system_prompt: String,
     task_models: Option<IndexMap<String, String>>,
-    chat_hooks: Option<crate::config::ChatHooks>,
+    tool_hooks: Option<crate::config::StageHooks>,
 }
 
 /// A stage-factory definition for the persistent chat-session gremlin.
@@ -122,7 +122,7 @@ impl ChatDefinition {
         model: &ModelURI,
         system_prompt: &str,
         task_models: Option<IndexMap<String, String>>,
-        chat_hooks: Option<crate::config::ChatHooks>,
+        tool_hooks: Option<crate::config::StageHooks>,
     ) {
         let text = if self.interrupted {
             self.interrupted = false;
@@ -135,7 +135,7 @@ impl ChatDefinition {
             model: model.clone(),
             system_prompt: system_prompt.to_string(),
             task_models,
-            chat_hooks,
+            tool_hooks,
         });
     }
 
@@ -256,7 +256,7 @@ impl GremlinDefinition for ChatDefinition {
             model,
             system_prompt,
             task_models,
-            chat_hooks,
+            tool_hooks,
         } = match self.pending.take() {
             Some(p) => p,
             None => return Ok(ExecutorStage::Done),
@@ -284,7 +284,7 @@ impl GremlinDefinition for ChatDefinition {
             landscape: true,
             // Chat displays the completing turn, so earlier draft text cannot satisfy Done.
             done_check: Some(require_answer_text()),
-            chat_hooks,
+            tool_hooks,
         };
 
         Ok(ExecutorStage::Agent {

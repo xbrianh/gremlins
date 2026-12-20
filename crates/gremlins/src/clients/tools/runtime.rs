@@ -8,7 +8,9 @@ use crate::clients::path_context::PathContext;
 use crate::events::{EventKind, EventRoute, ToolStatus};
 use crate::task_kind::TaskKind;
 
-type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolOutcome> + Send>>;
+pub(crate) type ToolResult = Result<ToolOutcome, crate::clients::error::ClientError>;
+
+type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>>;
 
 /// Display text and structured status of a tool invocation.
 #[derive(Debug)]
@@ -73,7 +75,7 @@ impl SandboxMode {
 pub(crate) struct AgentLoopRuntime {
     pub(crate) limits: crate::config::RunLimits,
     pub cwd: Option<PathBuf>,
-    pub(crate) chat_hooks: Option<crate::config::ChatHooks>,
+    pub(crate) tool_hooks: Option<crate::config::ToolHooks>,
     /// Store-backed command output shared with nested tasks.
     pub(crate) command_streams: Option<super::command_streams::CommandStreams>,
     pub(crate) background_commands: Option<super::BackgroundCommands>,

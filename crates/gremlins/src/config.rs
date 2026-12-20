@@ -159,11 +159,55 @@ impl Hooks {
     }
 }
 
-/// Hook settings captured for a chat session at its project root.
+/// Ordered hooks declared by a stage definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) struct DefinitionHooks {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pre_tool_use: Vec<Hook>,
+}
+
+/// Root-free hook declarations, retaining their source's failure policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChatHooks {
+pub(crate) enum StageHooks {
+    Definition(DefinitionHooks),
+    Settings(Hooks),
+}
+
+impl StageHooks {
+    pub(crate) fn bind(&self, project_root: PathBuf) -> ToolHooks {
+        let (settings, failure_policy) = match self {
+            Self::Definition(hooks) => (
+                Hooks {
+                    pre_tool_use: hooks.pre_tool_use.clone(),
+                    ..Default::default()
+                },
+                HookFailurePolicy::Fail,
+            ),
+            Self::Settings(hooks) => (hooks.clone(), HookFailurePolicy::Warn),
+        };
+        ToolHooks {
+            settings,
+            project_root,
+            failure_policy,
+        }
+    }
+}
+
+/// How operational hook failures affect the agent run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HookFailurePolicy {
+    #[default]
+    Warn,
+    Fail,
+}
+
+/// Hook settings captured for an agent at its project root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolHooks {
     pub(crate) settings: Hooks,
     pub(crate) project_root: PathBuf,
+    pub(crate) failure_policy: HookFailurePolicy,
 }
 
 /// A shell command run before the chat agent ends its turn.

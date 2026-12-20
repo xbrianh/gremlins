@@ -6,7 +6,7 @@ use tokio::process::Command;
 
 use crate::clients::format::format_tool_call_parts;
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
-use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{parse_args, req_str};
 use crate::events::ToolStatus;
 
@@ -44,8 +44,8 @@ impl ToolHandler for WebSearchTool {
         ctx: &AgentLoopRuntime,
         _conv: &dyn crate::clients::conversation::Conversation,
         args_json: &str,
-    ) -> ToolOutcome {
-        websearch_invoke(ctx, args_json, id).await
+    ) -> ToolResult {
+        Ok(websearch_invoke(ctx, args_json, id).await)
     }
 }
 

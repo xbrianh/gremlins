@@ -597,6 +597,38 @@ artifacts per pass. Optional inputs may refer back with `{loop_iter - 1}` (or
 another positive integer); outputs and skip conditions cannot target earlier
 passes. See the reference for nested-loop binding and validation warnings.
 
+### Stage tool hooks
+
+The pipeline header and `config` fences on `agent`, `sequence`, `parallel`, and
+`use` blocks accept ordered pre-tool hooks:
+
+```text
+hooks.pre-tool-use.Bash[]: $GREMLINS_BIN/guard-bash
+hooks.pre-tool-use[]: $GREMLINS_BIN/log-tool
+```
+
+The first form selects an exact tool name; the second selects every tool.
+Unknown tools, `Done`, blank commands, other events, and hooks on other blocks
+(including recipe headers) are errors. A scope declaring hooks must contain an
+agent. Hooks run header first, then enclosing scopes from outermost to innermost,
+then the agent's own hooks. Within a block, line order is preserved across both
+forms. Inner scopes add hooks; they cannot remove or replace outer hooks.
+
+Commands are passed as written, without binding or loop substitution, and do not
+count as input/output uses. Recipe `{{options.x}}` substitution still applies.
+Hooks run with the existing JSON stdin interface described [below](#settingsyaml-tool-hooks),
+with `GREMLINS_PROJECT_ROOT` set to the run's project root. `Task` workers run the
+same stage hooks. Exit 0 allows the call; exit 2 blocks it and sends stderr (or a
+default reason) to the model. Any other exit, signal, timeout, or launch failure
+stops the agent and fails the stage without retry, including failures inside
+nested workers; other calls in the turn are cancelled. The error identifies the
+event, command, and failure.
+
+Expanded JSON stores hooks on agents only; saved definitions retain them for
+resumes and parallel children. `gremlins validate` shows each agent's hooks in run
+order. A run uses only its definition's hooks, never hooks from `settings.yaml`,
+even when launched from chat.
+
 ### Bootstrap and land
 
 Root-only `# @bootstrap` and `# @land` blocks are optional, unnamed and unique.
@@ -1105,9 +1137,10 @@ list; neither an omitted list nor an empty project list clears user hooks.
 command and any tool selector. Project hooks are executable repository configuration;
 review them before running agents in an unfamiliar project.
 
-Tool hooks apply only to chat and its `Task` workers. Stop hooks apply only to
-the chat agent itself, never to workers. Neither kind applies to pipeline runs
-(even those launched from chat). Settings edits take effect on the next prompt.
+Settings tool hooks apply to chat and its `Task` workers. Settings stop hooks
+apply only to the chat agent itself, never to workers. Pipeline runs use only
+their definition's pre-tool hooks, never settings hooks, even when launched from
+chat. Settings edits take effect on the next prompt.
 Commands run with `sh -c` in the agent's working directory, with its Bash
 environment plus `GREMLINS_PROJECT_ROOT` set to the chat's project root.
 Each command has a 300-second limit and receives one JSON object on stdin:
@@ -1136,7 +1169,8 @@ required-output reminders. When that budget is exhausted, a blocking stop hook
 logs a warning containing the reason and the turn ends normally.
 The reason is stderr, or an event-and-command message when stderr is empty.
 Other exits, signals, timeouts, and launch failures mean a broken hook:
-a warning is emitted on the agent's route and execution continues. Tool hooks do
+in chat, a warning is emitted on the agent's route and execution continues.
+Definition hooks instead fail the stage without retry. Tool hooks do
 not run for `Done` or calls rejected by preflight; post hooks also do not run
 for calls rejected by a pre hook.
 

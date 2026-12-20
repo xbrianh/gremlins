@@ -1,5 +1,5 @@
 use super::defaults::global_registry;
-use super::runtime::{AgentLoopRuntime, ToolOutcome};
+use super::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use super::sandbox::check_tool;
 use super::schema::validate_tool_args;
 use super::tool_specs::always_available;
@@ -17,23 +17,23 @@ pub(crate) async fn invoke_with_conversation(
     ctx: &AgentLoopRuntime,
     args_json: &str,
     conv: &dyn Conversation,
-) -> ToolOutcome {
+) -> ToolResult {
     let (handler, repaired_json) = match preflight(name, ctx, args_json) {
         Ok(prepared) => prepared,
         Err(text) => {
-            return ToolOutcome {
+            return Ok(ToolOutcome {
                 text,
                 status: ToolStatus::Rejected,
-            }
+            })
         }
     };
     let args_json = repaired_json.as_deref().unwrap_or(args_json);
 
-    if let Some(text) = super::hooks::run_hooks(ctx, name, args_json, None).await {
-        return ToolOutcome {
+    if let Some(text) = super::hooks::run_hooks(ctx, name, args_json, None).await? {
+        return Ok(ToolOutcome {
             text,
             status: ToolStatus::Rejected,
-        };
+        });
     }
 
     // Short-circuit Landscape when PathContext has a pre-resolved outline
@@ -48,16 +48,16 @@ pub(crate) async fn invoke_with_conversation(
     let mut outcome = match cached {
         Some(outcome) => outcome,
         None => {
-            let mut outcome = handler.invoke(id, ctx, conv, args_json).await;
+            let mut outcome = handler.invoke(id, ctx, conv, args_json).await?;
             outcome.text = cap_output(name, outcome.text, ctx.limits.max_tool_output_bytes);
             outcome
         }
     };
-    if let Some(reason) = super::hooks::run_hooks(ctx, name, args_json, Some(&outcome)).await {
+    if let Some(reason) = super::hooks::run_hooks(ctx, name, args_json, Some(&outcome)).await? {
         outcome.text.push_str("\n\n");
         outcome.text.push_str(&reason);
     }
-    outcome
+    Ok(outcome)
 }
 
 fn preflight(
@@ -137,5 +137,6 @@ pub(crate) async fn invoke(
     let conv = Box::new(crate::clients::conversation::ConversationStub::new(""));
     invoke_with_conversation(id, name, ctx, args_json, &*conv)
         .await
+        .unwrap()
         .text
 }

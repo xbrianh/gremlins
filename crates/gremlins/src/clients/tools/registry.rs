@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::runtime::{AgentLoopRuntime, ToolOutcome};
+use super::runtime::{AgentLoopRuntime, ToolResult};
 use crate::clients::conversation::Conversation;
 
 // === Tool handler registry =============================================================
@@ -10,7 +10,7 @@ use crate::clients::conversation::Conversation;
 ///
 /// `conv` is the parent conversation, used by fan-out tools (`Task`) to seed a
 /// child loop — fork inherits the parent history, Scout/Implement get a fresh
-/// conversation. Handlers return [`ToolOutcome`] carrying the prose the
+/// conversation. Handlers return [`super::runtime::ToolOutcome`] carrying the prose the
 /// model sees and its structured status; the loop never names a tool to decide how to dispatch.
 #[async_trait::async_trait]
 pub(crate) trait ToolHandler: Send + Sync {
@@ -20,7 +20,7 @@ pub(crate) trait ToolHandler: Send + Sync {
         ctx: &AgentLoopRuntime,
         conv: &dyn Conversation,
         args_json: &str,
-    ) -> ToolOutcome;
+    ) -> ToolResult;
 
     /// Target observed by this call, retained as evidence when it succeeds.
     fn evidence_target(&self, _args_json: &str) -> Option<String> {
