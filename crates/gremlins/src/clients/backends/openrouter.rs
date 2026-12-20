@@ -1,9 +1,12 @@
 //! OpenRouter backend — an OpenAI-protocol backend declared with
 //! [`crate::declare_openai_backend`].
 
+use indexmap::IndexMap;
 use rig_core::error::ProviderError;
 
 use crate::clients::backend::ClientError;
+use crate::clients::openai_protocol::resolve_openai_protocol;
+use crate::clients::params::{ResolvedParams, parse_json_object};
 
 /// Base URL for OpenRouter's OpenAI-compatible API.
 const BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -70,6 +73,21 @@ fn body_contains_transient(body: &str) -> bool {
     TRANSIENT_SUBSTRINGS.iter().any(|kw| body.contains(kw))
 }
 
+fn resolve_params(raw: &IndexMap<String, String>) -> Result<ResolvedParams, String> {
+    let mut other = raw.clone();
+    let cache_control = other.shift_remove("cache_control");
+    let mut resolved = resolve_openai_protocol(PROVIDER_NAME, &other)?;
+    let cache_control = match cache_control.as_deref() {
+        None => Some(serde_json::json!({ "type": "ephemeral" })),
+        Some("null") => None,
+        Some(value) => Some(parse_json_object(PROVIDER_NAME, "cache_control", value)?),
+    };
+    if let Some(value) = cache_control {
+        resolved.additional.insert("cache_control".into(), value);
+    }
+    Ok(resolved)
+}
+
 super::declare_openai_backend! {
     struct OpenRouterBackend,
     provider: PROVIDER_NAME,
@@ -79,12 +97,93 @@ super::declare_openai_backend! {
     default_model: "gpt-4o",
     dialect: rig_core::providers::openai::wire::OPENROUTER,
     classifier: Some(classify_openrouter_error),
+    resolver: resolve_params,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use http::StatusCode;
+    use rig_core::http_client::DynHttpClient;
+    use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use crate::clients::backend::RunParams;
+    use crate::clients::interactive::InteractiveSession;
+    use crate::clients::openai_protocol::with_test_http_client;
+    use crate::events::CorrId;
+    use crate::test_support::EnvGuard;
+
+    #[tokio::test]
+    async fn prompt_caching_request_body() {
+        let root = tempfile::tempdir().unwrap();
+        let mut env = EnvGuard::lock();
+        env.set("GREMLINS_SANDBOX_ROOT", root.path());
+        env.set(API_KEY_ENV, "offline-openrouter-cache");
+        env.set("OPENROUTER_BASE_URL", BASE_URL);
+        for (model, parameter, expected) in [
+            ("claude-opus-5.5", None, Some(json!({"type":"ephemeral"}))),
+            (
+                "deepseek/deepseek-v4-pro",
+                None,
+                Some(json!({"type":"ephemeral"})),
+            ),
+            (
+                "anthropic/claude-opus-5.5",
+                Some(r#"{"type":"ephemeral","ttl":"1h"}"#),
+                Some(json!({"type":"ephemeral","ttl":"1h"})),
+            ),
+            ("anthropic/claude-opus-5.5", Some("null"), None),
+        ] {
+            let call = json!({"id":"cache-test", "object":"chat.completion.chunk",
+                "created":0, "model":model, "choices":[{"index":0,"delta":{
+                    "role":"assistant", "tool_calls":[{"index":0,"id":"call_done",
+                        "type":"function", "function":{"name":"Done",
+                            "arguments":r#"{"summary":"Finished"}"#}}]
+                },"finish_reason":null}]});
+            let end = json!({"id":"cache-test", "object":"chat.completion.chunk",
+                "created":0, "model":model, "choices":[{"index":0,"delta":{},
+                    "finish_reason":"tool_calls"}]});
+            let http = SequencedHttpClient::new([MockHttpResponse::success_typed(
+                format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            )]);
+            let raw = parameter
+                .map(|value| ("cache_control".into(), value.into()))
+                .into_iter()
+                .collect();
+            let backend = with_test_http_client(
+                "offline-openrouter-cache",
+                BASE_URL,
+                DynHttpClient::new(http.clone()),
+                || OpenRouterBackend::build(model, &HashMap::new(), &raw).unwrap(),
+            );
+            let prompt = "Finish this offline test";
+            let params = RunParams {
+                prompt: prompt.into(),
+                prepopulated_conversation: crate::conversation::new_blank_conversation(
+                    prompt, false, None,
+                ),
+                cwd: Some(root.path().to_owned()),
+                ..RunParams::empty(CorrId::new().with_run("openrouter-cache"))
+            };
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                backend.run(params, InteractiveSession::unattached()),
+            )
+            .await
+            .expect("offline backend run timed out")
+            .unwrap();
+            let requests = http.requests();
+            assert_eq!(requests.len(), 1, "{model}: {parameter:?}");
+            assert_eq!(requests[0].uri, format!("{BASE_URL}/chat/completions"));
+            let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(body.get("cache_control"), expected.as_ref(), "{model}: {parameter:?}");
+            assert_eq!(body["parallel_tool_calls"], true);
+        }
+    }
 
     #[test]
     fn phase1_5xx_retryable() {
