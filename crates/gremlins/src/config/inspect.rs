@@ -152,7 +152,8 @@ impl Config {
             paths,
             max_tool_output_bytes: limits.max_tool_output_bytes,
             compaction: CompactionSection {
-                threshold_tokens: Some(limits.compaction_threshold_tokens),
+                threshold_tokens: limits.compaction_threshold_tokens,
+                chat_threshold_tokens: Some(config.chat_compaction_threshold_tokens.unwrap_or(0)),
             },
             scratchpad: config.scratchpad,
             max_prompt_bytes: limits.max_prompt_bytes,

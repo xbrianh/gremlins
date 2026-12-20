@@ -1044,3 +1044,128 @@ async fn chat_turn_uses_request_projects_tui_model() {
     );
     session.teardown(true).await;
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn discarded_submission_restores_compaction_observation_for_next_prompt() {
+    use crate::clients::agent::scripted::{done_call, read_call, usage};
+    use crate::clients::client::install_test_backend;
+    use crate::executor::supervisor::{
+        chat::handle_chat, rpc::ReplyWriter, run_registry::RunRegistry,
+        session_task::spawn_session_task,
+    };
+    use crate::test_support::Sandbox;
+    use rig_core::test_utils::MockStreamEvent as E;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    struct DiscardFirstSubmission {
+        script: ScriptedModel,
+        submissions: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for DiscardFirstSubmission {
+        async fn run(
+            &self,
+            params: RunParams,
+            interactive: InteractiveSession,
+        ) -> Result<CompletedRun, ClientError> {
+            let result = ScriptedBackend(self.script.clone())
+                .run(params, interactive)
+                .await;
+            if self
+                .submissions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                result?;
+                Err(ClientError::Bail {
+                    reason: "discard first submission".into(),
+                })
+            } else {
+                result
+            }
+        }
+
+        fn model(&self) -> &str {
+            "discard-compaction-test"
+        }
+        fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
+            Some(Default::default())
+        }
+    }
+
+    let suffix = crate::executor::state::token_hex(8);
+    let spec = format!("openai/discard-compaction-{suffix}");
+    let sandbox = Sandbox::with_config(Some(&format!(
+        "tui-model: {spec}\ncompaction:\n  chat-threshold-tokens: 10\n"
+    )));
+    let path = sandbox.join("probe.txt");
+    std::fs::write(&path, "retained tool history").unwrap();
+    let script = named_mock(
+        "discard-compaction",
+        [
+            vec![read_call("discard-read", &path), usage(5)],
+            vec![
+                E::text("discarded answer"),
+                done_call("discard-done", "discarded"),
+                usage(100),
+            ],
+            vec![read_call("kept-read-1", &path), usage(5)],
+            vec![read_call("kept-read-2", &path), usage(100)],
+            vec![E::text("retained-compaction-summary"), usage(5)],
+            vec![
+                E::text("complete answer"),
+                done_call("kept-done", "complete"),
+                usage(5),
+            ],
+        ],
+    );
+    install_test_backend(
+        &crate::model_uri::ModelURI::parse(&spec)
+            .unwrap()
+            .to_string(),
+        Arc::new(DiscardFirstSubmission {
+            script: script.clone(),
+            submissions: std::sync::atomic::AtomicUsize::new(0),
+        }),
+    );
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    let mut chat_id = None;
+    for (index, expected_requests) in [2, 6].into_iter().enumerate() {
+        handle_chat(
+            &json!({"text": format!("submission-{index}"), "turn": format!("discard-{index}"), "project_root": sandbox.path(), "env": {}}),
+            &writer, &registry, &session,
+        ).await;
+        let reply: serde_json::Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["type"], "ok", "{reply}");
+        let id = reply["chat_run_id"].as_str().unwrap().to_owned();
+        assert_eq!(chat_id.get_or_insert(id.clone()), &id);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while script.requests().len() < expected_requests || !session.is_idle_for_chat().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("submission must finish");
+        assert_eq!(script.requests().len(), expected_requests);
+    }
+    let requests = script.requests();
+    assert!(format!("{:?}", requests[2]).contains("submission-1"));
+    assert!(!format!("{:?}", requests[2]).contains("retained-compaction-summary"));
+    assert!(format!("{:?}", requests[5]).contains("retained-compaction-summary"));
+    session.teardown(true).await;
+}

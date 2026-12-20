@@ -48,42 +48,46 @@ impl Backend for CompactionBackend {
 }
 
 #[tokio::test]
-async fn chat_auto_compaction_policy_survives_clone_but_not_subagents() {
-    const ENV: &str = "GREMLINS_COMPACTION_THRESHOLD_TOKENS";
-    for (env, expected) in [
-        (None, [false, false, true, true]),
-        (Some("1000"), [false; 4]),
-        (Some("10"), [true; 4]),
+async fn chat_compaction_policy_is_inherited_with_independent_descendant_state() {
+    for (threshold, suppressed, parent_only, expected) in [
+        (Some(10), false, false, [true; 4]),
+        (Some(1000), false, false, [false; 4]),
+        (None, false, false, [false; 4]),
+        (Some(10), true, false, [false, false, true, true]),
+        (Some(10), false, true, [false, true, false, false]),
     ] {
         let mut fixture = RunFixture::with_state(true, json!({}));
         let limits = &mut fixture.gremlin.runtime_config.limits;
-        limits.compaction_threshold_tokens = 5;
+        limits.compaction_threshold_tokens = threshold;
         limits.max_prompt_bytes = 16_384;
         limits.max_tool_output_bytes = 1024;
-        fixture.gremlin.env.remove(ENV);
-        if let Some(value) = env {
-            fixture.gremlin.env.insert(ENV.into(), value.into());
-        }
         let backend = Arc::new(CompactionBackend {
             capture: UsageBackend::new(UsageMode::Capture, Outcome::Success),
         });
         fixture.backend("anthropic/compaction-table", backend.clone());
         assert_contains(fixture.run(1).await.unwrap_err().to_string(), CAPTURED);
         let params = backend.capture.captured.lock().unwrap().take().unwrap();
-        let parent = params.prepopulated_conversation;
+        let mut parent = params.prepopulated_conversation;
+        if parent_only {
+            add_history(parent.as_mut());
+        }
         let clone = parent.clone_box();
         let child = parent.spawn_child("child prompt");
         let fork = parent.fork();
-        for ((name, mut conversation), should_compact) in [
-            ("parent", parent),
-            ("clone", clone),
-            ("child", child),
-            ("fork", fork),
-        ]
-        .into_iter()
-        .zip(expected)
-        {
-            // Fork and child intentionally clear their inherited request context.
+        if suppressed {
+            // A first prompt that cannot be shortened suppresses the shared state.
+            parent.observe_prompt_tokens(Some(100));
+        }
+        if parent_only {
+            parent.observe_prompt_tokens(Some(100));
+        }
+        // Independent descendants render before the clone consumes the parent's count.
+        for (name, mut conversation, should_compact) in [
+            ("child", child, expected[2]),
+            ("fork", fork, expected[3]),
+            ("clone", clone, expected[1]),
+            ("parent", parent, expected[0]),
+        ] {
             conversation.set_request_context(ResolvedRequestContext {
                 provider: backend.name().into(),
                 model: backend.model().into(),
@@ -96,13 +100,15 @@ async fn chat_auto_compaction_policy_survives_clone_but_not_subagents() {
                 max_tokens: Some(128),
             });
             conversation.install_task_prompt("original task");
-            for _ in 0..16 {
-                conversation.set_next_prompt("question");
-                conversation.record_turn("answer", &[], &[], Some(100), None);
+            if !parent_only || name == "child" {
+                add_history(conversation.as_mut());
             }
             conversation.set_next_prompt("next question");
             let mut history = conversation.messages();
             assert_eq!(history.pop(), Some(Message::user("next question")));
+            if !parent_only {
+                conversation.observe_prompt_tokens(Some(100));
+            }
             let script = conversation.render_turn(false, None).await.unwrap();
             let summary = crate::clients::compaction::compaction_block_as_message(
                 &CompactionBlock {
@@ -117,18 +123,20 @@ async fn chat_auto_compaction_policy_survives_clone_but_not_subagents() {
                 assert_eq!(
                     script.messages,
                     vec![summary, Message::user("original task")],
-                    "env={env:?}, {name}: summary replaces the full transcript"
-                );
-                assert_eq!(
-                    script.next_user_prompt,
-                    Message::user("next question"),
-                    "env={env:?}, {name}: task reminder precedes the pending question"
+                    "threshold={threshold:?}, {name}: summary replaces history"
                 );
             } else {
-                assert_eq!(script.messages, history, "env={env:?}, {name}: history");
-                assert_eq!(script.next_user_prompt, Message::user("next question"));
+                assert_eq!(script.messages, history, "threshold={threshold:?}, {name}");
             }
+            assert_eq!(script.next_user_prompt, Message::user("next question"));
         }
+    }
+}
+
+fn add_history(conversation: &mut dyn Conversation) {
+    for _ in 0..16 {
+        conversation.set_next_prompt("question");
+        conversation.record_turn("answer", &[], &[], None, None);
     }
 }
 
@@ -221,8 +229,9 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
     let mut fixture = RunFixture::with_state(true, json!({}));
     fixture
         .gremlin
-        .env
-        .insert("GREMLINS_COMPACTION_THRESHOLD_TOKENS".into(), "10".into());
+        .runtime_config
+        .limits
+        .compaction_threshold_tokens = Some(10);
     let spec = "anthropic/executor-chat-compaction-lifetime";
     let model = ModelURI::parse(spec).unwrap();
     let backend = Arc::new(ChatCompactionBackend {
@@ -330,4 +339,122 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
     );
     assert_eq!(LOCAL_ATTEMPTS.load(Ordering::Relaxed), 3);
     assert_eq!(backend.script.requests().len(), 9);
+}
+
+struct SubmissionBackend {
+    requests: Mutex<Vec<Vec<Message>>>,
+}
+
+#[async_trait::async_trait]
+impl Backend for SubmissionBackend {
+    async fn run(
+        &self,
+        mut params: RunParams,
+        _interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        let conversation = &mut params.prepopulated_conversation;
+        conversation.install_task_prompt(&params.prompt);
+        conversation.set_next_prompt(&params.prompt);
+        if !self.requests.lock().unwrap().is_empty() {
+            conversation.inject_operator("Keep the answer concise.");
+        }
+        conversation.set_request_context(ResolvedRequestContext {
+            provider: self.name().into(),
+            model: self.model().into(),
+            usage_attribution: None,
+            prompt_cache_key: None,
+            system: None,
+            tools: vec![],
+            extra: None,
+            temperature: None,
+            max_tokens: Some(128),
+        });
+        let rendered = conversation.render_turn(false, None).await.unwrap();
+        let mut messages = rendered.messages;
+        messages.push(rendered.next_user_prompt);
+        self.requests.lock().unwrap().push(messages);
+        conversation.observe_prompt_tokens(Some(100));
+        conversation.finalize(1, "submission reply", &[], None);
+        Ok(CompletedRun {
+            conversation: Some(params.prepopulated_conversation),
+            ..serde_json::from_value(json!({
+                "text_result": "submission reply", "token_usage": prompt_usage(100)
+            }))
+            .unwrap()
+        })
+    }
+
+    fn model(&self) -> &str {
+        "carried-chat"
+    }
+    fn name(&self) -> &'static str {
+        "anthropic"
+    }
+    fn supports_compaction(&self) -> bool {
+        true
+    }
+    async fn compact(
+        &self,
+        _: &[Message],
+        _: &ResolvedRequestContext,
+    ) -> Result<Option<CompactionResult>, ClientError> {
+        Ok(Some(CompactionResult {
+            block: Some(CompactionBlock {
+                content: SUMMARY.into(),
+                signature: "test-signature".into(),
+                encrypted_content: None,
+                tool_changes: None,
+            }),
+            input_tokens: None,
+            output_tokens: None,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_disabled() {
+    use crate::definition::ChatDefinition;
+
+    let mut fixture = RunFixture::with_state(true, json!({}));
+    let spec = "anthropic/carried-chat";
+    let model = ModelURI::parse(spec).unwrap();
+    let backend = Arc::new(SubmissionBackend {
+        requests: Mutex::new(Vec::new()),
+    });
+    fixture.backend(spec, backend.clone());
+    fixture.gremlin.definition = Box::new(ChatDefinition::new(
+        "chat".into(),
+        "chat.yaml".into(),
+        model.clone(),
+        "Answer the operator.".into(),
+    ));
+    for (prompt, threshold) in [(CHAT_A, None), (CHAT_B, Some(10))] {
+        fixture
+            .gremlin
+            .runtime_config
+            .limits
+            .compaction_threshold_tokens = threshold;
+        let chat = fixture
+            .gremlin
+            .definition
+            .as_any_mut()
+            .unwrap()
+            .downcast_mut::<ChatDefinition>()
+            .unwrap();
+        chat.set_pending(prompt, &model, "Answer the operator.", None);
+        let node = fixture.gremlin.definition.next_stage().await.unwrap();
+        let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
+        fixture.execute(&node, &invocation).await.unwrap();
+    }
+    let requests = backend.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "each submission makes one request without tools"
+    );
+    let text = serde_json::to_string(&requests[1]).unwrap();
+    assert_contains(&text, SUMMARY);
+    assert_eq!(text.matches(CHAT_B).count(), 1, "new task is sent once");
+    assert_eq!(text.matches("Keep the answer concise.").count(), 1);
+    assert!(!text.contains(CHAT_A), "earlier history was replaced");
 }

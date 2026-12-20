@@ -288,12 +288,14 @@ pub(crate) async fn run_agent_with_client(
         gremlin.clear_scratchpad()?;
     }
 
-    let threshold_override = stage_env
-        .get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-        .and_then(|value| value.parse().ok());
     let mut limits = gremlin.runtime_config.limits.clone();
-    if let Some(threshold) = threshold_override {
-        limits.compaction_threshold_tokens = threshold;
+    if !is_chat {
+        if let Some(threshold) = stage_env
+            .get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+            .and_then(|value| value.parse().ok())
+        {
+            limits.compaction_threshold_tokens = Some(threshold);
+        }
     }
     let mut conv = crate::conversation::standard::StandardConversation::new(
         "",
@@ -313,16 +315,13 @@ pub(crate) async fn run_agent_with_client(
         {
             conv = conv
                 .with_prompt_cache_key(chat.prompt_cache_key())
-                .with_automatic_compaction_gate(chat.automatic_compaction_gate());
+                .with_compaction_state(chat.compaction_state());
         }
     }
     for item in &agent.retained_inputs {
         conv.retain_content(item.clone());
     }
     initial_retained_content = conv.retained_content().to_vec();
-    if is_chat && threshold_override.is_none() {
-        conv.disable_automatic_compaction();
-    }
     let prepopulated_conversation: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(conv);
 

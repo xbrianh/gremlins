@@ -203,6 +203,54 @@ impl PromptCacheKey {
     }
 }
 
+/// Shared, in-memory compaction observations for one logical conversation.
+/// Clones share this handle; independent descendants start with fresh state.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompactionState(std::sync::Arc<std::sync::Mutex<CompactionObservations>>);
+
+#[derive(Debug, Default)]
+struct CompactionObservations {
+    suppressed: bool,
+    prompt_tokens: Option<u64>,
+    saved_prompt_tokens: Option<u64>,
+}
+
+impl CompactionState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn observe(&self, tokens: u64) {
+        self.0.lock().unwrap().prompt_tokens = Some(tokens);
+    }
+
+    pub(crate) fn prompt_tokens(&self) -> Option<u64> {
+        self.0.lock().unwrap().prompt_tokens
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap().prompt_tokens = None;
+    }
+
+    pub(crate) fn is_suppressed(&self) -> bool {
+        self.0.lock().unwrap().suppressed
+    }
+
+    pub(crate) fn suppress(&self) {
+        self.0.lock().unwrap().suppressed = true;
+    }
+
+    pub(crate) fn save_prompt_tokens(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.saved_prompt_tokens = state.prompt_tokens;
+    }
+
+    pub(crate) fn restore_prompt_tokens(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.prompt_tokens = state.saved_prompt_tokens;
+    }
+}
+
 /// Verbatim content retained independently of compactable message history.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RetainedContent {

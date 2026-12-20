@@ -108,7 +108,7 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
         Some(history),
         Some(backend),
         crate::config::RunLimits {
-            compaction_threshold_tokens: 0,
+            compaction_threshold_tokens: Some(0),
             ..Default::default()
         },
     );
