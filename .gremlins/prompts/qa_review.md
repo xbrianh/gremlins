@@ -2,7 +2,9 @@
 
 Review the changes in the diff provided below.
 
-These commits make up the change under QA. Review the diff below and only the diff below. Do not read any source files, do not look at anything outside the diff. If you cannot reach a conclusion from the diff alone, say so explicitly and explain why.
+These commits make up the change under QA. Start from the diff, then read the code around it. The working directory is a checkout with the change applied. When you suspect a defect, read what you need to confirm it or rule it out: the callers of changed code, the state it touches, and the code that runs before and after it. Don't leave a doubt open that reading the code would settle.
+
+Report only defects that this change causes, or that it set out to fix and didn't. Leave out older problems you notice along the way.
 
 **Do not run any tests, checks, linters, or build commands.** This is a code review only.
 
@@ -22,10 +24,11 @@ Write findings as markdown to `{filepath}` using this structure:
 ### `path/to/file.py`, line <N>
 **Category**: Correctness | Security | Performance | Readability
 **Issue**: One sentence describing exactly what is wrong.
+**Evidence**: The code that shows it, as `path:line`, including any you read outside the diff.
 **Fix**: One sentence describing what to change.
 ```
 
-- `line` is the line number in the **new version** of the file (the `+` side of the diff)
+- `line` is the line number in the **new version** of the file. Cite the changed line that causes the defect, even when the wrong result appears elsewhere
 - Every finding must cite a specific file and line — no file-level or vague findings
 - If there are no issues worth noting, say so explicitly with an empty findings list
 
@@ -37,7 +40,5 @@ End with a 2–4 sentence overall summary.
 
 Do all of your analysis and checking **before** you write the file. Then write `{filepath}` **once**. Once it is written, the review is finished; stop.
 
-- Do not write the file and then re-check the diff. Rereading after writing does not give you new information, because you can only see the diff.
+- Do not write the file and then go back to the diff or the code.
 - Do not rewrite the file to rephrase, reorder, or re-check findings. Rewrite it only if you notice a finding that is clearly wrong, and then stop.
-
-**Reminder: review the diff above. Do not read source files, do not run tools, do not look at anything outside the <diff> block.**
