@@ -219,12 +219,8 @@ impl TurnRunner {
     }
 
     async fn record_producer_event(&self, event: EventKind, saw_done: &mut bool) {
-        match event {
-            EventKind::SkillLoaded { name, .. } => {
-                self.session_task.append_model_skills(vec![name]).await;
-            }
-            EventKind::Done { .. } => *saw_done = true,
-            _ => {}
+        if matches!(event, EventKind::Done { .. }) {
+            *saw_done = true;
         }
     }
 

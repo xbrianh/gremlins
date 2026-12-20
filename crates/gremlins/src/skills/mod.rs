@@ -662,18 +662,25 @@ pub fn find_skill<'a>(
         .find(|s| s.skill.name == name && (allow_not_invocable || s.skill.user_invocable))
 }
 
-/// Build the trusted skills section for the system prompt.
-///
-/// Includes:
-/// 1. A skill index (names and descriptions).
-/// 2. Bodies of any skills active for the session, plus their bundled files
-///    and the skill directory (so the model can resolve relative resource
-///    paths).
-///
-/// Returns `(section_text, unresolved_names)`. `unresolved_names` lists
-/// every requested active-skill name that was not found during discovery —
-/// the caller should surface these to the operator as a non-fatal warning.
-/// Returns an empty string when there are no skills.
+/// Render a skill body with its directory and bundled-resource listing.
+pub(crate) fn render_loaded_skill(loaded: &LoadedSkill) -> String {
+    let mut out = format!("### {}\n\n{}", loaded.skill.name, loaded.skill.body);
+    out.push_str(&format!(
+        "\n\n**Skill directory:** `{}`\n",
+        loaded.skill.dir.display()
+    ));
+    if !loaded.files.is_empty() {
+        out.push_str("**Bundled files:**\n");
+        for file in &loaded.files {
+            out.push_str(&format!("- `{}`\n", file.display()));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Build the trusted skill index and active bodies for the system prompt.
+/// Returns the section text and any unresolved active-skill names.
 pub fn build_system_prompt_section(
     all_skills: &[LoadedSkill],
     active_names: &[String],
@@ -722,24 +729,7 @@ pub fn build_system_prompt_section(
                     out.push_str("## Active skills\n\n");
                     found_any = true;
                 }
-                out.push_str(&format!(
-                    "### {}\n\n{}",
-                    loaded.skill.name, loaded.skill.body
-                ));
-                // Include the skill directory so the model can resolve
-                // relative bundled-resource paths from the project root.
-                out.push_str(&format!(
-                    "\n\n**Skill directory:** `{}`\n",
-                    loaded.skill.dir.display()
-                ));
-                // List bundled files so the model knows where scripts live.
-                if !loaded.files.is_empty() {
-                    out.push_str("**Bundled files:**\n");
-                    for f in &loaded.files {
-                        out.push_str(&format!("- `{}`\n", f.display()));
-                    }
-                    out.push('\n');
-                }
+                out.push_str(&render_loaded_skill(loaded));
             } else {
                 unresolved.push(name.clone());
             }

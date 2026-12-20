@@ -127,7 +127,6 @@ pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>>
         )),
         EventKind::Bail { reason } => Owned(format!("bail: {reason}")),
         EventKind::TaskFinished { .. } | EventKind::Ended { .. } => return None,
-        EventKind::SkillLoaded { name } => Owned(format!("skill loaded: {name}")),
         EventKind::OperatorMessage { text } => Owned(format!("operator: {text}")),
         EventKind::Error { message, .. } => Owned(format!("error: {message}")),
         EventKind::SystemWarning { message, .. } => Owned(format!("warning: {message}")),
@@ -381,10 +380,6 @@ mod tests {
                 Some("bail: stop"),
             ),
             (serde_json::json!({"type":"ended","reason":"stop"}), None),
-            (
-                serde_json::json!({"type":"skill_loaded","name":"rust"}),
-                Some("skill loaded: rust"),
-            ),
             (
                 serde_json::json!({"type":"operator_message","text":"hello"}),
                 Some("operator: hello"),

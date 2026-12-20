@@ -10,6 +10,106 @@ use crate::stage_spec::done_check::{DoneCheck, DoneVerdict};
 use rig_core::test_utils::MockStreamEvent;
 use std::sync::Mutex;
 
+#[tokio::test]
+async fn loaded_skill_is_available_immediately_and_survives_automatic_compaction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BODY: &str = "Unique verbatim skill instructions: preserve every detail.";
+    const SUMMARY: &str = "Compact handoff without the skill body.";
+    static SUMMARIES: AtomicUsize = AtomicUsize::new(0);
+    SUMMARIES.store(0, Ordering::SeqCst);
+    let mut fixture = LoopFixture::new();
+    fixture.ctx.params.is_chat_turn = true;
+    fixture.ctx.params.discovered_skills = Arc::new(vec![crate::skills::LoadedSkill {
+        skill: crate::skills::Skill {
+            name: "pdf".into(),
+            body: BODY.into(),
+            dir: fixture.path.join("pdf-skill"),
+            ..Default::default()
+        },
+        files: vec![std::path::PathBuf::from("scripts/render.py")],
+    }]);
+    let mut conversation = StandardConversation::new(
+        "use the pdf skill",
+        false,
+        None,
+        Some(Arc::new(LocalBackend)),
+        crate::config::RunLimits {
+            compaction_threshold_tokens: 1000,
+            ..Default::default()
+        },
+    );
+    conversation.set_local_summarizer(|_, messages, _, _, _, _| {
+        SUMMARIES.fetch_add(1, Ordering::SeqCst);
+        assert!(format!("{messages:?}").contains(BODY));
+        Box::pin(async { Ok((Message::user(SUMMARY), None, None)) })
+    });
+    fixture.conversation(Box::new(conversation));
+    let load = |id| MockStreamEvent::tool_call(id, "LoadSkill", serde_json::json!({"name": "pdf"}));
+    fixture
+        .run(
+            "use the pdf skill",
+            [
+                vec![
+                    load("load"),
+                    MockStreamEvent::final_response(Usage::new().input_tokens(1).output_tokens(1)),
+                ],
+                vec![
+                    bash_call("work", "printf evidence"),
+                    MockStreamEvent::final_response(
+                        Usage::new().input_tokens(1001).output_tokens(1),
+                    ),
+                ],
+                vec![
+                    load("duplicate"),
+                    MockStreamEvent::final_response(Usage::new().input_tokens(1).output_tokens(1)),
+                ],
+                finished_turn("done", "completed"),
+            ],
+        )
+        .await;
+
+    let requests = fixture.model.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(SUMMARIES.load(Ordering::SeqCst), 1);
+    assert!(
+        request_tool_results(&requests[1])
+            .iter()
+            .any(|text| text.contains(BODY)),
+        "the next request in this invocation receives the full LoadSkill result"
+    );
+    assert!(!format!("{:?}", requests[1]).contains(SUMMARY));
+    for request in &requests[2..] {
+        let history = format!("{:?}", request.chat_history);
+        assert!(history.contains(SUMMARY), "automatic compaction must run");
+        assert_eq!(
+            history.matches(BODY).count(),
+            1,
+            "retained body appears exactly once in history"
+        );
+        assert!(
+            history.find(SUMMARY).unwrap() < history.find(BODY).unwrap(),
+            "retained instructions follow the summary"
+        );
+        assert!(history.contains("scripts/render.py"));
+        assert!(history.contains("pdf-skill"));
+        assert_eq!(format!("{request:?}").matches(BODY).count(), 1);
+    }
+    let duplicate_results = request_tool_results(&requests[3]);
+    let acknowledgement = duplicate_results
+        .iter()
+        .find(|text| text.to_lowercase().contains("already loaded"))
+        .expect("duplicate LoadSkill returns a short acknowledgement");
+    assert!(acknowledgement.contains("instructions still apply"));
+    assert!(!acknowledgement.contains(BODY));
+    let first_results = request_tool_results(&requests[1]);
+    let full_result = first_results
+        .iter()
+        .find(|text| text.contains(BODY))
+        .unwrap();
+    assert!(acknowledgement.len() < full_result.len());
+}
+
 struct LocalBackend;
 
 #[async_trait::async_trait]

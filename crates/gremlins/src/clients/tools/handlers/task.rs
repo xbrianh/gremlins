@@ -89,6 +89,7 @@ impl ToolHandler for TaskTool {
         Ok(ToolOutcome {
             text: final_output,
             status: child_outcome.status,
+            retained_content: None,
         })
     }
 }

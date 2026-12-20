@@ -184,11 +184,6 @@ pub(crate) struct SessionState {
     pub torn_down: bool,
     input_claims: Vec<Weak<InputClaim>>,
     retirement_done: Option<watch::Receiver<bool>>,
-    /// Skill names the operator explicitly requested on the last turn.
-    pub operator_skills: Vec<String>,
-    /// Skill names loaded by the model during the session, accumulated across
-    /// turns.
-    pub model_loaded_skills: Vec<String>,
     /// The session's persistent chat-gremlin task handle, if one has been
     /// spawned. Dropped on teardown, which closes the prompt channel and lets
     /// the task exit.
@@ -212,8 +207,6 @@ impl SessionState {
             torn_down: false,
             input_claims: Vec::new(),
             retirement_done: None,
-            operator_skills: Vec::new(),
-            model_loaded_skills: Vec::new(),
             chat_handle: None,
             state_root: PathBuf::new(),
         }
@@ -285,7 +278,6 @@ impl SessionState {
         let turn_done = self.cancel_turn(None);
         self.current_turn = None;
         self.reserved_chat_run_id = None;
-        self.model_loaded_skills.clear();
         ChatRetirement {
             chat_ids: self.chat_ids.drain().collect(),
             chat_gremlins: std::mem::take(&mut self.chat_gremlins),
@@ -485,20 +477,6 @@ pub(crate) enum SessionTaskMsg {
     ChatHandleOp {
         op: ChatHandleOp,
         respond: oneshot::Sender<ChatHandleReply>,
-    },
-    /// Store the operator-requested skill names for this session.
-    SetOperatorSkills {
-        skill_names: Vec<String>,
-        respond: oneshot::Sender<()>,
-    },
-    /// Append model-loaded skill names to the session's accumulated set.
-    AppendModelSkills {
-        skill_names: Vec<String>,
-        respond: oneshot::Sender<()>,
-    },
-    /// Return the session's combined active skill names: operator + model.
-    GetCombinedSkills {
-        respond: oneshot::Sender<Option<Vec<String>>>,
     },
     /// Tear the session down. The reply fires once the drain has finished; the
     /// drain itself runs in a task spawned by this loop (see module docs).
@@ -811,48 +789,6 @@ impl SessionTaskHandle {
         }
     }
 
-    pub(crate) async fn set_operator_skills(&self, skill_names: Vec<String>) {
-        let (respond, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SessionTaskMsg::SetOperatorSkills {
-                skill_names,
-                respond,
-            })
-            .is_err()
-        {
-            return;
-        }
-        let _ = rx.await;
-    }
-
-    pub(crate) async fn append_model_skills(&self, skill_names: Vec<String>) {
-        let (respond, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SessionTaskMsg::AppendModelSkills {
-                skill_names,
-                respond,
-            })
-            .is_err()
-        {
-            return;
-        }
-        let _ = rx.await;
-    }
-
-    pub(crate) async fn get_combined_skills(&self) -> Option<Vec<String>> {
-        let (respond, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SessionTaskMsg::GetCombinedSkills { respond })
-            .is_err()
-        {
-            return None;
-        }
-        rx.await.unwrap_or(None)
-    }
-
     pub(crate) async fn teardown(&self, abort_listener: bool) {
         let (respond, rx) = oneshot::channel();
         if self
@@ -1148,36 +1084,6 @@ async fn run_session_task(
                     }
                 };
                 let _ = respond.send(reply);
-            }
-
-            SessionTaskMsg::SetOperatorSkills {
-                skill_names,
-                respond,
-            } => {
-                state.operator_skills = skill_names;
-                let _ = respond.send(());
-            }
-
-            SessionTaskMsg::AppendModelSkills {
-                skill_names,
-                respond,
-            } => {
-                for name in skill_names {
-                    if !state.model_loaded_skills.contains(&name) {
-                        state.model_loaded_skills.push(name);
-                    }
-                }
-                let _ = respond.send(());
-            }
-
-            SessionTaskMsg::GetCombinedSkills { respond } => {
-                let mut combined = state.operator_skills.clone();
-                for name in &state.model_loaded_skills {
-                    if !combined.contains(name) {
-                        combined.push(name.clone());
-                    }
-                }
-                let _ = respond.send(Some(combined));
             }
 
             SessionTaskMsg::Teardown {

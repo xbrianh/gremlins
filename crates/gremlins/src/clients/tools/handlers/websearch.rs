@@ -261,6 +261,7 @@ async fn try_websearch_invoke_with_cap(
             return Ok(ToolOutcome {
                 text: "[timeout]".into(),
                 status: ToolStatus::TimedOut,
+                retained_content: None,
             });
         }
         Ok(capped) => capped,

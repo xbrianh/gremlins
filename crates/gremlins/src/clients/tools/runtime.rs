@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::clients::conversation::Conversation;
+use crate::clients::conversation::{Conversation, RetainedContent};
 use crate::clients::path_context::PathContext;
 use crate::events::{EventKind, EventRoute, ToolStatus};
 use crate::task_kind::TaskKind;
@@ -17,6 +17,7 @@ type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>>;
 pub(crate) struct ToolOutcome {
     pub text: String,
     pub status: ToolStatus,
+    pub retained_content: Option<RetainedContent>,
 }
 
 impl From<Result<String, String>> for ToolOutcome {
@@ -25,10 +26,12 @@ impl From<Result<String, String>> for ToolOutcome {
             Ok(text) => Self {
                 text,
                 status: ToolStatus::Succeeded,
+                retained_content: None,
             },
             Err(text) => Self {
                 text,
                 status: ToolStatus::Failed,
+                retained_content: None,
             },
         }
     }

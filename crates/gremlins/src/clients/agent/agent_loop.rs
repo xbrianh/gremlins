@@ -514,6 +514,7 @@ impl LoopState {
                         ToolOutcome {
                             text: msg.clone(),
                             status: ToolStatus::Rejected,
+                            retained_content: None,
                         }
                     } else {
                         let _permit = sem.acquire_owned().await;
@@ -581,6 +582,9 @@ impl LoopState {
         let mut result_msgs = Vec::new();
         for (job, outcome) in jobs.into_iter().zip(outcomes) {
             self.record_evidence(&job, &outcome);
+            if let Some(item) = outcome.retained_content {
+                self.conv.retain_content(item);
+            }
             let output = outcome.text;
             if self.event_payload_id.is_empty() {
                 self.hook_log(&format!("{prefix}result: {}", trunc(&output, 200)));

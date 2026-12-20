@@ -14,6 +14,7 @@ use crate::clients::agent::done_assess::DoneAssessment;
 use crate::clients::backend::{ClientError, RunParams};
 #[cfg(test)]
 use crate::clients::compaction::ResolvedRequestContext;
+use crate::clients::conversation::Conversation;
 #[cfg(test)]
 use crate::clients::protocol::UsageStats;
 use crate::config;
@@ -22,12 +23,14 @@ use crate::events::{emit_corr_event, EventContext, EventKind, EventRoute};
 use crate::executor::agent_runner::{
     agent_commit_err, agent_prepare_err, commit_agent, prepare_agent,
 };
-#[cfg(test)]
-use crate::executor::chat_conversation::read_chat_conversation_with_context;
 use crate::executor::chat_conversation::{
-    chat_turn_from_stage_name, conversation_to_json, conversation_uri, messages_from_conversation,
-    persist_chat_conversation_turn, persist_chat_conversation_turn_with_context,
-    persist_compacted_conversation_with_context,
+    chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
+    persist_chat_conversation_turn_with_context, persist_compacted_conversation_with_context,
+    restore_chat_snapshot,
+};
+#[cfg(test)]
+use crate::executor::chat_conversation::{
+    conversation_uri, persist_chat_conversation_turn, read_chat_conversation_with_context,
 };
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::contracts::Checkout;
@@ -252,6 +255,7 @@ pub(crate) async fn run_agent_with_client(
     // Messages from turns before the current one — the canonical baseline
     // used for diff computation on rollback.
     let mut canonical_prefix: Vec<Message> = Vec::new();
+    let mut initial_retained_content = Vec::new();
     let verbatim_history = if is_chat {
         let Some(current_turn) = chat_turn else {
             return Err(RunError::Message(format!(
@@ -260,39 +264,11 @@ pub(crate) async fn run_agent_with_client(
             )));
         };
 
-        // Load baseline: turns 1..current_turn-1.
-        for t in 1..current_turn {
-            let uri = conversation_uri(t);
-            let json = gremlin.state.content(&uri, None).await.map_err(|e| {
-                RunError::Message(format!("failed to read conversation artifact {uri}: {e}"))
-            })?;
-            let msgs = messages_from_conversation(&json).map_err(|e| {
-                RunError::Message(format!("conversation artifact {uri} unparseable: {e}"))
-            })?;
-            canonical_prefix.extend(msgs);
-        }
-
-        let mut all_msgs = canonical_prefix.clone();
-
-        // Recover partial messages from a prior attempt (soft-interrupt).
-        let cur_uri = conversation_uri(current_turn);
-        match gremlin.state.content(&cur_uri, None).await {
-            Ok(json) => all_msgs.extend(messages_from_conversation(&json).map_err(|e| {
-                RunError::Message(format!(
-                    "current-turn conversation artifact {cur_uri} unparseable: {e}"
-                ))
-            })?),
-            Err(e)
-                if e.downcast_ref::<crate::executor::state::contracts::MissingArtifact>()
-                    .is_some() => {}
-            Err(e) => {
-                return Err(RunError::Message(format!(
-                    "failed to read current-turn conversation artifact {cur_uri}: {e}"
-                )));
-            }
-        }
-
-        (!all_msgs.is_empty()).then_some(all_msgs)
+        let (messages, prefix_len, retained) =
+            restore_chat_snapshot(gremlin.state.store_ref(), current_turn).await?;
+        canonical_prefix.extend_from_slice(&messages[..prefix_len]);
+        initial_retained_content = retained;
+        (!messages.is_empty()).then_some(messages)
     } else if gremlin.resume_cursor.is_some() {
         // The dispatcher consumes pending frames; the structural key, not the
         // remaining cursor or a retry attempt, identifies this leaf's history.
@@ -318,6 +294,9 @@ pub(crate) async fn run_agent_with_client(
         Some(backend),
         limits,
     );
+    for item in &initial_retained_content {
+        conv.retain_content(item.clone());
+    }
     if is_chat {
         if let Some(chat) = gremlin
             .definition
@@ -475,10 +454,12 @@ pub(crate) async fn run_agent_with_client(
                 if matches!(&error, ClientError::Cancelled) && is_chat {
                     if let Some(turn_num) = chat_turn {
                         let messages = [Message::user(prepared.user_prompt())];
-                        if let Err(e) = persist_chat_conversation_turn(
+                        if let Err(e) = persist_chat_conversation_turn_with_context(
                             gremlin.state.store_ref(),
                             turn_num,
                             &messages,
+                            None,
+                            &initial_retained_content,
                         )
                         .await
                         {
@@ -515,6 +496,7 @@ pub(crate) async fn run_agent_with_client(
                         gremlin.state.store_ref(),
                         &messages,
                         conversation.request_context(),
+                        conversation.retained_content(),
                     )
                     .await
                     {
@@ -540,6 +522,7 @@ pub(crate) async fn run_agent_with_client(
                         turn_num,
                         &diff,
                         conversation.request_context(),
+                        conversation.retained_content(),
                     )
                     .await
                     {
@@ -671,6 +654,159 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
+    async fn chat_retained_content_survives_interruption_and_manual_compaction() {
+        use crate::clients::conversation::RetainedContent;
+        use crate::executor::supervisor::{self, run_registry::RunRegistry};
+        use rig_core::test_utils::MockStreamEvent;
+
+        const BODY: &str = "verbatim retained body\n";
+        const SUMMARY: &str = "compacted chat summary";
+        struct RetentionBackend {
+            calls: std::sync::atomic::AtomicUsize,
+            summary: Scripted,
+        }
+        #[async_trait::async_trait]
+        impl Backend for RetentionBackend {
+            async fn run(
+                &self,
+                params: RunParams,
+                _: InteractiveSession,
+            ) -> Result<CompletedRun, ClientError> {
+                let item = RetainedContent {
+                    key: "retained:example".into(),
+                    text: BODY.into(),
+                };
+                match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => {
+                        assert!(params
+                            .prepopulated_conversation
+                            .retained_content()
+                            .is_empty());
+                        let mut conversation =
+                            crate::conversation::standard::StandardConversation::new(
+                                "",
+                                false,
+                                Some(vec![
+                                    Message::user(params.prompt),
+                                    Message::assistant("done"),
+                                ]),
+                                None,
+                                Default::default(),
+                            );
+                        conversation.retain_content(item);
+                        Ok(CompletedRun {
+                            text_result: Some("done".into()),
+                            finish_reason: None,
+                            summary: None,
+                            token_usage: None,
+                            conversation: Some(Box::new(conversation)),
+                            evidence: String::new(),
+                        })
+                    }
+                    _ => {
+                        assert_eq!(
+                            params.prepopulated_conversation.retained_content(),
+                            vec![item]
+                        );
+                        Err(ClientError::Cancelled)
+                    }
+                }
+            }
+            fn name(&self) -> &'static str {
+                "anthropic"
+            }
+            fn model(&self) -> &str {
+                "retained-chat-persistence"
+            }
+            fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
+                Some(Default::default())
+            }
+            fn build_model(
+                &self,
+                _: &str,
+            ) -> Option<rig_core::driver::DynModel<rig_core::operation::Completion>> {
+                Some(self.summary.clone().erase("retained-summary"))
+            }
+        }
+
+        let mut fixture = RunFixture::with_state(true, json!({}));
+        let spec = "anthropic/retained-chat-persistence";
+        fixture.backend(
+            spec,
+            Arc::new(RetentionBackend {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                summary: Scripted::new([crate::clients::agent::scripted::scripted_turn([
+                    MockStreamEvent::text(SUMMARY),
+                ])]),
+            }),
+        );
+        fixture.run(1).await.unwrap();
+        fixture.reopen();
+        let first: serde_json::Value =
+            serde_json::from_str(&conversation(&fixture.gremlin, 1).await).unwrap();
+        assert_eq!(
+            first["retained_content"],
+            json!([{"key": "retained:example", "text": BODY}])
+        );
+        assert!(matches!(fixture.run(2).await, Err(RunError::Cancelled)));
+        fixture.reopen();
+        let interrupted: serde_json::Value =
+            serde_json::from_str(&conversation(&fixture.gremlin, 2).await).unwrap();
+        assert_eq!(interrupted["retained_content"], first["retained_content"]);
+        assert!(!interrupted["messages"].as_array().unwrap().is_empty());
+
+        // The cancelled stage has persisted its prompt; no turn is active now.
+        fixture.gremlin.definition = Box::new(crate::definition::ChatDefinition::new(
+            "retained-chat".into(),
+            fixture._sandbox.path().to_path_buf(),
+            ModelURI::parse(spec).unwrap(),
+            "helpful".into(),
+        ));
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let session = supervisor::session_task::spawn_session_task(
+            fixture._sandbox.path().join("session"),
+            "retained-session".into(),
+            registry.clone(),
+            None,
+        );
+        let id = fixture.gremlin.id.to_string();
+        let store = fixture.gremlin.state.store_handle();
+        let gremlin = registry
+            .register_chat_gremlin(id.clone(), fixture.gremlin, supervisor::CancelToken::new())
+            .await;
+        session.add_chat_id(&id).await;
+        session.reinsert_gremlin(&id, gremlin).await;
+        let response = supervisor::handle_compact(&serde_json::Value::Null, &session).await;
+        assert_eq!(response["type"], "ok", "{response}");
+        assert_eq!(response["strategy"], "Local", "{response}");
+        let saved: serde_json::Value =
+            serde_json::from_str(&store.content(&conversation_uri(1), None).await.unwrap())
+                .unwrap();
+        assert_eq!(saved["retained_content"], first["retained_content"]);
+        let (history, _, retained) =
+            read_chat_conversation_with_context(store.as_ref(), None).await;
+        assert_eq!(
+            retained,
+            vec![RetainedContent {
+                key: "retained:example".into(),
+                text: BODY.into()
+            }]
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], Message::assistant(SUMMARY));
+        let Message::User { content } = &history[1] else {
+            panic!("expected retained content in a user message");
+        };
+        let contents: Vec<_> = content.iter().collect();
+        let [rig_core::message::UserContent::Text(text)] = contents.as_slice() else {
+            panic!("expected one user text");
+        };
+        assert!(text.text.contains(BODY));
+        session.teardown(true).await;
+    }
+
+    #[tokio::test]
     async fn chat_request_context_tracks_committed_history() {
         let (_sandbox, gremlin) = chat_gremlin();
         let context: ResolvedRequestContext = serde_json::from_value(json!({
@@ -685,9 +821,9 @@ mod tests {
         for compact in [false, true] {
             let retained = Some(context.clone());
             if compact {
-                persist_compacted_conversation_with_context(store, &messages, retained).await
+                persist_compacted_conversation_with_context(store, &messages, retained, &[]).await
             } else {
-                persist_chat_conversation_turn_with_context(store, 1, &messages, retained)
+                persist_chat_conversation_turn_with_context(store, 1, &messages, retained, &[])
                     .await
                     .map(|_| ())
             }
@@ -712,7 +848,9 @@ mod tests {
     }
 
     async fn restored_chat(gremlin: &Gremlin) -> (Vec<Message>, Option<ResolvedRequestContext>) {
-        read_chat_conversation_with_context(gremlin.state.store_ref(), None).await
+        let (messages, context, _) =
+            read_chat_conversation_with_context(gremlin.state.store_ref(), None).await;
+        (messages, context)
     }
 
     struct RunFixture {

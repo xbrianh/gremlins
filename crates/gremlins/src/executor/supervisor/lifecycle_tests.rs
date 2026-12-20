@@ -145,9 +145,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             text: "stderr\noutput".into(),
             ts: "timestamp".into(),
         },
-        SkillLoaded {
-            name: "skill".into(),
-        },
         OperatorMessage {
             text: "correction".into(),
         },
@@ -194,7 +191,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | StreamReset
                 | StageBoundary { .. }
                 | ExecOutput { .. }
-                | SkillLoaded { .. }
                 | OperatorMessage { .. }
                 | Error { .. }
                 | SystemWarning { .. } => true,

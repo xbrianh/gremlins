@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::clients::client::Client as LlmClient;
-use crate::clients::conversation::Conversation;
+use crate::clients::conversation::{Conversation, RetainedContent};
 use crate::config;
 use crate::events::CorrId;
 
@@ -125,7 +125,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
             return error_response("no default model configured for compaction");
         }
     };
-    let (verbatim_history, request_context) =
+    let (verbatim_history, request_context, retained_content) =
         crate::executor::chat_conversation::read_chat_conversation_with_context(
             gremlin.state.store_ref(),
             None,
@@ -142,6 +142,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
     let mut conv = reconstruct_compaction_conversation(
         verbatim_history,
         request_context,
+        retained_content,
         backend,
         gremlin.runtime_config.limits.clone(),
     );
@@ -166,6 +167,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
                     gremlin.state.store_ref(),
                     &messages,
                     conv.request_context(),
+                    conv.retained_content(),
                 )
                 .await
                 {
@@ -229,6 +231,7 @@ fn manual_compaction_system(
 fn reconstruct_compaction_conversation(
     history: Vec<rig_core::completion::Message>,
     context: Option<crate::clients::compaction::ResolvedRequestContext>,
+    retained_content: Vec<RetainedContent>,
     backend: std::sync::Arc<dyn crate::clients::backend::Backend>,
     limits: config::RunLimits,
 ) -> crate::conversation::standard::StandardConversation {
@@ -241,6 +244,9 @@ fn reconstruct_compaction_conversation(
     );
     if let Some(context) = context {
         conversation.set_request_context(context);
+    }
+    for item in retained_content {
+        conversation.retain_content(item);
     }
     conversation
 }
@@ -341,6 +347,7 @@ mod tests {
         let mut conv = reconstruct_compaction_conversation(
             history.clone(),
             Some(restored),
+            Vec::new(),
             backend.clone(),
             Default::default(),
         );
@@ -373,6 +380,7 @@ mod tests {
             let mut conv = reconstruct_compaction_conversation(
                 history(),
                 Some(retained),
+                Vec::new(),
                 backend.clone(),
                 Default::default(),
             );
@@ -402,6 +410,7 @@ mod tests {
         let mut conv = reconstruct_compaction_conversation(
             history(),
             None,
+            Vec::new(),
             backend.clone(),
             Default::default(),
         );

@@ -24,6 +24,7 @@ pub(crate) async fn invoke_with_conversation(
             return Ok(ToolOutcome {
                 text,
                 status: ToolStatus::Rejected,
+                retained_content: None,
             })
         }
     };
@@ -33,6 +34,7 @@ pub(crate) async fn invoke_with_conversation(
         return Ok(ToolOutcome {
             text,
             status: ToolStatus::Rejected,
+            retained_content: None,
         });
     }
 

@@ -107,6 +107,7 @@ async fn handoff_command(
         return ToolOutcome {
             text: cap_plain(prefix, cap),
             status: ToolStatus::Running,
+            retained_content: None,
         };
     };
     let snapshot = match preview.await {
@@ -116,6 +117,7 @@ async fn handoff_command(
             return ToolOutcome {
                 text: cap_plain(prefix, cap),
                 status: ToolStatus::Running,
+                retained_content: None,
             };
         }
     };
@@ -141,6 +143,7 @@ async fn handoff_command(
         Ok(text) => ToolOutcome {
             text,
             status: ToolStatus::Running,
+            retained_content: None,
         },
         Err(error) => ToolOutcome::from(Err(error)),
     }
@@ -182,7 +185,11 @@ async fn completion_result(completion: Completion, cap: u64) -> ToolOutcome {
     })
     .await;
     match text {
-        Ok(text) => ToolOutcome { text, status },
+        Ok(text) => ToolOutcome {
+            text,
+            status,
+            retained_content: None,
+        },
         Err(error) => ToolOutcome::from(Err(error)),
     }
 }

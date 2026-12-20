@@ -131,6 +131,7 @@ fn make_task_runner_at_depth(
                     return Ok(tools::ToolOutcome {
                         text: format!("Error: task max depth ({MAX_DEPTH}) exceeded"),
                         status: ToolStatus::Failed,
+                        retained_content: None,
                     });
                 }
 
@@ -170,6 +171,7 @@ fn make_task_runner_at_depth(
                         return Ok(tools::ToolOutcome {
                             text: format!("Task error: {reason}"),
                             status: ToolStatus::Failed,
+                            retained_content: None,
                         });
                     }
                 };
@@ -282,12 +284,14 @@ fn make_task_runner_at_depth(
                         Ok(tools::ToolOutcome {
                             text: output,
                             status: ToolStatus::Succeeded,
+                            retained_content: None,
                         })
                     }
                     Err(e @ ClientError::HookFailed { .. }) => Err(e),
                     Err(e) => Ok(tools::ToolOutcome {
                         text: format!("Task error: {e}"),
                         status: ToolStatus::Failed,
+                        retained_content: None,
                     }),
                 }
             })

@@ -275,13 +275,8 @@ async fn run_turn(
 
     // ── Prepare the gremlin for this turn ──────────────────────────────
 
-    // Build this turn's active skill set from the operator-requested skills
-    // plus the model-loaded ones accumulated in the session, then assemble the
-    // dynamic preamble (repo context + trusted skills block).
-    session_task.set_operator_skills(requested_skills).await;
-    let active_skills = session_task.get_combined_skills().await.unwrap_or_default();
     let (trusted_section, unresolved_skills) =
-        crate::skills::build_system_prompt_section(all_skills.as_slice(), &active_skills);
+        crate::skills::build_system_prompt_section(all_skills.as_slice(), &requested_skills);
     let mut dynamic_preamble = crate::executor::supervisor::chat_system_prompt::build_chat_preamble(
         &context,
         &trusted_section,

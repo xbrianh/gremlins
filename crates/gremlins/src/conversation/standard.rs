@@ -38,7 +38,8 @@ use crate::clients::agent::done_helpers::done_user_message;
 use crate::clients::backend::Backend;
 use crate::clients::compaction::{compaction_block_as_message, ResolvedRequestContext};
 use crate::clients::conversation::{
-    Conversation, PendingPrompt, PromptCacheKey, RunArtifact, TurnScript, TurnScriptError,
+    Conversation, PendingPrompt, PromptCacheKey, RetainedContent, RunArtifact, TurnScript,
+    TurnScriptError,
 };
 use crate::clients::format::assistant_tool_message;
 use crate::conversation::compaction::{
@@ -127,6 +128,7 @@ pub(crate) struct StandardConversation {
     limits: RunLimits,
     automatic_compaction: AutomaticCompactionGate,
     task_prompt: String,
+    retained_content: Vec<RetainedContent>,
     awaiting_compaction_tokens: bool,
 }
 
@@ -153,6 +155,7 @@ impl StandardConversation {
             compacted_prefix: false,
             automatic_compaction: AutomaticCompactionGate::new(),
             task_prompt: prompt.to_owned(),
+            retained_content: Vec::new(),
             awaiting_compaction_tokens: false,
             limits,
         }
@@ -200,9 +203,41 @@ impl StandardConversation {
 
     /// Replace the full transcript after successful compaction.
     pub(crate) fn commit_compaction(&mut self, summary: Message) {
+        let mut remaining = self.limits.compaction_threshold_tokens.min(100_000) as usize;
+        let mut retained = Vec::new();
+        for mut item in self.retained_content.drain(..).rev() {
+            let mut end = item.text.len().min(20_000);
+            while !item.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            item.text.truncate(end);
+            if item.text.len() > remaining {
+                break;
+            }
+            remaining -= item.text.len();
+            retained.push(item);
+        }
+        retained.reverse();
+        self.retained_content = retained;
         self.history = vec![summary];
+        if let Some(message) = self.retained_message() {
+            self.history.push(message);
+        }
         // `render_turn` owns the auto-compaction persistence signal; manual
         // `/compact` persists committed_history() as a full replacement directly.
+    }
+
+    fn retained_message(&self) -> Option<Message> {
+        if self.retained_content.is_empty() {
+            return None;
+        }
+        let mut text =
+            String::from("Instructions loaded earlier in this conversation still apply:");
+        for item in self.retained_content.iter().rev() {
+            text.push_str("\n\n");
+            text.push_str(&item.text);
+        }
+        Some(Message::user(text))
     }
 
     /// Run compaction on the current history. Called by the `/compact` TUI
@@ -248,10 +283,13 @@ impl StandardConversation {
                 local_reason: reason,
             }
         };
-        if !self
+        let mut user_messages = self
             .history
             .iter()
-            .any(|message| matches!(message, Message::User { .. }))
+            .filter(|message| matches!(message, Message::User { .. }));
+        let first_user = user_messages.next();
+        if first_user.is_none()
+            || (user_messages.next().is_none() && first_user == self.retained_message().as_ref())
         {
             log::info!("compaction: run={run} nothing to compact");
             return Err(CompactionFailure::NothingToCompact);
@@ -385,6 +423,7 @@ impl Conversation for StandardConversation {
             compacted_prefix: self.compacted_prefix,
             automatic_compaction: self.automatic_compaction.clone(),
             task_prompt: self.task_prompt.clone(),
+            retained_content: self.retained_content.clone(),
             awaiting_compaction_tokens: self.awaiting_compaction_tokens,
             limits: self.limits.clone(),
             backend: self.backend.clone(),
@@ -413,6 +452,21 @@ impl Conversation for StandardConversation {
 
     fn request_context(&self) -> Option<ResolvedRequestContext> {
         self.request_context.clone()
+    }
+
+    fn retain_content(&mut self, item: RetainedContent) {
+        if let Some(index) = self
+            .retained_content
+            .iter()
+            .position(|old| old.key == item.key)
+        {
+            self.retained_content.remove(index);
+        }
+        self.retained_content.push(item);
+    }
+
+    fn retained_content(&self) -> &[RetainedContent] {
+        &self.retained_content
     }
 
     fn record_prose(&mut self, text: &str) {
@@ -633,6 +687,7 @@ impl Conversation for StandardConversation {
             compacted_prefix: false,
             automatic_compaction: AutomaticCompactionGate::new(),
             task_prompt: String::new(),
+            retained_content: self.retained_content.clone(),
             awaiting_compaction_tokens: false,
             limits: self.limits.clone(),
             backend: self.backend.clone(),
@@ -903,6 +958,69 @@ mod tests {
         conversation.finalize(2, "finished", &[], None);
         assert_eq!(key, conversation.prompt_cache_key());
         assert_eq!(key, conversation.clone_box().prompt_cache_key());
+    }
+
+    fn retained(key: &str, text: &str) -> crate::clients::conversation::RetainedContent {
+        crate::clients::conversation::RetainedContent {
+            key: key.into(),
+            text: text.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_content_compaction_budget() {
+        use crate::clients::conversation::Conversation;
+        use crate::conversation::compaction::CompactionFailure;
+
+        for threshold in [45_000, 150_000] {
+            let (mut conversation, _) = compactable();
+            conversation.limits.compaction_threshold_tokens = threshold;
+            for key in ["z", "y", "x", "w", "v", "u", "t"] {
+                let text = if key == "y" {
+                    "y".repeat(100)
+                } else {
+                    "a".repeat(25_000)
+                };
+                conversation.retain_content(retained(key, &text));
+            }
+            conversation.retain_content(retained("z", &"é".repeat(10_001)));
+            conversation.retain_content(retained("newest", &"界".repeat(6_667)));
+            conversation.set_local_summarizer(|_, _, _, _, _, _| {
+                Box::pin(async { Ok((Message::assistant("summary"), None, None)) })
+            });
+            let corr_id = crate::events::CorrId::new().with_run("retained-budget");
+            conversation.compact(Some("base"), &corr_id).await.unwrap();
+            let mut expected = Vec::new();
+            if threshold > 100_000 {
+                for key in ["v", "u", "t"] {
+                    expected.push(retained(key, &"a".repeat(20_000)));
+                }
+            }
+            expected.push(retained("z", &"é".repeat(10_000)));
+            expected.push(retained("newest", &"界".repeat(6_666)));
+            assert_eq!(conversation.retained_content(), expected);
+            let history = conversation.committed_history();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0], Message::assistant("summary"));
+            let Message::User { content } = &history[1] else {
+                panic!("expected retained content in a user message");
+            };
+            let contents: Vec<_> = content.iter().collect();
+            let [UserContent::Text(text)] = contents.as_slice() else {
+                panic!("expected one user text");
+            };
+            let mut tail = text.text.as_str();
+            for item in expected.iter().rev() {
+                let start = tail.find(&item.text).expect("missing retained text");
+                tail = &tail[start + item.text.len()..];
+            }
+            assert!(!text.text.contains(&"y".repeat(100)));
+            assert!(matches!(
+                conversation.compact(Some("base"), &corr_id).await,
+                Err(CompactionFailure::NothingToCompact)
+            ));
+            assert_eq!(conversation.retained_content(), expected);
+        }
     }
 
     #[tokio::test]

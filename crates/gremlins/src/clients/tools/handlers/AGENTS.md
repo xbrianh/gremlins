@@ -26,7 +26,7 @@ the defaults.
 | `landscape.rs` | Landscape | File/directory structural outline. Delegates to `gremlins-landscape` for the tree-formatted output. |
 | `mischief.rs` | Mischief | Gremlin Markdown definition reference. Chat-only (`chat_only() == true`). Returns the full DSL reference document. |
 | `read.rs` | Read | File or `bash://<id>` command-output reading with 1-based line number prefixes. Supports offset/limit pagination and continuation hints for both sources. Has a larger `display_truncation` (500) because its body is a focal artifact. |
-| `skills.rs` | LoadSkill | Skill loading. Chat-only (`chat_only() == true`). Emits `EventKind::SkillLoaded { id, name }` on the bus; the supervisor applies the activation at the next turn boundary. |
+| `skills.rs` | LoadSkill | Chat-only skill loading. Returns the shared rendered body, directory, and bundled files with a keyed retained-content item; the agent loop records retention in request order for the next request and across compaction. Duplicate loads acknowledge briefly and re-retain the full item. |
 | `task.rs` | Task | Fan-out worker delegation. Dispatches `Fork`/`Scout`/`Implement` tasks via the `task_fn` callback, which spawns nested agent loops. Implements `max_per_message()` to return `TASK_MAX_PER_TURN` (8). |
 | `websearch.rs` | WebSearch | Web page fetching via curl. Chat-only. Formats truncated page text. |
 | `write.rs` | Write | File writing. Creates or overwrites files, creating parent directories as needed. Sandbox-checked via `sandbox_check()`. |

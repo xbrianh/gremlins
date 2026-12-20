@@ -221,46 +221,6 @@ async fn tool_output_nested_clone_preserves_execution_attribution() {
 }
 
 #[tokio::test]
-async fn skill_loaded_uses_correlation_but_preserves_payload_id() {
-    let mut c = ctx(&tmp());
-    c.event_payload_id = "skill-payload-id".into();
-    c.id_prefix = "task.child.".into();
-    c.route.corr_id = CorrId::new()
-        .with_run("test.tools.skill-correlation")
-        .with_stage("agent")
-        .with_stage_run_id("skill-execution");
-    c.discovered_skills = Arc::new(vec![crate::skills::LoadedSkill {
-        skill: crate::skills::Skill {
-            name: "pdf".into(),
-            dir: PathBuf::from("/tmp/pdf-skill"),
-            ..Default::default()
-        },
-        files: vec![],
-    }]);
-    c.route.context = EventContext {
-        model: Some("test/skill-model".into()),
-        task_kind: Some("Implement".into()),
-    };
-    let nested = c.clone();
-    let (_sub, mut rx) = subscribe_run("test.tools.skill-correlation");
-
-    let result = load_skill_invoke(&nested, &serde_json::json!({"name": "pdf"}))
-        .await
-        .unwrap();
-    assert!(result.starts_with("Skill \"pdf\" loaded successfully."));
-    let event = next_tool_event(&mut rx).await;
-    assert_eq!(event.corr_id(), &c.route.corr_id);
-    assert_eq!(event.context().model.as_deref(), Some("test/skill-model"));
-    assert_eq!(event.context().task_kind.as_deref(), Some("Implement"));
-    match event.into_kind() {
-        EventKind::SkillLoaded { name } => {
-            assert_eq!(name, "pdf");
-        }
-        other => panic!("unexpected event: {other:?}"),
-    }
-}
-
-#[tokio::test]
 async fn read_write_roundtrip() {
     let dir = tmp();
     let c = ctx(&dir);
@@ -1281,9 +1241,13 @@ fn validate_tool_args_load_skill() {
 #[tokio::test]
 async fn load_skill_invoke_missing_name() {
     let c = ctx(&tmp());
-    let result = load_skill_invoke(&c, &serde_json::json!({}))
-        .await
-        .unwrap_err();
+    let result = load_skill_invoke(
+        &c,
+        &crate::clients::conversation::ConversationStub::new(""),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap_err();
     assert!(result.starts_with("Error: missing 'name'"), "got: {result}");
 }
 
@@ -1291,9 +1255,13 @@ async fn load_skill_invoke_missing_name() {
 async fn load_skill_unknown_name() {
     let _lock = EnvGuard::lock();
     let c = ctx(&tmp());
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "nonexistent"}))
-        .await
-        .unwrap_err();
+    let result = load_skill_invoke(
+        &c,
+        &crate::clients::conversation::ConversationStub::new(""),
+        &serde_json::json!({"name": "nonexistent"}),
+    )
+    .await
+    .unwrap_err();
     assert!(
         result.starts_with("Error: skill \"nonexistent\" not found"),
         "got: {result}"
@@ -1318,9 +1286,13 @@ async fn load_skill_rejects_disable_model_invocation() {
         files: vec![],
     };
     c.discovered_skills = Arc::new(vec![loaded]);
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "secret-ops"}))
-        .await
-        .unwrap_err();
+    let result = load_skill_invoke(
+        &c,
+        &crate::clients::conversation::ConversationStub::new(""),
+        &serde_json::json!({"name": "secret-ops"}),
+    )
+    .await
+    .unwrap_err();
     assert!(
         result.starts_with("Error: skill \"secret-ops\" is not available for model invocation"),
         "got: {result}"
@@ -1328,10 +1300,7 @@ async fn load_skill_rejects_disable_model_invocation() {
 }
 
 #[tokio::test]
-async fn load_skill_success_body_free() {
-    // A successful LoadSkill must return a body-free acknowledgement.
-    // The skill body is injected as a trusted system-prompt amendment at
-    // the next turn boundary, not written into the transcript.
+async fn load_skill_returns_and_retains_full_content() {
     let _lock = EnvGuard::lock();
     let mut c = ctx(&tmp());
     let skill = crate::skills::Skill {
@@ -1343,20 +1312,33 @@ async fn load_skill_success_body_free() {
     };
     let loaded = crate::skills::LoadedSkill {
         skill,
-        files: vec![],
+        files: vec![
+            PathBuf::from("scripts/render.py"),
+            PathBuf::from("reference.md"),
+        ],
     };
     c.discovered_skills = Arc::new(vec![loaded]);
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "pdf"}))
-        .await
-        .unwrap();
-    assert!(
-        result.starts_with("Skill \"pdf\" loaded successfully."),
-        "got: {result}"
-    );
-    assert!(
-        !result.contains("SECRET SKILL BODY"),
-        "skill body must not leak into tool result: {result}"
-    );
+    let conversation = crate::clients::conversation::ConversationStub::new("");
+    let args = serde_json::json!({"name": "pdf"});
+    let result = load_skill_invoke(&c, &conversation, &args).await.unwrap();
+    assert_eq!(result.status, ToolStatus::Succeeded);
+    for expected in [
+        "SECRET SKILL BODY",
+        "/tmp/pdf-skill",
+        "scripts/render.py",
+        "reference.md",
+    ] {
+        assert!(
+            result.text.contains(expected),
+            "missing {expected}: {}",
+            result.text
+        );
+    }
+    let retained = result
+        .retained_content
+        .expect("successful load retains the full skill");
+    assert_eq!(retained.key, "pdf");
+    assert_eq!(retained.text, result.text);
 }
 
 #[tokio::test]
