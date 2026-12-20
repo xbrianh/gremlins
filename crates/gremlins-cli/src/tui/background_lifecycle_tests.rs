@@ -460,6 +460,11 @@ fn background_lifecycle_reset_reply_clears_count_refreshes_and_rejects_old_list(
                 success
             );
             assert!(!app.session_recreating);
+            if success && !switch_selection {
+                assert_eq!(app.selected_target, Target::from_run("replacement"));
+                let text = rendered(&app, &mut live);
+                assert_eq!(text.matches("type /help for commands").count(), 1, "{text}");
+            }
             let surviving = if success { "replacement" } else { "home" };
             assert_eq!(app.session_chat_target(), Target::from_run(surviving));
             if switch_selection {
@@ -489,6 +494,9 @@ fn background_lifecycle_reset_reply_clears_count_refreshes_and_rejects_old_list(
             assert!(!text.contains("silent-list-output"), "{text}");
             assert!(!text.contains("stale-error"), "{text}");
             assert_eq!(text.contains("reset-failed"), !success, "{text}");
+            if success {
+                assert_eq!(text.matches("type /help for commands").count(), 1, "{text}");
+            }
         }
     }
 }
