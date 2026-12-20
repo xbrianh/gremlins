@@ -275,8 +275,9 @@ async fn run_turn(
 
     // ── Prepare the gremlin for this turn ──────────────────────────────
 
-    let (trusted_section, unresolved_skills) =
-        crate::skills::build_system_prompt_section(all_skills.as_slice(), &requested_skills);
+    let trusted_section = crate::skills::build_system_prompt_section(&all_skills);
+    let mut retained_content = Vec::new();
+    let mut unresolved_skills = Vec::new();
     let mut dynamic_preamble = crate::executor::supervisor::chat_system_prompt::build_chat_preamble(
         &context,
         &trusted_section,
@@ -289,8 +290,28 @@ async fn run_turn(
     }
     if wake {
         text = dynamic_preamble;
-    } else if !dynamic_preamble.is_empty() {
-        text = format!("{dynamic_preamble}\n---\n{text}");
+    } else {
+        for name in &requested_skills {
+            if let Some(loaded) = crate::skills::find_skill(&all_skills, name, false) {
+                retained_content.push(crate::clients::conversation::RetainedContent {
+                    key: loaded.skill.name.clone(),
+                    text: crate::skills::render_loaded_skill(loaded),
+                });
+            } else {
+                unresolved_skills.push(name.as_str());
+            }
+        }
+        if !retained_content.is_empty() {
+            let bodies = retained_content
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            text = format!("{bodies}\n---\n{text}");
+        }
+        if !dynamic_preamble.is_empty() {
+            text = format!("{dynamic_preamble}\n---\n{text}");
+        }
     }
 
     // A fresh per-turn child cancel token.
@@ -368,12 +389,19 @@ async fn run_turn(
     gremlin.runtime_config.limits = limits;
     // Queue this turn's prompt onto the ChatDefinition so `next_stage()` builds
     // the agent stage on demand.
-    gremlin
+    let definition = gremlin
         .definition
         .as_any_mut()
         .and_then(|a| a.downcast_mut::<ChatDefinition>())
-        .expect("chat gremlin must carry a ChatDefinition")
-        .set_pending_with_hooks(&text, &chat_model, &system_prompt, task_models, tool_hooks);
+        .expect("chat gremlin must carry a ChatDefinition");
+    definition.set_pending_with_hooks(
+        &text,
+        &chat_model,
+        &system_prompt,
+        task_models,
+        tool_hooks,
+        retained_content,
+    );
     // Keep the state.json `model` field in sync.
     let state_patch = serde_json::json!({ "model": chat_model.to_string() });
     if let Some(fields) = state_patch.as_object() {
@@ -830,6 +858,105 @@ mod tests {
             0
         );
         assert!(session.reinsert_gremlin(&handle.id, parked).await);
+        session.teardown(true).await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn requested_skill_accompanies_one_message_and_stays_retained() {
+        use crate::clients::agent::scripted::{named_mock, reply_turn, ScriptedBackend};
+        use crate::executor::supervisor::{
+            chat::handle_chat, rpc::ReplyWriter, session_task::spawn_session_task,
+        };
+        use rig_core::completion::{message::UserContent, Message};
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let suffix = crate::executor::state::token_hex(8);
+        let spec = format!("openai/skill-message-{suffix}");
+        let sandbox =
+            crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
+        let directory = sandbox.join(".gremlins/skills/review");
+        std::fs::create_dir_all(&directory).unwrap();
+        const BODY: &str = "Inspect every public interface before proposing a change.";
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: review\ndescription: Review interfaces\n---\n{BODY}\n"),
+        )
+        .unwrap();
+        let script = named_mock(
+            "skill-message",
+            [
+                reply_turn("First answer", "done"),
+                reply_turn("Second answer", "done"),
+            ],
+        );
+        crate::clients::client::install_test_backend(
+            &crate::model_uri::ModelURI::parse(&spec)
+                .unwrap()
+                .to_string(),
+            Arc::new(ScriptedBackend(script.clone())),
+        );
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let session = spawn_session_task(
+            sandbox.join("sessions"),
+            format!("sess-{suffix}"),
+            registry.clone(),
+            None,
+        );
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        let (_, output) = server.into_split();
+        let writer = ReplyWriter::new(output);
+        let mut replies = BufReader::new(client).lines();
+        let mut id = String::new();
+        for (index, skills) in [vec!["review"], vec![]].into_iter().enumerate() {
+            handle_chat(&json!({"text": format!("Operator message {index}"), "turn": format!("turn-{index}"), "project_root": sandbox.path(), "skills": skills}), &writer, &registry, &session).await;
+            let reply: serde_json::Value =
+                serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(reply["type"], "ok", "{reply}");
+            id = reply["chat_run_id"].as_str().unwrap().to_owned();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while script.requests().len() <= index || !session.is_idle_for_chat().await {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("chat turn must finish");
+        }
+        let gremlin = session.take_gremlin(&id).await.unwrap();
+        let (messages, _, retained) =
+            chat_conversation::read_chat_conversation_with_context(gremlin.state.store_ref(), None)
+                .await;
+        let operator_messages: Vec<_> = messages
+            .iter()
+            .filter_map(|message| {
+                let Message::User { content } = message else {
+                    return None;
+                };
+                let text = content
+                    .iter()
+                    .filter_map(|part| match part {
+                        UserContent::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                text.contains("Operator message").then_some(text)
+            })
+            .collect();
+        assert_eq!(operator_messages.len(), 2);
+        let (preamble, remainder) = operator_messages[0].split_once("\n---\n").unwrap();
+        let (body, operator) = remainder.rsplit_once("\n---\n").unwrap();
+        assert!(!preamble.contains(BODY));
+        assert!(preamble.contains("Available skills"));
+        assert!(body.contains(BODY));
+        assert_eq!(operator, "Operator message 0");
+        assert!(!operator_messages[1].contains(BODY));
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].key, "review");
+        assert_eq!(retained[0].text, body);
+        session.reinsert_gremlin(&id, gremlin).await;
         session.teardown(true).await;
     }
 }

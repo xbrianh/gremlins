@@ -323,7 +323,7 @@ fn initiate_session_reset<B: ratatui::backend::Backend>(
     app.clear_input();
     app.input_cursor = 0;
     app.clear_completion();
-    app.active_skills.clear();
+    app.pending_skills.clear();
     live.reset_input_scroll();
     true
 }
@@ -1491,6 +1491,14 @@ fn send_chat_input<B: ratatui::backend::Backend>(
     send_chat_submission(live_area, app, session, Some(input))
 }
 
+/// Queue a validated operator skill without duplicating pending instructions.
+fn queue_skill(app: &mut App, name: String) -> String {
+    if !app.pending_skills.contains(&name) {
+        app.pending_skills.push(name.clone());
+    }
+    format!("> /skill {name}\nskill {name:?} instructions will be sent with the next message")
+}
+
 /// Both operator prompts and completion wakes use the same enriched transport.
 fn send_chat_submission<B: ratatui::backend::Backend>(
     live_area: &mut LiveArea<B>,
@@ -1538,7 +1546,11 @@ fn send_chat_submission<B: ratatui::backend::Backend>(
     let project_root = gremlins::config::project_root()
         .to_string_lossy()
         .into_owned();
-    let skills = app.active_skills.clone();
+    let skills = if wake {
+        Vec::new()
+    } else {
+        std::mem::take(&mut app.pending_skills)
+    };
     session.request_async(
         serde_json::json!({"kind":"chat","turn":turn.clone(),"target":target.to_string(),"wake":wake}),
         SessionRequest::Chat {
@@ -2457,12 +2469,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         };
                                         match gremlins::skills::find_skill(&skills, &name, false) {
                                             Some(_) => {
-                                                if !app.active_skills.contains(&name) {
-                                                    app.active_skills.push(name.clone());
-                                                }
-                                                live_area.push_transcript_line(format!(
-                                                    "> /skill {name}\nskill {name:?} activated"
-                                                ));
+                                                live_area.push_transcript_line(queue_skill(&mut app, name));
                                             }
                                             None => {
                                                 live_area.push_transcript_line(format!(
@@ -3726,6 +3733,46 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn queued_skills_go_with_the_next_operator_message_not_a_wake() {
+        use super::{commands, queue_skill, screen::LiveArea, send_chat_submission};
+        use crate::daemon_client::DaemonSession;
+        use ratatui::backend::TestBackend;
+        use std::sync::Arc;
+
+        let (session, mut requests) = DaemonSession::with_captured_chat_requests();
+        let session = Arc::new(session);
+        let mut app = App::new();
+        app.set_chat_run_id(session.chat_run_id().await);
+        let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
+        let target = app.session_chat_target();
+        screen_app::select_conversation(&mut live, &mut app, target);
+
+        for command in ["/skill review", "/skill testing", "/skill review"] {
+            let Some(commands::CommandResult::ActivateSkill(name)) = commands::dispatch(command)
+            else {
+                panic!("expected a skill command");
+            };
+            queue_skill(&mut app, name);
+        }
+
+        for (input, expected) in [
+            (None, serde_json::json!([])),
+            (
+                Some("review this change".into()),
+                serde_json::json!(["review", "testing"]),
+            ),
+            (Some("now summarize".into()), serde_json::json!([])),
+        ] {
+            send_chat_submission(&mut live, &mut app, &session, input).unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .expect("chat request timed out")
+                .expect("request stream closed");
+            assert_eq!(request["skills"], expected);
+        }
+    }
 
     #[tokio::test]
     async fn home_submission_paints_clanking_before_daemon_events() {

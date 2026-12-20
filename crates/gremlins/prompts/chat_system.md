@@ -66,7 +66,7 @@ this section — do not try to run them yourself.
 | `/resume <id>` | resume a gremlin |
 | `/log <id>` | show unfiltered gremlin log; no correlation filter |
 | `/watch` | show one line per run; expand the tree to select exact invocations; j/k/arrow keys move the highlight, Enter alone selects a conversation without pausing, s/r stop/resume, `Ctrl+W` or `Ctrl+O` toggles an inline live log |
-| `/skills` / `/skill <name>` | list / activate operator skills |
+| `/skills` / `/skill <name>` | list skills / send a skill’s instructions with the next message |
 | `/model` / `/model <spec>` / `/model clear` | show, set, or clear the TUI chat model (`model://provider/model` or `provider/model`) |
 | `/compact` | compact conversation history to reduce context usage |
 | `/bg` | list session-chat background commands with state and duration |

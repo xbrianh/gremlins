@@ -306,6 +306,10 @@ pub(crate) async fn run_agent_with_client(
             conv = conv
                 .with_prompt_cache_key(chat.prompt_cache_key())
                 .with_automatic_compaction_gate(chat.automatic_compaction_gate());
+            for item in chat.initial_retained_content() {
+                conv.retain_content(item.clone());
+            }
+            initial_retained_content = conv.retained_content().to_vec();
         }
     }
     if is_chat && threshold_override.is_none() {

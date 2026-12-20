@@ -129,10 +129,8 @@ pub(crate) async fn handle_chat(
     // only on the in-memory `Gremlin.env` — never persisted to state or logs.
     let env = resolve_chat_env(request, base_process_env());
 
-    // Optional list of skill names to activate for this turn. Replaces the
-    // session's in-memory active skill set (never persisted). The TUI always
-    // sends the full active set on each chat request, so `/clear` resets it
-    // by sending an empty array.
+    // Optional names whose instructions go with this operator message.
+    // The TUI sends queued `/skill` names once; wakes send no names.
     let requested_skills: Vec<String> = request
         .get("skills")
         .and_then(|v| v.as_array())

@@ -24,8 +24,7 @@ pub enum CommandResult {
     FollowLog { id: String },
     /// Enter the full-screen gremlins watch table.
     ShowRuns,
-    /// Activate a skill by name. The TUI event loop adds it to the in-memory
-    /// active set and includes it in the next chat request.
+    /// Send a named skill's instructions with the next operator message.
     ActivateSkill(String),
     /// List discovered skills grouped by source.
     ListSkills,
@@ -317,7 +316,7 @@ fn help_text() -> Vec<String> {
             .to_string(),
         "  /config          — show this project's effective settings and the files read".to_string(),
         "  /skills          — list available operator skills".to_string(),
-        "  /skill <name>    — activate a skill for the chat session".to_string(),
+        "  /skill <name>    — send skill instructions with the next message".to_string(),
         "  /compact         — compact conversation history to reduce context usage".to_string(),
         "  /chat            — chat is always active (type directly)".to_string(),
         "  /bg              — list this session's background commands".to_string(),

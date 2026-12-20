@@ -50,7 +50,7 @@ pub(crate) struct PromptMsg {
     pub(crate) project_root: PathBuf,
     /// The operator's environment for this turn.
     pub(crate) env: HashMap<String, String>,
-    /// Skill names the operator explicitly activated for this turn.
+    /// Skill names whose instructions accompany the operator's next message.
     pub(crate) requested_skills: Vec<String>,
     /// Every skill discovered under the project root this turn.
     pub(crate) all_skills: Arc<Vec<LoadedSkill>>,

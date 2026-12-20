@@ -203,16 +203,35 @@ impl StandardConversation {
 
     /// Replace the full transcript after successful compaction.
     pub(crate) fn commit_compaction(&mut self, summary: Message) {
-        let mut remaining = self.limits.compaction_threshold_tokens.min(100_000) as usize;
+        const MAX_RETAINED_ITEM_BYTES: usize = 20_000;
+        const MAX_RETAINED_CONTENT_BYTES: u64 = 100_000;
+
+        // The budget counts four bytes as a token, so a quarter of the threshold
+        // in tokens is the threshold's own number in bytes.
+        let mut remaining = self
+            .limits
+            .compaction_threshold_tokens
+            .min(MAX_RETAINED_CONTENT_BYTES) as usize;
+        let mut budget_exhausted = false;
         let mut retained = Vec::new();
         for mut item in self.retained_content.drain(..).rev() {
-            let mut end = item.text.len().min(20_000);
-            while !item.text.is_char_boundary(end) {
-                end -= 1;
+            if !self.task_prompt.contains(&item.text) {
+                let mut end = item.text.len().min(MAX_RETAINED_ITEM_BYTES);
+                while !item.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                item.text.truncate(end);
             }
-            item.text.truncate(end);
+            if self.task_prompt.contains(&item.text) {
+                retained.push(item);
+                continue;
+            }
+            if budget_exhausted {
+                continue;
+            }
             if item.text.len() > remaining {
-                break;
+                budget_exhausted = true;
+                continue;
             }
             remaining -= item.text.len();
             retained.push(item);
@@ -228,12 +247,16 @@ impl StandardConversation {
     }
 
     fn retained_message(&self) -> Option<Message> {
-        if self.retained_content.is_empty() {
-            return None;
-        }
+        let mut items = self
+            .retained_content
+            .iter()
+            .rev()
+            .filter(|item| !self.task_prompt.contains(&item.text))
+            .peekable();
+        items.peek()?;
         let mut text =
             String::from("Instructions loaded earlier in this conversation still apply:");
-        for item in self.retained_content.iter().rev() {
+        for item in items {
             text.push_str("\n\n");
             text.push_str(&item.text);
         }
@@ -1021,6 +1044,46 @@ mod tests {
             ));
             assert_eq!(conversation.retained_content(), expected);
         }
+
+        let (mut conversation, _) = compactable();
+        let embedded = "Retained instructions in the current message.\n".repeat(1_000);
+        let prefix = "p".repeat(20_000);
+        let prefix_only = format!("{prefix} is not the whole item");
+        conversation.install_task_prompt(&format!(
+            "Preamble\n---\n{embedded}\n{prefix}\n---\nOperator text"
+        ));
+        conversation.retain_content(retained("embedded", &embedded));
+        conversation.retain_content(retained("over-budget", &"x".repeat(25_000)));
+        conversation.retain_content(retained("kept", "older"));
+        conversation.retain_content(retained("prefix-only", &prefix_only));
+        conversation.record_turn("answer", &[], &[], Some(11), None);
+        conversation.finish_turn(vec![]);
+        conversation.set_local_summarizer(|_, _, _, _, _, _| {
+            Box::pin(async { Ok((Message::assistant("summary"), None, None)) })
+        });
+
+        let turn = conversation.render_turn(false, None).await.unwrap();
+        let request = turn
+            .messages
+            .iter()
+            .chain(std::iter::once(&turn.next_user_prompt))
+            .filter_map(|message| match message {
+                Message::User { .. } => Some(user_message_text(message)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(request.matches(&embedded).count(), 1);
+        assert_eq!(request.matches(&prefix).count(), 1);
+        assert!(request.contains("older"));
+        assert_eq!(
+            conversation.retained_content(),
+            vec![
+                retained("embedded", &embedded),
+                retained("kept", "older"),
+                retained("prefix-only", &prefix),
+            ]
+        );
     }
 
     #[tokio::test]

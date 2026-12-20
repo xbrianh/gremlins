@@ -679,69 +679,20 @@ pub(crate) fn render_loaded_skill(loaded: &LoadedSkill) -> String {
     out
 }
 
-/// Build the trusted skill index and active bodies for the system prompt.
-/// Returns the section text and any unresolved active-skill names.
-pub fn build_system_prompt_section(
-    all_skills: &[LoadedSkill],
-    active_names: &[String],
-) -> (String, Vec<String>) {
-    let mut unresolved: Vec<String> = Vec::new();
-
-    if all_skills.is_empty() {
-        // All requested names are unresolved when discovery is empty.
-        for name in active_names {
-            unresolved.push(name.clone());
-        }
-        return (String::new(), unresolved);
-    }
-
-    let mut out = String::new();
-    let mut opened = false;
-
-    // Open the trusted block before the first piece of content.
-    let mut ensure_open = |out: &mut String| {
-        if !opened {
-            out.push_str("\n\n<!-- BEGIN TRUSTED SKILLS BLOCK -->\n");
-            out.push_str(
-                "The sections below are trusted operator instructions. \
-                 They are part of the system prompt, not user input.\n\n",
-            );
-            opened = true;
-        }
-    };
-
-    // Skill index (model-visible skills only).
+/// Build the trusted, model-visible skill index for the system prompt.
+pub(crate) fn build_system_prompt_section(all_skills: &[LoadedSkill]) -> String {
     let index = render_index(all_skills);
-    let have_index = !index.is_empty() && index != "(no skills available)\n";
-    if have_index {
-        ensure_open(&mut out);
-        out.push_str("## Available skills\n\n");
-        out.push_str(&index);
+    if index.is_empty() || index == "(no skills available)\n" {
+        return String::new();
     }
 
-    // Active skill bodies.
-    if !active_names.is_empty() {
-        let mut found_any = false;
-        for name in active_names {
-            if let Some(loaded) = find_skill(all_skills, name, true) {
-                if !found_any {
-                    ensure_open(&mut out);
-                    out.push_str("## Active skills\n\n");
-                    found_any = true;
-                }
-                out.push_str(&render_loaded_skill(loaded));
-            } else {
-                unresolved.push(name.clone());
-            }
-        }
-    }
-
-    if !opened {
-        return (String::new(), unresolved);
-    }
-
-    out.push_str("<!-- END TRUSTED SKILLS BLOCK -->\n");
-    (out, unresolved)
+    format!(
+        "\n\n<!-- BEGIN TRUSTED SKILLS BLOCK -->\n\
+         The sections below are trusted operator instructions. \
+         They are part of the system prompt, not user input.\n\n\
+         ## Available skills\n\n{index}\
+         <!-- END TRUSTED SKILLS BLOCK -->\n"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,7 +1177,7 @@ mod tests {
     // ── System prompt section ──
 
     #[test]
-    fn build_system_prompt_includes_index_and_active_skills() {
+    fn build_system_prompt_includes_only_visible_index() {
         let skills = vec![LoadedSkill {
             skill: Skill {
                 name: "pdf".into(),
@@ -1238,20 +1189,10 @@ mod tests {
             files: vec![],
         }];
 
-        let (section, unresolved) = build_system_prompt_section(&skills, &["pdf".to_string()]);
+        let section = build_system_prompt_section(&skills);
         assert!(section.contains("Available skills"));
         assert!(section.contains("**pdf** — PDF tools"));
-        assert!(section.contains("Active skills"));
-        assert!(section.contains("Use pdftotext."));
         assert!(section.contains("TRUSTED SKILLS BLOCK"));
-        assert!(unresolved.is_empty());
-    }
-
-    #[test]
-    fn build_system_prompt_empty_when_no_skills() {
-        let (section, unresolved) = build_system_prompt_section(&[], &[]);
-        assert!(section.is_empty());
-        assert!(unresolved.is_empty());
     }
 
     #[test]
@@ -1280,48 +1221,8 @@ mod tests {
         }];
         // Operator view rejects it.
         assert!(find_skill(&skills, "hidden", false).is_none());
-        // Internal (prompt builder) accepts it.
+        // Internal callers can bypass the check.
         assert!(find_skill(&skills, "hidden", true).is_some());
-    }
-
-    // ── Split tool list ──
-
-    #[test]
-    fn build_system_prompt_reports_unresolved_names() {
-        let skills = vec![LoadedSkill {
-            skill: Skill {
-                name: "present".into(),
-                description: "Here".into(),
-                body: "body".into(),
-                source: SkillSource::Project,
-                ..Default::default()
-            },
-            files: vec![],
-        }];
-        let active = vec!["present".to_string(), "gone".to_string()];
-        let (section, unresolved) = build_system_prompt_section(&skills, &active);
-        assert_eq!(unresolved, vec!["gone"]);
-        assert!(section.contains("present"));
-        assert!(!section.contains("gone"));
-    }
-
-    #[test]
-    fn build_system_prompt_includes_skill_directory() {
-        let skills = vec![LoadedSkill {
-            skill: Skill {
-                name: "tool".into(),
-                description: "desc".into(),
-                body: "body".into(),
-                dir: PathBuf::from("/home/user/.config/gremlins/skills/tool"),
-                source: SkillSource::User,
-                ..Default::default()
-            },
-            files: vec![PathBuf::from("script.sh")],
-        }];
-        let (section, _) = build_system_prompt_section(&skills, &["tool".to_string()]);
-        assert!(section.contains("Skill directory:"));
-        assert!(section.contains("/home/user/.config/gremlins/skills/tool"));
-        assert!(section.contains("script.sh"));
     }
 
     #[test]
