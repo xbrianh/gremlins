@@ -79,7 +79,7 @@ fn resolve_params(raw: &IndexMap<String, String>) -> Result<ResolvedParams, Stri
     let mut resolved = resolve_openai_protocol(PROVIDER_NAME, &other)?;
     let cache_control = match cache_control.as_deref() {
         None => Some(serde_json::json!({ "type": "ephemeral" })),
-        Some("null") => None,
+        Some(value) if value.trim_matches([' ', '\t', '\r', '\n']) == "null" => None,
         Some(value) => Some(parse_json_object(PROVIDER_NAME, "cache_control", value)?),
     };
     if let Some(value) = cache_control {
@@ -135,7 +135,7 @@ mod tests {
                 Some(r#"{"type":"ephemeral","ttl":"1h"}"#),
                 Some(json!({"type":"ephemeral","ttl":"1h"})),
             ),
-            ("anthropic/claude-opus-5.5", Some("null"), None),
+            ("anthropic/claude-opus-5.5", Some(" \tnull\r\n"), None),
         ] {
             let call = json!({"id":"cache-test", "object":"chat.completion.chunk",
                 "created":0, "model":model, "choices":[{"index":0,"delta":{
