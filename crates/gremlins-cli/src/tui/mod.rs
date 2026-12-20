@@ -323,7 +323,7 @@ fn initiate_session_reset<B: ratatui::backend::Backend>(
     app.clear_input();
     app.input_cursor = 0;
     app.clear_completion();
-    app.active_skills.clear();
+    app.pending_skills.clear();
     live.reset_input_scroll();
     true
 }
@@ -1417,7 +1417,7 @@ fn build_chat_request(
     project_root: &str,
     context: &str,
     env: &HashMap<String, String>,
-    skills: &[String],
+    skills: &[app::SkillInvocation],
 ) -> serde_json::Value {
     let mut request = serde_json::json!({
         "op": "chat",
@@ -1430,19 +1430,17 @@ fn build_chat_request(
     }
     // Always send the skills array — even when empty — so the daemon knows
     // the full active set and `/clear` resets it.
-    request["skills"] = serde_json::Value::Array(
-        skills
-            .iter()
-            .map(|s| serde_json::Value::String(s.clone()))
-            .collect(),
-    );
+    request["skills"] = skills
+        .iter()
+        .map(|skill| serde_json::json!({"name": skill.name, "arguments": skill.arguments}))
+        .collect();
     request
 }
 
 async fn enrich_chat_request(
     input: String,
     project_root: String,
-    skills: Vec<String>,
+    skills: Vec<app::SkillInvocation>,
 ) -> serde_json::Value {
     const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
     let deadline = Instant::now() + CONTEXT_TIMEOUT;
@@ -1489,6 +1487,55 @@ fn send_chat_input<B: ratatui::backend::Backend>(
 ) -> io::Result<()> {
     app.background.operator_prompt();
     send_chat_submission(live_area, app, session, Some(input))
+}
+
+fn preflight_named_skill(
+    app: &App,
+    invocation: app::SkillInvocation,
+    skills: &[gremlins::skills::LoadedSkill],
+) -> Result<CommandResult, &'static str> {
+    if gremlins::skills::find_skill(skills, &invocation.name, false).is_none() {
+        return Ok(CommandResult::Lines(vec![format!(
+            "unknown command: /{} — type /help for available commands",
+            invocation.name
+        )]));
+    }
+    if app.session_recreating
+        || !app
+            .conversations
+            .can_start_session_chat(&app.selected_target)
+    {
+        return Err("a skill can only be run when the session chat is ready for a message");
+    }
+    Ok(CommandResult::RunSkill(invocation))
+}
+
+fn send_named_skill<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    invocation: app::SkillInvocation,
+    display_input: String,
+) -> io::Result<()> {
+    queue_skill(app, invocation);
+    send_chat_input(live, app, session, display_input)
+}
+
+/// Queue a validated operator skill without duplicating pending instructions.
+fn queue_skill(app: &mut App, invocation: app::SkillInvocation) -> String {
+    let name = invocation.name.clone();
+    let message =
+        format!("> /skill {name}\nskill {name:?} instructions will be sent with the next message");
+    if let Some(pending) = app
+        .pending_skills
+        .iter_mut()
+        .find(|skill| skill.name == name)
+    {
+        *pending = invocation;
+    } else {
+        app.pending_skills.push(invocation);
+    }
+    message
 }
 
 /// Both operator prompts and completion wakes use the same enriched transport.
@@ -1538,7 +1585,11 @@ fn send_chat_submission<B: ratatui::backend::Backend>(
     let project_root = gremlins::config::project_root()
         .to_string_lossy()
         .into_owned();
-    let skills = app.active_skills.clone();
+    let skills = if wake {
+        Vec::new()
+    } else {
+        std::mem::take(&mut app.pending_skills)
+    };
     session.request_async(
         serde_json::json!({"kind":"chat","turn":turn.clone(),"target":target.to_string(),"wake":wake}),
         SessionRequest::Chat {
@@ -2312,7 +2363,17 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 app.add_input_substitution(new_span, next_absolute);
                             } else {
                                 let cursor = app.input_cursor.min(app.input.len());
-                                let Some(mut state) = completion::complete(app.input.text(), cursor) else {
+                                let names: Vec<String> = if completion::slash_word(app.input.text(), cursor).is_some() {
+                                    discover_current_project_skills()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter(|loaded| loaded.skill.user_invocable)
+                                        .map(|loaded| loaded.skill.name)
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let Some(mut state) = completion::complete(app.input.text(), cursor, &names) else {
                                     continue;
                                 };
                                 let span = state.span.clone();
@@ -2323,9 +2384,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     let new_span = span.start..span.start + candidate.len();
                                     app.add_input_substitution(new_span, absolute);
                                 } else {
-                                    let prefix = completion::common_prefix(&state.candidates);
-                                    let absolute_prefix =
-                                        completion::common_prefix(&state.absolutes);
+                                    let prefix = state.name_prefix.clone().unwrap_or_else(|| completion::common_prefix(&state.candidates));
+                                    let absolute_prefix = state.name_prefix.clone().unwrap_or_else(|| completion::common_prefix(&state.absolutes));
                                     let new_span = span.start..span.start + prefix.len();
                                     state.index = 0;
                                     state.span = new_span.clone();
@@ -2402,6 +2462,25 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             let command = dispatch(app.input.text());
+                            let command = match command {
+                                Some(CommandResult::RunSkill(invocation)) => {
+                                    let skills = match discover_current_project_skills() {
+                                        Ok(skills) => skills,
+                                        Err(error) => {
+                                            live_area.push_transcript_line(format!("error: {error}"));
+                                            continue;
+                                        }
+                                    };
+                                    match preflight_named_skill(&app, invocation, &skills) {
+                                        Ok(command) => Some(command),
+                                        Err(notice) => {
+                                            live_area.push_transcript_line(notice.to_string());
+                                            continue;
+                                        }
+                                    }
+                                }
+                                command => command,
+                            };
                             if command.is_none() && route_submission(&mut app, live_area, &client, &mut attachment) {
                                 continue;
                             }
@@ -2447,7 +2526,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     CommandResult::Quit => {
                                         break;
                                     }
-                                    CommandResult::ActivateSkill(name) => {
+                                    CommandResult::RunSkill(invocation) => {
+                                        send_named_skill(&mut app, live_area, session, invocation, display_input)?;
+                                        interrupt = SessionChatInterrupt::default();
+                                    }
+                                    CommandResult::ActivateSkill(invocation) => {
+                                        let name = &invocation.name;
                                         let skills = match discover_current_project_skills() {
                                             Ok(skills) => skills,
                                             Err(error) => {
@@ -2455,14 +2539,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                                 continue;
                                             }
                                         };
-                                        match gremlins::skills::find_skill(&skills, &name, false) {
+                                        match gremlins::skills::find_skill(&skills, name, false) {
                                             Some(_) => {
-                                                if !app.active_skills.contains(&name) {
-                                                    app.active_skills.push(name.clone());
-                                                }
-                                                live_area.push_transcript_line(format!(
-                                                    "> /skill {name}\nskill {name:?} activated"
-                                                ));
+                                                live_area.push_transcript_line(queue_skill(&mut app, invocation));
                                             }
                                             None => {
                                                 live_area.push_transcript_line(format!(
@@ -3728,6 +3807,122 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[tokio::test]
+    async fn queued_skills_go_with_the_next_operator_message_not_a_wake() {
+        use super::{commands, queue_skill, screen::LiveArea, send_chat_submission};
+        use crate::daemon_client::DaemonSession;
+        use ratatui::backend::TestBackend;
+        use std::sync::Arc;
+
+        let (session, mut requests) = DaemonSession::with_captured_chat_requests();
+        let session = Arc::new(session);
+        let mut app = App::new();
+        app.set_chat_run_id(session.chat_run_id().await);
+        let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
+        let target = app.session_chat_target();
+        screen_app::select_conversation(&mut live, &mut app, target);
+
+        for command in [
+            "/skill \"code review\" old arguments",
+            "/ skill testing",
+            "/skill \"code review\" \"quoted  arguments\" --literal 'unfinished  ",
+        ] {
+            let Some(commands::CommandResult::ActivateSkill(name)) = commands::dispatch(command)
+            else {
+                panic!("expected a skill command");
+            };
+            queue_skill(&mut app, name);
+        }
+
+        for (input, expected) in [
+            (None, serde_json::json!([])),
+            (
+                Some("review this change".into()),
+                serde_json::json!([
+                    {"name": "code review", "arguments": "\"quoted  arguments\" --literal 'unfinished  "},
+                    {"name": "testing", "arguments": ""}
+                ]),
+            ),
+            (Some("now summarize".into()), serde_json::json!([])),
+        ] {
+            send_chat_submission(&mut live, &mut app, &session, input).unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .expect("chat request timed out")
+                .expect("request stream closed");
+            assert_eq!(request["skills"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn named_skill_submits_pending_skills_and_keeps_busy_drafts() {
+        use super::{
+            commands, preflight_named_skill, queue_skill, screen::LiveArea, send_named_skill,
+        };
+        use crate::daemon_client::DaemonSession;
+        use gremlins::skills::{LoadedSkill, Skill};
+        use ratatui::backend::TestBackend;
+        use std::sync::Arc;
+
+        let (session, mut requests) = DaemonSession::with_captured_chat_requests();
+        let session = Arc::new(session);
+        let mut app = App::new();
+        app.set_chat_run_id(session.chat_run_id().await);
+        let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
+        let target = app.session_chat_target();
+        screen_app::select_conversation(&mut live, &mut app, target);
+        let skills: Vec<_> = ["testing", "code review"]
+            .into_iter()
+            .map(|name| {
+                let mut skill = Skill::default();
+                skill.name.push_str(name);
+                LoadedSkill {
+                    skill,
+                    files: Vec::new(),
+                }
+            })
+            .collect();
+
+        let Some(commands::CommandResult::ActivateSkill(invocation)) =
+            commands::dispatch("/skill testing first  argument")
+        else {
+            panic!("expected queued skill")
+        };
+        queue_skill(&mut app, invocation);
+        let line = "/\"code review\" \"quoted  arguments\" /b 1  ";
+        app.replace_input(line);
+        let Some(commands::CommandResult::RunSkill(invocation)) = commands::dispatch(line) else {
+            panic!("expected named skill")
+        };
+        let commands::CommandResult::RunSkill(invocation) =
+            preflight_named_skill(&app, invocation, &skills).unwrap()
+        else {
+            panic!("expected accepted skill")
+        };
+        let display_input = app.take_input().text().to_string();
+        send_named_skill(&mut app, &mut live, &session, invocation, display_input).unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request["text"], line);
+        assert_eq!(
+            request["skills"],
+            serde_json::json!([
+                {"name": "testing", "arguments": "first  argument"},
+                {"name": "code review", "arguments": "\"quoted  arguments\" /b 1  "}
+            ])
+        );
+        app.replace_input(line);
+        let Some(commands::CommandResult::RunSkill(invocation)) = commands::dispatch(line) else {
+            panic!("expected named skill")
+        };
+        assert!(preflight_named_skill(&app, invocation, &skills).is_err());
+        assert_eq!(app.input.text(), line);
+        assert!(app.pending_skills.is_empty());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn home_submission_paints_clanking_before_daemon_events() {
         use super::{screen::LiveArea, send_chat_input};
         use crate::daemon_client::DaemonSession;
@@ -4088,11 +4283,21 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("Cargo.toml"), "").unwrap();
         let root = project.path().to_string_lossy().into_owned();
-        let request =
-            super::enrich_chat_request("hello".into(), root.clone(), vec!["pdf".into()]).await;
+        let request = super::enrich_chat_request(
+            "hello".into(),
+            root.clone(),
+            vec![super::app::SkillInvocation {
+                name: "pdf".into(),
+                arguments: String::new(),
+            }],
+        )
+        .await;
         assert_eq!(request["text"], "hello");
         assert_eq!(request["project_root"], root);
-        assert_eq!(request["skills"], serde_json::json!(["pdf"]));
+        assert_eq!(
+            request["skills"],
+            serde_json::json!([{"name": "pdf", "arguments": ""}])
+        );
         assert!(request["context"]
             .as_str()
             .unwrap()
@@ -4126,9 +4331,21 @@ mod tests {
     fn chat_request_always_includes_skills_array() {
         let env = HashMap::new();
         // Skills present.
-        let req = build_chat_request("hello", "/p", "", &env, &["pdf".to_string()]);
+        let req = build_chat_request(
+            "hello",
+            "/p",
+            "",
+            &env,
+            &[super::app::SkillInvocation {
+                name: "pdf".to_string(),
+                arguments: String::new(),
+            }],
+        );
         assert_eq!(req["skills"].as_array().unwrap().len(), 1);
-        assert_eq!(req["skills"][0], "pdf");
+        assert_eq!(
+            req["skills"][0],
+            serde_json::json!({"name": "pdf", "arguments": ""})
+        );
         // Skills empty (so /clear resets the daemon).
         let req = build_chat_request("hello", "/p", "", &env, &[]);
         assert_eq!(req["skills"].as_array().unwrap().len(), 0);

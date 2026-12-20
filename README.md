@@ -1175,7 +1175,52 @@ Definition hooks instead fail the stage without retry. Tool hooks do
 not run for `Done` or calls rejected by preflight; post hooks also do not run
 for calls rejected by a pre hook.
 
+### Skill arguments
+
+Use `/<skill> [arguments]` to send a session-chat message and run a skill right away, or `/skill <name> [arguments]` to queue its instructions and wait for the next message. Builtin commands always win over skill names, including selected-execution controls outside a selection; use `/skill <name>` for a colliding name. Tab completes command and skill names (Shift+Tab cycles back). Quote a skill name containing spaces, for example `/"my skill" "hello world"`. Both forms preserve raw argument quoting, backslashes, and internal spacing. The model's `LoadSkill` tool also accepts an optional `arguments` string.
+
+In `SKILL.md`, `arguments` declares positional names as a space-separated string, comma-separated string, or YAML list (default: empty).
+
+Only the skill body expands these placeholders:
+
+| Placeholder | Becomes |
+|---|---|
+| `$ARGUMENTS` | The raw argument string, without leading or trailing blanks |
+| `$ARGUMENTS[N]`, `$N` | Argument N, counting from 0; unchanged if missing |
+| `$name`, for a name in `arguments` | The argument at that name's position, or nothing if missing |
+| `${GREMLINS_SKILL_DIR}`, `${CLAUDE_SKILL_DIR}` | The skill's directory |
+| `${GREMLINS_PROJECT_ROOT}`, `${CLAUDE_PROJECT_DIR}` | The project root |
+| `${GREMLINS_GREMLIN_ID}`, `${CLAUDE_SESSION_ID}` | The chat's run ID |
+
+Arguments split with shell quoting, so `"hello world"` is one argument; unbalanced quotes split on blanks instead. `$10` means argument 10. Named placeholders and `$ARGUMENTS` match only when not followed by a letter, digit, or underscore.
+
+One backslash escapes an argument placeholder and is removed: `\$1` becomes literal `$1`. Two backslashes remain and allow replacement. Other backslashes stay, including before `${...}`. Expansion makes one pass: inserted values are not expanded again. Unknown placeholders stay as written.
+
+When arguments are supplied but no placeholder receives one, a blank line and `ARGUMENTS: <raw arguments>` are appended to the body. Descriptions, indexes, and bundled files are never expanded.
+
+### Skill commands
+
+Commands in the skill body run on every load, including repeated `LoadSkill` calls, before the instructions are returned and retained. Use inline `` !`command` `` syntax (at the start of a line or immediately after a space or tab), or a fenced block whose opening line is exactly three backticks followed by `!`:
+
+````markdown
+Current branch: !`git branch --show-current`
+
+```!
+printf '%s\n' "$ARGUMENTS"
+git status --short
+```
+````
+
+Commands run sequentially through Bash in the chat's working directory with its environment, stored-output previews, and default 120-second timeout, without live output. In chat, commands still running at that timeout continue in the background; the skill receives the background handle and preview, not their eventual output. Without background support, a timeout stops the command and fails the load.
+
+A failed command stops the load; no partial skill is returned or retained. Exit 0 succeeds. Exit 1 is also accepted when the final nonblank line's last command is `grep`, `egrep`, `fgrep`, `rg`, `find`, `diff`, `cmp`, `test`, `[`, `git diff`, or `git grep`. Other failures need an explicit `|| true` when intentional. Signal termination is not an accepted exit 1.
+
+Placeholders expand in commands before execution. Arguments are substituted as raw, unquoted text: quote placeholders as appropriate for your command, and do not pass untrusted arguments to shell commands. Expansion does not shell-escape values. Command output is inserted literally and is never expanded or executed again; command-looking text introduced by arguments is not parsed as a new skill command.
+
 ### settings.yaml skill overrides
+
+A skill's `when_to_use` frontmatter is appended to its description in the model's skill index (up to 1,536 combined characters), but not in the operator's `/skills` list.
+Skills with reserved names, invisible characters, unsafe whitespace, or angle brackets, and skills in a `synced` folder (case-insensitive), are skipped with a warning.
 
 Use `skill-overrides:` in `~/.config/gremlins/settings.yaml` or
 [project settings](#project-settings) to override individual skills by name:

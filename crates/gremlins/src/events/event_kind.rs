@@ -191,12 +191,6 @@ pub enum EventKind {
         ts: String,
     },
 
-    // ── Skill loading ─────────────────────────────────────────────────
-    /// Emitted by the LoadSkill tool handler when a skill is successfully
-    /// activated. The name is the canonical skill identifier.
-    #[serde(rename = "skill_loaded")]
-    SkillLoaded { name: String },
-
     // ── Operator messages ─────────────────────────────────────────────
     /// An operator message (correction) was delivered to the execution.
     #[serde(rename = "operator_message")]
@@ -265,7 +259,7 @@ impl EventKind {
     }
 
     /// Returns `true` for events that should NOT be forwarded on the control socket.
-    /// Includes all chat stream events, skill-loaded events and operator messages.
+    /// Includes all chat stream events and operator messages.
     ///
     /// Exec output events are intentionally excluded so the TUI receives them
     /// via the control socket for stage-specific transcript routing.
@@ -283,7 +277,6 @@ impl EventKind {
                 | EventKind::Done { .. }
                 | EventKind::StreamReset
                 | EventKind::Ended { .. }
-                | EventKind::SkillLoaded { .. }
                 | EventKind::Error { .. }
                 | EventKind::SystemWarning { .. }
                 | EventKind::OperatorMessage { .. }

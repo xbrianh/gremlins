@@ -25,9 +25,13 @@ impl ToolHandler for GlobTool {
         let roots = ctx.sandbox.roots()?;
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-        let base = resolve(path, ctx.cwd.as_deref());
+        let base = resolve(path, ctx.command_context.cwd.as_deref());
         let full_path = base.join(pattern);
-        enforce(roots, &full_path.to_string_lossy(), ctx.cwd.as_deref())
+        enforce(
+            roots,
+            &full_path.to_string_lossy(),
+            ctx.command_context.cwd.as_deref(),
+        )
     }
 
     fn output_cap(&self) -> bool {
@@ -50,7 +54,7 @@ impl ToolHandler for GlobTool {
 }
 
 pub(crate) async fn glob_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Result<String, String> {
-    let cwd = ctx.cwd.clone();
+    let cwd = ctx.command_context.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let args_json = args_json.to_string();
     blocking_result(move || glob_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await

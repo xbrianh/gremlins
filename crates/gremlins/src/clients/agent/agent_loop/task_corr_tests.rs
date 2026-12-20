@@ -276,7 +276,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let model = parent.clone().erase();
     let cancel = CancelToken::new();
     let mut runtime = test_tool_ctx();
-    runtime.cwd = Some(dir.path().to_owned());
+    runtime.command_context.cwd = Some(dir.path().to_owned());
     runtime.event_payload_id = run;
     runtime.route.corr_id = stage.clone();
     runtime.route.context.model = Some("stage-model".into());

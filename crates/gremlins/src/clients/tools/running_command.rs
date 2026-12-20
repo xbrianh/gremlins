@@ -1,5 +1,6 @@
-use super::{command_streams::CommandStreams, runtime::AgentLoopRuntime};
+use super::{command_streams::CommandStreams, CommandContext};
 use crate::core::paths::project_root;
+use crate::events::{EventKind, EventRoute};
 use crate::executor::state::contracts::StreamWriter;
 use std::{
     future::{poll_fn, Future},
@@ -18,6 +19,12 @@ use tokio::{
     process::Command,
     sync::{oneshot, Notify},
 };
+pub(super) struct LiveOutputTarget {
+    pub(super) route: EventRoute,
+    pub(super) id: String,
+    pub(super) call: String,
+}
+
 /// Kills the command's process group when the tool future is dropped or the
 /// timeout elapses. `tokio::process::Child::kill_on_drop` only reaches the
 /// direct `bash` process; a process group guard is what stops descendants
@@ -77,10 +84,8 @@ impl LineScanner {
 }
 
 pub(in crate::clients::tools) async fn emit_live_lines(
-    id: &str,
+    target: &LiveOutputTarget,
     name: &str,
-    call: &str,
-    ctx: &AgentLoopRuntime,
     bytes: &[u8],
     scanner: &mut LineScanner,
     flush: bool,
@@ -106,7 +111,15 @@ pub(in crate::clients::tools) async fn emit_live_lines(
         scanner.scan = bytes.len();
     }
     if !merged.is_empty() {
-        ctx.emit_output(id, name, call, &merged).await;
+        target
+            .route
+            .emit_async(EventKind::ToolOutputChunk {
+                id: target.id.clone(),
+                name: name.to_owned(),
+                call: target.call.clone(),
+                text: merged,
+            })
+            .await;
     }
 }
 
@@ -164,7 +177,7 @@ fn output_pipe() -> std::io::Result<(AsyncFd<std::fs::File>, OwnedFd)> {
 }
 
 /// Apply a configured base environment, then overlay extra variables.
-pub(in crate::clients::tools) fn apply_env_to_command(cmd: &mut Command, ctx: &AgentLoopRuntime) {
+pub(in crate::clients::tools) fn apply_env_to_command(cmd: &mut Command, ctx: &CommandContext) {
     if let Some(base) = &ctx.base_env {
         cmd.env_clear().envs(base);
     }
@@ -173,7 +186,7 @@ pub(in crate::clients::tools) fn apply_env_to_command(cmd: &mut Command, ctx: &A
     }
 }
 fn spawn_command(
-    ctx: &AgentLoopRuntime,
+    ctx: &CommandContext,
     command: &str,
 ) -> std::io::Result<(tokio::process::Child, AsyncFd<std::fs::File>)> {
     let (reader, write_fd) = output_pipe()?;
@@ -279,10 +292,9 @@ impl RunningCommand {
         self.pgid
     }
     pub(super) async fn new(
-        ctx: &AgentLoopRuntime,
+        ctx: &CommandContext,
         command: &str,
-        id: &str,
-        call: String,
+        live: Option<LiveOutputTarget>,
         explicit: bool,
     ) -> Result<Self, String> {
         let streams = ctx
@@ -313,16 +325,12 @@ impl RunningCommand {
             changed: handoff.clone(),
             snapshot: Mutex::new(None),
         });
-        let mut ctx = ctx.clone();
-        ctx.background_commands = None;
         let pump = Pump {
             child,
             reader,
             writer,
             guard,
-            ctx,
-            id: id.to_owned(),
-            call,
+            live,
             streams: streams.clone(),
             stream_id: stream_id.clone(),
             background,
@@ -381,9 +389,7 @@ pub(super) struct Pump {
     child: tokio::process::Child,
     reader: AsyncFd<std::fs::File>,
     writer: Box<dyn StreamWriter>,
-    ctx: AgentLoopRuntime,
-    id: String,
-    call: String,
+    live: Option<LiveOutputTarget>,
     streams: CommandStreams,
     stream_id: String,
     background: Arc<AtomicBool>,
@@ -546,12 +552,14 @@ impl Pump {
     }
 
     async fn emit(&mut self, flush: bool) {
-        if !self.background.load(Ordering::Acquire) {
-            tokio::select! {
-                biased;
-                _ = self.handoff.notified() => {}
-                _ = emit_live_lines(&self.id, "Bash", &self.call, &self.ctx,
-                    &self.pending, &mut self.scanner, flush) => { return; }
+        if let Some(target) = &self.live {
+            if !self.background.load(Ordering::Acquire) {
+                tokio::select! {
+                    biased;
+                    _ = self.handoff.notified() => {}
+                    _ = emit_live_lines(target, "Bash",
+                        &self.pending, &mut self.scanner, flush) => { return; }
+                }
             }
         }
         self.scanner.scan = self.pending.len();

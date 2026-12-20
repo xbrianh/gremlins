@@ -16,6 +16,33 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 impl super::DaemonSession {
+    /// A session exposing outbound chat requests to interface tests.
+    pub(crate) fn with_captured_chat_requests() -> (Self, mpsc::UnboundedReceiver<Value>) {
+        let (requests, mut received) = mpsc::unbounded_channel::<Request>();
+        let (captured, receiver) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some((request, reply)) = received.recv().await {
+                let _ = captured.send(request);
+                let _ = reply.send(Err("test request completed".into()));
+            }
+        });
+        let (opens, _) = mpsc::unbounded_channel();
+        let (operations, _) = mpsc::unbounded_channel();
+        let transport = Arc::new(FakeTransport {
+            session_id: "captured-session",
+            requests,
+            opens,
+            operations,
+            closed: AtomicBool::new(false),
+            before_write: Mutex::new(None),
+            write_entered: tokio::sync::Notify::new(),
+        });
+        (
+            Self::from_transport(transport, "home-chat".into()),
+            receiver,
+        )
+    }
+
     /// A session whose first outbound chat write remains blocked until released.
     pub(crate) fn with_withheld_chat_events() -> (Self, oneshot::Sender<()>) {
         let (requests, _) = mpsc::unbounded_channel();

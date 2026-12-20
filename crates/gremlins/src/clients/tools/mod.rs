@@ -1,4 +1,5 @@
 pub(crate) mod background_commands;
+mod command_context;
 mod command_output;
 pub(crate) mod command_streams;
 pub(crate) mod defaults;
@@ -11,11 +12,14 @@ mod running_command;
 pub(crate) mod runtime;
 pub(crate) mod sandbox;
 pub(crate) mod schema;
+mod shell_command;
+mod skill_renderer;
 pub(crate) mod tool_specs;
 pub(crate) mod util;
 
 // Re-exports for crate-internal consumers that use `tools::`-prefixed paths.
 pub(crate) use background_commands::BackgroundCommands;
+pub(crate) use command_context::CommandContext;
 pub(crate) use defaults::{
     display_truncation, is_completion, max_per_message, secondary_args, title_detail,
 };
@@ -23,6 +27,7 @@ pub(crate) use definitions::tool_definitions;
 pub(crate) use dispatch::invoke_with_conversation;
 pub(crate) use hooks::run_stop_hooks;
 pub(crate) use runtime::{AgentLoopRuntime, SandboxMode, TaskFn, TaskLaunch, ToolOutcome};
+pub(crate) use skill_renderer::render_skill;
 pub(crate) use tool_specs::MAX_CONCURRENT_TOOLS;
 pub(crate) use util::preview_str;
 

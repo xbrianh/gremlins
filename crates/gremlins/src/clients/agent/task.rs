@@ -24,7 +24,7 @@ fn child_runtime(
     // Hooks and their project root remain inherited from the parent runtime.
     // The parent's prompt-specific path cache must not short-circuit child discovery.
     ctx.path_context = PathContext::default();
-    ctx.background_commands = None;
+    ctx.command_context.background_commands = None;
     ctx.route.context = EventContext {
         model: model.map(str::to_owned),
         task_kind: Some(kind.to_string()),
@@ -124,13 +124,14 @@ fn make_task_runner_at_depth(
             let parent_task_id = parent_task_id.clone();
             let extra = extra.clone();
 
-            let task_cwd = ctx.cwd.clone();
+            let task_cwd = ctx.command_context.cwd.clone();
 
             Box::pin(async move {
                 if depth >= MAX_DEPTH {
                     return Ok(tools::ToolOutcome {
                         text: format!("Error: task max depth ({MAX_DEPTH}) exceeded"),
                         status: ToolStatus::Failed,
+                        retained_content: None,
                     });
                 }
 
@@ -170,6 +171,7 @@ fn make_task_runner_at_depth(
                         return Ok(tools::ToolOutcome {
                             text: format!("Task error: {reason}"),
                             status: ToolStatus::Failed,
+                            retained_content: None,
                         });
                     }
                 };
@@ -282,12 +284,14 @@ fn make_task_runner_at_depth(
                         Ok(tools::ToolOutcome {
                             text: output,
                             status: ToolStatus::Succeeded,
+                            retained_content: None,
                         })
                     }
                     Err(e @ ClientError::HookFailed { .. }) => Err(e),
                     Err(e) => Ok(tools::ToolOutcome {
                         text: format!("Task error: {e}"),
                         status: ToolStatus::Failed,
+                        retained_content: None,
                     }),
                 }
             })
@@ -325,7 +329,8 @@ mod tests {
     fn background_schema_availability_table() {
         let headless = depth_test_ctx();
         let mut chat = headless.clone();
-        chat.background_commands = Some(tools::BackgroundCommands::for_run("task-test"));
+        chat.command_context.background_commands =
+            Some(tools::BackgroundCommands::for_run("task-test"));
         let child = child_runtime(chat.clone(), "2.a3f1", "launch", TaskKind::Scout, None);
 
         for (label, runtime, available) in [
@@ -337,7 +342,7 @@ mod tests {
                 None,
                 false,
                 crate::clients::tools::tool_specs::ToolMode::Full,
-                runtime.background_commands.is_some(),
+                runtime.command_context.background_commands.is_some(),
             );
             let bash = defs
                 .iter()
@@ -397,7 +402,7 @@ mod tests {
         );
         assert_eq!(parent.route.context, parent_route.context);
         assert_eq!(parent.route.corr_id, parent_route.corr_id);
-        assert_eq!(child.cwd, parent.cwd);
+        assert_eq!(child.command_context.cwd, parent.command_context.cwd);
         assert_eq!(child.event_payload_id, parent.event_payload_id);
     }
 
@@ -585,7 +590,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         AgentLoopRuntime {
-            cwd: Some(dir.clone()),
+            command_context: tools::CommandContext {
+                cwd: Some(dir.clone()),
+                ..test_tool_ctx().command_context
+            },
             sandbox: tools::SandboxMode::Roots(vec![dir]),
             route: EventRoute::new(CorrId::new().with_run("task-test"), EventContext::default()),
             ..test_tool_ctx()
@@ -834,7 +842,11 @@ mod tests {
         let (_sub, mut rx) = crate::events::init_bus()
             .subscribe(SubscriberRegistration::lossless(corr_id.clone()))
             .unwrap();
-        std::fs::write(ctx.cwd.as_ref().unwrap().join("input.txt"), "evidence").unwrap();
+        std::fs::write(
+            ctx.command_context.cwd.as_ref().unwrap().join("input.txt"),
+            "evidence",
+        )
+        .unwrap();
 
         let model_id = if alternate_model && task_kind != TaskKind::Fork {
             "selected-request-model"
@@ -2061,7 +2073,10 @@ mod tests {
 
         fn task_ctx(dir: std::path::PathBuf) -> AgentLoopRuntime {
             AgentLoopRuntime {
-                cwd: Some(dir.clone()),
+                command_context: tools::CommandContext {
+                    cwd: Some(dir.clone()),
+                    ..test_tool_ctx().command_context
+                },
                 sandbox: tools::SandboxMode::Roots(vec![dir]),
                 route: EventRoute::new(
                     CorrId::new().with_run("task-test"),

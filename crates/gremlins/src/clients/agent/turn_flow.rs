@@ -245,7 +245,7 @@ pub(super) async fn handle_done_decision(
                 let transcript = assessment_transcript(state, turn, saved_answer.as_deref());
                 match assess(
                     done,
-                    tool_ctx.cwd.as_deref(),
+                    tool_ctx.command_context.cwd.as_deref(),
                     &done_summary,
                     &transcript,
                     cancel,
@@ -362,7 +362,7 @@ pub(super) async fn handle_empty_turn(
         loop_start,
         prefix,
     } = *context;
-    let cwd = tool_ctx.cwd.as_deref();
+    let cwd = tool_ctx.command_context.cwd.as_deref();
     let input_tokens = turn.turn_usage.as_ref().and_then(|u| u.input_tokens);
     let CompletedTurn {
         text,

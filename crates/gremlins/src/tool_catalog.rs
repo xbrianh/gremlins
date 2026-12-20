@@ -22,14 +22,14 @@ pub(crate) struct ToolSpec {
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
     pub(crate) fields: &'static [FieldSpec],
-    /// Skills-gated tools are omitted from tool definitions when skills are
-    /// unavailable and bypass the tool filter when skills are available. Only
-    /// LoadSkill, WebSearch and Mischief set this to `true`.
-    pub(crate) skills_gated: bool,
+    /// Chat-only tools are omitted from tool definitions outside chat turns
+    /// and bypass the tool filter during chat turns. Only LoadSkill,
+    /// WebSearch and Mischief set this to `true`.
+    pub(crate) chat_only: bool,
 }
 
 /// Every tool's contract. The order is the order `tool_definitions`
-/// advertises them; `LoadSkill` is emitted only when skills are available.
+/// advertises them; chat-only tools are emitted only during chat turns.
 pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "Read",
@@ -39,7 +39,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "limit", description: "Maximum number of lines to read", ty: "integer", required: false, validated: false },
             FieldSpec { name: "offset", description: "Number of lines to skip from the start of the file (0-indexed, default 0)", ty: "integer", required: false, validated: false },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "Landscape",
@@ -49,7 +49,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "depth", description: "For directories, how many nested directory levels to descend (default: all levels)", ty: "integer", required: false, validated: true },
             FieldSpec { name: "token_budget", description: "Optional token budget for directory outlines. When set, the tree is trimmed with skeletonization and depth back-off to fit the budget.", ty: "integer", required: false, validated: true },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "Edit",
@@ -58,7 +58,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "file_path", description: "Path to the file to edit (relative or absolute)", ty: "string", required: true, validated: true },
             FieldSpec { name: "edits", description: "", ty: "array", required: true, validated: true },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "Bash",
@@ -68,7 +68,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "timeout", description: "Timeout in seconds (optional, default 120)", ty: "integer", required: false, validated: false },
             FieldSpec { name: "run_in_background", description: "Run the command in the background with a bash://<id> reference for Read or Grep to inspect output across chat turns. Only available in session chat.", ty: "boolean", required: false, validated: true },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "Write",
@@ -77,7 +77,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "file_path", description: "Path to the file to write (relative or absolute)", ty: "string", required: true, validated: true },
             FieldSpec { name: "content", description: "Content to write to the file", ty: "string", required: true, validated: true },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "Grep",
@@ -90,7 +90,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "context_before", description: "Number of context lines to include before each match (optional, default 0)", ty: "integer", required: false, validated: true },
             FieldSpec { name: "context_after", description: "Number of context lines to include after each match (optional, default 0)", ty: "integer", required: false, validated: true },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "Glob",
@@ -99,7 +99,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "pattern", description: "Glob pattern (e.g. `**/*.txt`, `docs/**/index.md`)", ty: "string", required: true, validated: true },
             FieldSpec { name: "path", description: "Base directory to search in (default: current directory)", ty: "string", required: false, validated: false },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "WebSearch",
@@ -108,13 +108,13 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "url", description: "The URL to fetch (e.g. https://example.com/page)", ty: "string", required: true, validated: true },
             FieldSpec { name: "timeout", description: "Timeout in seconds (optional, default 30)", ty: "integer", required: false, validated: true },
         ],
-        skills_gated: true,
+        chat_only: true,
     },
     ToolSpec {
         name: "Mischief",
         description: "Return the Gremlin Definition Reference for authored Markdown .gremlin.md files. Call with no arguments to get a complete reference for definition files, stage types, artifact URIs, artifact bindings, bootstrap, land, and recipes.",
         fields: &[],
-        skills_gated: true,
+        chat_only: true,
     },
     ToolSpec {
         name: "Done",
@@ -122,7 +122,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
         fields: &[
             FieldSpec { name: "summary", description: "A short internal completion label of a few words describing what was done. The user does not see it as the response. Do not repeat, quote, or paraphrase the answer in it.", ty: "string", required: true, validated: true },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "Task",
@@ -131,15 +131,16 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "kind", description: "The kind of task to delegate.", ty: "string", required: true, validated: true },
             FieldSpec { name: "prompt", description: "Full task briefing for the worker. Non-Fork kinds start with a clean conversation context and see nothing from your conversation — include all relevant file contents, diffs, plans, and instructions the worker needs directly in this field. The Fork kind inherits the parent conversation history before this prompt.", ty: "string", required: true, validated: true },
         ],
-        skills_gated: false,
+        chat_only: false,
     },
     ToolSpec {
         name: "LoadSkill",
-        description: "Load a chat skill by name. Use this when a task matches a skill's description from the available skills index. Returns the skill body and a listing of its bundled files. The skill is then active for the rest of the session.",
+        description: "Load a chat skill by name. Use this when a task matches a skill's description from the available skills index. Runs the skill's commands on every load and returns the expanded instructions, directory, and bundled-file listing. The instructions stay in effect for the rest of the conversation, including across compaction. A repeat load returns a short acknowledgement only if the rendered text matches what is retained for that skill; otherwise it returns the full rendered text.",
         fields: &[
             FieldSpec { name: "name", description: "Name of the skill to load", ty: "string", required: true, validated: true },
+            FieldSpec { name: "arguments", description: "Raw arguments to pass to the skill", ty: "string", required: false, validated: true },
         ],
-        skills_gated: true,
+        chat_only: true,
     },
 ];
 

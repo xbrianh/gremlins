@@ -36,7 +36,7 @@ impl ToolHandler for LandscapeTool {
             args.get("file_path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("."),
-            ctx.cwd.as_deref(),
+            ctx.command_context.cwd.as_deref(),
         )
     }
 
@@ -54,10 +54,10 @@ impl ToolHandler for LandscapeTool {
         // This registry handler only runs when no LandscapeContext served the
         // call. Provide the same directory/file outline behavior as the context
         // so Landscape keeps working even for a stage without that context.
-        let cwd = ctx.cwd.clone();
+        let cwd = ctx.command_context.cwd.clone();
         let roots = ctx.sandbox.roots().map(|r| r.to_vec());
         let args_json = args_json.to_string();
-        let token_budget = ctx.limits.max_landscape_tool_tokens;
+        let token_budget = ctx.max_landscape_tool_tokens;
         let out = blocking_result(move || {
             landscape_sync(cwd.as_deref(), roots.as_deref(), &args_json, token_budget)
         })

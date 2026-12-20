@@ -27,13 +27,13 @@ pub(crate) fn always_available(name: &str) -> bool {
     ALWAYS_AVAILABLE.contains(&name)
 }
 
-/// Whether a tool is skills-gated, looked up from the [`TOOL_SPECS`] table.
+/// Whether a tool is chat-only, looked up from the [`TOOL_SPECS`] table.
 /// Returns `false` for unknown names.
-pub(super) fn is_skills_gated(name: &str) -> bool {
+pub(super) fn is_chat_only(name: &str) -> bool {
     TOOL_SPECS
         .iter()
         .find(|s| s.name == name)
-        .map(|s| s.skills_gated)
+        .map(|s| s.chat_only)
         .unwrap_or(false)
 }
 

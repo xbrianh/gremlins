@@ -85,21 +85,25 @@ async fn session_background_lifecycle() {
         // During a turn the driver owns the gremlin, outside the parked map.
         let gremlin = session.take_gremlin(&id).await.unwrap();
         let runtime = AgentLoopRuntime {
-            limits: Default::default(),
+            max_landscape_tool_tokens: None,
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
-            cwd: Some(sandbox.path().to_path_buf()),
+            command_context: crate::clients::tools::CommandContext {
+                cwd: Some(sandbox.path().to_path_buf()),
+                command_streams: Some(streams),
+                background_commands: Some(commands.clone()),
+                extra_env: None,
+                base_env: None,
+                max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
+            },
             tool_hooks: None,
-            command_streams: Some(streams),
-            background_commands: Some(commands.clone()),
-            extra_env: None,
-            base_env: None,
             sandbox: SandboxMode::AllowAll,
             allowed_tools: None,
             task_fn: None,
             turn: 0,
             id_prefix: String::new(),
             event_payload_id: String::new(),
-            discovered_skills: None,
+            is_chat_turn: false,
+            discovered_skills: Arc::default(),
             path_context: Default::default(),
         };
         let (_subscription, mut events) = crate::events::subscribe_run(&id);

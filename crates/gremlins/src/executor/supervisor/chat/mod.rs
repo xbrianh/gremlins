@@ -16,7 +16,7 @@ mod turn;
 mod turn_runner;
 
 pub(crate) use super::chat_handle::ChatGremlinHandle;
-use super::prompt_msg::PromptMsg;
+use super::prompt_msg::{PromptMsg, RequestedSkill};
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;
@@ -129,16 +129,18 @@ pub(crate) async fn handle_chat(
     // only on the in-memory `Gremlin.env` — never persisted to state or logs.
     let env = resolve_chat_env(request, base_process_env());
 
-    // Optional list of skill names to activate for this turn. Replaces the
-    // session's in-memory active skill set (never persisted). The TUI always
-    // sends the full active set on each chat request, so `/clear` resets it
-    // by sending an empty array.
-    let requested_skills: Vec<String> = request
+    // The TUI sends queued skills and arguments once; wakes send none.
+    let requested_skills: Vec<RequestedSkill> = request
         .get("skills")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
+                .filter_map(|v| {
+                    Some(RequestedSkill {
+                        name: v.get("name")?.as_str()?.to_owned(),
+                        arguments: v.get("arguments")?.as_str()?.to_owned(),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -588,7 +590,8 @@ pub(crate) fn create_chat_gremlin(
         clean_cmds: Vec::new(),
         enclosing_task_models: None,
         enclosing_model: None,
-        discovered_skills: None,
+        is_chat_turn: false,
+        discovered_skills: Arc::default(),
         extra_sandbox_roots: Vec::new(),
         native_definition: None,
         resume_cursor: None,

@@ -378,7 +378,7 @@ async fn delegated_run(
 
     let cancel = CancelToken::new();
     let mut runtime = test_tool_ctx();
-    runtime.cwd = Some(dir.to_owned());
+    runtime.command_context.cwd = Some(dir.to_owned());
     runtime.event_payload_id = run.to_owned();
     runtime.route.corr_id = CorrId::new()
         .with_run(run)

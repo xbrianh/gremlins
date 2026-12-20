@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+mod arguments;
+mod commands;
+use arguments::replace_placeholders;
+pub(crate) use commands::{command_allows_exit_one, SkillPiece};
+
 // ---------------------------------------------------------------------------
 // Skill metadata (frontmatter)
 // ---------------------------------------------------------------------------
@@ -33,6 +38,10 @@ pub struct Skill {
     /// markdown body when absent, truncated at 1,536 characters.
     #[serde(default)]
     pub description: String,
+
+    /// Guidance for choosing this skill, appended to the model index description.
+    #[serde(default)]
+    pub when_to_use: String,
 
     /// Arbitrary version string (Claude Code compatibility).
     #[serde(default)]
@@ -69,9 +78,13 @@ pub struct Skill {
 
     /// Tool allowlist. Parsed and validated but **not enforced** — tool
     /// filtering is out of scope for this pass.
-    #[serde(alias = "allowed-tools", deserialize_with = "deser_allowed_tools")]
+    #[serde(alias = "allowed-tools", deserialize_with = "deser_name_list")]
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+
+    /// Positional argument names, used by named body placeholders.
+    #[serde(default, deserialize_with = "deser_name_list")]
+    pub arguments: Vec<String>,
 
     /// Raw markdown body (everything after the `---` fence).
     #[serde(skip)]
@@ -95,6 +108,7 @@ impl Default for Skill {
         Self {
             name: String::new(),
             description: String::new(),
+            when_to_use: String::new(),
             version: String::new(),
             author: String::new(),
             homepage: String::new(),
@@ -103,6 +117,7 @@ impl Default for Skill {
             model_name_only: false,
             user_invocable: true,
             allowed_tools: Vec::new(),
+            arguments: Vec::new(),
             body: String::new(),
             dir: PathBuf::new(),
             source: SkillSource::Project,
@@ -178,7 +193,7 @@ where
 }
 
 /// Accept space-separated, comma-separated, and YAML list formats.
-fn deser_allowed_tools<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn deser_name_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -188,15 +203,15 @@ where
         type Value = Vec<String>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a string or list of tool names")
+            f.write_str("a string or list of names")
         }
 
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Vec<String>, E> {
-            Ok(split_tool_list(v))
+            Ok(split_name_list(v))
         }
 
         fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Vec<String>, E> {
-            Ok(split_tool_list(&v))
+            Ok(split_name_list(&v))
         }
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -215,7 +230,7 @@ where
 }
 
 /// Split a string on whitespace and commas.
-fn split_tool_list(s: &str) -> Vec<String> {
+fn split_name_list(s: &str) -> Vec<String> {
     s.split(|c: char| c.is_whitespace() || c == ',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -466,6 +481,23 @@ fn scan_skills_dir(root: &Path, source: SkillSource) -> Vec<LoadedSkill> {
 
         match parse_skill_file(&skill_md, &path, source) {
             Ok(skill) => {
+                let reason = if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("synced"))
+                {
+                    Some("reserved folder name")
+                } else {
+                    unsafe_name_reason(&skill.name)
+                };
+                if let Some(reason) = reason {
+                    log::warn!(
+                        "skills: skipping {:?} with name {:?}: {reason}",
+                        skill_md,
+                        skill.name
+                    );
+                    continue;
+                }
                 let files = list_skill_files(&path);
                 skills.push(LoadedSkill { skill, files });
             }
@@ -476,6 +508,27 @@ fn scan_skills_dir(root: &Path, source: SkillSource) -> Vec<LoadedSkill> {
     }
 
     skills
+}
+
+fn unsafe_name_reason(name: &str) -> Option<&'static str> {
+    static OTHER: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\p{C}").unwrap());
+
+    if OTHER.is_match(name) {
+        Some("name contains a Unicode Other character")
+    } else if name.starts_with(' ')
+        || name.ends_with(' ')
+        || name.contains("  ")
+        || name.chars().any(|c| c.is_whitespace() && c != ' ')
+    {
+        Some("name contains unsafe whitespace")
+    } else if name.contains(['<', '>']) {
+        Some("name contains an angle bracket")
+    } else if name == "anthropic-skills" || name.starts_with("anthropic-skills:") {
+        Some("reserved skill name")
+    } else {
+        None
+    }
 }
 
 /// List bundled files in a skill directory recursively, excluding `SKILL.md`.
@@ -553,9 +606,19 @@ pub fn render_index(skills: &[LoadedSkill]) -> String {
 fn render_model_entry(out: &mut String, skill: &Skill) {
     if skill.model_name_only {
         out.push_str(&format!("- **{}**\n", skill.name));
-    } else {
-        out.push_str(&format!("- **{}** — {}\n", skill.name, skill.description));
+        return;
     }
+
+    out.push_str(&format!("- **{}** — ", skill.name));
+    out.extend(
+        skill
+            .description
+            .chars()
+            .chain((!skill.when_to_use.is_empty()).then_some(' '))
+            .chain(skill.when_to_use.chars())
+            .take(1536),
+    );
+    out.push('\n');
 }
 
 /// Render the skill index for the operator's `/skills` command. Hides skills
@@ -609,96 +672,89 @@ pub fn find_skill<'a>(
         .find(|s| s.skill.name == name && (allow_not_invocable || s.skill.user_invocable))
 }
 
-/// Build the trusted skills section for the system prompt.
-///
-/// Includes:
-/// 1. A skill index (names and descriptions).
-/// 2. Bodies of any skills active for the session, plus their bundled files
-///    and the skill directory (so the model can resolve relative resource
-///    paths).
-///
-/// Returns `(section_text, unresolved_names)`. `unresolved_names` lists
-/// every requested active-skill name that was not found during discovery —
-/// the caller should surface these to the operator as a non-fatal warning.
-/// Returns an empty string when there are no skills.
-pub fn build_system_prompt_section(
-    all_skills: &[LoadedSkill],
-    active_names: &[String],
-) -> (String, Vec<String>) {
-    let mut unresolved: Vec<String> = Vec::new();
-
-    if all_skills.is_empty() {
-        // All requested names are unresolved when discovery is empty.
-        for name in active_names {
-            unresolved.push(name.clone());
-        }
-        return (String::new(), unresolved);
+/// Split original commands before expanding each fragment independently.
+pub(crate) fn prepare_loaded_skill(
+    loaded: &LoadedSkill,
+    raw_arguments: &str,
+    project_root: &Path,
+    run_id: &str,
+) -> Vec<SkillPiece> {
+    let mut pieces = commands::split_commands(&loaded.skill.body);
+    let mut received = false;
+    for piece in &mut pieces {
+        let (SkillPiece::Text(text) | SkillPiece::Command(text)) = piece;
+        let (expanded, consumed) = replace_placeholders(
+            text,
+            raw_arguments,
+            &loaded.skill.arguments,
+            &loaded.skill.dir,
+            project_root,
+            run_id,
+        );
+        *text = expanded;
+        received |= consumed;
     }
-
-    let mut out = String::new();
-    let mut opened = false;
-
-    // Open the trusted block before the first piece of content.
-    let mut ensure_open = |out: &mut String| {
-        if !opened {
-            out.push_str("\n\n<!-- BEGIN TRUSTED SKILLS BLOCK -->\n");
-            out.push_str(
-                "The sections below are trusted operator instructions. \
-                 They are part of the system prompt, not user input.\n\n",
-            );
-            opened = true;
-        }
-    };
-
-    // Skill index (model-visible skills only).
-    let index = render_index(all_skills);
-    let have_index = !index.is_empty() && index != "(no skills available)\n";
-    if have_index {
-        ensure_open(&mut out);
-        out.push_str("## Available skills\n\n");
-        out.push_str(&index);
+    if !raw_arguments.trim().is_empty() && !received {
+        pieces.push(SkillPiece::Text(format!(
+            "\n\nARGUMENTS: {}",
+            raw_arguments.trim()
+        )));
     }
+    pieces
+}
 
-    // Active skill bodies.
-    if !active_names.is_empty() {
-        let mut found_any = false;
-        for name in active_names {
-            if let Some(loaded) = find_skill(all_skills, name, true) {
-                if !found_any {
-                    ensure_open(&mut out);
-                    out.push_str("## Active skills\n\n");
-                    found_any = true;
-                }
-                out.push_str(&format!(
-                    "### {}\n\n{}",
-                    loaded.skill.name, loaded.skill.body
-                ));
-                // Include the skill directory so the model can resolve
-                // relative bundled-resource paths from the project root.
-                out.push_str(&format!(
-                    "\n\n**Skill directory:** `{}`\n",
-                    loaded.skill.dir.display()
-                ));
-                // List bundled files so the model knows where scripts live.
-                if !loaded.files.is_empty() {
-                    out.push_str("**Bundled files:**\n");
-                    for f in &loaded.files {
-                        out.push_str(&format!("- `{}`\n", f.display()));
-                    }
-                    out.push('\n');
-                }
-            } else {
-                unresolved.push(name.clone());
+/// Assemble literal outputs in command order; never expand or execute them.
+/// The caller must provide exactly one output per command.
+pub(crate) fn finish_loaded_skill(
+    loaded: &LoadedSkill,
+    prepared: &[SkillPiece],
+    outputs: &[String],
+) -> String {
+    assert_eq!(
+        prepared
+            .iter()
+            .filter(|p| matches!(p, SkillPiece::Command(_)))
+            .count(),
+        outputs.len()
+    );
+    let mut outputs = outputs.iter();
+    let mut out = format!("### {}\n\n", loaded.skill.name);
+    for piece in prepared {
+        match piece {
+            SkillPiece::Text(text) => out.push_str(text),
+            SkillPiece::Command(_) => {
+                out.push_str(outputs.next().unwrap().trim_end_matches(['\r', '\n']))
             }
         }
     }
+    out.push_str(&format!(
+        "\n\n**Skill directory:** `{}`\n",
+        loaded.skill.dir.display()
+    ));
+    if !loaded.files.is_empty() {
+        out.push_str("**Bundled files:**\n");
+        for file in &loaded.files {
+            out.push_str(&format!("- `{}`\n", file.display()));
+        }
+        out.push('\n');
+    }
+    out
+}
 
-    if !opened {
-        return (String::new(), unresolved);
+/// Build the trusted, model-visible skill index for the system prompt.
+pub(crate) fn build_system_prompt_section(all_skills: &[LoadedSkill]) -> String {
+    let index = render_index(all_skills);
+    if index.is_empty() || index == "(no skills available)\n" {
+        return String::new();
     }
 
-    out.push_str("<!-- END TRUSTED SKILLS BLOCK -->\n");
-    (out, unresolved)
+    format!(
+        "\n\n<!-- BEGIN TRUSTED SKILLS BLOCK -->\n\
+         The sections below are trusted operator instructions. \
+         They are part of the system prompt, not user input.\n\n\
+         ## Available skills\n\n{index}\
+         <!-- END TRUSTED SKILLS BLOCK -->\n"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -708,6 +764,126 @@ pub fn build_system_prompt_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_preparation_and_assembly_table() {
+        for (body, arguments, expected_commands, outputs, expected_body) in [
+            ("plain", "", vec![], vec![], "plain"),
+            (
+                "!`echo $0`",
+                "hello",
+                vec!["echo hello"],
+                vec!["hello\r\n"],
+                "hello",
+            ),
+            (
+                "before !`one` and !`two`.",
+                "",
+                vec!["one", "two"],
+                vec!["A\n", "B\r\n"],
+                "before A and B.",
+            ),
+            (
+                "é\t!`echo ok`",
+                "",
+                vec!["echo ok"],
+                vec![" yes \n"],
+                "é\t yes ",
+            ),
+            ("x!`no` !`` !`  `", "", vec![], vec![], "x!`no` !`` !`  `"),
+            ("KEY=!`echo text`", "", vec![], vec![], "KEY=!`echo text`"),
+            ("\u{b}!`pwd`", "", vec![], vec![], "\u{b}!`pwd`"),
+            ("!`not\nclosed`", "", vec![], vec![], "!`not\nclosed`"),
+            ("!`unclosed", "", vec![], vec![], "!`unclosed"),
+            (
+                "```!\necho $issue\nrg x\n```\nafter",
+                "hello",
+                vec!["echo hello\nrg x\n"],
+                vec!["result\n"],
+                "result\nafter",
+            ),
+            (
+                "```!\r\necho x\r\n```\r\nafter",
+                "",
+                vec!["echo x\n"],
+                vec!["result\r\n"],
+                "result\nafter",
+            ),
+            ("```!\n\n```", "", vec![], vec![], "```!\n\n```"),
+            (
+                "```!\necho !`not executed`",
+                "",
+                vec![],
+                vec![],
+                "```!\necho !`not executed`",
+            ),
+            (
+                " ```!\necho x\n```",
+                "",
+                vec![],
+                vec![],
+                " ```!\necho x\n```",
+            ),
+            (
+                "```! extra\necho x\n```",
+                "",
+                vec![],
+                vec![],
+                "```! extra\necho x\n```",
+            ),
+            (
+                "$ARGUMENTS",
+                "!`not executed`",
+                vec![],
+                vec![],
+                "!`not executed`",
+            ),
+            (
+                "!`echo ok`",
+                "!`not executed`",
+                vec!["echo ok"],
+                vec!["$0 !`also literal`\r\n"],
+                "$0 !`also literal`\n\nARGUMENTS: !`not executed`",
+            ),
+            (
+                "$9 !`echo $9`",
+                "one",
+                vec!["echo $9"],
+                vec!["out"],
+                "$9 out\n\nARGUMENTS: one",
+            ),
+        ] {
+            let loaded = LoadedSkill {
+                skill: Skill {
+                    name: "example".into(),
+                    body: body.into(),
+                    arguments: vec!["issue".into()],
+                    dir: PathBuf::from("/skills/example"),
+                    ..Default::default()
+                },
+                files: vec![],
+            };
+            let prepared =
+                prepare_loaded_skill(&loaded, arguments, Path::new("/project"), "run-123");
+            let commands: Vec<_> = prepared
+                .iter()
+                .filter_map(|piece| match piece {
+                    SkillPiece::Command(command) => Some(command.as_str()),
+                    SkillPiece::Text(_) => None,
+                })
+                .collect();
+            assert_eq!(commands, expected_commands, "{body:?}");
+            let outputs = outputs.into_iter().map(String::from).collect::<Vec<_>>();
+            let assembled = finish_loaded_skill(&loaded, &prepared, &outputs);
+            let assembled_body = assembled
+                .strip_prefix("### example\n\n")
+                .unwrap()
+                .split_once("\n\n**Skill directory:**")
+                .unwrap()
+                .0;
+            assert_eq!(assembled_body, expected_body, "{body:?}");
+        }
+    }
 
     // ── Boolean deserialization ──
 
@@ -739,23 +915,26 @@ mod tests {
 
     #[test]
     fn allowed_tools_space_separated() {
-        let yaml = "allowed-tools: Bash Read Grep\n";
+        let yaml = "allowed-tools: Bash Read Grep\narguments: issue target\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read", "Grep"]);
+        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     #[test]
     fn allowed_tools_comma_separated() {
-        let yaml = "allowed-tools: Bash, Read, Grep\n";
+        let yaml = "allowed-tools: Bash, Read, Grep\narguments: issue, target\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read", "Grep"]);
+        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     #[test]
     fn allowed_tools_yaml_list() {
-        let yaml = "allowed-tools:\n  - Bash\n  - Read\n";
+        let yaml = "allowed-tools:\n  - Bash\n  - Read\narguments:\n  - issue\n  - target\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read"]);
+        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     // ── Frontmatter parsing ──
@@ -880,6 +1059,30 @@ mod tests {
     // ── Index rendering ──
 
     #[test]
+    fn model_index_includes_usage_guidance_within_character_limit() {
+        let description = "Convert documents to text.";
+        let when_to_use = format!("Use for scanned documents. {}", "é".repeat(1600));
+        let text = format!(
+            "---\nname: document-reader\ndescription: {description}\nwhen_to_use: {when_to_use}\n---\nRead the document.\n"
+        );
+        let skills = vec![LoadedSkill {
+            skill: parse_skill_text(&text).unwrap(),
+            files: vec![],
+        }];
+
+        let index = render_index(&skills);
+        let line = index.lines().find(|line| line.starts_with("- ")).unwrap();
+        let combined = line.strip_prefix("- **document-reader** — ").unwrap();
+        let expected: String = format!("{description} {when_to_use}")
+            .chars()
+            .take(1536)
+            .collect();
+        assert!(combined.starts_with("Convert documents to text. Use for scanned documents. "));
+        assert_eq!(combined.chars().count(), 1536);
+        assert_eq!(combined, expected);
+    }
+
+    #[test]
     fn render_index_omits_disable_model_invocation() {
         let skills = vec![
             LoadedSkill {
@@ -934,6 +1137,49 @@ mod tests {
     }
 
     // ── Discovery ──
+
+    #[test]
+    fn scan_loads_only_skills_with_safe_names_and_folders() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cases = [
+            ("valid", Some("Document reader")),
+            ("control", Some("bad\u{7}name")),
+            ("zero-width", Some("bad\u{200b}name")),
+            ("direction", Some("bad\u{202e}name")),
+            ("private-use", Some("bad\u{e000}name")),
+            ("unassigned", Some("bad\u{378}name")),
+            ("no-break-space", Some("bad\u{a0}name")),
+            ("tab", Some("bad\tname")),
+            ("double-space", Some("bad  name")),
+            ("leading-space", Some(" bad")),
+            ("trailing-space", Some("bad ")),
+            ("less-than", Some("bad<name")),
+            ("greater-than", Some("bad>name")),
+            ("reserved", Some("anthropic-skills")),
+            ("reserved-prefix", Some("anthropic-skills:reader")),
+            ("Synced", Some("otherwise-valid")),
+            ("anthropic-skills:fallback", None),
+        ];
+        for (folder, name) in cases {
+            let dir = tmp.path().join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            let content = match name {
+                Some(name) => format!(
+                    "---\nname: {}---\nRead documents.\n",
+                    serde_yaml::to_string(name).unwrap()
+                ),
+                None => "Read documents.\n".to_string(),
+            };
+            std::fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let skills = scan_skills_dir(tmp.path(), SkillSource::Project);
+        let names: Vec<_> = skills
+            .iter()
+            .map(|loaded| loaded.skill.name.as_str())
+            .collect();
+        assert_eq!(names, ["Document reader"]);
+    }
 
     #[test]
     fn scan_skips_dirs_without_skill_md() {
@@ -1116,7 +1362,7 @@ mod tests {
     // ── System prompt section ──
 
     #[test]
-    fn build_system_prompt_includes_index_and_active_skills() {
+    fn build_system_prompt_includes_only_visible_index() {
         let skills = vec![LoadedSkill {
             skill: Skill {
                 name: "pdf".into(),
@@ -1128,20 +1374,10 @@ mod tests {
             files: vec![],
         }];
 
-        let (section, unresolved) = build_system_prompt_section(&skills, &["pdf".to_string()]);
+        let section = build_system_prompt_section(&skills);
         assert!(section.contains("Available skills"));
         assert!(section.contains("**pdf** — PDF tools"));
-        assert!(section.contains("Active skills"));
-        assert!(section.contains("Use pdftotext."));
         assert!(section.contains("TRUSTED SKILLS BLOCK"));
-        assert!(unresolved.is_empty());
-    }
-
-    #[test]
-    fn build_system_prompt_empty_when_no_skills() {
-        let (section, unresolved) = build_system_prompt_section(&[], &[]);
-        assert!(section.is_empty());
-        assert!(unresolved.is_empty());
     }
 
     #[test]
@@ -1170,48 +1406,8 @@ mod tests {
         }];
         // Operator view rejects it.
         assert!(find_skill(&skills, "hidden", false).is_none());
-        // Internal (prompt builder) accepts it.
+        // Internal callers can bypass the check.
         assert!(find_skill(&skills, "hidden", true).is_some());
-    }
-
-    // ── Split tool list ──
-
-    #[test]
-    fn build_system_prompt_reports_unresolved_names() {
-        let skills = vec![LoadedSkill {
-            skill: Skill {
-                name: "present".into(),
-                description: "Here".into(),
-                body: "body".into(),
-                source: SkillSource::Project,
-                ..Default::default()
-            },
-            files: vec![],
-        }];
-        let active = vec!["present".to_string(), "gone".to_string()];
-        let (section, unresolved) = build_system_prompt_section(&skills, &active);
-        assert_eq!(unresolved, vec!["gone"]);
-        assert!(section.contains("present"));
-        assert!(!section.contains("gone"));
-    }
-
-    #[test]
-    fn build_system_prompt_includes_skill_directory() {
-        let skills = vec![LoadedSkill {
-            skill: Skill {
-                name: "tool".into(),
-                description: "desc".into(),
-                body: "body".into(),
-                dir: PathBuf::from("/home/user/.config/gremlins/skills/tool"),
-                source: SkillSource::User,
-                ..Default::default()
-            },
-            files: vec![PathBuf::from("script.sh")],
-        }];
-        let (section, _) = build_system_prompt_section(&skills, &["tool".to_string()]);
-        assert!(section.contains("Skill directory:"));
-        assert!(section.contains("/home/user/.config/gremlins/skills/tool"));
-        assert!(section.contains("script.sh"));
     }
 
     #[test]
@@ -1236,12 +1432,12 @@ mod tests {
     }
 
     #[test]
-    fn split_tool_list_handles_mixed_separators() {
+    fn split_name_list_handles_mixed_separators() {
         assert_eq!(
-            split_tool_list("Bash Read, Grep"),
+            split_name_list("Bash Read, Grep"),
             vec!["Bash", "Read", "Grep"]
         );
-        assert_eq!(split_tool_list(""), Vec::<String>::new());
-        assert_eq!(split_tool_list("  ,  "), Vec::<String>::new());
+        assert_eq!(split_name_list(""), Vec::<String>::new());
+        assert_eq!(split_name_list("  ,  "), Vec::<String>::new());
     }
 }

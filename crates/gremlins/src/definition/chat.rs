@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 
-use crate::clients::conversation::PromptCacheKey;
+use crate::clients::conversation::{PromptCacheKey, RetainedContent};
 use crate::conversation::standard::AutomaticCompactionGate;
 use crate::executor::agent_runner::SANDBOX_ALLOW_ALL_KEY;
 use crate::model_uri::ModelURI;
@@ -55,6 +55,8 @@ pub struct ChatDefinition {
     prompt_cache_key: PromptCacheKey,
     /// Automatic-compaction permission lasts for this live session only.
     automatic_compaction_gate: AutomaticCompactionGate,
+    /// Content delivered with the current turn that survives compaction.
+    initial_retained_content: Vec<RetainedContent>,
     /// The base system prompt, carrying the repository-context block.
     /// Kept for potential fallback use; currently the supervisor always
     /// provides a per-turn system prompt via [`set_pending`].
@@ -83,6 +85,7 @@ impl ChatDefinition {
             default_model,
             prompt_cache_key: PromptCacheKey::new(),
             automatic_compaction_gate: AutomaticCompactionGate::new(),
+            initial_retained_content: Vec::new(),
             _system_prompt: system_prompt,
             turn: 0,
             pending: None,
@@ -96,6 +99,10 @@ impl ChatDefinition {
 
     pub(crate) fn automatic_compaction_gate(&self) -> AutomaticCompactionGate {
         self.automatic_compaction_gate.clone()
+    }
+
+    pub(crate) fn initial_retained_content(&self) -> &[RetainedContent] {
+        &self.initial_retained_content
     }
 
     /// Store an operator prompt for consumption by the next [`next_stage`] call.
@@ -113,7 +120,7 @@ impl ChatDefinition {
         system_prompt: &str,
         task_models: Option<IndexMap<String, String>>,
     ) {
-        self.set_pending_with_hooks(prompt, model, system_prompt, task_models, None);
+        self.set_pending_with_hooks(prompt, model, system_prompt, task_models, None, Vec::new());
     }
 
     pub(crate) fn set_pending_with_hooks(
@@ -123,7 +130,9 @@ impl ChatDefinition {
         system_prompt: &str,
         task_models: Option<IndexMap<String, String>>,
         tool_hooks: Option<crate::config::StageHooks>,
+        retained_content: Vec<RetainedContent>,
     ) {
+        self.initial_retained_content = retained_content;
         let text = if self.interrupted {
             self.interrupted = false;
             format!("Your previous response was interrupted.\n\n{prompt}")

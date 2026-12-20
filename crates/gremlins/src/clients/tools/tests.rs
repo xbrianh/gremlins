@@ -84,23 +84,27 @@ fn tmp() -> PathBuf {
 fn ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
         tool_hooks: None,
-        limits: crate::config::RunLimits::default(),
+        max_landscape_tool_tokens: crate::config::RunLimits::default().max_landscape_tool_tokens,
         route: EventRoute::new(
             CorrId::new().with_run("tools-test"),
             EventContext::default(),
         ),
-        cwd: Some(cwd.to_path_buf()),
-        command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
-        background_commands: None,
-        extra_env: None,
-        base_env: None,
+        command_context: CommandContext {
+            cwd: Some(cwd.to_path_buf()),
+            base_env: None,
+            extra_env: None,
+            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            background_commands: None,
+            max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
+        },
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
         allowed_tools: None,
         task_fn: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),
-        discovered_skills: None,
+        is_chat_turn: false,
+        discovered_skills: Arc::default(),
         path_context: crate::clients::path_context::PathContext::default(),
     }
 }
@@ -220,46 +224,6 @@ async fn tool_output_nested_clone_preserves_execution_attribution() {
 }
 
 #[tokio::test]
-async fn skill_loaded_uses_correlation_but_preserves_payload_id() {
-    let mut c = ctx(&tmp());
-    c.event_payload_id = "skill-payload-id".into();
-    c.id_prefix = "task.child.".into();
-    c.route.corr_id = CorrId::new()
-        .with_run("test.tools.skill-correlation")
-        .with_stage("agent")
-        .with_stage_run_id("skill-execution");
-    c.discovered_skills = Some(Arc::new(vec![crate::skills::LoadedSkill {
-        skill: crate::skills::Skill {
-            name: "pdf".into(),
-            dir: PathBuf::from("/tmp/pdf-skill"),
-            ..Default::default()
-        },
-        files: vec![],
-    }]));
-    c.route.context = EventContext {
-        model: Some("test/skill-model".into()),
-        task_kind: Some("Implement".into()),
-    };
-    let nested = c.clone();
-    let (_sub, mut rx) = subscribe_run("test.tools.skill-correlation");
-
-    let result = load_skill_invoke(&nested, &serde_json::json!({"name": "pdf"}))
-        .await
-        .unwrap();
-    assert!(result.starts_with("Skill \"pdf\" loaded successfully."));
-    let event = next_tool_event(&mut rx).await;
-    assert_eq!(event.corr_id(), &c.route.corr_id);
-    assert_eq!(event.context().model.as_deref(), Some("test/skill-model"));
-    assert_eq!(event.context().task_kind.as_deref(), Some("Implement"));
-    match event.into_kind() {
-        EventKind::SkillLoaded { name } => {
-            assert_eq!(name, "pdf");
-        }
-        other => panic!("unexpected event: {other:?}"),
-    }
-}
-
-#[tokio::test]
 async fn read_write_roundtrip() {
     let dir = tmp();
     let c = ctx(&dir);
@@ -283,7 +247,14 @@ async fn command_snapshots_are_lossy() {
     let c = ctx(dir.path());
     let bytes = b"hit before\nhit \xff\n";
 
-    let (id, mut writer) = c.command_streams.as_ref().unwrap().open().await.unwrap();
+    let (id, mut writer) = c
+        .command_context
+        .command_streams
+        .as_ref()
+        .unwrap()
+        .open()
+        .await
+        .unwrap();
     writer.write(bytes).await.unwrap();
     writer.close().await.unwrap();
     let uri = format!("bash://{id}");
@@ -460,6 +431,47 @@ async fn edit_quoted_valid_json_of_the_wrong_type_remains_a_type_error() {
 }
 
 #[tokio::test]
+async fn command_without_live_target_returns_and_stores_output() {
+    let streams = CommandStreams::new(Arc::new(MemoryStore::default()));
+    let context = CommandContext {
+        cwd: None,
+        base_env: None,
+        extra_env: None,
+        command_streams: Some(streams.clone()),
+        background_commands: None,
+        max_tool_output_bytes: 256,
+    };
+    let result = shell_command::run_shell_command(
+        &context,
+        "printf 'hello\\n'; printf '%01000d' 0",
+        None,
+        10,
+        false,
+    )
+    .await;
+    assert_eq!(result.status, ToolStatus::Succeeded);
+    assert!(
+        result.text.contains("[output: 1006 bytes; bash://"),
+        "{}",
+        result.text
+    );
+    assert!(result.text.contains("hello\n"), "{}", result.text);
+    let id = result
+        .text
+        .split_once("bash://")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    let stored = streams.read(id, 0..u64::MAX).unwrap();
+    assert_eq!(
+        stored.bytes,
+        format!("hello\n{}", "0".repeat(1000)).as_bytes()
+    );
+}
+
+#[tokio::test]
 async fn bash_echo_and_env() {
     let dir = tmp();
     let mut c = ctx(&dir);
@@ -468,7 +480,8 @@ async fn bash_echo_and_env() {
         bash_invoke(&c, &args, "tool-test-id").await.text.trim(),
         "hi"
     );
-    c.extra_env = Some(HashMap::from([("GREMLIN_TEST_TOKEN".into(), "abc".into())]));
+    c.command_context.extra_env =
+        Some(HashMap::from([("GREMLIN_TEST_TOKEN".into(), "abc".into())]));
     let env_args = serde_json::json!({"command": "printf %s \"$GREMLIN_TEST_TOKEN\""}).to_string();
     assert_eq!(bash_invoke(&c, &env_args, "tool-test-id").await.text, "abc");
     let fail = serde_json::json!({"command": "exit 7"}).to_string();
@@ -529,7 +542,7 @@ async fn bash_interleaved_stdout_stderr_preserves_observed_order() {
     ];
     for store in stores {
         let mut c = ctx(dir.path());
-        c.command_streams = Some(CommandStreams::new(store));
+        c.command_context.command_streams = Some(CommandStreams::new(store));
         // Delays make the observed pipe ordering deterministic.
         let args = serde_json::json!({"command": "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'; sleep 0.1; printf 'err2\\n' >&2"}).to_string();
         let outcome = bash_invoke(&c, &args, "ordering-tool-id").await;
@@ -555,8 +568,8 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
     std::fs::write(worktree.path().join("payload.txt"), &body).unwrap();
     for (index, store) in stores.into_iter().enumerate() {
         let mut c = ctx(worktree.path());
-        c.limits.max_tool_output_bytes = 1024;
-        c.command_streams = Some(CommandStreams::new(store.clone()));
+        c.command_context.max_tool_output_bytes = 1024;
+        c.command_context.command_streams = Some(CommandStreams::new(store.clone()));
         let result = invoke(
             "overcap-tool-id",
             "Bash",
@@ -596,7 +609,7 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
             );
         }
         let mut reader = ctx(worktree.path());
-        reader.command_streams = Some(CommandStreams::new(store));
+        reader.command_context.command_streams = Some(CommandStreams::new(store));
         let read = invoke(
             "different-read-id",
             "Read",
@@ -622,7 +635,7 @@ async fn bash_timeout_result_honors_output_cap() {
     let dir = tmp();
     let c = ctx(&dir);
     let mut c = c;
-    c.limits.max_tool_output_bytes = 256;
+    c.command_context.max_tool_output_bytes = 256;
     let body = format!(
         "HEAD sentinel\n{}TAIL sentinel\n",
         "filler output\n".repeat(100)
@@ -729,7 +742,10 @@ async fn bash_invoke_cwd_none_uses_project_root() {
     let dir = tmp();
     std::env::set_var("GREMLINS_PROJECT_ROOT", dir.to_str().unwrap());
     let c = AgentLoopRuntime {
-        cwd: None,
+        command_context: CommandContext {
+            cwd: None,
+            ..ctx(&dir).command_context
+        },
         event_payload_id: String::new(),
         ..ctx(&dir)
     };
@@ -1108,7 +1124,7 @@ async fn websearch_oversized_response_kept_within_cap() {
 fn tool_definitions_filter() {
     let all = tool_definitions(None, false, ToolMode::Full, false);
     // Read, Landscape, Edit, Bash, Write, Grep, Glob, Done, Task = 9
-    // (skills-gated: WebSearch, Mischief, LoadSkill are excluded when skills unavailable)
+    // (chat-only: WebSearch, Mischief, LoadSkill are excluded outside chat)
     assert_eq!(all.len(), 9);
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
@@ -1120,7 +1136,7 @@ fn tool_definitions_filter() {
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     // Task and Done are always available regardless of the filter.
-    // Mischief and WebSearch are skills-gated, absent from filters when skills are unavailable.
+    // Mischief and WebSearch are chat-only, absent from filters outside chat.
     assert_eq!(names, ["Read", "Bash", "Done", "Task"]);
     assert!(!names.contains(&"WebSearch"), "got: {names:?}");
     assert!(!names.contains(&"Mischief"), "got: {names:?}");
@@ -1137,8 +1153,8 @@ fn task_and_done_always_available() {
 }
 
 #[test]
-fn mischief_passes_filter_when_skills_available() {
-    // Mischief and WebSearch are always available when skills are available
+fn mischief_passes_filter_in_chat() {
+    // Mischief and WebSearch are always available in chat
     // even when the default native_block filter does not list them.
     let filtered = tool_definitions(
         Some(&["Read".into(), "Bash".into()]),
@@ -1155,7 +1171,7 @@ fn mischief_passes_filter_when_skills_available() {
 
 #[tokio::test]
 async fn mischief_invoke_blocked_in_headless() {
-    // Mischief is skills-gated. Headless gremlins with an allowlist that
+    // Mischief is chat-only. Headless gremlins with an allowlist that
     // omits Mischief must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
@@ -1172,7 +1188,7 @@ async fn mischief_invoke_blocked_in_headless() {
 
 #[tokio::test]
 async fn websearch_invoke_blocked_in_headless_no_filter() {
-    // WebSearch is skills-gated. Without any allowlist the gate must still
+    // WebSearch is chat-only. Without any allowlist the gate must still
     // reject it — the None branch must not open a bypass.
     let dir = tmp();
     let c = AgentLoopRuntime {
@@ -1195,7 +1211,7 @@ async fn websearch_invoke_blocked_in_headless_no_filter() {
 
 #[tokio::test]
 async fn websearch_invoke_blocked_in_headless_explicit_allowlist() {
-    // WebSearch is skills-gated. Even when a headless allowlist explicitly
+    // WebSearch is chat-only. Even when a headless allowlist explicitly
     // includes it the gate must reject the call.
     let dir = tmp();
     let c = AgentLoopRuntime {
@@ -1217,14 +1233,14 @@ async fn websearch_invoke_blocked_in_headless_explicit_allowlist() {
 }
 
 #[tokio::test]
-async fn mischief_invoke_allowed_when_skills_available() {
-    // Mischief is skills-gated but always available when skills are configured
+async fn mischief_invoke_allowed_in_chat() {
+    // Mischief is chat-only but always available in chat
     // even when the allowlist omits it.
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
         event_payload_id: String::new(),
-        discovered_skills: Some(Arc::new(vec![])),
+        is_chat_turn: true,
         ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "Mischief", &c, "{}").await;
@@ -1235,8 +1251,8 @@ async fn mischief_invoke_allowed_when_skills_available() {
 }
 
 #[test]
-fn load_skill_in_tool_definitions_when_skills_available() {
-    // With skills available, LoadSkill must be emitted in the definitions.
+fn load_skill_in_tool_definitions_in_chat() {
+    // In chat, LoadSkill must be emitted in the definitions.
     let defs = tool_definitions(None, true, ToolMode::Full, false);
     assert_eq!(defs.len(), 12);
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
@@ -1244,17 +1260,17 @@ fn load_skill_in_tool_definitions_when_skills_available() {
 }
 
 #[test]
-fn load_skill_not_in_tool_definitions_when_skills_unavailable() {
-    // When skills are unavailable, LoadSkill must be omitted entirely.
+fn load_skill_not_in_tool_definitions_outside_chat() {
+    // Outside chat, LoadSkill must be omitted entirely.
     let defs = tool_definitions(None, false, ToolMode::Full, false);
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(!names.contains(&"LoadSkill"), "got: {names:?}");
 }
 
 #[test]
-fn load_skill_passes_filter_when_skills_available() {
+fn load_skill_passes_filter_in_chat() {
     // restrictive filter is active — the default native_block filter
-    // does not include LoadSkill, and sessions with skills must always expose it.
+    // does not include LoadSkill, and chat turns must always expose it.
     let filtered = tool_definitions(
         Some(&["Read".into(), "Bash".into()]),
         true,
@@ -1280,32 +1296,27 @@ fn validate_tool_args_load_skill() {
 #[tokio::test]
 async fn load_skill_invoke_missing_name() {
     let c = ctx(&tmp());
-    let result = load_skill_invoke(&c, &serde_json::json!({}))
-        .await
-        .unwrap_err();
+    let result = load_skill_invoke(
+        &c,
+        &crate::clients::conversation::ConversationStub::new(""),
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap_err();
     assert!(result.starts_with("Error: missing 'name'"), "got: {result}");
-}
-
-#[tokio::test]
-async fn load_skill_invoke_no_skills_configured() {
-    let c = ctx(&tmp());
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "pdf"}))
-        .await
-        .unwrap_err();
-    assert!(
-        result.starts_with("Error: LoadSkill is only available in chat sessions"),
-        "got: {result}"
-    );
 }
 
 #[tokio::test]
 async fn load_skill_unknown_name() {
     let _lock = EnvGuard::lock();
-    let mut c = ctx(&tmp());
-    c.discovered_skills = Some(Arc::new(vec![]));
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "nonexistent"}))
-        .await
-        .unwrap_err();
+    let c = ctx(&tmp());
+    let result = load_skill_invoke(
+        &c,
+        &crate::clients::conversation::ConversationStub::new(""),
+        &serde_json::json!({"name": "nonexistent"}),
+    )
+    .await
+    .unwrap_err();
     assert!(
         result.starts_with("Error: skill \"nonexistent\" not found"),
         "got: {result}"
@@ -1329,10 +1340,14 @@ async fn load_skill_rejects_disable_model_invocation() {
         skill,
         files: vec![],
     };
-    c.discovered_skills = Some(Arc::new(vec![loaded]));
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "secret-ops"}))
-        .await
-        .unwrap_err();
+    c.discovered_skills = Arc::new(vec![loaded]);
+    let result = load_skill_invoke(
+        &c,
+        &crate::clients::conversation::ConversationStub::new(""),
+        &serde_json::json!({"name": "secret-ops"}),
+    )
+    .await
+    .unwrap_err();
     assert!(
         result.starts_with("Error: skill \"secret-ops\" is not available for model invocation"),
         "got: {result}"
@@ -1340,40 +1355,96 @@ async fn load_skill_rejects_disable_model_invocation() {
 }
 
 #[tokio::test]
-async fn load_skill_success_body_free() {
-    // A successful LoadSkill must return a body-free acknowledgement.
-    // The skill body is injected as a trusted system-prompt amendment at
-    // the next turn boundary, not written into the transcript.
+async fn load_skill_returns_and_retains_full_content() {
     let _lock = EnvGuard::lock();
+    for (body, rendered_body) in [
+        (
+            "SECRET SKILL BODY: $ARGUMENTS",
+            "SECRET SKILL BODY: report.pdf",
+        ),
+        (
+            "SECRET SKILL BODY",
+            "SECRET SKILL BODY\n\nARGUMENTS: report.pdf",
+        ),
+        (
+            "SECRET SKILL BODY: !`printf '%s' $ARGUMENTS`",
+            "SECRET SKILL BODY: report.pdf",
+        ),
+        (
+            "SECRET SKILL BODY: !`test -z $ARGUMENTS`",
+            "SECRET SKILL BODY: [exit 1]",
+        ),
+    ] {
+        let mut c = ctx(&tmp());
+        let skill = crate::skills::Skill {
+            name: "pdf".into(),
+            description: "PDF skill".into(),
+            body: body.into(),
+            dir: PathBuf::from("/tmp/pdf-skill"),
+            ..Default::default()
+        };
+        let loaded = crate::skills::LoadedSkill {
+            skill,
+            files: vec![
+                PathBuf::from("scripts/render.py"),
+                PathBuf::from("reference.md"),
+            ],
+        };
+        c.discovered_skills = Arc::new(vec![loaded]);
+        let conversation = crate::clients::conversation::ConversationStub::new("");
+        let args = serde_json::json!({"name": "pdf", "arguments": "report.pdf"});
+        let result = load_skill_invoke(&c, &conversation, &args).await.unwrap();
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        for expected in [
+            rendered_body,
+            "/tmp/pdf-skill",
+            "scripts/render.py",
+            "reference.md",
+        ] {
+            assert!(
+                result.text.contains(expected),
+                "missing {expected}: {}",
+                result.text
+            );
+        }
+        assert!(!result.text.contains("$ARGUMENTS"), "{}", result.text);
+        let retained = result
+            .retained_content
+            .expect("successful load retains the full skill");
+        assert_eq!(retained.key, "pdf");
+        assert_eq!(retained.text, result.text);
+    }
+
     let mut c = ctx(&tmp());
-    let skill = crate::skills::Skill {
-        name: "pdf".into(),
-        description: "PDF skill".into(),
-        body: "SECRET SKILL BODY".into(),
-        dir: PathBuf::from("/tmp/pdf-skill"),
-        ..Default::default()
-    };
-    let loaded = crate::skills::LoadedSkill {
-        skill,
+    c.is_chat_turn = true;
+    c.discovered_skills = Arc::new(vec![crate::skills::LoadedSkill {
+        skill: crate::skills::Skill {
+            name: "failing".into(),
+            body: "!`printf 'command failed'; exit 7`".into(),
+            ..Default::default()
+        },
         files: vec![],
-    };
-    c.discovered_skills = Some(Arc::new(vec![loaded]));
-    let result = load_skill_invoke(&c, &serde_json::json!({"name": "pdf"}))
-        .await
-        .unwrap();
-    assert!(
-        result.starts_with("Skill \"pdf\" loaded successfully."),
-        "got: {result}"
-    );
-    assert!(
-        !result.contains("SECRET SKILL BODY"),
-        "skill body must not leak into tool result: {result}"
-    );
+    }]);
+    let conversation = crate::clients::conversation::ConversationStub::new("");
+    let result = invoke_with_conversation(
+        "skill-failure",
+        "LoadSkill",
+        &c,
+        r#"{"name":"failing"}"#,
+        &conversation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.status, ToolStatus::Failed);
+    assert!(result.text.contains("skill \"failing\""));
+    assert!(result.text.contains("printf 'command failed'; exit 7"));
+    assert!(result.text.ends_with("[exit 7]\ncommand failed"));
+    assert!(result.retained_content.is_none());
 }
 
 #[tokio::test]
 async fn load_skill_invoke_blocked_in_headless() {
-    // LoadSkill is skills-gated. Headless gremlins with an allowlist that
+    // LoadSkill is chat-only. Headless gremlins with an allowlist that
     // omits LoadSkill must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
@@ -1389,20 +1460,20 @@ async fn load_skill_invoke_blocked_in_headless() {
 }
 
 #[tokio::test]
-async fn load_skill_invoke_allowed_when_skills_available() {
-    // LoadSkill is skills-gated but always available when skills are configured
+async fn load_skill_invoke_allowed_in_chat() {
+    // LoadSkill is chat-only but always available in chat
     // even when the allowlist omits it.
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
         event_payload_id: String::new(),
-        discovered_skills: Some(Arc::new(vec![])),
+        is_chat_turn: true,
         ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "LoadSkill", &c, r#"{"name":"pdf"}"#).await;
     assert!(
         !out.contains("unknown tool"),
-        "LoadSkill must bypass filter when skills available, got: {out}"
+        "LoadSkill must bypass filter in chat, got: {out}"
     );
 }
 
@@ -3120,7 +3191,7 @@ async fn invoke_caps_oversized_read_result() {
     std::fs::write(dir.join("big.txt"), &big).unwrap();
     let args = serde_json::json!({"file_path": "big.txt"}).to_string();
     let mut c = c;
-    c.limits.max_tool_output_bytes = 200;
+    c.command_context.max_tool_output_bytes = 200;
     let result = invoke("tool-test-id", "Read", &c, &args).await;
     assert!(
         result.contains("[...truncated at 200 bytes — line too long for offset hint...]"),
@@ -3141,7 +3212,7 @@ async fn invoke_zero_cap_disables_limit() {
         serde_json::json!({"command": "i=0; while [ $i -lt 200 ]; do printf x; i=$((i+1)); done"})
             .to_string();
     let mut c = c;
-    c.limits.max_tool_output_bytes = 0;
+    c.command_context.max_tool_output_bytes = 0;
     let result = invoke("tool-test-id", "Bash", &c, &args).await;
     assert!(
         result.contains('x'),
@@ -3164,7 +3235,7 @@ async fn invoke_truncation_respects_byte_boundary_with_multibyte_utf8() {
     let content = "§".repeat(200);
     std::fs::write(dir.join("utf8.txt"), &content).unwrap();
     let mut c = c;
-    c.limits.max_tool_output_bytes = 100;
+    c.command_context.max_tool_output_bytes = 100;
     let args = serde_json::json!({"file_path": "utf8.txt"}).to_string();
     let result = invoke("tool-test-id", "Read", &c, &args).await;
     assert!(
@@ -3196,7 +3267,7 @@ async fn invoke_cap_smaller_than_marker_stays_within_limit() {
     let args = serde_json::json!({"file_path": "big.txt"}).to_string();
     // Cap is 5 bytes — every marker is longer than that.
     let mut c = c;
-    c.limits.max_tool_output_bytes = 5;
+    c.command_context.max_tool_output_bytes = 5;
     let result = invoke("tool-test-id", "Read", &c, &args).await;
     assert!(
         (result.len() as u64) <= 5,
@@ -3216,7 +3287,7 @@ async fn invoke_does_not_cap_done() {
     let long_summary = "x".repeat(500);
     let args = serde_json::json!({"summary": &long_summary}).to_string();
     let mut c = c;
-    c.limits.max_tool_output_bytes = 10;
+    c.command_context.max_tool_output_bytes = 10;
     let result = invoke("tool-test-id", "Done", &c, &args).await;
     assert!(
         result.starts_with("Done. "),
@@ -3241,7 +3312,7 @@ async fn invoke_does_not_cap_task() {
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "go"}).to_string();
     let mut c = c;
-    c.limits.max_tool_output_bytes = 10;
+    c.command_context.max_tool_output_bytes = 10;
     let result = invoke("tool-test-id", "Task", &c, &args).await;
     assert!(
         result.contains('x'),
@@ -3427,7 +3498,7 @@ async fn hook_dispatch_outcomes() {
             project_root: dir.path().to_path_buf(),
         });
         let tool_command = if label == "allowed" {
-            runtime.limits.max_tool_output_bytes = 2 * 1024 * 1024;
+            runtime.command_context.max_tool_output_bytes = 2 * 1024 * 1024;
             "echo executed > marker; printf '%01048576d' 0"
         } else {
             "echo executed > marker; echo tool-output"
@@ -3500,7 +3571,7 @@ async fn posthook_receives_documented_json_and_environment() {
     runtime.route.corr_id = CorrId::new()
         .with_run("test.tools.hook-json")
         .with_stage("inspect");
-    runtime.base_env = Some(
+    runtime.command_context.base_env = Some(
         std::env::vars()
             .chain([
                 ("HOOK_BASE".into(), "base-value".into()),
@@ -3509,7 +3580,7 @@ async fn posthook_receives_documented_json_and_environment() {
             ])
             .collect(),
     );
-    runtime.extra_env = Some(HashMap::from([
+    runtime.command_context.extra_env = Some(HashMap::from([
         ("HOOK_EXTRA".into(), "extra-value".into()),
         ("HOOK_OVERRIDE".into(), "extra-wins".into()),
     ]));
@@ -3636,13 +3707,14 @@ async fn statuses() {
     for (label, name, args, expected) in cases {
         let mut runtime = runtime.clone();
         if expected == Running {
-            runtime.background_commands = Some(BackgroundCommands::for_run("statuses"));
+            runtime.command_context.background_commands =
+                Some(BackgroundCommands::for_run("statuses"));
         }
         let outcome =
             invoke_with_conversation(label, name, &runtime, &args.to_string(), &conversation)
                 .await
                 .unwrap();
-        if let Some(commands) = &runtime.background_commands {
+        if let Some(commands) = &runtime.command_context.background_commands {
             commands.stop_all().await;
         }
         assert_eq!(outcome.status, expected, "{label}: {}", outcome.text);

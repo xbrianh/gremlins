@@ -24,6 +24,7 @@ pub(crate) async fn invoke_with_conversation(
             return Ok(ToolOutcome {
                 text,
                 status: ToolStatus::Rejected,
+                retained_content: None,
             })
         }
     };
@@ -33,11 +34,12 @@ pub(crate) async fn invoke_with_conversation(
         return Ok(ToolOutcome {
             text,
             status: ToolStatus::Rejected,
+            retained_content: None,
         });
     }
 
     // Short-circuit Landscape when PathContext has a pre-resolved outline
-    // for the requested file path. This runs after skills-gated gating,
+    // for the requested file path. This runs after chat-only gating,
     // argument parsing/validation, and sandbox checks so malformed or
     // out-of-sandbox calls still fail normally; only a call that would
     // otherwise be dispatched is served from the cache (skipping the I/O of
@@ -49,7 +51,11 @@ pub(crate) async fn invoke_with_conversation(
         Some(outcome) => outcome,
         None => {
             let mut outcome = handler.invoke(id, ctx, conv, args_json).await?;
-            outcome.text = cap_output(name, outcome.text, ctx.limits.max_tool_output_bytes);
+            outcome.text = cap_output(
+                name,
+                outcome.text,
+                ctx.command_context.max_tool_output_bytes,
+            );
             outcome
         }
     };
@@ -67,14 +73,14 @@ fn preflight(
 ) -> Result<(&'static dyn super::registry::ToolHandler, Option<String>), String> {
     let unknown = || format!("Error: unknown tool {name}");
     let handler = global_registry().handlers.get(name);
-    let skills_available = ctx.discovered_skills.is_some();
-    let skills_gated = handler.is_some_and(|handler| handler.skills_gated());
-    if skills_gated && !skills_available {
+    let is_chat_turn = ctx.is_chat_turn;
+    let chat_only = handler.is_some_and(|handler| handler.chat_only());
+    if chat_only && !is_chat_turn {
         return Err(unknown());
     }
     if let Some(allowed) = &ctx.allowed_tools {
-        let skills_bypass = skills_gated && skills_available;
-        if !always_available(name) && !skills_bypass && !allowed.iter().any(|n| n == name) {
+        let chat_bypass = chat_only && is_chat_turn;
+        if !always_available(name) && !chat_bypass && !allowed.iter().any(|n| n == name) {
             return Err(unknown());
         }
     }
@@ -116,7 +122,7 @@ pub(crate) fn cap_output(name: &str, output: String, cap: u64) -> String {
 fn path_context_serve(ctx: &AgentLoopRuntime, args_json: &str) -> Option<ToolOutcome> {
     let args: serde_json::Value = serde_json::from_str(args_json).ok()?;
     let file_path = req_str(&args, "file_path").ok()?;
-    let cwd: Option<&std::path::Path> = ctx.cwd.as_deref();
+    let cwd: Option<&std::path::Path> = ctx.command_context.cwd.as_deref();
     let resolved = resolve(file_path, cwd);
 
     let outline = ctx.path_context.get(&resolved)?;

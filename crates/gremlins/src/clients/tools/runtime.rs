@@ -1,9 +1,8 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::clients::conversation::Conversation;
+use crate::clients::conversation::{Conversation, RetainedContent};
 use crate::clients::path_context::PathContext;
 use crate::events::{EventKind, EventRoute, ToolStatus};
 use crate::task_kind::TaskKind;
@@ -17,6 +16,7 @@ type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>>;
 pub(crate) struct ToolOutcome {
     pub text: String,
     pub status: ToolStatus,
+    pub retained_content: Option<RetainedContent>,
 }
 
 impl From<Result<String, String>> for ToolOutcome {
@@ -25,10 +25,12 @@ impl From<Result<String, String>> for ToolOutcome {
             Ok(text) => Self {
                 text,
                 status: ToolStatus::Succeeded,
+                retained_content: None,
             },
             Err(text) => Self {
                 text,
                 status: ToolStatus::Failed,
+                retained_content: None,
             },
         }
     }
@@ -73,14 +75,9 @@ impl SandboxMode {
 
 #[derive(Clone)]
 pub(crate) struct AgentLoopRuntime {
-    pub(crate) limits: crate::config::RunLimits,
-    pub cwd: Option<PathBuf>,
+    pub(crate) max_landscape_tool_tokens: Option<u64>,
+    pub(crate) command_context: super::CommandContext,
     pub(crate) tool_hooks: Option<crate::config::ToolHooks>,
-    /// Store-backed command output shared with nested tasks.
-    pub(crate) command_streams: Option<super::command_streams::CommandStreams>,
-    pub(crate) background_commands: Option<super::BackgroundCommands>,
-    pub extra_env: Option<HashMap<String, String>>,
-    pub(crate) base_env: Option<HashMap<String, String>>,
     pub(crate) sandbox: SandboxMode,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) task_fn: Option<TaskFn>,
@@ -101,12 +98,9 @@ pub(crate) struct AgentLoopRuntime {
     pub(crate) route: EventRoute,
     /// Discovered skills for this session. Session-bound so concurrent chat
     /// sessions resolve their own project's skills instead of a shared slot.
-    /// When `None`, skills-gated tools (Mischief, WebSearch) are rejected at
-    /// dispatch; LoadSkill is gated inside its own handler. When `Some`, they
-    /// bypass the tool filter.
-    /// `Some(empty_vec)` is a valid "skills configured but none discovered"
-    /// state — `LoadSkill` itself checks for individual names.
-    pub(crate) discovered_skills: Option<Arc<Vec<crate::skills::LoadedSkill>>>,
+    pub(crate) discovered_skills: Arc<Vec<crate::skills::LoadedSkill>>,
+    /// Whether this run is a chat turn and may use chat-only tools.
+    pub(crate) is_chat_turn: bool,
     /// Pre-resolved file-path context for short-circuiting discovery tools.
     /// Populated by the chat supervisor from the operator prompt and project
     /// root; empty for headless pipelines.

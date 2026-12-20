@@ -95,7 +95,6 @@ pub(super) fn watch_record_visible(record: &gremlins::log_record::LogRecord) -> 
         | EventKind::StageTransition { .. }
         | EventKind::StageBoundary { .. }
         | EventKind::Bail { .. }
-        | EventKind::SkillLoaded { .. }
         | EventKind::OperatorMessage { .. }
         | EventKind::Error { .. }
         | EventKind::SystemWarning { .. } => true,

@@ -50,9 +50,12 @@ so you can explain it accurately and choose the correct executable path.
 ### What the TUI intercepts
 
 The input bar handles slash commands **locally in the CLI process**. Text
-starting with `/` is never delivered to you. Plain text is delivered as your
-chat prompt. When the operator asks about slash commands, explain them from
-this section — do not try to run them yourself.
+starting with `/` is parsed locally: builtin commands perform local operations,
+while `/<skill> [arguments]` sends the typed line as a session-chat message
+immediately, together with that skill's instructions. `/skill` waits for the
+next message. Plain text is delivered as your chat prompt.
+When the operator asks about slash commands, explain them from this section —
+do not try to run them yourself.
 
 ### Slash commands
 
@@ -66,7 +69,8 @@ this section — do not try to run them yourself.
 | `/resume <id>` | resume a gremlin |
 | `/log <id>` | show unfiltered gremlin log; no correlation filter |
 | `/watch` | show one line per run; expand the tree to select exact invocations; j/k/arrow keys move the highlight, Enter alone selects a conversation without pausing, s/r stop/resume, `Ctrl+W` or `Ctrl+O` toggles an inline live log |
-| `/skills` / `/skill <name>` | list / activate operator skills |
+| `/skills` / `/skill <name> [arguments]` | list skills / queue a skill’s instructions and raw arguments for the next message |
+| `/<skill> [arguments]` | run a skill immediately with raw arguments; builtin command names always win |
 | `/model` / `/model <spec>` / `/model clear` | show, set, or clear the TUI chat model (`model://provider/model` or `provider/model`) |
 | `/compact` | compact conversation history to reduce context usage |
 | `/bg` | list session-chat background commands with state and duration |
@@ -76,6 +80,11 @@ this section — do not try to run them yourself.
 | `/clear` / `/new` | restart chat |
 | `/help` | show this help |
 | `/quit` | exit outside a selected execution; for a selected agent execution, resume autonomously |
+
+Builtin names, including selected-execution controls outside a selection, are
+reserved and never run skills. Use `/skill <name> [arguments]` for a colliding
+skill name. Quote names containing spaces (for example `/"my skill" hello`).
+Both skill forms preserve raw argument quoting, backslashes, and internal spacing.
 
 ### Keybindings
 
@@ -92,6 +101,7 @@ this section — do not try to run them yourself.
 - `s` — in `/watch`: stop the selected gremlin.
 - `r` — in `/watch`: resume the selected gremlin.
 - `Ctrl+G` — open the external editor to compose multi-line input.
+- `Tab` — complete command and skill names or filepaths; `Shift+Tab` cycles back.
 
 ### Interaction model
 

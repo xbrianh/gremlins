@@ -203,6 +203,13 @@ impl PromptCacheKey {
     }
 }
 
+/// Verbatim content retained independently of compactable message history.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RetainedContent {
+    pub(crate) key: String,
+    pub(crate) text: String,
+}
+
 /// Owns agent-loop conversation state: durable [`Message`] history plus the
 /// pending user prompt. The loop narrates what happened; the conversation
 /// assembles the transcript.
@@ -217,6 +224,14 @@ pub(crate) trait Conversation: Send + Sync {
     /// Forks and spawned children receive fresh identities. Test stubs may omit it.
     fn prompt_cache_key(&self) -> &str {
         ""
+    }
+
+    /// Insert or replace content by key, independently of message history.
+    fn retain_content(&mut self, _item: RetainedContent) {}
+
+    /// Borrow retained content from oldest to newest.
+    fn retained_content(&self) -> &[RetainedContent] {
+        &[]
     }
 
     /// Note assistant prose without committing an assistant turn to history

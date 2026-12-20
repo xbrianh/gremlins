@@ -514,6 +514,7 @@ impl LoopState {
                         ToolOutcome {
                             text: msg.clone(),
                             status: ToolStatus::Rejected,
+                            retained_content: None,
                         }
                     } else {
                         let _permit = sem.acquire_owned().await;
@@ -581,6 +582,9 @@ impl LoopState {
         let mut result_msgs = Vec::new();
         for (job, outcome) in jobs.into_iter().zip(outcomes) {
             self.record_evidence(&job, &outcome);
+            if let Some(item) = outcome.retained_content {
+                self.conv.retain_content(item);
+            }
             let output = outcome.text;
             if self.event_payload_id.is_empty() {
                 self.hook_log(&format!("{prefix}result: {}", trunc(&output, 200)));
@@ -876,13 +880,19 @@ pub(crate) async fn run_agent_loop(
     // Payload identity also enables live output; routing uses the event route.
     let event_payload_id = ctx.params.gremlin_id.clone().unwrap_or_default();
     let mut tool_ctx = AgentLoopRuntime {
-        limits: ctx.prepopulated_conversation.limits().clone(),
-        cwd: cwd.clone(),
+        max_landscape_tool_tokens: ctx
+            .prepopulated_conversation
+            .limits()
+            .max_landscape_tool_tokens,
+        command_context: tools::CommandContext {
+            cwd: cwd.clone(),
+            command_streams: ctx.params.command_streams.clone(),
+            background_commands: ctx.params.background_commands.clone(),
+            extra_env,
+            base_env: ctx.params.base_env.clone(),
+            max_tool_output_bytes: ctx.prepopulated_conversation.limits().max_tool_output_bytes,
+        },
         tool_hooks: ctx.params.tool_hooks.clone(),
-        command_streams: ctx.params.command_streams.clone(),
-        background_commands: ctx.params.background_commands.clone(),
-        extra_env,
-        base_env: ctx.params.base_env.clone(),
         sandbox,
         allowed_tools: opts.tool_filter.map(|s| s.to_vec()),
         task_fn: None,
@@ -897,13 +907,14 @@ pub(crate) async fn run_agent_loop(
             },
         ),
         discovered_skills: ctx.params.discovered_skills.clone(),
+        is_chat_turn: ctx.params.is_chat_turn,
         path_context: ctx.params.path_context.clone(),
     };
     let tool_defs = tools::tool_definitions(
         opts.tool_filter,
-        ctx.params.discovered_skills.is_some(),
+        ctx.params.is_chat_turn,
         opts.tool_mode,
-        tool_ctx.background_commands.is_some(),
+        tool_ctx.command_context.background_commands.is_some(),
     );
 
     // Keep ordinary tool events on their existing backend context. Only the Task
@@ -1023,15 +1034,13 @@ pub(crate) async fn run_agent_loop_nested(
         single_turn: false,
         compaction: false,
     };
-    // Nested loops never expose LoadSkill even when the parent has skills.
-    // `tool_definitions(…, false, …)` omits skills-gated tools from the
-    // schema entirely; clearing `discovered_skills` is defense-in-depth at
-    // the dispatch/handler layers so a sub-agent cannot emit SkillLoaded
-    // attributed to the parent run.
+    // Nested loops never expose chat-only tools. Omit their definitions and
+    // disable them at dispatch so workers cannot activate skills for the parent.
     let tool_defs = tools::tool_definitions(tool_filter, false, ToolMode::Full, false);
     let mut nested_tool_ctx = tool_ctx.clone();
-    nested_tool_ctx.discovered_skills = None;
-    nested_tool_ctx.background_commands = None;
+    nested_tool_ctx.is_chat_turn = false;
+    nested_tool_ctx.discovered_skills = Arc::default();
+    nested_tool_ctx.command_context.background_commands = None;
     // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
     // live slots. Model history keeps the original IDs.
@@ -1132,6 +1141,14 @@ pub(crate) async fn run_agent_loop_core(
     wants_events: bool,
     chain: &str,
 ) -> Result<CompletedRun, ClientError> {
+    let turn_retry_backoff = prepopulated_conversation
+        .limits()
+        .turn_retry_backoff
+        .clone();
+    let timeout_retry_backoff = prepopulated_conversation
+        .limits()
+        .timeout_retry_backoff
+        .clone();
     let mut state = LoopState::new(
         system_prompt,
         prompt,
@@ -1159,8 +1176,6 @@ pub(crate) async fn run_agent_loop_core(
         loop_start,
         prefix,
     };
-    let turn_retry_backoff = &tool_ctx.limits.turn_retry_backoff;
-    let timeout_retry_backoff = &tool_ctx.limits.timeout_retry_backoff;
     while state.remaining_turns > 0 {
         if cancel.is_cancelled() {
             log::info!("agent_loop: cancelled before turn (label={})", prefix);
@@ -1187,8 +1202,8 @@ pub(crate) async fn run_agent_loop_core(
                 nested,
                 wants_events,
                 chain,
-                turn_retry_backoff,
-                timeout_retry_backoff,
+                &turn_retry_backoff,
+                &timeout_retry_backoff,
             )
             .await?;
         let out = match outcome {
@@ -1440,13 +1455,16 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     use crate::executor::state::memory_store::MemoryStore;
 
     crate::clients::tools::AgentLoopRuntime {
-        limits: crate::config::RunLimits::default(),
-        cwd: None,
+        max_landscape_tool_tokens: crate::config::RunLimits::default().max_landscape_tool_tokens,
+        command_context: tools::CommandContext {
+            cwd: None,
+            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            background_commands: None,
+            extra_env: None,
+            base_env: None,
+            max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
+        },
         tool_hooks: None,
-        command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
-        background_commands: None,
-        extra_env: None,
-        base_env: None,
         sandbox: crate::clients::tools::SandboxMode::Roots(vec![]),
         allowed_tools: None,
         task_fn: None,
@@ -1457,7 +1475,8 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
             CorrId::new().with_run("agent-loop-tool-test"),
             EventContext::default(),
         ),
-        discovered_skills: None,
+        discovered_skills: Arc::default(),
+        is_chat_turn: false,
         path_context: PathContext::default(),
     }
 }
