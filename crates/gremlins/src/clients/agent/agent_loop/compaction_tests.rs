@@ -1,7 +1,7 @@
 use super::*;
 use crate::clients::agent::scripted::{
-    bash_call, done_call, finished_turn, request_tool_results, scripted_turn, task_call, LoopFixture,
-    Scripted, Step,
+    bash_call, done_call, finished_turn, request_tool_results, scripted_turn, task_call,
+    LoopFixture, Scripted, Step,
 };
 use crate::clients::execution_input::{Delivery, ExecutionIdentity, InputRegistry};
 use crate::clients::interactive::InteractiveSessionFactory;
