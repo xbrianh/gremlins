@@ -164,36 +164,18 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
     }
 }
 
-// Gap identities route warnings only; they are not native input addresses.
 fn apply_routed_chat_event<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
     interrupt: &mut SessionChatInterrupt,
     event: gremlins::events::EventKind,
     turn: Option<String>,
-    route: Option<crate::daemon_client::ChatRoute>,
+    execution: Option<crate::daemon_client::Execution>,
     context: Option<crate::daemon_client::ChatContext>,
 ) -> io::Result<()> {
     if background::event(app, live_area, &event, context.as_ref()) {
         return Ok(());
     }
-    if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
-        if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
-            let target = Target::from_run(run_id.clone());
-            if target != app.session_chat_target() || app.session_recreating {
-                return Ok(());
-            }
-            app.background.invalidate();
-            live_area.with_target_transcript(&target, |transcript, _| {
-                transcript.push_transcript_line(format!("⚠ {message}"));
-            });
-        }
-        return Ok(());
-    }
-    let execution = match route {
-        Some(crate::daemon_client::ChatRoute::Execution(execution)) => Some(execution),
-        _ => None,
-    };
     apply_session_chat_event(app, live_area, interrupt, event, turn, execution, context)
 }
 

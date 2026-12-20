@@ -116,6 +116,26 @@ impl<R: Read + Seek> LineFollower<R> {
         Ok(follower)
     }
 
+    /// Return the next complete raw line and its starting byte offset.
+    /// Incomplete bytes, including those read before an error, stay owned here.
+    pub(super) fn next_line(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        if self.reader.buffer().is_empty() {
+            self.reader.seek(SeekFrom::Start(self.pos))?;
+        }
+        let start = self.pos - self.partial.len() as u64;
+        let before = self.partial.len();
+        let result = self.reader.read_until(b'\n', &mut self.partial);
+        // read_until can append bytes before returning an error. Account for
+        // them before propagating it so the next attempt resumes exactly once.
+        self.pos += (self.partial.len() - before) as u64;
+        result?;
+        if self.partial.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        self.partial.pop();
+        Ok(Some((start, std::mem::take(&mut self.partial))))
+    }
+
     /// Read appended bytes, returning complete lines only.
     pub fn read_new(&mut self) -> io::Result<Vec<String>> {
         self.read_bytes(u64::MAX)

@@ -23,12 +23,6 @@ impl Execution {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) enum ChatRoute {
-    Execution(Execution),
-    Discontinuity { run_id: String },
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct ChatContext {
     pub corr_id: CorrId,
     pub context: EventContext,
@@ -50,7 +44,7 @@ impl ChatContext {
 pub(crate) type ChatEvent = (
     EventKind,
     Option<String>,
-    Option<ChatRoute>,
+    Option<Execution>,
     Option<ChatContext>,
 );
 

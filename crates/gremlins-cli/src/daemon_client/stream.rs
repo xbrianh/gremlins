@@ -175,25 +175,7 @@ pub(super) async fn open_with_identity(
     ))
 }
 
-/// Start with an already successful subscription and reconnect passively.
-/// Live frames are forwarded without content deduplication.
-/// No execution/input requests are made here.
-pub(crate) fn spawn<F, Fut>(
-    run: String,
-    initial: Opened,
-    opener: F,
-) -> (WatchStream, mpsc::Receiver<Value>)
-where
-    F: FnMut() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<Opened, String>> + Send + 'static,
-{
-    let request = json!({"op":"watch", "corr":CorrId::new().with_run(&run).to_string()});
-    spawn_with_terminal(run, initial, opener, move |frame| {
-        subscription_terminal(&request, frame)
-    })
-}
-
-/// General passive stream for run, stage, log, or chat subscriptions.
+/// General passive stream for run, stage, or log subscriptions.
 /// The terminal predicate must enforce the subscription selector's identity.
 pub(crate) fn spawn_with_terminal<F, Fut, T>(
     identity: String,

@@ -12,6 +12,8 @@ struct MemoryData {
     state: Map<String, Value>,
     blobs: HashMap<String, Vec<u8>>,
     stream_writers: std::collections::HashSet<String>,
+    partial_stream_failure: Option<usize>,
+    stream_writes_blocked: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -32,6 +34,22 @@ impl Drop for MemoryStreamWriter {
 #[async_trait::async_trait]
 impl StreamWriter for MemoryStreamWriter {
     async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        {
+            let mut data = self.store.lock().unwrap();
+            if let Some(prefix) = data.partial_stream_failure.take() {
+                data.blobs
+                    .entry(self.name.clone())
+                    .or_default()
+                    .extend_from_slice(&bytes[..prefix.min(bytes.len())]);
+                data.stream_writes_blocked = true;
+                return Err(StateError::Other(
+                    "injected partial stream write failure".into(),
+                ));
+            }
+            if data.stream_writes_blocked {
+                return Err(StateError::Other("injected stream write outage".into()));
+            }
+        }
         let room = STREAM_PART_SIZE - self.pending.len();
         if bytes.len() < room {
             self.pending.extend_from_slice(bytes);
@@ -69,6 +87,14 @@ impl StreamWriter for MemoryStreamWriter {
 }
 
 impl MemoryStore {
+    pub(crate) fn fail_stream_write_after(&self, bytes: usize) {
+        self.0.lock().unwrap().partial_stream_failure = Some(bytes);
+    }
+
+    pub(crate) fn resume_stream_writes(&self) {
+        self.0.lock().unwrap().stream_writes_blocked = false;
+    }
+
     fn publish(
         &self,
         expected: &Map<String, Value>,

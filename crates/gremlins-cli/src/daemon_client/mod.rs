@@ -15,7 +15,7 @@ pub(crate) mod stream;
 mod transport;
 mod types;
 mod watch;
-pub(crate) use types::{ChatContext, ChatEvent, ChatRoute, Execution};
+pub(crate) use types::{ChatContext, ChatEvent, Execution};
 #[cfg(test)]
 mod chat_integration_tests;
 #[cfg(test)]
@@ -273,7 +273,7 @@ impl Drop for Subscription {
 /// Owns policy and lifecycle; every daemon operation crosses the same transport seam.
 pub(crate) struct DaemonSession {
     transport: Arc<dyn SessionTransport>,
-    chat: chat::ChatWatch,
+    chat: chat::ChatReader,
     events: Option<mpsc::Receiver<SessionEvent>>,
     sender: mpsc::Sender<SessionEvent>,
     epoch: AtomicU64,
@@ -314,7 +314,7 @@ impl DaemonSession {
         events: mpsc::Receiver<SessionEvent>,
     ) -> Self {
         Self {
-            chat: chat::ChatWatch::new(transport.clone(), run, sender.clone()),
+            chat: chat::ChatReader::new(transport.clone(), run, sender.clone()),
             transport,
             events: Some(events),
             sender,

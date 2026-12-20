@@ -92,6 +92,47 @@ async fn open(store: &Arc<dyn StateStore>) -> Result<(Box<dyn StreamWriter>, boo
     Ok((writer, !tail.bytes.is_empty() && tail.bytes != b"\n"))
 }
 
+struct DisplayBatch {
+    bytes: Vec<u8>,
+    start: Option<u64>,
+}
+
+async fn visible_len(store: &Arc<dyn StateStore>) -> Result<u64, StateError> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || store.read_stream(RUN_LOG_BLOB, 0..0).map(|c| c.len))
+        .await
+        .map_err(|e| StateError::Other(e.to_string()))?
+}
+
+async fn write_display(
+    store: &Arc<dyn StateStore>,
+    writer: &mut Option<Box<dyn StreamWriter>>,
+    batch: &mut DisplayBatch,
+) -> Result<(), StateError> {
+    let offset = if let Some(start) = batch.start {
+        // A failed write may have published any prefix, even before returning an error.
+        // Reopen without sealing: these bytes belong to the batch we still own.
+        *writer = Some(store.append_stream(RUN_LOG_BLOB).await?);
+        visible_len(store).await?.saturating_sub(start) as usize
+    } else {
+        if writer.is_none() {
+            let (opened, torn) = open(store).await?;
+            *writer = Some(opened);
+            if torn {
+                writer.as_mut().unwrap().write(b"!\n").await?;
+                writer.as_mut().unwrap().flush().await?;
+            }
+        }
+        batch.start = Some(visible_len(store).await?);
+        0
+    };
+    let writer = writer.as_mut().unwrap();
+    writer
+        .write(&batch.bytes[offset.min(batch.bytes.len())..])
+        .await?;
+    writer.flush().await
+}
+
 async fn serve(
     store: Arc<dyn StateStore>,
     run_id: String,
@@ -105,6 +146,8 @@ async fn serve(
     };
     let mut logged_failure = false;
     let mut closing = false;
+    let mut kept: Option<DisplayBatch> = None;
+    let mut retry_at = tokio::time::Instant::now();
     loop {
         let mut queued = Vec::new();
         let mut display = Vec::new();
@@ -114,7 +157,8 @@ async fn serve(
                 Some(command) => queued.push(command),
                 None => closing = true,
             },
-            event = async { events.as_mut().unwrap().recv().await }, if events.is_some() => {
+            _ = tokio::time::sleep_until(retry_at), if kept.is_some() => {},
+            event = async { events.as_mut().unwrap().recv().await }, if events.is_some() && kept.is_none() => {
                 match event {
                     Recv::Event(event) => display.push(event),
                     Recv::Closed => events = None,
@@ -131,24 +175,38 @@ async fn serve(
         if closing {
             drop(subscriber.take());
         }
-        if let Some(receiver) = events.as_mut() {
-            let pending = match receiver {
-                ReceiverHalf::Lossless(rx) => rx.len(),
-                ReceiverHalf::Backpressured(rx) => rx.len(),
-                ReceiverHalf::LagTolerant(rx) => rx.len(),
-            };
-            let mut remaining = pending;
-            while closing || remaining > 0 {
-                match receiver.try_recv() {
-                    Ok(event) => {
-                        display.push(event);
-                        remaining = remaining.saturating_sub(1);
+        let mut attempted_kept_on_close = closing && kept.is_some();
+        let mut result = Ok(());
+        if let Some(batch) = kept.as_mut() {
+            result = write_display(&store, &mut writer, batch)
+                .await
+                .map_err(Arc::new);
+            if result.is_ok() {
+                kept = None;
+            }
+        }
+        // While a batch is retained, later display events stay in the lossless subscription.
+        if kept.is_none() {
+            if let Some(receiver) = events.as_mut() {
+                let pending = match receiver {
+                    ReceiverHalf::Lossless(rx) => rx.len(),
+                    ReceiverHalf::Backpressured(rx) => rx.len(),
+                    ReceiverHalf::LagTolerant(rx) => rx.len(),
+                };
+                let mut remaining = pending;
+                while closing || remaining > 0 {
+                    match receiver.try_recv() {
+                        Ok(event) => {
+                            display.push(event);
+                            remaining = remaining.saturating_sub(1);
+                        }
+                        Err(gremlins_magic_bus::TryRecvError::Lagged(_)) => continue,
+                        Err(_) => break,
                     }
-                    Err(gremlins_magic_bus::TryRecvError::Lagged(_)) => continue,
-                    Err(_) => break,
                 }
             }
         }
+        // Durable appends never become part of a retained display batch.
         let mut bytes = Vec::new();
         let mut replies = Vec::new();
         for command in queued {
@@ -157,25 +215,14 @@ async fn serve(
                 replies.push(reply);
             }
         }
-        let result = async {
-            for event in display {
-                if event.kind().is_usage()
-                    || matches!(event.kind(), EventKind::ToolOutputChunk { text, .. } if text.is_empty())
-                {
-                    continue;
-                }
-                if let Some(record) = crate::log_record::LogRecord::for_run(&event, &run_id) {
-                    bytes.extend(record.encode_line()?.as_bytes());
-                }
-            }
-            if !bytes.is_empty() {
-                write_batch(&store, &mut writer, &bytes, !replies.is_empty()).await?;
-                logged_failure = false;
-            }
-            Ok::<_, StateError>(())
+        if result.is_ok() && !bytes.is_empty() {
+            result = write_durable(&store, &mut writer, &bytes)
+                .await
+                .map_err(Arc::new);
         }
-        .await
-        .map_err(Arc::new);
+        for reply in replies {
+            let _ = reply.send(result.clone());
+        }
         if let Err(error) = &result {
             drop(writer.take());
             if !logged_failure {
@@ -183,10 +230,52 @@ async fn serve(
                 logged_failure = true;
             }
         }
-        for reply in replies {
-            let _ = reply.send(result.clone());
+        let mut bytes = Vec::new();
+        for event in display {
+            if event.kind().is_usage()
+                || matches!(event.kind(), EventKind::ToolOutputChunk { text, .. } if text.is_empty())
+            {
+                continue;
+            }
+            if let Some(record) = crate::log_record::LogRecord::for_run(&event, &run_id) {
+                match record.encode_line() {
+                    Ok(line) => bytes.extend(line.as_bytes()),
+                    Err(error) => log::warn!("run log {run_id}: {error}"),
+                }
+            }
         }
+        if !bytes.is_empty() {
+            let batch = kept.insert(DisplayBatch { bytes, start: None });
+            attempted_kept_on_close = false;
+            result = write_display(&store, &mut writer, batch)
+                .await
+                .map_err(Arc::new);
+            if result.is_ok() {
+                kept = None;
+            }
+        }
+        if let Err(error) = &result {
+            drop(writer.take());
+            if !logged_failure {
+                log::warn!("run log {run_id}: {error}");
+            }
+            logged_failure = true;
+        } else {
+            logged_failure = false;
+        }
+        retry_at = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
         if closing && commands.is_empty() {
+            if let Some(mut batch) = kept {
+                let final_result = if attempted_kept_on_close {
+                    result.map_err(StateError::Shared)
+                } else {
+                    write_display(&store, &mut writer, &mut batch).await
+                };
+                if let Err(error) = final_result {
+                    log::warn!("run log {run_id}: closing with unwritten display records: {error}");
+                    drop(writer.take());
+                }
+            }
             break;
         }
     }
@@ -196,11 +285,10 @@ async fn serve(
     Ok(())
 }
 
-async fn write_batch(
+async fn write_durable(
     store: &Arc<dyn StateStore>,
     writer: &mut Option<Box<dyn StreamWriter>>,
     bytes: &[u8],
-    durable: bool,
 ) -> Result<(), StateError> {
     let mut seal = false;
     if writer.is_none() {
@@ -214,11 +302,7 @@ async fn write_batch(
         writer.write(b"!\n").await?;
     }
     writer.write(bytes).await?;
-    if durable {
-        writer.sync().await
-    } else {
-        writer.flush().await
-    }
+    writer.sync().await
 }
 
 #[cfg(test)]
@@ -244,6 +328,81 @@ mod tests {
                 .unwrap(),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn partial_display_write_retries_without_losing_or_repeating_records() {
+        use crate::executor::state::memory_store::MemoryStore;
+
+        let store = Arc::new(MemoryStore::default());
+        let bus = Bus::new();
+        let subscription = bus
+            .subscribe(SubscriberRegistration::lossless(
+                CorrId::new().with_run("batch"),
+            ))
+            .unwrap();
+        let log = RunLog::start(store.clone(), "batch".into(), Some(subscription));
+        store.fail_stream_write_after(23);
+        let kinds = vec![
+            EventKind::info("first"),
+            EventKind::info("second"),
+            EventKind::Done {
+                text: "finished".into(),
+                summary: "done".into(),
+            },
+        ];
+        for kind in &kinds {
+            bus.emit(DispatchEvent::new(
+                CorrId::new().with_run("batch"),
+                kind.clone(),
+            ));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if store
+                    .read_stream(RUN_LOG_BLOB, 0..u64::MAX)
+                    .is_ok_and(|chunk| chunk.bytes.len() == 23)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(log
+            .durable_append(b"outage-append\n".to_vec())
+            .await
+            .is_err());
+        store.resume_stream_writes();
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let bytes = store.read_stream(RUN_LOG_BLOB, 0..u64::MAX).unwrap().bytes;
+                if bytes.iter().filter(|byte| **byte == b'\n').count() == kinds.len() {
+                    break bytes;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        log.close().await.unwrap();
+        let records: Vec<LogRecord> = bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), kinds.len());
+        for (record, expected) in records.iter().zip(kinds) {
+            assert_eq!(
+                serde_json::to_value(&record.event).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+        assert_eq!(
+            store.read_stream(RUN_LOG_BLOB, 0..u64::MAX).unwrap().bytes,
+            bytes
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

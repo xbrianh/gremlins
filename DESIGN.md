@@ -447,9 +447,9 @@ not output for the invocation that launched the command. They describe start
 metadata or final state/duration; they do not wake the model. The TUI exposes
 `/bg` (list), `/bg <id>` (output), and `/bg stop <id>` (stop), always for session
 chat, regardless of selection. Its running-command count comes only from an
-authoritative list, not event arithmetic. Startup, lifecycle events, display
-gaps/reconnect, and clear/replacement trigger list refreshes. Clear resets the
-count; retired-run events and replies are ignored. Superseded list replies
+authoritative list, not event arithmetic. Startup, lifecycle events, and
+clear/replacement trigger list refreshes. Clear resets the count; retired-run
+events and replies are ignored. Superseded list replies
 cannot update the count, but explicit `/bg` replies for the current run still
 print. Notices and command results belong to the session-chat transcript
 without changing turn ownership.
@@ -1569,21 +1569,37 @@ removed from the run map — rather than remaining inspectable.
 
 The TUI (§8) is one front-end for the chat backend. It creates a session,
 sends `{"op": "chat", "session_id": "sess-…", "text": "..."}` on that
-session socket when idle. It independently watches the announced session chat run's
-bus output and renders reasoning chunks, tool results, response text, and turn
-completion as transcript widgets. Active corrections lazily bind exact input
-instead of sending another untargeted prompt. The daemon remains the authority
-for conversation context; the TUI retains display state, not model history.
+session socket when idle. HOME, whether selected or parked, shows eligible
+records from its own run's log in order from the start of the run: reasoning
+chunks, tool results, response text, and turn completion become transcript
+widgets. The daemon client installs one reader before sending a prompt or
+background wake and reuses it across turns. If an authoritative acknowledgment
+changes the run identity, it stops the old reader before publishing the new
+identity, then reads the new run from byte zero. Clear, retirement, and close
+stop delivery promptly. Active corrections lazily bind exact input instead of
+sending another untargeted prompt. The daemon remains the authority for
+conversation context; the TUI retains display state, not model history.
 
 ### 9.7 Stream delivery contract
 
-Chat stream events are delivered losslessly under backpressure. The daemon
-uses a bounded mpsc channel for live stream events, but the bound limits
-memory rather than completeness: when the channel is full, the producer
-(agent loop / tool-output forwarder) awaits capacity instead of dropping.
-Live text deltas, reasoning deltas, and tool-output chunks therefore reach
-lossless internal subscribers without gaps, while a slow backpressured
-subscriber can slow the agent loop. Cancellation is raced against awaited
-producer sends so it can still unwind promptly. This internal delivery policy
-does not make the front-end's passive watch lossless: watch is independently
-lag-tolerant and reports gaps (§9.6).
+HOME delivery is log-backed and lossless under display backpressure. The run's
+sole log writer receives lossless bus events and retains failed display batches
+for retry, including partially written batches. The daemon client's HOME reader
+reads complete records in bounded batches on blocking threads and awaits room
+on the one session event channel before reading more. A stalled display does
+not slow the agent or drop transcript records. Identical consecutive records
+remain distinct; child-run records are excluded. Incomplete lines wait for more
+bytes; undecodable lines are logged and skipped without transcript notices.
+The reader polls every 50 ms, both during turns and while idle, retrying missing
+runs/logs and transient read failures without losing its position. No live
+fallback is used: if log writes never recover, HOME cannot show the turn's end,
+and reset remains the way out.
+
+Internal live stream producers await bounded-channel capacity rather than
+dropping events; slow lossless internal subscribers can therefore slow the
+agent loop. Cancellation races awaited producer sends so they unwind promptly.
+Watch is separate from HOME: its passive live subscriptions are lag-tolerant,
+may skip events, and report delivery gaps. The Watch tree and inline log pane,
+other selected conversations, CLI watch, and replay retain their own delivery
+contracts. HOME has no persisted cursor or transcript restoration across TUI
+launches.

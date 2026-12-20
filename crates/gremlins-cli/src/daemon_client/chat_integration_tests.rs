@@ -1,11 +1,13 @@
 //! Chat policy exercised through the real session and an in-memory transport.
+use super::replay_tests::scenario;
 use super::{
-    test_transport::{bounded, FakeTransport, Opening, Operation, Request},
+    test_transport::{bounded, FakeTransport, Operation, Request},
     transport::ReplyEnvelope,
     DaemonSession, Execution, SessionEvent, SessionRequest,
 };
 use gremlins::events::EventKind;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::{
     future::Future,
     sync::{
@@ -15,61 +17,21 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-struct Reader {
-    sender: mpsc::Sender<Value>,
-    task: tokio::task::AbortHandle,
-}
-impl std::ops::Deref for Reader {
-    type Target = mpsc::Sender<Value>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.sender
-    }
-}
-impl Reader {
-    async fn completed(&self) {
-        bounded(async {
-            while !self.task.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-    }
-}
-impl Opening {
-    fn accept(self, run: &str) -> Reader {
-        assert_eq!(self.session, "owner");
-        assert_eq!(
-            self.request,
-            json!({"op":"watch", "corr":gremlins::events::CorrId::new().with_run(run).to_string()})
-        );
-        let (tx, rx) = mpsc::channel(16);
-        let task = tokio::spawn(std::future::pending());
-        let reader = Reader {
-            sender: tx,
-            task: task.abort_handle(),
-        };
-        self.reply.send(Ok((rx, task))).unwrap();
-        reader
-    }
-}
 struct Fixture {
     transport: Arc<FakeTransport>,
     session: Arc<DaemonSession>,
     requests: mpsc::UnboundedReceiver<Request>,
-    opens: mpsc::UnboundedReceiver<Opening>,
     operations: mpsc::UnboundedReceiver<Operation>,
     events: mpsc::Receiver<SessionEvent>,
 }
 impl Fixture {
     fn new() -> Self {
         let (requests_tx, requests) = mpsc::unbounded_channel();
-        let (opens_tx, opens) = mpsc::unbounded_channel();
         let (operations_tx, operations) = mpsc::unbounded_channel();
         let transport = Arc::new(FakeTransport {
             session_id: "owner",
             requests: requests_tx,
-            opens: opens_tx,
+            opens: mpsc::unbounded_channel().0,
             operations: operations_tx,
             closed: AtomicBool::new(false),
             before_write: Mutex::new(None),
@@ -81,7 +43,6 @@ impl Fixture {
             transport,
             session: Arc::new(session),
             requests,
-            opens,
             operations,
             events,
         }
@@ -110,29 +71,26 @@ impl Fixture {
     fn no_events(&mut self) {
         assert!(self.events.try_recv().is_err());
     }
-    async fn chunk(&mut self, reader: &mpsc::Sender<Value>, run: &str, turn: &str) {
-        reader
-            .send(
-                json!({"ts":1, "seq":1, "corr_id":format!("r:{run}:x:execution:q:{turn}:y:agent"),
-                "event":{"type":"stream_chunk", "text":"early"}}),
-            )
-            .await
-            .unwrap();
+    async fn chunk(&mut self, run: &str, turn: &str) {
+        append(
+            run,
+            &[record(
+                run,
+                turn,
+                json!({"type":"stream_chunk", "text":"early"}),
+            )],
+        );
         let SessionEvent::Chat((event, actual_turn, execution, context)) = self.event().await
         else {
-            unreachable!()
+            panic!("expected chat output")
         };
         assert!(matches!(event, EventKind::StreamChunk { text } if text == "early"));
         assert_eq!(actual_turn.as_deref(), Some(turn));
-        let context = context.unwrap();
         assert_eq!(
-            context.corr_id.to_string(),
+            context.unwrap().corr_id.to_string(),
             format!("r:{run}:x:execution:q:{turn}:y:agent")
         );
-        assert_eq!(context.context, gremlins::events::EventContext::default());
-        let Some(super::ChatRoute::Execution(execution)) = execution else {
-            panic!("expected execution route")
-        };
+        let execution = execution.unwrap();
         assert_eq!(execution.run_id, run);
         assert_eq!(execution.stage_run_id, "execution");
         assert_eq!(execution.nonce, 0);
@@ -156,6 +114,31 @@ impl Fixture {
         bounded(clear).await.unwrap().unwrap();
     }
 }
+fn record(run: &str, turn: &str, event: Value) -> Value {
+    json!({"ts":1,"seq":1,"corr_id":format!("r:{run}:x:execution:q:{turn}:y:agent"),"event":event})
+}
+fn append_bytes(run: &str, bytes: &[u8]) {
+    let dir = gremlins::config::state_root().join(format!("{run}-0001"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("state.json"), json!({"id":run}).to_string()).unwrap();
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("log"))
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+fn append(run: &str, records: &[Value]) {
+    append_bytes(
+        run,
+        records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>()
+            .as_bytes(),
+    );
+}
 fn ack(reply: oneshot::Sender<Result<ReplyEnvelope, String>>, run: &str) {
     reply.send(Ok(ReplyEnvelope {
         value: json!({"type":"ok", "enqueued":true, "session_id":"owner", "chat_run_id":run, "__client_reply_order":99}),
@@ -170,7 +153,6 @@ async fn empty_wake_skips_enqueue_confirmation_only_for_wake_requests() {
         f.session
             .submit_chat_request(async { json!({"wake":true, "turn":"wake-one"}) }),
     );
-    let _reader = bounded(f.opens.recv()).await.unwrap().accept("reserved");
     let (request, reply) = bounded(f.requests.recv()).await.unwrap();
     assert_eq!(request["wake"], true);
     let empty = || ReplyEnvelope {
@@ -193,159 +175,219 @@ async fn empty_wake_skips_enqueue_confirmation_only_for_wake_requests() {
     f.session.close().await;
 }
 
-#[tokio::test]
-async fn prompts_reuse_watch_and_deliver_output_before_ack() {
-    let mut f = Fixture::new();
-    let first = tokio::spawn(f.submit("one"));
-    let reader = bounded(f.opens.recv()).await.unwrap().accept("reserved");
-    let reply = f.request("one").await;
-    f.chunk(&reader, "reserved", "one").await;
-    for kind in ["lagged", "reconnected"] {
-        reader
-            .send(json!({"type":kind, "message":"live events were not shown", "run_id":"other", "turn":"stale"}))
-            .await
-            .unwrap();
-        assert!(matches!(f.event().await,
-            SessionEvent::Chat((EventKind::SystemWarning { .. }, None,
-                Some(super::ChatRoute::Discontinuity { run_id }), None)) if run_id == "reserved"));
-    }
-    reader
-        .send(json!({"ts":1, "seq":1, "corr_id":"r:other", "event":{"type":"stream_chunk", "text":"foreign"}}))
-        .await
-        .unwrap();
-    reader
-        .send(json!({"ts":1, "seq":1, "corr_id":"r:reserved:q:one",
-                "event":{"type":"stream_chunk", "text":"fallback"}}))
-        .await
-        .unwrap();
-    assert!(matches!(f.event().await,
-        SessionEvent::Chat((EventKind::StreamChunk { text }, Some(turn), _, Some(_)))
-        if text == "fallback" && turn == "one"));
-    assert!(!first.is_finished());
-    ack(reply, "reserved");
-    let response = bounded(first).await.unwrap().unwrap();
-    assert!(response.get("__client_reply_order").is_none());
-    let identity = f.raw().await;
-    assert_eq!(identity["epoch"], 0);
-    assert_eq!(identity["id"], "reserved");
-    let second = tokio::spawn(
-        f.session
-            .submit_chat_request(async { json!({"message":"hello"}) }),
-    );
-    let (request, reply) = bounded(f.requests.recv()).await.unwrap();
-    assert_eq!(request["op"], "chat");
-    assert_eq!(request["session_id"], "owner");
-    let turn = request["turn"].as_str().unwrap();
-    assert!(!turn.is_empty());
-    f.chunk(&reader, "reserved", turn).await;
-    ack(reply, "reserved");
-    bounded(second).await.unwrap().unwrap();
-    assert!(f.opens.try_recv().is_err());
-    f.session.close().await;
-    assert!(reader.is_closed());
-    reader.completed().await;
-    assert!(f.transport.closed.load(Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn turnless_background_events_follow_current_run_across_retirement() {
-    let mut f = Fixture::new();
-    let prompt = tokio::spawn(f.submit("one"));
-    let old = bounded(f.opens.recv()).await.unwrap().accept("reserved");
-    let reply = f.request("one").await;
-    let started = json!({"type":"background_started", "id":"bg-1",
-        "command":"sleep 30", "pgid":123});
-    let exited = json!({"type":"background_exited", "id":"bg-1",
-        "command":"sleep 30", "state":"stopped", "duration_secs":2.5});
-    // Both kinds are delivered before a prompt acknowledgment, with no turn.
-    for payload in [&started, &exited] {
-        old.send(json!({"ts":1, "seq":1, "corr_id":"r:reserved", "event":payload}))
-            .await
-            .unwrap();
-        let SessionEvent::Chat((event, turn, route, context)) = f.event().await else {
-            panic!("expected background chat event")
-        };
-        assert_eq!(serde_json::to_value(event).unwrap(), *payload);
-        assert!(turn.is_none());
-        assert!(route.is_none());
-        assert_eq!(context.unwrap().corr_id.to_string(), "r:reserved");
-    }
-    ack(reply, "confirmed");
-    assert_eq!(f.raw().await["id"], "confirmed");
-    let fresh = bounded(f.opens.recv()).await.unwrap().accept("confirmed");
-    bounded(prompt).await.unwrap().unwrap();
-    for payload in [&started, &exited] {
-        // A stale record on the new reader must also be discarded. The following
-        // current record is an ordered barrier, so no timing-based assertion.
-        fresh
-            .send(json!({"ts":1, "seq":3, "corr_id":"r:reserved", "event":payload}))
-            .await
-            .unwrap();
-        fresh
-            .send(json!({"ts":1, "seq":4, "corr_id":"r:confirmed", "event":payload}))
-            .await
-            .unwrap();
-        let SessionEvent::Chat((event, turn, route, context)) = f.event().await else {
-            panic!("expected current background chat event")
-        };
-        assert_eq!(serde_json::to_value(event).unwrap(), *payload);
-        assert!(turn.is_none());
-        assert!(route.is_none());
-        assert_eq!(context.unwrap().corr_id.to_string(), "r:confirmed");
-    }
-    f.no_events();
-    f.session.close().await;
-    fresh.completed().await;
-}
-
-#[tokio::test]
-async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity() {
-    let mut f = Fixture::new();
-    let prompt = tokio::spawn(f.submit("one"));
-    let old = bounded(f.opens.recv()).await.unwrap().accept("reserved");
-    let reply = f.request("one").await;
-    for _ in 0..f.events.max_capacity() {
-        f.session
-            .sender
-            .try_send(SessionEvent::Raw(json!({"type":"filler"})))
-            .unwrap();
-    }
-    old.send(json!({"ts":1, "seq":1, "corr_id":"r:reserved", "event":{"type":"stream_chunk", "text":"obsolete"}}))
-        .await
-        .unwrap();
-    ack(reply, "confirmed");
-    // Even a full event queue must not keep the retired reader alive.
-    bounded(old.closed()).await;
-    old.completed().await;
-    loop {
-        let event = bounded(f.events.recv()).await.unwrap();
-        if matches!(event, SessionEvent::Raw(ref frame) if frame["type"] == "session_chat_run_identity")
-        {
-            break;
+scenario!(
+    stalled_home_delivers_every_record_and_reuses_its_reader,
+    async {
+        let mut f = Fixture::new();
+        let first = tokio::spawn(f.submit("one"));
+        let reply = f.request("one").await;
+        f.chunk("reserved", "one").await;
+        let capacity = f.events.max_capacity();
+        for _ in 0..capacity {
+            f.session
+                .sender
+                .try_send(SessionEvent::Raw(json!({"type":"filler"})))
+                .unwrap();
         }
+        let mut expected = Vec::new();
+        let mut records = Vec::new();
+        for number in 0..1100 {
+            let event = json!({"type":"stream_chunk", "text":number.to_string()});
+            expected.push(event.clone());
+            records.push(record("reserved", "one", event));
+        }
+        for _ in 0..2 {
+            let event = json!({"type":"stream_chunk", "text":"identical"});
+            expected.push(event.clone());
+            records.push(record("reserved", "one", event));
+        }
+        let tool = json!({"type":"tool_result", "id":"call-1", "name":"bash", "call":"echo finished", "output":"finished", "status":"succeeded"});
+        // Use the event's public representation to keep this fixture realistic.
+        let tool: EventKind = serde_json::from_value(tool).unwrap();
+        let tool = serde_json::to_value(tool).unwrap();
+        expected.push(tool.clone());
+        records.push(record("reserved", "one", tool));
+        records.push(record(
+            "reserved.child",
+            "one",
+            json!({"type":"stream_chunk", "text":"not HOME"}),
+        ));
+        append("reserved", &records);
+        append_bytes("reserved", b"!\n");
+        let done = json!({"type":"done", "text":"finished é", "summary":"complete"});
+        let done: EventKind = serde_json::from_value(done).unwrap();
+        let done = serde_json::to_value(done).unwrap();
+        expected.push(done.clone());
+        let final_line = format!("{}\n", record("reserved", "one", done));
+        let split = final_line.find('é').unwrap() + 1;
+        append_bytes("reserved", &final_line.as_bytes()[..split]);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        append_bytes("reserved", &final_line.as_bytes()[split..]);
+        assert_eq!(f.events.len(), capacity);
+        assert!(!first.is_finished());
+        for _ in 0..capacity {
+            assert_eq!(f.raw().await["type"], "filler");
+        }
+        for expected in expected {
+            let SessionEvent::Chat((event, turn, _, _)) = f.event().await else {
+                panic!("expected transcript record")
+            };
+            assert_eq!(serde_json::to_value(event).unwrap(), expected);
+            assert_eq!(turn.as_deref(), Some("one"));
+        }
+        ack(reply, "reserved");
+        assert!(bounded(first)
+            .await
+            .unwrap()
+            .unwrap()
+            .get("__client_reply_order")
+            .is_none());
+        assert_eq!(f.raw().await["id"], "reserved");
+        let second = tokio::spawn(
+            f.session
+                .submit_chat_request(async { json!({"message":"hello"}) }),
+        );
+        let (request, reply) = bounded(f.requests.recv()).await.unwrap();
+        let turn = request["turn"].as_str().unwrap();
+        assert!(!turn.is_empty());
+        f.chunk("reserved", turn).await;
+        ack(reply, "reserved");
+        bounded(second).await.unwrap().unwrap();
+        f.session.close().await;
+        assert!(f.transport.closed.load(Ordering::SeqCst));
     }
-    let fresh = bounded(f.opens.recv()).await.unwrap().accept("confirmed");
-    bounded(prompt).await.unwrap().unwrap();
-    f.chunk(&fresh, "confirmed", "one").await;
-    f.no_events();
-    f.session.close().await;
-    fresh.completed().await;
-}
+);
+
+scenario!(
+    turnless_background_events_follow_current_run_across_retirement,
+    async {
+        let mut f = Fixture::new();
+        let prompt = tokio::spawn(f.submit("one"));
+        let reply = f.request("one").await;
+        let started =
+            json!({"type":"background_started", "id":"bg-1", "command":"sleep 30", "pgid":123});
+        let exited = json!({"type":"background_exited", "id":"bg-1", "command":"sleep 30", "state":"stopped", "duration_secs":2.5});
+        for payload in [&started, &exited] {
+            append(
+                "reserved",
+                &[json!({"ts":1,"seq":1,"corr_id":"r:reserved","event":payload})],
+            );
+            let SessionEvent::Chat((event, turn, execution, context)) = f.event().await else {
+                panic!("expected background event")
+            };
+            assert_eq!(serde_json::to_value(event).unwrap(), *payload);
+            assert!(turn.is_none());
+            assert!(execution.is_none());
+            assert_eq!(context.unwrap().corr_id.to_string(), "r:reserved");
+        }
+        ack(reply, "confirmed");
+        assert_eq!(f.raw().await["id"], "confirmed");
+        bounded(prompt).await.unwrap().unwrap();
+        for payload in [&started, &exited] {
+            append(
+                "confirmed",
+                &[json!({"ts":1,"seq":4,"corr_id":"r:confirmed","event":payload})],
+            );
+            let SessionEvent::Chat((event, turn, execution, context)) = f.event().await else {
+                panic!("expected current background event")
+            };
+            assert_eq!(serde_json::to_value(event).unwrap(), *payload);
+            assert!(turn.is_none());
+            assert!(execution.is_none());
+            assert_eq!(context.unwrap().corr_id.to_string(), "r:confirmed");
+        }
+        f.no_events();
+        f.session.close().await;
+    }
+);
+
+scenario!(
+    changed_identity_cancels_old_output_before_waiting_for_queue_capacity,
+    async {
+        let mut f = Fixture::new();
+        let prompt = tokio::spawn(f.submit("one"));
+        let reply = f.request("one").await;
+        for _ in 0..f.events.max_capacity() {
+            f.session
+                .sender
+                .try_send(SessionEvent::Raw(json!({"type":"filler"})))
+                .unwrap();
+        }
+        append(
+            "reserved",
+            &[record(
+                "reserved",
+                "one",
+                json!({"type":"stream_chunk","text":"obsolete"}),
+            )],
+        );
+        append(
+            "confirmed",
+            &[record(
+                "confirmed",
+                "one",
+                json!({"type":"stream_chunk","text":"already here"}),
+            )],
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        ack(reply, "confirmed");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        loop {
+            let event = f.event().await;
+            assert!(
+                matches!(event, SessionEvent::Raw(_)),
+                "old output escaped cancellation"
+            );
+            if matches!(event, SessionEvent::Raw(ref frame) if frame["type"] == "session_chat_run_identity")
+            {
+                break;
+            }
+        }
+        bounded(prompt).await.unwrap().unwrap();
+        let SessionEvent::Chat((EventKind::StreamChunk { text }, _, _, _)) = f.event().await else {
+            panic!("expected replacement output")
+        };
+        assert_eq!(text, "already here");
+        let second = tokio::spawn(f.submit("two"));
+        let reply = f.request("two").await;
+        f.chunk("confirmed", "two").await;
+        ack(reply, "confirmed");
+        bounded(second).await.unwrap().unwrap();
+        assert_eq!(f.raw().await["id"], "confirmed");
+        for _ in 0..f.events.max_capacity() {
+            f.session
+                .sender
+                .try_send(SessionEvent::Raw(json!({"type":"filler"})))
+                .unwrap();
+        }
+        append(
+            "confirmed",
+            &[record(
+                "confirmed",
+                "two",
+                json!({"type":"stream_chunk","text":"discard on clear"}),
+            )],
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        bounded(f.clear()).await;
+        f.session.close().await;
+    }
+);
 
 #[tokio::test]
 async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_retry() {
     let mut f = Fixture::new();
     let held = f.submit("held");
     let prompt = tokio::spawn(f.submit("pending"));
-    let opening = bounded(f.opens.recv()).await.unwrap();
+    let pending_reply = f.request("pending").await;
     let session = f.session.clone();
     let clearing = tokio::spawn(async move { session.clear().await });
+    pending_reply.send(Err("retired".into())).unwrap();
     let Operation::Request { request, reply, .. } = bounded(f.operations.recv()).await.unwrap()
     else {
         panic!("expected replacement")
     };
     assert_eq!(request["op"], "replace_chat");
-    assert!(opening.reply.is_closed());
     reply.send(Err("replacement failed".into())).unwrap();
     assert_eq!(
         bounded(clearing).await.unwrap().unwrap_err(),
@@ -359,16 +401,13 @@ async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_r
     assert_eq!(f.session.chat_run_id().await, "next");
     assert!(bounded(held).await.is_err());
     assert!(f.requests.try_recv().is_err());
-    assert!(f.opens.try_recv().is_err());
     f.no_events();
     let fresh = tokio::spawn(f.submit("fresh"));
-    let reader = bounded(f.opens.recv()).await.unwrap().accept("next");
     ack(f.request("fresh").await, "next");
     bounded(fresh).await.unwrap().unwrap();
     // The failed replacement and successful retry each retire an epoch.
     assert_eq!(f.raw().await["epoch"], 2);
     f.session.close().await;
-    assert!(reader.is_closed());
 }
 
 #[tokio::test]
@@ -556,7 +595,6 @@ async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
     let (release, held) = oneshot::channel();
     *f.transport.before_write.lock().unwrap() = Some(held);
     let prompt = tokio::spawn(f.submit("held-write"));
-    let reader = bounded(f.opens.recv()).await.unwrap().accept("reserved");
     bounded(f.transport.write_entered.notified()).await;
     let session = f.session.clone();
     let clearing = tokio::spawn(async move { session.clear().await });
@@ -588,10 +626,8 @@ async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
         .send(Ok(json!({"type":"ok", "chat_run_id":"next"})))
         .unwrap();
     bounded(clearing).await.unwrap().unwrap();
-    assert!(reader.is_closed());
     assert_eq!(f.session.chat_run_id().await, "next");
     f.no_events();
-    assert!(f.opens.try_recv().is_err());
     assert!(
         f.requests.try_recv().is_err(),
         "stale prompt reached replacement chat"
