@@ -5,10 +5,7 @@ use super::{
 };
 use gremlins::events::CorrId;
 use serde_json::{json, Value};
-use std::{
-    collections::VecDeque, fs, future::Future, io::Write, path::PathBuf, process::Command,
-    time::Duration,
-};
+use std::{collections::VecDeque, fs, future::Future, io::Write, path::PathBuf, time::Duration};
 use tokio::sync::mpsc;
 const RUN: &str = "gr-replay-test";
 type Wire = mpsc::Sender<Value>;
@@ -20,14 +17,17 @@ macro_rules! scenario {
         fn $name() {
             if let Some(completed) = std::env::var_os("GREMLINS_REPLAY_CHILD") {
                 tokio::runtime::Runtime::new().unwrap().block_on($body);
-                fs::write(completed, b"completed").unwrap();
+                std::fs::write(completed, b"completed").unwrap();
             } else {
                 let root = tempfile::tempdir().unwrap();
                 let completed = root.path().join("completed");
-                let output = Command::new(std::env::current_exe().unwrap())
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
-                        concat!("daemon_client::replay_tests::", stringify!($name)),
+                        concat!(module_path!(), "::", stringify!($name))
+                            .split_once("::")
+                            .unwrap()
+                            .1,
                         "--nocapture",
                     ])
                     .env("GREMLINS_REPLAY_CHILD", &completed)
@@ -40,6 +40,7 @@ macro_rules! scenario {
         }
     };
 }
+pub(crate) use scenario;
 fn dir() -> PathBuf {
     gremlins::config::state_root().join(format!("{RUN}-0001"))
 }

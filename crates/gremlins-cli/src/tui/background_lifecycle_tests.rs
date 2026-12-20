@@ -4,7 +4,7 @@ use super::{
     screen::LiveArea,
     screen_app, Attachment, SessionChatInterrupt,
 };
-use crate::daemon_client::{chat::forward_frame, SessionRequest};
+use crate::daemon_client::{chat::forward_record, SessionRequest};
 use ratatui::backend::TestBackend;
 use serde_json::{json, Value};
 
@@ -48,7 +48,8 @@ fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
 }
 
 fn route(app: &mut App, live: &mut LiveArea<TestBackend>, run: &str, frame: Value) {
-    let (event, turn, route, context) = forward_frame(frame, run).unwrap();
+    let (event, turn, route, context) =
+        forward_record(serde_json::from_value(frame).unwrap(), run).unwrap();
     apply_routed_chat_event(
         app,
         live,
@@ -341,42 +342,6 @@ async fn background_wake_decisions() {
 }
 
 #[test]
-fn background_lifecycle_discontinuity_refreshes_only_current_run() {
-    for (run, accepted) in [("home", true), ("retired", false)] {
-        let (mut app, mut live) = fixture();
-        let other = Target::from_run("other");
-        live.select_conversation(&mut app, other.clone());
-        app.conversations.begin_session_chat_turn("active".into());
-        route(
-            &mut app,
-            &mut live,
-            run,
-            json!({"type":"lagged", "message":"display-gap"}),
-        );
-        assert_eq!(app.selected_target, other);
-        assert_eq!(app.conversations.session_chat_turn(), Some("active"));
-        assert_eq!(app.background.count(), 3);
-        let text = rendered(&app, &mut live);
-        assert!(text.contains("3 in background"), "{text}");
-        assert!(!text.contains("display-gap"), "{text}");
-        if accepted {
-            let tag = refresh(&mut app);
-            assert!(background::take_refresh_request(&mut app).is_none());
-            background::reply(&mut app, &mut live, &tag, Ok(commands("home", 1)));
-            let text = rendered(&app, &mut live);
-            assert!(text.contains("1 in background"), "{text}");
-            assert!(!text.contains("silent-list-output"), "{text}");
-        } else {
-            assert!(background::take_refresh_request(&mut app).is_none());
-        }
-        let home = app.session_chat_target();
-        live.select_conversation(&mut app, home);
-        let text = rendered(&app, &mut live);
-        assert_eq!(text.contains("display-gap"), accepted, "{text}");
-    }
-}
-
-#[test]
 fn background_lifecycle_turnless_notifications_use_routed_event_path() {
     for exited in [false, true] {
         for run in ["retired", "home"] {
@@ -428,12 +393,7 @@ fn background_lifecycle_reset_reply_clears_count_refreshes_and_rejects_old_list(
     for success in [true, false] {
         for switch_selection in [false, true] {
             let (mut app, mut live) = fixture();
-            route(
-                &mut app,
-                &mut live,
-                "home",
-                json!({"type":"lagged", "message":"before-reset"}),
-            );
+            app.background.invalidate();
             let mut old = refresh(&mut app);
             old["visible"] = json!(true);
             assert!(initiate_session_reset(

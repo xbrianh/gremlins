@@ -6,6 +6,17 @@ use std::sync::{
 };
 use tokio::time::timeout;
 
+fn spawn<F, Fut>(run: String, initial: Opened, opener: F) -> (WatchStream, mpsc::Receiver<Value>)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Opened, String>> + Send + 'static,
+{
+    let request = json!({"op":"watch", "corr":CorrId::new().with_run(&run).to_string()});
+    spawn_with_terminal(run, initial, opener, move |frame| {
+        subscription_terminal(&request, frame)
+    })
+}
+
 fn connection() -> (mpsc::Sender<Value>, Opened, tokio::task::AbortHandle) {
     let (tx, rx) = mpsc::channel(1024);
     let task = tokio::spawn(std::future::pending());

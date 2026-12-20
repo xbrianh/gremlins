@@ -82,8 +82,11 @@ impl Harness {
         let frame = json!({"ts":1,"seq":1,"corr_id":owner.to_string(),"model":model,"task_kind":kind,"event":event});
         gremlins::log_record::LogRecord::from_value(&frame).unwrap();
         if self.session {
-            let (event, turn, route, context) =
-                crate::daemon_client::chat::forward_frame(frame, "session").unwrap();
+            let (event, turn, route, context) = crate::daemon_client::chat::forward_record(
+                serde_json::from_value(frame).unwrap(),
+                "session",
+            )
+            .unwrap();
             let (app, live) = (&mut self.app, &mut self.live);
             let mut interrupt = SessionChatInterrupt::default();
             apply_routed_chat_event(app, live, &mut interrupt, event, turn, route, context)

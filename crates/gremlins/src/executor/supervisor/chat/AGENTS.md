@@ -99,8 +99,8 @@ at completion. Request-supplied run IDs cannot select another chat's table.
 The table emits run-level, turnless `BackgroundStarted`/`BackgroundExited`
 events, including final state/duration on exit, without waking the model.
 TUI `/bg`, `/bg <id>`, and `/bg stop <id>` always address session chat.
-Its running count is reconciled from authoritative lists at startup, on events
-and display gaps/reconnect, and after clear/replacement; clear resets the count,
+Its running count is reconciled from authoritative lists at startup, on lifecycle
+events, and after clear/replacement; clear resets the count,
 and stale replies/retired-run events are ignored. None of this changes turn
 ownership or enables background commands outside session chat.
 
