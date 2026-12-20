@@ -1225,7 +1225,7 @@ Commands run sequentially through Bash in the chat's working directory with its 
 
 A failed command stops the load; no partial skill is returned or retained. Exit 0 succeeds. Exit 1 is also accepted when the final nonblank line's last command is `grep`, `egrep`, `fgrep`, `rg`, `find`, `diff`, `cmp`, `test`, `[`, `git diff`, or `git grep`. Other failures need an explicit `|| true` when intentional. Signal termination is not an accepted exit 1.
 
-Placeholders expand in commands before execution. Arguments are substituted as raw, unquoted text: quote placeholders as appropriate for your command, and do not pass untrusted arguments to shell commands. Expansion does not shell-escape values. Command output is inserted literally and is never expanded or executed again; command-looking text introduced by arguments is not parsed as a new skill command.
+Command output is inserted literally and is never expanded or executed again. Command-looking text in arguments is not parsed as a new skill command.
 
 ### settings.yaml skill overrides
 
