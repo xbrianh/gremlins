@@ -108,6 +108,27 @@ async fn persist_conversation_artifact(
     store.write_into_registry(&uri, &json).await
 }
 
+/// Reclaim superseded payloads after a replacement turn has completed successfully.
+/// Keep the numbered artifacts so snapshot readers can still walk the full sequence.
+pub(crate) async fn finalize_chat_conversation_turn(
+    store: &dyn StateStore,
+    turn: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(json) = optional_content(store, &conversation_uri(turn)).await? else {
+        return Ok(());
+    };
+    if !decode_conversation_artifact(&json)?.replacement {
+        return Ok(());
+    }
+
+    let empty = conversation_to_json(&[], None)?;
+    for previous in 1..turn {
+        let uri = Uri::parse(&conversation_uri(previous))?;
+        store.write_into_registry(&uri, &empty).await?;
+    }
+    Ok(())
+}
+
 pub(crate) fn conversation_uri(turn: usize) -> String {
     format!("artifact://conversation/{turn:04}.json")
 }
@@ -427,6 +448,19 @@ mod tests {
         persist_chat_conversation_replacement_with_context(&store, 2, &resumed, None, &retained)
             .await
             .unwrap();
+        finalize_chat_conversation_turn(&store, 2).await.unwrap();
+        assert!(store.keys().await.contains(&conversation_uri(1)));
+        let cleared = store.content(&conversation_uri(1), None).await.unwrap();
+        assert_eq!(cleared, r#"{"messages":[]}"#);
+        let artifact = decode_conversation_artifact(&cleared).unwrap();
+        assert!(artifact.messages.is_empty());
+        assert!(artifact.request_context.is_none());
+        assert!(artifact.retained_content.is_empty());
+        assert!(!artifact.replacement);
+        let (messages, context, content) = read_chat_conversation_with_context(&store, None).await;
+        assert_eq!(messages, resumed);
+        assert!(context.is_none());
+        assert_eq!(content, retained);
         let (messages, history, content) = restore_chat_snapshot(&store, 3).await.unwrap();
         assert_eq!(messages, resumed);
         assert_eq!(history.committed_prefix_len(), resumed.len());
@@ -435,6 +469,12 @@ mod tests {
         persist_chat_conversation_turn_with_context(&store, 3, &next, None, &retained)
             .await
             .unwrap();
+        let replacement = store.content(&conversation_uri(2), None).await.unwrap();
+        finalize_chat_conversation_turn(&store, 3).await.unwrap();
+        assert_eq!(
+            store.content(&conversation_uri(2), None).await.unwrap(),
+            replacement
+        );
         let prefix_len = resumed.len();
         resumed.extend(next);
         assert_eq!(

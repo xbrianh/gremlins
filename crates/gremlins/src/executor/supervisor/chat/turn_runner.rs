@@ -185,6 +185,16 @@ impl TurnRunner {
             super::super::lifecycle::record_run_error(&self.id, &store, &message);
             end = TurnEnd::Failed(message);
         }
+        if matches!(end, TurnEnd::Complete) {
+            if let Some(turn_num) = turn_num {
+                if let Err(error) =
+                    chat_conversation::finalize_chat_conversation_turn(store.as_ref(), turn_num)
+                        .await
+                {
+                    log::warn!("chat: failed to reclaim superseded conversation payloads: {error}");
+                }
+            }
+        }
         let discard = match &end {
             TurnEnd::Complete => false,
             TurnEnd::Cancelled {

@@ -459,26 +459,6 @@ pub(crate) async fn run_agent_with_client(
         let completed = match run_result {
             Ok(c) => c,
             Err(error) => {
-                // Earlier turns remain authoritative in their own artifacts. Persist
-                // only this prompt so cancellation cannot replay the signed prefix.
-                if matches!(&error, ClientError::Cancelled) && is_chat {
-                    if let Some(turn_num) = chat_turn {
-                        let messages = [Message::user(prepared.user_prompt())];
-                        if let Err(e) = persist_chat_conversation_turn_with_context(
-                            gremlin.state.store_ref(),
-                            turn_num,
-                            &messages,
-                            None,
-                            // Only the cancelled turn's prompt survives. Content loaded
-                            // during the turn is no longer in the conversation or retained.
-                            &initial_retained_content,
-                        )
-                        .await
-                        {
-                            log::warn!("chat: failed to persist conversation on cancel: {e}");
-                        }
-                    }
-                }
                 if matches!(&error, ClientError::Bail { .. }) && !is_chat {
                     emit_corr_event(
                         &corr_id,
@@ -609,6 +589,25 @@ pub(crate) async fn run_agent_with_client(
         Ok(())
     }
     .await;
+
+    // Normalize early and late cancellations alike, even after a replacement write.
+    // Earlier artifacts keep signed history; only this prompt and original retention survive.
+    if matches!(&result, Err(RunError::Cancelled)) && is_chat {
+        if let Some(turn_num) = chat_turn {
+            let messages = [Message::user(prepared.user_prompt())];
+            if let Err(e) = persist_chat_conversation_turn_with_context(
+                gremlin.state.store_ref(),
+                turn_num,
+                &messages,
+                None,
+                &initial_retained_content,
+            )
+            .await
+            {
+                log::warn!("chat: failed to persist conversation on cancel: {e}");
+            }
+        }
+    }
     result
 }
 
