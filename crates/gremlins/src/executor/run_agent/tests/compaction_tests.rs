@@ -231,6 +231,10 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
         script: Scripted::new((0..3).flat_map(|_| {
             [
                 vec![
+                    bash_call("warmup", "printf starting"),
+                    E::final_response(Usage::new().input_tokens(10).output_tokens(1)),
+                ],
+                vec![
                     bash_call("read", "printf evidence"),
                     E::final_response(Usage::new().input_tokens(11).output_tokens(1)),
                 ],
@@ -286,7 +290,7 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
     }
     assert_eq!(
         backend.script.requests().len(),
-        4,
+        6,
         "both submissions continue past their over-threshold tool response"
     );
 
@@ -331,5 +335,5 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
         "a new chat permits automatic compaction again"
     );
     assert_eq!(LOCAL_ATTEMPTS.load(Ordering::Relaxed), 3);
-    assert_eq!(backend.script.requests().len(), 6);
+    assert_eq!(backend.script.requests().len(), 9);
 }

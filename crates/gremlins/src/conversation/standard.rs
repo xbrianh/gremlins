@@ -24,6 +24,7 @@
 //! turn whose prompt token count exceeded the configured
 //! `compaction_threshold_tokens`, it runs automatically before the
 //! byte-size gate.
+//! Automatic compaction is disabled when a request with no history already exceeds the token threshold.
 
 use crate::config::RunLimits;
 use crate::events::CorrId;
@@ -448,6 +449,18 @@ impl Conversation for StandardConversation {
             return;
         };
         self.last_prompt_tokens = Some(tokens);
+        if self.history.is_empty()
+            && tokens > self.limits.compaction_threshold_tokens
+            && self.automatic_compaction.is_enabled()
+        {
+            self.automatic_compaction.disable();
+            log::info!(
+                "compaction: run={:?} automatic disabled: first prompt of {} tokens exceeds threshold of {}",
+                self.loop_corr_id().and_then(CorrId::run),
+                tokens,
+                self.limits.compaction_threshold_tokens
+            );
+        }
         if self.awaiting_compaction_tokens {
             self.awaiting_compaction_tokens = false;
             if tokens > self.limits.compaction_threshold_tokens {
