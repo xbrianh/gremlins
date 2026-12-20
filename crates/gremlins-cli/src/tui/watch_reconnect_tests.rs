@@ -248,6 +248,92 @@ async fn resumed_watch_keeps_selection_and_receives_new_attempts() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn opening_terminal_watch_can_resume_before_replay_completes() {
+    let _sandbox = Sandbox::new();
+    gremlins::config::init_global().unwrap();
+    for terminal in [
+        json!({"type":"run_failed", "exit_code":1, "error":"failed"}),
+        json!({"type":"run_stopped"}),
+    ] {
+        use crate::daemon_client::SessionEvent;
+        let (app, live) = fixture(false);
+        let (session, _release) = DaemonSession::with_withheld_chat_events();
+        let (store_tx, store_rx) = mpsc::unbounded_channel();
+        let (log_tx, log_rx) = mpsc::unbounded_channel();
+        let mut coordinator = Coordinator {
+            app,
+            live,
+            session: Arc::new(session),
+            follow: WatchFollow::default(),
+            store_tx,
+            store_rx,
+            status_reads: store_queries::StatusReads::default(),
+            seeds: watch_seed::WatchSeeds::default(),
+            log: watch_log::WatchLog::default(),
+            log_tx,
+            _log_rx: log_rx,
+        };
+        coordinator.bus(terminal).await;
+        start_watch_follow(
+            &mut coordinator.app,
+            &mut coordinator.live,
+            &coordinator.session,
+            RUN.into(),
+            &mut coordinator.follow,
+            &coordinator.store_tx,
+        )
+        .await;
+        let replay = coordinator.requested_subscription().await;
+        let cursor = RowKey::Stage("sequence.work".into());
+        let tree = coordinator.app.watch_tree.as_mut().unwrap();
+        tree.load(&definition());
+        tree.cursor = cursor.clone();
+        coordinator
+            .frames(
+                replay,
+                vec![
+                    json!({"type":"watched"}),
+                    boundary("sequence.work", "original", 2, true),
+                    boundary("sequence.work", "original", 7, false),
+                ],
+            )
+            .await;
+
+        // Resume while the finite replay still owns a live transport handle.
+        coordinator
+            .bus(json!({
+                "type":"run_started", "definition":"saved", "stage":"sequence.work"
+            }))
+            .await;
+        let resumed = coordinator.requested_subscription().await;
+        assert_ne!(resumed, replay);
+        coordinator
+            .event(SessionEvent::SubscriptionCompleted { id: replay })
+            .await;
+        coordinator
+            .frames(
+                resumed,
+                vec![
+                    json!({"type":"watched"}),
+                    boundary("sequence.work", "resumed", 20, true),
+                ],
+            )
+            .await;
+        assert_row(
+            &coordinator.app,
+            &execution("resumed"),
+            Status::Running,
+            30,
+            "10s",
+        );
+        assert_eq!(coordinator.app.watch_tree.as_ref().unwrap().cursor, cursor);
+        assert_eq!(coordinator.app.watch_selection.as_deref(), Some(RUN));
+        assert_eq!(coordinator.app.watch_following.as_deref(), Some(RUN));
+        coordinator.session.close().await;
+    }
+}
+
 fn execution(id: &str) -> RowKey {
     RowKey::Execution {
         path: "sequence.work".into(),
@@ -481,4 +567,244 @@ fn overlapping_reconnect_reads_preserve_live_boundaries_and_reject_stale_generat
     app.apply_watch_boundaries(true, RUN, c, Ok(open));
     assert_row(&app, &execution("retry"), Status::Done, 30, "7s");
     assert_row(&app, &execution("retry"), Status::Done, 60, "7s");
+}
+
+impl Coordinator {
+    fn new() -> Self {
+        let (app, live) = fixture(false);
+        let (session, _release) = DaemonSession::with_withheld_chat_events();
+        let (store_tx, store_rx) = mpsc::unbounded_channel();
+        let (log_tx, log_rx) = mpsc::unbounded_channel();
+        Self {
+            app,
+            live,
+            session: Arc::new(session),
+            follow: WatchFollow::default(),
+            store_tx,
+            store_rx,
+            status_reads: store_queries::StatusReads::default(),
+            seeds: watch_seed::WatchSeeds::default(),
+            log: watch_log::WatchLog::default(),
+            log_tx,
+            _log_rx: log_rx,
+        }
+    }
+
+    async fn start(&mut self) -> u64 {
+        start_watch_follow(
+            &mut self.app,
+            &mut self.live,
+            &self.session,
+            RUN.into(),
+            &mut self.follow,
+            &self.store_tx,
+        )
+        .await;
+        self.requested_subscription().await
+    }
+
+    fn store(&mut self, result: store_queries::ResultEvent) {
+        handle_store_result(
+            result,
+            &mut self.app,
+            &mut self.live,
+            &self.session,
+            &mut self.follow,
+            &self.store_tx,
+            &mut false,
+            &mut self.status_reads,
+            &mut self.seeds,
+        );
+    }
+
+    fn load(&mut self, subscription: u64) {
+        self.store(store_queries::ResultEvent::WatchDefinition {
+            subscription,
+            id: RUN.into(),
+            definition: Ok(Box::new(definition())),
+            history: store_queries::WatchHistory::default(),
+        });
+    }
+
+    fn dispatch(&mut self) {
+        dispatch_watch_store_reads(&mut self.app, &self.follow, &self.store_tx);
+    }
+
+    async fn usage_read(&mut self) -> store_queries::ResultEvent {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let result = self.store_rx.recv().await.unwrap();
+                if let store_queries::ResultEvent::WatchUsage { result: usage, .. } = &result {
+                    assert!(usage.is_ok(), "{usage:?}");
+                    return result;
+                }
+                self.store(result);
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    fn assert_totals(&self, tokens: u64) {
+        let tree = self.app.watch_tree.as_ref().unwrap();
+        let context = screen_app::render_context(&self.app, "0");
+        let area = Rect::new(0, 0, 180, tree.rows.len() as u16 + 1);
+        let mut buffer = Buffer::empty(area);
+        stage_tree::view::render(area, &mut buffer, &context);
+        for key in [RowKey::Root, RowKey::Stage("sequence.work".into())] {
+            assert_eq!(
+                tree.usage.totals[&key].prompt_tokens,
+                Some(tokens),
+                "{key:?}"
+            );
+            let index = tree.rows.iter().position(|row| row.key == key).unwrap();
+            let line: String = (0..area.width)
+                .map(|x| buffer[(x, index as u16 + 1)].symbol())
+                .collect();
+            assert!(
+                line.split_whitespace()
+                    .any(|cell| cell == tokens.to_string()),
+                "{key:?}: {line}"
+            );
+        }
+    }
+}
+
+fn persist_usage(request: &str, tokens: u64) {
+    use std::io::Write;
+    let record = json!({"ts":BASE, "seq":1,
+    "corr_id":gremlins_magic_bus::CorrId::new().with_run(RUN).with_stage("sequence.work").with_stage_run_id("work").with_turn(1).to_string(),
+    "event":{"type":"model_call_usage", "usage":{
+        "request_id":request, "provider":"test", "model":"test", "agent_id":"agent",
+        "request_kind":"", "reported":true, "completed":true, "raw":{},
+        "usage":{"prompt_tokens":tokens,"completion_tokens":10,"turns":1}
+    }}});
+    writeln!(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(gremlins::config::state_root().join(format!("{RUN}-0001/log")))
+            .unwrap(),
+        "{record}"
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finished_watch_store_reads_survive_replay_completion() {
+    use crate::daemon_client::SessionEvent;
+    let _sandbox = Sandbox::new();
+    gremlins::config::init_global().unwrap();
+    gremlins::store_test_support::persist_run(
+        RUN,
+        "done",
+        "2026-01-01T12:00:00Z",
+        RunUsage::default(),
+    );
+    persist_usage("first", 120);
+    let mut coordinator = Coordinator::new();
+    coordinator
+        .bus(json!({"type":"run_completed", "exit_code":0}))
+        .await;
+    let owner = coordinator.start().await;
+    // Completion can precede both definition loading and its first usage dispatch.
+    coordinator
+        .event(SessionEvent::SubscriptionCompleted { id: owner })
+        .await;
+    coordinator.load(owner);
+    coordinator.dispatch();
+    let result = coordinator.usage_read().await;
+    coordinator.store(result);
+    coordinator.assert_totals(120);
+
+    // A read already in flight remains valid across completion as well.
+    let owner = coordinator.start().await;
+    coordinator.load(owner);
+    coordinator.dispatch();
+    let pending = coordinator.usage_read().await;
+    coordinator
+        .event(SessionEvent::SubscriptionCompleted { id: owner })
+        .await;
+    coordinator.store(pending);
+    coordinator.assert_totals(120);
+
+    persist_usage("later", 80);
+    coordinator.app.watch_tree.as_mut().unwrap().request_usage();
+    coordinator.dispatch();
+    let dismissed = coordinator.usage_read().await;
+    close_watch_follow(
+        &mut coordinator.app,
+        &mut coordinator.live,
+        &coordinator.session,
+        &mut coordinator.follow,
+    );
+    coordinator.store(dismissed);
+    coordinator.load(owner);
+    assert!(coordinator.app.watch_tree.is_none());
+    assert!(coordinator.app.watch_following.is_none());
+    coordinator.session.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn replacing_watch_releases_old_usage_read_without_disturbing_the_new_one() {
+    let _sandbox = Sandbox::new();
+    gremlins::config::init_global().unwrap();
+    gremlins::store_test_support::persist_run(
+        RUN,
+        "running",
+        "2026-01-01T12:00:00Z",
+        RunUsage::default(),
+    );
+    persist_usage("first", 120);
+    let mut coordinator = Coordinator::new();
+    let old = coordinator.start().await;
+    coordinator.load(old);
+    coordinator.dispatch();
+    let initial = coordinator.usage_read().await;
+    coordinator.store(initial);
+    coordinator.assert_totals(120);
+    let cursor = RowKey::Stage("sequence.work".into());
+    coordinator.app.watch_tree.as_mut().unwrap().cursor = cursor.clone();
+
+    persist_usage("second", 30);
+    coordinator.app.watch_tree.as_mut().unwrap().request_usage();
+    coordinator.dispatch();
+    let superseded = coordinator.usage_read().await;
+    coordinator
+        .bus(json!({"type":"run_failed", "exit_code":1, "error":"failed"}))
+        .await;
+    coordinator
+        .bus(json!({"type":"run_started", "definition":"saved", "stage":"sequence.work"}))
+        .await;
+    let new = coordinator.requested_subscription().await;
+    assert_ne!(old, new);
+    coordinator.assert_totals(120);
+    assert_eq!(coordinator.app.watch_tree.as_ref().unwrap().cursor, cursor);
+    assert_eq!(coordinator.app.watch_selection.as_deref(), Some(RUN));
+
+    persist_usage("third", 50);
+    coordinator.dispatch();
+    let fresh = coordinator.usage_read().await;
+    coordinator.store(superseded);
+    coordinator.assert_totals(120);
+    // Queue an update while the new snapshot is pending. A rejected old result
+    // must not release that current read and permit an indistinguishable overlap.
+    coordinator.app.watch_tree.as_mut().unwrap().request_usage();
+    assert!(coordinator
+        .app
+        .watch_tree
+        .as_mut()
+        .unwrap()
+        .take_usage_request()
+        .is_none());
+    coordinator.store(fresh);
+    coordinator.assert_totals(200);
+    persist_usage("fourth", 40);
+    coordinator.dispatch();
+    let next = coordinator.usage_read().await;
+    coordinator.store(next);
+    coordinator.assert_totals(240);
+    assert_eq!(coordinator.app.watch_tree.as_ref().unwrap().cursor, cursor);
+    assert_eq!(coordinator.app.watch_selection.as_deref(), Some(RUN));
+    coordinator.session.close().await;
 }

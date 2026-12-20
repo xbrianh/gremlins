@@ -825,11 +825,11 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
     });
 }
 
-/// Transport ownership is distinct from the retained definition read.
+/// Transport ownership is distinct from the retained persisted tree reads.
 #[derive(Default)]
 struct WatchFollow {
     live: Option<(u64, Target)>,
-    definition: Option<u64>,
+    store_id: Option<u64>,
     terminal: bool,
 }
 
@@ -840,7 +840,7 @@ impl WatchFollow {
 
     fn install(&mut self, id: u64, target: Target) {
         self.live = Some((id, target));
-        self.definition = Some(id);
+        self.store_id = Some(id);
         self.terminal = false;
     }
 
@@ -857,7 +857,7 @@ impl WatchFollow {
                 session.close_subscription(id).await;
             });
         }
-        self.definition = None;
+        self.store_id = None;
         self.terminal = false;
     }
 }
@@ -1008,7 +1008,7 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             history,
         } => {
             app.apply_watch_definition(
-                watch_follow.definition == Some(subscription),
+                watch_follow.store_id == Some(subscription),
                 &id,
                 definition,
                 history,
@@ -1021,7 +1021,7 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             result,
         } => {
             app.apply_watch_boundaries(
-                watch_follow.live_id() == Some(subscription),
+                watch_follow.store_id == Some(subscription),
                 &id,
                 generation,
                 result,
@@ -1032,20 +1032,47 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             id,
             result,
         } => {
-            app.apply_watch_usage(watch_follow.live_id() == Some(subscription), &id, result);
+            app.apply_watch_usage(watch_follow.store_id == Some(subscription), &id, result);
         }
         store_queries::ResultEvent::WatchTries {
             subscription,
             id,
             tries,
         } => {
-            app.apply_watch_tries(watch_follow.live_id() == Some(subscription), &id, tries);
+            app.apply_watch_tries(watch_follow.store_id == Some(subscription), &id, tries);
         }
         store_queries::ResultEvent::Output { target, lines } => {
             live_area.with_target_transcript(&target, |transcript, _| {
                 transcript.push_transcript_block(lines)
             });
         }
+    }
+}
+
+/// Persisted reads outlive finite transport replay, but never their subscription owner.
+fn dispatch_watch_store_reads(
+    app: &mut App,
+    follow: &WatchFollow,
+    store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
+) {
+    let (Some(subscription), Some(tree)) = (follow.store_id, app.watch_tree.as_mut()) else {
+        return;
+    };
+    if let Some(generation) = tree.take_refresh() {
+        store_queries::fetch_watch_boundaries(
+            store_tx,
+            subscription,
+            tree.run_id.clone(),
+            generation,
+            tree.boundary_scanner(),
+        );
+    }
+    if let Some(scopes) = tree.take_usage_request() {
+        store_queries::fetch_watch_usage(store_tx, subscription, tree.run_id.clone(), scopes);
+    }
+    // A child run whose parallel group is ambiguous needs fresher persisted tries.
+    if tree.take_tries_request() {
+        store_queries::fetch_watch_tries(store_tx, subscription, tree.run_id.clone());
     }
 }
 
@@ -1099,6 +1126,8 @@ fn subscribe_watch_follow<B: ratatui::backend::Backend>(
     app.watch_follow_error = None;
     if let Some(tree) = &mut app.watch_tree {
         tree.reconnect();
+        tree.finish_usage();
+        tree.request_usage();
     }
     if let Some(view) = live_area.runs_view_mut() {
         view.watch_pending = true;
@@ -1111,6 +1140,7 @@ fn subscribe_watch_follow<B: ratatui::backend::Backend>(
         1000,
     );
     watch_follow.install(subscription, selector);
+    watch_follow.terminal = !app.watch_run_is_running(&id);
     store_queries::fetch_watch_definition(store_tx, subscription, id);
 }
 
@@ -1915,30 +1945,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
-        // A child run whose parallel group is ambiguous needs fresher persisted tries.
-        if let (Some(subscription), Some(tree)) = (watch_follow.live_id(), app.watch_tree.as_mut())
-        {
-            if let Some(generation) = tree.take_refresh() {
-                store_queries::fetch_watch_boundaries(
-                    &store_tx,
-                    subscription,
-                    tree.run_id.clone(),
-                    generation,
-                    tree.boundary_scanner(),
-                );
-            }
-            if let Some(scopes) = tree.take_usage_request() {
-                store_queries::fetch_watch_usage(
-                    &store_tx,
-                    subscription,
-                    tree.run_id.clone(),
-                    scopes,
-                );
-            }
-            if tree.take_tries_request() {
-                store_queries::fetch_watch_tries(&store_tx, subscription, tree.run_id.clone());
-            }
-        }
+        dispatch_watch_store_reads(&mut app, &watch_follow, &store_tx);
         // Reconcile before composing so a new selection never renders stale output.
         watch_log.reconcile(&app, &watch_log_tx, live_area);
         screen_app::compose(
@@ -3774,7 +3781,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_seed_owners_tracks_live_owners_and_retains_definition() {
+    fn watch_seed_owners_tracks_live_owners_and_retains_store_reads() {
         use super::{watch_seed_owners, Attachment, Target, WatchFollow};
 
         let run = |id: &str| Target::from_run(id);
@@ -3792,11 +3799,11 @@ mod tests {
         follow.complete(2);
         let owners = watch_seed_owners(&attachment, &follow).collect::<Vec<_>>();
         assert_eq!(owners, vec![(1, run("A"))]);
-        assert_eq!(follow.definition, Some(2));
+        assert_eq!(follow.store_id, Some(2));
         follow.install(4, run("C"));
         follow.complete(2);
         assert_eq!(follow.live_id(), Some(4));
-        assert_eq!(follow.definition, Some(4));
+        assert_eq!(follow.store_id, Some(4));
         follow.complete(4);
 
         attachment.subscription = None;
