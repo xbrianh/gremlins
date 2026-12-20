@@ -1730,8 +1730,14 @@ hooks:
 "#,
         ));
         let overlay = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Config::load_for_overlay(overlay.path())
+                .unwrap()
+                .limits
+                .max_prompt_bytes,
+            1234
+        );
         let inherited = Config::load_for_overlay(overlay.path()).unwrap();
-        assert_eq!(inherited.limits.max_prompt_bytes, 1234);
         assert_eq!(inherited.limits.compaction_threshold_tokens, Some(150000));
         assert_eq!(inherited.chat_compaction_threshold_tokens(), Some(100000));
         fs::write(
