@@ -186,7 +186,25 @@ async fn loaded_worker(model: &str) -> Gremlin {
 async fn resume_with(registry: &TestRegistry, request: Value) {
     let response = handle_resume(&request, registry).await;
     assert_eq!(response["type"], "ok", "{response}");
+    assert_eq!(response["id"], request["id"]);
+    assert_eq!(response["requested_stage"], request["stage"]);
     drained_run(registry, request["id"].as_str().unwrap()).await;
+}
+
+#[tokio::test]
+async fn handle_resume_waits_for_id_claim() {
+    let (_sandbox, _dir) = seeded_attempt();
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let request = request(REPLACEMENT, None);
+    let claim = registry.acquire_id_lock(ID).await;
+    let resume = handle_resume(&request, &registry);
+    tokio::pin!(resume);
+    assert!(futures::poll!(&mut resume).is_pending());
+    drop(claim);
+    let response = resume.await;
+    assert_eq!(response["type"], "ok", "{response}");
+    assert_eq!(response["id"], ID);
+    drained_run(&registry, ID).await;
 }
 
 async fn resumed(request: Value) -> TestRegistry {

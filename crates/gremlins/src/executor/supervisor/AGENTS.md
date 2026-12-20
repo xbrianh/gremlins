@@ -53,6 +53,18 @@ operation; snapshot refresh uses the same serialization. The registry alone
 constructs claims, binding the exact map key to the owned mutex guard after
 releasing the lock-table lock before waiting.
 
+Resume uses `RunRegistry::resume_run`: acquire one exact-ID `InactiveRunClaim`,
+reject live membership before config/storage access, then lend it to
+`Gremlin::prepare_resume_claimed`. Gremlin owns config, recovery, one full
+expected-state snapshot, eligibility, committed definition/model interpretation,
+cursor validation and rewind planning. Ordinary resume uses
+`publish_resume_conditional`; explicit-stage rewind awaits
+`fork_to_stage_conditional`. Both compare the whole snapshot and fail without
+retry. The registry retains the same claim through awaited `launch_run`
+registration, with no detached wrapper or lock reacquisition. The handler only
+validates/decodes wire fields (including typed `ResumeModelInput`) and formats
+the returned stage or owned error; no writable Gremlin, store or claim returns.
+
 Artifact puts call `RunRegistry::put_artifact`, which acquires that claim and
 rejects registered runs before opening backing, even if disk says terminal.
 It transfers the shared checked `InactiveRunClaim` directly to
@@ -248,6 +260,7 @@ Retired-run events and stale replies must be ignored.
 |---|---|
 | Add a new op handler | Add a function in the appropriate `ops/` sub-module, wire it in `dispatch_op` (`mod.rs`). |
 | Change child launch/stop | `run_registry.rs::RunRegistry::launch_child` / `stop_and_reap` |
+| Change claimed resume | `run_registry.rs::RunRegistry::resume_run`, `../gremlin/resume.rs::Gremlin::prepare_resume_claimed` |
 | Change the event bus | `gremlins::events` (`events/concrete.rs`: `init_bus`, subscriptions, emitters); generic routing in `gremlins-magic-bus` |
 | Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |
 | Debug a chat turn | `chat/turn.rs::run_turn` + `chat_handle.rs::ChatGremlinHandle` / `prompt_msg.rs::PromptMsg` |

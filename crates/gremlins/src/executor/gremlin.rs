@@ -31,6 +31,7 @@ mod definition_read;
 mod fork;
 mod land;
 mod launch;
+mod resume;
 mod runtime;
 mod scratchpad;
 #[cfg(test)]
@@ -45,6 +46,7 @@ pub use crate::usage::RunUsage;
 pub(crate) use definition_read::definition_bytes_from_store;
 pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
 pub use land::{LandPreparation, LandPrepared};
+pub(in crate::executor) use resume::ResumeModelInput;
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 pub use view::GremlinView;
 

@@ -14,7 +14,7 @@ use crate::config;
 use crate::definition::StageSpec;
 use crate::definition::StaticDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind, RunLogLevel};
-use crate::executor::gremlin::{Gremlin, GremlinConfig};
+use crate::executor::gremlin::{Gremlin, GremlinConfig, ResumeModelInput};
 use crate::executor::state;
 
 use super::super::run_registry::RunRegistry;
@@ -312,156 +312,6 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod snapshot_tests {
-    use super::*;
-    use state::contracts::StateStore;
-
-    #[test]
-    fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
-        let snapshot = serde_json::json!({"attempt": 1})
-            .as_object()
-            .unwrap()
-            .clone();
-        store.write_state(&snapshot).unwrap();
-        let data = state::StateData::from_store(None, Box::new(store));
-        assert!(!snapshot_has_bail(&data, &snapshot).unwrap());
-        let path = dir.path().join("bail_1.json");
-        std::fs::write(&path, b"broken json").unwrap();
-        assert!(snapshot_has_bail(&data, &snapshot).is_err());
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert!(snapshot_has_bail(&data, &snapshot).is_err());
-    }
-
-    #[test]
-    fn snapshot_bail_lookup_keeps_the_snapshot_attempt() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
-        let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
-        store.write_state(&snapshot).unwrap();
-        let data = state::StateData::from_store(None, Box::new(store));
-        data.record_stage_error("other", "A detail");
-        data.write_state(&serde_json::Map::from_iter([(
-            "attempt".into(),
-            Value::from("B"),
-        )]))
-        .unwrap();
-        data.record_stage_error("security", "B detail");
-        assert_eq!(data.stage_error().unwrap()["detail"], "B detail");
-        assert!(snapshot_has_bail(&data, &snapshot).unwrap());
-        assert_eq!(
-            data.stage_error_for_attempt("A").unwrap().unwrap()["detail"],
-            "A detail"
-        );
-        data.clear_stage_error("A");
-        data.clear_stage_error("A");
-        assert!(!snapshot_has_bail(&data, &snapshot).unwrap());
-        assert_eq!(data.stage_error().unwrap()["detail"], "B detail");
-        assert!(!snapshot_has_bail(&data, &serde_json::Map::new()).unwrap());
-    }
-
-    #[tokio::test]
-    async fn stale_resume_snapshot_is_rejected_at_publication_boundary() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
-        let original = serde_json::json!({
-            "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        store.write_state(&original).unwrap();
-        let data = state::StateData::from_store(None, Box::new(store));
-        let expected = data.state_tree();
-        assert_eq!(snapshot_str(&expected, "status"), "stopped");
-        assert_eq!(snapshot_str(&expected, "stage"), "review");
-
-        data.record_stage_error("other", "old attempt");
-        assert!(snapshot_has_bail(&data, &expected).unwrap());
-        let changed = serde_json::json!({
-            "status": "running", "stage": "implement", "attempt": 2, "kind": "changed"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        data.write_state(&changed).unwrap();
-
-        // Bail lookup and all planning fields remain tied to the original attempt.
-        assert!(snapshot_has_bail(&data, &expected).unwrap());
-        assert!(data.stage_error().is_none());
-        assert_eq!(snapshot_str(&expected, "attempt"), "1");
-        assert_eq!(snapshot_str(&expected, "kind"), "pipeline");
-        let fields = serde_json::json!({"status": "running"})
-            .as_object()
-            .unwrap()
-            .clone();
-        assert!(data
-            .store_ref()
-            .publish_resume_conditional(&expected, &fields, None, &serde_json::Map::new())
-            .is_err());
-        assert!(data
-            .store_ref()
-            .fork_to_stage_conditional(&expected, &[], &expected, None)
-            .await
-            .is_err());
-        assert_eq!(data.state_tree(), changed);
-    }
-}
-
-fn snapshot_str(snapshot: &serde_json::Map<String, Value>, field: &str) -> String {
-    match snapshot.get(field) {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) if n.as_f64() != Some(0.0) => n.to_string(),
-        Some(Value::Bool(true)) => "True".into(),
-        _ => String::new(),
-    }
-}
-
-fn snapshot_has_bail(
-    state: &state::StateData,
-    snapshot: &serde_json::Map<String, Value>,
-) -> Result<bool, String> {
-    let attempt = snapshot_str(snapshot, "attempt");
-    if attempt.is_empty() {
-        return Ok(false);
-    }
-    state
-        .stage_error_for_attempt(&attempt)
-        .map(|error| error.is_some())
-}
-
-fn resume_definition_bytes(
-    gremlin: &Gremlin,
-    snapshot: &serde_json::Map<String, Value>,
-) -> Result<Vec<u8>, String> {
-    let revision = snapshot
-        .get("definition_revision")
-        .and_then(Value::as_str)
-        .ok_or("saved definition has no valid committed revision")?;
-    gremlin.state.store_ref().read_definition_revision(revision)
-}
-
-fn load_definition_snapshot(
-    gremlin: &Gremlin,
-    snapshot: &serde_json::Map<String, Value>,
-) -> Result<StaticDefinition, Value> {
-    let bytes = resume_definition_bytes(gremlin, snapshot).map_err(|e| {
-        error_response(&format!(
-            "gremlin {}: failed to read definition snapshot: {e}",
-            gremlin.id.as_str()
-        ))
-    })?;
-    StaticDefinition::from_expanded_bytes(&bytes, None, None).map_err(|e| {
-        error_response(&format!(
-            "gremlin {}: invalid definition snapshot: {e}",
-            gremlin.id.as_str()
-        ))
-    })
-}
-
-#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct ParallelRuntimeKeys {
     rerun_groups: HashSet<String>,
@@ -534,297 +384,33 @@ fn collect_parallel_runtime_keys(stage: &StageSpec, rerun: bool, keys: &mut Para
     }
 }
 
-fn prepare_resume_model(
-    gremlin: &Gremlin,
-    snapshot: &serde_json::Map<String, Value>,
-    spec: &str,
-    cfg: &config::Config,
-) -> Result<(String, Vec<u8>), String> {
-    let concrete = config::resolve_model_reference(spec, cfg)?
-        .trim()
-        .to_owned();
-    crate::clients::client::Client::parse(&concrete)?;
-    let bytes = resume_definition_bytes(gremlin, snapshot)
-        .map_err(|e| format!("failed to read definition snapshot: {e}"))?;
-    let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
-        .map_err(|e| e.to_string())?;
-    let root = snapshot
-        .as_object_mut()
-        .ok_or("invalid definition snapshot: expected object")?;
-    let mut selection = crate::definition::r#static::ResolvedModelSelection {
-        requested: spec.trim().to_owned(),
-        default_model: concrete.clone(),
-        stage_models_exact: Default::default(),
-        stage_models_prefix: Default::default(),
-        task_models: None,
-    };
-    if let Some(name) = config::profile_name(spec.trim()) {
-        let profile = cfg
-            .model_profiles()
-            .get(name)
-            .ok_or("unknown model profile")?;
-        if let Some(mappings) = &profile.model_by_stage {
-            for (stage, model) in mappings {
-                let model = config::resolve_model_reference(model, cfg)?
-                    .trim()
-                    .to_owned();
-                crate::clients::client::Client::parse(&model)?;
-                if let Some(prefix) = stage.strip_suffix('*') {
-                    selection
-                        .stage_models_prefix
-                        .insert(prefix.to_owned(), model);
-                } else {
-                    selection.stage_models_exact.insert(stage.clone(), model);
-                }
-            }
-        }
-        selection.task_models = profile
-            .task_models
-            .as_ref()
-            .map(|models| {
-                models
-                    .iter()
-                    .map(|(task, model)| {
-                        let model = config::resolve_model_reference(model, cfg)?
-                            .trim()
-                            .to_owned();
-                        crate::clients::client::Client::parse(&model)?;
-                        Ok((task.clone(), model))
-                    })
-                    .collect::<Result<_, String>>()
-            })
-            .transpose()?;
-    }
-    selection.validate()?;
-    root.insert("default_model".into(), Value::String(concrete.clone()));
-    root.insert(
-        "resolved_model_selection".into(),
-        serde_json::to_value(selection).map_err(|e| e.to_string())?,
-    );
-    let bytes = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
-    StaticDefinition::from_expanded_bytes(&bytes, None, None).map_err(|e| e.to_string())?;
-    Ok((concrete, bytes))
-}
-
 pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match valid_id(request) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
 
-    // Keep the ID lock through recovery, publication, and worker launch.
-    let _guard = registry.acquire_id_lock(id).await;
-
-    if registry.contains_run(id).await {
-        return error_response(&format!("gremlin {id} is already running"));
-    }
-
-    match config::init_global() {
-        Ok(_) => {}
-        Err(error) => return error_response(&format!("failed to load config: {error}")),
-    };
-
-    let mut gremlin = match Gremlin::from(id) {
-        Ok(g) => g,
-        Err(e) => return error_response(&format!("gremlin {id}: {e}")),
-    };
-
-    if gremlin.state.read_str("kind") == "chat" {
-        return error_response(&format!(
-            "gremlin {id} is a chat gremlin and cannot be resumed"
-        ));
-    }
-
-    let definition_path = match gremlin.definition_path.as_ref() {
-        Some(path) => path,
-        None => {
-            return error_response(&format!(
-                "gremlin {id}: no definition path recorded in state"
-            ))
-        }
-    };
-    let cfg =
-        match config::Config::load_for_overlay(&StaticDefinition::overlay_for(definition_path)) {
-            Ok(cfg) => Arc::new(cfg),
-            Err(error) => return error_response(&error.to_string()),
-        };
-
-    match gremlin.state.store_ref().recover_resume() {
-        Ok(true) => {
-            gremlin = match Gremlin::from(id) {
-                Ok(g) => g,
-                Err(e) => return error_response(&format!("gremlin {id}: {e}")),
-            };
-        }
-        Ok(false) => {}
-        Err(e) => return error_response(&format!("gremlin {id}: failed to recover resume: {e}")),
-    }
-    gremlin.install_config(Arc::clone(&cfg));
-
-    let expected_state = gremlin.state.state_tree();
-    let status = snapshot_str(&expected_state, "status");
-    if status == "running" {
-        return error_response(&format!("gremlin {id} is already running — use stop first"));
-    }
-
     let requested_stage = request
         .get("stage")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(str::to_string);
-    let resume_with_stage = requested_stage.is_some();
-
-    if status == "done" && !resume_with_stage {
-        return error_response(&format!("gremlin {id} is already done"));
-    }
-
-    let has_bail = match snapshot_has_bail(&gremlin.state, &expected_state) {
-        Ok(has_bail) => has_bail,
-        Err(e) => return error_response(&format!("gremlin {id}: failed to read bail record: {e}")),
-    };
-    if status != "stopped" && !has_bail && !(status == "done" && resume_with_stage) {
-        return error_response(&format!(
-            "gremlin {id} cannot be resumed — status is {status:?}"
-        ));
-    }
-
-    let replacement = if let Some(spec) = request.get("model") {
-        let Some(spec) = spec.as_str() else {
-            return error_response("model must be a string");
-        };
-        match prepare_resume_model(&gremlin, &expected_state, spec, &cfg) {
-            Ok(prepared) => Some(prepared),
-            Err(e) => return error_response(&format!("gremlin {id}: {e}")),
-        }
-    } else {
-        None
+    let model = match request.get("model") {
+        None => ResumeModelInput::Absent,
+        Some(Value::String(selection)) => ResumeModelInput::Selection(selection.clone()),
+        Some(_) => ResumeModelInput::Invalid,
     };
 
-    let definition = match &replacement {
-        Some((_, bytes)) => match StaticDefinition::from_expanded_bytes(bytes, None, None) {
-            Ok(definition) => definition,
-            Err(error) => return error_response(&format!("gremlin {id}: {error}")),
-        },
-        None => match load_definition_snapshot(&gremlin, &expected_state) {
-            Ok(definition) => definition,
-            Err(response) => return response,
-        },
-    };
-    // A rewind also resumes an existing execution, so validate its cursor before
-    // planning a replacement cursor or publishing any state.
-    let Some(cursor) = expected_state.get("cursor") else {
-        return error_response(&format!("gremlin {id}: no execution cursor to resume"));
-    };
-    if let Err(error) = crate::executor::run::validate_resume_cursor(&definition.stages, cursor) {
-        return error_response(&format!("gremlin {id}: {error}"));
-    }
-
-    let mut running = serde_json::Map::new();
-    let current_attempt = snapshot_str(&expected_state, "attempt");
-    running.extend(serde_json::json!({
-        "status": "running", "ended_at": null, "exit_code": null,
-        "pid": std::process::id(), "pid_recorded_at": state::now_stamp(),
-        "attempt": format!("{}-resume-{}", if current_attempt.is_empty() { "1" } else { &current_attempt }, state::token_hex(2)),
-    }).as_object().unwrap().clone());
-    if let Some((model, _)) = &replacement {
-        running.insert("model_selection_profile".into(), Value::Null);
-        running.insert("model_override".into(), Value::String(model.clone()));
-        running.insert("model".into(), Value::String(model.clone()));
-    }
-
-    let resume_stage = if let Some(target) = requested_stage {
-        let plan = match crate::executor::rewind::plan(
-            gremlin.state.store_ref(),
-            &definition.stages,
-            &expected_state,
-            &target,
-        )
+    match registry
+        .resume_run(id, requested_stage.clone(), model)
         .await
-        {
-            Ok(plan) => plan,
-            Err(error) => return error_response(&format!("gremlin {id}: {error}")),
-        };
-        let root_stage = plan.cursor["name"]
-            .as_str()
-            .expect("planned root")
-            .to_owned();
-        let keys = plan.keys;
-
-        let mut rewind_state = expected_state.clone();
-        rewind_state.extend(running.clone());
-        rewind_state.insert("stage".into(), Value::String(target.clone()));
-
-        rewind_state.insert("exit_code".into(), Value::Null);
-        rewind_state.insert("ended_at".into(), Value::Null);
-        rewind_state.remove("parallel_attempts");
-        rewind_state.insert("cursor".into(), plan.cursor);
-        rewind_state.insert("progress_history".into(), plan.history);
-        // Publications in the old timeline are no longer reachable outputs.
-        rewind_state.remove("published_outputs");
-        // Keep historical structural positions and production provenance for
-        // subsequent rewinds; registry selection controls reachability.
-
-        let fork_result = gremlin
-            .state
-            .store_ref()
-            .fork_to_stage_conditional(
-                &expected_state,
-                &keys,
-                &rewind_state,
-                replacement.as_ref().map(|(_, bytes)| bytes.as_slice()),
-            )
-            .await;
-        let forked = match fork_result {
-            Ok(forked) => forked,
-            Err(e) => return error_response(&format!("gremlin {id}: failed to fork state: {e}")),
-        };
-        gremlin.state.swap_store(forked);
-
-        root_stage
-    } else {
-        let stage = expected_state["cursor"]["name"]
-            .as_str()
-            .expect("validated resume cursor")
-            .to_owned();
-        let metadata = replacement
-            .as_ref()
-            .map(|(_, bytes)| {
-                let snapshot: Value = serde_json::from_slice(bytes).expect("validated snapshot");
-                serde_json::json!({
-                    "requested_selection": request.get("model"),
-                    "resolved_selection": snapshot.get("resolved_model_selection"),
-                })
-                .as_object()
-                .unwrap()
-                .clone()
-            })
-            .unwrap_or_default();
-        if let Err(e) = gremlin.state.store_ref().publish_resume_conditional(
-            &expected_state,
-            &running,
-            replacement.as_ref().map(|(_, bytes)| bytes.as_slice()),
-            &metadata,
-        ) {
-            return error_response(&format!(
-                "gremlin {id}: failed to publish resume state: {e}"
-            ));
-        }
-        stage
-    };
-
-    if let Some((model, _)) = replacement {
-        gremlin.model_override = Some(model);
+    {
+        Ok(stage) => ok_response(serde_json::json!({
+            "id": id,
+            "resume_from": stage,
+            "requested_stage": requested_stage,
+        })),
+        Err(error) => error_response(&error),
     }
-
-    let definition_name = snapshot_str(&expected_state, "kind");
-
-    registry
-        .launch_run_detached(gremlin, &resume_stage, None, &definition_name, true)
-        .await;
-
-    ok_response(serde_json::json!({
-        "id": id, "resume_from": resume_stage,
-        "requested_stage": request.get("stage").and_then(Value::as_str)
-    }))
 }
 
 // ---------------------------------------------------------------------------

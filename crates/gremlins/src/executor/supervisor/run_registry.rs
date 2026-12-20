@@ -18,7 +18,9 @@ use serde_json::{Map, Value};
 use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::accounting::AccountingCollector;
-use crate::executor::gremlin::{validate_gremlin_id, Gremlin, GremlinStatus, GremlinView};
+use crate::executor::gremlin::{
+    validate_gremlin_id, Gremlin, GremlinStatus, GremlinView, ResumeModelInput,
+};
 use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
 use crate::executor::state;
@@ -423,6 +425,25 @@ impl RunRegistry {
         Gremlin::snapshot_claimed(claim)
     }
 
+    /// Publish and register a resume under one exact-ID inactive claim.
+    pub(super) async fn resume_run(
+        self: &Arc<Self>,
+        id: &str,
+        requested_stage: Option<String>,
+        model: ResumeModelInput,
+    ) -> Result<String, String> {
+        let claim = self
+            .claim_inactive_run(id)
+            .await
+            .map_err(|()| format!("gremlin {id} is already running"))?;
+        let (gremlin, resume_stage, definition_name) =
+            Gremlin::prepare_resume_claimed(&claim, requested_stage, model).await?;
+        self.launch_run(gremlin, resume_stage.clone(), None, definition_name, true)
+            .await;
+        drop(claim);
+        Ok(resume_stage)
+    }
+
     /// Check membership only while holding serialization for the claimed identity.
     async fn claim_inactive_run(&self, id: &str) -> Result<InactiveRunClaim, ()> {
         let claim = self.acquire_id_lock(id).await;
@@ -820,27 +841,6 @@ impl RunRegistry {
         if notify_shutdown {
             self.check_idle();
         }
-    }
-
-    /// Fire-and-forget launch, used by the control-plane ops that don't need
-    /// the id back (it's the gremlin's own id).
-    pub(crate) async fn launch_run_detached(
-        self: &Arc<Self>,
-        gremlin: Gremlin,
-        stage_label: &str,
-        resume_from: Option<&str>,
-        definition_name: &str,
-        notify_shutdown: bool,
-    ) {
-        let _ = self
-            .launch_run(
-                gremlin,
-                stage_label.to_string(),
-                resume_from.map(String::from),
-                definition_name.to_string(),
-                notify_shutdown,
-            )
-            .await;
     }
 
     // ── Private helpers ─────────────────────────────────────────────────

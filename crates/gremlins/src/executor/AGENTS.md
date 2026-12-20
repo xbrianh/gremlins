@@ -20,6 +20,7 @@ semantics. Keep those seams intact.
 | `gremlin.rs` | `Gremlin` handle. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`from`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
+| `gremlin/resume.rs` | `ResumeModelInput` and `Gremlin::prepare_resume_claimed`: config, recovery, snapshot-based resume/model/cursor planning, and conditional publication or rewind fork. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
@@ -75,6 +76,26 @@ logs are retried when following, while a failed read ends the follow.
 Keep persisted read decisions on `GremlinView` and
 storage operations generic. Completion follows the finished-marker guarantee
 below, not bus events or inferred status.
+
+### Claimed resume
+
+`RunRegistry::resume_run` acquires one exact-ID `InactiveRunClaim` and rejects
+live membership before config or storage access. It lends the claim to
+`Gremlin::prepare_resume_claimed` and retains it through awaited `launch_run`
+registration. No detached wrapper or claim reacquisition intervenes.
+
+Gremlin owns global/overlay config, persisted opening and recovery, then captures
+one full expected-state snapshot. Eligibility, attempt/bail checks, committed
+`definition_revision` reads, model replacement and cursor validation use that
+snapshot. Running runs are rejected; done requires an explicit stage; otherwise
+stopped or a recorded bail is required. Invalid model input is rejected after
+eligibility; valid selections resolve against overlay config and replace the
+committed definition's model selection. Validate the saved cursor even for rewinds.
+Ordinary resume uses `publish_resume_conditional`; explicit-stage rewind plans
+cursor/history/artifact retention and uses awaited `fork_to_stage_conditional`.
+Both compare the whole expected state; conflicts fail without retry. Only the
+registry receives the prepared writable Gremlin; handlers receive a stage or
+owned error, never a claim, store or writable handle.
 
 ### Stage dispatch
 

@@ -12,7 +12,7 @@ the coordinating factory that creates a new TUI session.
 | File | Role |
 |---|---|
 | `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, spawns a session task (`SessionState` / `SessionTaskHandle`), reserves the session chat run id (`chat_run_id`), and starts the session listener. |
-| `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, `validate_launch_inputs`, `load_definition_snapshot`, and `parallel_runtime_keys`. |
+| `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, and `validate_launch_inputs`. |
 | `query.rs` | State inspection ops: `handle_status`, `handle_artifact` (read + write path), `handle_snapshot`. Shared live-first read-only view resolution lives in `supervisor/store.rs`. |
 | `model.rs` | TUI model configuration ops: `handle_model` (show/set/clear the TUI chat model override), `handle_chat_model` (read the effective chat model for a session), `handle_compact` (compact conversation history). |
 
@@ -34,15 +34,28 @@ shared writer.
 1. Validates the request (`validate_launch_inputs`).
 2. Resolves filepath source values relative to the project root
    (`resolve_filepath_source_values`).
-3. Loads the pipeline snapshot (`load_definition_snapshot`).
-4. Initializes a `Gremlin` and delegates to `RunRegistry::launch_run_detached`.
+3. Loads the pipeline definition.
+4. Initializes a `Gremlin` and awaits `RunRegistry::launch_run_with_outcome`.
 5. The registry wires up channels, registers the live run, spawns its task,
    and emits a lifecycle event.
 
 ### Resume flow
 
-`handle_resume` reconstructs a `Gremlin` from persisted state, collects
-parallel runtime keys (`parallel_runtime_keys`), and re-spawns the runner.
+`handle_resume` only validates the ID, decodes the optional stage and typed
+`ResumeModelInput` (`Absent`/`Selection`/`Invalid`), calls
+`RunRegistry::resume_run`, and formats the returned stage or owned error. It
+neither initializes config nor opens storage, acquires claims or receives a
+writable Gremlin.
+
+The registry acquires one exact-ID `InactiveRunClaim` and rejects live membership
+before config/storage access. `Gremlin::prepare_resume_claimed` borrows it to own
+config, recovery, one full expected-state snapshot, persisted eligibility,
+committed definition/model semantics, cursor validation and rewind planning.
+Invalid model input is rejected after eligibility; rewinds also validate the saved
+cursor. Ordinary resume calls `publish_resume_conditional`; explicit-stage rewind
+awaits `fork_to_stage_conditional`. Both compare the whole snapshot and fail
+without retry. The registry retains the same claim through awaited `launch_run`
+registration, never a detached wrapper or lock reacquisition.
 
 ### Removal flow
 
@@ -109,9 +122,8 @@ decision. Reports retain `server_decision` for the TUI's local-fallback explanat
 - **`handle_session_stop` stops both session-owned and run-map gremlins.**
   It first cancels any in-flight turn in the session, then delegates to
   `handle_stop` for the run-map path.
-- **`parallel_runtime_keys` handles resume correctly.** It classifies
-  markers relative to the target stage so completed children are recognized
-  after resume.
+- **Resume planning belongs to Gremlin.** Production resume uses cursor/history
+  rewind planning, not the test-only `parallel_runtime_keys` helper.
 - **Model ops are session-scoped.** `handle_model` sets a global TUI config
   override; `handle_chat_model` reads the effective model for a specific
   session's parked gremlin.
@@ -123,7 +135,7 @@ decision. Reports retain `server_decision` for the TUI's local-fallback explanat
 | Add a new op handler | Add the function in the appropriate sub-module, re-export via `mod.rs`, wire in `supervisor/mod.rs::dispatch_op`. |
 | Change launch behavior / inputs | `control.rs::handle_launch`, `parse_stage_inputs`, `validate_launch_inputs` |
 | Change stop behavior | `control.rs::handle_stop`, `stop_session_chat_gremlin` |
-| Change resume behavior | `control.rs::handle_resume`, `parallel_runtime_keys` |
+| Change resume behavior | `control.rs::handle_resume` (wire only), `../run_registry.rs::RunRegistry::resume_run`, `../../gremlin/resume.rs::Gremlin::prepare_resume_claimed` |
 | Change status output fields | `query.rs::handle_status` |
 | Change model resolution for TUI | `model.rs::handle_model`, `handle_chat_model` |
 | Change compaction logic | `model.rs::handle_compact` |
