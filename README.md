@@ -1177,6 +1177,9 @@ for calls rejected by a pre hook.
 
 ### settings.yaml skill overrides
 
+A skill's `when_to_use` frontmatter is appended to its description in the model's skill index (up to 1,536 combined characters), but not in the operator's `/skills` list.
+Skills with reserved names, invisible characters, unsafe whitespace, or angle brackets, and skills in a `synced` folder (case-insensitive), are skipped with a warning.
+
 Use `skill-overrides:` in `~/.config/gremlins/settings.yaml` or
 [project settings](#project-settings) to override individual skills by name:
 

@@ -34,6 +34,10 @@ pub struct Skill {
     #[serde(default)]
     pub description: String,
 
+    /// Guidance for choosing this skill, appended to the model index description.
+    #[serde(default)]
+    pub when_to_use: String,
+
     /// Arbitrary version string (Claude Code compatibility).
     #[serde(default)]
     pub version: String,
@@ -95,6 +99,7 @@ impl Default for Skill {
         Self {
             name: String::new(),
             description: String::new(),
+            when_to_use: String::new(),
             version: String::new(),
             author: String::new(),
             homepage: String::new(),
@@ -466,6 +471,23 @@ fn scan_skills_dir(root: &Path, source: SkillSource) -> Vec<LoadedSkill> {
 
         match parse_skill_file(&skill_md, &path, source) {
             Ok(skill) => {
+                let reason = if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("synced"))
+                {
+                    Some("reserved folder name")
+                } else {
+                    unsafe_name_reason(&skill.name)
+                };
+                if let Some(reason) = reason {
+                    log::warn!(
+                        "skills: skipping {:?} with name {:?}: {reason}",
+                        skill_md,
+                        skill.name
+                    );
+                    continue;
+                }
                 let files = list_skill_files(&path);
                 skills.push(LoadedSkill { skill, files });
             }
@@ -476,6 +498,27 @@ fn scan_skills_dir(root: &Path, source: SkillSource) -> Vec<LoadedSkill> {
     }
 
     skills
+}
+
+fn unsafe_name_reason(name: &str) -> Option<&'static str> {
+    static OTHER: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\p{C}").unwrap());
+
+    if OTHER.is_match(name) {
+        Some("name contains a Unicode Other character")
+    } else if name.starts_with(' ')
+        || name.ends_with(' ')
+        || name.contains("  ")
+        || name.chars().any(|c| c.is_whitespace() && c != ' ')
+    {
+        Some("name contains unsafe whitespace")
+    } else if name.contains(['<', '>']) {
+        Some("name contains an angle bracket")
+    } else if name == "anthropic-skills" || name.starts_with("anthropic-skills:") {
+        Some("reserved skill name")
+    } else {
+        None
+    }
 }
 
 /// List bundled files in a skill directory recursively, excluding `SKILL.md`.
@@ -553,9 +596,19 @@ pub fn render_index(skills: &[LoadedSkill]) -> String {
 fn render_model_entry(out: &mut String, skill: &Skill) {
     if skill.model_name_only {
         out.push_str(&format!("- **{}**\n", skill.name));
-    } else {
-        out.push_str(&format!("- **{}** — {}\n", skill.name, skill.description));
+        return;
     }
+
+    out.push_str(&format!("- **{}** — ", skill.name));
+    out.extend(
+        skill
+            .description
+            .chars()
+            .chain((!skill.when_to_use.is_empty()).then_some(' '))
+            .chain(skill.when_to_use.chars())
+            .take(1536),
+    );
+    out.push('\n');
 }
 
 /// Render the skill index for the operator's `/skills` command. Hides skills
@@ -880,6 +933,30 @@ mod tests {
     // ── Index rendering ──
 
     #[test]
+    fn model_index_includes_usage_guidance_within_character_limit() {
+        let description = "Convert documents to text.";
+        let when_to_use = format!("Use for scanned documents. {}", "é".repeat(1600));
+        let text = format!(
+            "---\nname: document-reader\ndescription: {description}\nwhen_to_use: {when_to_use}\n---\nRead the document.\n"
+        );
+        let skills = vec![LoadedSkill {
+            skill: parse_skill_text(&text).unwrap(),
+            files: vec![],
+        }];
+
+        let index = render_index(&skills);
+        let line = index.lines().find(|line| line.starts_with("- ")).unwrap();
+        let combined = line.strip_prefix("- **document-reader** — ").unwrap();
+        let expected: String = format!("{description} {when_to_use}")
+            .chars()
+            .take(1536)
+            .collect();
+        assert!(combined.starts_with("Convert documents to text. Use for scanned documents. "));
+        assert_eq!(combined.chars().count(), 1536);
+        assert_eq!(combined, expected);
+    }
+
+    #[test]
     fn render_index_omits_disable_model_invocation() {
         let skills = vec![
             LoadedSkill {
@@ -934,6 +1011,49 @@ mod tests {
     }
 
     // ── Discovery ──
+
+    #[test]
+    fn scan_loads_only_skills_with_safe_names_and_folders() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cases = [
+            ("valid", Some("Document reader")),
+            ("control", Some("bad\u{7}name")),
+            ("zero-width", Some("bad\u{200b}name")),
+            ("direction", Some("bad\u{202e}name")),
+            ("private-use", Some("bad\u{e000}name")),
+            ("unassigned", Some("bad\u{378}name")),
+            ("no-break-space", Some("bad\u{a0}name")),
+            ("tab", Some("bad\tname")),
+            ("double-space", Some("bad  name")),
+            ("leading-space", Some(" bad")),
+            ("trailing-space", Some("bad ")),
+            ("less-than", Some("bad<name")),
+            ("greater-than", Some("bad>name")),
+            ("reserved", Some("anthropic-skills")),
+            ("reserved-prefix", Some("anthropic-skills:reader")),
+            ("Synced", Some("otherwise-valid")),
+            ("anthropic-skills:fallback", None),
+        ];
+        for (folder, name) in cases {
+            let dir = tmp.path().join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            let content = match name {
+                Some(name) => format!(
+                    "---\nname: {}---\nRead documents.\n",
+                    serde_yaml::to_string(name).unwrap()
+                ),
+                None => "Read documents.\n".to_string(),
+            };
+            std::fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let skills = scan_skills_dir(tmp.path(), SkillSource::Project);
+        let names: Vec<_> = skills
+            .iter()
+            .map(|loaded| loaded.skill.name.as_str())
+            .collect();
+        assert_eq!(names, ["Document reader"]);
+    }
 
     #[test]
     fn scan_skips_dirs_without_skill_md() {
