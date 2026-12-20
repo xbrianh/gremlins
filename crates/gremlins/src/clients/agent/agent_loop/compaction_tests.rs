@@ -1,6 +1,7 @@
 use super::*;
 use crate::clients::agent::scripted::{
-    bash_call, done_call, finished_turn, scripted_turn, task_call, LoopFixture, Scripted, Step,
+    bash_call, done_call, finished_turn, request_tool_results, scripted_turn, task_call, LoopFixture,
+    Scripted, Step,
 };
 use crate::clients::execution_input::{Delivery, ExecutionIdentity, InputRegistry};
 use crate::clients::interactive::InteractiveSessionFactory;
@@ -66,7 +67,10 @@ async fn oversized_first_prompt_preserves_tool_results_without_compaction() {
     assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 0);
     let requests = fixture.model.requests();
     assert_eq!(requests.len(), 2);
-    assert!(format!("{:?}", requests[1].chat_history).contains("original tool evidence"));
+    let results = request_tool_results(&requests[1]);
+    assert!(results
+        .iter()
+        .any(|result| result.contains("original tool evidence")));
 }
 
 #[tokio::test]
