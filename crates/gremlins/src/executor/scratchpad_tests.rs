@@ -21,7 +21,7 @@ use crate::{
     model_uri::ModelURI,
 };
 use serde_json::json;
-use std::{fs, sync::Arc};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
 struct InterruptedBackend {
     script: ScriptedModel,
@@ -102,6 +102,10 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
         }
         let path = run.ensure_scratchpad().unwrap();
         assert!(!path.starts_with(run.cwd()));
+        for directory in [&*path, path.parent().unwrap()] {
+            let mode = fs::metadata(directory).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{} must be private", directory.display());
+        }
         let script = ScriptedModel::from_turns(
             "scratchpad-tools",
             [

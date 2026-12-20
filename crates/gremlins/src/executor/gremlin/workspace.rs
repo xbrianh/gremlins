@@ -220,7 +220,7 @@ impl Gremlin {
 
         self.clean_workspace();
         if let super::WorkDir::Persistent(path) = &self.scratchpad {
-            if let Err(error) = std::fs::remove_dir_all(path) {
+            if let Err(error) = super::scratchpad::remove(&self.scratchpad) {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     log::warn!(
                         "clean: could not remove scratchpad {}: {error}",
