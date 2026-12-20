@@ -1,6 +1,6 @@
 use super::LineFollower;
 use gremlins::events::CorrId;
-use gremlins::executor::{gremlin::Gremlin, state::contracts::StateError};
+use gremlins::executor::{gremlin::GremlinView, state::contracts::StateError};
 use gremlins::{log_record::LogRecord, StreamReader};
 use std::{
     collections::VecDeque,
@@ -105,9 +105,9 @@ pub struct Tick {
     pub end: Option<End>,
 }
 
-/// Owns one attempt's log reader. Consumers render lines and terminal status.
+/// Follows a persisted run through a read-only view, rendering lines and terminal status.
 pub struct LogFollow {
-    gremlin: Gremlin,
+    gremlin: GremlinView,
     follower: Option<LineFollower<StreamReader>>,
     ended: bool,
     tail: Option<usize>,
@@ -277,7 +277,7 @@ impl LogFollow {
         filter: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::parse(id, filter)?;
-        let gremlin = Gremlin::from(id)
+        let gremlin = GremlinView::from(id)
             .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
         let mut follow = Self {
             gremlin,
@@ -309,7 +309,7 @@ impl LogFollow {
         cancelled: Arc<AtomicBool>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::typed(id, filter, exact_run)?;
-        let gremlin = Gremlin::from(id)
+        let gremlin = GremlinView::from(id)
             .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
         let mut follow = Self {
             gremlin,
@@ -441,7 +441,7 @@ impl LogFollow {
     }
 
     pub fn id(&self) -> &str {
-        self.gremlin.id.as_str()
+        self.gremlin.id().as_str()
     }
 
     pub fn tick(&mut self) -> Tick {
@@ -486,7 +486,7 @@ impl LogFollow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gremlins::events::EventKind;
+    use gremlins::{events::EventKind, executor::gremlin::Gremlin};
     use std::{fs, io::Write, process::Command};
 
     fn history_record(kind: &str, text: &str, invocation: &str) -> LogRecord {

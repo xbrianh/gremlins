@@ -3,7 +3,7 @@ use super::{line_follower::LineFollower, ChatContext, Execution};
 use super::{transport::SessionTransport, ChatEvent, SessionEvent};
 use gremlins::{
     events::{EventKind, LogLevel},
-    executor::{gremlin::Gremlin, state::contracts::StateError},
+    executor::{gremlin::GremlinView, state::contracts::StateError},
     log_record::LogRecord,
     StreamReader,
 };
@@ -236,7 +236,7 @@ async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
         let result = tokio::task::spawn_blocking(move || {
             if follower.is_none() {
                 // The reserved run and its log may not exist until enqueue runs.
-                if let Ok(gremlin) = Gremlin::from(read_run.as_str()) {
+                if let Ok(gremlin) = GremlinView::from(read_run.as_str()) {
                     match gremlin.open_log() {
                         Ok(blob) => follower = Some(LineFollower::new(blob)),
                         Err(StateError::Io(error))

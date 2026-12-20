@@ -67,6 +67,16 @@ HOME shows eligible records from its own run’s log in order from the start of 
 
 Watch is separate from HOME and may skip events. Watch subscriptions carry lifecycle and status only. The daemon client owns reconnect and visible lagged, reconnecting, and reconnected notices. The TUI applies lifecycle boundaries immediately, without sequence cuts or replay state. The inline stream pane shows the selected stage's output, read from the run log by `watch_log.rs` (not from live record frames). Subscription IDs reject stale frames without coupling output to input ownership. `watch_seed.rs` discovers persisted active invocations on opening and reconnect; request generations reject stale reads, and boundaries received during a read win over its snapshot.
 
+### Store-backed Watch queries
+
+`store_queries.rs` opens one `GremlinView::from(id)` per saved-definition/history
+or reconnect query. Reuse that view for `definition_snapshot`, `parallel_tries`,
+and `open_log`, including inside `scan_watch_records`, so all reads stay on the
+same resolved attempt. Standalone parallel-tries refreshes also use a view.
+History log scans are best-effort after loading the saved definition; reconnect
+scan failures are surfaced through `WatchBoundaries`. Usage and other metadata
+queries retain their existing `Gremlin` accessors.
+
 ### Store-backed log follow
 
 `/log <id>` remains an unfiltered log view; it accepts no correlation flags.
@@ -74,7 +84,7 @@ For filtered history use CLI `gremlins log RUN --corr 'r:RUN:s:inspect'`
 (the `inspect` stage subtree). This
 adds no TUI behavior or new slash command. `/log <id>` starts
 `daemon_client::LogFollow`, owned locally by the event loop.
-It opens the run once with `Gremlin::from(id)` and uses its typed `open_log`,
+It opens the run once with `GremlinView::from(id)` and uses its typed `open_log`,
 `is_finished`, and `exit_code` accessors for tailing and appended lines.
 The TUI only renders returned lines and ending status: it never opens a log
 subscription, store, blob, or file handle. The 200 ms redraw tick drives follow;

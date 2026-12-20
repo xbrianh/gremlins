@@ -1396,7 +1396,7 @@ A bare newline could incorrectly commit valid but unterminated JSON usage.
 `LogRelay` still adds child prefixes, and the debug subscriber remains an
 independent consumer. The store has no log-specific API.
 
-Clients construct one `Gremlin::from(id)` per follow and use its typed
+Clients construct one `GremlinView::from(id)` per follow and use its typed
 `open_log()`, `is_finished()` and `exit_code()` accessors; they never obtain a
 store handle or name blobs. `open_log()` returns a `StreamReader` implementing
 `Read + Seek` through `StateStore::read_stream`, without a file handle or cached
@@ -1469,7 +1469,7 @@ On reconnect, clients show `reconnecting` / `reconnected` and re-read persisted
 active invocations rather than reconstructing lifecycle state from bus history.
 History comes only from the run's StateStore blobs.
 Operational log follow is separate: it reads the run's ordinary log blob through
-`Gremlin::open_log()`.
+`GremlinView::open_log()`.
 
 Control uses separate `op: "input"`, resolving a live inbox once by run id and
 `stage_run_id` (with optional stage validation). It acquires a supervisor-owned

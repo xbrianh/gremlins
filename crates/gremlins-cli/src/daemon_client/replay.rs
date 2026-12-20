@@ -4,7 +4,7 @@ use super::{
     transport::SessionTransport,
     SessionEvent,
 };
-use gremlins::{events::CorrId, executor::gremlin::Gremlin, log_record::LogRecord};
+use gremlins::{events::CorrId, executor::gremlin::GremlinView, log_record::LogRecord};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, future::Future, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -128,7 +128,7 @@ impl<'a> Replay<'a> {
     async fn catch_up(
         &mut self,
         reader: &mut Reader,
-        gremlin: &Gremlin,
+        gremlin: &GremlinView,
         boundary: &mut Option<Value>,
     ) -> Result<(), String> {
         loop {
@@ -191,7 +191,7 @@ impl<'a> Replay<'a> {
         }
     }
 
-    async fn forward(&mut self, reader: &mut Reader, gremlin: &Gremlin) -> Result<(), String> {
+    async fn forward(&mut self, reader: &mut Reader, gremlin: &GremlinView) -> Result<(), String> {
         let mut boundary = self.queued_boundary(reader).await;
         let result = self.catch_up(reader, gremlin, &mut boundary).await;
         self.flush_history().await;
@@ -209,25 +209,25 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 
-    async fn live(&mut self, gremlin: &Gremlin, corr: CorrId, n: usize) -> Result<(), String> {
+    async fn live(&mut self, gremlin: &GremlinView, corr: CorrId, n: usize) -> Result<(), String> {
         // Preserve controls already queued by alternate transports before scanning.
         for _ in 0..self.rx.len() {
             if let Ok(frame) = self.rx.try_recv() {
                 self.receive(Some(frame)).await;
             }
         }
-        let source = Gremlin::from(gremlin.id.as_str()).map_err(|e| e.to_string())?;
+        let source = GremlinView::from(gremlin.id().as_str()).map_err(|e| e.to_string())?;
         let (mut reader, tail) = self.during(Reader::open(source, corr, n)).await?;
         self.history(tail);
         self.forward(&mut reader, gremlin).await
     }
 }
 
-// This short-lived handshake result moves directly into run; keep Gremlin inline.
+// This short-lived handshake result moves directly into run; keep the view inline.
 #[allow(clippy::large_enum_variant)]
 enum Source {
     Finished(Reader, Vec<LogRecord>),
-    Live(Gremlin, stream::WatchStream, mpsc::Receiver<Value>),
+    Live(GremlinView, stream::WatchStream, mpsc::Receiver<Value>),
 }
 
 impl Source {
@@ -241,14 +241,14 @@ impl Source {
             return Err("session closed".to_owned());
         }
         let request = stream::watch_request(corr.clone())?;
-        let gremlin = Gremlin::from(corr.run().ok_or("watch corr must include a run")?)
+        let gremlin = GremlinView::from(corr.run().ok_or("watch corr must include a run")?)
             .map_err(|e| e.to_string())?;
         if gremlin.is_finished() {
             let (reader, tail) = Reader::open(gremlin, corr.clone(), n).await?;
             return Ok(Self::Finished(reader, tail));
         }
         let (watch, rx) =
-            stream::open_with_identity(transport, request, gremlin.id.to_string()).await?;
+            stream::open_with_identity(transport, request, gremlin.id().to_string()).await?;
         Ok(Self::Live(gremlin, watch, rx))
     }
 }

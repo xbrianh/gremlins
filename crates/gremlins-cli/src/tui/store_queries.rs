@@ -4,7 +4,7 @@ use std::{
     panic::{catch_unwind, UnwindSafe},
 };
 
-use gremlins::executor::gremlin::{list_runs, Gremlin, RunListing, RunUsage};
+use gremlins::executor::gremlin::{list_runs, Gremlin, GremlinView, RunListing, RunUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -124,12 +124,12 @@ enum ScanScope {
 
 /// Stream lifecycle candidates, batching all observed executions once.
 fn scan_watch_records(
-    gremlin: &Gremlin,
+    view: &GremlinView,
     tree: &mut super::stage_tree::StageTree,
     scope: ScanScope,
 ) -> Result<(), String> {
-    let blob = gremlin.open_log().map_err(|error| error.to_string())?;
-    let run = gremlin.id.to_string();
+    let blob = view.open_log().map_err(|error| error.to_string())?;
+    let run = view.id().to_string();
     let mut result = Ok(());
     tree.batch_executions(|tree| {
         result = crate::daemon_client::LineFollower::scan(blob, |line| {
@@ -161,14 +161,14 @@ fn scan_watch_records(
 /// Replay lifecycle records from the whole persisted log by streaming,
 /// retaining per-row lifecycle state, including execution timestamps and task/model metadata.
 fn watch_history(
-    gremlin: &Gremlin,
+    view: &GremlinView,
     definition: &gremlins::definition::StaticDefinition,
 ) -> WatchHistory {
-    let tries = gremlin.parallel_tries();
-    let mut tree = super::stage_tree::StageTree::new(gremlin.id.to_string());
+    let tries = view.parallel_tries();
+    let mut tree = super::stage_tree::StageTree::new(view.id().to_string());
     tree.load(definition);
     tree.set_tries(tries.as_ref());
-    let _ = scan_watch_records(gremlin, &mut tree, ScanScope::History);
+    let _ = scan_watch_records(view, &mut tree, ScanScope::History);
     WatchHistory {
         tries,
         statuses: tree.statuses(),
@@ -187,8 +187,8 @@ pub(super) fn fetch_watch_boundaries(
     tokio::task::spawn_blocking(move || {
         let run = id.clone();
         let result = store_read("watch boundaries", move || {
-            let gremlin = Gremlin::from(&run).map_err(|error| error.to_string())?;
-            scan_watch_records(&gremlin, &mut tree, ScanScope::Reconnect)?;
+            let view = GremlinView::from(&run).map_err(|error| error.to_string())?;
+            scan_watch_records(&view, &mut tree, ScanScope::Reconnect)?;
             Ok(tree.boundary_history())
         })
         .and_then(|result| result);
@@ -209,7 +209,9 @@ pub(super) fn fetch_watch_tries(
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
         let tries = store_read("parallel tries", || {
-            Gremlin::from(&id).ok().and_then(|g| g.parallel_tries())
+            GremlinView::from(&id)
+                .ok()
+                .and_then(|view| view.parallel_tries())
         })
         .ok()
         .flatten();
@@ -229,11 +231,11 @@ pub(super) fn fetch_watch_definition(
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
         let read = store_read("watch definition", || {
-            let gremlin = Gremlin::from(&id).map_err(|error| error.to_string())?;
-            let definition = gremlin
+            let view = GremlinView::from(&id).map_err(|error| error.to_string())?;
+            let definition = view
                 .definition_snapshot()
                 .map_err(|error| error.to_string())?;
-            let history = watch_history(&gremlin, &definition);
+            let history = watch_history(&view, &definition);
             Ok::<_, String>((Box::new(definition), history))
         })
         .and_then(|result| result);
@@ -586,8 +588,8 @@ mod tests {
         .unwrap();
         std::fs::write(persisted.join("log"), format!("{}\n", lines.join("\n"))).unwrap();
 
-        let gremlin = Gremlin::from(&id).unwrap();
-        let history = watch_history(&gremlin, &definition);
+        let view = GremlinView::from(&id).unwrap();
+        let history = watch_history(&view, &view.definition_snapshot().unwrap());
         assert!(history.statuses.flat_statuses().contains(&(
             RowKey::Execution {
                 path: "work".into(),

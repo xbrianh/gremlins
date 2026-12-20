@@ -164,7 +164,8 @@ Retired-run events and stale replies must be ignored.
 - Delivery is lag-tolerant: explicit `lagged` records report gaps without
   backpressuring producers.
 - History comes from the run's StateStore blobs, not watch. Operational log
-  follow reads through `Gremlin::open_log()`.
+  follow reads through `GremlinView::open_log()`; its live marker and exit reads observe completion
+  without obtaining write authority or initializing recovery.
 
 ## Key invariants
 

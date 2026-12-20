@@ -1,14 +1,19 @@
 //! Read-only access to a persisted run, without an executor runtime.
 
-use super::{validate_gremlin_id, GremlinId, GremlinStatus};
+use super::{validate_gremlin_id, DefinitionSnapshotError, GremlinId, GremlinStatus};
 use crate::config;
+use crate::definition::StaticDefinition;
+use crate::executor::state::contracts::{StateError, StreamReader, RUN_LOG_BLOB};
 use crate::executor::state::StateData;
 use crate::executor::{str_field, RunError};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-/// A persisted run status snapshot taken at open, with no mutation or runtime capability.
+/// Read-only access to a persisted run, with no mutation or runtime capability.
+/// Status is captured at open; log, completion, exit and definition reads are live.
 pub struct GremlinView {
+    id: GremlinId,
+    state: StateData,
     status: GremlinStatus,
 }
 
@@ -19,7 +24,47 @@ impl GremlinView {
         let mut status = GremlinStatus::from_tree(id.as_str(), &tree, state.state_dir());
         status.project_root = project_root_from_tree(&tree);
         status.bail_info = state.stage_error();
-        Ok(Self { status })
+        Ok(Self { id, state, status })
+    }
+
+    /// The validated identity of this run.
+    pub fn id(&self) -> &GremlinId {
+        &self.id
+    }
+
+    /// Open the live, seekable run log. A run that has not logged returns NotFound;
+    /// a removed run returns a run-state error instead.
+    pub fn open_log(&self) -> Result<StreamReader, StateError> {
+        match StreamReader::new(self.state.store_handle(), RUN_LOG_BLOB) {
+            Err(StateError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !self.state.store_ref().exists("state.json") =>
+            {
+                Err(StateError::Other("run state no longer exists".into()))
+            }
+            result => result,
+        }
+    }
+
+    /// Read the finished marker live, never the open-time status.
+    /// Once present, all run-owned streams are complete and the exit code is set.
+    pub fn is_finished(&self) -> bool {
+        super::is_finished(&self.state)
+    }
+
+    /// Read the current persisted exit code, not the open-time status.
+    pub fn exit_code(&self) -> Option<i32> {
+        super::exit_code(&self.state)
+    }
+
+    /// Read current persisted parallel-group tries keyed by structural path.
+    pub fn parallel_tries(&self) -> Option<Value> {
+        self.state.read_field("parallel_tries")
+    }
+
+    /// Decode the current authoritative committed definition without runtime setup.
+    pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
+        super::definition_snapshot_from_store(self.state.store_ref())
     }
 
     /// Return the status snapshot taken at open, including paths and current-attempt bail details.

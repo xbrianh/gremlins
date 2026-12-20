@@ -63,14 +63,19 @@ use crate::core::env_file;
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
-use crate::executor::state::contracts::{
-    StateError, StateStore, StreamReader, FINISHED_MARKER, RUN_LOG_BLOB,
-};
+use crate::executor::state::contracts::{StateError, StateStore, FINISHED_MARKER};
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
+
+fn definition_snapshot_from_store(
+    store: &dyn StateStore,
+) -> Result<StaticDefinition, DefinitionSnapshotError> {
+    let bytes = definition_bytes_from_store(store).map_err(DefinitionSnapshotError::Read)?;
+    StaticDefinition::deserialize_owned(&bytes).map_err(DefinitionSnapshotError::Parse)
+}
 
 /// Configuration knobs for [`Gremlin::init`].
 ///
@@ -415,6 +420,17 @@ impl Gremlin {
     }
 }
 
+fn is_finished(state: &StateData) -> bool {
+    state.store_ref().exists(FINISHED_MARKER)
+}
+
+fn exit_code(state: &StateData) -> Option<i32> {
+    state
+        .read_field("exit_code")
+        .and_then(|value| value.as_i64())
+        .and_then(|code| i32::try_from(code).ok())
+}
+
 impl Gremlin {
     /// Read metadata without loading the definition or initializing the runtime.
     pub fn status_view(&self) -> GremlinStatus {
@@ -444,23 +460,14 @@ impl Gremlin {
         status::active_invocations(&self.state.state_tree(), &self.state.state_dir())
     }
 
-    /// Read the committed definition. Only runs without a revision use the definition alias.
+    /// Read the authoritative committed definition.
     pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
         definition_bytes_from_store(self.state.store_ref())
     }
 
     /// Parse the saved definition without initializing or advancing the runtime.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
-        let bytes = self
-            .definition_bytes()
-            .map_err(DefinitionSnapshotError::Read)?;
-        StaticDefinition::deserialize_owned(&bytes).map_err(DefinitionSnapshotError::Parse)
-    }
-
-    /// Persisted parallel-group tries keyed by `/`-joined structural path,
-    /// each carrying the local `group` name and its child-id `ordinal`.
-    pub fn parallel_tries(&self) -> Option<serde_json::Value> {
-        self.state.read_field("parallel_tries")
+        definition_snapshot_from_store(self.state.store_ref())
     }
 
     /// Read artifact content, optionally selecting a JSON path.
@@ -488,33 +495,16 @@ impl Gremlin {
         .await
     }
 
-    /// Open the run log (append-only, newline-terminated lines) for reading.
-    /// Returns `NotFound` if the run has not logged yet.
-    pub fn open_log(&self) -> Result<StreamReader, StateError> {
-        match StreamReader::new(self.state.store_handle(), RUN_LOG_BLOB) {
-            Err(StateError::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && !self.state.store_ref().exists("state.json") =>
-            {
-                Err(StateError::Other("run state no longer exists".into()))
-            }
-            result => result,
-        }
-    }
-
     /// True once the finished marker exists. By the finished-marker guarantee,
     /// the log is complete and `exit_code()` is set when this returns true.
     /// Performs an uncached stat on every call.
     pub fn is_finished(&self) -> bool {
-        self.state.store_handle().exists(FINISHED_MARKER)
+        is_finished(&self.state)
     }
 
     /// The run's recorded exit code, if any (the same field status/info read).
     pub fn exit_code(&self) -> Option<i32> {
-        self.state
-            .read_field("exit_code")
-            .and_then(|value| value.as_i64())
-            .and_then(|code| i32::try_from(code).ok())
+        exit_code(&self.state)
     }
 
     /// Adapt a live executor to the model resolution inputs.
@@ -984,16 +974,26 @@ mod tests {
 
     #[tokio::test]
     async fn open_log_and_finished_read_the_store() {
+        use crate::executor::state::contracts::RUN_LOG_BLOB;
         use std::io::{Read, Seek, SeekFrom};
 
-        let dir = tempfile::tempdir().unwrap();
+        let _sandbox = Sandbox::new();
+        let state_dir = config::state_root().join("gr-log-reader-0001");
+        std::fs::create_dir_all(&state_dir).unwrap();
         let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
-            dir.path().to_path_buf(),
+            state_dir,
             None,
-            dir.path().to_path_buf(),
+            config::project_root(),
         );
-        gremlin.state.write_state(&Map::new()).unwrap();
-        assert!(matches!(gremlin.open_log(), Err(StateError::Io(error))
+        gremlin
+            .state
+            .write_state(
+                &serde_json::from_value(serde_json::json!({"id": "gr-log-reader"})).unwrap(),
+            )
+            .unwrap();
+        let view = GremlinView::from("gr-log-reader").unwrap();
+        assert_eq!(view.id().as_str(), "gr-log-reader");
+        assert!(matches!(view.open_log(), Err(StateError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound));
         let mut writer = gremlin
             .state
@@ -1003,7 +1003,7 @@ mod tests {
             .unwrap();
         writer.write(b"first\nsecond\n").await.unwrap();
         writer.flush().await.unwrap();
-        let mut reader = gremlin.open_log().unwrap();
+        let mut reader = view.open_log().unwrap();
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
         assert_eq!(text, "first\nsecond\n");
@@ -1015,13 +1015,13 @@ mod tests {
         assert_eq!(text, "third\n");
         assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
 
-        assert!(!gremlin.is_finished());
-        assert_eq!(gremlin.exit_code(), None);
+        assert!(!view.is_finished());
+        assert_eq!(view.exit_code(), None);
         gremlin.state.write_terminal_state(17);
-        assert!(gremlin.is_finished());
-        assert_eq!(gremlin.exit_code(), Some(17));
+        assert!(view.is_finished());
+        assert_eq!(view.exit_code(), Some(17));
         gremlin.state.store_handle().clear_finished().unwrap();
-        assert!(!gremlin.is_finished(), "finished checks must not be cached");
+        assert!(!view.is_finished(), "finished checks must not be cached");
     }
 
     #[test]

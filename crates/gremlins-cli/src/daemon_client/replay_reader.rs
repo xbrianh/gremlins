@@ -1,7 +1,7 @@
 use super::line_follower::LineFollower;
 use gremlins::{
     events::CorrId,
-    executor::{gremlin::Gremlin, state::contracts::StateError},
+    executor::{gremlin::GremlinView, state::contracts::StateError},
     log_record::LogRecord,
     StreamReader,
 };
@@ -39,7 +39,7 @@ impl Drop for Reader {
 
 impl Reader {
     pub(super) async fn open(
-        gremlin: Gremlin,
+        gremlin: GremlinView,
         corr: CorrId,
         n: usize,
     ) -> Result<(Reader, Vec<LogRecord>), String> {
@@ -97,7 +97,7 @@ impl Reader {
 }
 
 struct Worker {
-    gremlin: Gremlin,
+    gremlin: GremlinView,
     corr: CorrId,
     follower: Option<LineFollower<StreamReader>>,
     cancelled: Arc<AtomicBool>,

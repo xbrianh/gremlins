@@ -276,7 +276,7 @@ async fn handle_connection(
                     // control socket duplicates chat output and lets
                     // unrelated runs' stream events leak into other sessions.
                     // Log content is read from the run's store via
-                    // Gremlin::open_log(), not the session socket.
+                    // GremlinView::open_log(), not the session socket.
                     if kind.is_stream_event()
                         || matches!(kind, crate::events::EventKind::LogLine { .. })
                     {

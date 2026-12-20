@@ -40,7 +40,7 @@ async fn pass_through_batches_boundary_held_and_queued_frames() {
 #[tokio::test]
 async fn arrivals_during_disk_read_preserve_raw_boundary_and_same_key_payloads() {
     use super::super::replay_reader::scripted_reader;
-    use gremlins::{executor::gremlin::Gremlin, log_record::LogRecord};
+    use gremlins::{executor::gremlin::GremlinView, log_record::LogRecord};
 
     let root = gremlins::config::state_root();
     std::fs::create_dir_all(&root).unwrap();
@@ -56,7 +56,7 @@ async fn arrivals_during_disk_read_preserve_raw_boundary_and_same_key_payloads()
         json!({"id":run,"exit_code":null}).to_string(),
     )
     .unwrap();
-    let gremlin = Gremlin::from(run).unwrap();
+    let gremlin = GremlinView::from(run).unwrap();
     let record = |seq| json!({"seq":seq,"ts":seq,"corr_id":format!("r:{run}"),"event":{"type":"log_line","level":"info","line":"disk"}});
     let history = vec![record(1), record(2)];
     let mut boundary = record(3);
