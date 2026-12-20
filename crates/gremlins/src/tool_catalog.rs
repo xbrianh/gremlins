@@ -135,9 +135,10 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "LoadSkill",
-        description: "Load a chat skill by name. Use this when a task matches a skill's description from the available skills index. Returns the skill instructions, directory, and bundled-file listing. The instructions stay in effect for the rest of the conversation, including across compaction. Repeated loads return a short acknowledgement.",
+        description: "Load a chat skill by name. Use this when a task matches a skill's description from the available skills index. Returns the skill instructions, directory, and bundled-file listing. The instructions stay in effect for the rest of the conversation, including across compaction. A repeat load returns a short acknowledgement only if the rendered text matches what is retained for that skill; otherwise it returns the full rendered text.",
         fields: &[
             FieldSpec { name: "name", description: "Name of the skill to load", ty: "string", required: true, validated: true },
+            FieldSpec { name: "arguments", description: "Raw arguments to pass to the skill", ty: "string", required: false, validated: true },
         ],
         chat_only: true,
     },

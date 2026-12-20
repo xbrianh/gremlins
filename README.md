@@ -1175,6 +1175,27 @@ Definition hooks instead fail the stage without retry. Tool hooks do
 not run for `Done` or calls rejected by preflight; post hooks also do not run
 for calls rejected by a pre hook.
 
+### Skill arguments
+
+Pass text with `/skill <name> [arguments]` or the model's `LoadSkill` tool's optional `arguments` string. Quote a skill name containing spaces. In `SKILL.md`, `arguments` declares positional names as a space-separated string, comma-separated string, or YAML list (default: empty).
+
+Only the skill body expands these placeholders:
+
+| Placeholder | Becomes |
+|---|---|
+| `$ARGUMENTS` | The raw argument string, without leading or trailing blanks |
+| `$ARGUMENTS[N]`, `$N` | Argument N, counting from 0; unchanged if missing |
+| `$name`, for a name in `arguments` | The argument at that name's position, or nothing if missing |
+| `${GREMLINS_SKILL_DIR}`, `${CLAUDE_SKILL_DIR}` | The skill's directory |
+| `${GREMLINS_PROJECT_ROOT}`, `${CLAUDE_PROJECT_DIR}` | The project root |
+| `${GREMLINS_GREMLIN_ID}`, `${CLAUDE_SESSION_ID}` | The chat's run ID |
+
+Arguments split with shell quoting, so `"hello world"` is one argument; unbalanced quotes split on blanks instead. `$10` means argument 10. Named placeholders and `$ARGUMENTS` match only when not followed by a letter, digit, or underscore.
+
+One backslash escapes an argument placeholder and is removed: `\$1` becomes literal `$1`. Two backslashes remain and allow replacement. Other backslashes stay, including before `${...}`. Expansion makes one pass: inserted values are not expanded again. Unknown placeholders and `` !`command` `` text stay as written; no commands run.
+
+When arguments are supplied but no placeholder receives one, a blank line and `ARGUMENTS: <raw arguments>` are appended to the body. Descriptions, indexes, and bundled files are never expanded.
+
 ### settings.yaml skill overrides
 
 A skill's `when_to_use` frontmatter is appended to its description in the model's skill index (up to 1,536 combined characters), but not in the operator's `/skills` list.

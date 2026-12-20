@@ -1,3 +1,5 @@
+use super::app::SkillInvocation;
+
 #[derive(Debug)]
 pub enum StoreQuery {
     List,
@@ -25,17 +27,59 @@ pub enum CommandResult {
     /// Enter the full-screen gremlins watch table.
     ShowRuns,
     /// Send a named skill's instructions with the next operator message.
-    ActivateSkill(String),
+    ActivateSkill(SkillInvocation),
     /// List discovered skills grouped by source.
     ListSkills,
     /// Manage Bash background jobs in the current chat session.
     Background { action: String, id: Option<String> },
 }
 
+fn skill_command(rest: &str) -> CommandResult {
+    let rest = rest.trim_start();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut end = rest.len();
+    for (index, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() {
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            } else if ch.is_whitespace() {
+                end = index;
+                break;
+            }
+        }
+    }
+    if let Some(parts) = shlex::split(&rest[..end]) {
+        if let [name] = parts.as_slice() {
+            if !name.is_empty() {
+                return CommandResult::ActivateSkill(SkillInvocation {
+                    name: name.clone(),
+                    arguments: rest[end..].trim_start().to_string(),
+                });
+            }
+        }
+    }
+    CommandResult::Lines(vec![
+        "> /skill".to_string(),
+        "usage: /skill <name> [arguments]".to_string(),
+    ])
+}
+
 /// Parse `input` (minus the leading `/`) and dispatch.
 ///
 /// Returns `None` when the input is not a slash command (plain text).
 pub fn dispatch(input: &str) -> Option<CommandResult> {
+    if let Some(rest) = input.trim_start().strip_prefix("/skill") {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(skill_command(rest));
+        }
+    }
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
         return None;
@@ -250,16 +294,6 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
             })
         }
         "skills" => Some(CommandResult::ListSkills),
-        "skill" => {
-            let name = args.first().copied().unwrap_or("");
-            if name.is_empty() {
-                return Some(CommandResult::Lines(vec![
-                    "> /skill".to_string(),
-                    "usage: /skill <name>".to_string(),
-                ]));
-            }
-            Some(CommandResult::ActivateSkill(name.to_string()))
-        }
         "compact" => Some(CommandResult::SocketOp {
             op: "compact".to_string(),
             payload: serde_json::json!({"op": "compact"}),
@@ -316,7 +350,7 @@ fn help_text() -> Vec<String> {
             .to_string(),
         "  /config          — show this project's effective settings and the files read".to_string(),
         "  /skills          — list available operator skills".to_string(),
-        "  /skill <name>    — send skill instructions with the next message".to_string(),
+        "  /skill <name> [arguments] — queue skill instructions and raw arguments for the next message".to_string(),
         "  /compact         — compact conversation history to reduce context usage".to_string(),
         "  /chat            — chat is always active (type directly)".to_string(),
         "  /bg              — list this session's background commands".to_string(),

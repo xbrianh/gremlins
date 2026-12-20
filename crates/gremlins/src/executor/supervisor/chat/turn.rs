@@ -291,14 +291,19 @@ async fn run_turn(
     if wake {
         text = dynamic_preamble;
     } else {
-        for name in &requested_skills {
-            if let Some(loaded) = crate::skills::find_skill(&all_skills, name, false) {
+        for requested in &requested_skills {
+            if let Some(loaded) = crate::skills::find_skill(&all_skills, &requested.name, false) {
                 retained_content.push(crate::clients::conversation::RetainedContent {
                     key: loaded.skill.name.clone(),
-                    text: crate::skills::render_loaded_skill(loaded),
+                    text: crate::skills::render_loaded_skill(
+                        loaded,
+                        &requested.arguments,
+                        &project_root,
+                        id,
+                    ),
                 });
             } else {
-                unresolved_skills.push(name.as_str());
+                unresolved_skills.push(requested.name.as_str());
             }
         }
         if !retained_content.is_empty() {
@@ -878,7 +883,9 @@ mod tests {
             crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
         let directory = sandbox.join(".gremlins/skills/review");
         std::fs::create_dir_all(&directory).unwrap();
-        const BODY: &str = "Inspect every public interface before proposing a change.";
+        const BODY: &str = "Inspect every public interface before proposing a change: $ARGUMENTS";
+        const FIRST_ARGUMENTS: &str = "first interface";
+        const REPLACEMENT_ARGUMENTS: &str = "replacement interface";
         std::fs::write(
             directory.join("SKILL.md"),
             format!("---\nname: review\ndescription: Review interfaces\n---\n{BODY}\n"),
@@ -889,6 +896,7 @@ mod tests {
             [
                 reply_turn("First answer", "done"),
                 reply_turn("Second answer", "done"),
+                reply_turn("Third answer", "done"),
             ],
         );
         crate::clients::client::install_test_backend(
@@ -910,7 +918,14 @@ mod tests {
         let writer = ReplyWriter::new(output);
         let mut replies = BufReader::new(client).lines();
         let mut id = String::new();
-        for (index, skills) in [vec!["review"], vec![]].into_iter().enumerate() {
+        for (index, skills) in [
+            vec![json!({"name": "review", "arguments": FIRST_ARGUMENTS})],
+            vec![],
+            vec![json!({"name": "review", "arguments": REPLACEMENT_ARGUMENTS})],
+        ]
+        .into_iter()
+        .enumerate()
+        {
             handle_chat(&json!({"text": format!("Operator message {index}"), "turn": format!("turn-{index}"), "project_root": sandbox.path(), "skills": skills}), &writer, &registry, &session).await;
             let reply: serde_json::Value =
                 serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
@@ -945,17 +960,24 @@ mod tests {
                 text.contains("Operator message").then_some(text)
             })
             .collect();
-        assert_eq!(operator_messages.len(), 2);
+        assert_eq!(operator_messages.len(), 3);
         let (preamble, remainder) = operator_messages[0].split_once("\n---\n").unwrap();
         let (body, operator) = remainder.rsplit_once("\n---\n").unwrap();
         assert!(!preamble.contains(BODY));
         assert!(preamble.contains("Available skills"));
-        assert!(body.contains(BODY));
+        assert!(body.contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
+        assert!(!body.contains("$ARGUMENTS"));
         assert_eq!(operator, "Operator message 0");
-        assert!(!operator_messages[1].contains(BODY));
+        assert!(!operator_messages[1].contains("Inspect every public interface"));
+        assert!(!operator_messages[1].contains(FIRST_ARGUMENTS));
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].key, "review");
-        assert_eq!(retained[0].text, body);
+        let (_, remainder) = operator_messages[2].split_once("\n---\n").unwrap();
+        let (replacement_body, operator) = remainder.rsplit_once("\n---\n").unwrap();
+        assert_eq!(operator, "Operator message 2");
+        assert!(replacement_body.contains(&BODY.replace("$ARGUMENTS", REPLACEMENT_ARGUMENTS)));
+        assert!(!replacement_body.contains(FIRST_ARGUMENTS));
+        assert_eq!(retained[0].text, replacement_body);
         session.reinsert_gremlin(&id, gremlin).await;
         session.teardown(true).await;
     }

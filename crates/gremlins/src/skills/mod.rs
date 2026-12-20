@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+mod arguments;
+use arguments::replace_placeholders;
+
 // ---------------------------------------------------------------------------
 // Skill metadata (frontmatter)
 // ---------------------------------------------------------------------------
@@ -73,9 +76,13 @@ pub struct Skill {
 
     /// Tool allowlist. Parsed and validated but **not enforced** — tool
     /// filtering is out of scope for this pass.
-    #[serde(alias = "allowed-tools", deserialize_with = "deser_allowed_tools")]
+    #[serde(alias = "allowed-tools", deserialize_with = "deser_name_list")]
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+
+    /// Positional argument names, used by named body placeholders.
+    #[serde(default, deserialize_with = "deser_name_list")]
+    pub arguments: Vec<String>,
 
     /// Raw markdown body (everything after the `---` fence).
     #[serde(skip)]
@@ -108,6 +115,7 @@ impl Default for Skill {
             model_name_only: false,
             user_invocable: true,
             allowed_tools: Vec::new(),
+            arguments: Vec::new(),
             body: String::new(),
             dir: PathBuf::new(),
             source: SkillSource::Project,
@@ -183,7 +191,7 @@ where
 }
 
 /// Accept space-separated, comma-separated, and YAML list formats.
-fn deser_allowed_tools<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn deser_name_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -193,15 +201,15 @@ where
         type Value = Vec<String>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a string or list of tool names")
+            f.write_str("a string or list of names")
         }
 
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Vec<String>, E> {
-            Ok(split_tool_list(v))
+            Ok(split_name_list(v))
         }
 
         fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Vec<String>, E> {
-            Ok(split_tool_list(&v))
+            Ok(split_name_list(&v))
         }
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -220,7 +228,7 @@ where
 }
 
 /// Split a string on whitespace and commas.
-fn split_tool_list(s: &str) -> Vec<String> {
+fn split_name_list(s: &str) -> Vec<String> {
     s.split(|c: char| c.is_whitespace() || c == ',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -663,8 +671,24 @@ pub fn find_skill<'a>(
 }
 
 /// Render a skill body with its directory and bundled-resource listing.
-pub(crate) fn render_loaded_skill(loaded: &LoadedSkill) -> String {
-    let mut out = format!("### {}\n\n{}", loaded.skill.name, loaded.skill.body);
+pub(crate) fn render_loaded_skill(
+    loaded: &LoadedSkill,
+    raw_arguments: &str,
+    project_root: &Path,
+    run_id: &str,
+) -> String {
+    let (mut body, received) = replace_placeholders(
+        &loaded.skill.body,
+        raw_arguments,
+        &loaded.skill.arguments,
+        &loaded.skill.dir,
+        project_root,
+        run_id,
+    );
+    if !raw_arguments.trim().is_empty() && !received {
+        body.push_str(&format!("\n\nARGUMENTS: {}", raw_arguments.trim()));
+    }
+    let mut out = format!("### {}\n\n{}", loaded.skill.name, body);
     out.push_str(&format!(
         "\n\n**Skill directory:** `{}`\n",
         loaded.skill.dir.display()
@@ -733,23 +757,26 @@ mod tests {
 
     #[test]
     fn allowed_tools_space_separated() {
-        let yaml = "allowed-tools: Bash Read Grep\n";
+        let yaml = "allowed-tools: Bash Read Grep\narguments: issue target\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read", "Grep"]);
+        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     #[test]
     fn allowed_tools_comma_separated() {
-        let yaml = "allowed-tools: Bash, Read, Grep\n";
+        let yaml = "allowed-tools: Bash, Read, Grep\narguments: issue, target\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read", "Grep"]);
+        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     #[test]
     fn allowed_tools_yaml_list() {
-        let yaml = "allowed-tools:\n  - Bash\n  - Read\n";
+        let yaml = "allowed-tools:\n  - Bash\n  - Read\narguments:\n  - issue\n  - target\n";
         let skill: Skill = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(skill.allowed_tools, vec!["Bash", "Read"]);
+        assert_eq!(skill.arguments, vec!["issue", "target"]);
     }
 
     // ── Frontmatter parsing ──
@@ -1247,12 +1274,12 @@ mod tests {
     }
 
     #[test]
-    fn split_tool_list_handles_mixed_separators() {
+    fn split_name_list_handles_mixed_separators() {
         assert_eq!(
-            split_tool_list("Bash Read, Grep"),
+            split_name_list("Bash Read, Grep"),
             vec!["Bash", "Read", "Grep"]
         );
-        assert_eq!(split_tool_list(""), Vec::<String>::new());
-        assert_eq!(split_tool_list("  ,  "), Vec::<String>::new());
+        assert_eq!(split_name_list(""), Vec::<String>::new());
+        assert_eq!(split_name_list("  ,  "), Vec::<String>::new());
     }
 }

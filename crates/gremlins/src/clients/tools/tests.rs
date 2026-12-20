@@ -1302,43 +1302,55 @@ async fn load_skill_rejects_disable_model_invocation() {
 #[tokio::test]
 async fn load_skill_returns_and_retains_full_content() {
     let _lock = EnvGuard::lock();
-    let mut c = ctx(&tmp());
-    let skill = crate::skills::Skill {
-        name: "pdf".into(),
-        description: "PDF skill".into(),
-        body: "SECRET SKILL BODY".into(),
-        dir: PathBuf::from("/tmp/pdf-skill"),
-        ..Default::default()
-    };
-    let loaded = crate::skills::LoadedSkill {
-        skill,
-        files: vec![
-            PathBuf::from("scripts/render.py"),
-            PathBuf::from("reference.md"),
-        ],
-    };
-    c.discovered_skills = Arc::new(vec![loaded]);
-    let conversation = crate::clients::conversation::ConversationStub::new("");
-    let args = serde_json::json!({"name": "pdf"});
-    let result = load_skill_invoke(&c, &conversation, &args).await.unwrap();
-    assert_eq!(result.status, ToolStatus::Succeeded);
-    for expected in [
-        "SECRET SKILL BODY",
-        "/tmp/pdf-skill",
-        "scripts/render.py",
-        "reference.md",
+    for (body, rendered_body) in [
+        (
+            "SECRET SKILL BODY: $ARGUMENTS",
+            "SECRET SKILL BODY: report.pdf",
+        ),
+        (
+            "SECRET SKILL BODY",
+            "SECRET SKILL BODY\n\nARGUMENTS: report.pdf",
+        ),
     ] {
-        assert!(
-            result.text.contains(expected),
-            "missing {expected}: {}",
-            result.text
-        );
+        let mut c = ctx(&tmp());
+        let skill = crate::skills::Skill {
+            name: "pdf".into(),
+            description: "PDF skill".into(),
+            body: body.into(),
+            dir: PathBuf::from("/tmp/pdf-skill"),
+            ..Default::default()
+        };
+        let loaded = crate::skills::LoadedSkill {
+            skill,
+            files: vec![
+                PathBuf::from("scripts/render.py"),
+                PathBuf::from("reference.md"),
+            ],
+        };
+        c.discovered_skills = Arc::new(vec![loaded]);
+        let conversation = crate::clients::conversation::ConversationStub::new("");
+        let args = serde_json::json!({"name": "pdf", "arguments": "report.pdf"});
+        let result = load_skill_invoke(&c, &conversation, &args).await.unwrap();
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        for expected in [
+            rendered_body,
+            "/tmp/pdf-skill",
+            "scripts/render.py",
+            "reference.md",
+        ] {
+            assert!(
+                result.text.contains(expected),
+                "missing {expected}: {}",
+                result.text
+            );
+        }
+        assert!(!result.text.contains("$ARGUMENTS"), "{}", result.text);
+        let retained = result
+            .retained_content
+            .expect("successful load retains the full skill");
+        assert_eq!(retained.key, "pdf");
+        assert_eq!(retained.text, result.text);
     }
-    let retained = result
-        .retained_content
-        .expect("successful load retains the full skill");
-    assert_eq!(retained.key, "pdf");
-    assert_eq!(retained.text, result.text);
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ mod turn;
 mod turn_runner;
 
 pub(crate) use super::chat_handle::ChatGremlinHandle;
-use super::prompt_msg::PromptMsg;
+use super::prompt_msg::{PromptMsg, RequestedSkill};
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;
@@ -129,14 +129,18 @@ pub(crate) async fn handle_chat(
     // only on the in-memory `Gremlin.env` — never persisted to state or logs.
     let env = resolve_chat_env(request, base_process_env());
 
-    // Optional names whose instructions go with this operator message.
-    // The TUI sends queued `/skill` names once; wakes send no names.
-    let requested_skills: Vec<String> = request
+    // The TUI sends queued skills and arguments once; wakes send none.
+    let requested_skills: Vec<RequestedSkill> = request
         .get("skills")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
+                .filter_map(|v| {
+                    Some(RequestedSkill {
+                        name: v.get("name")?.as_str()?.to_owned(),
+                        arguments: v.get("arguments")?.as_str()?.to_owned(),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();

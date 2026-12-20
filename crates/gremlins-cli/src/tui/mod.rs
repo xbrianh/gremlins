@@ -1417,7 +1417,7 @@ fn build_chat_request(
     project_root: &str,
     context: &str,
     env: &HashMap<String, String>,
-    skills: &[String],
+    skills: &[app::SkillInvocation],
 ) -> serde_json::Value {
     let mut request = serde_json::json!({
         "op": "chat",
@@ -1430,19 +1430,17 @@ fn build_chat_request(
     }
     // Always send the skills array — even when empty — so the daemon knows
     // the full active set and `/clear` resets it.
-    request["skills"] = serde_json::Value::Array(
-        skills
-            .iter()
-            .map(|s| serde_json::Value::String(s.clone()))
-            .collect(),
-    );
+    request["skills"] = skills
+        .iter()
+        .map(|skill| serde_json::json!({"name": skill.name, "arguments": skill.arguments}))
+        .collect();
     request
 }
 
 async fn enrich_chat_request(
     input: String,
     project_root: String,
-    skills: Vec<String>,
+    skills: Vec<app::SkillInvocation>,
 ) -> serde_json::Value {
     const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
     let deadline = Instant::now() + CONTEXT_TIMEOUT;
@@ -1492,11 +1490,20 @@ fn send_chat_input<B: ratatui::backend::Backend>(
 }
 
 /// Queue a validated operator skill without duplicating pending instructions.
-fn queue_skill(app: &mut App, name: String) -> String {
-    if !app.pending_skills.contains(&name) {
-        app.pending_skills.push(name.clone());
+fn queue_skill(app: &mut App, invocation: app::SkillInvocation) -> String {
+    let name = invocation.name.clone();
+    let message =
+        format!("> /skill {name}\nskill {name:?} instructions will be sent with the next message");
+    if let Some(pending) = app
+        .pending_skills
+        .iter_mut()
+        .find(|skill| skill.name == name)
+    {
+        *pending = invocation;
+    } else {
+        app.pending_skills.push(invocation);
     }
-    format!("> /skill {name}\nskill {name:?} instructions will be sent with the next message")
+    message
 }
 
 /// Both operator prompts and completion wakes use the same enriched transport.
@@ -2459,7 +2466,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     CommandResult::Quit => {
                                         break;
                                     }
-                                    CommandResult::ActivateSkill(name) => {
+                                    CommandResult::ActivateSkill(invocation) => {
+                                        let name = &invocation.name;
                                         let skills = match discover_current_project_skills() {
                                             Ok(skills) => skills,
                                             Err(error) => {
@@ -2467,9 +2475,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                                 continue;
                                             }
                                         };
-                                        match gremlins::skills::find_skill(&skills, &name, false) {
+                                        match gremlins::skills::find_skill(&skills, name, false) {
                                             Some(_) => {
-                                                live_area.push_transcript_line(queue_skill(&mut app, name));
+                                                live_area.push_transcript_line(queue_skill(&mut app, invocation));
                                             }
                                             None => {
                                                 live_area.push_transcript_line(format!(
@@ -3749,7 +3757,11 @@ mod tests {
         let target = app.session_chat_target();
         screen_app::select_conversation(&mut live, &mut app, target);
 
-        for command in ["/skill review", "/skill testing", "/skill review"] {
+        for command in [
+            "/skill \"code review\" old arguments",
+            "/skill testing",
+            "/skill \"code review\" \"quoted  arguments\" --literal 'unfinished  ",
+        ] {
             let Some(commands::CommandResult::ActivateSkill(name)) = commands::dispatch(command)
             else {
                 panic!("expected a skill command");
@@ -3761,7 +3773,10 @@ mod tests {
             (None, serde_json::json!([])),
             (
                 Some("review this change".into()),
-                serde_json::json!(["review", "testing"]),
+                serde_json::json!([
+                    {"name": "code review", "arguments": "\"quoted  arguments\" --literal 'unfinished  "},
+                    {"name": "testing", "arguments": ""}
+                ]),
             ),
             (Some("now summarize".into()), serde_json::json!([])),
         ] {
@@ -4135,11 +4150,21 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("Cargo.toml"), "").unwrap();
         let root = project.path().to_string_lossy().into_owned();
-        let request =
-            super::enrich_chat_request("hello".into(), root.clone(), vec!["pdf".into()]).await;
+        let request = super::enrich_chat_request(
+            "hello".into(),
+            root.clone(),
+            vec![super::app::SkillInvocation {
+                name: "pdf".into(),
+                arguments: String::new(),
+            }],
+        )
+        .await;
         assert_eq!(request["text"], "hello");
         assert_eq!(request["project_root"], root);
-        assert_eq!(request["skills"], serde_json::json!(["pdf"]));
+        assert_eq!(
+            request["skills"],
+            serde_json::json!([{"name": "pdf", "arguments": ""}])
+        );
         assert!(request["context"]
             .as_str()
             .unwrap()
@@ -4173,9 +4198,21 @@ mod tests {
     fn chat_request_always_includes_skills_array() {
         let env = HashMap::new();
         // Skills present.
-        let req = build_chat_request("hello", "/p", "", &env, &["pdf".to_string()]);
+        let req = build_chat_request(
+            "hello",
+            "/p",
+            "",
+            &env,
+            &[super::app::SkillInvocation {
+                name: "pdf".to_string(),
+                arguments: String::new(),
+            }],
+        );
         assert_eq!(req["skills"].as_array().unwrap().len(), 1);
-        assert_eq!(req["skills"][0], "pdf");
+        assert_eq!(
+            req["skills"][0],
+            serde_json::json!({"name": "pdf", "arguments": ""})
+        );
         // Skills empty (so /clear resets the daemon).
         let req = build_chat_request("hello", "/p", "", &env, &[]);
         assert_eq!(req["skills"].as_array().unwrap().len(), 0);

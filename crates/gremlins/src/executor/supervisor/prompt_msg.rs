@@ -13,6 +13,11 @@ use std::sync::Arc;
 use crate::model_uri::ModelURI;
 use crate::skills::LoadedSkill;
 
+pub(crate) struct RequestedSkill {
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+}
+
 pub(crate) enum WakeDecision {
     Empty,
     Admitted(tokio::sync::oneshot::Sender<()>),
@@ -50,8 +55,8 @@ pub(crate) struct PromptMsg {
     pub(crate) project_root: PathBuf,
     /// The operator's environment for this turn.
     pub(crate) env: HashMap<String, String>,
-    /// Skill names whose instructions accompany the operator's next message.
-    pub(crate) requested_skills: Vec<String>,
+    /// Skills and raw arguments accompanying the operator's next message.
+    pub(crate) requested_skills: Vec<RequestedSkill>,
     /// Every skill discovered under the project root this turn.
     pub(crate) all_skills: Arc<Vec<LoadedSkill>>,
 }

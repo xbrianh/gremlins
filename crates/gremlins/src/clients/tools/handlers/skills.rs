@@ -46,9 +46,19 @@ pub(crate) async fn load_skill_invoke(
             "Error: skill {name:?} is not available for model invocation"
         ));
     }
+    let arguments = args.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
+    let project_root = ctx
+        .cwd
+        .as_deref()
+        .ok_or("Error: missing working directory for LoadSkill tool")?;
+    let run_id = ctx
+        .route
+        .corr_id
+        .run()
+        .ok_or("Error: missing run ID for LoadSkill tool")?;
     let item = RetainedContent {
         key: loaded.skill.name.clone(),
-        text: crate::skills::render_loaded_skill(loaded),
+        text: crate::skills::render_loaded_skill(loaded, arguments, project_root, run_id),
     };
     let already_loaded = conv
         .retained_content()
