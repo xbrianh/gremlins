@@ -20,7 +20,7 @@ pub(crate) struct WebSearchTool;
 
 #[async_trait]
 impl ToolHandler for WebSearchTool {
-    fn skills_gated(&self) -> bool {
+    fn chat_only(&self) -> bool {
         true
     }
 

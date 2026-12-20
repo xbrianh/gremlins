@@ -37,7 +37,7 @@ pub(crate) async fn invoke_with_conversation(
     }
 
     // Short-circuit Landscape when PathContext has a pre-resolved outline
-    // for the requested file path. This runs after skills-gated gating,
+    // for the requested file path. This runs after chat-only gating,
     // argument parsing/validation, and sandbox checks so malformed or
     // out-of-sandbox calls still fail normally; only a call that would
     // otherwise be dispatched is served from the cache (skipping the I/O of
@@ -67,14 +67,14 @@ fn preflight(
 ) -> Result<(&'static dyn super::registry::ToolHandler, Option<String>), String> {
     let unknown = || format!("Error: unknown tool {name}");
     let handler = global_registry().handlers.get(name);
-    let skills_available = ctx.discovered_skills.is_some();
-    let skills_gated = handler.is_some_and(|handler| handler.skills_gated());
-    if skills_gated && !skills_available {
+    let is_chat_turn = ctx.is_chat_turn;
+    let chat_only = handler.is_some_and(|handler| handler.chat_only());
+    if chat_only && !is_chat_turn {
         return Err(unknown());
     }
     if let Some(allowed) = &ctx.allowed_tools {
-        let skills_bypass = skills_gated && skills_available;
-        if !always_available(name) && !skills_bypass && !allowed.iter().any(|n| n == name) {
+        let chat_bypass = chat_only && is_chat_turn;
+        if !always_available(name) && !chat_bypass && !allowed.iter().any(|n| n == name) {
             return Err(unknown());
         }
     }

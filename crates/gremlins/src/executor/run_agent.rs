@@ -429,6 +429,7 @@ pub(crate) async fn run_agent_with_client(
         cancel_token: gremlin.cancel_token.clone(),
         background_commands: gremlin.background_commands.clone(),
         prepopulated_conversation,
+        is_chat_turn: gremlin.is_chat_turn,
         discovered_skills: gremlin.discovered_skills.clone(),
         extra_sandbox_roots: gremlin.extra_sandbox_roots.clone(),
         path_context: {

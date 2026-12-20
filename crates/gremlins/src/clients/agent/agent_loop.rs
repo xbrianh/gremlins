@@ -897,11 +897,12 @@ pub(crate) async fn run_agent_loop(
             },
         ),
         discovered_skills: ctx.params.discovered_skills.clone(),
+        is_chat_turn: ctx.params.is_chat_turn,
         path_context: ctx.params.path_context.clone(),
     };
     let tool_defs = tools::tool_definitions(
         opts.tool_filter,
-        ctx.params.discovered_skills.is_some(),
+        ctx.params.is_chat_turn,
         opts.tool_mode,
         tool_ctx.background_commands.is_some(),
     );
@@ -1023,14 +1024,12 @@ pub(crate) async fn run_agent_loop_nested(
         single_turn: false,
         compaction: false,
     };
-    // Nested loops never expose LoadSkill even when the parent has skills.
-    // `tool_definitions(…, false, …)` omits skills-gated tools from the
-    // schema entirely; clearing `discovered_skills` is defense-in-depth at
-    // the dispatch/handler layers so a sub-agent cannot emit SkillLoaded
-    // attributed to the parent run.
+    // Nested loops never expose chat-only tools. Omit their definitions and
+    // disable them at dispatch so workers cannot activate skills for the parent.
     let tool_defs = tools::tool_definitions(tool_filter, false, ToolMode::Full, false);
     let mut nested_tool_ctx = tool_ctx.clone();
-    nested_tool_ctx.discovered_skills = None;
+    nested_tool_ctx.is_chat_turn = false;
+    nested_tool_ctx.discovered_skills = Arc::default();
     nested_tool_ctx.background_commands = None;
     // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
@@ -1457,7 +1456,8 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
             CorrId::new().with_run("agent-loop-tool-test"),
             EventContext::default(),
         ),
-        discovered_skills: None,
+        discovered_skills: Arc::default(),
+        is_chat_turn: false,
         path_context: PathContext::default(),
     }
 }

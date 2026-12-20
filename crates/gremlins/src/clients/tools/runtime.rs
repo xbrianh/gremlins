@@ -101,12 +101,9 @@ pub(crate) struct AgentLoopRuntime {
     pub(crate) route: EventRoute,
     /// Discovered skills for this session. Session-bound so concurrent chat
     /// sessions resolve their own project's skills instead of a shared slot.
-    /// When `None`, skills-gated tools (Mischief, WebSearch) are rejected at
-    /// dispatch; LoadSkill is gated inside its own handler. When `Some`, they
-    /// bypass the tool filter.
-    /// `Some(empty_vec)` is a valid "skills configured but none discovered"
-    /// state — `LoadSkill` itself checks for individual names.
-    pub(crate) discovered_skills: Option<Arc<Vec<crate::skills::LoadedSkill>>>,
+    pub(crate) discovered_skills: Arc<Vec<crate::skills::LoadedSkill>>,
+    /// Whether this run is a chat turn and may use chat-only tools.
+    pub(crate) is_chat_turn: bool,
     /// Pre-resolved file-path context for short-circuiting discovery tools.
     /// Populated by the chat supervisor from the operator prompt and project
     /// root; empty for headless pipelines.

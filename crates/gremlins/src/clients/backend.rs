@@ -67,7 +67,9 @@ pub struct RunParams {
     pub(crate) prepopulated_conversation: Box<dyn Conversation>,
     /// Discovered skills for this session. Session-bound so concurrent chat
     /// sessions resolve their own project's skills instead of a shared slot.
-    pub(crate) discovered_skills: Option<Arc<Vec<crate::skills::LoadedSkill>>>,
+    pub(crate) discovered_skills: Arc<Vec<crate::skills::LoadedSkill>>,
+    /// Whether this run is a chat turn and may use chat-only tools.
+    pub(crate) is_chat_turn: bool,
     /// Additional filesystem roots to add to the tool sandbox beyond the
     /// worktree and artifact directory. Threaded from [`GremlinConfig`].
     pub extra_sandbox_roots: Vec<PathBuf>,
@@ -112,7 +114,8 @@ impl RunParams {
             task_models: None,
             cancel_token: None,
             prepopulated_conversation: crate::conversation::new_blank_for_run_params(),
-            discovered_skills: None,
+            discovered_skills: Arc::default(),
+            is_chat_turn: false,
             extra_sandbox_roots: Vec::new(),
             path_context: crate::clients::path_context::PathContext::default(),
         }
@@ -148,6 +151,7 @@ impl Clone for RunParams {
             cancel_token: self.cancel_token.clone(),
             prepopulated_conversation: self.prepopulated_conversation.clone(),
             discovered_skills: self.discovered_skills.clone(),
+            is_chat_turn: self.is_chat_turn,
             extra_sandbox_roots: self.extra_sandbox_roots.clone(),
             path_context: self.path_context.clone(),
         }

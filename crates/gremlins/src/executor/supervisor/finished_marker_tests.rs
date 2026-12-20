@@ -428,7 +428,8 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             turn: 0,
             id_prefix: String::new(),
             event_payload_id: String::new(),
-            discovered_skills: None,
+            is_chat_turn: false,
+            discovered_skills: Arc::default(),
             path_context: Default::default(),
         };
         // exec preserves the printed PID, so ESRCH proves the direct child was

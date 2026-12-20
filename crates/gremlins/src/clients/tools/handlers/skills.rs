@@ -11,7 +11,7 @@ pub(crate) struct LoadSkillTool;
 
 #[async_trait]
 impl ToolHandler for LoadSkillTool {
-    fn skills_gated(&self) -> bool {
+    fn chat_only(&self) -> bool {
         true
     }
 
@@ -41,10 +41,7 @@ pub(crate) async fn load_skill_invoke(
         .and_then(|v| v.as_str())
         .ok_or("Error: missing 'name' for LoadSkill tool")?;
 
-    let discovered = ctx
-        .discovered_skills
-        .as_ref()
-        .ok_or("Error: LoadSkill is only available in chat sessions")?;
+    let discovered = &ctx.discovered_skills;
     // Look up the skill by name.
     let loaded = crate::skills::find_skill(discovered, name, true)
         .ok_or_else(|| format!("Error: skill {name:?} not found"))?;

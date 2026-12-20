@@ -189,7 +189,8 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),
-        discovered_skills: None,
+        is_chat_turn: false,
+        discovered_skills: Arc::default(),
         path_context: Default::default(),
     };
     let outcome = crate::clients::tools::handlers::bash::bash_invoke(
@@ -339,7 +340,8 @@ async fn background_notices_follow_wake_delivery() {
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),
-        discovered_skills: None,
+        is_chat_turn: false,
+        discovered_skills: Arc::default(),
         path_context: Default::default(),
     };
     let outcome = crate::clients::tools::handlers::bash::bash_invoke(

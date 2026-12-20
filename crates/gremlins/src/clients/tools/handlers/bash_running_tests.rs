@@ -26,7 +26,8 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),
-        discovered_skills: None,
+        discovered_skills: Arc::default(),
+        is_chat_turn: false,
         path_context: Default::default(),
     }
 }

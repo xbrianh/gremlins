@@ -81,11 +81,10 @@ pub(crate) trait ToolHandler: Send + Sync {
         Vec::new()
     }
 
-    /// Whether this tool requires skills availability and should be rejected
-    /// when skills are unavailable. The dispatch layer gates on this instead
-    /// of comparing tool names. Mischief, WebSearch, and LoadSkill return
-    /// `true`.
-    fn skills_gated(&self) -> bool {
+    /// Whether this tool is available only in chat turns. The dispatch layer
+    /// gates on this instead of comparing tool names. Mischief, WebSearch,
+    /// and LoadSkill return `true`.
+    fn chat_only(&self) -> bool {
         false
     }
 

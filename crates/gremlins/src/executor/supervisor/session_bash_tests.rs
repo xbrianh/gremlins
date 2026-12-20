@@ -99,7 +99,8 @@ async fn session_background_lifecycle() {
             turn: 0,
             id_prefix: String::new(),
             event_payload_id: String::new(),
-            discovered_skills: None,
+            is_chat_turn: false,
+            discovered_skills: Arc::default(),
             path_context: Default::default(),
         };
         let (_subscription, mut events) = crate::events::subscribe_run(&id);

@@ -3,9 +3,7 @@ use rig_core::completion::ToolDefinition;
 
 use crate::tool_catalog::{ToolSpec, TOOL_SPECS};
 
-use super::tool_specs::{
-    always_available, is_skills_gated, MAX_CONCURRENT_TOOLS, TASK_MAX_PER_TURN,
-};
+use super::tool_specs::{always_available, is_chat_only, MAX_CONCURRENT_TOOLS, TASK_MAX_PER_TURN};
 
 /// Build the JSON-schema `parameters` object for a tool from its [`ToolSpec`].
 /// Field names, descriptions and the `required` set all come from the table;
@@ -75,7 +73,7 @@ fn tool_parameters(spec: &ToolSpec, background_available: bool) -> serde_json::V
 
 pub(crate) fn tool_definitions(
     filter: Option<&[String]>,
-    skills_available: bool,
+    is_chat_turn: bool,
     mode: super::tool_specs::ToolMode,
     background_available: bool,
 ) -> Vec<ToolDefinition> {
@@ -84,11 +82,10 @@ pub(crate) fn tool_definitions(
     }
     let mut all: Vec<ToolDefinition> = Vec::new();
     for spec in TOOL_SPECS {
-        // Skills-gated tools are omitted from tool definitions when skills
-        // are unavailable. The `skills_gated` flag on ToolSpec is the single
-        // source of truth for this — it matches the `skills_gated()` trait hook
-        // on the corresponding handler.
-        if spec.skills_gated && !skills_available {
+        // Chat-only tools are omitted outside chat turns. The `chat_only`
+        // flag on ToolSpec matches the `chat_only()` trait hook on the
+        // corresponding handler.
+        if spec.chat_only && !is_chat_turn {
             continue;
         }
         let description = spec
@@ -107,7 +104,7 @@ pub(crate) fn tool_definitions(
             .into_iter()
             .filter(|t| {
                 always_available(&t.name)
-                    || (skills_available && is_skills_gated(&t.name))
+                    || (is_chat_turn && is_chat_only(&t.name))
                     || names.iter().any(|n| n == &t.name)
             })
             .collect(),

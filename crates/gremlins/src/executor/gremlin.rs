@@ -337,8 +337,10 @@ pub struct Gremlin {
     /// parallel group's `model:` (or its outer composite's `model:`) keeps
     /// beating the selected profile's stage map.
     pub(crate) enclosing_model: Option<ModelURI>,
-    /// Skills discovered at turn start (skills session).
-    pub(crate) discovered_skills: Option<Arc<Vec<crate::skills::LoadedSkill>>>,
+    /// Whether this run is a chat turn and may use chat-only tools.
+    pub(crate) is_chat_turn: bool,
+    /// Skills discovered for this session at turn start.
+    pub(crate) discovered_skills: Arc<Vec<crate::skills::LoadedSkill>>,
     /// Additional sandbox roots carried forward from [`GremlinConfig`].
     /// Threaded through [`Gremlin::cwd_extra_sandbox_roots`] →
     /// [`crate::clients::backend::RunParams::extra_sandbox_roots`] →
@@ -616,7 +618,8 @@ impl Gremlin {
             clean_cmds: Vec::new(),
             enclosing_task_models,
             enclosing_model,
-            discovered_skills: None,
+            is_chat_turn: false,
+            discovered_skills: Arc::default(),
             extra_sandbox_roots: Vec::new(),
             native_definition: None,
             accounting: Default::default(),

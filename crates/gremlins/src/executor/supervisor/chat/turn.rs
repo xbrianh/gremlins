@@ -361,7 +361,8 @@ async fn run_turn(
     // later turn's environment / project root must replace the earlier ones.
     gremlin.project_root = project_root;
     gremlin.env = env;
-    gremlin.discovered_skills = Some(Arc::clone(&all_skills));
+    gremlin.is_chat_turn = true;
+    gremlin.discovered_skills = Arc::clone(&all_skills);
     // Checkpoint before set_pending consumes a prior interruption notice.
     // Restore it if cancellation wins before stage execution, including after
     // next_stage has advanced the conversation artifact slot.
