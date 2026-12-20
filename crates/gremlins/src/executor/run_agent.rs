@@ -25,12 +25,13 @@ use crate::executor::agent_runner::{
 };
 use crate::executor::chat_conversation::{
     chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
-    persist_chat_conversation_turn_with_context, persist_compacted_conversation_with_context,
-    restore_chat_snapshot,
+    persist_chat_conversation_replacement_with_context,
+    persist_chat_conversation_turn_with_context, restore_chat_snapshot, ChatTurnHistory,
 };
 #[cfg(test)]
 use crate::executor::chat_conversation::{
-    conversation_uri, persist_chat_conversation_turn, read_chat_conversation_with_context,
+    conversation_uri, persist_chat_conversation_turn, persist_compacted_conversation_with_context,
+    read_chat_conversation_with_context,
 };
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::contracts::Checkout;
@@ -256,6 +257,7 @@ pub(crate) async fn run_agent_with_client(
 
     // Messages from turns before the current one — the canonical baseline
     // used for diff computation on rollback.
+    let mut current_replacement = false;
     let mut canonical_prefix: Vec<Message> = Vec::new();
     let mut initial_retained_content = Vec::new();
     let verbatim_history = if is_chat {
@@ -268,7 +270,8 @@ pub(crate) async fn run_agent_with_client(
 
         let (messages, prefix_len, retained) =
             restore_chat_snapshot(gremlin.state.store_ref(), current_turn).await?;
-        canonical_prefix.extend_from_slice(&messages[..prefix_len]);
+        current_replacement = matches!(prefix_len, ChatTurnHistory::Replacement);
+        canonical_prefix.extend_from_slice(&messages[..prefix_len.committed_prefix_len()]);
         initial_retained_content = retained;
         (!messages.is_empty()).then_some(messages)
     } else if gremlin.resume_cursor.is_some() {
@@ -288,12 +291,14 @@ pub(crate) async fn run_agent_with_client(
         gremlin.clear_scratchpad()?;
     }
 
-    let threshold_override = stage_env
-        .get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-        .and_then(|value| value.parse().ok());
     let mut limits = gremlin.runtime_config.limits.clone();
-    if let Some(threshold) = threshold_override {
-        limits.compaction_threshold_tokens = threshold;
+    if !is_chat {
+        if let Some(threshold) = stage_env
+            .get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+            .and_then(|value| value.parse().ok())
+        {
+            limits.compaction_threshold_tokens = Some(threshold);
+        }
     }
     let mut conv = crate::conversation::standard::StandardConversation::new(
         "",
@@ -313,16 +318,13 @@ pub(crate) async fn run_agent_with_client(
         {
             conv = conv
                 .with_prompt_cache_key(chat.prompt_cache_key())
-                .with_automatic_compaction_gate(chat.automatic_compaction_gate());
+                .with_compaction_state(chat.compaction_state());
         }
     }
     for item in &agent.retained_inputs {
         conv.retain_content(item.clone());
     }
     initial_retained_content = conv.retained_content().to_vec();
-    if is_chat && threshold_override.is_none() {
-        conv.disable_automatic_compaction();
-    }
     let prepopulated_conversation: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(conv);
 
@@ -457,26 +459,6 @@ pub(crate) async fn run_agent_with_client(
         let completed = match run_result {
             Ok(c) => c,
             Err(error) => {
-                // Earlier turns remain authoritative in their own artifacts. Persist
-                // only this prompt so cancellation cannot replay the signed prefix.
-                if matches!(&error, ClientError::Cancelled) && is_chat {
-                    if let Some(turn_num) = chat_turn {
-                        let messages = [Message::user(prepared.user_prompt())];
-                        if let Err(e) = persist_chat_conversation_turn_with_context(
-                            gremlin.state.store_ref(),
-                            turn_num,
-                            &messages,
-                            None,
-                            // Only the cancelled turn's prompt survives. Content loaded
-                            // during the turn is no longer in the conversation or retained.
-                            &initial_retained_content,
-                        )
-                        .await
-                        {
-                            log::warn!("chat: failed to persist conversation on cancel: {e}");
-                        }
-                    }
-                }
                 if matches!(&error, ClientError::Bail { .. }) && !is_chat {
                     emit_corr_event(
                         &corr_id,
@@ -496,14 +478,11 @@ pub(crate) async fn run_agent_with_client(
 
         if is_chat {
             if let (Some(conversation), Some(turn_num)) = (&completed.conversation, chat_turn) {
-                if conversation.compacted_prefix() {
-                    // Compaction replaced the prefix — write the full compacted
-                    // transcript as turn 0001 and clear all other per-turn
-                    // artifacts so the next submission does not reload
-                    // compacted-away messages or duplicate retained ones.
+                if conversation.compacted_prefix() || current_replacement {
                     let messages = conversation.messages();
-                    if let Err(e) = persist_compacted_conversation_with_context(
+                    if let Err(e) = persist_chat_conversation_replacement_with_context(
                         gremlin.state.store_ref(),
+                        turn_num,
                         &messages,
                         conversation.request_context(),
                         conversation.retained_content(),
@@ -610,6 +589,25 @@ pub(crate) async fn run_agent_with_client(
         Ok(())
     }
     .await;
+
+    // Normalize early and late cancellations alike, even after a replacement write.
+    // Earlier artifacts keep signed history; only this prompt and original retention survive.
+    if matches!(&result, Err(RunError::Cancelled)) && is_chat {
+        if let Some(turn_num) = chat_turn {
+            let messages = [Message::user(prepared.user_prompt())];
+            if let Err(e) = persist_chat_conversation_turn_with_context(
+                gremlin.state.store_ref(),
+                turn_num,
+                &messages,
+                None,
+                &initial_retained_content,
+            )
+            .await
+            {
+                log::warn!("chat: failed to persist conversation on cancel: {e}");
+            }
+        }
+    }
     result
 }
 

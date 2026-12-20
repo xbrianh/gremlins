@@ -492,12 +492,15 @@ then built-in default, with these merge rules:
   project lists do not remove user hooks.
 - `backoff.turn-retry` and `backoff.timeout-retry` merge separately. Each
   project's list replaces the corresponding user's list.
-- `compaction.threshold-tokens`, `landscape.max-tool-tokens`, and each
+- `compaction.threshold-tokens`, `compaction.chat-threshold-tokens`,
+  `landscape.max-tool-tokens`, and each
   `scratchpad` key are individual values; a project's value wins.
 - Empty `default-model` and `tui-model` values count as unset, so the user's
   value still applies. `paths` always comes from the user file.
-- `GREMLINS_COMPACTION_THRESHOLD_TOKENS` is the exception to file precedence:
-  it overrides both files.
+- Pipeline config loading applies a valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS`
+  override to the merged pipeline value; pipeline execution retains its stage
+  override. Chat resolves this variable separately from each submission's
+  environment, as described below.
 
 Settings are read once at launch, again at resume, and on every chat turn.
 Runs read the file from the overlay their definition comes from, never from
@@ -509,8 +512,34 @@ chat turn without preventing a later turn from rereading the corrected file.
 Definition settings and `--model` keep their existing precedence over these
 settings. `/model` saves a choice per project in `tui.json` in the user config
 directory. That choice overrides both files' `tui-model` for that project.
-Automatic compaction is off for chat unless `GREMLINS_COMPACTION_THRESHOLD_TOKENS`
-is set; chat's subagents still use the configured compaction threshold.
+Compaction has two independent scopes: `compaction.threshold-tokens` controls
+pipelines (default `150000`), while `compaction.chat-threshold-tokens` controls
+session chat and all its subagents (disabled by default). Both accept unsigned
+token counts. Omitting a project key inherits the user value; setting the chat
+key to `0` explicitly disables automatic compaction, even when the user enables
+it. Pipeline `0` remains an active zero-token threshold, not a disable switch.
+For each chat submission, a supplied environment map replaces the captured daemon
+baseline, even when the map is empty. Only an omitted map uses that baseline.
+A valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS` in the resolved map overrides the
+merged chat setting; `0` disables chat compaction. There is no second lookup in
+the daemon's environment. An invalid value is ignored.
+`/config` shows the merged file value for chat
+(`0` when disabled), not an environment override of that value.
+
+For example, with user settings:
+
+```yaml
+compaction:
+  threshold-tokens: 150000
+  chat-threshold-tokens: 100000
+```
+
+this project overrides only chat, leaving the pipeline threshold at `150000`:
+
+```yaml
+compaction:
+  chat-threshold-tokens: 200000
+```
 
 Inspection and control commands (`ls`, `info`, `log`, `stop`, `clean`, `land`,
 and `/watch`) and opening the TUI do not read the project file, so broken
@@ -1099,7 +1128,8 @@ the user list. If neither file supplies a key, its built-in default applies.
 Six effective limits are snapshotted at launch, at resume start, and at the start
 of every chat turn: the tool-output byte cap (`max-tool-output-bytes`), prompt
 byte cap (`max-prompt-bytes`), compaction token threshold
-(`compaction.threshold-tokens`), Landscape token budget
+(`compaction.threshold-tokens`, or `compaction.chat-threshold-tokens` for chat
+turns), Landscape token budget
 (`landscape.max-tool-tokens`), and both retry schedules below. Agent loops,
 conversations, tools, and Task children use that snapshot rather than rereading
 global limits. Settings changes take effect at the next snapshot boundary, not
@@ -1368,12 +1398,19 @@ relied on in its result when the parent needs it.
 
 Automatic conversation compaction runs before the next request when the
 **previous request's prompt token count exceeds** the configured threshold.
-Set the threshold with `compaction.threshold-tokens` in
-[`settings.yaml`](#project-settings) or
-`GREMLINS_COMPACTION_THRESHOLD_TOKENS`; the environment variable takes precedence
-over the file setting. Automatic compaction is off for chat unless that
-environment variable is explicitly set; chat's subagents still use the configured
-threshold.
+Use `compaction.threshold-tokens` for pipelines (default `150000`) and
+`compaction.chat-threshold-tokens` for session chat and all its subagents
+(disabled by default) in [`settings.yaml`](#project-settings). The project file
+merges the two keys independently over the user file. An omitted chat key
+inherits; an explicit `0` disables automatic compaction. A valid
+`GREMLINS_COMPACTION_THRESHOLD_TOKENS` takes precedence, with `0` disabling chat
+compaction only. Pipeline `0` keeps an active zero-token threshold; pipeline
+execution retains its stage override over the loaded config value. For chat, a
+supplied submission environment map replaces the captured daemon baseline—even an
+empty map. An omitted map uses that baseline. A valid override in the resolved map
+wins over the merged chat setting, with no second daemon-environment lookup.
+`/config` remains file-only for the chat value. The last observed prompt count
+carries across chat submissions, including while automatic compaction is disabled.
 
 Use `/compact` in an idle TUI chat to compact manually, independently of the
 automatic threshold. The command immediately echoes `/compact` and shows
@@ -1388,8 +1425,13 @@ Manual compaction replaces the whole committed history with only the summary,
 even for a short chat. Automatic compaction includes pending tool results, then
 keeps the current run's task verbatim after the summary and continues with pending
 text and operator notes. Empty and summary-only chats have nothing to compact.
-Automatic compaction stops for the conversation after failure or when the first
-post-compaction request still exceeds the threshold; manual compaction remains available.
+Automatic compaction is suppressed for the conversation after failure, when the
+first post-compaction request still exceeds the threshold, or when a first
+prompt with no history already exceeds it. Clones and subsequent submissions in
+the same chat share suppression; independent children and forks do not. Changing
+settings, including disabling and re-enabling compaction, does not lift
+suppression. Manual compaction remains available when automatic compaction is
+disabled or suppressed and does not reset suppression.
 
 The separate hard `max-prompt-bytes` limit (default 1.5 MiB,
 `GREMLINS_MAX_PROMPT_BYTES`) still applies. Exceeding it fails the request with

@@ -101,13 +101,13 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
         return error_response("active chat gremlin not found");
     };
 
-    let interrupted = gremlin
+    let chat = gremlin
         .definition
         .as_any_mut()
         .and_then(|a| a.downcast_mut::<crate::definition::ChatDefinition>())
-        .expect("chat gremlin must carry a ChatDefinition")
-        .interrupted();
-    if interrupted {
+        .expect("chat gremlin must carry a ChatDefinition");
+    let compaction_state = chat.compaction_state();
+    if chat.interrupted() {
         session_task.reinsert_gremlin(&id, gremlin).await;
         return error_response("cannot compact an interrupted chat turn");
     }
@@ -145,7 +145,8 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
         retained_content,
         backend,
         gremlin.runtime_config.limits.clone(),
-    );
+    )
+    .with_compaction_state(compaction_state);
     let system_prompt = manual_compaction_system(conv.request_context());
 
     let corr_id = match register_compaction_route(&mut gremlin) {

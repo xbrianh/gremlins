@@ -3118,7 +3118,7 @@ mod tests {
                 Some(history),
                 Some(backend("parent")),
                 crate::config::RunLimits {
-                    compaction_threshold_tokens: 1,
+                    compaction_threshold_tokens: Some(1),
                     ..Default::default()
                 },
             );

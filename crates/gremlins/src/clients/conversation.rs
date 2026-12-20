@@ -203,6 +203,60 @@ impl PromptCacheKey {
     }
 }
 
+/// Shared, in-memory compaction observations for one logical conversation.
+/// Clones share this handle; independent descendants start with fresh state.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompactionState(std::sync::Arc<std::sync::Mutex<CompactionObservations>>);
+
+#[derive(Debug, Default)]
+struct CompactionObservations {
+    suppressed: bool,
+    prompt_tokens: Option<u64>,
+    saved_prompt_tokens: Option<u64>,
+}
+
+impl CompactionState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn observe(&self, tokens: u64) {
+        self.0.lock().unwrap().prompt_tokens = Some(tokens);
+    }
+
+    /// Claim an eligible observation before awaiting compaction.
+    pub(crate) fn consume_if(&self, predicate: impl FnOnce(u64) -> bool) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.suppressed || !state.prompt_tokens.is_some_and(predicate) {
+            return false;
+        }
+        state.prompt_tokens = None;
+        true
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap().prompt_tokens = None;
+    }
+
+    pub(crate) fn is_suppressed(&self) -> bool {
+        self.0.lock().unwrap().suppressed
+    }
+
+    pub(crate) fn suppress(&self) {
+        self.0.lock().unwrap().suppressed = true;
+    }
+
+    pub(crate) fn save_prompt_tokens(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.saved_prompt_tokens = state.prompt_tokens;
+    }
+
+    pub(crate) fn restore_prompt_tokens(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.prompt_tokens = state.saved_prompt_tokens;
+    }
+}
+
 /// Verbatim content retained independently of compactable message history.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RetainedContent {
@@ -672,6 +726,48 @@ mod transcript_tests {
             );
         }
         assert!(conv.messages_from(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn compaction_observation_consume_preserves_ineligible_counts() {
+        let state = super::CompactionState::new();
+        assert!(!state.consume_if(|_| panic!("absent observation")));
+        state.observe(10);
+        assert!(!state.consume_if(|_| false));
+        assert!(!state.consume_if(|tokens| tokens > 10));
+        assert_eq!(state.0.lock().unwrap().prompt_tokens, Some(10));
+        state.observe(11);
+        assert!(state.consume_if(|tokens| tokens > 10));
+        assert!(!state.consume_if(|_| panic!("consumed observation")));
+        state.observe(12);
+        state.suppress();
+        assert!(!state.consume_if(|_| panic!("suppressed observation")));
+        assert_eq!(state.0.lock().unwrap().prompt_tokens, Some(12));
+    }
+
+    #[test]
+    fn compaction_observation_has_one_concurrent_consumer() {
+        let state = super::CompactionState::new();
+        state.observe(11);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    state.consume_if(|tokens| tokens > 10)
+                })
+            })
+            .collect();
+        let consumed = handles
+            .into_iter()
+            .map(|handle| usize::from(handle.join().unwrap()))
+            .sum::<usize>();
+        assert_eq!(consumed, 1);
+        assert!(!state.consume_if(|_| true));
+        state.observe(20);
+        assert!(state.consume_if(|tokens| tokens > 10));
     }
 
     #[test]

@@ -38,7 +38,7 @@ async fn loaded_skill_is_available_immediately_and_survives_automatic_compaction
         None,
         Some(Arc::new(LocalBackend)),
         crate::config::RunLimits {
-            compaction_threshold_tokens: 1000,
+            compaction_threshold_tokens: Some(1000),
             ..Default::default()
         },
     );
@@ -145,7 +145,7 @@ async fn oversized_first_prompt_preserves_tool_results_without_compaction() {
         None,
         Some(Arc::new(LocalBackend)),
         crate::config::RunLimits {
-            compaction_threshold_tokens: 10,
+            compaction_threshold_tokens: Some(10),
             ..Default::default()
         },
     );
@@ -217,7 +217,7 @@ async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduct
         None,
         Some(Arc::new(LocalBackend)),
         crate::config::RunLimits {
-            compaction_threshold_tokens: 10,
+            compaction_threshold_tokens: Some(10),
             ..Default::default()
         },
     );
@@ -308,7 +308,7 @@ async fn mid_run_compaction_absorbs_pending_result_once_and_preserves_fork_promi
             ]),
             Some(backend),
             crate::config::RunLimits {
-                compaction_threshold_tokens: 10,
+                compaction_threshold_tokens: Some(10),
                 ..Default::default()
             },
         );

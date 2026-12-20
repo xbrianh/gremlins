@@ -18,8 +18,7 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 
-use crate::clients::conversation::{PromptCacheKey, RetainedContent};
-use crate::conversation::standard::AutomaticCompactionGate;
+use crate::clients::conversation::{CompactionState, PromptCacheKey, RetainedContent};
 use crate::executor::agent_runner::SANDBOX_ALLOW_ALL_KEY;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
@@ -54,8 +53,8 @@ pub struct ChatDefinition {
     default_model: ModelURI,
     /// Shared by reconstructed conversations for this live session.
     prompt_cache_key: PromptCacheKey,
-    /// Automatic-compaction permission lasts for this live session only.
-    automatic_compaction_gate: AutomaticCompactionGate,
+    /// Compaction observations and suppression last for this live session only.
+    compaction_state: CompactionState,
     /// The base system prompt, carrying the repository-context block.
     /// Kept for potential fallback use; currently the supervisor always
     /// provides a per-turn system prompt via [`set_pending`].
@@ -83,7 +82,7 @@ impl ChatDefinition {
             path,
             default_model,
             prompt_cache_key: PromptCacheKey::new(),
-            automatic_compaction_gate: AutomaticCompactionGate::new(),
+            compaction_state: CompactionState::new(),
             _system_prompt: system_prompt,
             turn: 0,
             pending: None,
@@ -95,8 +94,16 @@ impl ChatDefinition {
         self.prompt_cache_key.clone()
     }
 
-    pub(crate) fn automatic_compaction_gate(&self) -> AutomaticCompactionGate {
-        self.automatic_compaction_gate.clone()
+    pub(crate) fn compaction_state(&self) -> CompactionState {
+        self.compaction_state.clone()
+    }
+
+    pub(crate) fn save_compaction_prompt_tokens(&self) {
+        self.compaction_state.save_prompt_tokens();
+    }
+
+    pub(crate) fn restore_compaction_prompt_tokens(&self) {
+        self.compaction_state.restore_prompt_tokens();
     }
 
     /// Store an operator prompt for consumption by the next [`next_stage`] call.

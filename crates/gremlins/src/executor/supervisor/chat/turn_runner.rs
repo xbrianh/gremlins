@@ -133,6 +133,13 @@ impl TurnRunner {
                 .await;
             return;
         }
+        if let Some(chat) = gremlin
+            .definition
+            .as_any_mut()
+            .and_then(|definition| definition.downcast_mut::<crate::definition::ChatDefinition>())
+        {
+            chat.save_compaction_prompt_tokens();
+        }
         let mut task = tokio::spawn(async move {
             let result = run_chat_stage_with_client(&stage, &mut gremlin, invocation, client).await;
             // Stop waits for this sender, not TurnRunner cleanup (which can
@@ -178,6 +185,16 @@ impl TurnRunner {
             super::super::lifecycle::record_run_error(&self.id, &store, &message);
             end = TurnEnd::Failed(message);
         }
+        if matches!(end, TurnEnd::Complete) {
+            if let Some(turn_num) = turn_num {
+                if let Err(error) =
+                    chat_conversation::finalize_chat_conversation_turn(store.as_ref(), turn_num)
+                        .await
+                {
+                    log::warn!("chat: failed to reclaim superseded conversation payloads: {error}");
+                }
+            }
+        }
         let discard = match &end {
             TurnEnd::Complete => false,
             TurnEnd::Cancelled {
@@ -188,7 +205,14 @@ impl TurnRunner {
         if discard {
             self.restore_notices();
         }
-        if let Some(gremlin) = gremlin {
+        if let Some(mut gremlin) = gremlin {
+            if !matches!(end, TurnEnd::Complete) {
+                if let Some(chat) = gremlin.definition.as_any_mut().and_then(|definition| {
+                    definition.downcast_mut::<crate::definition::ChatDefinition>()
+                }) {
+                    chat.restore_compaction_prompt_tokens();
+                }
+            }
             if discard {
                 if let Some(turn_num) = turn_num {
                     chat_conversation::clear_chat_turn_artifact(

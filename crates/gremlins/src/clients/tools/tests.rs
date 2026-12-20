@@ -1493,7 +1493,7 @@ async fn compacted_skills_remain_recallable_after_restore() {
             files: vec![],
         }]));
     let limits = crate::config::RunLimits {
-        compaction_threshold_tokens: 40_000,
+        compaction_threshold_tokens: Some(40_000),
         ..Default::default()
     };
     let mut conversation =

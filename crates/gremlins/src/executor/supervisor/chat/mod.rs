@@ -83,6 +83,16 @@ pub(crate) fn resolve_chat_env(
     env
 }
 
+fn resolve_chat_compaction_threshold(
+    env: &HashMap<String, String>,
+    setting: Option<u64>,
+) -> Option<u64> {
+    env.get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .or(setting)
+        .filter(|threshold| *threshold != 0)
+}
+
 fn decode_requested_skills(request: &Value) -> Result<Vec<SkillInvocation>, String> {
     let Some(value) = request.get("skills") else {
         return Ok(Vec::new());
@@ -299,6 +309,9 @@ pub(crate) async fn handle_chat(
     } else {
         (None, None)
     };
+    let mut limits = cfg.limits().clone();
+    limits.compaction_threshold_tokens =
+        resolve_chat_compaction_threshold(&env, cfg.chat_compaction_threshold_tokens());
     let prompt = PromptMsg {
         wake_decision,
         text: text.to_string(),
@@ -306,7 +319,7 @@ pub(crate) async fn handle_chat(
         turn: turn.clone(),
         chat_model: chat_model.clone(),
         task_models,
-        limits: cfg.limits().clone(),
+        limits,
         clear_scratchpad: cfg.clear_scratchpad_after_chat_turn(),
         tool_hooks: (!cfg.hooks().is_empty())
             .then(|| crate::config::StageHooks::Settings(cfg.hooks().clone())),
@@ -615,4 +628,31 @@ pub(crate) fn create_chat_gremlin(
         native_definition: None,
         resume_cursor: None,
     })
+}
+
+#[cfg(test)]
+mod compaction_policy_tests {
+    use super::*;
+
+    #[test]
+    fn chat_compaction_policy_uses_submission_environment_then_file_setting() {
+        for (setting, override_value, expected) in [
+            (Some(1000), Some("10"), Some(10)),
+            (Some(1000), Some("0"), None),
+            (Some(1000), Some("invalid"), Some(1000)),
+            (Some(1000), None, Some(1000)),
+            (Some(0), None, None),
+            (None, None, None),
+        ] {
+            let request = serde_json::json!({"env": override_value.map(|value| {
+                HashMap::from([("GREMLINS_COMPACTION_THRESHOLD_TOKENS", value)])
+            }).unwrap_or_default()});
+            let baseline = HashMap::from([(
+                "GREMLINS_COMPACTION_THRESHOLD_TOKENS".to_owned(),
+                "999".to_owned(),
+            )]);
+            let env = resolve_chat_env(&request, &baseline);
+            assert_eq!(resolve_chat_compaction_threshold(&env, setting), expected);
+        }
+    }
 }

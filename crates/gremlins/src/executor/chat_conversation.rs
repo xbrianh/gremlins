@@ -18,16 +18,20 @@ pub(crate) fn messages_from_conversation(json: &str) -> Result<Vec<Message>, Str
 }
 
 fn conversation_from_json(json: &str) -> Result<Conversation, String> {
-    if !json.trim_start().starts_with('{') {
-        return Err("chat: failed to parse conversation artifact: expected JSON object".into());
-    }
-    let artifact: ConversationArtifact<Vec<Message>> = serde_json::from_str(json)
-        .map_err(|e| format!("chat: failed to parse conversation artifact: {e}"))?;
+    let artifact = decode_conversation_artifact(json)?;
     Ok((
         artifact.messages,
         artifact.request_context,
         artifact.retained_content,
     ))
+}
+
+fn decode_conversation_artifact(json: &str) -> Result<ConversationArtifact<Vec<Message>>, String> {
+    if !json.trim_start().starts_with('{') {
+        return Err("chat: failed to parse conversation artifact: expected JSON object".into());
+    }
+    serde_json::from_str(json)
+        .map_err(|e| format!("chat: failed to parse conversation artifact: {e}"))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -37,6 +41,8 @@ struct ConversationArtifact<M> {
     request_context: Option<ResolvedRequestContext>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retained_content: Vec<RetainedContent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replacement: bool,
 }
 
 pub(crate) fn conversation_to_json(
@@ -47,6 +53,7 @@ pub(crate) fn conversation_to_json(
         messages,
         request_context: context,
         retained_content: Vec::new(),
+        replacement: false,
     })
 }
 
@@ -69,14 +76,57 @@ pub(crate) async fn persist_chat_conversation_turn_with_context(
     context: Option<ResolvedRequestContext>,
     retained_content: &[RetainedContent],
 ) -> Result<String, Box<dyn std::error::Error>> {
+    persist_conversation_artifact(store, turn, messages, context, retained_content, false).await
+}
+
+pub(crate) async fn persist_chat_conversation_replacement_with_context(
+    store: &dyn StateStore,
+    turn: usize,
+    messages: &[Message],
+    context: Option<ResolvedRequestContext>,
+    retained_content: &[RetainedContent],
+) -> Result<String, Box<dyn std::error::Error>> {
+    persist_conversation_artifact(store, turn, messages, context, retained_content, true).await
+}
+
+async fn persist_conversation_artifact(
+    store: &dyn StateStore,
+    turn: usize,
+    messages: &[Message],
+    context: Option<ResolvedRequestContext>,
+    retained_content: &[RetainedContent],
+    replacement: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
     let json = serde_json::to_string(&ConversationArtifact {
         messages,
         request_context: context,
         retained_content: retained_content.to_vec(),
+        replacement,
     })
     .map_err(|e| format!("chat: failed to serialize conversation artifact for turn {turn}: {e}"))?;
     let uri = Uri::parse(&conversation_uri(turn))?;
     store.write_into_registry(&uri, &json).await
+}
+
+/// Reclaim superseded payloads after a replacement turn has completed successfully.
+/// Keep the numbered artifacts so snapshot readers can still walk the full sequence.
+pub(crate) async fn finalize_chat_conversation_turn(
+    store: &dyn StateStore,
+    turn: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(json) = optional_content(store, &conversation_uri(turn)).await? else {
+        return Ok(());
+    };
+    if !decode_conversation_artifact(&json)?.replacement {
+        return Ok(());
+    }
+
+    let empty = conversation_to_json(&[], None)?;
+    for previous in 1..turn {
+        let uri = Uri::parse(&conversation_uri(previous))?;
+        store.write_into_registry(&uri, &empty).await?;
+    }
+    Ok(())
 }
 
 pub(crate) fn conversation_uri(turn: usize) -> String {
@@ -105,21 +155,42 @@ pub(crate) async fn read_chat_conversation(
     read_chat_conversation_with_context(store, max_turn).await.0
 }
 
-/// Restore a turn atomically from one ordered walk, keeping partial messages
-/// outside the committed prefix. Only a missing current artifact is optional.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChatTurnHistory {
+    Delta { committed_prefix_len: usize },
+    Replacement,
+}
+
+impl ChatTurnHistory {
+    pub(crate) fn committed_prefix_len(&self) -> usize {
+        match self {
+            Self::Delta {
+                committed_prefix_len,
+            } => *committed_prefix_len,
+            Self::Replacement => 0,
+        }
+    }
+}
+
+/// Restore a turn from one ordered walk, keeping partial messages outside the
+/// committed prefix. Only a missing current artifact is optional.
 pub(crate) async fn restore_chat_snapshot(
     store: &dyn StateStore,
     current_turn: usize,
-) -> Result<(Vec<Message>, usize, Vec<RetainedContent>), crate::executor::RunError> {
+) -> Result<(Vec<Message>, ChatTurnHistory, Vec<RetainedContent>), crate::executor::RunError> {
     use crate::executor::RunError;
 
     let mut messages = Vec::new();
-    let mut prefix_len = 0;
+    let mut history = ChatTurnHistory::Delta {
+        committed_prefix_len: 0,
+    };
     let mut retained_content = Vec::new();
     for turn in 1..=current_turn {
         let current = turn == current_turn;
         if current {
-            prefix_len = messages.len();
+            history = ChatTurnHistory::Delta {
+                committed_prefix_len: messages.len(),
+            };
         }
         let uri = conversation_uri(turn);
         let kind = if current {
@@ -141,19 +212,25 @@ pub(crate) async fn restore_chat_snapshot(
                 )))
             }
         };
-        let (batch, _, retained) = conversation_from_json(&json).map_err(|error| {
+        let artifact = decode_conversation_artifact(&json).map_err(|error| {
             RunError::Message(format!("{kind} artifact {uri} unparseable: {error}"))
         })?;
-        if !batch.is_empty() {
-            retained_content = retained;
-            messages.extend(batch);
+        if artifact.replacement {
+            messages.clear();
+            if current {
+                history = ChatTurnHistory::Replacement;
+            }
+        }
+        if artifact.replacement || !artifact.messages.is_empty() {
+            retained_content = artifact.retained_content;
+            messages.extend(artifact.messages);
         }
     }
-    Ok((messages, prefix_len, retained_content))
+    Ok((messages, history, retained_content))
 }
 
-/// The last nonempty committed turn owns the context; never inherit context
-/// across a newer context-free turn. Empty cleared turns do not own it.
+/// Replacements reset history and metadata. Ordinary nonempty turns append and
+/// own the metadata; empty cleared turns contribute nothing.
 pub(crate) async fn read_chat_conversation_with_context(
     store: &dyn StateStore,
     max_turn: Option<usize>,
@@ -167,13 +244,16 @@ pub(crate) async fn read_chat_conversation_with_context(
         }
         let uri = conversation_uri(t);
         match optional_content(store, &uri).await {
-            Ok(Some(json)) => match conversation_from_json(&json) {
-                Ok((msgs, turn_context, turn_retained_content)) => {
-                    if !msgs.is_empty() {
-                        context = turn_context;
-                        retained_content = turn_retained_content;
+            Ok(Some(json)) => match decode_conversation_artifact(&json) {
+                Ok(artifact) => {
+                    if artifact.replacement {
+                        all_msgs.clear();
                     }
-                    all_msgs.extend(msgs);
+                    if artifact.replacement || !artifact.messages.is_empty() {
+                        context = artifact.request_context;
+                        retained_content = artifact.retained_content;
+                    }
+                    all_msgs.extend(artifact.messages);
                 }
                 Err(_) => {
                     log::warn!("chat: conversation artifact {uri} unparseable; stopping walk");
@@ -256,7 +336,7 @@ mod tests {
             .unwrap();
         let (restored, prefix_len, _) = restore_chat_snapshot(&store, 2).await.unwrap();
         assert_eq!(restored, messages);
-        assert_eq!(prefix_len, messages.len());
+        assert_eq!(prefix_len.committed_prefix_len(), messages.len());
         let damaged = Uri::parse(&conversation_uri(2)).unwrap();
         store
             .write_into_registry(&damaged, "not json")
@@ -299,6 +379,112 @@ mod tests {
             store.content(&conversation_uri(1), None).await.unwrap(),
             r#"{"messages":[]}"#
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_replacement_can_be_discarded_or_kept() {
+        let store = crate::executor::state::FileSystemStateStore::create(
+            "reversible-compaction",
+            &serde_json::Map::new(),
+            true,
+        )
+        .unwrap();
+        let original = vec![
+            Message::user("original task"),
+            Message::assistant("original answer"),
+        ];
+        let original_context: ResolvedRequestContext = serde_json::from_value(serde_json::json!({
+            "usage_attribution": null, "provider": "anthropic", "model": "original-model",
+            "system": "original system", "tools": [], "extra": {},
+            "temperature": null, "max_tokens": 4096
+        }))
+        .unwrap();
+        let retained = vec![RetainedContent {
+            key: "instructions".into(),
+            text: "original verbatim instructions".into(),
+        }];
+        persist_chat_conversation_turn_with_context(
+            &store,
+            1,
+            &original,
+            Some(original_context.clone()),
+            &retained,
+        )
+        .await
+        .unwrap();
+        let compacted = vec![Message::assistant("summary"), Message::user("second task")];
+        persist_chat_conversation_replacement_with_context(&store, 2, &compacted, None, &[])
+            .await
+            .unwrap();
+
+        let (messages, context, content) = read_chat_conversation_with_context(&store, None).await;
+        assert_eq!(messages, compacted);
+        assert!(context.is_none());
+        assert!(content.is_empty());
+        let (messages, history, content) = restore_chat_snapshot(&store, 2).await.unwrap();
+        assert_eq!(messages, compacted);
+        assert_eq!(history, ChatTurnHistory::Replacement);
+        assert_eq!(history.committed_prefix_len(), 0);
+        assert!(content.is_empty());
+
+        clear_chat_turn_artifact(&store, 2).await;
+        let (messages, context, content) = read_chat_conversation_with_context(&store, None).await;
+        assert_eq!(messages, original);
+        assert_eq!(
+            serde_json::to_value(context).unwrap(),
+            serde_json::to_value(Some(original_context)).unwrap()
+        );
+        assert_eq!(content, retained);
+        let (messages, history, content) = restore_chat_snapshot(&store, 2).await.unwrap();
+        assert_eq!(messages, original);
+        assert_eq!(history.committed_prefix_len(), original.len());
+        assert_eq!(content, retained);
+
+        persist_chat_conversation_replacement_with_context(&store, 2, &compacted, None, &retained)
+            .await
+            .unwrap();
+        let mut resumed = restore_chat_snapshot(&store, 2).await.unwrap().0;
+        resumed.push(Message::assistant("resumed answer"));
+        persist_chat_conversation_replacement_with_context(&store, 2, &resumed, None, &retained)
+            .await
+            .unwrap();
+        finalize_chat_conversation_turn(&store, 2).await.unwrap();
+        assert!(store.keys().await.contains(&conversation_uri(1)));
+        let cleared = store.content(&conversation_uri(1), None).await.unwrap();
+        assert_eq!(cleared, r#"{"messages":[]}"#);
+        let artifact = decode_conversation_artifact(&cleared).unwrap();
+        assert!(artifact.messages.is_empty());
+        assert!(artifact.request_context.is_none());
+        assert!(artifact.retained_content.is_empty());
+        assert!(!artifact.replacement);
+        let (messages, context, content) = read_chat_conversation_with_context(&store, None).await;
+        assert_eq!(messages, resumed);
+        assert!(context.is_none());
+        assert_eq!(content, retained);
+        let (messages, history, content) = restore_chat_snapshot(&store, 3).await.unwrap();
+        assert_eq!(messages, resumed);
+        assert_eq!(history.committed_prefix_len(), resumed.len());
+        assert_eq!(content, retained);
+        let next = vec![Message::user("next task")];
+        persist_chat_conversation_turn_with_context(&store, 3, &next, None, &retained)
+            .await
+            .unwrap();
+        let replacement = store.content(&conversation_uri(2), None).await.unwrap();
+        finalize_chat_conversation_turn(&store, 3).await.unwrap();
+        assert_eq!(
+            store.content(&conversation_uri(2), None).await.unwrap(),
+            replacement
+        );
+        let prefix_len = resumed.len();
+        resumed.extend(next);
+        assert_eq!(
+            read_chat_conversation_with_context(&store, None).await.0,
+            resumed
+        );
+        let (messages, history, content) = restore_chat_snapshot(&store, 3).await.unwrap();
+        assert_eq!(messages, resumed);
+        assert_eq!(history.committed_prefix_len(), prefix_len);
+        assert_eq!(content, retained);
     }
 
     #[test]
