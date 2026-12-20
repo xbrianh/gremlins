@@ -72,10 +72,14 @@ Watch is separate from HOME and may skip events. Watch subscriptions carry lifec
 `store_queries.rs` opens one `GremlinView::from(id)` per saved-definition/history
 or reconnect query. Reuse that view for `definition_snapshot`, `parallel_tries`,
 and `open_log`, including inside `scan_watch_records`, so all reads stay on the
-same resolved attempt. Standalone parallel-tries refreshes also use a view.
+same resolved attempt. Standalone parallel-tries refreshes, `/info`, usage reads
+(including `read_watch_usage`), and persisted active-invocation seeds also use
+`GremlinView`, never a writable `Gremlin` handle. Keep these reads in their
+existing `spawn_blocking` / `store_read` boundaries. Usage retains ledger revisions
+and exact row scopes; seed generations reject stale reads and live boundaries win.
 History log scans are best-effort after loading the saved definition; reconnect
-scan failures are surfaced through `WatchBoundaries`. Usage and other metadata
-queries retain their existing `Gremlin` accessors.
+scan failures are surfaced through `WatchBoundaries`. Seed read failures silently
+complete the discovery window; usage failures preserve existing totals.
 
 ### Store-backed log follow
 

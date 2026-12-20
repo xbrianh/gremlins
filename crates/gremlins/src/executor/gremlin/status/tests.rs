@@ -1,6 +1,6 @@
 use super::*;
 use crate::executor::gremlin::definition_read::{definition_bytes_from_store, DefinitionReadError};
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{Gremlin, GremlinView};
 use crate::executor::state::contracts::StateStore;
 use crate::executor::state::FileSystemStateStore;
 use crate::test_support::Sandbox;
@@ -31,7 +31,10 @@ fn active_invocations_missing_or_malformed_map_is_empty() {
     {
         let id = format!("gr-active-legacy-{index}");
         create(&id, extra);
-        assert!(Gremlin::from(&id).unwrap().active_invocations().is_empty());
+        assert!(GremlinView::from(&id)
+            .unwrap()
+            .active_invocations()
+            .is_empty());
     }
 }
 
@@ -74,17 +77,16 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
     )
     .collect::<Vec<_>>();
     for _ in 0..2 {
-        let gremlin = Gremlin::from("gr-active-sort").unwrap();
-        assert!(gremlin.definition.is_stub());
+        let gremlin = GremlinView::from("gr-active-sort").unwrap();
         assert_eq!(gremlin.active_invocations(), expected);
         let view = gremlin.status_view();
         assert!(!view.info_json().contains_key("active_invocations"));
         assert!(!view.common_json().contains_key("active_invocations"));
-        assert!(gremlin.definition.is_stub());
         assert_eq!(store.state_tree(), before);
     }
-    let gremlin = Gremlin::from("gr-active-sort").unwrap();
-    store.patch(&[], json!({"active_invocations": {}}).as_object().unwrap());
+    let gremlin = GremlinView::from("gr-active-sort").unwrap();
+    assert_eq!(gremlin.active_invocations(), expected);
+    store.patch(&[], json!({"status": "done"}).as_object().unwrap());
     assert!(gremlin.active_invocations().is_empty());
 }
 
@@ -123,7 +125,7 @@ fn active_invocations_filter_terminal_and_orphan_status() {
             std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
         }
         let before = store.state_tree();
-        let gremlin = Gremlin::from(&id).unwrap();
+        let gremlin = GremlinView::from(&id).unwrap();
         assert_eq!(
             gremlin.active_invocations().len(),
             usize::from(visible),

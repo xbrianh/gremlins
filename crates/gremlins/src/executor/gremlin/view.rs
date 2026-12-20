@@ -1,6 +1,9 @@
 //! Read-only access to a persisted run, without an executor runtime.
 
-use super::{validate_gremlin_id, DefinitionSnapshotError, GremlinId, GremlinStatus};
+use super::{
+    validate_gremlin_id, ActiveInvocation, DefinitionSnapshotError, GremlinId, GremlinStatus,
+    UsageLedger,
+};
 use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::state::contracts::{StateError, StreamReader, RUN_LOG_BLOB};
@@ -10,7 +13,7 @@ use serde_json::{Map, Value};
 use std::path::PathBuf;
 
 /// Read-only access to a persisted run, with no mutation or runtime capability.
-/// Status is captured at open; log, completion, exit and definition reads are live.
+/// Status is captured at open; all other reads, including usage and invocations, are live.
 pub struct GremlinView {
     id: GremlinId,
     state: StateData,
@@ -65,6 +68,16 @@ impl GremlinView {
     /// Decode the current authoritative committed definition without runtime setup.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
         super::definition_snapshot_from_store(self.state.store_ref())
+    }
+
+    /// Read current typed invocations using persisted running/orphan/terminal status policy.
+    pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
+        super::status::active_invocations(&self.state.state_tree(), &self.state.state_dir())
+    }
+
+    /// Read current native accounting without recovery, writes, or runtime initialization.
+    pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
+        super::usage_ledger(&self.state)
     }
 
     /// Return the status snapshot taken at open, including paths and current-attempt bail details.

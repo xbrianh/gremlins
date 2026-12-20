@@ -61,7 +61,13 @@ metadata or `clean` never pays for the runtime.
 Operational log and Watch readers inspect a persisted run through typed
 accessors on `GremlinView::from(id)`, not a writable handle, store or private blob names.
 The view retains validated backing without runtime setup or recovery; `status_view`
-is an open-time snapshot, while log, marker, exit, tries and definition reads are live. Operational log
+is an open-time snapshot, while log, marker, exit, tries, definition,
+active invocation and usage ledger reads are live. `active_invocations()` returns typed,
+sorted entries using the shared persisted running/orphan/terminal status policy, not
+cached open-time status. `usage_ledger()` snapshots `NativeJournal` without recovery,
+projection writes or runtime setup; it shares a private helper with the executor's
+`Gremlin::usage_ledger()`. Keep `GremlinView` backing private; observers use typed
+view methods, while raw store assertions belong to writer-side fixtures. Operational log
 readers use `open_log()`, `is_finished()` and `exit_code()`. The generic
 `StreamReader` implements `Read + Seek` through `StateStore::read_stream`, with
 no file handle or cache. Logs exist only after the first logged record; missing

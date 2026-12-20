@@ -4,7 +4,7 @@ use std::{
     panic::{catch_unwind, UnwindSafe},
 };
 
-use gremlins::executor::gremlin::{list_runs, Gremlin, GremlinView, RunListing, RunUsage};
+use gremlins::executor::gremlin::{list_runs, GremlinView, RunListing, RunUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -80,8 +80,8 @@ pub(super) fn fetch_watch_usage(
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
         let result = store_read("watch usage", || {
-            let gremlin = Gremlin::from(&id).map_err(|error| error.to_string())?;
-            read_watch_usage(&gremlin, scopes)
+            let view = GremlinView::from(&id).map_err(|error| error.to_string())?;
+            read_watch_usage(&view, scopes)
         })
         .and_then(|result| result);
         let _ = sender.send(ResultEvent::WatchUsage {
@@ -92,9 +92,12 @@ pub(super) fn fetch_watch_usage(
     });
 }
 
-pub(super) fn read_watch_usage(gremlin: &Gremlin, scopes: RowScopes) -> Result<WatchUsage, String> {
-    let ledger = gremlin.usage_ledger().map_err(|error| error.to_string())?;
-    let run = gremlin.id.to_string();
+pub(super) fn read_watch_usage(
+    view: &GremlinView,
+    scopes: RowScopes,
+) -> Result<WatchUsage, String> {
+    let ledger = view.usage_ledger().map_err(|error| error.to_string())?;
+    let run = view.id().to_string();
     Ok(WatchUsage {
         revision: ledger.revision(),
         totals: scopes
@@ -406,7 +409,7 @@ pub(super) fn run(sender: &mpsc::UnboundedSender<ResultEvent>, target: Target, q
         StoreQuery::Info { id } => {
             let sender = sender.clone();
             tokio::task::spawn_blocking(move || {
-                let lines = store_read("/info", || match Gremlin::from(&id) {
+                let lines = store_read("/info", || match GremlinView::from(&id) {
                     Ok(gremlin) => {
                         let info = Value::Object(gremlin.status_view().info_json());
                         vec![serde_json::to_string_pretty(&info)
@@ -468,7 +471,7 @@ fn format_listings_with_width(runs: &[RunListing], width: Option<usize>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gremlins::executor::gremlin::RunUsage;
+    use gremlins::executor::gremlin::{Gremlin, RunUsage};
     use std::{collections::HashMap, ffi::OsString, sync::MutexGuard, time::Duration};
 
     #[tokio::test(flavor = "current_thread")]
@@ -1674,11 +1677,14 @@ mod tests {
     async fn info_reads_persisted_state_and_reports_missing_without_socket() {
         let sandbox = Sandbox::new();
         sandbox.run("gr-info", "done", "2025-01-01", RunUsage::default());
-        let info = Gremlin::from("gr-info").unwrap().status_view().info_json();
+        let info = GremlinView::from("gr-info")
+            .unwrap()
+            .status_view()
+            .info_json();
         assert!(info.contains_key("log_file"));
         assert!(info.contains_key("bail_info"));
         let expected = serde_json::to_string_pretty(&info).unwrap();
-        let missing_error = Gremlin::from("gr-missing").err().unwrap();
+        let missing_error = GremlinView::from("gr-missing").err().unwrap();
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let target = Target::from_run("receipt-owner");
         for (id, expected) in [

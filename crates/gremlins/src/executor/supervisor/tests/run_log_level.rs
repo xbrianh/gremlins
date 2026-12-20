@@ -319,12 +319,12 @@ async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
         assert_eq!(response["type"], "ok", "{response}");
         ready(&mut rx, &id).await;
 
-        let persisted = Gremlin::from(id.as_str()).unwrap();
-        assert_eq!(persisted.status_view().status, "running");
+        let persisted = crate::executor::gremlin::GremlinView::from(id.as_str()).unwrap();
         assert!(persisted
             .active_invocations()
             .iter()
             .any(|invocation| invocation.stage == "gate"));
+        assert_eq!(persisted.status_view().status, "running");
         let data = state_json(&id);
         assert_eq!(data["pid"], std::process::id());
         assert_eq!(data["started_at"], "1970-01-01T00:00:00Z");

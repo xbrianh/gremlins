@@ -431,6 +431,11 @@ fn exit_code(state: &StateData) -> Option<i32> {
         .and_then(|code| i32::try_from(code).ok())
 }
 
+fn usage_ledger(state: &StateData) -> Result<UsageLedger, StateError> {
+    super::state::usage_journal::NativeJournal::snapshot(state.store_ref())
+        .map(|journal| UsageLedger::new(journal.into_records()))
+}
+
 impl Gremlin {
     /// Read metadata without loading the definition or initializing the runtime.
     pub fn status_view(&self) -> GremlinStatus {
@@ -451,13 +456,7 @@ impl Gremlin {
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
     pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
-        super::state::usage_journal::NativeJournal::snapshot(self.state.store_ref())
-            .map(|journal| UsageLedger::new(journal.into_records()))
-    }
-
-    /// Read active stage invocations without initializing the runtime.
-    pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
-        status::active_invocations(&self.state.state_tree(), &self.state.state_dir())
+        usage_ledger(&self.state)
     }
 
     /// Read the authoritative committed definition.

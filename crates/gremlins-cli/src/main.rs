@@ -17,6 +17,7 @@ use gremlins::core::proc::run_shell_async;
 use gremlins::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use gremlins::executor::gremlin::{
     list_runs, system_env, validate_gremlin_id, DefinitionReadError, Gremlin, GremlinStatus,
+    GremlinView,
 };
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
 use gremlins::executor::supervisor;
@@ -763,7 +764,7 @@ async fn status(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let gremlin = Gremlin::from(id)
+    let gremlin = GremlinView::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
     let view = gremlin.status_view();
 
@@ -796,9 +797,9 @@ async fn info(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let gremlin = Gremlin::from(id)
+    let gremlin = GremlinView::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins show` to list gremlins"))?;
-    let response = info_response(&gremlin);
+    let response = info_response(gremlin);
 
     println!(
         "{}",
@@ -807,13 +808,13 @@ async fn info(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn info_response(gremlin: &Gremlin) -> serde_json::Map<String, Value> {
-    let mut response = gremlin.status_view().info_json();
+fn info_response(view: GremlinView) -> serde_json::Map<String, Value> {
+    let active_invocations = view.active_invocations();
+    let mut response = view.status_view().info_json();
     response.insert(
         "active_invocations".into(),
         Value::Array(
-            gremlin
-                .active_invocations()
+            active_invocations
                 .into_iter()
                 .map(|invocation| {
                     json!({
@@ -2617,20 +2618,19 @@ mod tests {
             false,
         )
         .unwrap();
-        let gremlin = Gremlin::from("gr-info-active").unwrap();
+        let view = GremlinView::from("gr-info-active").unwrap();
         assert_eq!(
-            info_response(&gremlin)["active_invocations"],
+            info_response(view)["active_invocations"],
             json!([
                 {"stage_run_id": "a-agent", "stage": "implement", "stage_type": "agent"},
                 {"stage_run_id": "z-exec", "stage": "build", "stage_type": "exec"}
             ])
         );
-        assert!(!gremlin
-            .status_view()
-            .info_json()
-            .contains_key("active_invocations"));
         store.patch(&[], json!({"status": "done"}).as_object().unwrap());
-        assert_eq!(info_response(&gremlin)["active_invocations"], json!([]));
+        assert_eq!(
+            info_response(GremlinView::from("gr-info-active").unwrap())["active_invocations"],
+            json!([])
+        );
         assert!(store.read_field("active_invocations").unwrap().is_object());
     }
 

@@ -592,7 +592,7 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     let mut fx = Fixture::new(sequence(OUTER, stages), false).await;
     fx.pipeline_sessions();
     patch(fx.gremlin.as_mut().unwrap(), "status", "running");
-    let observer = Gremlin::from(&fx.trace.run).unwrap();
+    let observer = crate::executor::gremlin::GremlinView::from(&fx.trace.run).unwrap();
     assert!(observer.active_invocations().is_empty());
     fx.spawn();
     let mut previous_id = None;
@@ -622,7 +622,8 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     }
     fx.finish("cancelled pipeline", Cancel, "chat").await;
     assert!(observer.active_invocations().is_empty());
-    assert!(active_invocations(observer.state.store_ref()).is_empty());
+    let writer = fx.gremlin.as_ref().unwrap();
+    assert!(active_invocations(writer.state.store_ref()).is_empty());
 }
 #[tokio::test]
 async fn chat_input_and_output_use_invocation_identity() {
