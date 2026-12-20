@@ -92,11 +92,24 @@ pub struct GremlinStatus {
     pub usage: RunUsage,
     /// Raw recorded usage for JSON/CLI consumers.
     pub token_usage: Option<Value>,
+    artifact_dir: PathBuf,
     recorded: Map<String, Value>,
 }
 
 impl GremlinStatus {
     pub(crate) fn from_tree(id: &str, tree: &Map<String, Value>, state_dir: PathBuf) -> Self {
+        let status = persisted_status(tree, &state_dir);
+        let artifact_dir = state_dir.join("artifacts");
+        Self::project(id, tree, state_dir, artifact_dir, status)
+    }
+
+    fn project(
+        id: &str,
+        tree: &Map<String, Value>,
+        state_dir: PathBuf,
+        artifact_dir: PathBuf,
+        status: String,
+    ) -> Self {
         let mut projected = tree.clone();
         state::projection::project(&mut projected);
         let tree = &projected;
@@ -105,7 +118,7 @@ impl GremlinStatus {
             .unwrap_or_else(|| str_field(tree, "kind"));
         Self {
             id: id.to_owned(),
-            status: persisted_status(tree, &state_dir),
+            status,
             stage: tree
                 .get("sub_stage")
                 .and_then(Value::as_str)
@@ -115,6 +128,7 @@ impl GremlinStatus {
             project_root: str_field(tree, "project_root").into(),
             workdir: str_field(tree, "workdir").into(),
             state_dir,
+            artifact_dir,
             started_at: str_field(tree, "started_at"),
             model: str_field(tree, "model"),
             attempt: str_field(tree, "attempt"),
@@ -138,10 +152,10 @@ impl GremlinStatus {
         id: &str,
         tree: &Map<String, Value>,
         state_dir: PathBuf,
+        artifact_dir: PathBuf,
         bail: Option<Map<String, Value>>,
     ) -> Self {
-        let mut view = Self::from_tree(id, tree, state_dir);
-        view.status = "running".into();
+        let mut view = Self::project(id, tree, state_dir, artifact_dir, "running".into());
         view.bail_info = bail;
         view
     }
@@ -166,7 +180,7 @@ impl GremlinStatus {
 
     /// Directory containing this attempt's artifacts.
     pub fn artifact_dir(&self) -> PathBuf {
-        self.state_dir.join("artifacts")
+        self.artifact_dir.clone()
     }
 
     /// Path to this attempt's operational log.

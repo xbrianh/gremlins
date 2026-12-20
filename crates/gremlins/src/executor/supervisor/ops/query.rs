@@ -1,6 +1,5 @@
 //! Status inspection, artifact reads and writes, and immutable definition snapshots.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -9,10 +8,11 @@ use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
 use crate::executor::gremlin::{Gremlin, GremlinStatus, GremlinView};
 use crate::executor::state;
+#[cfg(test)]
 use crate::executor::state::FileSystemStateStore;
 
 use super::super::run_registry::RunRegistry;
-use super::super::store::resolve_store_for_id;
+use super::super::store::resolve_view_for_id;
 use super::super::{error_response, ok_response, valid_id};
 
 pub(crate) async fn handle_status(request: &Value, registry: &Arc<RunRegistry>) -> Value {
@@ -27,31 +27,13 @@ pub(crate) async fn handle_status(request: &Value, registry: &Arc<RunRegistry>) 
 }
 
 async fn state_view_for_id(id: &str, registry: &Arc<RunRegistry>) -> Result<GremlinStatus, Value> {
-    if let Some(store) = registry.get_run_store(id).await {
-        let tree = store.state_tree();
-        if tree.is_empty() {
-            return Err(error_response(&format!("gremlin {id}: state is empty")));
-        }
-        return Ok(GremlinStatus::live(
-            id,
-            &tree,
-            live_state_dir(&store, id),
-            state::stage_error(store.as_ref()),
-        ));
+    if let Some(view) = registry.get_run_view(id).await {
+        return view
+            .status_view()
+            .map_err(|e| error_response(&format!("gremlin {id}: {e}")));
     }
     let view = GremlinView::from(id).map_err(|e| error_response(&format!("gremlin {id}: {e}")))?;
     Ok(view.status_view())
-}
-
-fn live_state_dir(
-    store: &Arc<dyn state::contracts::StateStore + Send + Sync>,
-    id: &str,
-) -> PathBuf {
-    store
-        .as_any()
-        .and_then(|a| a.downcast_ref::<FileSystemStateStore>())
-        .map(|fs| fs.root_dir().to_path_buf())
-        .unwrap_or_else(|| config::state_root().join(format!("{id}-0001")))
 }
 
 #[cfg(test)]
@@ -195,9 +177,9 @@ pub(crate) async fn handle_artifact(request: &Value, registry: &Arc<RunRegistry>
         }
     }
 
-    let store = match resolve_store_for_id(id, registry).await {
-        Ok(store) => store,
-        Err(resp) => return resp,
+    let view = match resolve_view_for_id(id, registry).await {
+        Ok(view) => view,
+        Err(response) => return response,
     };
 
     let list = request
@@ -205,7 +187,7 @@ pub(crate) async fn handle_artifact(request: &Value, registry: &Arc<RunRegistry>
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if list {
-        let keys = store.keys().await;
+        let keys = view.artifact_keys().await;
         return ok_response(serde_json::json!({ "id": id, "keys": keys }));
     }
 
@@ -218,7 +200,7 @@ pub(crate) async fn handle_artifact(request: &Value, registry: &Arc<RunRegistry>
     }
 
     let json_path = request.get("json_path").and_then(|v| v.as_str());
-    match store.content(artifact, json_path).await {
+    match view.content(artifact, json_path).await {
         Ok(content) => ok_response(serde_json::json!({ "id": id, "content": content })),
         Err(e) => error_response(&format!("artifact {artifact:?}: {e}")),
     }
@@ -262,12 +244,11 @@ async fn handle_artifact_exists(id: &str, request: &Value, registry: &Arc<RunReg
 
     let result = match request.get("scope") {
         None => {
-            let store = match resolve_store_for_id(id, registry).await {
-                Ok(store) => store,
-                Err(resp) => return resp,
+            let view = match resolve_view_for_id(id, registry).await {
+                Ok(view) => view,
+                Err(response) => return response,
             };
-            store
-                .missing_artifacts(&uris)
+            view.missing_artifacts(&uris)
                 .await
                 .map_err(|e| format!("gremlin {id}: {e}"))
         }

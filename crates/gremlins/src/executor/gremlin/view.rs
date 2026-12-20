@@ -1,35 +1,76 @@
-//! Read-only access to a persisted run, without an executor runtime.
+//! Read-only access to a selected run backing, without an executor runtime.
 
 use super::{
-    validate_gremlin_id, ActiveInvocation, DefinitionSnapshotError, GremlinId, GremlinStatus,
-    UsageLedger,
+    validate_gremlin_id, ActiveInvocation, DefinitionReadError, DefinitionSnapshotError, GremlinId,
+    GremlinStatus, UsageLedger,
 };
 use crate::config;
 use crate::definition::StaticDefinition;
-use crate::executor::state::contracts::{StateError, StreamReader, RUN_LOG_BLOB};
+use crate::executor::state::contracts::{StateError, StateStore, StreamReader, RUN_LOG_BLOB};
 use crate::executor::state::StateData;
 use crate::executor::{str_field, RunError};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-/// Read-only access to a persisted run, with no mutation or runtime capability.
-/// Status is captured at open; all other reads, including usage and invocations, are live.
-pub struct GremlinView {
+/// Read-only access to an exact backing, without mutation or runtime capability.
+/// Status (including errors) is captured at construction. Other reads are current
+/// reads of the same backing, not an atomic snapshot across calls.
+pub struct GremlinView<S = GremlinStatus> {
     id: GremlinId,
     state: StateData,
-    status: GremlinStatus,
+    status: S,
 }
 
 impl GremlinView {
     /// Open an existing run through the configured storage backend, without writes.
     pub fn from(id: &str) -> Result<Self, RunError> {
         let (id, state, tree) = open_run_state(id)?;
-        let mut status = GremlinStatus::from_tree(id.as_str(), &tree, state.state_dir());
-        status.project_root = project_root_from_tree(&tree);
-        status.bail_info = state.stage_error();
+        let status = persisted_status(id.as_str(), &state, &tree);
         Ok(Self { id, state, status })
     }
+}
 
+impl GremlinView<Result<GremlinStatus, RunError>> {
+    /// Capture a registered attempt without recovery or reopening by identity.
+    pub(in crate::executor) fn registered(
+        id: &str,
+        store: Arc<dyn StateStore + Send + Sync>,
+    ) -> Self {
+        let state = StateData::from_shared(Some(id.into()), store);
+        let tree = state.store_ref().checkpoint_tree();
+        let status = if tree.is_empty() {
+            Err(RunError::Message("state is empty".into()))
+        } else {
+            Ok(GremlinStatus::live(
+                id,
+                &tree,
+                state.store_ref().state_uri_display().into(),
+                state.store_ref().artifact_uri_display().into(),
+                state.stage_error(),
+            ))
+        };
+        Self {
+            id: GremlinId(id.into()),
+            state,
+            status,
+        }
+    }
+
+    /// Resolve persisted existence independently of status validity.
+    pub(crate) fn persisted(id: &str) -> Result<Option<Self>, RunError> {
+        let id = validate_gremlin_id(id).map_err(RunError::Message)?;
+        let Some(state) = StateData::open_existing(id.as_str())? else {
+            return Ok(None);
+        };
+        let tree = state.store_ref().checkpoint_tree();
+        let status = validate_state_tree(id.as_str(), &state, &tree)
+            .map(|()| persisted_status(id.as_str(), &state, &tree));
+        Ok(Some(Self { id, state, status }))
+    }
+}
+
+impl<S> GremlinView<S> {
     /// The validated identity of this run.
     pub fn id(&self) -> &GremlinId {
         &self.id
@@ -65,6 +106,33 @@ impl GremlinView {
         self.state.read_field("parallel_tries")
     }
 
+    /// Read currently registered produced artifact keys.
+    pub(in crate::executor) async fn artifact_keys(&self) -> Vec<String> {
+        self.state.store_ref().keys().await
+    }
+
+    /// Read current artifact content with optional JSON selection.
+    pub(in crate::executor) async fn content(
+        &self,
+        uri: &str,
+        json_path: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        self.state.store_ref().content(uri, json_path).await
+    }
+
+    /// Read missing URIs in request order, preserving operational errors.
+    pub(in crate::executor) async fn missing_artifacts(
+        &self,
+        uris: &[String],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        self.state.store_ref().missing_artifacts(uris).await
+    }
+
+    /// Read authoritative committed bytes independently of status validity.
+    pub(in crate::executor) fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
+        super::definition_bytes_from_store(self.state.store_ref())
+    }
+
     /// Decode the current authoritative committed definition without runtime setup.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
         super::definition_snapshot_from_store(self.state.store_ref())
@@ -81,9 +149,16 @@ impl GremlinView {
     }
 
     /// Return the status snapshot taken at open, including paths and current-attempt bail details.
-    pub fn status_view(self) -> GremlinStatus {
+    pub fn status_view(self) -> S {
         self.status
     }
+}
+
+fn persisted_status(id: &str, state: &StateData, tree: &Map<String, Value>) -> GremlinStatus {
+    let mut status = GremlinStatus::from_tree(id, tree, state.state_dir());
+    status.project_root = project_root_from_tree(tree);
+    status.bail_info = state.stage_error();
+    status
 }
 
 pub(super) fn project_root_from_tree(tree: &Map<String, Value>) -> PathBuf {
@@ -101,6 +176,15 @@ pub(super) fn open_run_state(
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
     let state = StateData::open(gremlin_id.as_str())?;
     let tree = state.state_tree();
+    validate_state_tree(id, &state, &tree)?;
+    Ok((gremlin_id, state, tree))
+}
+
+fn validate_state_tree(
+    id: &str,
+    state: &StateData,
+    tree: &Map<String, Value>,
+) -> Result<(), RunError> {
     if tree.is_empty() {
         let blob = state.store_ref().read_blob("state.json").map_err(|error| {
             RunError::Message(format!("failed to read run state for {id:?}: {error}"))
@@ -115,5 +199,5 @@ pub(super) fn open_run_state(
         };
         return Err(RunError::Message(format!("{detail} for {id:?}")));
     }
-    Ok((gremlin_id, state, tree))
+    Ok(())
 }

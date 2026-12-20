@@ -26,8 +26,7 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
 | `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
 | `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
-| `store.rs` | Canonical live-first `resolve_store_for_id` for persisted readers and query handlers, plus committed `read_definition`; requires existing disk state and preserves wire errors. |
-| `state_view.rs` | `StateView` — a uniform JSON snapshot of a gremlin's state across live (run map) and persisted (disk) sources. Used by the read-only query ops. |
+| `store.rs` | Live-first `resolve_view_for_id` returns a fallible-status `GremlinView` or a wire error, preferring registered backing over persisted backing; `read_definition` reads committed definition bytes through that view in a blocking task. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
 | `ops/` | Socket op handlers. See `ops/AGENTS.md`. |
 | `tests.rs` | Integration tests for supervisor internals: channel losslessness, chat gremlin reuse, model resolution, artifact reads, env fallback, compaction, etc. |
@@ -170,8 +169,18 @@ Retired-run events and stale replies must be ignored.
 ## Key invariants
 
 - **`RunRegistry` is the only authority on liveness.** A gremlin is "live" iff
-  it has an entry in the map. `StateView` checks the map first, then falls
-  back to persisted state.
+  it has an entry in the map. `contains_run` answers membership without reading
+  state. `get_run_view` captures the backing under the run-map lock, releases
+  the lock, then constructs a read-only `GremlinView::registered`. Artifact and
+  definition readers resolve registered backing first, returning it even if status
+  validation failed, then fall back to `GremlinView::persisted`. Persisted opens
+  return an optional view; the resolver returns a view or wire error, mapping
+  absence to `unknown gremlin {id:?}` and outer read errors to `gremlin {id}: {e}`.
+  Status queries separately use `GremlinView::from` for persisted status/error semantics. No read resolver
+  obtains mutable store authority or reconstructs a `Gremlin`. Daemon views are
+  `GremlinView<Result<GremlinStatus, RunError>>`: status errors do not prevent
+  artifact or definition reads. Validated `GremlinView::from` keeps the default
+  `GremlinStatus` parameter and infallible `status_view`.
 - **Run completion must reach registry cleanup.** Every normal task exit
   reaches `RunRegistry::handle_run_finished`; stop paths remove and reap
   the run themselves. Both paths publish terminal state and release log
@@ -213,5 +222,5 @@ Retired-run events and stale replies must be ignored.
 | Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |
 | Debug a chat turn | `chat/turn.rs::run_turn` + `chat_handle.rs::ChatGremlinHandle` / `prompt_msg.rs::PromptMsg` |
 | Understand passive watch / exact input | `attachment.rs::handle_watch`, `session_task.rs::bind_global` / `SessionTaskHandle::bind_input`, `input.rs::handle_input`, `run_registry.rs::ControllerClaim` |
-| Read gremlin state for a query | `state_view.rs::state_view_for_id` |
+| Read gremlin state for a query | `ops/query.rs::state_view_for_id`, `store.rs::resolve_view_for_id`, `RunRegistry::get_run_view` |
 | Change socket/lock protocol | `supervisor` delegates to `crate::executor::socket` |

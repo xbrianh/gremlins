@@ -13,7 +13,7 @@ the coordinating factory that creates a new TUI session.
 |---|---|
 | `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, spawns a session task (`SessionState` / `SessionTaskHandle`), reserves the session chat run id (`chat_run_id`), and starts the session listener. |
 | `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, `validate_launch_inputs`, `load_definition_snapshot`, and `parallel_runtime_keys`. |
-| `query.rs` | State inspection ops: `handle_status`, `handle_artifact` (read + write path), `handle_snapshot`. Shared live-first store resolution lives in `supervisor/store.rs`. |
+| `query.rs` | State inspection ops: `handle_status`, `handle_artifact` (read + write path), `handle_snapshot`. Shared live-first read-only view resolution lives in `supervisor/store.rs`. |
 | `model.rs` | TUI model configuration ops: `handle_model` (show/set/clear the TUI chat model override), `handle_chat_model` (read the effective chat model for a session), `handle_compact` (compact conversation history). |
 
 ## Architecture
@@ -46,9 +46,22 @@ parallel runtime keys (`parallel_runtime_keys`), and re-spawns the runner.
 
 ### Query path
 
-The inspection ops (`handle_status`, `handle_artifact`, `handle_snapshot`) use `state_view_for_id` / `resolve_store_for_id` to
-present a unified view across live and persisted gremlins. The store resolver
-is imported directly from `supervisor/store.rs`, not re-exported by ops.
+`handle_status` uses `state_view_for_id`: registered `GremlinView::status_view`
+first, then `GremlinView::from` to preserve persisted status errors and orphan
+classification. Artifact reads use `supervisor/store.rs::resolve_view_for_id`
+and the view's `artifact_keys`, `content`, and `missing_artifacts` methods.
+The resolver returns `Result<GremlinView<Result<GremlinStatus, RunError>>, Value>`:
+registered backing returns immediately even on a status error; otherwise it uses
+`GremlinView::persisted`, whose outer result contains an optional view. Persisted
+`None` maps to `unknown gremlin {id:?}` and outer errors to `gremlin {id}: {e}`
+wire responses. Callers propagate those responses without wrapping them again.
+Artifact and definition reads do not depend on successful status validation.
+Definition reads use the same resolver and call `definition_bytes` in a blocking
+task. These readers do not open mutable state or downcast stores.
+
+`handle_snapshot` is a mutation: it reconstructs the persisted `Gremlin` and
+conditionally publishes a new definition revision. Artifact writes likewise
+retain their separate mutable path and per-ID lock.
 
 ## Manual compaction
 
@@ -68,7 +81,8 @@ decision. Reports retain `server_decision` for the TUI's local-fallback explanat
 
 - **Controls mutate; queries inspect.** Control ops change `RunRegistry` and
   gremlin state. Query ops are read-only (except `handle_artifact`'s write
-  path, which is gated to live gremlins only).
+  path, which rejects registered runs and requires persisted `done` or `stopped`
+  status; `handle_snapshot` also publishes state and requires those statuses).
 - **`handle_session_stop` stops both session-owned and run-map gremlins.**
   It first cancels any in-flight turn in the session, then delegates to
   `handle_stop` for the run-map path.

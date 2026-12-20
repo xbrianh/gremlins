@@ -18,11 +18,12 @@ use serde_json::{Map, Value};
 use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::accounting::AccountingCollector;
-use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
+use crate::executor::gremlin::{validate_gremlin_id, Gremlin, GremlinStatus, GremlinView};
 use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
 use crate::executor::state;
 use crate::executor::str_field;
+use crate::executor::RunError;
 
 use super::lifecycle::reap_client_for;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
@@ -114,7 +115,7 @@ pub(crate) struct RunState {
 
 // ── Re-exports ──────────────────────────────────────────────────────────
 
-/// The state store handle a live run exposes to the query ops.
+/// Writer-side backing retained for run lifecycle operations.
 pub(crate) type StoreHandle = Arc<dyn state::contracts::StateStore + Send + Sync>;
 
 /// What `stop_run` hands back when the id was live: the run's state
@@ -317,12 +318,15 @@ impl RunRegistry {
         self.runs.read().await.contains_key(id)
     }
 
-    pub(crate) async fn get_run_store(&self, id: &str) -> Option<StoreHandle> {
-        self.runs
-            .read()
-            .await
-            .get(id)
-            .map(|handle| handle.store.clone())
+    pub(crate) async fn get_run_view(
+        &self,
+        id: &str,
+    ) -> Option<GremlinView<Result<GremlinStatus, RunError>>> {
+        let store = {
+            let runs = self.runs.read().await;
+            runs.get(id).map(|handle| handle.store.clone())
+        }?;
+        Some(GremlinView::registered(id, store))
     }
 
     pub(crate) async fn get_run_background_commands(

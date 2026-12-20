@@ -8,8 +8,9 @@ use super::contracts::{
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::rand_hex;
 use super::durable::{
-    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, latest_attempt_dir,
-    locked_update, read_json_map, read_state_json, strip_attempt_suffix, write_state, RemoveOnDrop,
+    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, existing_attempt_dir,
+    latest_attempt_dir, locked_update, read_json_map, read_state_json, strip_attempt_suffix,
+    write_state, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 use super::fields::{as_i64, default_for, now_stamp, patch_map};
@@ -202,12 +203,14 @@ impl FileSystemStateStore {
     /// Lists `state_root/<gremlin_id>-*` and opens the lexicographically
     /// largest attempt directory.
     pub fn open(gremlin_id: &str) -> Result<Self, StateError> {
+        Self::open_existing(gremlin_id)?
+            .ok_or_else(|| StateError::Other(format!("no state directory for {gremlin_id:?}")))
+    }
+
+    /// Open an existing store without writing, or return `None` when absent.
+    pub(super) fn open_existing(gremlin_id: &str) -> Result<Option<Self>, StateError> {
         validate_gremlin_id_format(gremlin_id)?;
-        let state_dir = latest_attempt_dir(gremlin_id)?;
-        Ok(FileSystemStateStore {
-            writers: Default::default(),
-            root: StateRoot::Path(state_dir),
-        })
+        Ok(existing_attempt_dir(gremlin_id)?.map(Self::from_path))
     }
 
     /// Open a store from an explicit path (for callers that already have a

@@ -21,11 +21,11 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
+        let store = gremlin.state.store_handle();
         let cancel = CancelToken::new();
         let gremlin = registry
             .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
             .await;
-        let store = registry.get_run_store(&id).await.unwrap();
         let mut state = SessionState::new("sess-teardown-owner".into());
         state.state_root = dir.path().into();
         state.chat_ids.insert(id.clone());

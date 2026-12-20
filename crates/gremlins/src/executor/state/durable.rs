@@ -55,6 +55,11 @@ pub(super) fn strip_attempt_suffix(name: &str) -> Option<String> {
 /// Scans the entire state root; only considers directories whose state.json
 /// records the matching gremlin id.
 pub(super) fn latest_attempt_dir(gremlin_id: &str) -> Result<PathBuf, StateError> {
+    existing_attempt_dir(gremlin_id)?
+        .ok_or_else(|| StateError::Other(format!("no state directory for {gremlin_id:?}")))
+}
+
+pub(super) fn existing_attempt_dir(gremlin_id: &str) -> Result<Option<PathBuf>, StateError> {
     let root = config::state_root();
 
     // Scan all `<gremlin_id>-NNNN` directories and pick the
@@ -100,13 +105,7 @@ pub(super) fn latest_attempt_dir(gremlin_id: &str) -> Result<PathBuf, StateError
         }
     }
 
-    if let Some((_, path)) = best {
-        return Ok(path);
-    }
-
-    Err(StateError::Other(format!(
-        "no state directory for {gremlin_id:?}"
-    )))
+    Ok(best.map(|(_, path)| path))
 }
 
 /// Enumerate `(id, state.json path)` pairs under the state root.

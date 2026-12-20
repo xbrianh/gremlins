@@ -155,7 +155,7 @@ fn usage_reads_all_six_counts_for_persisted_and_live_status() {
     };
     for view in [
         GremlinStatus::from_tree("usage", tree, PathBuf::new()),
-        GremlinStatus::live("usage", tree, PathBuf::new(), None),
+        GremlinStatus::live("usage", tree, PathBuf::new(), PathBuf::new(), None),
     ] {
         assert_eq!(view.usage, expected);
     }
@@ -581,7 +581,13 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
     let tree = json!({"status": "done", "stage": "stale", "cursor": {"name":"last","type":"exec","done":true}, "pid": "legacy", "exit_code": 7, "ended_at": "end", "unrelated": {"large": true}});
     let tree = tree.as_object().unwrap();
     let bail = json!({"detail": "live bail"}).as_object().unwrap().clone();
-    let view = GremlinStatus::live("gr-live", tree, PathBuf::from("/state"), Some(bail.clone()));
+    let view = GremlinStatus::live(
+        "gr-live",
+        tree,
+        PathBuf::from("/state"),
+        PathBuf::from("/independent-artifacts"),
+        Some(bail.clone()),
+    );
     assert_eq!(view.status, "running");
     assert_eq!(tree["status"], "done");
     assert_eq!(view.stage, "last");
@@ -593,13 +599,16 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
     assert_eq!(view.exit_code(), Some(7));
     assert_eq!(view.ended_at(), Some("end"));
     assert_eq!(view.common_json()["status"], "running");
+    assert_eq!(view.common_json()["artifact_dir"], "/independent-artifacts");
     assert_eq!(view.recorded.len(), 3);
     for key in ["ended_at", "exit_code", "pid"] {
         assert_eq!(view.recorded[key], tree[key]);
     }
-    assert!(GremlinStatus::live("gr-live", tree, PathBuf::new(), None)
-        .bail_info
-        .is_none());
+    assert!(
+        GremlinStatus::live("gr-live", tree, PathBuf::new(), PathBuf::new(), None)
+            .bail_info
+            .is_none()
+    );
 }
 
 #[test]
@@ -620,8 +629,8 @@ fn typed_accessors_accept_numeric_boundaries_without_coercion() {
 #[test]
 fn non_utf8_paths_serialize_lossily() {
     use std::os::unix::ffi::OsStringExt;
-    let mut view = GremlinStatus::from_tree("gr-test", &Map::new(), PathBuf::new());
-    view.state_dir = std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()).into();
+    let state_dir = std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()).into();
+    let view = GremlinStatus::from_tree("gr-test", &Map::new(), state_dir);
     assert_eq!(view.artifact_dir(), view.state_dir.join("artifacts"));
     assert_eq!(view.log_file(), view.state_dir.join("log"));
     assert_eq!(

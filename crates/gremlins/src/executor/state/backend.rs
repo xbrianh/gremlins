@@ -27,16 +27,28 @@ pub(super) fn create(
     )?))
 }
 
+fn open_registered(gremlin_id: &str) -> Option<Result<Store, StateError>> {
+    let snapshot: Vec<_> = resolvers().read().unwrap().values().cloned().collect();
+    snapshot
+        .into_iter()
+        .find_map(|resolver| resolver(gremlin_id))
+}
+
 /// Try registered backends in name order, then the default backend.
 /// An owned identity's error is returned without falling back.
 pub(super) fn open(gremlin_id: &str) -> Result<Store, StateError> {
-    let snapshot: Vec<_> = resolvers().read().unwrap().values().cloned().collect();
-    for resolver in snapshot {
-        if let Some(store) = resolver(gremlin_id) {
-            return store;
-        }
+    if let Some(store) = open_registered(gremlin_id) {
+        return store;
     }
     Ok(Box::new(FileSystemStateStore::open(gremlin_id)?))
+}
+
+/// Resolve existence using the backend's own identity selection, without reopening.
+pub(super) fn open_existing(gremlin_id: &str) -> Result<Option<Store>, StateError> {
+    if let Some(store) = open_registered(gremlin_id) {
+        return store.map(Some);
+    }
+    Ok(FileSystemStateStore::open_existing(gremlin_id)?.map(|store| Box::new(store) as Store))
 }
 
 /// Register an opener; return `None` for identities owned by another backend.

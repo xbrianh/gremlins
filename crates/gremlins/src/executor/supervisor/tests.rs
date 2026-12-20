@@ -11,7 +11,8 @@ mod run_log_level;
 
 use super::{
     create_chat_gremlin, handle_artifact, handle_chat_model, handle_compact, handle_launch,
-    handle_model, parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
+    handle_model, handle_status, parallel_runtime_keys, resolve_chat_env,
+    resolve_filepath_source_values,
 };
 use crate::clients::client::Client;
 use crate::model_uri::ModelURI;
@@ -683,14 +684,12 @@ async fn handle_artifact_reads_live_run_map_store() {
     let _sandbox = Sandbox::new();
     let (actor_tx, _shutdown) = spawn_test_actor().await;
 
-    // Ephemeral store — its state lives in a TempDir, unreachable via
-    // config::state_root(), so this exercises the run-map branch that makes
-    // the op work for live/ephemeral chat gremlins.
+    // Keep distinct disk and registered backings for the same run id.
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("proj");
     std::fs::create_dir_all(&project_root).unwrap();
 
-    let gremlin = create_chat_gremlin(
+    let mut gremlin = create_chat_gremlin(
         "chat-test",
         &model("openai/echo"),
         "helpful",
@@ -700,11 +699,36 @@ async fn handle_artifact_reads_live_run_map_store() {
     )
     .unwrap();
     let id = gremlin.id.to_string();
+    let persisted = gremlin.state.store_handle();
+    let disk_definition = serde_json::json!({"default_model": "openai/echo", "stages": [
+        {"name": "persisted-only", "type": "exec", "options": {"cmds": ["true"]}}
+    ]});
+    persisted
+        .initialize_definition(&serde_json::to_vec(&disk_definition).unwrap())
+        .unwrap();
+    persisted
+        .write_into_registry(
+            &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
+            "persisted artifact",
+        )
+        .await
+        .unwrap();
+    let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo"});
+    let live =
+        crate::executor::state::StateData::new(&id, initial.as_object().unwrap(), true).unwrap();
+    let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
+        {"name": "registered-only", "type": "exec", "options": {"cmds": ["true"]}}
+    ]});
+    live.store_handle()
+        .initialize_definition(&serde_json::to_vec(&definition).unwrap())
+        .unwrap();
+    gremlin.state = live;
     let store = gremlin.state.store_handle();
+    let live_display = store.state_uri_display();
     store
         .write_into_registry(
             &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
-            "live artifact",
+            r#"{"message":"live artifact"}"#,
         )
         .await
         .unwrap();
@@ -717,6 +741,10 @@ async fn handle_artifact_reads_live_run_map_store() {
         .await;
     session_task.add_chat_id(&id).await;
     session_task.reinsert_gremlin(&id, gremlin).await;
+
+    let status = handle_status(&serde_json::json!({"id": id}), &actor_tx).await;
+    assert_eq!(status["status"], "running");
+    assert_eq!(status["state_dir"], live_display);
 
     let list_resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": id, "list": true}),
@@ -732,7 +760,7 @@ async fn handle_artifact_reads_live_run_map_store() {
         Some(vec!["artifact://live"])
     );
     let content_resp = handle_artifact(
-        &serde_json::json!({"op": "artifact", "id": id, "artifact": "artifact://live"}),
+        &serde_json::json!({"op": "artifact", "id": id, "artifact": "artifact://live", "json_path": "message"}),
         &actor_tx,
     )
     .await;
@@ -742,9 +770,28 @@ async fn handle_artifact_reads_live_run_map_store() {
         Some("live artifact")
     );
 
+    let exists = handle_artifact(
+        &serde_json::json!({"id": id, "exists": ["artifact://live", "artifact://disk"]}),
+        &actor_tx,
+    )
+    .await;
+    assert_eq!(exists["missing"], serde_json::json!(["artifact://disk"]));
+    let resolved = super::store::read_definition(&id, &actor_tx).await.unwrap();
+    assert_eq!(
+        resolved.to_expanded_json()["stages"][0]["name"],
+        "registered-only"
+    );
+
     // Clean up the run-map entry and session so they do not leak.
     let _ = actor_tx.stop_run(&id).await;
     teardown_session(&session_task).await;
+    let disk = handle_artifact(&serde_json::json!({"id": id, "list": true}), &actor_tx).await;
+    assert_eq!(disk["keys"], serde_json::json!(["artifact://disk"]));
+    let resolved = super::store::read_definition(&id, &actor_tx).await.unwrap();
+    assert_eq!(
+        resolved.to_expanded_json()["stages"][0]["name"],
+        "persisted-only"
+    );
 }
 
 #[tokio::test]

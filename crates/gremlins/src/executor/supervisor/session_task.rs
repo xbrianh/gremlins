@@ -306,13 +306,8 @@ impl SessionState {
         }
         // Run-map fallback: the gremlin is mid-turn, so its state lives in the
         // shared registry rather than in the session.
-        let store = registry.get_run_store(&id).await?;
-        let model = store.read_str("model");
-        if model.is_empty() {
-            None
-        } else {
-            Some(model)
-        }
+        let model = registry.get_run_view(&id).await?.status_view().ok()?.model;
+        (!model.is_empty()).then_some(model)
     }
 }
 

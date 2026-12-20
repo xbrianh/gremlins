@@ -112,6 +112,20 @@ impl StateData {
         ))
     }
 
+    /// Capture an already selected backing without reopening its identity.
+    pub(crate) fn from_shared(
+        gremlin_id: Option<String>,
+        store: Arc<dyn StateStore + Send + Sync>,
+    ) -> Self {
+        Self { gremlin_id, store }
+    }
+
+    /// Open only an existing run through the selected backend.
+    pub(crate) fn open_existing(gremlin_id: &str) -> Result<Option<Self>, StateError> {
+        backend::open_existing(gremlin_id)
+            .map(|store| store.map(|store| Self::from_store(Some(gremlin_id.into()), store)))
+    }
+
     pub fn from_store(
         gremlin_id: Option<String>,
         store: Box<dyn StateStore + Send + Sync>,

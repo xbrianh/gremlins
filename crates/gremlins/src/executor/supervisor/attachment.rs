@@ -150,7 +150,7 @@ pub(crate) async fn handle_watch(
         }
     };
     let id = filter.run().expect("validated watch id");
-    if registry.get_run_store(id).await.is_none() {
+    if !registry.contains_run(id).await {
         let _ = writer
             .write_json_line(&error_response(&format!("gremlin {id} is not running")))
             .await;
