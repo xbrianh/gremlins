@@ -2464,7 +2464,13 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             let command = dispatch(app.input.text());
                             let command = match command {
                                 Some(CommandResult::RunSkill(invocation)) => {
-                                    let skills = discover_current_project_skills().unwrap_or_default();
+                                    let skills = match discover_current_project_skills() {
+                                        Ok(skills) => skills,
+                                        Err(error) => {
+                                            live_area.push_transcript_line(format!("error: {error}"));
+                                            continue;
+                                        }
+                                    };
                                     match preflight_named_skill(&app, invocation, &skills) {
                                         Ok(command) => Some(command),
                                         Err(notice) => {
@@ -3817,7 +3823,7 @@ mod tests {
 
         for command in [
             "/skill \"code review\" old arguments",
-            "/skill testing",
+            "/ skill testing",
             "/skill \"code review\" \"quoted  arguments\" --literal 'unfinished  ",
         ] {
             let Some(commands::CommandResult::ActivateSkill(name)) = commands::dispatch(command)

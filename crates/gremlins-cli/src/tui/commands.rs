@@ -129,7 +129,10 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                               // Split with shlex to preserve quoted arguments containing spaces.
     let parts =
         shlex::split(body).unwrap_or_else(|| body.split_whitespace().map(String::from).collect());
-    let cmd = parts.first().map(|s| s.as_str()).unwrap_or("");
+    let cmd = invocation
+        .as_ref()
+        .map(|invocation| invocation.name.as_str())
+        .unwrap_or("");
     let args: Vec<&str> = parts.iter().skip(1).map(|s| s.as_str()).collect();
 
     match cmd {
@@ -333,9 +336,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                 payload: serde_json::json!({"op": "model", "model": spec}),
             })
         }
-        "skill" if raw_body.split(char::is_whitespace).next() == Some("skill") => {
-            Some(skill_command(&raw_body["skill".len()..]))
-        }
+        "skill" => Some(skill_command(&invocation.as_ref().unwrap().arguments)),
         "skills" => Some(CommandResult::ListSkills),
         "compact" => Some(CommandResult::SocketOp {
             op: "compact".to_string(),

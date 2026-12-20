@@ -463,6 +463,8 @@ pub(crate) async fn run_agent_with_client(
                             turn_num,
                             &messages,
                             None,
+                            // Only the cancelled turn's prompt survives. Content loaded
+                            // during the turn is no longer in the conversation or retained.
                             &initial_retained_content,
                         )
                         .await

@@ -82,8 +82,7 @@ pub(crate) fn command_allows_exit_one(command: &str) -> bool {
     if shlex::split(line).is_none() {
         return false;
     }
-    let start = last_command_start(line);
-    let Some(words) = shlex::split(&line[start..]) else {
+    let Some(words) = shlex::split(last_command(line)) else {
         return false;
     };
     match words.first().map(String::as_str) {
@@ -93,7 +92,7 @@ pub(crate) fn command_allows_exit_one(command: &str) -> bool {
     }
 }
 
-fn last_command_start(line: &str) -> usize {
+fn last_command(line: &str) -> &str {
     let mut chars = line.char_indices().peekable();
     let mut quote = None;
     let mut start = 0;
@@ -116,7 +115,20 @@ fn last_command_start(line: &str) -> usize {
                 quote = Some(ch);
                 in_word = true;
             }
-            '|' | ';' => {
+            ';' => {
+                while chars
+                    .peek()
+                    .is_some_and(|(_, next)| matches!(next, ' ' | '\t'))
+                {
+                    chars.next();
+                }
+                if chars.peek().is_none_or(|(_, next)| *next == '#') {
+                    return &line[start..index];
+                }
+                start = index + 1;
+                in_word = false;
+            }
+            '|' => {
                 start = index + 1;
                 in_word = false;
             }
@@ -128,7 +140,7 @@ fn last_command_start(line: &str) -> usize {
             _ => in_word = true,
         }
     }
-    start
+    &line[start..]
 }
 
 #[cfg(test)]
@@ -159,6 +171,8 @@ mod tests {
             ("rg x\necho y", false),
             ("grep 'unterminated", false),
             ("echo x |", false),
+            ("test -f missing;", true),
+            ("test -f missing; # optional", true),
             ("", false),
             (" \n", false),
         ] {

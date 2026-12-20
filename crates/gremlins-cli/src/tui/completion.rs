@@ -258,7 +258,12 @@ pub fn complete(input: &str, cursor: usize, skill_names: &[String]) -> Option<Co
         names.sort();
         names.dedup();
         if !names.is_empty() {
-            let name_prefix = Some(format!("/{}", common_prefix(&names)));
+            let prefix = common_prefix(&names);
+            let name_prefix = Some(if prefix.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", shlex::try_quote(&prefix).expect("renderable prefix"))
+            });
             let candidates: Vec<String> = names
                 .iter()
                 .map(|name| format!("/{}", shlex::try_quote(name).expect("renderable name")))
@@ -520,6 +525,18 @@ mod tests {
                 vec!["/revert".to_string(), "/'review changes'".to_string()],
                 Some("/rev"),
                 None,
+            ),
+            (
+                "quoted common skill prefix",
+                "/cod".to_string(),
+                "/cod".len(),
+                vec!["code review", "code review docs"],
+                vec![
+                    "/'code review'".to_string(),
+                    "/'code review docs'".to_string(),
+                ],
+                Some("/'code review'"),
+                Some("/'code review'"),
             ),
             (
                 "second slash uses paths even with matching skill",
