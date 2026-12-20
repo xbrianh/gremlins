@@ -34,12 +34,13 @@ mod scoping;
 #[cfg(test)]
 use blob_names::validate_blob_name;
 pub(crate) use durable::attempt_dir_path;
+pub(super) use durable::discover_open_attempts;
 #[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
 pub(crate) use durable::validate_resume_attempt;
 pub use durable::{
-    acquire_lock, acquire_lock_async, atomic_write_json, atomic_write_json_async, list_state_dirs,
-    locked_update, read_json_map, read_state_json, write_state,
+    acquire_lock, acquire_lock_async, atomic_write_json, atomic_write_json_async, locked_update,
+    read_json_map, read_state_json, write_state,
 };
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
@@ -57,6 +58,22 @@ mod resume;
 mod revision;
 pub(crate) mod usage_journal;
 pub(super) mod usage_projection;
+
+pub(super) fn finished_marker_absent(state_dir: &Path) -> bool {
+    matches!(
+        state_dir.join(contracts::FINISHED_MARKER).try_exists(),
+        Ok(false)
+    )
+}
+
+/// A selected attempt snapshot and display-only locations, without a storage handle.
+pub(super) struct DiscoveredAttempt {
+    pub(super) id: String,
+    pub(super) snapshot: Map<String, Value>,
+    pub(super) display_state_dir: PathBuf,
+    pub(super) display_artifact_dir: PathBuf,
+    pub(super) finished_marker_absent: bool,
+}
 
 // ---------------------------------------------------------------------------
 // StateData — the public handle that owns identity + store
@@ -1733,7 +1750,10 @@ mod tests {
             staged_store.write_state(&initial).unwrap();
             // The staging name sorts after the parent's directory name.
             assert!(staging.path().file_name() > store.root_dir().file_name());
-            assert_eq!(list_state_dirs(), vec![(id.into(), store.state_file())]);
+            let selected = discover_open_attempts();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].id, id);
+            assert_eq!(selected[0].snapshot, store.state_tree());
             assert_eq!(
                 FileSystemStateStore::open(id).unwrap().root_dir(),
                 store.root_dir()
@@ -1775,7 +1795,10 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("fork-definition"));
                 assert!(!attempt_dir_path(id, 2).exists());
                 assert_eq!(entries(), before);
-                assert_eq!(list_state_dirs(), vec![(id.into(), store.state_file())]);
+                let selected = discover_open_attempts();
+                assert_eq!(selected.len(), 1);
+                assert_eq!(selected[0].id, id);
+                assert_eq!(selected[0].snapshot, initial);
                 let reopened = FileSystemStateStore::open(id).unwrap();
                 assert_eq!(reopened.root_dir(), store.root_dir());
                 assert_eq!(std::fs::read(reopened.state_file()).unwrap(), state_before);

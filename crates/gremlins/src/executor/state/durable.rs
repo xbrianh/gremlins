@@ -108,19 +108,19 @@ pub(super) fn existing_attempt_dir(gremlin_id: &str) -> Result<Option<PathBuf>, 
     Ok(best.map(|(_, path)| path))
 }
 
-/// Enumerate `(id, state.json path)` pairs under the state root.
-///
-/// Only subdirectories that actually contain a `state.json` are returned.
-/// Attempt directories (`<id>-NNNN`) are collapsed to a single entry per
-/// gremlin id, keeping the lexicographically largest attempt. Callers that
-/// need to skip closed gremlins check the marker file next to the returned
-/// path themselves.
-pub fn list_state_dirs() -> Vec<(String, PathBuf)> {
+struct AttemptCandidate {
+    name: String,
+    dir: PathBuf,
+    snapshot: Map<String, Value>,
+}
+
+/// Select the latest attempt per identity before omitting closed or unreadable winners.
+pub(in crate::executor) fn discover_open_attempts() -> Vec<super::DiscoveredAttempt> {
     let root = config::state_root();
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut latest: HashMap<String, (String, PathBuf)> = HashMap::new();
+    let mut latest: HashMap<String, AttemptCandidate> = HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
@@ -139,7 +139,8 @@ pub fn list_state_dirs() -> Vec<(String, PathBuf)> {
 
         // Prefer the recorded gremlin id from state.json; otherwise use the
         // directory name with any attempt suffix stripped.
-        let id = read_state_json(Some(&state_json_path))
+        let snapshot = read_state_json(Some(&state_json_path));
+        let id = snapshot
             .get("id")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
@@ -147,23 +148,33 @@ pub fn list_state_dirs() -> Vec<(String, PathBuf)> {
             .or_else(|| strip_attempt_suffix(&name))
             .unwrap_or_else(|| name.clone());
 
-        match latest.get(&id) {
-            None => {
-                latest.insert(id.clone(), (name.clone(), state_json_path));
-            }
-            Some((best_name, _)) if name > *best_name => {
-                latest.insert(id.clone(), (name.clone(), state_json_path));
-            }
-            _ => {}
+        if latest.get(&id).is_none_or(|best| name > best.name) {
+            latest.insert(
+                id,
+                AttemptCandidate {
+                    name,
+                    dir: path,
+                    snapshot,
+                },
+            );
         }
     }
 
-    let mut out: Vec<(String, PathBuf)> = latest
+    latest
         .into_iter()
-        .map(|(id, (_name, state_json_path))| (id, state_json_path))
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+        .filter_map(|(id, AttemptCandidate { dir, snapshot, .. })| {
+            if dir.join("closed").exists() || snapshot.is_empty() {
+                return None;
+            }
+            Some(super::DiscoveredAttempt {
+                id,
+                snapshot,
+                display_artifact_dir: dir.join("artifacts"),
+                finished_marker_absent: super::finished_marker_absent(&dir),
+                display_state_dir: dir,
+            })
+        })
+        .collect()
 }
 
 pub fn read_state_json(sf: Option<&Path>) -> Map<String, Value> {

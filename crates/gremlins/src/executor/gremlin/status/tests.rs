@@ -319,10 +319,13 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
 #[test]
 fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
     let _sandbox = Sandbox::new();
-    let store = create(
-        "gr-marker-error",
-        json!({"pid": std::process::id(), "started_at": "1970-01-01T00:00:00Z"}),
-    );
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    let store = create("gr-marker-error", json!({"pid": dead_pid}));
     let marker = store.root_dir().join(state::contracts::FINISHED_MARKER);
     std::os::unix::fs::symlink(state::contracts::FINISHED_MARKER, &marker).unwrap();
     assert!(marker.try_exists().is_err());
@@ -333,6 +336,7 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
             .status,
         "running"
     );
+    assert_eq!(list_runs()[0].view.status, "running");
 }
 
 #[test]
@@ -444,18 +448,36 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
     let latest = old.root_dir().with_file_name("gr-list-0002");
     std::fs::create_dir_all(&latest).unwrap();
     std::fs::write(latest.join("state.json"), json!({"id": "gr-list", "status": "running", "stage": "stale", "cursor": {"name":"new","type":"exec","done":false}, "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string()).unwrap();
-    let closed = create("gr-closed", json!({}));
-    std::fs::write(closed.root_dir().join("closed"), "").unwrap();
-    let empty = create("gr-empty", json!({}));
-    std::fs::write(empty.root_dir().join("state.json"), "{}").unwrap();
-    let corrupt = create("gr-corrupt", json!({}));
-    std::fs::write(corrupt.root_dir().join("state.json"), "not json").unwrap();
+    for (id, contents, closed) in [
+        ("gr-closed", r#"{"id":"gr-closed"}"#, true),
+        ("gr-empty", "{}", false),
+        ("gr-corrupt", "not json", false),
+    ] {
+        let old = create(id, json!({}));
+        let winner = old.root_dir().with_file_name(format!("{id}-0002"));
+        std::fs::create_dir_all(&winner).unwrap();
+        std::fs::write(winner.join("state.json"), contents).unwrap();
+        if closed {
+            std::fs::write(winner.join("closed"), "").unwrap();
+        }
+    }
     let runs = list_runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].view.stage, "new");
     assert_eq!(runs[0].view.status, "running");
     assert_eq!(runs[0].view.state_dir, latest);
     assert_eq!(runs[0].launch_cmd, "gremlins launch test");
+    assert_eq!(runs[0].root_stage, "new");
+
+    create("gr-z-early", json!({"started_at": "2025"}));
+    create("gr-a-early", json!({"started_at": "2025"}));
+    assert_eq!(
+        list_runs()
+            .iter()
+            .map(|run| run.view.id.as_str())
+            .collect::<Vec<_>>(),
+        ["gr-a-early", "gr-z-early", "gr-list"]
+    );
 }
 
 #[test]
@@ -489,6 +511,7 @@ fn listings_and_info_project_active_nested_cursor_without_writing_state() {
         assert_eq!(runs[0].view.id, id);
         assert_eq!(runs[0].view.status, "running");
         assert_eq!(runs[0].view.stage, "work");
+        assert_eq!(runs[0].root_stage, "pipeline");
         assert_eq!(runs[0].view.info_json()["stage"], "work");
         assert_eq!(std::fs::read(&path).unwrap(), before);
 

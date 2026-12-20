@@ -12,17 +12,12 @@ use crate::executor::{
 
 mod process;
 
-fn persisted_status(tree: &Map<String, Value>, state_dir: &Path) -> String {
+fn persisted_status(tree: &Map<String, Value>, finished_marker_absent: bool) -> String {
     let status = str_field(tree, "status");
     let pid_recorded_at = str_field(tree, "pid_recorded_at");
     let pid = tree.get("pid").and_then(Value::as_u64);
     if status == "running"
-        && matches!(
-            state_dir
-                .join(state::contracts::FINISHED_MARKER)
-                .try_exists(),
-            Ok(false)
-        )
+        && finished_marker_absent
         && pid.is_some_and(|pid| process::is_gone(pid, &pid_recorded_at))
     {
         "orphan".into()
@@ -46,7 +41,9 @@ pub(super) fn active_invocations(
     // Reuse status semantics, including the marker's suppression of orphan detection.
     // Terminal writes atomically set status and remove active_invocations before
     // writing the marker, so a separate marker filter is unnecessary.
-    if persisted_status(tree, state_dir) != "running" {
+    let marker_absent =
+        str_field(tree, "status") == "running" && state::finished_marker_absent(state_dir);
+    if persisted_status(tree, marker_absent) != "running" {
         return Vec::new();
     }
     let Some(entries) = tree.get(ACTIVE_INVOCATIONS).and_then(Value::as_object) else {
@@ -98,7 +95,9 @@ pub struct GremlinStatus {
 
 impl GremlinStatus {
     pub(crate) fn from_tree(id: &str, tree: &Map<String, Value>, state_dir: PathBuf) -> Self {
-        let status = persisted_status(tree, &state_dir);
+        let marker_absent =
+            str_field(tree, "status") == "running" && state::finished_marker_absent(&state_dir);
+        let status = persisted_status(tree, marker_absent);
         let artifact_dir = state_dir.join("artifacts");
         Self::project(id, tree, state_dir, artifact_dir, status)
     }
@@ -251,18 +250,15 @@ pub struct RunListing {
 /// Closed, unreadable, and empty state entries are omitted.
 pub fn list_runs() -> Vec<RunListing> {
     let mut runs = Vec::new();
-    for (id, path) in state::list_state_dirs() {
-        if path.with_file_name("closed").exists() {
-            continue;
-        }
-        let tree = state::read_state_json(Some(&path));
-        if tree.is_empty() {
-            continue;
-        }
-        let view = GremlinStatus::from_tree(
-            &id,
+    for attempt in state::discover_open_attempts() {
+        let tree = attempt.snapshot;
+        let status = persisted_status(&tree, attempt.finished_marker_absent);
+        let view = GremlinStatus::project(
+            &attempt.id,
             &tree,
-            path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            attempt.display_state_dir,
+            attempt.display_artifact_dir,
+            status,
         );
         let launch_cmd = tree
             .get("metadata")
