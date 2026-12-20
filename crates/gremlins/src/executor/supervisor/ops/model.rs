@@ -156,7 +156,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
             ));
         }
     };
-    match conv.compact(system_prompt.as_deref(), None, &corr_id).await {
+    match conv.compact(system_prompt.as_deref(), &corr_id).await {
         Ok(report) => {
             let messages = conv.committed_history();
             // Convert the error to a `String` inside the match arm so no
@@ -188,13 +188,15 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
 fn compaction_failure_response(
     failure: &crate::conversation::compaction::CompactionFailure,
 ) -> Value {
-    if matches!(
-        &failure.local_reason,
-        crate::conversation::compaction::LocalCompactionReason::NothingToCompact
-    ) {
-        ok_response(serde_json::json!({"compacted": false, "reason": "nothing to compact"}))
-    } else {
-        error_response(&failure.to_string())
+    use crate::conversation::compaction::CompactionFailure;
+
+    match failure {
+        CompactionFailure::NothingToCompact => {
+            ok_response(serde_json::json!({"compacted": false, "reason": "nothing to compact"}))
+        }
+        CompactionFailure::NoBackend | CompactionFailure::LocalSummaryFailed { .. } => {
+            error_response(&failure.to_string())
+        }
     }
 }
 
@@ -280,7 +282,6 @@ mod tests {
             &self,
             messages: &[Message],
             context: &ResolvedRequestContext,
-            _: Option<&str>,
         ) -> Result<Option<CompactionResult>, ClientError> {
             self.0
                 .lock()
@@ -343,9 +344,9 @@ mod tests {
             backend.clone(),
             Default::default(),
         );
-        conv.set_local_summarizer(|_, _, _, _, _, _, _| panic!("server context must be reused"));
+        conv.set_local_summarizer(|_, _, _, _, _, _| panic!("server context must be reused"));
         let report = conv
-            .compact(None, None, &CorrId::new().with_run("chat-test"))
+            .compact(None, &CorrId::new().with_run("chat-test"))
             .await
             .unwrap();
         assert!(matches!(report.strategy, CompactionStrategy::Server));
@@ -375,7 +376,7 @@ mod tests {
                 backend.clone(),
                 Default::default(),
             );
-            conv.set_local_summarizer(|_, messages, _, _, system, _, _| {
+            conv.set_local_summarizer(|_, messages, _, system, _, _| {
                 assert!(!messages.is_empty());
                 assert!(system.is_none() || system == Some("retained system"));
                 Box::pin(async { Ok((Message::assistant("local manual summary"), None, None)) })
@@ -383,11 +384,7 @@ mod tests {
             let prompt = manual_compaction_system(conv.request_context());
             assert_eq!(prompt, system);
             let report = conv
-                .compact(
-                    prompt.as_deref(),
-                    None,
-                    &CorrId::new().with_run("chat-test"),
-                )
+                .compact(prompt.as_deref(), &CorrId::new().with_run("chat-test"))
                 .await
                 .unwrap();
             assert!(matches!(report.strategy, CompactionStrategy::Local));
@@ -408,7 +405,7 @@ mod tests {
             backend.clone(),
             Default::default(),
         );
-        conv.set_local_summarizer(|_, messages, _, _, system, _, _| {
+        conv.set_local_summarizer(|_, messages, _, system, _, _| {
             assert_eq!(
                 system,
                 Some(crate::executor::supervisor::chat_system_prompt::chat_system_prompt())
@@ -418,11 +415,7 @@ mod tests {
         });
         let system = manual_compaction_system(conv.request_context());
         let report = conv
-            .compact(
-                system.as_deref(),
-                None,
-                &CorrId::new().with_run("chat-test"),
-            )
+            .compact(system.as_deref(), &CorrId::new().with_run("chat-test"))
             .await
             .unwrap();
         assert!(matches!(report.strategy, CompactionStrategy::Local));

@@ -246,7 +246,6 @@ pub trait Backend: Send + Sync {
         &self,
         _messages: &[rig_core::completion::Message],
         _context: &crate::clients::compaction::ResolvedRequestContext,
-        _instructions: Option<&str>,
     ) -> Result<Option<CompactionResult>, ClientError> {
         Ok(None)
     }

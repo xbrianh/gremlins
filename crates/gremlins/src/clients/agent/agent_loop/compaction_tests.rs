@@ -46,7 +46,7 @@ async fn oversized_first_prompt_preserves_tool_results_without_compaction() {
             ..Default::default()
         },
     );
-    conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+    conversation.set_local_summarizer(|_, _, _, _, _, _| {
         ATTEMPTS.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok((Message::user("compact handoff"), None, None)) })
     });
@@ -118,7 +118,7 @@ async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduct
             ..Default::default()
         },
     );
-    conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+    conversation.set_local_summarizer(|_, _, _, _, _, _| {
         ATTEMPTS.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok((Message::user("compact handoff"), None, None)) })
     });
@@ -209,7 +209,7 @@ async fn mid_run_compaction_absorbs_pending_result_once_and_preserves_fork_promi
                 ..Default::default()
             },
         );
-        conversation.set_local_summarizer(|_, messages, protected, _, _, _, _| {
+        conversation.set_local_summarizer(|_, messages, protected, _, _, _| {
             assert_eq!(protected, 1, "pending result is protected input");
             let messages = format!("{messages:?}");
             let summary = if messages.contains("unique fork evidence") {

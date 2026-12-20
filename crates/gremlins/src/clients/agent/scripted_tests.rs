@@ -428,7 +428,6 @@ impl crate::clients::backend::Backend for ContextProbe {
         &self,
         messages: &[Message],
         context: &ResolvedRequestContext,
-        _: Option<&str>,
     ) -> Result<Option<crate::clients::protocol::CompactionResult>, ClientError> {
         assert!(!messages.is_empty());
         assert_eq!(context.provider, self.provider);

@@ -33,7 +33,6 @@ impl Backend for CompactionBackend {
         &self,
         _messages: &[Message],
         _context: &ResolvedRequestContext,
-        _instructions: Option<&str>,
     ) -> Result<Option<CompactionResult>, ClientError> {
         Ok(Some(CompactionResult {
             block: Some(CompactionBlock {
@@ -157,7 +156,7 @@ impl Backend for ChatCompactionBackend {
             .prepopulated_conversation
             .as_standard_mut()
             .unwrap()
-            .set_local_summarizer(|_, _, _, _, _, _, _| {
+            .set_local_summarizer(|_, _, _, _, _, _| {
                 LOCAL_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async {
                     Err(LocalCompactionReason::RequestFailed(
@@ -204,7 +203,6 @@ impl Backend for ChatCompactionBackend {
         &self,
         _: &[Message],
         _: &ResolvedRequestContext,
-        _: Option<&str>,
     ) -> Result<Option<CompactionResult>, ClientError> {
         self.server_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -298,11 +296,7 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
     assert!(conversation
         .as_standard_mut()
         .unwrap()
-        .compact(
-            None,
-            None,
-            &CorrId::new().with_run("manual-chat-compaction")
-        )
+        .compact(None, &CorrId::new().with_run("manual-chat-compaction"))
         .await
         .is_err());
     assert_eq!(

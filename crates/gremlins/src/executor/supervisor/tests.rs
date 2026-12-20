@@ -1139,7 +1139,6 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
             "backend provider=anthropic does not support compaction"
         );
         assert_eq!(response["messages_compacted"], 2);
-        assert_eq!(response["messages_kept"], 0);
         assert_eq!(
             read_chat_conversation(store.as_ref(), None).await,
             vec![Message::assistant(summary)]

@@ -52,7 +52,6 @@ type LocalSummarizer = for<'a> fn(
     &'a [Message],
     usize,
     Option<&'a str>,
-    Option<&'a str>,
     &'a CorrId,
     &'a RunLimits,
 ) -> std::pin::Pin<
@@ -63,7 +62,6 @@ fn default_local_summarizer<'a>(
     spec: &'a str,
     messages: &'a [Message],
     protected_suffix: usize,
-    instructions: Option<&'a str>,
     system: Option<&'a str>,
     corr_id: &'a CorrId,
     limits: &'a RunLimits,
@@ -72,7 +70,6 @@ fn default_local_summarizer<'a>(
         spec,
         messages,
         protected_suffix,
-        instructions,
         system,
         corr_id,
         limits,
@@ -215,29 +212,19 @@ impl StandardConversation {
     pub(crate) async fn compact(
         &mut self,
         system_prompt: Option<&str>,
-        instructions: Option<&str>,
         corr_id: &CorrId,
     ) -> Result<CompactionReport, CompactionFailure> {
-        self.compact_with_route(system_prompt, instructions, Some(corr_id))
-            .await
+        self.compact_with_route(system_prompt, Some(corr_id)).await
     }
 
     // Server compaction needs no event route; only the local summary request does.
     async fn compact_with_route(
         &mut self,
         system_prompt: Option<&str>,
-        instructions: Option<&str>,
         corr_id: Option<&CorrId>,
     ) -> Result<CompactionReport, CompactionFailure> {
-        self.compact_messages(
-            self.history.clone(),
-            0,
-            false,
-            system_prompt,
-            instructions,
-            corr_id,
-        )
-        .await
+        self.compact_messages(self.history.clone(), 0, false, system_prompt, corr_id)
+            .await
     }
 
     async fn compact_messages(
@@ -246,7 +233,6 @@ impl StandardConversation {
         protected_suffix: usize,
         automatic: bool,
         system_prompt: Option<&str>,
-        instructions: Option<&str>,
         corr_id: Option<&CorrId>,
     ) -> Result<CompactionReport, CompactionFailure> {
         let run = format!("{:?}", corr_id.and_then(CorrId::run));
@@ -256,8 +242,8 @@ impl StandardConversation {
             to_compact.len()
         );
         let failure = |server_decision, reason: LocalCompactionReason| {
-            log::warn!("compaction: run={run} failed: {reason}; automatic_disabled={automatic}");
-            CompactionFailure {
+            log::warn!("compaction: run={run} failed: {reason}");
+            CompactionFailure::LocalSummaryFailed {
                 server_decision,
                 local_reason: reason,
             }
@@ -267,20 +253,14 @@ impl StandardConversation {
             .iter()
             .any(|message| matches!(message, Message::User { .. }))
         {
-            log::info!("compaction: run={run} server skipped: nothing to compact");
-            return Err(failure(
-                ServerDecision::Skipped("nothing to compact".into()),
-                LocalCompactionReason::NothingToCompact,
-            ));
+            log::info!("compaction: run={run} nothing to compact");
+            return Err(CompactionFailure::NothingToCompact);
         }
         let backend = match &self.backend {
             Some(b) => b,
             None => {
-                log::info!("compaction: run={run} server skipped: no backend");
-                return Err(failure(
-                    ServerDecision::Skipped("no backend".into()),
-                    LocalCompactionReason::NoBackend,
-                ));
+                log::warn!("compaction: run={run} failed: no backend");
+                return Err(CompactionFailure::NoBackend);
             }
         };
         let skip_reason = if !backend.supports_compaction() {
@@ -315,7 +295,7 @@ impl StandardConversation {
                 context.provider,
                 context.model
             );
-            match backend.compact(&to_compact, context, None).await {
+            match backend.compact(&to_compact, context).await {
                 Ok(Some(r)) if r.block.is_some() => {
                     let signed = r.block.unwrap();
                     let summary = compaction_block_as_message(&signed, &context.model);
@@ -325,7 +305,6 @@ impl StandardConversation {
                         strategy: CompactionStrategy::Server,
                         server_decision: ServerDecision::Applied,
                         messages_compacted: to_compact.len(),
-                        messages_kept: 0,
                         compaction_input_tokens: r.input_tokens,
                         compaction_output_tokens: r.output_tokens,
                         compaction_block: Some(signed),
@@ -356,7 +335,6 @@ impl StandardConversation {
             &spec,
             &to_compact,
             protected_suffix,
-            instructions,
             system_prompt,
             corr_id,
             &self.limits,
@@ -364,10 +342,10 @@ impl StandardConversation {
         .await
         .map_err(|local_reason| {
             log::warn!(
-                "compaction: run={run} failed strategy=local: {}; automatic_disabled={automatic}",
+                "compaction: run={run} failed strategy=local: {}",
                 local_reason
             );
-            CompactionFailure {
+            CompactionFailure::LocalSummaryFailed {
                 server_decision: server_decision.clone(),
                 local_reason,
             }
@@ -378,7 +356,6 @@ impl StandardConversation {
             strategy: CompactionStrategy::Local,
             server_decision,
             messages_compacted: to_compact.len(),
-            messages_kept: 0,
             compaction_input_tokens: input_tokens,
             compaction_output_tokens: output_tokens,
             compaction_block: None,
@@ -528,7 +505,6 @@ impl Conversation for StandardConversation {
                         protected_suffix,
                         true,
                         combined_system.as_deref(),
-                        None,
                         corr_id.as_ref(),
                     )
                     .await
@@ -540,8 +516,10 @@ impl Conversation for StandardConversation {
                         self.history.push(Message::user(&self.task_prompt));
                         self.next_prompt = remaining;
                     }
-                    Err(_) => {
+                    Err(failure) => {
                         self.automatic_compaction.disable();
+                        let run = format!("{:?}", corr_id.as_ref().and_then(CorrId::run));
+                        log::warn!("compaction: run={run} automatic disabled: {failure}");
                     }
                 }
                 self.last_prompt_tokens = None;
@@ -758,7 +736,6 @@ mod tests {
             &self,
             messages: &[Message],
             context: &crate::clients::compaction::ResolvedRequestContext,
-            _: Option<&str>,
         ) -> Result<
             Option<crate::clients::protocol::CompactionResult>,
             crate::clients::error::ClientError,
@@ -811,7 +788,7 @@ mod tests {
         let (mut conversation, backend) = compactable();
         conversation.record_turn("answer", &[], &[], Some(11), None);
         conversation.finish_turn(vec![]);
-        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+        conversation.set_local_summarizer(|_, _, _, _, _, _| {
             Box::pin(async { Ok((Message::user("handoff"), None, None)) })
         });
         let turn = conversation.render_turn(false, None).await.unwrap();
@@ -821,7 +798,7 @@ mod tests {
         );
         conversation.record_turn("answer", &[], &[], Some(11), None);
         conversation.finish_turn(vec![]);
-        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+        conversation.set_local_summarizer(|_, _, _, _, _, _| {
             panic!("no useful reduction must disable further automatic compaction")
         });
         let before = conversation.messages();
@@ -843,7 +820,7 @@ mod tests {
         conversation.inject_operator("correction");
         let before = conversation.messages();
         let pending = conversation.next_prompt.for_request();
-        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+        conversation.set_local_summarizer(|_, _, _, _, _, _| {
             Box::pin(async {
                 Err(super::LocalCompactionReason::RequestFailed(
                     "test failure".into(),
@@ -854,7 +831,7 @@ mod tests {
         assert_eq!(conversation.messages(), before);
         assert_eq!(conversation.next_prompt.for_request(), pending);
         assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+        conversation.set_local_summarizer(|_, _, _, _, _, _| {
             panic!("failed compaction must not retry local summarization")
         });
         for _ in 0..2 {
@@ -867,11 +844,11 @@ mod tests {
             assert_eq!(turn.next_user_prompt, pending);
         }
         assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-        conversation.set_local_summarizer(|_, _, _, _, _, _, _| {
+        conversation.set_local_summarizer(|_, _, _, _, _, _| {
             Box::pin(async { Ok((Message::user("manual handoff"), None, None)) })
         });
         conversation
-            .compact(None, None, &crate::events::CorrId::new().with_run("manual"))
+            .compact(None, &crate::events::CorrId::new().with_run("manual"))
             .await
             .unwrap();
         assert_eq!(
