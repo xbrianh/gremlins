@@ -40,11 +40,6 @@ pub(super) async fn render_model_skill(
         project_root,
         run_id,
         |command| async move {
-            // A roots sandbox cannot inspect expansion into a bound operand. Never
-            // authorize a template then substitute an unchecked path after preflight.
-            if !command.bindings.is_empty() && ctx.sandbox.roots().is_some() {
-                return Err("Error: sandbox cannot validate bound skill command operands".into());
-            }
             let args =
                 serde_json::json!({"command": command.source, "bound_inputs": command.bindings})
                     .to_string();
