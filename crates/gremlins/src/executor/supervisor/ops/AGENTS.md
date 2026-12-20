@@ -68,8 +68,15 @@ Artifact and definition reads do not depend on successful status validation.
 Definition reads use the same resolver and call `definition_bytes` in a blocking
 task. These readers do not open mutable state or downcast stores.
 
-`handle_snapshot` is a mutation: it reconstructs the persisted `Gremlin` and
-conditionally publishes a new definition revision. Artifact puts only decode
+`handle_snapshot` is a mutation: it validates the ID, initializes global config,
+and calls `RunRegistry::snapshot_run`. The registry excludes registered runs under
+one exact-ID inactive claim and transfers it to `Gremlin::snapshot_claimed`.
+Gremlin owns persisted eligibility, recorded source interpretation, and conditional
+publication against the whole expected state, retaining the claim throughout.
+The handler formats the returned path and byte count or error; it never opens
+writable backing, reads raw state, acquires claims, or publishes snapshots.
+
+Artifact puts only decode
 wire fields and call `RunRegistry::put_artifact`, formatting its path or owned
 error string. The registry serializes by exact ID and rejects live membership
 before transferring a checked claim directly to `Gremlin::put_claimed_artifact`.

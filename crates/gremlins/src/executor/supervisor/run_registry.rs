@@ -411,6 +411,18 @@ impl RunRegistry {
         Gremlin::put_claimed_artifact(claim, artifact, content).await
     }
 
+    /// Refresh only the inactive run identified by the registry-issued claim.
+    pub(crate) async fn snapshot_run(
+        &self,
+        id: &str,
+    ) -> Result<(std::path::PathBuf, usize), String> {
+        let claim = self
+            .claim_inactive_run(id)
+            .await
+            .map_err(|()| format!("gremlin {id} is running — use `gremlins stop {id}` first"))?;
+        Gremlin::snapshot_claimed(claim)
+    }
+
     /// Check membership only while holding serialization for the claimed identity.
     async fn claim_inactive_run(&self, id: &str) -> Result<InactiveRunClaim, ()> {
         let claim = self.acquire_id_lock(id).await;

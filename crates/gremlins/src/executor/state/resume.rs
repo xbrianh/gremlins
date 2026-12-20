@@ -83,7 +83,9 @@ pub(super) fn publish(
     expected: Option<&Map<String, Value>>,
     revision_metadata: &Map<String, Value>,
 ) -> Result<(), String> {
-    publish_definition(
+    let _lock = acquire_lock(&dir.join("state.json")).map_err(|e| e.to_string())?;
+    recover_unlocked(dir)?;
+    publish_definition_unlocked(
         dir,
         fields,
         definition,
@@ -95,14 +97,34 @@ pub(super) fn publish(
 
 pub(super) fn publish_definition(
     dir: &Path,
+    expected: &Map<String, Value>,
+    definition: &[u8],
+) -> Result<(), String> {
+    let _lock = acquire_lock(&dir.join("state.json")).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(dir.join(JOURNAL)) {
+        Ok(_) => return Err("cannot publish snapshot: resume recovery is pending".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
+    }
+    publish_definition_unlocked(
+        dir,
+        &Map::new(),
+        Some(definition),
+        Some(expected),
+        &Map::new(),
+        false,
+    )
+}
+
+// Caller must hold state.json's lock through publication and journal cleanup.
+fn publish_definition_unlocked(
+    dir: &Path,
     fields: &Map<String, Value>,
     definition: Option<&[u8]>,
     expected: Option<&Map<String, Value>>,
     revision_metadata: &Map<String, Value>,
     invalidate_terminal: bool,
 ) -> Result<(), String> {
-    let _lock = acquire_lock(&dir.join("state.json")).map_err(|e| e.to_string())?;
-    recover_unlocked(dir)?;
     if expected.is_some() {
         super::validate_resume_attempt(dir)?;
     }

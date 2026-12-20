@@ -396,6 +396,48 @@ pub struct Gremlin {
 }
 
 impl Gremlin {
+    /// Refresh the recorded source while retaining inactive-run authority through publication.
+    pub(in crate::executor) fn snapshot_claimed(
+        claim: InactiveRunClaim,
+    ) -> Result<(PathBuf, usize), String> {
+        let id = claim.id();
+        let gremlin = Self::from(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        let expected = gremlin.state.state_tree();
+        let status = expected.get("status").and_then(Value::as_str).unwrap_or("");
+        if status != "done" && status != "stopped" {
+            return Err(format!(
+                "gremlin {id}: status is {status:?} — snapshot requires done or stopped"
+            ));
+        }
+        let definition_path = gremlin
+            .definition_path
+            .as_ref()
+            .ok_or_else(|| format!("gremlin {id}: no definition path recorded in state"))?;
+        let cfg = config::Config::load_for_overlay(&StaticDefinition::overlay_for(definition_path))
+            .map_err(|error| error.to_string())?;
+        let definition = StaticDefinition::from_source_file(
+            definition_path,
+            gremlin.model_override.as_deref(),
+            &cfg,
+        )
+        .map_err(|e| {
+            format!(
+                "gremlin {id}: failed to load definition from {}: {e}",
+                definition_path.display()
+            )
+        })?;
+        let bytes = definition
+            .serialize()
+            .map_err(|e| format!("gremlin {id}: failed to serialize definition: {e}"))?;
+        gremlin
+            .state
+            .publish_snapshot_conditional(&expected, &bytes)
+            .map_err(|e| format!("gremlin {id}: failed to publish snapshot: {e}"))?;
+        let result = (definition_path.clone(), bytes.len());
+        drop(claim);
+        Ok(result)
+    }
+
     /// Publish to persisted terminal backing while retaining registry authority.
     pub(in crate::executor) async fn put_claimed_artifact(
         claim: InactiveRunClaim,

@@ -379,14 +379,7 @@ impl StateStore for FileSystemStateStore {
         expected: &Map<String, Value>,
         definition: &[u8],
     ) -> Result<(), String> {
-        resume::publish_definition(
-            self.root.path(),
-            &Map::new(),
-            Some(definition),
-            Some(expected),
-            &Map::new(),
-            false,
-        )
+        resume::publish_definition(self.root.path(), expected, definition)
     }
 
     fn initialize_definition(&self, definition: &[u8]) -> Result<(), String> {

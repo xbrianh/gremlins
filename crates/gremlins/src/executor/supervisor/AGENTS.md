@@ -62,6 +62,17 @@ recovery, checks `done`/`stopped`, validates the URI, and publishes through
 `StateData::write_into_registry` while retaining the claim across the await.
 Handlers receive only the path or an owned error string, never storage authority.
 
+Snapshot refresh uses `RunRegistry::snapshot_run`, rejecting registered runs with
+stop-first guidance even when their persisted status is terminal. It transfers
+one checked `InactiveRunClaim` to `Gremlin::snapshot_claimed`, with no separate
+target argument or lock reacquisition. Gremlin opens only the claimed identity,
+captures the whole expected state, requires `done`/`stopped`, loads the recorded
+source with overlay config and model override, and serializes it before conditional
+publication. It retains authority through success or failure, never retries stale
+state, clears completion, initializes runtime, or recovers resume. Only the recorded
+path and serialized byte count return to the handler after successful publication.
+The handler owns ID validation, global config initialization, and wire responses.
+
 Removal uses `RunRegistry::remove_run` and the same checked inactive-run claim.
 The registry lends that authority to `Gremlin::remove_claimed`, which opens only
 its identity, loads cleanup commands without runtime initialization, and consumes

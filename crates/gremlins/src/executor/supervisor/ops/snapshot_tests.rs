@@ -1,6 +1,9 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::*;
+use crate::clients::cancel::CancelToken;
+use crate::definition::{GremlinDefinition, StaticDefinition};
+use crate::executor::run::RunCompletion;
 use crate::executor::state::contracts::StateStore;
 use crate::test_support::Sandbox;
 use serde_json::json;
@@ -35,6 +38,27 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     fs::write(dir.join("finished"), "terminal").unwrap();
     let (tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(tx));
+    let _gremlin = registry
+        .register_chat_gremlin(
+            "gr-snapshot".to_owned(),
+            Gremlin::from("gr-snapshot").unwrap(),
+            CancelToken::new(),
+        )
+        .await;
+    fs::write(&source, original.replace("old", "new")).unwrap();
+    let before = store.state_tree();
+    let response = handle_snapshot(&json!({"id": "gr-snapshot"}), &registry).await;
+    assert_eq!(response["type"], "error", "{response}");
+    assert_eq!(
+        response["message"],
+        "gremlin gr-snapshot is running — use `gremlins stop gr-snapshot` first"
+    );
+    assert_eq!(store.state_tree(), before);
+    assert_eq!(fs::read(dir.join("definition.json")).unwrap(), bytes);
+    registry
+        .handle_run_finished("gr-snapshot".to_owned(), RunCompletion::Exit(0), false)
+        .await;
+    fs::write(dir.join("finished"), "terminal").unwrap();
     for (index, name) in ["new", "newer"].iter().enumerate() {
         fs::write(&source, original.replace("old", name)).unwrap();
         let expected_bytes =
@@ -44,6 +68,12 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
                 .unwrap();
         let response = handle_snapshot(&json!({"id": "gr-snapshot"}), &registry).await;
         assert_eq!(response["type"], "ok", "{response}");
+        assert_eq!(response["id"], "gr-snapshot");
+        assert_eq!(
+            response["definition_path"],
+            source.canonicalize().unwrap().display().to_string()
+        );
+        assert_eq!(response["bytes"], expected_bytes.len());
         let tree = store.state_tree();
         let history = tree["definition_history"].as_array().unwrap();
         assert_eq!(history.len(), index + 2);

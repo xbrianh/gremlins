@@ -5,8 +5,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::config;
-use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::gremlin::{Gremlin, GremlinStatus, GremlinView};
+#[cfg(test)]
+use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{GremlinStatus, GremlinView};
 #[cfg(test)]
 use crate::executor::state;
 #[cfg(test)]
@@ -239,74 +240,17 @@ pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>
         Err(resp) => return resp,
     };
 
-    let _guard = registry.acquire_id_lock(id).await;
-
     match config::init_global() {
         Ok(_) => {}
         Err(e) => return error_response(&format!("config init: {e}")),
     };
 
-    let gremlin = match Gremlin::from(id) {
-        Ok(g) => g,
-        Err(e) => return error_response(&format!("gremlin {id}: {e}")),
-    };
-
-    let expected = gremlin.state.state_tree();
-    let status = expected.get("status").and_then(Value::as_str).unwrap_or("");
-    if status != "done" && status != "stopped" {
-        return error_response(&format!(
-            "gremlin {id}: status is {status:?} — snapshot requires done or stopped"
-        ));
+    match registry.snapshot_run(id).await {
+        Ok((definition_path, bytes)) => ok_response(serde_json::json!({
+            "id": id,
+            "definition_path": definition_path.display().to_string(),
+            "bytes": bytes,
+        })),
+        Err(error) => error_response(&error),
     }
-
-    let definition_path = match gremlin.definition_path.clone() {
-        Some(p) => p,
-        None => {
-            return error_response(&format!(
-                "gremlin {id}: no definition path recorded in state"
-            ))
-        }
-    };
-
-    let cfg =
-        match config::Config::load_for_overlay(&StaticDefinition::overlay_for(&definition_path)) {
-            Ok(cfg) => cfg,
-            Err(error) => return error_response(&error.to_string()),
-        };
-
-    let definition = match StaticDefinition::from_source_file(
-        &definition_path,
-        gremlin.model_override.as_deref(),
-        &cfg,
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            return error_response(&format!(
-                "gremlin {id}: failed to load definition from {}: {e}",
-                definition_path.display()
-            ))
-        }
-    };
-
-    let bytes: Vec<u8> = match definition.serialize() {
-        Ok(b) => b,
-        Err(e) => {
-            return error_response(&format!(
-                "gremlin {id}: failed to serialize definition: {e}"
-            ))
-        }
-    };
-
-    if let Err(e) = gremlin
-        .state
-        .publish_snapshot_conditional(&expected, &bytes)
-    {
-        return error_response(&format!("gremlin {id}: failed to publish snapshot: {e}"));
-    }
-
-    ok_response(serde_json::json!({
-        "id": id,
-        "definition_path": definition_path.display().to_string(),
-        "bytes": bytes.len(),
-    }))
 }
