@@ -159,6 +159,9 @@ impl RowKey {
 struct PendingStatus {
     key: RowKey,
     status: Status,
+    // A completion supersedes a start on this row, but not on its ancestors.
+    last_start: Option<usize>,
+    last_boundary: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +244,8 @@ pub(crate) struct StageTree {
     /// Rows whose last boundary effect was direct, not an inferred ancestor start.
     direct_timed: HashSet<RowKey>,
     pending: Vec<PendingStatus>,
+    boundary_order: usize,
+    reconnect_order: usize,
     executions: Executions,
     // Own invocation clocks only; never selectable executions or usage scopes.
     composite_timings: CompositeTimings,
@@ -281,6 +286,8 @@ impl StageTree {
             refresh_window: RefreshWindow::default(),
             direct_timed: HashSet::new(),
             pending: Vec::new(),
+            boundary_order: 0,
+            reconnect_order: 0,
             executions: Executions::default(),
             composite_timings: CompositeTimings::default(),
             tasks: Tasks::default(),
@@ -333,6 +340,27 @@ impl StageTree {
         Some(Target::invocation(self.run_id.as_str(), path, stage_run_id))
     }
 
+    fn replay_pending(&mut self) {
+        let mut boundaries = Vec::new();
+        for update in std::mem::take(&mut self.pending) {
+            if let (RowKey::Stage(path), Some(order)) = (&update.key, update.last_boundary) {
+                if !self.rows.iter().any(|row| row.key == update.key) {
+                    continue;
+                }
+                if let Some(start) = update.last_start.filter(|start| *start != order) {
+                    boundaries.push((start, path.clone(), Status::Running));
+                }
+                boundaries.push((order, path.clone(), update.status));
+            } else {
+                self.apply_status(update.key, update.status, true);
+            }
+        }
+        boundaries.sort_unstable_by_key(|(order, ..)| *order);
+        for (order, path, status) in boundaries {
+            self.apply_boundary_status(&path, status, order > self.reconnect_order);
+        }
+    }
+
     pub(crate) fn load(&mut self, definition: &StaticDefinition) {
         if self.loaded {
             return;
@@ -345,9 +373,7 @@ impl StageTree {
                 self.tasks.record(task);
             }
         }
-        for update in std::mem::take(&mut self.pending) {
-            self.apply_status(update.key, update.status, true);
-        }
+        self.replay_pending();
         // Loading needs refreshed connectors and usage scopes even without executions.
         self.execution_rows_changed = true;
         self.batch_executions(|tree| {
@@ -545,6 +571,7 @@ impl StageTree {
     /// Start precedence at the notice, even when the definition is still pending.
     pub(crate) fn reconnect(&mut self) {
         if !self.load_failed {
+            self.reconnect_order = self.boundary_order;
             self.refresh_window.supersede();
         }
     }
@@ -770,6 +797,7 @@ impl StageTree {
             RowKey::Child(run.into()),
             lifecycle.unwrap_or(Status::Running),
             lifecycle.is_some(),
+            true,
         );
     }
 
@@ -783,19 +811,6 @@ impl StageTree {
         {
             if stage.is_empty() || stage_run_id.is_empty() || stage_type.is_empty() {
                 return;
-            }
-            // Accumulate ancestor effects at arrival time. Replaying only the
-            // last boundary per stage would reorder ancestor completions.
-            if *active {
-                for (index, _) in stage.match_indices(HIERARCHY_SEPARATOR) {
-                    self.direct_timed
-                        .remove(&RowKey::Stage(stage[..index].into()));
-                    self.observe_status(
-                        RowKey::Stage(stage[..index].into()),
-                        Status::Running,
-                        true,
-                    );
-                }
             }
             let status = if *active {
                 Status::Running
@@ -811,23 +826,71 @@ impl StageTree {
             if !active {
                 self.close_execution_tasks(stage, stage_run_id);
             }
-            self.direct_timed.insert(RowKey::Stage(stage.clone()));
-            self.observe_status(
-                RowKey::Stage(stage.clone()),
-                if *active {
-                    Status::Running
-                } else {
-                    Status::Done
-                },
-                true,
-            );
+            if self.loaded {
+                self.apply_boundary_status(stage, status, true);
+            } else {
+                self.boundary_order += 1;
+                let order = self.boundary_order;
+                if let Some(update) = self.buffer_status(RowKey::Stage(stage.clone()), status, true)
+                {
+                    update.status = status;
+                    update.last_boundary = Some(order);
+                    if *active {
+                        update.last_start = update.last_boundary;
+                    }
+                }
+            }
         }
     }
 
-    fn observe_status(&mut self, key: RowKey, status: Status, overwrite: bool) {
+    fn apply_boundary_status(&mut self, stage: &str, status: Status, protect: bool) {
+        if status == Status::Running {
+            for (index, _) in stage.match_indices(HIERARCHY_SEPARATOR) {
+                let key = RowKey::Stage(stage[..index].into());
+                self.direct_timed.remove(&key);
+                self.observe_status(key, Status::Running, true, protect);
+            }
+        }
+        let key = RowKey::Stage(stage.into());
+        self.direct_timed.insert(key.clone());
+        self.observe_status(key, status, true, protect);
+    }
+
+    fn observe_status(&mut self, key: RowKey, status: Status, overwrite: bool, protect: bool) {
         self.apply_status(key.clone(), status, overwrite);
-        self.refresh_window.protect(key.clone());
+        if protect {
+            self.refresh_window.protect(key.clone());
+        }
         self.live.insert(key);
+    }
+
+    fn buffer_status(
+        &mut self,
+        key: RowKey,
+        status: Status,
+        overwrite: bool,
+    ) -> Option<&mut PendingStatus> {
+        if let Some(index) = self.pending.iter().position(|update| update.key == key) {
+            let update = &mut self.pending[index];
+            if overwrite && update.last_boundary.is_none() {
+                update.status = status;
+            }
+            return Some(update);
+        }
+        let bytes = match &key {
+            RowKey::Stage(path) | RowKey::Child(path) => path.len(),
+            _ => return None,
+        };
+        if self.pending_total() >= MAX_PENDING_STATUSES || bytes > MAX_PENDING_KEY_BYTES {
+            return None;
+        }
+        self.pending.push(PendingStatus {
+            key,
+            status,
+            last_start: None,
+            last_boundary: None,
+        });
+        self.pending.last_mut()
     }
 
     fn apply_status(&mut self, key: RowKey, status: Status, overwrite: bool) -> bool {
@@ -836,25 +899,7 @@ impl StageTree {
             "execution statuses must go through Executions"
         );
         if !self.loaded {
-            let pending_count = self.pending_total();
-            let pending = &mut self.pending;
-            if let Some(update) = pending.iter_mut().find(|update| update.key == key) {
-                if overwrite {
-                    update.status = status;
-                }
-                return true;
-            }
-            let bytes = match &key {
-                RowKey::Stage(path) | RowKey::Child(path) => path.len(),
-                RowKey::Root | RowKey::Execution { .. } | RowKey::Task { .. } => return false,
-            };
-            // Keep first-seen identities when full; existing entries still update.
-            // Bound key bytes as well as count; never retain JSON/output payloads.
-            if pending_count < MAX_PENDING_STATUSES && bytes <= MAX_PENDING_KEY_BYTES {
-                pending.push(PendingStatus { key, status });
-                return true;
-            }
-            return false;
+            return self.buffer_status(key, status, overwrite).is_some();
         }
         if let Some(row) = self.rows.iter_mut().find(|row| row.key == key) {
             if overwrite || row.status == Status::Pending {
@@ -2389,6 +2434,20 @@ mod tests {
         tree.observe(&frame(child, json!({"type":"run_completed","exit_code":0})));
         tree.observe(&boundary(child, "work", false));
         assert_eq!(status(&tree, child), Status::Done);
+    }
+
+    #[test]
+    fn preload_unknown_start_preserves_live_and_seeded_completion() {
+        for live_completion in [true, false] {
+            let mut tree = StageTree::new("A".into());
+            if live_completion {
+                tree.observe(&boundary("A", "outer", false));
+            }
+            tree.observe(&boundary("A", "outer.missing", true));
+            tree.load(&definition());
+            tree.seed(vec![(RowKey::Stage("outer".into()), Status::Done)]);
+            assert_eq!(status(&tree, "outer"), Status::Done);
+        }
     }
 
     #[test]
