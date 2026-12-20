@@ -1149,8 +1149,9 @@ Each command has a 300-second limit and receives one JSON object on stdin:
 - `cwd`, `run_id`, `stage`: agent working directory, run ID, and stage path.
 - Tool hooks only: `tool_name`, `tool_input` are the tool name and repaired
   arguments as an object.
-- Post-tool-use only: `tool_output` is the text sent to the model; `status`
-  is the event status (`succeeded`, `failed`, or `rejected`).
+- Post-tool-use only: `tool_output` is the tool's result, before any hook
+  feedback; `status` is `succeeded`, `failed`, `timed_out`, or `running` (a
+  command that moved to the background; the hook doesn't run again when it ends).
 
 Stop hooks receive only `hook_event_name`, `cwd`, `run_id`, and `stage`, never
 the model's answer. They run after existing completion checks accept `Done`, or

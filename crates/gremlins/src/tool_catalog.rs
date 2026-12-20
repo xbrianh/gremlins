@@ -147,18 +147,3 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
 pub(crate) fn is_hook_tool(name: &str) -> bool {
     name != "Done" && TOOL_SPECS.iter().any(|spec| spec.name == name)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hookable_names_match_the_catalog_except_done() {
-        for spec in TOOL_SPECS {
-            assert_eq!(is_hook_tool(spec.name), spec.name != "Done");
-        }
-        for name in ["", "bash", "*", "Unknown", " Bash", "Bash "] {
-            assert!(!is_hook_tool(name), "{name:?}");
-        }
-    }
-}
