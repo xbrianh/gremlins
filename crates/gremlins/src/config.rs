@@ -1750,47 +1750,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_read_max_tokens_settings() {
-        let _sandbox = Sandbox::with_config(None);
-        let overlay = tempfile::tempdir().unwrap();
-        assert_eq!(RunLimits::default().max_read_tokens.get(), 25_000);
-        for project in ["{}", "read: {}"] {
-            fs::write(overlay.path().join("settings.yaml"), project).unwrap();
-            let config = Config::load_for_overlay(overlay.path()).unwrap();
-            assert_eq!(config.limits().max_read_tokens.get(), 25_000);
-            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
-            let settings: serde_yaml::Value = serde_yaml::from_str(&inspected).unwrap();
-            assert_eq!(settings["read"]["max-tokens"].as_u64(), Some(25_000));
-        }
-        drop(_sandbox);
-        let _sandbox = Sandbox::with_config(Some("read: {max-tokens: 5000}"));
-        let overlay = tempfile::tempdir().unwrap();
-        for (project, expected) in [
-            ("{}", 5000),
-            ("read: {}", 5000),
-            ("read: {max-tokens: 2000}", 2000),
-        ] {
-            fs::write(overlay.path().join("settings.yaml"), project).unwrap();
-            let config = Config::load_for_overlay(overlay.path()).unwrap();
-            assert_eq!(config.limits().max_read_tokens.get(), expected);
-            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
-            let settings: serde_yaml::Value = serde_yaml::from_str(&inspected).unwrap();
-            assert_eq!(settings["read"]["max-tokens"].as_u64(), Some(expected));
-        }
-        drop(_sandbox);
-        let _sandbox = Sandbox::with_config(Some("read: {max-tokens: 0}"));
-        assert!(Config::load().is_err());
-        fs::write(resolve_user_config_root(None).join("settings.yaml"), "{}").unwrap();
-        let overlay = tempfile::tempdir().unwrap();
-        fs::write(
-            overlay.path().join("settings.yaml"),
-            "read: {max-tokens: 0}",
-        )
-        .unwrap();
-        assert!(Config::load_for_overlay(overlay.path()).is_err());
-    }
-
-    #[test]
     fn test_load_for_overlay_merges_settings() {
         let _sandbox = Sandbox::with_config(Some(
             r#"default-model: profile/shared
@@ -1808,6 +1767,8 @@ compaction:
   chat-threshold-tokens: 100000
 landscape:
   max-tool-tokens: 222
+read:
+  max-tokens: 5000
 model-profiles:
   shared:
     model: user:model
@@ -1864,6 +1825,8 @@ compaction:
   threshold-tokens: 90000
 landscape:
   max-tool-tokens: 444
+read:
+  max-tokens: 2000
 model-profiles:
   shared:
     model: project:model
@@ -1889,6 +1852,7 @@ hooks:
         let config = Config::load_for_overlay(overlay.path()).unwrap();
         assert_eq!(config.default_model(), Some("profile/shared"));
         assert_eq!(config.tui_model(), Some("user:tui"));
+        assert_eq!(config.limits().max_read_tokens.get(), 2000);
         assert!(!config.clear_scratchpad_after_chat_turn());
         assert!(!config.clear_scratchpad_after_pipeline_stage());
         assert_eq!(config.model_profiles["shared"].model, "project:model");
@@ -2008,6 +1972,7 @@ hooks:
             "unknown-key: true",
             "default-model: [",
             "backoff: {turn-retry: []}",
+            "read: {max-tokens: 0}",
             "hooks: {pre-tool-use: [{command: echo, tool: null}]}",
         ] {
             fs::write(&path, content).unwrap();

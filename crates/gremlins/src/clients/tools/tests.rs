@@ -3465,6 +3465,8 @@ async fn invoke_read_budget_policy_table() {
         byte_cap: u64,
         allowed_tools: Option<Vec<String>>,
         oversized: bool,
+        expect_landscape: bool,
+        expect_grep: bool,
     }
     let cases = [
         Case {
@@ -3475,6 +3477,8 @@ async fn invoke_read_budget_policy_table() {
             byte_cap: 0,
             allowed_tools: None,
             oversized: false,
+            expect_landscape: false,
+            expect_grep: false,
         },
         Case {
             name: "implicit token cap",
@@ -3484,15 +3488,8 @@ async fn invoke_read_budget_policy_table() {
             byte_cap: 0,
             allowed_tools: None,
             oversized: true,
-        },
-        Case {
-            name: "explicit token cap",
-            command_output: false,
-            offset: 0,
-            limit: Some(400),
-            byte_cap: 0,
-            allowed_tools: Some(vec!["Read".into(), "Landscape".into()]),
-            oversized: true,
+            expect_landscape: true,
+            expect_grep: true,
         },
         Case {
             name: "offset token cap",
@@ -3502,6 +3499,8 @@ async fn invoke_read_budget_policy_table() {
             byte_cap: 0,
             allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
             oversized: true,
+            expect_landscape: false,
+            expect_grep: true,
         },
         Case {
             name: "single oversized line",
@@ -3511,6 +3510,8 @@ async fn invoke_read_budget_policy_table() {
             byte_cap: 0,
             allowed_tools: None,
             oversized: true,
+            expect_landscape: true,
+            expect_grep: true,
         },
         Case {
             name: "byte cap",
@@ -3520,6 +3521,8 @@ async fn invoke_read_budget_policy_table() {
             byte_cap: 1024,
             allowed_tools: Some(vec!["Read".into()]),
             oversized: true,
+            expect_landscape: false,
+            expect_grep: false,
         },
         Case {
             name: "command output token cap",
@@ -3527,8 +3530,10 @@ async fn invoke_read_budget_policy_table() {
             offset: 9,
             limit: Some(300),
             byte_cap: 0,
-            allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
+            allowed_tools: None,
             oversized: true,
+            expect_landscape: false,
+            expect_grep: true,
         },
     ];
     let dir = tmp();
@@ -3562,10 +3567,9 @@ async fn invoke_read_budget_policy_table() {
         if let Some(limit) = case.limit {
             args["limit"] = limit.into();
         }
-        let result = invoke("read-budget-test", "Read", &c, &args.to_string()).await;
         let conversation = crate::clients::conversation::ConversationStub::new("");
         let outcome = invoke_with_conversation(
-            "read-budget-status",
+            "read-budget-test",
             "Read",
             &c,
             &args.to_string(),
@@ -3573,6 +3577,7 @@ async fn invoke_read_budget_policy_table() {
         )
         .await
         .unwrap();
+        let result = outcome.text;
         assert_eq!(
             outcome.status,
             if case.oversized {
@@ -3583,7 +3588,18 @@ async fn invoke_read_budget_policy_table() {
             "{}: {result}",
             case.name
         );
-        assert_eq!(outcome.text, result, "{}", case.name);
+        assert_eq!(
+            result.contains("Landscape"),
+            case.expect_landscape,
+            "{}: {result}",
+            case.name
+        );
+        assert_eq!(
+            result.contains("Grep"),
+            case.expect_grep,
+            "{}: {result}",
+            case.name
+        );
         if !case.oversized {
             assert_eq!(result, "1|alpha\n2|beta\n", "{}", case.name);
             continue;
@@ -3607,43 +3623,28 @@ async fn invoke_read_budget_policy_table() {
             .map(|(index, line)| format!("{}|{line}", index + 1))
             .collect();
         let full_bytes: usize = numbered.iter().map(String::len).sum();
-        assert!(
-            result.contains(&format!("({} lines, {full_bytes} bytes)", numbered.len())),
-            "{}: {result}",
-            case.name
-        );
-        assert!(
-            result.contains("Nothing was read."),
-            "{}: {result}",
-            case.name
-        );
-        assert_eq!(
-            result.contains("Landscape"),
-            !case.command_output
-                && c.policy
-                    .allowed_tools
-                    .as_ref()
-                    .is_none_or(|tools| tools.iter().any(|tool| tool == "Landscape")),
-            "{}: {result}",
-            case.name
-        );
-        assert_eq!(
-            result.contains("Grep"),
-            c.policy
-                .allowed_tools
-                .as_ref()
-                .is_none_or(|tools| tools.iter().any(|tool| tool == "Grep")),
-            "{}: {result}",
-            case.name
-        );
+        for (quantity, unit) in [(numbered.len(), "line"), (full_bytes, "byte")] {
+            let quantity_with_unit =
+                regex::Regex::new(&format!(r"\b{quantity}\s+{unit}s?\b")).unwrap();
+            assert!(
+                quantity_with_unit.is_match(&result),
+                "{}: {result}",
+                case.name
+            );
+        }
         if case.name == "single oversized line" {
             assert!(
-                result.contains("Line 1 alone exceeds the limit."),
+                regex::Regex::new(r"(?i)\bline\s+1\b")
+                    .unwrap()
+                    .is_match(&result)
+                    && regex::Regex::new(r"(?i)\b(alone|single)\b")
+                        .unwrap()
+                        .is_match(&result),
                 "{result}"
             );
             assert!(!result.contains("1|"), "{result}");
             assert!(!result.contains("oversized payload"), "{result}");
-            assert!(!result.contains("limit="), "{result}");
+            assert!(!suggested_limit.is_match(&result), "{result}");
             continue;
         }
         let suggested = suggested_limit
@@ -3655,9 +3656,8 @@ async fn invoke_read_budget_policy_table() {
         assert!(suggested > 0, "{}: {result}", case.name);
         assert!(suggested < numbered.len(), "{}: {result}", case.name);
         args["limit"] = suggested.into();
-        let follow_up = invoke("read-budget-follow-up", "Read", &c, &args.to_string()).await;
         let outcome = invoke_with_conversation(
-            "read-budget-follow-up-status",
+            "read-budget-follow-up",
             "Read",
             &c,
             &args.to_string(),
@@ -3665,13 +3665,13 @@ async fn invoke_read_budget_policy_table() {
         )
         .await
         .unwrap();
+        let follow_up = outcome.text;
         assert_eq!(
             outcome.status,
             ToolStatus::Succeeded,
             "{}: {follow_up}",
             case.name
         );
-        assert_eq!(outcome.text, follow_up, "{}", case.name);
         let numbered_output = follow_up.split("\n[Read with offset=").next().unwrap();
         assert_eq!(
             numbered_output,

@@ -146,14 +146,9 @@ fn read_sync(
         let mut range = ReadRange::default();
         let mut emitted = 0;
         while limit.is_none_or(|limit| emitted < limit) {
-            let mut line = Vec::new();
-            let count = reader
-                .read_until(b'\n', &mut line)
-                .map_err(|e| format!("Error: {e}"))?;
-            if count == 0 {
+            if !scan_line(reader.as_mut(), offset + emitted + 1, &mut range, &budget)? {
                 break;
             }
-            range.add(offset + emitted + 1, &line, &budget)?;
             emitted += 1;
         }
         let has_more = !reader
@@ -176,6 +171,102 @@ fn read_sync(
     Ok(numbered)
 }
 
+fn scan_line(
+    reader: &mut dyn BufRead,
+    number: usize,
+    range: &mut ReadRange,
+    budget: &ReadBudget,
+) -> Result<bool, String> {
+    if reader
+        .fill_buf()
+        .map_err(|e| format!("Error: {e}"))?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let start = range.output.len();
+    range.lines += 1;
+    range.add(&format!("{number}|"), budget);
+    let mut decoder = LossyDecoder::default();
+    loop {
+        let available = reader.fill_buf().map_err(|e| format!("Error: {e}"))?;
+        if available.is_empty() {
+            if decoder.len != 0 {
+                range.add("\u{fffd}", budget);
+            }
+            break;
+        }
+        let bounded = &available[..available.len().min(8192)];
+        let count = bounded
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bounded.len(), |i| i + 1);
+        let bytes = &bounded[..count];
+        let complete = bytes.last() == Some(&b'\n');
+        decoder.add(bytes, range, budget);
+        reader.consume(count);
+        if complete {
+            break;
+        }
+    }
+    range.finish_line(start, budget)?;
+    Ok(true)
+}
+
+#[derive(Default)]
+struct LossyDecoder {
+    suffix: [u8; 4],
+    len: usize,
+}
+
+impl LossyDecoder {
+    fn add(&mut self, mut bytes: &[u8], range: &mut ReadRange, budget: &ReadBudget) {
+        while self.len != 0 && !bytes.is_empty() {
+            self.suffix[self.len] = bytes[0];
+            self.len += 1;
+            bytes = &bytes[1..];
+            loop {
+                match std::str::from_utf8(&self.suffix[..self.len]) {
+                    Ok(text) => {
+                        range.add(text, budget);
+                        self.len = 0;
+                        break;
+                    }
+                    Err(error) => match error.error_len() {
+                        None => break,
+                        Some(count) => {
+                            range.add("\u{fffd}", budget);
+                            self.suffix.copy_within(count..self.len, 0);
+                            self.len -= count;
+                        }
+                    },
+                }
+            }
+        }
+        while !bytes.is_empty() {
+            match std::str::from_utf8(bytes) {
+                Ok(text) => {
+                    range.add(text, budget);
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    range.add(std::str::from_utf8(&bytes[..valid]).unwrap(), budget);
+                    bytes = &bytes[valid..];
+                    if let Some(count) = error.error_len() {
+                        range.add("\u{fffd}", budget);
+                        bytes = &bytes[count..];
+                    } else {
+                        self.len = bytes.len();
+                        self.suffix[..self.len].copy_from_slice(bytes);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ReadBudget {
     tokens: u64,
     bytes: u64,
@@ -194,23 +285,30 @@ struct ReadRange {
 }
 
 impl ReadRange {
-    fn add(&mut self, number: usize, line: &[u8], budget: &ReadBudget) -> Result<(), String> {
-        let prefix = format!("{number}|");
-        let text = String::from_utf8_lossy(line);
-        self.lines += 1;
-        self.bytes += (prefix.len() + text.len()) as u64;
-        if self.exceeded {
-            return Ok(());
+    fn add(&mut self, text: &str, budget: &ReadBudget) {
+        self.bytes += text.len() as u64;
+        if budget.bytes != 0 && self.bytes > budget.bytes {
+            self.refuse();
         }
-        let numbered = format!("{prefix}{text}");
-        self.tokens += count_tokens(&numbered).map_err(|e| format!("Error: {e}"))? as u64;
-        self.exceeded =
-            self.tokens > budget.tokens || (budget.bytes != 0 && self.bytes > budget.bytes);
-        if self.exceeded {
-            self.output.clear();
-        } else {
-            self.fitting_lines += 1;
-            self.output.push_str(&numbered);
+        if !self.exceeded {
+            self.output.push_str(text);
+        }
+    }
+
+    fn refuse(&mut self) {
+        self.exceeded = true;
+        self.output = String::new();
+    }
+
+    fn finish_line(&mut self, start: usize, budget: &ReadBudget) -> Result<(), String> {
+        if !self.exceeded {
+            self.tokens +=
+                count_tokens(&self.output[start..]).map_err(|e| format!("Error: {e}"))? as u64;
+            if self.tokens > budget.tokens {
+                self.refuse();
+            } else {
+                self.fitting_lines += 1;
+            }
         }
         Ok(())
     }
