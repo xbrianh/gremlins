@@ -4,8 +4,6 @@ use super::CommandContext;
 use crate::events::ToolStatus;
 use std::time::Duration;
 
-pub(super) const BASH_TIMEOUT_SECS: u64 = 120;
-
 pub(super) struct CommandResult {
     pub(super) text: String,
     pub(super) status: ToolStatus,

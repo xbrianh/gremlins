@@ -68,7 +68,7 @@ then calls `shell_command::run_shell_command`. An optional live target is separa
 from the context; omitting it suppresses live events without losing stored output.
 Hooks retain their separate process runner.
 
-Skill rendering uses the same private runner and shared `BASH_TIMEOUT_SECS` default.
+Skill rendering uses the same private runner and `CommandContext::default_timeout_secs()` default.
 `CommandResult.exit_code` preserves the actual optional process code independently
 of Bash's display text/status: signals must not become an allowed exit 1.
 `render_skill` accepts running handoffs, exit 0, and the skills API's explicitly
