@@ -27,18 +27,18 @@ pub(crate) struct DoneAssessment {
 impl DoneAssessment {
     /// Declared outputs, paired with whether each output is optional.
     pub(crate) fn new(
-        outputs: impl IntoIterator<Item = (DoneOutput, bool)>,
+        outputs: impl IntoIterator<Item = (String, String, PathBuf, bool)>,
         check: Option<DoneCheck>,
         artifact: Option<DoneCheck>,
         nudge: bool,
     ) -> Self {
         let mut required = Vec::new();
         let mut has_optional_outputs = false;
-        for (output, optional) in outputs {
+        for (key, uri, path, optional) in outputs {
             if optional {
                 has_optional_outputs = true;
             } else {
-                required.push(output);
+                required.push(DoneOutput { key, uri, path });
             }
         }
         Self {
@@ -64,16 +64,10 @@ impl DoneAssessment {
     pub(crate) fn from_paths(paths: &[PathBuf]) -> Option<Self> {
         (!paths.is_empty()).then(|| {
             Self::new(
-                paths.iter().cloned().map(|path| {
-                    (
-                        DoneOutput {
-                            key: path.display().to_string(),
-                            uri: String::new(),
-                            path,
-                        },
-                        false,
-                    )
-                }),
+                paths
+                    .iter()
+                    .cloned()
+                    .map(|path| (path.display().to_string(), String::new(), path, false)),
                 None,
                 None,
                 true,

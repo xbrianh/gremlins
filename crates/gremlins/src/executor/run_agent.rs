@@ -38,7 +38,6 @@ use crate::executor::state::contracts::Checkout;
 use crate::executor::{stage_failed, RunError};
 #[cfg(test)]
 use crate::model_uri::ModelURI;
-use crate::stage_spec::done_check::DoneOutput;
 use crate::task_kind::TaskKind;
 use indexmap::IndexMap;
 use rig_core::completion::Message;
@@ -379,16 +378,10 @@ pub(crate) async fn run_agent_with_client(
             .output_uris
             .iter()
             .filter_map(|(key, uri, optional)| {
-                prepared.output_paths.get(key).map(|path| {
-                    (
-                        DoneOutput {
-                            key: key.clone(),
-                            uri: uri.clone(),
-                            path: PathBuf::from(path),
-                        },
-                        *optional,
-                    )
-                })
+                prepared
+                    .output_paths
+                    .get(key)
+                    .map(|path| (key.clone(), uri.clone(), PathBuf::from(path), *optional))
             }),
         done_check,
         artifact_check,

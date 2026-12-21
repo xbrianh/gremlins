@@ -3265,16 +3265,9 @@ mod tests {
         });
         (
             DoneAssessment::new(
-                paths.into_iter().map(|path| {
-                    (
-                        crate::stage_spec::done_check::DoneOutput {
-                            key: path.display().to_string(),
-                            uri: String::new(),
-                            path,
-                        },
-                        false,
-                    )
-                }),
+                paths
+                    .into_iter()
+                    .map(|path| ("k".into(), "artifact://k".into(), path, false)),
                 Some(check),
                 None,
                 true,
@@ -3376,14 +3369,12 @@ mod tests {
                 DoneAssessment::new(
                     outputs.into_iter().map(|(path, optional)| {
                         (
-                            crate::stage_spec::done_check::DoneOutput {
-                                key: path.file_stem().unwrap().to_str().unwrap().to_owned(),
-                                uri: format!(
-                                    "artifact:///{}",
-                                    path.file_name().unwrap().to_str().unwrap()
-                                ),
-                                path,
-                            },
+                            path.file_stem().unwrap().to_str().unwrap().to_owned(),
+                            format!(
+                                "artifact:///{}",
+                                path.file_name().unwrap().to_str().unwrap()
+                            ),
+                            path,
                             optional,
                         )
                     }),
