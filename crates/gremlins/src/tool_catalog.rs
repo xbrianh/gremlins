@@ -33,10 +33,10 @@ pub(crate) struct ToolSpec {
 pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "Read",
-        description: "Read the contents of a file or command output at `bash://<id>`. Command IDs refer to this run's stored Bash output, not filesystem paths. Paths outside the sandbox are rejected. Use offset/limit to paginate large files — continue reading with offset until you have the whole file. Each returned line is prefixed with its true 1-based line number in the source file followed by a `|` separator (e.g. `12|content`); `offset` is a 0-indexed line skip count, so line numbers stay aligned with `Grep` results even when paging.",
+        description: "Read the contents of a file or command output at `bash://<id>`. Command IDs refer to this run's stored Bash output, not filesystem paths. Paths outside the sandbox are rejected. Without `limit`, Read returns the whole file up to the output size cap. If you need more after a capped read, use the continuation `offset` when provided. Read the whole file unless you need only part of a large one. For a partial read, request the full range you need in one call using `offset` and `limit` together, not several small windows. Don't re-read lines you've already received unless they've changed. A successful `Edit` already shows the changed lines. Each returned line is prefixed with its true 1-based line number in the source file followed by a `|` separator (e.g. `12|content`); `offset` is a 0-indexed line skip count, so line numbers stay aligned with `Grep` results.",
         fields: &[
             FieldSpec { name: "file_path", description: "Path to the file to read (relative or absolute), or bash://<id> for stored command output", ty: "string", required: true, validated: true },
-            FieldSpec { name: "limit", description: "Maximum number of lines to read", ty: "integer", required: false, validated: false },
+            FieldSpec { name: "limit", description: "Maximum number of lines to read; omit to read to the end of the file, up to the output cap", ty: "integer", required: false, validated: false },
             FieldSpec { name: "offset", description: "Number of lines to skip from the start of the file (0-indexed, default 0)", ty: "integer", required: false, validated: false },
         ],
         chat_only: false,
