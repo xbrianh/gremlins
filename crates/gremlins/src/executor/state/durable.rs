@@ -50,6 +50,81 @@ fn replace_fault(point: ReplaceFault) -> Result<(), StateError> {
     Ok(())
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BlobOperation {
+    Prepare,
+    Publish,
+    Delete,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BlobFault {
+    BeforeLink,
+    BeforeDirectorySync(BlobOperation, &'static str),
+}
+
+#[cfg(test)]
+thread_local! {
+    static BLOB_FAULT: std::cell::Cell<Option<BlobFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_blob_fault<T>(point: BlobFault, operation: impl FnOnce() -> T) -> T {
+    struct Restore(Option<BlobFault>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BLOB_FAULT.with(|fault| fault.set(self.0));
+        }
+    }
+    let _restore = Restore(BLOB_FAULT.with(|fault| fault.replace(Some(point))));
+    operation()
+}
+
+#[cfg(test)]
+pub(super) fn blob_fault(point: BlobFault) -> std::io::Result<()> {
+    if BLOB_FAULT.with(|fault| fault.get() == Some(point)) {
+        return Err(std::io::Error::other(format!(
+            "injected blob durability failure: {point:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn sync_blob_directory(
+    root: &Path,
+    relative: &Path,
+    #[cfg(test)] operation: BlobOperation,
+) -> std::io::Result<()> {
+    let directory = File::open(root.join(relative))?;
+    sync_open_blob_directory(
+        &directory,
+        relative,
+        #[cfg(test)]
+        operation,
+    )
+}
+
+pub(super) fn sync_open_blob_directory(
+    directory: &File,
+    relative: &Path,
+    #[cfg(test)] operation: BlobOperation,
+) -> std::io::Result<()> {
+    #[cfg(not(test))]
+    let _ = relative;
+    #[cfg(test)]
+    BLOB_FAULT.with(|fault| {
+        if let Some(BlobFault::BeforeDirectorySync(expected, path)) = fault.get() {
+            if expected == operation && Path::new(path) == relative {
+                return blob_fault(BlobFault::BeforeDirectorySync(expected, path));
+            }
+        }
+        Ok(())
+    })?;
+    crate::core::durable::sync(directory)
+}
+
 pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
     use std::io::Write;
     let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));

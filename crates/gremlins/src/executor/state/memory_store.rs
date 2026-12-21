@@ -325,6 +325,7 @@ impl StateStore for MemoryStore {
         Ok(())
     }
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
+        blob_names::validate_blob_name(name)?;
         let mut data = self.0.lock().unwrap();
         if data.blobs.contains_key(name) {
             return Ok(false);
@@ -333,6 +334,7 @@ impl StateStore for MemoryStore {
         Ok(true)
     }
     fn delete_blob(&self, name: &str) -> Result<(), StateError> {
+        blob_names::validate_blob_name(name)?;
         self.0.lock().unwrap().blobs.remove(name);
         Ok(())
     }

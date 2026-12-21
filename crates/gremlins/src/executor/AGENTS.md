@@ -165,8 +165,20 @@ persistence.
 
 Named blobs are whole values, never file-like handles. `read_blob(name)` blocks
 and returns all bytes; a missing blob is a NotFound I/O error.
-`publish_blob_if_absent(name, bytes)` atomically publishes a complete blob and
-returns false when the name already exists. `delete_blob` removes a blob and
+`publish_blob_if_absent(name, bytes)` validates the name and atomically publishes
+a complete blob without replacing an existing winner. For an established backing
+root, `Ok(true)` means complete bytes and name, including nested directory links
+under that root, have passed durability barriers. Root provisioning stays with
+its existing owner. `Ok(false)` means only that another entry occupied the
+destination at the atomic create-if-absent decision; it never replaces that entry
+or certifies its durability. `delete_blob` validates the name and succeeds after
+durable removal or confirmed absence, syncing an existing containing directory
+even for an already-absent name without creating missing parents. Failures return
+`StateError`, not a collision or retry signal. After link or unlink, a sync error
+can leave the change visible with durability uncertain; errors do not promise
+rollback, absence, or continued presence. Neither operation isolates callers from concurrent deletion,
+replacement, or recreation. In-memory stores provide atomic visibility, not
+persistence beyond their lifetime.
 `try_exists` validates the name and checks presence without reading contents,
 preserving lookup errors; `exists` is the shared lossy false-on-error convenience.
 `state_uri_display`, `artifact_uri_display` and `blob_uri_display` describe the

@@ -705,45 +705,172 @@ mod tests {
         });
     }
 
+    fn blob_mutation_scenario(store: &dyn StateStore) {
+        let winner = b"complete\0\xff\n";
+        for name in ["../escape", "/absolute", "bad\0name", "nested/../escape"] {
+            assert!(store.publish_blob_if_absent(name, b"bad").is_err());
+            assert!(store.delete_blob(name).is_err());
+        }
+        store.delete_blob("missing/parent/data").unwrap();
+        assert!(store.publish_blob_if_absent("nested/data", winner).unwrap());
+        assert!(!store
+            .publish_blob_if_absent("nested/data", b"loser")
+            .unwrap());
+        assert_eq!(store.read_blob("nested/data").unwrap(), winner);
+        store.delete_blob("nested/data").unwrap();
+        store.delete_blob("nested/data").unwrap();
+        assert!(
+            matches!(store.read_blob("nested/data"), Err(StateError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert!(store
+            .publish_blob_if_absent("nested/data", b"replacement")
+            .unwrap());
+        assert_eq!(store.read_blob("nested/data").unwrap(), b"replacement");
+    }
+
     #[test]
-    fn blob_publication_validation_collision_and_failure_cleanup() {
+    fn blob_mutation_contract_filesystem_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        blob_mutation_scenario(&store);
+        assert!(!dir.path().join("missing").exists());
+        blob_mutation_scenario(&memory_store::MemoryStore::default());
+    }
+
+    fn blob_files(root: &Path) -> Vec<PathBuf> {
+        fn visit(root: &Path, path: &Path, files: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    visit(root, &entry.path(), files);
+                } else {
+                    files.push(entry.path().strip_prefix(root).unwrap().to_path_buf());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        visit(root, root, &mut files);
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn blob_publication_filesystem_failures() {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         for name in ["../escape", "/absolute", "bad\0name", "nested/../escape"] {
             assert!(store.read_blob(name).is_err());
-            assert!(store.publish_blob_if_absent(name, b"bad").is_err());
-            assert!(store.delete_blob(name).is_err());
         }
-        assert!(store
-            .publish_blob_if_absent("nested/data", b"complete")
-            .unwrap());
-        assert!(!store
-            .publish_blob_if_absent("nested/data", b"loser")
-            .unwrap());
-        assert_eq!(
-            std::fs::read(dir.path().join("nested/data")).unwrap(),
-            b"complete"
-        );
-        // A non-directory parent fails before creating a temporary file.
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("nested/data"), b"seed").unwrap();
         assert!(store
             .publish_blob_if_absent("nested/data/child", b"bad")
             .is_err());
-        // A name with a trailing slash fails at publication, after writing the temp.
         assert!(store
             .publish_blob_if_absent("nested/missing/", b"bad")
             .is_err());
-        for parent in [dir.path().to_path_buf(), dir.path().join("nested")] {
-            assert!(std::fs::read_dir(parent).unwrap().all(|entry| {
-                !entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".blob_")
-            }));
-        }
-        store.delete_blob("nested/data").unwrap();
-        store.delete_blob("nested/data").unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("nested/data")).unwrap(),
+            b"seed"
+        );
+        assert_eq!(blob_files(dir.path()), vec![PathBuf::from("nested/data")]);
         assert!(store.delete_blob("nested").is_err());
+    }
+
+    #[test]
+    fn blob_mutation_filesystem_fault_table() {
+        use super::durable::{with_blob_fault, BlobFault, BlobOperation};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Action {
+            Publish,
+            DeletePresent,
+            DeleteAbsent,
+        }
+        for (fault, action, visible) in [
+            (
+                BlobFault::BeforeDirectorySync(BlobOperation::Prepare, ""),
+                Action::Publish,
+                false,
+            ),
+            (
+                BlobFault::BeforeDirectorySync(BlobOperation::Prepare, "a"),
+                Action::Publish,
+                false,
+            ),
+            (BlobFault::BeforeLink, Action::Publish, false),
+            (
+                BlobFault::BeforeDirectorySync(BlobOperation::Publish, "a/b"),
+                Action::Publish,
+                true,
+            ),
+            (
+                BlobFault::BeforeDirectorySync(BlobOperation::Delete, "a/b"),
+                Action::DeletePresent,
+                false,
+            ),
+            (
+                BlobFault::BeforeDirectorySync(BlobOperation::Delete, "a/b"),
+                Action::DeleteAbsent,
+                false,
+            ),
+        ] {
+            let setup_choices: &[bool] = match fault {
+                BlobFault::BeforeDirectorySync(BlobOperation::Prepare, _) => &[false, true],
+                _ => &[false],
+            };
+            for &preexisting in setup_choices {
+                let dir = tempfile::tempdir().unwrap();
+                let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+                let bytes = b"winner\0\xff\n";
+                if preexisting {
+                    std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+                }
+                match action {
+                    Action::DeletePresent => {
+                        assert!(store.publish_blob_if_absent("a/b/data", bytes).unwrap());
+                    }
+                    Action::DeleteAbsent => {
+                        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+                    }
+                    _ => {}
+                }
+                let result = with_blob_fault(fault, || match action {
+                    Action::Publish => store.publish_blob_if_absent("a/b/data", bytes).map(|_| ()),
+                    _ => store.delete_blob("a/b/data"),
+                });
+                assert!(
+                    result.is_err(),
+                    "{fault:?} {action:?} preexisting={preexisting}"
+                );
+                let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+                if visible {
+                    assert_eq!(reopened.read_blob("a/b/data").unwrap(), bytes);
+                } else {
+                    assert!(
+                        matches!(reopened.read_blob("a/b/data"), Err(StateError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound)
+                    );
+                }
+                let expected = if visible {
+                    vec![PathBuf::from("a/b/data")]
+                } else {
+                    vec![]
+                };
+                assert_eq!(blob_files(dir.path()), expected, "{fault:?} {action:?}");
+                if !matches!(action, Action::Publish) {
+                    reopened.delete_blob("a/b/data").unwrap();
+                }
+                if visible {
+                    assert!(!reopened
+                        .publish_blob_if_absent("a/b/data", b"loser")
+                        .unwrap());
+                } else {
+                    assert!(reopened.publish_blob_if_absent("a/b/data", bytes).unwrap());
+                }
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -2283,6 +2410,7 @@ mod tests {
 
         let contract_store = StubStore::default();
         checkpoint_replace_scenario(&contract_store, &contract_store);
+        blob_mutation_scenario(&StubStore::default());
         let store = StubStore::default();
         store.patch_map_entry("map", "missing", None);
         assert!(store.read_field("map").is_none());

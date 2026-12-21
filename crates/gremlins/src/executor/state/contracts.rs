@@ -441,11 +441,28 @@ pub trait StateStore: Send + Sync + Debug {
         self.try_exists(name).unwrap_or(false)
     }
 
-    /// Publish a complete blob without replacing an existing winner.
-    /// Returns true if created, false if the name already exists.
+    /// Validate the name and atomically publish a complete blob without replacing a winner.
+    /// For an established persistent backing root, `Ok(true)` means the complete
+    /// bytes and name, including nested directory links under that root, have
+    /// passed durability barriers. Root provisioning belongs to its existing owner.
+    /// `Ok(false)` means only that another entry occupied the destination at the
+    /// atomic create-if-absent decision; it neither replaces that entry nor
+    /// certifies its durability. Failures return `StateError`, not a collision or
+    /// retry signal. A sync error after linking can leave publication visible with
+    /// durability uncertain; no rollback or absence is promised.
+    /// No isolation from concurrent deletion or replacement is promised. In-memory
+    /// backends provide atomic visibility only, not persistence beyond their lifetime.
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>;
 
-    /// Delete a blob. A missing blob is already deleted.
+    /// Validate the name and delete a blob; a missing blob is already deleted.
+    /// For an established persistent backing root, success means durable removal
+    /// or confirmed absence. An existing containing directory passes a durability
+    /// barrier even when the name was already absent. Failures return `StateError`,
+    /// not a retry signal. A sync error after unlinking can leave removal visible
+    /// with durability uncertain; no rollback or continued presence is promised.
+    /// Concurrent writers are not isolated;
+    /// success does not prevent later recreation. In-memory backends promise no
+    /// persistence beyond their lifetime.
     fn delete_blob(&self, name: &str) -> Result<(), StateError>;
 
     // --- reads ---

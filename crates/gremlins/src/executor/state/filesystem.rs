@@ -6,13 +6,15 @@ use super::contracts::{
     MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
-use super::durable::rand_hex;
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, existing_attempt_dir,
     latest_attempt_dir, locked_update, read_json_map, read_state_json, strip_attempt_suffix,
     write_state, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
+#[cfg(test)]
+use super::durable::{blob_fault, BlobFault, BlobOperation};
+use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
 use super::fields::{as_i64, default_for, patch_map};
 use super::{history, progress, projection, resume};
 use crate::artifacts::uri::Uri;
@@ -442,7 +444,21 @@ impl StateStore for FileSystemStateStore {
             .parent()
             .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
         std::fs::create_dir_all(parent)?;
-        let (mut file, _cleanup, tmp) = loop {
+        let relative_parent = parent
+            .strip_prefix(self.root.path())
+            .map_err(|_| StateError::Other("blob parent is outside backing root".into()))?;
+        let mut containing = PathBuf::new();
+        // Include existing links: another creator may not have synced them yet.
+        for component in relative_parent.components() {
+            sync_blob_directory(
+                self.root.path(),
+                &containing,
+                #[cfg(test)]
+                BlobOperation::Prepare,
+            )?;
+            containing.push(component);
+        }
+        let (mut file, cleanup, tmp) = loop {
             let tmp = parent.join(format!(".blob_..{}.tmp", rand_hex(16)));
             match std::fs::OpenOptions::new()
                 .write(true)
@@ -457,8 +473,19 @@ impl StateStore for FileSystemStateStore {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        blob_fault(BlobFault::BeforeLink)?;
         match std::fs::hard_link(&tmp, &path) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                drop(cleanup);
+                sync_blob_directory(
+                    self.root.path(),
+                    relative_parent,
+                    #[cfg(test)]
+                    BlobOperation::Publish,
+                )?;
+                Ok(true)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(error) => Err(error.into()),
         }
@@ -466,11 +493,30 @@ impl StateStore for FileSystemStateStore {
 
     fn delete_blob(&self, name: &str) -> Result<(), StateError> {
         validate_blob_name(name)?;
-        match std::fs::remove_file(self.root.path().join(name)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        let path = self.root.path().join(name);
+        let parent = path
+            .parent()
+            .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
+        let absent = match std::fs::remove_file(&path) {
+            Ok(()) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error.into()),
+        };
+        let relative_parent = parent
+            .strip_prefix(self.root.path())
+            .map_err(|_| StateError::Other("blob parent is outside backing root".into()))?;
+        let directory = match std::fs::File::open(parent) {
+            Ok(directory) => directory,
+            Err(error) if absent && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        sync_open_blob_directory(
+            &directory,
+            relative_parent,
+            #[cfg(test)]
+            BlobOperation::Delete,
+        )?;
+        Ok(())
     }
 
     fn get_field(&self, name: &str) -> Option<Value> {
