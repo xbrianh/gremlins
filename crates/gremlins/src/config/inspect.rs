@@ -153,8 +153,8 @@ impl Config {
             max_tool_output_bytes: limits.max_tool_output_bytes,
             compaction: CompactionSection {
                 threshold_tokens: Some(
-                    limits
-                        .compaction_threshold_tokens
+                    config
+                        .pipeline_compaction_setting
                         .map_or(0, |value| value.get()),
                 ),
                 chat_threshold_tokens: Some(

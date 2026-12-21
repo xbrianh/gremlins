@@ -285,6 +285,7 @@ pub struct Config {
     hooks: Hooks,
     path_overrides: PathOverrides,
     limits: RunLimits,
+    pipeline_compaction_setting: Option<NonZeroU64>,
     chat_compaction_threshold_tokens: Option<NonZeroU64>,
     scratchpad: ScratchpadConfig,
 }
@@ -817,19 +818,18 @@ impl Config {
                 .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
         );
 
-        // Pipeline compaction is the exception: the environment overrides settings.yaml.
-        let compaction_threshold_tokens = NonZeroU64::new(
-            std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .or_else(|| {
-                    cfg_file
-                        .compaction
-                        .as_ref()
-                        .and_then(|c| c.threshold_tokens)
-                })
+        let pipeline_compaction_setting = NonZeroU64::new(
+            cfg_file
+                .compaction
+                .as_ref()
+                .and_then(|section| section.threshold_tokens)
                 .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
         );
+        // Pipeline compaction is the exception: the environment overrides settings.yaml.
+        let compaction_threshold_tokens = std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(pipeline_compaction_setting, NonZeroU64::new);
 
         let max_prompt_bytes = cfg_file
             .max_prompt_bytes
@@ -864,6 +864,7 @@ impl Config {
 
         Ok(Config {
             scratchpad,
+            pipeline_compaction_setting,
             chat_compaction_threshold_tokens,
             default_model,
             tui_model,
@@ -2873,11 +2874,12 @@ model-profiles:
     #[test]
     fn test_compaction_threshold_tokens_resolution() {
         let mut env = EnvGuard::lock();
-        for (settings, environment, pipeline, chat) in [
-            (None, None, 150000, 150000),
+        for (settings, environment, pipeline, inspected_pipeline, chat) in [
+            (None, None, 150000, 150000, 150000),
             (
                 Some("compaction: {threshold-tokens: 0, chat-threshold-tokens: 0}"),
                 None,
+                0,
                 0,
                 0,
             ),
@@ -2885,12 +2887,14 @@ model-profiles:
                 Some("compaction: {threshold-tokens: 77777}"),
                 Some("999"),
                 999,
+                77777,
                 150000,
             ),
             (
                 Some("compaction: {threshold-tokens: 77777}"),
                 Some("0"),
                 0,
+                77777,
                 150000,
             ),
         ] {
@@ -2917,7 +2921,7 @@ model-profiles:
                 NonZeroU64::new(chat),
             );
             let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
-            assert!(inspected.contains(&format!("  threshold-tokens: {pipeline}\n")));
+            assert!(inspected.contains(&format!("  threshold-tokens: {inspected_pipeline}\n")));
             assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
         }
     }
