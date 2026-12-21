@@ -429,7 +429,7 @@ impl StateStore for FileSystemStateStore {
         resume::replace_checkpoint(self.root.path(), replacement)
     }
 
-    fn recover_resume(&self) -> Result<bool, String> {
+    fn recover_checkpoint(&self) -> Result<super::contracts::CheckpointRecovery, StateError> {
         resume::recover(self.root.path())
     }
 

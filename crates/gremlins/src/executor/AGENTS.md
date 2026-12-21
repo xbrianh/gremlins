@@ -177,12 +177,18 @@ Ordinary resume and recorded parallel child restoration request a usable worker
 through `Gremlin::recover_resume_claimed`, consuming an unstarted persisted worker
 under a borrowed claim. Gremlin rejects a claim ID mismatch before storage access
 and recovers once on the exact retained backing. Storage alone interprets the
-journal: false returns the same worker; true (committed or uncommitted cleanup)
-drops it before one `open_claimed` under the same claim, transferring no stale
-fields. Recovery or reopen failure returns no worker and never retries. Private
+journal through mandatory `StateStore::recover_checkpoint`: `Clean` means no
+outstanding publication evidence and returns the same worker; `Recovered` means
+evidence was settled (including unmatched targets) and invalidates prior observations.
+Gremlin drops that worker before one `open_claimed` under the same claim,
+transferring no stale fields. Storage settles publication, never reopens workers.
+Recovery or reopen failure returns no worker and never retries. Private
 error conversions preserve each caller's diagnostics without exposing recovery
 outcomes. General opens and views do not recover; fresh child admission retains
-its newly prepared backing without reopening.
+its newly prepared backing without reopening. Initialization, resume publication
+and fresh admission require successful settlement before reading their retained
+backing; neither outcome permits switching it. Refresh and observer reads never
+recover.
 
 Parallel owns scheduling, not worker invalidation; the registry alone creates
 claims and owns exclusion. Parallel child recovery keeps the same inactive-run

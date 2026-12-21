@@ -248,7 +248,10 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     assert!(!registry.contains_run(&id).await);
                     // Recovery preserves the selected revision without dispatching work.
                     let reopened = StateData::open(&id).unwrap();
-                    assert!(reopened.store_handle().recover_resume().unwrap());
+                    assert_eq!(
+                        reopened.store_handle().recover_checkpoint().unwrap(),
+                        CheckpointRecovery::Recovered
+                    );
                     let committed = reopened.state_tree();
                     assert_ne!(
                         committed["definition_revision"],

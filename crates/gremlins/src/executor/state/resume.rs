@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::blob_names::definition_archive_name;
-use super::contracts::{CheckpointWrite, DurableCheckpointReplacement, StateError};
+use super::contracts::{
+    CheckpointRecovery, CheckpointWrite, DurableCheckpointReplacement, StateError,
+};
 use super::durable::{acquire_lock, resume_write_failure, stage, sync_dir};
 use super::revision::PUBLICATION_ID;
 
@@ -114,11 +116,16 @@ fn replace_checkpoint_unlocked(
     })();
     if let Err(error) = publication {
         // A failed precommit publication retains its journal until recovery succeeds.
-        if !dir.join(JOURNAL).exists() {
-            replace(dir, JOURNAL, &journal_bytes).and_then(|()| sync_dir(dir)).map_err(|e| {
-                format!("failed to publish resume state: {error}; preserving recovery journal failed: {e}")
-            })?;
-        }
+        let preservation = match fs::symlink_metadata(dir.join(JOURNAL)) {
+            Ok(_) => Ok(()),
+            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+                replace(dir, JOURNAL, &journal_bytes).and_then(|()| sync_dir(dir))
+            }
+            Err(cause) => Err(cause.to_string()),
+        };
+        preservation.map_err(|cause| {
+            format!("failed to publish resume state: {error}; preserving recovery journal failed: {cause}")
+        })?;
         recover_unlocked(dir).map_err(|recovery| {
             format!("failed to publish resume state: {error}; recovery failed: {recovery}")
         })?;
@@ -175,8 +182,8 @@ fn replace_checkpoint_unlocked(
     Ok(CheckpointWrite::Applied)
 }
 
-pub(super) fn recover(dir: &Path) -> Result<bool, String> {
-    let _lock = acquire_lock(&dir.join("state.json")).map_err(|e| e.to_string())?;
+pub(super) fn recover(dir: &Path) -> Result<CheckpointRecovery, StateError> {
+    let _lock = acquire_lock(&dir.join("state.json"))?;
     recover_unlocked(dir)
 }
 
@@ -215,15 +222,19 @@ fn journal_is_committed(dir: &Path, journal: &Journal) -> Result<bool, String> {
 fn restore_committed_alias(dir: &Path, journal: &Journal) -> Result<(), String> {
     let state: Map<String, Value> =
         serde_json::from_str(&journal.committed_state).map_err(|e| e.to_string())?;
-    if let Some(Value::String(id)) = state.get("definition_revision") {
-        if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("invalid definition revision in recovery journal".into());
+    let id = match state.get("definition_revision") {
+        None => return Ok(()),
+        Some(Value::String(id))
+            if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            id
         }
-        let bytes = fs::read(dir.join("definition-revisions").join(format!("{id}.json")))
-            .map_err(|e| e.to_string())?;
-        replace(dir, "definition.json", &bytes)?;
-        sync_dir(dir)?;
-    }
+        Some(_) => return Err("invalid definition revision in recovery journal".into()),
+    };
+    let bytes = fs::read(dir.join("definition-revisions").join(format!("{id}.json")))
+        .map_err(|e| e.to_string())?;
+    replace(dir, "definition.json", &bytes)?;
+    sync_dir(dir)?;
     Ok(())
 }
 
@@ -245,28 +256,33 @@ fn publication_boundary(dir: &Path, boundary: &str) {
 }
 
 // Caller owns state.json.lock, including when invoked after publication failure.
-pub(super) fn recover_unlocked(dir: &Path) -> Result<bool, String> {
-    let bytes = match fs::read(dir.join(JOURNAL)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-    };
-    let journal: Journal = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if journal_is_committed(dir, &journal)? {
+pub(super) fn recover_unlocked(dir: &Path) -> Result<CheckpointRecovery, StateError> {
+    // Only an absent directory entry is clean; dangling or unreadable journals fail closed.
+    match fs::symlink_metadata(dir.join(JOURNAL)) {
+        Ok(_) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CheckpointRecovery::Clean);
+        }
+        Err(error) => return Err(StateError::Other(error.to_string())),
+    }
+    let bytes = fs::read(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
+    let journal: Journal =
+        serde_json::from_slice(&bytes).map_err(|e| StateError::Other(e.to_string()))?;
+    if journal_is_committed(dir, &journal).map_err(StateError::Other)? {
         if journal.invalidate_finished {
             invalidate_finished(dir).map_err(|error| {
-                format!("resume publication committed; terminal marker invalidation failed: {error}; recover before retrying")
+                StateError::Other(format!("resume publication committed; terminal marker invalidation failed: {error}; recover before retrying"))
             })?;
         }
-        restore_committed_alias(dir, &journal)?;
-        fs::remove_file(dir.join(JOURNAL)).map_err(|e| e.to_string())?;
-        sync_dir(dir)?;
-        return Ok(true);
+        restore_committed_alias(dir, &journal).map_err(StateError::Other)?;
+        fs::remove_file(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
+        sync_dir(dir).map_err(StateError::Other)?;
+        return Ok(CheckpointRecovery::Recovered);
     }
     // An unmatched target must not overwrite unrelated worker progress.
-    fs::remove_file(dir.join(JOURNAL)).map_err(|e| e.to_string())?;
-    sync_dir(dir)?;
-    Ok(true)
+    fs::remove_file(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
+    sync_dir(dir).map_err(StateError::Other)?;
+    Ok(CheckpointRecovery::Recovered)
 }
 
 #[cfg(test)]
@@ -380,7 +396,10 @@ mod tests {
             assert!(!store.exists("finished"));
             resume(&store, &store.state_tree(), &Map::new(), None, &Map::new()).unwrap();
             assert!(!store.exists("finished"));
-            assert!(!store.recover_resume().unwrap());
+            assert_eq!(
+                store.recover_checkpoint().unwrap(),
+                CheckpointRecovery::Clean
+            );
         }
     }
 
@@ -414,16 +433,22 @@ mod tests {
                 .unwrap();
                 let committed = store.state_tree();
                 set_resume_write_failure(Some("terminal-marker"));
-                let recovery = store.recover_resume();
+                let recovery = store.recover_checkpoint();
                 set_resume_write_failure(None);
-                assert!(recovery.unwrap_err().contains("committed"));
+                assert!(recovery.unwrap_err().to_string().contains("committed"));
                 assert!(dir.path().join(JOURNAL).exists());
                 drop(store);
                 let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-                assert!(reopened.recover_resume().unwrap());
+                assert_eq!(
+                    reopened.recover_checkpoint().unwrap(),
+                    CheckpointRecovery::Recovered
+                );
                 assert!(!reopened.exists("finished"));
                 assert_eq!(reopened.state_tree(), committed);
-                assert!(!reopened.recover_resume().unwrap());
+                assert_eq!(
+                    reopened.recover_checkpoint().unwrap(),
+                    CheckpointRecovery::Clean
+                );
             }
         }
     }
@@ -477,8 +502,11 @@ mod tests {
                     Some(b"") => fs::create_dir(&checkpoint).unwrap(),
                     Some(bytes) => fs::write(&checkpoint, bytes).unwrap(),
                 }
-                let error = store.recover_resume().unwrap_err();
-                assert!(error.contains("resume recovery indeterminate"), "{error}");
+                let error = store.recover_checkpoint().unwrap_err();
+                assert!(
+                    error.to_string().contains("resume recovery indeterminate"),
+                    "{error}"
+                );
                 assert_eq!(fs::read(dir.path().join(JOURNAL)).unwrap(), journal);
                 assert_eq!(fs::read(dir.path().join("finished")).unwrap(), marker);
                 assert_eq!(fs::read(dir.path().join("definition.json")).ok(), alias);
@@ -499,7 +527,10 @@ mod tests {
             fs::rename(&saved_checkpoint, &checkpoint).unwrap();
             drop(store);
             let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-            assert!(reopened.recover_resume().unwrap());
+            assert_eq!(
+                reopened.recover_checkpoint().unwrap(),
+                CheckpointRecovery::Recovered
+            );
             if conditional {
                 assert_eq!(reopened.state_tree()["status"], "running");
             }
@@ -513,7 +544,10 @@ mod tests {
                 assert_eq!(fs::read(dir.path().join("finished")).unwrap(), marker);
             }
             assert!(!dir.path().join(JOURNAL).exists());
-            assert!(!reopened.recover_resume().unwrap());
+            assert_eq!(
+                reopened.recover_checkpoint().unwrap(),
+                CheckpointRecovery::Clean
+            );
         }
     }
 
@@ -527,7 +561,10 @@ mod tests {
         assert!(error.contains("committed"));
         assert!(dir.path().join(JOURNAL).exists());
         fs::remove_dir(dir.path().join("finished")).unwrap();
-        assert!(store.recover_resume().unwrap());
+        assert_eq!(
+            store.recover_checkpoint().unwrap(),
+            CheckpointRecovery::Recovered
+        );
         assert!(!store.exists("finished"));
     }
 
@@ -573,7 +610,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(store.recover_resume().unwrap());
+        assert_eq!(
+            store.recover_checkpoint().unwrap(),
+            CheckpointRecovery::Recovered
+        );
         assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), current);
         assert_eq!(
             fs::read(dir.path().join("definition.json")).unwrap(),
@@ -660,12 +700,18 @@ mod tests {
             fs::read(dir.path().join("definition.json")).unwrap(),
             br#"{"model":"old"}"#
         );
-        assert!(store.recover_resume().unwrap());
+        assert_eq!(
+            store.recover_checkpoint().unwrap(),
+            CheckpointRecovery::Recovered
+        );
         assert_eq!(
             fs::read(dir.path().join("definition.json")).unwrap(),
             b"new snapshot"
         );
-        assert!(!store.recover_resume().unwrap());
+        assert_eq!(
+            store.recover_checkpoint().unwrap(),
+            CheckpointRecovery::Clean
+        );
     }
 
     #[test]
@@ -723,7 +769,10 @@ mod tests {
         drop(store);
 
         let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        assert!(reopened.recover_resume().unwrap());
+        assert_eq!(
+            reopened.recover_checkpoint().unwrap(),
+            CheckpointRecovery::Recovered
+        );
         assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), updated);
         if fault != "journal-commit" {
             assert_eq!(
@@ -748,7 +797,10 @@ mod tests {
             fs::read(dir.path().join("definition.json")).unwrap(),
             b"revision B"
         );
-        assert!(!reopened.recover_resume().unwrap());
+        assert_eq!(
+            reopened.recover_checkpoint().unwrap(),
+            CheckpointRecovery::Clean
+        );
     }
 
     #[test]
@@ -774,13 +826,19 @@ mod tests {
         })
         .unwrap();
 
-        assert!(store.recover_resume().unwrap());
+        assert_eq!(
+            store.recover_checkpoint().unwrap(),
+            CheckpointRecovery::Recovered
+        );
         assert_eq!(store.state_tree()["cost"], 99);
         assert_eq!(
             store.state_tree()[PUBLICATION_ID],
             serde_json::from_str::<Value>(&original).unwrap()[PUBLICATION_ID]
         );
-        assert!(!store.recover_resume().unwrap());
+        assert_eq!(
+            store.recover_checkpoint().unwrap(),
+            CheckpointRecovery::Clean
+        );
     }
 
     #[test]
@@ -798,7 +856,10 @@ mod tests {
             .unwrap();
             assert_eq!(store.state_tree()["cost"], 7);
             assert_eq!(store.state_tree()["status"], "running");
-            assert!(!store.recover_resume().unwrap());
+            assert_eq!(
+                store.recover_checkpoint().unwrap(),
+                CheckpointRecovery::Clean
+            );
         }
     }
 
@@ -824,7 +885,10 @@ mod tests {
                 fs::read(dir.path().join("definition.json")).unwrap(),
                 definition
             );
-            assert!(!store.recover_resume().unwrap());
+            assert_eq!(
+                store.recover_checkpoint().unwrap(),
+                CheckpointRecovery::Clean
+            );
         }
     }
 

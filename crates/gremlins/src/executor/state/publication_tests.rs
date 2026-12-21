@@ -1,7 +1,7 @@
 use super::memory_store::MemoryStore;
 use super::*;
 use crate::executor::gremlin::prepare_rewind_destination;
-use crate::executor::state::contracts::StateStore;
+use crate::executor::state::contracts::{CheckpointRecovery, StateStore};
 
 #[path = "publication_boundary_tests.rs"]
 mod boundary;
@@ -166,7 +166,10 @@ fn publication_contract_for_filesystem_and_memory() {
         let restarted = StateData::open(&id).unwrap();
         assert_eq!(restarted.state_tree(), committed);
         assert_eq!(read_definition(&restarted), bytes);
-        assert!(!restarted.store_handle().recover_resume().unwrap());
+        assert_eq!(
+            restarted.store_handle().recover_checkpoint().unwrap(),
+            CheckpointRecovery::Clean
+        );
         assert_eq!(restarted.state_tree(), committed);
     }
 }

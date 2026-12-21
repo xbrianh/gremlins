@@ -31,7 +31,9 @@ impl Gremlin {
             )));
         }
         let store = self.state.store_ref();
-        store.recover_resume().map_err(RunError::Message)?;
+        store
+            .recover_checkpoint()
+            .map_err(|error| RunError::Message(error.to_string()))?;
         let checkpoint = store.read_checkpoint()?;
         let mut candidate = checkpoint.decode_object()?;
         if candidate.get("id").and_then(Value::as_str) != Some(self.id.as_str())

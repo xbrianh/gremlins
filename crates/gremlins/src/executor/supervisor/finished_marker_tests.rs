@@ -13,9 +13,9 @@ use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
     executor::state::{
         contracts::{
-            CheckpointAppend, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
-            CheckpointWrite, DurableCheckpointReplacement, MissingArtifact, StateError, StateStore,
-            ACTIVE_INVOCATIONS, FINISHED_MARKER,
+            CheckpointAppend, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
+            CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact,
+            StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
         },
         StateData,
     },
@@ -146,6 +146,7 @@ impl StateStore for CountingStore {
         self.inner.drain_writers().await;
     }
 
+    delegate!(inner, fn recover_checkpoint(&self) -> Result<CheckpointRecovery, StateError>);
     delegate!(inner, fn replace_checkpoint_durable(&self, replacement: &DurableCheckpointReplacement) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
     fn replace_checkpoint(

@@ -46,6 +46,17 @@ pub(crate) const ACTIVE_INVOCATIONS: &str = "active_invocations";
 // Error types
 // ---------------------------------------------------------------------------
 
+/// Outcome of physical checkpoint publication settlement on this backing.
+/// Errors establish neither outcome. Observations made before `Recovered`
+/// cannot be relied upon and must be read afresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointRecovery {
+    /// No outstanding publication evidence exists.
+    Clean,
+    /// Outstanding evidence was settled, including a definitively unmatched target.
+    Recovered,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
     #[error("io error: {0}")]
@@ -565,10 +576,10 @@ pub trait StateStore: Send + Sync + Debug {
         replacement: &DurableCheckpointReplacement,
     ) -> Result<CheckpointWrite, StateError>;
 
-    /// Restore an interrupted resume. Returns whether a recovery journal existed.
-    fn recover_resume(&self) -> Result<bool, String> {
-        Err("resume recovery is unsupported by this state store".into())
-    }
+    /// Settle interrupted durable checkpoint publication on this exact backing.
+    /// `Recovered` invalidates observations predating recovery; errors imply
+    /// neither `Clean` nor `Recovered`.
+    fn recover_checkpoint(&self) -> Result<CheckpointRecovery, StateError>;
 
     /// Block and read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.

@@ -2,9 +2,9 @@
 
 use super::blob_names::replacement_blob_name;
 use super::contracts::{
-    validate_replacements, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact, StateError,
-    StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
+    validate_replacements, CheckpointAppend, CheckpointRecovery, CheckpointReplacement,
+    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
+    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
 };
 use super::*;
 use std::sync::Mutex;
@@ -259,8 +259,8 @@ impl StateStore for MemoryStore {
         }
         Ok(CheckpointWrite::Applied)
     }
-    fn recover_resume(&self) -> Result<bool, String> {
-        Ok(false)
+    fn recover_checkpoint(&self) -> Result<CheckpointRecovery, StateError> {
+        Ok(CheckpointRecovery::Clean)
     }
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
         self.0

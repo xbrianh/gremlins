@@ -138,17 +138,19 @@ impl Gremlin {
                 )),
             )));
         }
-        let recovered = self
+        let recovery = self
             .state
             .store_ref()
-            .recover_resume()
-            .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Recovery(error)))?;
-        if !recovered {
-            return Ok(self);
+            .recover_checkpoint()
+            .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Recovery(error.to_string())))?;
+        match recovery {
+            state::contracts::CheckpointRecovery::Clean => Ok(self),
+            state::contracts::CheckpointRecovery::Recovered => {
+                drop(self);
+                Self::open_claimed(claim)
+                    .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Worker(error)))
+            }
         }
-        drop(self);
-        Self::open_claimed(claim)
-            .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Worker(error)))
     }
 
     /// Publish an inherited resolved selection on this claimed worker's backing.
