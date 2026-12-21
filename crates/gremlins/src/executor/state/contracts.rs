@@ -1,6 +1,5 @@
 //! Storage contracts shared by executor state backends.
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -549,8 +548,6 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Merge fields under the state lock, reporting read and write failures.
     fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>;
-
-    fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
 
     /// Read the usage checkpoint, returning None only when it is absent.
     fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>;

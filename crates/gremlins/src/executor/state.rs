@@ -8,6 +8,7 @@
 //! These transaction owners share the state lock rather than publishing separate
 //! artifacts and cursor snapshots. Reads are rename-atomic snapshots.
 
+#[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -270,7 +271,6 @@ impl StateData {
     pub fn record_stage_error(&self, class: &str, detail: &str) {
         record_stage_error(self.store.as_ref(), class, detail);
     }
-    delegate!(pub store, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);
     delegate!(pub store, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
     /// Read the committed immutable definition revision.
@@ -953,23 +953,6 @@ mod tests {
 
             std::fs::write(state_dir.join("bail_a1.json"), "[1, 2]").unwrap();
             assert!(d.stage_error().is_none());
-        });
-    }
-
-    #[test]
-    fn accumulate_token_usage_adds_integers() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            d.accumulate_token_usage(&HashMap::from([("prompt_tokens".to_string(), 5)]));
-            d.accumulate_token_usage(&HashMap::from([
-                ("prompt_tokens".to_string(), 3),
-                ("turns".to_string(), 2),
-            ]));
-            let raw = read_state_json(Some(&sf));
-            let usage = raw.get("token_usage").unwrap().as_object().unwrap();
-            assert_eq!(usage.get("prompt_tokens").unwrap(), 8);
-            assert_eq!(usage.get("turns").unwrap(), 2);
         });
     }
 

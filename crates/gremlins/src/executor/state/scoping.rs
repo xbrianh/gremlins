@@ -6,7 +6,7 @@ use super::contracts::{
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Debug;
 
 // ---------------------------------------------------------------------------
@@ -179,7 +179,6 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn get_field(&self, field: &str) -> Option<Value>);
     delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
     delegate!(inner, fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>);
-    delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(inner, fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>);
     async fn write_usage_projections(
         &self,

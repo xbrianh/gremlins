@@ -397,7 +397,6 @@ impl StateStore for MemoryStore {
             .insert("usage_revision".into(), Value::from(revision));
         Ok(crate::usage::RunUsage::from_tree(&data.state))
     }
-    fn accumulate_token_usage(&self, _: &HashMap<String, i64>) {}
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         Err(MissingArtifact { key: key.into() })
     }

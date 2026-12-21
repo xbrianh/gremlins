@@ -61,6 +61,7 @@ pub fn field_names() -> [&'static str; 19] {
     ]
 }
 
+#[cfg(test)]
 pub(super) fn as_i64(v: &Value) -> i64 {
     match v {
         Value::Number(n) => n

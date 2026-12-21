@@ -15,12 +15,11 @@ use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
 use super::durable::{blob_fault, BlobFault, BlobOperation};
 use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
-use super::fields::{as_i64, default_for};
+use super::fields::default_for;
 use super::{history, progress, projection, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -626,28 +625,6 @@ impl StateStore for FileSystemStateStore {
                 Ok(crate::usage::RunUsage::from_tree(&state))
             })
             .await
-    }
-
-    fn accumulate_token_usage(&self, usage: &HashMap<String, i64>) {
-        if usage.is_empty() {
-            return;
-        }
-        let sf = self.state_file();
-        if !sf.exists() {
-            return;
-        }
-        let usage = usage.clone();
-        let _ = locked_update(&sf, move |data| {
-            let mut total: Map<String, Value> = data
-                .get("token_usage")
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            for (k, v) in &usage {
-                let cur = total.get(k).map(as_i64).unwrap_or(0);
-                total.insert(k.clone(), Value::from(cur + v));
-            }
-            data.insert("token_usage".into(), Value::Object(total));
-        });
     }
 
     // --- artifact methods ---
