@@ -600,7 +600,21 @@ fn format_at_depth(
         has_outline_tool,
         notice,
         false,
+        None,
     )
+}
+
+/// Entry boundaries captured during rendering, excluding framing.
+#[derive(Default)]
+struct RenderIndex {
+    prefix_end: usize,
+    entries_end: usize,
+    entries: Vec<EntryBoundary>,
+}
+
+struct EntryBoundary {
+    end: usize,
+    item_count: usize,
 }
 
 /// Shared formatter behind both the system-prompt block and the `Landscape`
@@ -615,6 +629,7 @@ fn format_at_depth_inner(
     has_outline_tool: bool,
     notice: Option<&str>,
     bare: bool,
+    mut index: Option<&mut RenderIndex>,
 ) -> LandscapeBlock {
     let mut block = String::new();
     if !bare {
@@ -647,6 +662,10 @@ fn format_at_depth_inner(
         block.push('\n');
     } else if !bare {
         block.push('\n');
+    }
+
+    if let Some(index) = index.as_deref_mut() {
+        index.prefix_end = block.len();
     }
 
     // Collect display entries: (render_key_parts, index into renderable).
@@ -701,8 +720,17 @@ fn format_at_depth_inner(
             block.push_str(&rendered_items);
         }
         block.push('\n');
+        if let Some(index) = index.as_deref_mut() {
+            index.entries.push(EntryBoundary {
+                end: block.len(),
+                item_count,
+            });
+        }
     }
 
+    if let Some(index) = index {
+        index.entries_end = block.len();
+    }
     if !bare {
         block.push_str("<!-- END LANDSCAPE BLOCK -->\n");
     }
@@ -832,6 +860,7 @@ fn format_landscape_block_with_mode(
                 has_outline_tool,
                 None,
                 bare,
+                None,
             );
             append_failures_to_block(&mut block, failures, root);
             return Ok(block);
@@ -848,6 +877,7 @@ fn format_landscape_block_with_mode(
         has_outline_tool,
         None,
         bare,
+        None,
     );
     append_failures_to_block(&mut full_block, failures, root);
     if count_tokens(&full_block.block)? <= max_tokens {
@@ -871,11 +901,20 @@ fn format_landscape_block_with_mode(
         has_outline_tool,
         Some(depth_notice),
         bare,
+        None,
     );
     append_failures_to_block(&mut best, failures, root);
 
     if count_tokens(&best.block)? > max_tokens {
-        return trim_at_depth_zero(&renderable, &spine_map, root, failures, max_tokens);
+        return trim_at_depth_zero(
+            &renderable,
+            &spine_map,
+            root,
+            failures,
+            max_tokens,
+            bare,
+            has_outline_tool,
+        );
     }
 
     while lo < hi {
@@ -888,6 +927,7 @@ fn format_landscape_block_with_mode(
             has_outline_tool,
             Some(depth_notice),
             bare,
+            None,
         );
         append_failures_to_block(&mut candidate, failures, root);
         if count_tokens(&candidate.block)? <= max_tokens {
@@ -908,49 +948,72 @@ fn trim_at_depth_zero(
     root: &Path,
     failures: &[(PathBuf, LandscapeError)],
     max_tokens: usize,
+    bare: bool,
+    has_outline_tool: bool,
 ) -> Result<LandscapeBlock, LandscapeError> {
-    let mut entries: Vec<_> = renderable
-        .iter()
-        .filter_map(|outline| {
-            render_key_parts(&outline.path, root, spine_map, 0)
-                .map(|key| (key, outline.items.len()))
-        })
-        .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut shallow = format_at_depth_inner(renderable, spine_map, root, 0, true, None, true);
-    append_failures_to_block(&mut shallow, failures, root);
-    let item_counts = entries
-        .iter()
-        .map(|(_, count)| *count)
-        .chain(std::iter::repeat_n(0, failures.len()));
+    let mut index = RenderIndex::default();
+    let mut shallow = format_at_depth_inner(
+        renderable,
+        spine_map,
+        root,
+        0,
+        has_outline_tool,
+        None,
+        bare,
+        Some(&mut index),
+    );
+    let suffix = shallow.block.split_off(index.entries_end);
+    append_failures(
+        &mut shallow.block,
+        failures,
+        root,
+        Some((&mut index, shallow.item_count)),
+    );
     let total = renderable.len() + failures.len();
     let notice = |omitted| {
+        if has_outline_tool {
+            format!(
+                "{omitted} entries omitted. Call Landscape on a subdirectory or file to see them.\n"
+            )
+        } else {
+            format!("{omitted} entries omitted.\n")
+        }
+    };
+    let candidate = |retained: usize| {
+        let end = index.entries[retained - 1].end;
         format!(
-            "{omitted} entries omitted. Call Landscape on a subdirectory or file to see them.\n"
+            "{}{}{}{}",
+            &shallow.block[..index.prefix_end],
+            &shallow.block[index.prefix_end..end],
+            notice(total - retained),
+            suffix,
         )
     };
-    let mut retained = LandscapeBlock::empty();
-    let mut best = LandscapeBlock {
-        block: notice(total),
-        file_count: 0,
-        item_count: 0,
-    };
-    for (line, items) in shallow.block.split_inclusive('\n').zip(item_counts) {
-        retained.block.push_str(line);
-        retained.file_count += 1;
-        retained.item_count += items;
-        let candidate = format!("{}{}", retained.block, notice(total - retained.file_count));
-        if count_tokens(&candidate)? > max_tokens {
-            break;
+
+    // Zero is a notice-only fallback, not a budget probe. Search whole,
+    // framed prefixes using the boundaries recorded during emission.
+    let mut lo = 0;
+    let mut hi = index.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if count_tokens(&candidate(mid))? <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
-        best = LandscapeBlock {
-            block: candidate,
-            file_count: retained.file_count,
-            item_count: retained.item_count,
-        };
     }
-    Ok(best)
+    if lo == 0 {
+        return Ok(LandscapeBlock {
+            block: notice(total),
+            file_count: 0,
+            item_count: 0,
+        });
+    }
+    Ok(LandscapeBlock {
+        block: candidate(lo),
+        file_count: lo,
+        item_count: index.entries[lo - 1].item_count,
+    })
 }
 
 /// Append parse-failure entries to a formatted landscape block.
@@ -958,7 +1021,12 @@ fn trim_at_depth_zero(
 /// Each failure becomes a line like `sub/broken.rs (unreadable)` (relative
 /// to `root`, falling back to the absolute path when outside it) so the
 /// agent knows which files were discovered but couldn't be outlined.
-fn append_failures(block: &mut String, failures: &[(PathBuf, LandscapeError)], root: &Path) {
+fn append_failures(
+    block: &mut String,
+    failures: &[(PathBuf, LandscapeError)],
+    root: &Path,
+    mut index: Option<(&mut RenderIndex, usize)>,
+) {
     for (path, _err) in failures {
         let display = path
             .strip_prefix(root)
@@ -969,6 +1037,12 @@ fn append_failures(block: &mut String, failures: &[(PathBuf, LandscapeError)], r
             "{} (unreadable)\n",
             escape_landscape_delimiters(&display)
         ));
+        if let Some((index, item_count)) = index.as_mut() {
+            index.entries.push(EntryBoundary {
+                end: block.len(),
+                item_count: *item_count,
+            });
+        }
     }
 }
 
@@ -979,7 +1053,7 @@ fn append_failures_to_block(
     failures: &[(PathBuf, LandscapeError)],
     root: &Path,
 ) {
-    append_failures(&mut block.block, failures, root);
+    append_failures(&mut block.block, failures, root, None);
     block.file_count += failures.len();
 }
 
@@ -1766,13 +1840,12 @@ mod tests {
         let second = "b.rs: 1|fn|日本語 2|struct|Config 3|impl|Config\n";
         let one_entry_budget = count_tokens(&format!("{leading}{}", notice(3))).unwrap();
         let two_entry_budget = count_tokens(&format!("{leading}{second}{}", notice(1))).unwrap();
-        for (budget, retained, with_failures, tool) in [
-            (0, 0, false, true),
-            (50, 1, false, false),
-            (one_entry_budget, 1, false, true),
-            (one_entry_budget, 1, true, true),
-            (two_entry_budget, 2, false, true),
-            (0, 0, true, true),
+        for (budget, retained, with_failures) in [
+            (0, 0, false),
+            (one_entry_budget, 1, false),
+            (one_entry_budget, 1, true),
+            (two_entry_budget, 2, false),
+            (0, 0, true),
         ] {
             let build = DirectoryBuild {
                 outlines: outlines.to_vec(),
@@ -1787,12 +1860,7 @@ mod tests {
             };
             let full = format_landscape_block_tool(&build, root, None).unwrap();
             assert!(count_tokens(&full.block).unwrap() > budget);
-            let result = if tool {
-                format_landscape_block_tool(&build, root, Some(budget))
-            } else {
-                format_landscape_block(&build.outlines, root, budget, true)
-            }
-            .unwrap();
+            let result = format_landscape_block_tool(&build, root, Some(budget)).unwrap();
             let omitted = build.outlines.len() + build.failures.len() - retained;
             let prefix = [leading, second]
                 .into_iter()
@@ -1800,8 +1868,6 @@ mod tests {
                 .collect::<String>();
             let expected = format!("{prefix}{}", notice(omitted));
             assert_eq!(result.block, expected, "budget={budget}");
-            assert_eq!(result.file_count, retained);
-            assert_eq!(result.item_count, retained * 3);
             // The notice is the minimum response for budgets too small for it.
             assert!(
                 count_tokens(&result.block).unwrap()

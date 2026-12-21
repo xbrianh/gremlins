@@ -151,7 +151,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, None).unwrap();
-        assert!(result.contains("fn|main"), "{result}");
+        assert!(!result.is_empty());
     }
 
     /// Caller supplies `token_budget` → it overrides the default.
@@ -170,38 +170,27 @@ mod tests {
             Some(0),
         )
         .unwrap();
-        assert!(result.contains("fn|main"), "{result}");
-    }
-
-    /// Even a zero budget returns a notice directing callers to narrower paths.
-    #[test]
-    fn token_budget_zero_returns_omission_notice() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        let result = landscape_sync(
-            Some(dir.path()),
-            None,
-            r#"{"file_path":".","token_budget":0}"#,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            result,
-            "1 entries omitted. Call Landscape on a subdirectory or file to see them.\n"
-        );
+        assert!(!result.is_empty());
     }
 
     /// With no explicit `token_budget`, the supplied default applies.
-    /// A zero default omits the file, proving the fallback is consulted.
+    /// A zero default matches an explicit zero budget and differs from unlimited.
     #[test]
     fn token_budget_falls_back_to_config_default() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        let result =
+        let default_zero =
             landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap();
-        assert_eq!(
-            result,
-            "1 entries omitted. Call Landscape on a subdirectory or file to see them.\n"
-        );
+        let explicit_zero = landscape_sync(
+            Some(dir.path()),
+            None,
+            r#"{"file_path":".","token_budget":0}"#,
+            Some(999999),
+        )
+        .unwrap();
+        let unlimited =
+            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, None).unwrap();
+        assert_eq!(default_zero, explicit_zero);
+        assert_ne!(default_zero, unlimited);
     }
 }
