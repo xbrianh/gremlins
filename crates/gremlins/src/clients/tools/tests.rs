@@ -85,6 +85,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
         tool_hooks: None,
         max_landscape_tool_tokens: crate::config::RunLimits::default().max_landscape_tool_tokens,
+        max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         route: EventRoute::new(
             CorrId::new().with_run("tools-test"),
             EventContext::default(),
@@ -3455,26 +3456,263 @@ fn bash_check_denial_appends_sorted_roots() {
 // --- Part 5: Output size cap tests ---
 
 #[tokio::test]
-async fn invoke_caps_oversized_read_result() {
-    let _env = crate::test_support::EnvGuard::lock();
+async fn invoke_read_budget_policy_table() {
+    struct Case {
+        name: &'static str,
+        command_output: bool,
+        offset: usize,
+        limit: Option<usize>,
+        byte_cap: u64,
+        allowed_tools: Option<Vec<String>>,
+        oversized: bool,
+    }
+    let cases = [
+        Case {
+            name: "small file",
+            command_output: false,
+            offset: 0,
+            limit: None,
+            byte_cap: 0,
+            allowed_tools: None,
+            oversized: false,
+        },
+        Case {
+            name: "implicit token cap",
+            command_output: false,
+            offset: 0,
+            limit: None,
+            byte_cap: 0,
+            allowed_tools: None,
+            oversized: true,
+        },
+        Case {
+            name: "explicit token cap",
+            command_output: false,
+            offset: 0,
+            limit: Some(400),
+            byte_cap: 0,
+            allowed_tools: Some(vec!["Read".into(), "Landscape".into()]),
+            oversized: true,
+        },
+        Case {
+            name: "offset token cap",
+            command_output: false,
+            offset: 17,
+            limit: Some(300),
+            byte_cap: 0,
+            allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
+            oversized: true,
+        },
+        Case {
+            name: "single oversized line",
+            command_output: false,
+            offset: 0,
+            limit: Some(1),
+            byte_cap: 0,
+            allowed_tools: None,
+            oversized: true,
+        },
+        Case {
+            name: "byte cap",
+            command_output: false,
+            offset: 0,
+            limit: Some(400),
+            byte_cap: 1024,
+            allowed_tools: Some(vec!["Read".into()]),
+            oversized: true,
+        },
+        Case {
+            name: "command output token cap",
+            command_output: true,
+            offset: 9,
+            limit: Some(300),
+            byte_cap: 0,
+            allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
+            oversized: true,
+        },
+    ];
     let dir = tmp();
-    let c = ctx(&dir);
-    let big = "x".repeat(500);
-    std::fs::write(dir.join("big.txt"), &big).unwrap();
-    let args = serde_json::json!({"file_path": "big.txt"}).to_string();
-    let mut c = c;
-    c.command_context.max_tool_output_bytes = 200;
-    let result = invoke("tool-test-id", "Read", &c, &args).await;
-    assert!(
-        result.contains("[...truncated at 200 bytes — line too long for offset hint...]"),
-        "oversized Read must carry a truncation marker, got: {result}"
-    );
-    assert!(
-        (result.len() as u64) <= 200,
-        "truncated result must fit within cap, got len {}: {result}",
-        result.len()
-    );
+    let body: String = (1..=400)
+        .map(|n| format!("payload {n:04}: alpha beta gamma delta epsilon\n"))
+        .collect();
+    std::fs::write(dir.join("payload.txt"), &body).unwrap();
+    let single_line = format!("{}\n", "oversized payload ".repeat(1024));
+    std::fs::write(dir.join("single.txt"), &single_line).unwrap();
+    std::fs::write(dir.join("small.txt"), "alpha\nbeta\n").unwrap();
+    for case in cases {
+        let mut c = ctx(&dir);
+        c.max_read_tokens = std::num::NonZeroU64::new(512).unwrap();
+        c.command_context.max_tool_output_bytes = case.byte_cap;
+        c.policy.allowed_tools = case.allowed_tools;
+        let path = if case.command_output {
+            let streams = c.command_context.command_streams.as_ref().unwrap();
+            let (id, mut writer) = streams.open().await.unwrap();
+            writer.write(body.as_bytes()).await.unwrap();
+            writer.close().await.unwrap();
+            format!("bash://{id}")
+        } else if case.name == "single oversized line" {
+            "single.txt".to_string()
+        } else if case.oversized {
+            "payload.txt".to_string()
+        } else {
+            "small.txt".to_string()
+        };
+        let mut args = serde_json::json!({"file_path": path, "offset": case.offset});
+        if let Some(limit) = case.limit {
+            args["limit"] = limit.into();
+        }
+        let result = invoke("read-budget-test", "Read", &c, &args.to_string()).await;
+        let conversation = crate::clients::conversation::ConversationStub::new("");
+        let outcome = invoke_with_conversation(
+            "read-budget-status",
+            "Read",
+            &c,
+            &args.to_string(),
+            &conversation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            if case.oversized {
+                ToolStatus::Failed
+            } else {
+                ToolStatus::Succeeded
+            },
+            "{}: {result}",
+            case.name
+        );
+        assert_eq!(outcome.text, result, "{}", case.name);
+        if !case.oversized {
+            assert_eq!(result, "1|alpha\n2|beta\n", "{}", case.name);
+            continue;
+        }
+        assert!(
+            !result.contains("|payload"),
+            "{} leaked a partial page: {result}",
+            case.name
+        );
+        assert!(result.contains("limit"), "{}: {result}", case.name);
+        let source = if case.name == "single oversized line" {
+            &single_line
+        } else {
+            &body
+        };
+        let numbered: Vec<String> = source
+            .split_inclusive('\n')
+            .enumerate()
+            .skip(case.offset)
+            .take(case.limit.unwrap_or(usize::MAX))
+            .map(|(index, line)| format!("{}|{line}", index + 1))
+            .collect();
+        let full_bytes: usize = numbered.iter().map(String::len).sum();
+        assert!(
+            result.contains(&format!("({} lines, {full_bytes} bytes)", numbered.len())),
+            "{}: {result}",
+            case.name
+        );
+        assert!(
+            result.contains("Nothing was read."),
+            "{}: {result}",
+            case.name
+        );
+        assert_eq!(
+            result.contains("Landscape"),
+            !case.command_output
+                && c.policy
+                    .allowed_tools
+                    .as_ref()
+                    .is_none_or(|tools| tools.iter().any(|tool| tool == "Landscape")),
+            "{}: {result}",
+            case.name
+        );
+        assert_eq!(
+            result.contains("Grep"),
+            c.policy
+                .allowed_tools
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|tool| tool == "Grep")),
+            "{}: {result}",
+            case.name
+        );
+        let mut tokens = 0_u64;
+        let mut bytes = 0_u64;
+        let largest = numbered
+            .iter()
+            .take_while(|line| {
+                tokens += gremlins_landscape::count_tokens(line).unwrap() as u64;
+                bytes += line.len() as u64;
+                tokens <= c.max_read_tokens.get() && (case.byte_cap == 0 || bytes <= case.byte_cap)
+            })
+            .count();
+        if case.name == "single oversized line" {
+            assert_eq!(largest, 0);
+            assert!(
+                result.contains("Line 1 alone exceeds the limit."),
+                "{result}"
+            );
+            assert!(!result.contains("1|"), "{result}");
+            assert!(!result.contains("oversized payload"), "{result}");
+            assert!(!result.contains("limit="), "{result}");
+            continue;
+        }
+        let suggested = regex::Regex::new(r"limit\s*[=:]\s*(\d+)")
+            .unwrap()
+            .captures(&result)
+            .unwrap_or_else(|| panic!("{} missing concrete suggested limit: {result}", case.name))
+            [1]
+        .parse::<usize>()
+        .unwrap();
+        assert!(suggested > 0, "{}: {result}", case.name);
+        assert_eq!(suggested, largest, "{}: {result}", case.name);
+        args["limit"] = suggested.into();
+        let follow_up = invoke("read-budget-follow-up", "Read", &c, &args.to_string()).await;
+        let outcome = invoke_with_conversation(
+            "read-budget-follow-up-status",
+            "Read",
+            &c,
+            &args.to_string(),
+            &conversation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            ToolStatus::Succeeded,
+            "{}: {follow_up}",
+            case.name
+        );
+        assert_eq!(outcome.text, follow_up, "{}", case.name);
+        let numbered_output = follow_up.split("\n[Read with offset=").next().unwrap();
+        assert_eq!(
+            numbered_output,
+            numbered[..suggested].concat(),
+            "{}",
+            case.name
+        );
+        let first = case.offset + 1;
+        assert!(
+            follow_up.starts_with(&format!("{first}|payload {first:04}:")),
+            "{}: {follow_up}",
+            case.name
+        );
+        assert!(
+            numbered_output
+                .split_inclusive('\n')
+                .map(|line| gremlins_landscape::count_tokens(line).unwrap() as u64)
+                .sum::<u64>()
+                <= c.max_read_tokens.get(),
+            "{}: {follow_up}",
+            case.name
+        );
+        assert!(
+            case.byte_cap == 0 || numbered_output.len() as u64 <= case.byte_cap,
+            "{}: {follow_up}",
+            case.name
+        );
+    }
 }
+
 #[tokio::test]
 async fn invoke_zero_cap_disables_limit() {
     let _env = crate::test_support::EnvGuard::lock();
@@ -3494,61 +3732,6 @@ async fn invoke_zero_cap_disables_limit() {
         !result.contains("[...truncated at"),
         "cap=0 must not truncate output, got: {result}"
     );
-}
-
-#[tokio::test]
-async fn invoke_truncation_respects_byte_boundary_with_multibyte_utf8() {
-    let _env = crate::test_support::EnvGuard::lock();
-    let dir = tmp();
-    let c = ctx(&dir);
-    // 200 '§' chars at 2 bytes each = 400 bytes. Cap at 100 bytes.
-    // Read marker is ~62 bytes, so keep ≈ 38 bytes = 19 '§' chars.
-    // Must not split a multi-byte char mid-codepoint.
-    let content = "§".repeat(200);
-    std::fs::write(dir.join("utf8.txt"), &content).unwrap();
-    let mut c = c;
-    c.command_context.max_tool_output_bytes = 100;
-    let args = serde_json::json!({"file_path": "utf8.txt"}).to_string();
-    let result = invoke("tool-test-id", "Read", &c, &args).await;
-    assert!(
-        (result.len() as u64) <= 100,
-        "truncated result must fit within the cap, got len {}: {result}",
-        result.len()
-    );
-    assert!(
-        result.contains("[...truncated at 100 bytes"),
-        "multibyte truncation must carry a marker, got: {result}"
-    );
-    // Should contain some multi-byte content before truncation.
-    assert!(
-        result.contains('§'),
-        "truncated result must preserve multibyte prefix, got: {result}"
-    );
-    // Verify the result is valid UTF-8 by round-tripping.
-    let _valid = String::from_utf8(result.as_bytes().to_vec())
-        .expect("truncated output must be valid UTF-8");
-}
-
-#[tokio::test]
-async fn invoke_cap_smaller_than_marker_stays_within_limit() {
-    let _env = crate::test_support::EnvGuard::lock();
-    let dir = tmp();
-    let c = ctx(&dir);
-    let big = "x".repeat(500);
-    std::fs::write(dir.join("big.txt"), &big).unwrap();
-    let args = serde_json::json!({"file_path": "big.txt"}).to_string();
-    // Cap is 5 bytes — every marker is longer than that.
-    let mut c = c;
-    c.command_context.max_tool_output_bytes = 5;
-    let result = invoke("tool-test-id", "Read", &c, &args).await;
-    assert!(
-        (result.len() as u64) <= 5,
-        "result must fit within cap when marker exceeds cap, got len {}: {result}",
-        result.len()
-    );
-    // Result should be valid UTF-8.
-    let _valid = String::from_utf8(result.as_bytes().to_vec())
-        .expect("marker-only output must be valid UTF-8");
 }
 
 #[tokio::test]

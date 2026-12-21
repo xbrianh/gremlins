@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime {
     AgentLoopRuntime {
+        max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: crate::config::RunLimits::default().max_landscape_tool_tokens,
         route: EventRoute::new(
             CorrId::new().with_run("bash-running-test"),

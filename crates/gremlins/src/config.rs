@@ -126,6 +126,7 @@ pub(crate) struct RunLimits {
     pub(crate) done_nudge: bool,
     pub(crate) compaction_threshold_tokens: Option<NonZeroU64>,
     pub(crate) max_landscape_tool_tokens: Option<u64>,
+    pub(crate) max_read_tokens: NonZeroU64,
     pub(crate) turn_retry_backoff: Vec<f64>,
     pub(crate) timeout_retry_backoff: Vec<f64>,
 }
@@ -138,6 +139,7 @@ impl Default for RunLimits {
             done_nudge: true,
             compaction_threshold_tokens: NonZeroU64::new(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
             max_landscape_tool_tokens: None,
+            max_read_tokens: DEFAULT_MAX_READ_TOKENS,
             turn_retry_backoff: DEFAULT_TURN_RETRY_BACKOFF.to_vec(),
             timeout_retry_backoff: DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec(),
         }
@@ -484,6 +486,7 @@ settings_schemas! {
         hooks: Hooks,
         backoff: Option<BackoffSection>,
         landscape: Option<LandscapeSection>,
+        read: Option<ReadSection>,
     }
     daemon {
         paths: Option<PathsSection>,
@@ -554,6 +557,12 @@ impl ProjectConfigFile {
             }
             self.compaction = Some(section);
         }
+        if let Some(mut section) = project.read {
+            if let Some(base) = self.read.take() {
+                section.max_tokens = section.max_tokens.or(base.max_tokens);
+            }
+            self.read = Some(section);
+        }
         if let Some(mut section) = project.landscape {
             if let Some(base) = self.landscape.take() {
                 section.max_tool_tokens = section.max_tool_tokens.or(base.max_tool_tokens);
@@ -571,6 +580,13 @@ struct BackoffSection {
     turn_retry: Option<Vec<f64>>,
     #[serde(rename = "timeout-retry", default)]
     timeout_retry: Option<Vec<f64>>,
+}
+
+/// The `read` section of settings.yaml.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct ReadSection {
+    max_tokens: Option<NonZeroU64>,
 }
 
 /// The `landscape` section of settings.yaml.
@@ -911,6 +927,10 @@ impl Config {
                 compaction_threshold_tokens,
                 max_prompt_bytes,
                 max_landscape_tool_tokens,
+                max_read_tokens: cfg_file
+                    .read
+                    .and_then(|section| section.max_tokens)
+                    .unwrap_or(DEFAULT_MAX_READ_TOKENS),
                 turn_retry_backoff: backoff.turn_retry,
                 timeout_retry_backoff: backoff.timeout_retry,
             },
@@ -1569,6 +1589,9 @@ pub(crate) fn completion_nudge_budget() -> usize {
         .unwrap_or(11)
 }
 
+/// Default token cap for a Read result: 25 000 tokens.
+const DEFAULT_MAX_READ_TOKENS: NonZeroU64 = NonZeroU64::new(25_000).unwrap();
+
 /// Default cap for tool output: 300 000 bytes.
 pub(crate) const DEFAULT_MAX_TOOL_OUTPUT_BYTES: u64 = 300_000;
 
@@ -1725,6 +1748,47 @@ mod tests {
     // -----------------------------------------------------------------------
     // Config parsing tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_read_max_tokens_settings() {
+        let _sandbox = Sandbox::with_config(None);
+        let overlay = tempfile::tempdir().unwrap();
+        assert_eq!(RunLimits::default().max_read_tokens.get(), 25_000);
+        for project in ["{}", "read: {}"] {
+            fs::write(overlay.path().join("settings.yaml"), project).unwrap();
+            let config = Config::load_for_overlay(overlay.path()).unwrap();
+            assert_eq!(config.limits().max_read_tokens.get(), 25_000);
+            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
+            let settings: serde_yaml::Value = serde_yaml::from_str(&inspected).unwrap();
+            assert_eq!(settings["read"]["max-tokens"].as_u64(), Some(25_000));
+        }
+        drop(_sandbox);
+        let _sandbox = Sandbox::with_config(Some("read: {max-tokens: 5000}"));
+        let overlay = tempfile::tempdir().unwrap();
+        for (project, expected) in [
+            ("{}", 5000),
+            ("read: {}", 5000),
+            ("read: {max-tokens: 2000}", 2000),
+        ] {
+            fs::write(overlay.path().join("settings.yaml"), project).unwrap();
+            let config = Config::load_for_overlay(overlay.path()).unwrap();
+            assert_eq!(config.limits().max_read_tokens.get(), expected);
+            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
+            let settings: serde_yaml::Value = serde_yaml::from_str(&inspected).unwrap();
+            assert_eq!(settings["read"]["max-tokens"].as_u64(), Some(expected));
+        }
+        drop(_sandbox);
+        let _sandbox = Sandbox::with_config(Some("read: {max-tokens: 0}"));
+        assert!(Config::load().is_err());
+        fs::write(resolve_user_config_root(None).join("settings.yaml"), "{}").unwrap();
+        let overlay = tempfile::tempdir().unwrap();
+        fs::write(
+            overlay.path().join("settings.yaml"),
+            "read: {max-tokens: 0}",
+        )
+        .unwrap();
+        assert!(Config::load_for_overlay(overlay.path()).is_err());
+    }
 
     #[test]
     fn test_load_for_overlay_merges_settings() {

@@ -6,8 +6,10 @@ use async_trait::async_trait;
 use crate::clients::tools::command_streams::{CommandSnapshot, CommandStreams};
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
-use crate::clients::tools::util::{blocking_result, parse_args, req_str, truncate_with_marker};
+use crate::clients::tools::util::{blocking_result, parse_args, req_str};
 use crate::core::paths::{enforce, io_enforce, resolve};
+use crate::landscape::count_tokens;
+use crate::tool_catalog::TOOL_SPECS;
 
 pub(crate) struct ReadTool;
 
@@ -54,9 +56,7 @@ impl ToolHandler for ReadTool {
     }
 
     fn output_cap(&self) -> bool {
-        // `read_sync` handles its own truncation so it can emit an
-        // offset-aware continuation hint (`Read with offset=N`). Returning
-        // `false` keeps `cap_output` from truncating with a generic marker.
+        // Read refuses oversized ranges rather than returning partial content.
         false
     }
 
@@ -76,6 +76,16 @@ pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Resu
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let streams = ctx.command_context.command_streams.clone();
     let cap = ctx.command_context.max_tool_output_bytes;
+    let budget = ReadBudget {
+        tokens: ctx.max_read_tokens.get(),
+        bytes: cap,
+        landscape: TOOL_SPECS
+            .iter()
+            .any(|spec| spec.name == "Landscape" && ctx.policy.allows(spec)),
+        grep: TOOL_SPECS
+            .iter()
+            .any(|spec| spec.name == "Grep" && ctx.policy.allows(spec)),
+    };
     let args_json = args_json.to_string();
     blocking_result(move || {
         read_sync(
@@ -83,7 +93,7 @@ pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Resu
             roots.as_deref(),
             streams.as_ref(),
             &args_json,
-            cap,
+            budget,
         )
     })
     .await
@@ -94,7 +104,7 @@ fn read_sync(
     roots: Option<&[PathBuf]>,
     streams: Option<&CommandStreams>,
     args_json: &str,
-    cap: u64,
+    budget: ReadBudget,
 ) -> Result<String, String> {
     let args = parse_args(args_json)?;
     let file_path = req_str(&args, "file_path")?;
@@ -116,11 +126,11 @@ fn read_sync(
         .get("limit")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
-    let page = (|| -> std::io::Result<(String, usize, bool)> {
+    let page = (|| -> Result<(String, usize, bool), String> {
         // Skip without retaining even a single oversized skipped line.
         let mut skipped = 0;
         while skipped < offset {
-            let bytes = reader.fill_buf()?;
+            let bytes = reader.fill_buf().map_err(|e| format!("Error: {e}"))?;
             if bytes.is_empty() {
                 return Ok((String::new(), 0, false));
             }
@@ -133,114 +143,105 @@ fn read_sync(
             };
             reader.consume(count);
         }
-        let mut numbered = String::new();
+        let mut range = ReadRange::default();
         let mut emitted = 0;
         while limit.is_none_or(|limit| emitted < limit) {
             let mut line = Vec::new();
-            // A capped Read never allocates an entire oversized line. The
-            // extra bytes keep UTF-8 boundary repair outside the kept prefix.
-            let budget = if cap == 0 {
-                u64::MAX
-            } else {
-                cap.saturating_sub(numbered.len() as u64).saturating_add(4)
-            };
-            let count = reader.by_ref().take(budget).read_until(b'\n', &mut line)?;
+            let count = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| format!("Error: {e}"))?;
             if count == 0 {
                 break;
             }
-            numbered.push_str(&format!("{}|", offset + emitted + 1));
-            numbered.push_str(&String::from_utf8_lossy(&line));
+            range.add(offset + emitted + 1, &line, &budget)?;
             emitted += 1;
-            if cap != 0 && numbered.len() as u64 > cap {
-                break;
-            }
         }
-        let has_more = !reader.fill_buf()?.is_empty();
-        Ok((numbered, emitted, has_more))
+        let has_more = !reader
+            .fill_buf()
+            .map_err(|e| format!("Error: {e}"))?
+            .is_empty();
+        if range.exceeded {
+            return Err(range.refusal(file_path, offset, &budget));
+        }
+        Ok((range.output, emitted, has_more))
     })();
-    let (mut numbered, emitted_line_count, has_more) = page.map_err(|e| format!("Error: {e}"))?;
+    let (mut numbered, emitted_line_count, has_more) = page?;
 
-    // Apply the global output cap here (rather than via `cap_output`) so the
-    // truncation marker can carry an offset-aware continuation hint. When the
-    // numbered output exceeds the budget, keep a byte-safe prefix and append a
-    // marker telling the model the exact `offset` that resumes where this
-    // window was cut. Count complete lines in the kept prefix to derive the
-    // actual number of emitted lines, so the hint never skips truncated-away
-    // lines.
-    if cap == 0 || numbered.len() as u64 <= cap {
-        // Byte budget not exceeded — but if lines were omitted due to a
-        // `limit` parameter (not EOF), emit a continuation hint.
-        let more_after_line_cap = has_more;
-        if more_after_line_cap {
-            let next_offset = offset + emitted_line_count;
-            numbered.push_str(&format!(
-                "\n[Read with offset={next_offset} to continue...]"
+    if has_more {
+        let next_offset = offset + emitted_line_count;
+        numbered.push_str(&format!(
+            "\n[Read with offset={next_offset} to continue...]"
+        ));
+    }
+    Ok(numbered)
+}
+
+struct ReadBudget {
+    tokens: u64,
+    bytes: u64,
+    landscape: bool,
+    grep: bool,
+}
+
+#[derive(Default)]
+struct ReadRange {
+    output: String,
+    lines: usize,
+    bytes: u64,
+    tokens: u64,
+    fitting_lines: usize,
+    exceeded: bool,
+}
+
+impl ReadRange {
+    fn add(&mut self, number: usize, line: &[u8], budget: &ReadBudget) -> Result<(), String> {
+        let prefix = format!("{number}|");
+        let text = String::from_utf8_lossy(line);
+        self.lines += 1;
+        self.bytes += (prefix.len() + text.len()) as u64;
+        if self.exceeded {
+            return Ok(());
+        }
+        let numbered = format!("{prefix}{text}");
+        self.tokens += count_tokens(&numbered).map_err(|e| format!("Error: {e}"))? as u64;
+        self.exceeded =
+            self.tokens > budget.tokens || (budget.bytes != 0 && self.bytes > budget.bytes);
+        if self.exceeded {
+            self.output.clear();
+        } else {
+            self.fitting_lines += 1;
+            self.output.push_str(&numbered);
+        }
+        Ok(())
+    }
+
+    fn refusal(&self, path: &str, offset: usize, budget: &ReadBudget) -> String {
+        let first = offset + 1;
+        let last = offset + self.lines;
+        let mut message = format!(
+            "Error: lines {first}–{last} of {path} ({} lines, {} bytes) are over the Read limit of {} tokens",
+            self.lines, self.bytes, budget.tokens,
+        );
+        if budget.bytes != 0 && self.bytes > budget.bytes {
+            message.push_str(&format!(" and {} bytes", budget.bytes));
+        }
+        message.push_str(". Nothing was read.");
+        if self.fitting_lines == 0 {
+            message.push_str(&format!(" Line {first} alone exceeds the limit."));
+        } else {
+            message.push_str(&format!(
+                " From offset {offset}, limit={} or less fits.",
+                self.fitting_lines
             ));
         }
-        return Ok(numbered);
-    }
-    // Reserve ~75 bytes for the marker (longest reasonable offset + framing).
-    let marker_overhead: u64 = 75;
-    let keep = cap.saturating_sub(marker_overhead) as usize;
-    if keep == 0 {
-        let minimal = format!("\n[...truncated at {cap} bytes...]");
-        return Ok(truncate_with_marker("", cap as usize, &minimal));
-    }
-    let mut trunc = String::with_capacity(cap as usize);
-    let mut used = 0usize;
-    let mut complete_lines = 0usize;
-    for c in numbered.chars() {
-        let cl = c.len_utf8();
-        if used + cl > keep {
-            break;
+        if !path.starts_with("bash://") && budget.landscape {
+            message.push_str(" Call Landscape on this file for an outline of its definitions with line numbers, then Read the range you need with offset and limit.");
         }
-        trunc.push(c);
-        used += cl;
-        if c == '\n' {
-            complete_lines += 1;
+        if budget.grep {
+            message.push_str(" Use Grep to find specific text.");
         }
+        message
     }
-    // If the last character pushed was not a newline, the current line was
-    // only partially emitted — do not count it.
-    let next_offset = offset + complete_lines;
-    // When no complete line fits within the budget (a single line exceeds
-    // the cap), next_offset == offset and "continue" would be misleading.
-    // Report the oversized line explicitly instead.
-    let marker = if complete_lines == 0 {
-        format!("\n[...truncated at {cap} bytes — line too long for offset hint...]")
-    } else {
-        format!("\n[...truncated at {cap} bytes. Read with offset={next_offset} to continue...]")
-    };
-    // If the real marker is larger than our estimate, re-truncate.
-    if trunc.len() + marker.len() > cap as usize {
-        let actual_keep = cap.saturating_sub(marker.len() as u64) as usize;
-        trunc.clear();
-        let mut used2 = 0usize;
-        let mut complete_lines2 = 0usize;
-        for c in numbered.chars() {
-            let cl = c.len_utf8();
-            if used2 + cl > actual_keep {
-                break;
-            }
-            trunc.push(c);
-            used2 += cl;
-            if c == '\n' {
-                complete_lines2 += 1;
-            }
-        }
-        let next_offset2 = offset + complete_lines2;
-        let marker2 = if complete_lines2 == 0 {
-            format!("\n[...truncated at {cap} bytes — line too long for offset hint...]")
-        } else {
-            format!(
-                "\n[...truncated at {cap} bytes. Read with offset={next_offset2} to continue...]"
-            )
-        };
-        trunc.push_str(&marker2);
-        return Ok(trunc);
-    }
-    trunc.push_str(&marker);
-    Ok(trunc)
 }
 
 #[cfg(test)]
@@ -275,7 +276,12 @@ mod tests {
                         "file_path": path, "offset": offset, "limit": limit,
                     })
                     .to_string(),
-                    crate::config::RunLimits::default().max_tool_output_bytes,
+                    ReadBudget {
+                        tokens: crate::config::RunLimits::default().max_read_tokens.get(),
+                        bytes: crate::config::RunLimits::default().max_tool_output_bytes,
+                        landscape: false,
+                        grep: false,
+                    },
                 )
             };
             assert_eq!(

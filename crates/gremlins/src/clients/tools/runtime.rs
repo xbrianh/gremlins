@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -125,6 +126,7 @@ impl ToolPolicy {
 
 #[derive(Clone)]
 pub(crate) struct AgentLoopRuntime {
+    pub(crate) max_read_tokens: NonZeroU64,
     pub(crate) max_landscape_tool_tokens: Option<u64>,
     pub(crate) command_context: super::CommandContext,
     pub(crate) tool_hooks: Option<crate::config::ToolHooks>,

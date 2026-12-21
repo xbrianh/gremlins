@@ -6,7 +6,7 @@ use serde::Serialize;
 use super::{
     merge_task_models, profile_name, resolve_model_reference, resolve_tui_chat_model,
     BackoffSection, CompactionSection, Config, ConfigError, DoneNudgeSection, Hooks,
-    LandscapeSection, ScratchpadConfig, SkillOverride,
+    LandscapeSection, ReadSection, ScratchpadConfig, SkillOverride,
 };
 
 #[derive(Serialize)]
@@ -43,6 +43,7 @@ struct InspectedSettings {
     backoff: BackoffSection,
     #[serde(skip_serializing_if = "Option::is_none")]
     landscape: Option<LandscapeSection>,
+    read: ReadSection,
 }
 
 #[derive(Serialize)]
@@ -173,6 +174,9 @@ impl Config {
             backoff: BackoffSection {
                 turn_retry: Some(limits.turn_retry_backoff.clone()),
                 timeout_retry: Some(limits.timeout_retry_backoff.clone()),
+            },
+            read: ReadSection {
+                max_tokens: Some(limits.max_read_tokens),
             },
             landscape: limits
                 .max_landscape_tool_tokens

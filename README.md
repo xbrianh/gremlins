@@ -485,7 +485,7 @@ choose other models.
 
 The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
 `default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
-`max-prompt-bytes`, `compaction`, `done-nudge`, `landscape`, `backoff`, `hooks`, and `scratchpad`.
+`max-prompt-bytes`, `compaction`, `done-nudge`, `landscape`, `read`, `backoff`, `hooks`, and `scratchpad`.
 Unknown keys are errors. `paths` configures the daemon and is an error in a project file, with
 any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
 
@@ -503,7 +503,7 @@ then built-in default, with these merge rules:
 - `backoff.turn-retry` and `backoff.timeout-retry` merge separately. Each
   project's list replaces the corresponding user's list.
 - `compaction.threshold-tokens`, `compaction.chat-threshold-tokens`,
-  `landscape.max-tool-tokens`, and each
+  `landscape.max-tool-tokens`, `read.max-tokens`, and each
   `scratchpad` key are individual values; a project's value wins, and an omitted
   project key inherits the user value. The two compaction keys are independent
   and both default to `150000`; `0` disables automatic compaction for that scope
@@ -1148,13 +1148,14 @@ independently: a project list replaces the corresponding user list in full;
 an omitted project key inherits
 the user list. If neither file supplies a key, its built-in default applies.
 
-Six effective limits are snapshotted at launch, at resume start, and at the start
+Seven effective limits are snapshotted at launch, at resume start, and at the start
 of every chat turn: the tool-output byte cap (`max-tool-output-bytes`), prompt
 byte cap (`max-prompt-bytes`), compaction token threshold
 (`compaction.threshold-tokens`, or `compaction.chat-threshold-tokens` for chat
 turns), Landscape token budget
-(`landscape.max-tool-tokens`), and both retry schedules below. Agent loops,
-conversations, tools, and Task children use that snapshot rather than rereading
+(`landscape.max-tool-tokens`), Read token cap (`read.max-tokens`), and both retry
+schedules below. Agent loops, conversations, tools, and Task children use that
+snapshot rather than rereading
 global limits. Settings changes take effect at the next snapshot boundary, not
 mid-run or mid-turn.
 
@@ -1350,6 +1351,28 @@ landscape:
 Deprecated keys (`max-tokens`, `signals`, `tool-ledger-pruning`, `stage-profiles`,
 `diff-stat`) are still accepted and silently ignored, so an existing settings
 file keeps loading.
+
+### settings.yaml Read settings
+
+The `read:` block in user or [project settings](#project-settings) caps each
+`Read` result, including reads of stored Bash output:
+
+```yaml
+read:
+  max-tokens: 25000   # default; must be a positive integer
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `max-tokens` | `25000` | Maximum tokens in a numbered Read range; must be a positive integer. |
+
+`read.max-tokens` defaults to `25000`; `0` is invalid, not an unlimited mode.
+A project value overrides the user value; an omitted project key inherits it.
+There is no environment-variable override. `/config` shows the effective cap.
+The cap is captured with the other run limits at launch, resume, and each chat
+turn; Task children use the same snapshot. It applies per Read call, not as a
+shared per-turn budget. Oversized reads fail rather than silently truncating;
+use `offset` and `limit` together to request a smaller line range.
 
 ### Scratchpad
 
@@ -1573,7 +1596,7 @@ git worktree and its scratchpad for temporary files.
 
 | Tool | Description |
 |---|---|
-| `Read` | Read file contents with offset/limit pagination. Each returned line is prefixed with its 1-based line number. |
+| `Read` | Read file contents with offset/limit pagination, capped by `read.max-tokens` (default `25000`) per call. Each returned line is prefixed with its 1-based line number. |
 | `Write` | Create or overwrite a file; parent directories are created as needed. |
 | `Edit` | Make one or more non-overlapping `old_string` → `new_string` replacements in a file. Each `old_string` must be unique. |
 | `Bash` | Execute a shell command via `bash -c`. Scoped to the gremlin's worktree; direct path references outside it are blocked. |

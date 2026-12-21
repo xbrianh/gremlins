@@ -414,6 +414,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let store = gremlin.state.store_handle();
         let streams = CommandStreams::new(store.clone());
         let runtime = AgentLoopRuntime {
+            max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
             max_landscape_tool_tokens: None,
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
             command_context: crate::clients::tools::CommandContext {
