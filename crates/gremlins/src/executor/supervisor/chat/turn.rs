@@ -787,7 +787,7 @@ mod tests {
                 .count(),
             1
         );
-        let journal = crate::executor::state::usage_journal::NativeJournal::load(store.clone())
+        let journal = crate::executor::accounting::journal::NativeJournal::load(store.clone())
             .await
             .unwrap();
         let ledger = crate::executor::accounting::UsageLedger::new(journal.into_records());

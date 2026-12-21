@@ -1,10 +1,10 @@
 use super::super::state::FileSystemStateStore;
 use super::*;
 use crate::events::emit_corr_event;
+use crate::executor::accounting::journal::NativeJournal;
+use crate::executor::accounting::projection::projection_path;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::run_log::RunLog;
-use crate::executor::state::usage_journal::NativeJournal;
-use crate::executor::state::usage_projection::projection_path;
 use crate::executor::test_harness::GremlinBuilder;
 use serde_json::{json, Value};
 use std::path::Path;

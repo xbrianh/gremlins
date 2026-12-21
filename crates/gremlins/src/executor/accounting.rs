@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::events::{CorrId, DispatchEvent, EventKind, Recv, Subscriber};
 
+use self::journal::NativeJournal;
+use self::projection::validate_identity;
 use super::run_log::RunLog;
 use super::state::contracts::{StateError, StateStore};
-use super::state::usage_journal::NativeJournal;
 
-use super::state::usage_projection::validate_identity;
-
+pub(super) mod journal;
 mod ledger;
+pub(super) mod projection;
 pub use ledger::UsageLedger;
 
 pub use crate::usage_record::UsageRecord;

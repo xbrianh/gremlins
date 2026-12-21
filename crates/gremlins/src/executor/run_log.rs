@@ -309,7 +309,8 @@ async fn write_durable(
 mod tests {
     use super::*;
     use crate::events::{Bus, CorrId, DispatchEvent, SubscriberRegistration};
-    use crate::executor::state::{usage_journal::NativeJournal, FileSystemStateStore};
+    use crate::executor::accounting::journal::NativeJournal;
+    use crate::executor::state::FileSystemStateStore;
     use crate::log_record::{encode_usage_line, LogRecord};
 
     fn usage(request: usize, tokens: u64) -> DispatchEvent<EventKind> {

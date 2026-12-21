@@ -917,7 +917,7 @@ fn exit_code(state: &StateData) -> Option<i32> {
 }
 
 fn usage_ledger(state: &StateData) -> Result<UsageLedger, StateError> {
-    super::state::usage_journal::NativeJournal::snapshot(state.store_ref())
+    super::accounting::journal::NativeJournal::snapshot(state.store_ref())
         .map(|journal| UsageLedger::new(journal.into_records()))
 }
 

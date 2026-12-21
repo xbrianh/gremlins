@@ -1,6 +1,6 @@
 //! Validation and folding shared by durable accounting and its presentation.
-use super::contracts::StateError;
 use crate::events::CorrId;
+use crate::executor::state::contracts::StateError;
 use crate::usage_record::UsageRecord;
 use std::collections::BTreeMap;
 

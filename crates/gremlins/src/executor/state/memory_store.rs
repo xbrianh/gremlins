@@ -359,15 +359,6 @@ impl StateStore for MemoryStore {
         self.0.lock().unwrap().blobs.remove(name);
         Ok(())
     }
-    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .blobs
-            .get("usage_checkpoint.json")
-            .cloned())
-    }
     async fn write_usage_projections(
         &self,
         checkpoint: Option<Vec<u8>>,

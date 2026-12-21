@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::contracts::{StateError, StateStore, RUN_LOG_BLOB};
-use super::usage_projection::{add, counters, projection_path};
+use super::projection::{add, counters, projection_path};
+use crate::executor::state::contracts::{StateError, StateStore, RUN_LOG_BLOB};
 use crate::usage::RunUsage;
 use crate::usage_record::UsageRecord;
 
-pub(crate) const USAGE_CHECKPOINT: &str = "usage_checkpoint.json";
+const USAGE_CHECKPOINT: &str = "usage_checkpoint.json";
 type Store = Arc<dyn StateStore + Send + Sync>;
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -104,7 +104,11 @@ impl NativeJournal {
 
     /// Read checkpoint and complete log records without updating projections.
     pub(crate) fn snapshot(store: &dyn StateStore) -> Result<Self, StateError> {
-        let bytes = store.read_usage_checkpoint()?;
+        let bytes = match store.read_blob(USAGE_CHECKPOINT) {
+            Ok(bytes) => Some(bytes),
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let checkpoint_exists = bytes.is_some();
         let mut journal: Self = match bytes {
             Some(bytes) => serde_json::from_slice(&bytes)?,

@@ -25,7 +25,6 @@ use crate::model_uri::ModelURI;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
-use crate::executor::state;
 use crate::executor::state::contracts::StateStore;
 #[cfg(test)]
 use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
@@ -641,7 +640,7 @@ impl Gremlin {
         self.clear_stale_active_invocations();
         // Replay an interrupted projection even when this run only uses exec
         // stages and never starts an accounting collector.
-        state::usage_journal::recover(self.state.store_handle()).await?;
+        super::accounting::journal::recover(self.state.store_handle()).await?;
         self.init_runtime(resume_from).await?;
         if let Some(cursor) = &self.resume_cursor {
             let name = cursor["name"]
@@ -788,7 +787,7 @@ mod tests {
     };
     use crate::executor::gremlin::{GremlinView, RuntimeConfig};
     use crate::executor::run_agent::resolve_task_models;
-    use crate::executor::state::contracts::CheckpointWrite;
+    use crate::executor::state::{self, contracts::CheckpointWrite};
     use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::task_kind::TaskKind;
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
@@ -2291,7 +2290,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let store = gremlin.state.store_handle();
         let log =
             crate::executor::run_log::RunLog::start(store.clone(), gremlin.id.to_string(), None);
-        let mut journal = state::usage_journal::NativeJournal::load(store.clone())
+        let mut journal = crate::executor::accounting::journal::NativeJournal::load(store.clone())
             .await
             .unwrap();
         assert!(journal

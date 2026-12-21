@@ -177,7 +177,6 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn read_str(&self, field: &str) -> String);
     delegate!(inner, fn read_field(&self, field: &str) -> Option<Value>);
     delegate!(inner, fn get_field(&self, field: &str) -> Option<Value>);
-    delegate!(inner, fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>);
     async fn write_usage_projections(
         &self,
         checkpoint: Option<Vec<u8>>,

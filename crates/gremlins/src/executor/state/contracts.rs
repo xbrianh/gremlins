@@ -544,9 +544,6 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- writes ---
 
-    /// Read the usage checkpoint, returning None only when it is absent.
-    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>;
-
     /// Serialize projection writes with state mutations, checkpoint first when supplied.
     async fn write_usage_projections(
         &self,

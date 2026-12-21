@@ -4,7 +4,7 @@ use crate::usage_record::UsageRecord;
 
 use std::collections::BTreeMap;
 
-use crate::executor::state::usage_projection::{add, counters};
+use super::projection::{add, counters};
 
 /// Immutable native accounting snapshot, independent of derived usage projections.
 #[derive(Debug, Clone)]

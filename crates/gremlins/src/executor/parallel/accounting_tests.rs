@@ -137,7 +137,7 @@ fn assert_projection(path: &std::path::Path, tokens: u64, expected: &[(&str, Str
     );
     let mut actual: Vec<_> = journal
         .iter()
-        .map(|r| crate::executor::state::usage_projection::projection_path(&r.corr_id).unwrap())
+        .map(|r| crate::executor::accounting::projection::projection_path(&r.corr_id).unwrap())
         .collect();
     actual.sort_unstable();
     let mut expected_paths = paths.to_vec();

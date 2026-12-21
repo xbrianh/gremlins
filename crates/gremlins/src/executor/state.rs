@@ -4,9 +4,11 @@
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives, `artifacts` registry operations, and `scoping` access
 //! restrictions. `progress` alone owns atomic cursor/output publication; `resume`
-//! owns definition/state recovery transactions, and `usage_journal` accounting.
-//! These transaction owners share the state lock rather than publishing separate
-//! artifacts and cursor snapshots. Reads are rename-atomic snapshots.
+//! owns definition/state recovery transactions. These transaction owners share
+//! the state lock rather than publishing separate artifacts and cursor snapshots.
+//! Reads are rename-atomic snapshots. Accounting owns usage journal reads and
+//! folding over generic blob and stream reads; storage retains the typed usage
+//! projection writer and its durability protocol.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -67,8 +69,6 @@ mod resume_history_fixture;
 #[cfg(test)]
 pub(in crate::executor) use resume_history_fixture::AttemptPin;
 mod revision;
-pub(crate) mod usage_journal;
-pub(super) mod usage_projection;
 
 fn finished_marker_absent(state_dir: &Path) -> bool {
     matches!(
@@ -2402,9 +2402,9 @@ mod native_storage_tests {
         }
         let unrelated = dir.path().join("state.manual.tmp");
         std::fs::write(&unrelated, b"keep").unwrap();
-        usage_journal::recover(std::sync::Arc::new(FileSystemStateStore::from_path(
-            dir.path().to_path_buf(),
-        )))
+        crate::executor::accounting::journal::recover(std::sync::Arc::new(
+            FileSystemStateStore::from_path(dir.path().to_path_buf()),
+        ))
         .await
         .unwrap();
         assert!(unrelated.exists());

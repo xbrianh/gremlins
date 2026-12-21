@@ -571,18 +571,6 @@ impl StateStore for FileSystemStateStore {
         }
     }
 
-    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
-        match std::fs::read(
-            self.root
-                .path()
-                .join(super::usage_journal::USAGE_CHECKPOINT),
-        ) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     async fn write_usage_projections(
         &self,
         checkpoint: Option<Vec<u8>>,
@@ -599,7 +587,7 @@ impl StateStore for FileSystemStateStore {
                 let mut state = read_json_map(&sf)?;
                 cleanup_accounting_temps(&root)?;
                 if let Some(bytes) = checkpoint {
-                    durable_replace(&root.join(super::usage_journal::USAGE_CHECKPOINT), &bytes)?;
+                    durable_replace(&root.join("usage_checkpoint.json"), &bytes)?;
                 }
                 durable_replace(&root.join(TOKEN_USAGE_JSONL), &jsonl)?;
                 state.insert("token_usage".into(), token_usage);
