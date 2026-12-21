@@ -36,6 +36,8 @@ mod attachment_replay_tests;
 #[cfg(test)]
 mod background_lifecycle_tests;
 #[cfg(test)]
+mod chat_batch_tests;
+#[cfg(test)]
 mod home_usage_tests;
 #[cfg(test)]
 mod identity_tests;
@@ -177,6 +179,39 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
         return Ok(());
     }
     apply_session_chat_event(app, live_area, interrupt, event, turn, execution, context)
+}
+
+/// Apply only output already queued, leaving the first other event for the next
+/// loop iteration. The loop's normal compose point draws the whole batch.
+fn apply_chat_batch<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    interrupt: &mut SessionChatInterrupt,
+    first: crate::daemon_client::SessionEvent,
+    events: &mut mpsc::Receiver<crate::daemon_client::SessionEvent>,
+) -> io::Result<Option<crate::daemon_client::SessionEvent>> {
+    use crate::daemon_client::SessionEvent;
+    use gremlins::events::EventKind;
+
+    let mut next = first;
+    for index in 0..64 {
+        let SessionEvent::Chat((event, turn, execution, context)) = next else {
+            return Ok(Some(next));
+        };
+        let ends_turn = matches!(
+            event,
+            EventKind::Done { .. } | EventKind::Ended { .. } | EventKind::Error { .. }
+        );
+        apply_routed_chat_event(app, live_area, interrupt, event, turn, execution, context)?;
+        if ends_turn || index == 63 {
+            break;
+        }
+        match events.try_recv() {
+            Ok(event) => next = event,
+            Err(_) => break,
+        }
+    }
+    Ok(None)
 }
 
 struct AttachmentFrame {
@@ -1983,6 +2018,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     let mut skill_read = SkillRead::Idle;
     let mut slash_input = false;
 
+    // A batch may read one event past its chat output. Preserve channel order.
+    let mut pending_session_event = None;
+
     // ── Event loop ────────────────────────────────────────────────
     loop {
         let starts_with_slash = app.input.text().trim_start().starts_with('/');
@@ -2001,9 +2039,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         if let Some((tag, request)) = background::take_refresh_request(&mut app) {
             client.request_async(tag, request);
         }
-        if background::take_wake(&mut app) {
-            send_chat_submission(live_area, &mut app, &client, None)?;
-        }
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
@@ -2017,6 +2052,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             &app,
             log_follow.as_ref().map(crate::daemon_client::LogFollow::id),
         )?;
+        // A completed batch must be visible before a wake starts another turn.
+        if background::take_wake(&mut app) {
+            send_chat_submission(live_area, &mut app, &client, None)?;
+        }
 
         tokio::select! {
             Some(skills) = skills_rx.recv() => {
@@ -2856,7 +2895,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             }
 
             // ── Daemon events ─────────────────────────────────
-            Some(session_event) = event_rx.recv() => {
+            Some(session_event) = async {
+                match pending_session_event.take() {
+                    Some(event) => Some(event),
+                    None => event_rx.recv().await,
+                }
+            } => {
                 let session_event = match handle_watch_coordinator_event(
                     session_event, &mut app, live_area, session, &mut watch_follow,
                     &store_tx, &mut status_reads, &mut watch_seeds, &mut watch_log, &watch_log_tx,
@@ -2937,8 +2981,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         }
                     }
                 }
-                crate::daemon_client::SessionEvent::Chat((event, turn, execution, context)) => {
-                    apply_routed_chat_event(&mut app, live_area, &mut interrupt, event, turn, execution, context)?;
+                event @ crate::daemon_client::SessionEvent::Chat(_) => {
+                    pending_session_event = apply_chat_batch(
+                        &mut app, live_area, &mut interrupt, event, event_rx,
+                    )?;
                 }
                 crate::daemon_client::SessionEvent::Request { tag, result } => {
                 match tag["kind"].as_str() {
