@@ -336,8 +336,20 @@ registry into one backend seam, so tests can substitute an in-memory or
 scoped store.
 
 Private `state/bindings.rs` owns backend-independent effective binding reads,
-existing-override reconciliation and publication planning over in-memory maps only.
-`state/artifacts.rs` owns registry I/O; both readers apply the pure merge. Explicit
+explicit single-key edits, existing-override reconciliation and publication planning
+over in-memory maps only. Explicit edits insert opaque strings, accept identical
+rebinding and reject different values with `DuplicateArtifact`; this is separate
+from output-batch collision policy. Both backends merge raw checkpoint overrides
+without history replay and reconcile even identical commits.
+`state/memory_store.rs` owns one shared mutex over raw checkpoint and blobs, with
+no second registry: its base is the blob named by `state/blob_names.rs`'s registry
+constant, also used by filesystem registry paths. Reads log malformed bases and
+merge overrides over an empty map; mutations reject malformed bases. Memory commits
+use shared blocking writers, prepare the encoded registry and reconciled checkpoint
+under one data guard, then check the lease before installing both together. Without
+an override object the checkpoint stays untouched; decode, collision and cancelled
+admission failures install neither value.
+`state/artifacts.rs` owns filesystem registry I/O. Explicit filesystem
 registry edits hold registry then checkpoint locks, replace the registry first, and
 replace the checkpoint only when reconciliation finds an object override map (even
 empty or unchanged). Reconciliation updates only existing override keys to strings

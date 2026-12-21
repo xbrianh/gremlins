@@ -161,26 +161,18 @@ impl FileSystemStateStore {
         Ok(resolved.to_string_lossy().to_string())
     }
 
-    /// Bind `key` to `path` and persist. The file at `path` must already exist;
+    /// Bind `key` to opaque `path` and persist without checking file existence;
     /// idempotent for an identical binding; a conflicting binding is a
     /// `DuplicateArtifact` error.
     pub async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
         let key = key.to_owned();
         let path = path.to_owned();
         self.locked_write(move |data| {
-            if let Some(existing) = data.get(&key) {
-                if existing == &path {
-                    log::debug!("commit: {:?} already bound to same path — idempotent", key);
-                    return Ok(());
-                }
-                return Err(Box::new(DuplicateArtifact {
-                    key: key.to_string(),
-                    existing: existing.clone(),
-                    incoming: path.to_string(),
-                }));
+            if bindings::bind(data, &key, &path)? {
+                log::debug!("commit: {:?} -> {:?}", key, path);
+            } else {
+                log::debug!("commit: {:?} already bound to same path — idempotent", key);
             }
-            data.insert(key.to_string(), path.to_string());
-            log::debug!("commit: {:?} -> {:?}", key, path);
             Ok(())
         })
         .await

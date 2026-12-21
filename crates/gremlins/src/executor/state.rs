@@ -1210,14 +1210,55 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_idempotent_same_path() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let uri = Uri::parse("artifact://a.txt").unwrap();
-        let path = store.path_for_uri(&uri).await.unwrap();
-        std::fs::write(&path, "").unwrap();
-        store.commit("artifact://a.txt", &path).await.unwrap();
-        store.commit("artifact://a.txt", &path).await.unwrap();
+        async fn scenario(store: &dyn StateStore) {
+            store.write_state(&Map::new()).unwrap();
+            let hidden = "artifact://hidden";
+            let overridden = "artifact://override";
+            let original = "opaque:original binding";
+            let fresh = "opaque:fresh binding";
+            let override_uri = "opaque:checkpoint binding";
+            store.commit(hidden, original).await.unwrap();
+
+            let checkpoint = store.read_checkpoint().unwrap();
+            let mut state = checkpoint.decode_object().unwrap();
+            state.insert(
+                "published_outputs".into(),
+                serde_json::json!({ (hidden): null, (overridden): override_uri }),
+            );
+            assert_eq!(
+                store
+                    .replace_checkpoint(checkpoint.version(), &serde_json::to_vec(&state).unwrap())
+                    .unwrap(),
+                CheckpointWrite::Applied,
+            );
+
+            assert_eq!(store.keys().await, vec![overridden.to_owned()]);
+            assert!(!store.is_registered(hidden).await);
+            assert!(store.data_uri(hidden).await.is_err());
+            assert_eq!(store.data_uri(overridden).await.unwrap(), override_uri);
+
+            store.commit(hidden, fresh).await.unwrap();
+            store.commit(hidden, fresh).await.unwrap();
+            let error = store
+                .commit(hidden, "opaque:conflicting binding")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("duplicate artifact"));
+
+            let mut keys = store.keys().await;
+            keys.sort();
+            assert_eq!(keys, vec![hidden.to_owned(), overridden.to_owned()]);
+            assert!(store.is_registered(hidden).await);
+            assert!(store.is_registered(overridden).await);
+            assert_eq!(store.data_uri(hidden).await.unwrap(), fresh);
+            assert_eq!(store.data_uri(overridden).await.unwrap(), override_uri);
+        }
+
+        let (tmp, _) = setup_registry();
+        let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
+        let memory = memory_store::MemoryStore::default();
+        scenario(&filesystem).await;
+        scenario(&memory).await;
     }
 
     #[tokio::test]
@@ -1352,26 +1393,6 @@ mod tests {
             .await
             .unwrap();
         assert!(reopened.data_uri("artifact://a").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_commit_conflicting_path_raises() {
-        let (tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let one = tmp.path().join("one");
-        let two = tmp.path().join("two");
-        std::fs::write(&one, "").unwrap();
-        std::fs::write(&two, "").unwrap();
-        store
-            .commit("artifact://a.txt", &one.to_string_lossy())
-            .await
-            .unwrap();
-        let err = store
-            .commit("artifact://a.txt", &two.to_string_lossy())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("duplicate artifact"));
     }
 
     #[tokio::test]

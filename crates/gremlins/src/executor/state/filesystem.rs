@@ -183,7 +183,7 @@ impl FileSystemStateStore {
     }
 
     pub(super) fn registry_path(&self) -> PathBuf {
-        self.root.path().join("registry.json")
+        self.root.path().join(super::blob_names::REGISTRY)
     }
 
     /// Create a new state directory, write initial state.json, return a live store.

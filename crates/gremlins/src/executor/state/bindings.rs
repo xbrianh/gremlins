@@ -5,6 +5,26 @@ use std::collections::HashMap;
 
 pub(super) const OUTPUTS: &str = "published_outputs";
 
+/// Returns true for an insertion, false for an already identical binding.
+pub(super) fn bind(
+    registry: &mut HashMap<String, String>,
+    key: &str,
+    incoming: &str,
+) -> Result<bool, DuplicateArtifact> {
+    if let Some(existing) = registry.get(key) {
+        if existing == incoming {
+            return Ok(false);
+        }
+        return Err(DuplicateArtifact {
+            key: key.to_owned(),
+            existing: existing.clone(),
+            incoming: incoming.to_owned(),
+        });
+    }
+    registry.insert(key.to_owned(), incoming.to_owned());
+    Ok(true)
+}
+
 pub(super) fn merge_outputs(state: &Map<String, Value>, registry: &mut HashMap<String, String>) {
     if let Some(outputs) = state.get(OUTPUTS).and_then(Value::as_object) {
         for (key, value) in outputs {

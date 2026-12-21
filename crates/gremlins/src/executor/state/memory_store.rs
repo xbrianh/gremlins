@@ -1,6 +1,7 @@
 //! Directoryless state store shared by tests.
 
-use super::blob_names::replacement_blob_name;
+use super::bindings;
+use super::blob_names::{replacement_blob_name, REGISTRY};
 use super::contracts::{
     validate_replacements, CheckpointAppend, CheckpointRecovery, CheckpointReplacement,
     CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
@@ -37,6 +38,24 @@ struct MemoryData {
     stream_writers: std::collections::HashSet<String>,
     partial_stream_failure: Option<usize>,
     stream_writes_blocked: bool,
+}
+
+fn read_base_registry(data: &MemoryData) -> Result<HashMap<String, String>, StateError> {
+    match data.blobs.get(REGISTRY) {
+        Some(bytes) => Ok(serde_json::from_slice(bytes)?),
+        None => Ok(HashMap::new()),
+    }
+}
+
+fn effective_registry(data: &MemoryData) -> HashMap<String, String> {
+    let mut registry = read_base_registry(data).unwrap_or_else(|error| {
+        log::error!(
+            "failed to parse registry.json in memory: {error} — starting with empty registry"
+        );
+        HashMap::new()
+    });
+    bindings::merge_outputs(&data.state, &mut registry);
+    registry
 }
 
 fn materialize_memory(data: &MemoryData, state: &mut Map<String, Value>) -> Result<(), StateError> {
@@ -400,7 +419,11 @@ impl StateStore for MemoryStore {
             .await
     }
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        Err(MissingArtifact { key: key.into() })
+        let data = self.0.lock().unwrap();
+        effective_registry(&data)
+            .get(key)
+            .cloned()
+            .ok_or_else(|| MissingArtifact { key: key.into() })
     }
     async fn content(
         &self,
@@ -409,14 +432,37 @@ impl StateStore for MemoryStore {
     ) -> Result<String, Box<dyn std::error::Error>> {
         Err("unsupported".into())
     }
-    async fn is_registered(&self, _: &str) -> bool {
-        false
+    async fn is_registered(&self, key: &str) -> bool {
+        let data = self.0.lock().unwrap();
+        effective_registry(&data).contains_key(key)
     }
     async fn path_for_uri(&self, _: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         Err("unsupported".into())
     }
-    async fn commit(&self, _: &str, _: &str) -> Result<(), Box<dyn std::error::Error>> {
-        Err("unsupported".into())
+    async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let shared = self.0.clone();
+        let key = key.to_owned();
+        let path = path.to_owned();
+        self.1
+            .run(move |lease| {
+                let mut data = shared.lock().unwrap();
+                check_writer(lease)?;
+                let mut registry = read_base_registry(&data)?;
+                bindings::merge_outputs(&data.state, &mut registry);
+                bindings::bind(&mut registry, &key, &path)
+                    .map_err(|error| StateError::Other(error.to_string()))?;
+                let encoded = serde_json::to_vec(&registry)?;
+                let mut checkpoint = data.state.clone();
+                let reconciled = bindings::reconcile_outputs(&mut checkpoint, &registry);
+                check_writer(lease)?;
+                data.blobs.insert(REGISTRY.into(), encoded);
+                if reconciled {
+                    data.state = checkpoint;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
     }
     async fn write_into_registry(
         &self,
@@ -426,7 +472,8 @@ impl StateStore for MemoryStore {
         Err("unsupported".into())
     }
     async fn keys(&self) -> Vec<String> {
-        Vec::new()
+        let data = self.0.lock().unwrap();
+        effective_registry(&data).into_keys().collect()
     }
     async fn fork(
         &self,

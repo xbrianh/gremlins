@@ -1,6 +1,8 @@
 use super::contracts::{ReservedBlob, StateError, StateStore, TOKEN_USAGE_JSONL};
 use std::path::Path;
 
+pub(super) const REGISTRY: &str = "registry.json";
+
 /// Check the editable alias is readable without using it as a definition.
 pub(in crate::executor) fn definition_alias_present(
     store: &dyn StateStore,
