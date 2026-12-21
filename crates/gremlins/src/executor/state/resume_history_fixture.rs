@@ -1,0 +1,217 @@
+//! Pinned, writer-side assertions for resume history tests.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+use super::{contracts::StateStore, durable, filesystem::FileSystemStateStore};
+
+const ACCEPTANCE_HISTORY: &[u8] = b"historical bytes\n\0";
+
+#[derive(PartialEq, Eq)]
+pub(in crate::executor) struct AttemptPin {
+    directory: PathBuf,
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::executor) struct TreeSnapshot {
+    entries: BTreeMap<PathBuf, TreeEntry>,
+}
+
+#[derive(PartialEq, Eq)]
+enum TreeEntry {
+    Directory,
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::executor) struct RecordSnapshot {
+    bytes: Vec<u8>,
+}
+
+pub(in crate::executor) struct RejectionFixture {
+    directory: PathBuf,
+    original: Map<String, Value>,
+}
+
+impl std::fmt::Debug for AttemptPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AttemptPin")
+    }
+}
+
+impl std::fmt::Debug for TreeSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TreeSnapshot")
+    }
+}
+
+impl std::fmt::Debug for RecordSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordSnapshot")
+    }
+}
+
+impl AttemptPin {
+    pub(in crate::executor) fn select(id: &str) -> Self {
+        let directory = durable::latest_attempt_dir(id).expect("select latest attempt");
+        let record = strict_record(&directory);
+        assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
+        Self { directory }
+    }
+
+    pub(in crate::executor) fn definition_mirror(&self) -> Vec<u8> {
+        fs::read(self.directory.join("definition.json")).expect("read definition mirror")
+    }
+
+    pub(in crate::executor) fn tree_snapshot(&self) -> TreeSnapshot {
+        snapshot(&self.directory)
+    }
+
+    pub(in crate::executor) fn root_snapshot(&self) -> TreeSnapshot {
+        snapshot(self.directory.parent().expect("attempt has state root"))
+    }
+
+    pub(in crate::executor) fn record_snapshot(&self) -> RecordSnapshot {
+        let bytes = fs::read(self.directory.join("state.json")).expect("read state record");
+        let _: Map<String, Value> =
+            serde_json::from_slice(&bytes).expect("state record is a JSON object");
+        RecordSnapshot { bytes }
+    }
+
+    pub(in crate::executor) fn assert_history(&self, snapshots: &[&[u8]]) {
+        let record = strict_record(&self.directory);
+        let history = record
+            .get("definition_history")
+            .and_then(Value::as_array)
+            .expect("definition history is an array");
+        assert_eq!(history.len(), snapshots.len());
+        assert!(!history.is_empty(), "definition history is nonempty");
+        let store = FileSystemStateStore::from_path(self.directory.clone());
+        let mut ids = BTreeSet::new();
+        let mut predecessor = Value::Null;
+        for (entry, expected) in history.iter().zip(snapshots) {
+            let entry = entry.as_object().expect("history entry is an object");
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .expect("revision ID is a string");
+            assert!(ids.insert(id), "duplicate revision ID: {id}");
+            assert_eq!(entry.get("predecessor"), Some(&predecessor));
+            assert_eq!(
+                store
+                    .read_definition_revision(id)
+                    .expect("read immutable revision"),
+                *expected
+            );
+            predecessor = Value::String(id.to_owned());
+        }
+        assert_eq!(record.get("definition_revision"), Some(&predecessor));
+    }
+
+    pub(in crate::executor) fn seed_acceptance_history(&self) {
+        fs::write(
+            self.directory.join("artifacts/acceptance-history"),
+            ACCEPTANCE_HISTORY,
+        )
+        .expect("seed acceptance history");
+    }
+
+    pub(in crate::executor) fn assert_acceptance_history(&self) {
+        assert_eq!(
+            fs::read(self.directory.join("artifacts/acceptance-history"))
+                .expect("read acceptance history"),
+            ACCEPTANCE_HISTORY
+        );
+    }
+
+    pub(in crate::executor) fn stop_at_gate(&self, frame: Value) {
+        let mut record = strict_record(&self.directory);
+        record.insert("status".into(), json!("stopped"));
+        durable::write_state(&self.directory, &record).expect("write stopped state");
+        record.insert("stage".into(), json!("gate"));
+        record.insert("cursor".into(), frame);
+        durable::write_state(&self.directory, &record).expect("write gate cursor");
+    }
+
+    pub(in crate::executor) fn seed_misleading_hints_at_gate(&self) {
+        let mut record = strict_record(&self.directory);
+        assert_eq!(
+            record
+                .get("cursor")
+                .and_then(|cursor| cursor.pointer("/child/name")),
+            Some(&json!("gate"))
+        );
+        record.insert("stage".into(), json!("wrong-stage"));
+        record.insert("sub_stage".into(), json!("wrong-leaf"));
+        record.insert("model_stage_path".into(), json!("wrong/path"));
+        record.insert("active_sequence".into(), json!(["wrong-sequence"]));
+        durable::write_state(&self.directory, &record).expect("write misleading hints");
+    }
+
+    pub(in crate::executor) fn recorded_branch_child_id(&self) -> String {
+        strict_record(&self.directory)
+            .get("cursor")
+            .and_then(|cursor| cursor.pointer("/child/branches/branch/cursor_run_id"))
+            .and_then(Value::as_str)
+            .expect("recorded branch child ID is a string")
+            .to_owned()
+    }
+
+    pub(in crate::executor) fn rejection_fixture(&self) -> RejectionFixture {
+        RejectionFixture {
+            directory: self.directory.clone(),
+            original: strict_record(&self.directory),
+        }
+    }
+}
+
+impl RejectionFixture {
+    pub(in crate::executor) fn missing_cursor(&self) {
+        let mut record = self.original.clone();
+        record.remove("cursor");
+        durable::write_state(&self.directory, &record).expect("write missing cursor");
+    }
+
+    pub(in crate::executor) fn malformed_cursor(&self) {
+        let mut record = self.original.clone();
+        record.insert("cursor".into(), json!({"malformed": true}));
+        durable::write_state(&self.directory, &record).expect("write malformed cursor");
+    }
+
+    pub(in crate::executor) fn original_cursor(&self) {
+        durable::write_state(&self.directory, &self.original).expect("restore original record");
+    }
+}
+
+fn strict_record(directory: &Path) -> Map<String, Value> {
+    let bytes = fs::read(directory.join("state.json")).expect("read state record");
+    serde_json::from_slice(&bytes).expect("state record is a JSON object")
+}
+
+fn snapshot(root: &Path) -> TreeSnapshot {
+    let mut entries = BTreeMap::new();
+    collect(root, root, &mut entries);
+    TreeSnapshot { entries }
+}
+
+fn collect(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, TreeEntry>) {
+    for entry in fs::read_dir(directory).expect("read snapshot directory") {
+        let entry = entry.expect("read snapshot entry");
+        let path = entry.path();
+        let kind = entry.file_type().expect("read snapshot entry type");
+        let value = if kind.is_dir() {
+            collect(root, &path, entries);
+            TreeEntry::Directory
+        } else if kind.is_symlink() {
+            TreeEntry::Symlink(fs::read_link(&path).expect("read snapshot symlink"))
+        } else {
+            assert!(kind.is_file(), "unsupported snapshot entry: {path:?}");
+            TreeEntry::File(fs::read(&path).expect("read snapshot file"))
+        };
+        entries.insert(path.strip_prefix(root).unwrap().to_path_buf(), value);
+    }
+}

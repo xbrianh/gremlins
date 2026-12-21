@@ -1,17 +1,19 @@
 //! End-to-end command dispatch and immutable selection history across restarts.
 #![allow(clippy::await_holding_lock)]
 
-use super::resume_context::{drained, launch, read_json, source, stopped};
+use super::resume_context::{drained, launch, source};
 use super::spawn_test_actor;
 use crate::config;
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::GremlinView;
 use crate::executor::state;
+use crate::executor::state::AttemptPin;
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
 
 fn model(log: &Path, label: &str) -> String {
     use std::io::Write;
@@ -62,12 +64,47 @@ fn settings(sandbox: &Sandbox, log: &Path, edited: bool) {
     config::init_global().unwrap();
 }
 
-fn rewind(dir: &Path) {
-    stopped(dir);
-    let mut data = read_json(dir.join("state.json"));
-    data["stage"] = json!("gate");
-    data["cursor"] = super::resume_context::initial_cursor(dir, "gate");
-    state::write_state(dir, data.as_object().unwrap()).unwrap();
+fn rewind(pin: &AttemptPin) {
+    let definition = crate::definition::StaticDefinition::from_expanded_bytes(
+        &pin.definition_mirror(),
+        None,
+        Some("openai/true"),
+    )
+    .unwrap();
+    let stage = definition
+        .stages()
+        .iter()
+        .find(|stage| stage.name() == "gate")
+        .unwrap()
+        .clone();
+    pin.stop_at_gate(state::progress::cursor_frame(
+        &definition.convert_stage(stage),
+    ));
+}
+
+fn log_text(id: &str) -> String {
+    let view = GremlinView::from(id).unwrap();
+    let mut text = String::new();
+    view.open_log().unwrap().read_to_string(&mut text).unwrap();
+    text
+}
+
+fn assert_done(id: &str) {
+    assert_eq!(
+        GremlinView::from(id).unwrap().status_view().status,
+        "done",
+        "{}",
+        log_text(id)
+    );
+}
+
+fn assert_not_done(id: &str) {
+    assert_ne!(
+        GremlinView::from(id).unwrap().status_view().status,
+        "done",
+        "{}",
+        log_text(id)
+    );
 }
 
 async fn run(id: &str, selection: Option<&str>, stage: Option<&str>) {
@@ -83,35 +120,7 @@ async fn run(id: &str, selection: Option<&str>, stage: Option<&str>) {
     let response = handle_resume(&request, &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, id).await;
-    let dir = Gremlin::from(id).unwrap().state.state_dir();
-    let data = read_json(dir.join("state.json"));
-    assert_eq!(
-        data["status"],
-        "done",
-        "{}",
-        fs::read_to_string(dir.join("log")).unwrap()
-    );
-}
-
-fn assert_history(dir: &Path, snapshots: &[&[u8]]) {
-    let data = read_json(dir.join("state.json"));
-    let history = data["definition_history"].as_array().unwrap();
-    assert_eq!(history.len(), snapshots.len());
-    let state = Gremlin::from(data["id"].as_str().unwrap()).unwrap().state;
-    for (index, (entry, expected)) in history.iter().zip(snapshots).enumerate() {
-        assert_eq!(
-            state
-                .read_definition_revision(entry["id"].as_str().unwrap())
-                .unwrap(),
-            *expected
-        );
-        if index == 0 {
-            assert!(entry["predecessor"].is_null());
-        } else {
-            assert_eq!(entry["predecessor"], history[index - 1]["id"]);
-        }
-    }
-    assert_eq!(data["definition_revision"], history.last().unwrap()["id"]);
+    assert_done(id);
 }
 
 #[tokio::test]
@@ -122,25 +131,6 @@ async fn ordinary_resume_dispatch_preserves_revision_chain() {
 #[tokio::test]
 async fn rewind_resume_dispatch_preserves_revision_chain_and_parent() {
     profile_history(true).await;
-}
-
-fn tree_bytes(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn collect(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                collect(root, &path, files);
-            } else {
-                files.insert(
-                    path.strip_prefix(root).unwrap().to_owned(),
-                    fs::read(path).unwrap(),
-                );
-            }
-        }
-    }
-    let mut files = BTreeMap::new();
-    collect(dir, dir, &mut files);
-    files
 }
 
 fn recorded_exec(sandbox: &Sandbox, name: &str, guarded: bool) -> Value {
@@ -158,10 +148,10 @@ fn recorded_exec(sandbox: &Sandbox, name: &str, guarded: bool) -> Value {
 }
 
 async fn artifact_snapshot(id: &str) -> BTreeMap<String, String> {
-    let worker = Gremlin::from(id).unwrap();
+    let view = GremlinView::from(id).unwrap();
     let mut result = BTreeMap::new();
-    for key in worker.state.keys().await {
-        result.insert(key.clone(), worker.state.content(&key, None).await.unwrap());
+    for key in view.artifact_keys().await {
+        result.insert(key.clone(), view.content(&key, None).await.unwrap());
     }
     result
 }
@@ -202,9 +192,9 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let parent_dir = Gremlin::from(&id).unwrap().state.state_dir();
-    assert_eq!(read_json(parent_dir.join("state.json"))["status"], "done");
-    let parent_before = tree_bytes(&parent_dir);
+    let parent = AttemptPin::select(&id);
+    assert_done(&id);
+    let parent_before = parent.tree_snapshot();
     let initial_log = fs::read_to_string(sandbox.join("executed")).unwrap();
     fs::remove_file(sandbox.join("ready")).unwrap();
     fs::write(sandbox.join("generation"), "regenerated").unwrap();
@@ -214,10 +204,10 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
     drop(shutdown);
-    let fork_dir = Gremlin::from(&id).unwrap().state.state_dir();
-    assert_ne!(fork_dir, parent_dir);
-    assert_ne!(read_json(fork_dir.join("state.json"))["status"], "done");
-    assert_eq!(tree_bytes(&parent_dir), parent_before);
+    let fork = AttemptPin::select(&id);
+    assert_ne!(fork, parent);
+    assert_not_done(&id);
+    assert_eq!(parent.tree_snapshot(), parent_before);
     assert_eq!(fs::read(&path).unwrap(), source_before);
     assert_eq!(
         fs::read_to_string(sandbox.join("executed")).unwrap(),
@@ -234,7 +224,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
 
     fs::write(sandbox.join("ready"), "ready").unwrap();
     run(&id, None, None).await;
-    assert_eq!(Gremlin::from(&id).unwrap().state.state_dir(), fork_dir);
+    assert_eq!(AttemptPin::select(&id), fork);
     assert_eq!(
         fs::read_to_string(sandbox.join("executed")).unwrap(),
         format!("{initial_log}first\ngate\nlast\nafter\noutside\n")
@@ -249,7 +239,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
             "regenerated"
         );
     }
-    assert_eq!(tree_bytes(&parent_dir), parent_before);
+    assert_eq!(parent.tree_snapshot(), parent_before);
     assert_eq!(fs::read(&path).unwrap(), source_before);
 }
 
@@ -273,30 +263,22 @@ async fn ordinary_nested_resume_targets_profile_model_from_cursor() {
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, Some("profile/B")).await;
     drop(shutdown);
-    let dir = Gremlin::from(&id).unwrap().state.state_dir();
+    let original = AttemptPin::select(&id);
     let (registry, shutdown) = spawn_test_actor().await;
     let response = handle_resume(&json!({"id": id, "model": "profile/B"}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
     drop(shutdown);
-    let mut data = read_json(dir.join("state.json"));
-    assert_eq!(data["cursor"]["child"]["name"], "gate");
-    assert_ne!(data["status"], "done");
-    data["stage"] = json!("wrong-stage");
-    data["sub_stage"] = json!("wrong-leaf");
-    data["model_stage_path"] = json!("wrong/path");
-    data["active_sequence"] = json!(["wrong-sequence"]);
-    state::write_state(&dir, data.as_object().unwrap()).unwrap();
-    let definition_before = fs::read(dir.join("definition.json")).unwrap();
+    assert_eq!(AttemptPin::select(&id), original);
+    assert_not_done(&id);
+    original.seed_misleading_hints_at_gate();
+    let definition_before = original.definition_mirror();
     settings(&sandbox, &log, true);
     fs::write(sandbox.join("ready"), "ready").unwrap();
     run(&id, None, None).await;
-    assert_eq!(Gremlin::from(&id).unwrap().state.state_dir(), dir);
+    assert_eq!(AttemptPin::select(&id), original);
     assert_eq!(fs::read_to_string(log).unwrap(), "B-exact\n");
-    assert_eq!(
-        fs::read(dir.join("definition.json")).unwrap(),
-        definition_before
-    );
+    assert_eq!(original.definition_mirror(), definition_before);
     assert_eq!(fs::read(&path).unwrap(), source_before);
 }
 
@@ -317,28 +299,26 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let dir = Gremlin::from(&id).unwrap().state.state_dir();
-    let original = read_json(dir.join("state.json"));
-    assert_eq!(original["status"], "done");
+    let original = AttemptPin::select(&id);
+    let cases = original.rejection_fixture();
+    assert_done(&id);
     assert_eq!(
         fs::read_to_string(sandbox.join("executed")).unwrap(),
         "target\n"
     );
 
-    for (cursor, target) in [
-        (None, "outer.inner.target"),
-        (Some(json!({"malformed": true})), "outer.inner.target"),
-        (Some(original["cursor"].clone()), "outer/inner/target"),
+    for (case, target) in [
+        (0, "outer.inner.target"),
+        (1, "outer.inner.target"),
+        (2, "outer/inner/target"),
     ] {
-        let mut data = original.clone();
-        match cursor {
-            Some(cursor) => data["cursor"] = cursor,
-            None => {
-                data.as_object_mut().unwrap().remove("cursor");
-            }
+        match case {
+            0 => cases.missing_cursor(),
+            1 => cases.malformed_cursor(),
+            2 => cases.original_cursor(),
+            _ => unreachable!(),
         }
-        state::write_state(&dir, data.as_object().unwrap()).unwrap();
-        let before = tree_bytes(dir.parent().unwrap());
+        let before = original.root_snapshot();
         let executed = fs::read(sandbox.join("executed")).unwrap();
         let (registry, shutdown) = spawn_test_actor().await;
         let response = handle_resume(&json!({"id": id, "stage": target}), &registry).await;
@@ -347,8 +327,8 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
             !registry.contains_run(&id).await,
             "rejected rewind launched a worker"
         );
-        assert_eq!(Gremlin::from(&id).unwrap().state.state_dir(), dir);
-        assert_eq!(tree_bytes(dir.parent().unwrap()), before);
+        assert_eq!(AttemptPin::select(&id), original);
+        assert_eq!(original.root_snapshot(), before);
         assert_eq!(fs::read(sandbox.join("executed")).unwrap(), executed);
         drop(shutdown);
     }
@@ -380,14 +360,14 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let parent_dir = Gremlin::from(&id).unwrap().state.state_dir();
-    assert_eq!(read_json(parent_dir.join("state.json"))["status"], "done");
+    let parent = AttemptPin::select(&id);
+    assert_done(&id);
     let original = artifact_snapshot(&id).await;
     let source_child = parallel.then(|| format!("{id}.fanout.1.branch"));
-    let child_before = source_child
-        .as_ref()
-        .map(|child| tree_bytes(&Gremlin::from(child).unwrap().state.state_dir()));
-    let parent_before = tree_bytes(&parent_dir);
+    let source_pin = source_child.as_deref().map(AttemptPin::select);
+    let child_before = source_pin.as_ref().map(AttemptPin::tree_snapshot);
+    let parent_before = parent.tree_snapshot();
+    let source_before = fs::read(&path).unwrap();
     let first_log = fs::read_to_string(sandbox.join("executed")).unwrap();
     fs::remove_file(sandbox.join("ready")).unwrap();
     fs::write(sandbox.join("generation"), "regenerated").unwrap();
@@ -401,21 +381,17 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
     drop(shutdown);
-    let fork_dir = Gremlin::from(&id).unwrap().state.state_dir();
-    assert_ne!(fork_dir, parent_dir);
-    assert_eq!(tree_bytes(&parent_dir), parent_before);
-    let fork_state = read_json(fork_dir.join("state.json"));
-    assert_ne!(
-        fork_state["status"], "done",
-        "guard must stop target publication"
-    );
+    let fork = AttemptPin::select(&id);
+    assert_ne!(fork, parent);
+    assert_eq!(parent.tree_snapshot(), parent_before);
+    assert_not_done(&id);
+    assert_eq!(fs::read(&path).unwrap(), source_before);
     if let Some(child) = &source_child {
-        assert_eq!(
-            &tree_bytes(&Gremlin::from(child).unwrap().state.state_dir()),
-            child_before.as_ref().unwrap()
-        );
+        let pin = source_pin.as_ref().unwrap();
+        assert_eq!(&AttemptPin::select(child), pin);
+        assert_eq!(&pin.tree_snapshot(), child_before.as_ref().unwrap());
     }
-    let fork_log = fs::read_to_string(fork_dir.join("log")).unwrap();
+    let fork_log = log_text(&id);
     assert!(
         !fork_log.contains("duplicate producer"),
         "nested rewind replayed retained work instead of reaching {target}"
@@ -423,11 +399,9 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     let retained = artifact_snapshot(&id).await;
     assert!(retained.keys().any(|key| key.ends_with("/before.txt")));
     if parallel {
-        let child_id = fork_state["cursor"]["child"]["branches"]["branch"]["cursor_run_id"]
-            .as_str()
-            .expect("rewind must launch a new seeded child");
-        assert_ne!(Some(child_id), source_child.as_deref());
-        let child_outputs = artifact_snapshot(child_id).await;
+        let child_id = fork.recorded_branch_child_id();
+        assert_ne!(Some(child_id.as_str()), source_child.as_deref());
+        let child_outputs = artifact_snapshot(&child_id).await;
         assert_eq!(
             child_outputs["artifact://1~inner~2/earlier.txt"],
             "original"
@@ -462,6 +436,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     }
     fs::write(sandbox.join("ready"), "ready").unwrap();
     run(&id, None, None).await;
+    assert_eq!(AttemptPin::select(&id), fork);
     let final_log = fs::read_to_string(sandbox.join("executed")).unwrap();
     let suffix = final_log.strip_prefix(&first_log).unwrap();
     let rerun: Vec<_> = suffix.lines().filter(|name| *name != "sibling").collect();
@@ -476,12 +451,12 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     assert!(regenerated
         .iter()
         .any(|(key, value)| key.ends_with("/later.txt") && value == "regenerated"));
-    assert_eq!(tree_bytes(&parent_dir), parent_before);
+    assert_eq!(parent.tree_snapshot(), parent_before);
+    assert_eq!(fs::read(&path).unwrap(), source_before);
     if let Some(child) = source_child {
-        assert_eq!(
-            tree_bytes(&Gremlin::from(&child).unwrap().state.state_dir()),
-            child_before.unwrap()
-        );
+        let pin = source_pin.unwrap();
+        assert_eq!(AttemptPin::select(&child), pin);
+        assert_eq!(pin.tree_snapshot(), child_before.unwrap());
     }
 }
 
@@ -505,49 +480,51 @@ async fn profile_history(fork_c: bool) {
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, Some("profile/A")).await;
     drop(shutdown);
-    let dir = Gremlin::from(&id).unwrap().state.state_dir();
-    let a = fs::read(dir.join("definition.json")).unwrap();
+    let original = AttemptPin::select(&id);
+    let a = original.definition_mirror();
     fs::write(&gate, "ready").unwrap();
     run(&id, Some("profile/B"), None).await;
-    let b = fs::read(dir.join("definition.json")).unwrap();
-    assert_history(&dir, &[&a, &b]);
-    let history = dir.join("artifacts/acceptance-history");
-    fs::write(&history, b"historical bytes\n\0").unwrap();
+    assert_eq!(AttemptPin::select(&id), original);
+    let b = original.definition_mirror();
+    original.assert_history(&[&a, &b]);
+    original.seed_acceptance_history();
     let expected = "B-exact\nB-long\nB-short\nB\n";
     assert_eq!(fs::read_to_string(&log).unwrap(), expected);
 
     settings(&sandbox, &log, true);
-    rewind(&dir);
+    rewind(&original);
     run(&id, None, None).await;
-    assert_eq!(fs::read(dir.join("definition.json")).unwrap(), b);
+    assert_eq!(AttemptPin::select(&id), original);
+    assert_eq!(original.definition_mirror(), b);
     fs::write(sandbox.join("config/settings.yaml"), "{}\n").unwrap();
     config::init_global().unwrap();
-    rewind(&dir);
+    rewind(&original);
     run(&id, None, None).await;
-    assert_eq!(fs::read(dir.join("definition.json")).unwrap(), b);
+    assert_eq!(AttemptPin::select(&id), original);
+    assert_eq!(original.definition_mirror(), b);
     assert_eq!(fs::read_to_string(&log).unwrap(), expected.repeat(3));
 
     settings(&sandbox, &log, false);
-    rewind(&dir);
-    let parent_state = fs::read(dir.join("state.json")).unwrap();
+    rewind(&original);
+    let parent_state = original.record_snapshot();
     run(&id, Some("profile/C"), fork_c.then_some("gate")).await;
-    let fork = Gremlin::from(&id).unwrap().state.state_dir();
+    let fork = AttemptPin::select(&id);
     if fork_c {
-        assert_ne!(fork, dir);
-        assert_eq!(fs::read(dir.join("state.json")).unwrap(), parent_state);
-        assert_eq!(fs::read(dir.join("definition.json")).unwrap(), b);
-        assert_history(&dir, &[&a, &b]);
+        assert_ne!(fork, original);
+        assert_eq!(original.record_snapshot(), parent_state);
+        assert_eq!(original.definition_mirror(), b);
+        original.assert_history(&[&a, &b]);
     } else {
-        assert_eq!(fork, dir);
+        assert_eq!(fork, original);
     }
-    assert_eq!(fs::read(&history).unwrap(), b"historical bytes\n\0");
-    let c = fs::read(fork.join("definition.json")).unwrap();
+    original.assert_acceptance_history();
+    let c = fork.definition_mirror();
     let selected: Value = serde_json::from_slice(&c).unwrap();
     assert_eq!(
         selected["resolved_model_selection"]["requested"],
         "profile/C"
     );
-    assert_history(&fork, &[&a, &b, &c]);
+    fork.assert_history(&[&a, &b, &c]);
     assert_eq!(
         fs::read_to_string(&log).unwrap(),
         format!("{}{}", expected.repeat(3), "C\n".repeat(4))
@@ -557,25 +534,29 @@ async fn profile_history(fork_c: bool) {
     config::init_global().unwrap();
     rewind(&fork);
     run(&id, None, None).await;
-    assert_eq!(fs::read(fork.join("definition.json")).unwrap(), c);
-    assert_history(&fork, &[&a, &b, &c]);
+    assert_eq!(AttemptPin::select(&id), fork);
+    assert_eq!(fork.definition_mirror(), c);
+    fork.assert_history(&[&a, &b, &c]);
     assert_eq!(
         fs::read_to_string(&log).unwrap(),
         format!("{}{}", expected.repeat(3), "C\n".repeat(8))
     );
-    assert_eq!(fs::read(&history).unwrap(), b"historical bytes\n\0");
+    original.assert_acceptance_history();
     if fork_c {
-        assert_eq!(fs::read(dir.join("state.json")).unwrap(), parent_state);
-        assert_eq!(fs::read(dir.join("definition.json")).unwrap(), b);
+        assert_eq!(original.record_snapshot(), parent_state);
+        assert_eq!(original.definition_mirror(), b);
+        original.assert_history(&[&a, &b]);
     }
 
     rewind(&fork);
     let concrete = model(&log, "concrete");
     run(&id, Some(&concrete), None).await;
-    let snapshot = fs::read(fork.join("definition.json")).unwrap();
+    assert_eq!(AttemptPin::select(&id), fork);
+    let snapshot = fork.definition_mirror();
     rewind(&fork);
     run(&id, None, None).await;
-    assert_eq!(fs::read(fork.join("definition.json")).unwrap(), snapshot);
+    assert_eq!(AttemptPin::select(&id), fork);
+    assert_eq!(fork.definition_mirror(), snapshot);
     assert!(fs::read_to_string(&log)
         .unwrap()
         .ends_with(&"concrete\n".repeat(8)));

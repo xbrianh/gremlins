@@ -57,6 +57,10 @@ pub(crate) mod projection;
 #[cfg(test)]
 mod publication_tests;
 mod resume;
+#[cfg(test)]
+mod resume_history_fixture;
+#[cfg(test)]
+pub(in crate::executor) use resume_history_fixture::AttemptPin;
 mod revision;
 pub(crate) mod usage_journal;
 pub(super) mod usage_projection;
