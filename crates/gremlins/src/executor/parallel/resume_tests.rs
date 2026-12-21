@@ -4,6 +4,7 @@ use crate::builders::artifacts::output;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::builders::exec::ExecBuilder;
 use crate::definition::StageSpec;
+use crate::executor::gremlin::GremlinView;
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::Value;
 use std::path::Path;
@@ -130,12 +131,7 @@ async fn regression(nested: bool) {
         .unwrap();
     let launched = registry.launch_claimed_child(claim, parent).await.unwrap();
     until(|| {
-        assert_eq!(
-            launched.state_rx.borrow().status,
-            "running",
-            "parent stopped: {:?}",
-            Gremlin::from(&id).unwrap().state.store_ref().state_tree()
-        );
+        assert_eq!(launched.state_rx.borrow().status, "running");
         count(root, "leaf") == 2 && {
             let frame = cursor(&id);
             frame["child"]["child"]["branches"]["done"]["done"] == true
@@ -174,7 +170,7 @@ async fn regression(nested: bool) {
     if !nested {
         assert_eq!(branches["queued"]["done"], false);
         assert!(branches["queued"].get("cursor_run_id").is_none());
-        assert!(Gremlin::from(&format!("{id}.fanout.2.queued")).is_err());
+        assert!(GremlinView::from(&format!("{id}.fanout.2.queued")).is_err());
     }
     for (name, expected) in [
         ("before", 1),
@@ -199,17 +195,16 @@ async fn regression(nested: bool) {
         if nested && name == "leaf" {
             child_id.push_str(".inner.1.leaf");
         }
-        let child = Gremlin::from(&child_id).unwrap();
+        let child = GremlinView::from(&child_id).unwrap().status_view();
         format!(
             "artifact://{}/1~rounds~{ordinal}/{name}.txt",
-            child.cwd().display()
+            child.workdir.display()
         )
     };
+    let parent_view = GremlinView::from(&id).unwrap();
     for (name, expected) in [("done", "stable-done"), ("leaf", "stable-leaf")] {
         assert_eq!(
-            resumed
-                .state
-                .store_ref()
+            parent_view
                 .content(&artifact_key(1, name), None)
                 .await
                 .unwrap(),
@@ -246,7 +241,7 @@ async fn regression(nested: bool) {
         .claim_child_preparation(resumed.id.as_str())
         .await
         .unwrap();
-    let _finished = tokio::time::timeout(
+    let finished = tokio::time::timeout(
         Duration::from_secs(20),
         registry
             .launch_claimed_child(claim, resumed)
@@ -257,8 +252,7 @@ async fn regression(nested: bool) {
     .await
     .unwrap()
     .unwrap();
-    until(|| Gremlin::from(&id).unwrap().exit_code() == Some(0)).await;
-    let finished = Gremlin::from(&id).unwrap();
+    until(|| parent_view.exit_code() == Some(0)).await;
     assert_eq!(revision(&completed_id), completed_revision);
     let descendant = if nested {
         format!("{slow_id}.inner.1.leaf")
@@ -266,15 +260,14 @@ async fn regression(nested: bool) {
         format!("{id}.fanout.2.queued")
     };
     for run_id in [&slow_id, &descendant] {
-        let child = Gremlin::from(run_id).unwrap();
-        let snapshot: Value =
-            serde_json::from_slice(&child.state.read_definition().unwrap()).unwrap();
+        let child = GremlinView::from(run_id).unwrap();
+        let snapshot: Value = serde_json::from_slice(&child.definition_bytes().unwrap()).unwrap();
         assert_eq!(
             snapshot["resolved_model_selection"],
             serde_json::json!(selection)
         );
     }
-    assert_eq!(finished.exit_code(), Some(0));
+    assert_eq!(parent_view.exit_code(), Some(0));
     for (name, expected) in [
         ("before", 1),
         ("round_start", 2),
@@ -306,17 +299,12 @@ async fn regression(nested: bool) {
         ("artifact://1~rounds~1/approved.txt", "approved"),
         ("artifact://1~rounds~2/approved.txt", "approved"),
     ] {
-        assert_eq!(
-            finished.state.store_ref().content(key, None).await.unwrap(),
-            expected
-        );
+        assert_eq!(parent_view.content(key, None).await.unwrap(), expected);
     }
     for ordinal in [1, 2] {
         for (name, expected) in [("done", "stable-done"), ("leaf", "stable-leaf")] {
             assert_eq!(
-                finished
-                    .state
-                    .store_ref()
+                parent_view
                     .content(&artifact_key(ordinal, name), None)
                     .await
                     .unwrap(),
@@ -364,8 +352,18 @@ async fn admitted_child_retries_bootstrap_in_original_workspace() {
         .await
         .is_err());
     let branch = parent.state.read_field("cursor").unwrap()["branches"]["leaf"].clone();
-    let child = Gremlin::from(branch["cursor_run_id"].as_str().unwrap()).unwrap();
-    assert!(child.state.read_field("cursor").is_none());
+    let child_id = branch["cursor_run_id"].as_str().unwrap();
+    assert!(Gremlin::from(child_id)
+        .unwrap()
+        .state
+        .read_field("cursor")
+        .is_none());
+    let attempt_dir = GremlinView::from(child_id)
+        .unwrap()
+        .status_view()
+        .state_dir
+        .display()
+        .to_string();
     assert_eq!(count(root, "leaf"), 0);
     std::fs::write(root.join("release"), "go").unwrap();
     run_parallel(&stage, &mut parent, "", &[], None, None)
@@ -374,8 +372,13 @@ async fn admitted_child_retries_bootstrap_in_original_workspace() {
     assert_eq!(count(root, "bootstrap"), 2);
     assert_eq!(count(root, "leaf"), 1);
     assert_eq!(
-        Gremlin::from(child.id.as_str()).unwrap().state.state_dir(),
-        child.state.state_dir()
+        GremlinView::from(child_id)
+            .unwrap()
+            .status_view()
+            .state_dir
+            .display()
+            .to_string(),
+        attempt_dir
     );
 }
 
@@ -476,6 +479,6 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     run_parallel(&stage, &mut resumed, "", &[], None, None)
         .await
         .unwrap();
-    assert_eq!(Gremlin::from(child_id).unwrap().exit_code(), Some(0));
+    assert_eq!(GremlinView::from(child_id).unwrap().exit_code(), Some(0));
     config::clear_global();
 }
