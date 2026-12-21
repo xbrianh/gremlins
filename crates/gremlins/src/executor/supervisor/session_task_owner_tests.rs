@@ -503,12 +503,21 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    live.state.patch(
-        &[],
-        serde_json::json!({"model": "openai/live"})
-            .as_object()
-            .unwrap(),
-    );
+    {
+        let store = live.state.store_ref();
+        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = checkpoint
+            .decode_object()
+            .expect("decode fixture checkpoint");
+        candidate.insert("model".into(), serde_json::json!("openai/live"));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(checkpoint.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
+    }
     let live = registry
         .register_chat_gremlin(id.clone(), live, CancelToken::new())
         .await;
@@ -522,20 +531,41 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    parked.state.patch(
-        &[],
-        serde_json::json!({"model": "openai/parked"})
-            .as_object()
-            .unwrap(),
-    );
+    {
+        let store = parked.state.store_ref();
+        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = checkpoint
+            .decode_object()
+            .expect("decode fixture checkpoint");
+        candidate.insert("model".into(), serde_json::json!("openai/parked"));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(checkpoint.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
+    }
     state.chat_gremlins.insert(id.clone(), parked);
     assert_eq!(
         state.session_chat_model(&registry).await.as_deref(),
         Some("openai/parked")
     );
-    state.chat_gremlins[&id]
-        .state
-        .patch(&[], serde_json::json!({"model": ""}).as_object().unwrap());
+    {
+        let store = state.chat_gremlins[&id].state.store_ref();
+        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = checkpoint
+            .decode_object()
+            .expect("decode fixture checkpoint");
+        candidate.insert("model".into(), serde_json::json!(""));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(checkpoint.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
+    }
     assert_eq!(
         state.session_chat_model(&registry).await.as_deref(),
         Some("openai/live")
@@ -553,8 +583,21 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         state.session_chat_model(&registry).await.as_deref(),
         Some("openai/live")
     );
-    live.state
-        .patch(&[], serde_json::json!({"model": ""}).as_object().unwrap());
+    {
+        let store = live.state.store_ref();
+        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = checkpoint
+            .decode_object()
+            .expect("decode fixture checkpoint");
+        candidate.insert("model".into(), serde_json::json!(""));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(checkpoint.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
+    }
     assert_eq!(state.session_chat_model(&registry).await, None);
     registry.stop_run(&id).await;
     assert_eq!(state.session_chat_model(&registry).await, None);

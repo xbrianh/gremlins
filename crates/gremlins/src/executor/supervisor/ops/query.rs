@@ -72,15 +72,22 @@ mod query_tests {
         let sandbox = Sandbox::new();
         let (gremlin, _, _) = launch_fixture(&sandbox);
         let id = gremlin.id.to_string();
-        gremlin
-            .state
-            .try_patch(
-                &[],
-                json!({"status": "succeeded", "exit_code": 0})
-                    .as_object()
-                    .unwrap(),
-            )
-            .unwrap();
+        {
+            let store = gremlin.state.store_ref();
+            let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = checkpoint
+                .decode_object()
+                .expect("decode fixture checkpoint");
+            candidate.insert("status".into(), json!("succeeded"));
+            candidate.insert("exit_code".into(), json!(0));
+            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(checkpoint.version(), &bytes)
+                    .expect("replace fixture checkpoint"),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            );
+        }
         let state_location = gremlin.state.state_uri_display();
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
@@ -121,15 +128,22 @@ mod query_tests {
             .unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        gremlin
-            .state
-            .try_patch(
-                &[],
-                json!({"status": "running", "pid": pid})
-                    .as_object()
-                    .unwrap(),
-            )
-            .unwrap();
+        {
+            let store = gremlin.state.store_ref();
+            let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = checkpoint
+                .decode_object()
+                .expect("decode fixture checkpoint");
+            candidate.insert("status".into(), json!("running"));
+            candidate.insert("pid".into(), json!(pid));
+            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(checkpoint.version(), &bytes)
+                    .expect("replace fixture checkpoint"),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            );
+        }
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let request = json!({"id": id});

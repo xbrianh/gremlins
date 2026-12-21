@@ -856,12 +856,19 @@ mod tests {
         assert!(workdir.exists(), "failed child workspace must survive");
         let sentinel = workdir.join("resume-sentinel");
         std::fs::write(&sentinel, "preserved").unwrap();
-        gremlin.state.patch(
-            &[],
-            &[("attempt".into(), serde_json::json!("entirely-new-attempt"))]
-                .into_iter()
-                .collect(),
-        );
+        {
+            let store = gremlin.state.store_ref();
+            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+            candidate.insert("attempt".into(), serde_json::json!("entirely-new-attempt"));
+            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .expect("replace fixture checkpoint"),
+                crate::executor::state::contracts::CheckpointWrite::Applied,
+            );
+        }
         let resumed = run_group(&stage, &mut gremlin).await.unwrap_err();
         assert!(matches!(resumed, RunError::StageFailed { .. }), "{resumed}");
         assert_eq!(

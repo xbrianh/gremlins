@@ -8,8 +8,8 @@ use super::contracts::{
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, existing_attempt_dir,
-    latest_attempt_dir, locked_update, read_json_map, read_state_json, strip_attempt_suffix,
-    write_state, RemoveOnDrop,
+    latest_attempt_dir, read_json_map, read_state_json, strip_attempt_suffix, write_state,
+    RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -569,23 +569,6 @@ impl StateStore for FileSystemStateStore {
             Some(Value::Bool(true)) => "True".into(),
             _ => String::new(),
         }
-    }
-
-    fn patch(&self, delete: &[String], fields: &Map<String, Value>) {
-        let sf = self.state_file();
-        if !sf.exists() {
-            return;
-        }
-        let _ = self.try_patch(delete, fields);
-    }
-
-    fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError> {
-        locked_update(&self.state_file(), |data| {
-            for key in delete {
-                data.remove(key);
-            }
-            data.extend(fields.clone());
-        })
     }
 
     fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {

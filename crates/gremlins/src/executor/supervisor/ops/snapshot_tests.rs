@@ -14,18 +14,24 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     let sandbox = Sandbox::with_config(None);
     let (gremlin, source, original) = launch_fixture(&sandbox);
     let id = gremlin.id.to_string();
-    gremlin
-        .state
-        .try_patch(
-            &[],
-            json!({
-                "status": "done", "attempt": 1,
-                "stage": "old", "metadata": {"keep": true}
-            })
-            .as_object()
-            .unwrap(),
-        )
-        .unwrap();
+    {
+        let store = gremlin.state.store_ref();
+        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = checkpoint
+            .decode_object()
+            .expect("decode fixture checkpoint");
+        candidate.insert("status".into(), json!("done"));
+        candidate.insert("attempt".into(), json!(1));
+        candidate.insert("stage".into(), json!("old"));
+        candidate.insert("metadata".into(), json!({"keep": true}));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(checkpoint.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
+    }
     let dir = gremlin.state.state_dir();
     let bytes = GremlinView::from(&id).unwrap().definition_bytes().unwrap();
     let committed: Value = serde_json::from_slice(&bytes).unwrap();
@@ -117,7 +123,21 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
         .unwrap();
     store.initialize_definition(b"original").unwrap();
     let expected = store.state_tree();
-    store.patch(&[], json!({"status": "running"}).as_object().unwrap());
+    {
+        let store = &store;
+        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = checkpoint
+            .decode_object()
+            .expect("decode fixture checkpoint");
+        candidate.insert("status".into(), json!("running"));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(checkpoint.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
+    }
     let changed = store.state_tree();
     assert!(store
         .publish_snapshot_conditional(&expected, b"replacement")

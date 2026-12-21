@@ -75,9 +75,6 @@ selectors! {
     is_content => ExecOutput { .. } | LogLine { .. },
     is_active => StageBoundary { active: true, .. },
 }
-fn patch(g: &mut Gremlin, key: &str, value: &str) {
-    g.state.patch(&[], json!({key: value}).as_object().unwrap());
-}
 fn stage_run(event: &Event) -> &str {
     event.corr_id().stage_run_id().unwrap()
 }
@@ -110,7 +107,16 @@ impl Fixture {
             let (sessions, handle) = Sessions::new();
             handle.set_input_registry(g.execution_inputs.clone());
             g.interactive_sessions = Some(sessions);
-            patch(&mut g, "kind", "chat");
+            let store = g.state.store_ref();
+            let snapshot = store.read_checkpoint().unwrap();
+            let mut state = snapshot.decode_object().unwrap();
+            state.insert("kind".into(), json!("chat"));
+            assert!(matches!(
+                store
+                    .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                    .unwrap(),
+                state::contracts::CheckpointWrite::Applied
+            ));
             Some(handle)
         } else {
             None
@@ -590,7 +596,16 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     });
     let mut fx = Fixture::new(sequence(OUTER, stages), false).await;
     fx.pipeline_sessions();
-    patch(fx.gremlin.as_mut().unwrap(), "status", "running");
+    let store = fx.gremlin.as_ref().unwrap().state.store_ref();
+    let snapshot = store.read_checkpoint().unwrap();
+    let mut state = snapshot.decode_object().unwrap();
+    state.insert("status".into(), json!("running"));
+    assert!(matches!(
+        store
+            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+            .unwrap(),
+        state::contracts::CheckpointWrite::Applied
+    ));
     let observer = crate::executor::gremlin::GremlinView::from(&fx.trace.run).unwrap();
     assert!(observer.active_invocations().is_empty());
     fx.spawn();

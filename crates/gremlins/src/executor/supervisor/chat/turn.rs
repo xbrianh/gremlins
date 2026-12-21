@@ -31,8 +31,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-#[cfg(test)]
-use serde_json::Map;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
@@ -867,18 +865,27 @@ mod tests {
         )
         .unwrap();
         let store = gremlin.state.store_handle();
-        store
-            .try_patch(
-                &[],
-                &Map::from_iter([(
-                    ACTIVE_INVOCATIONS.into(),
-                    serde_json::json!({"stale-execution": {
-                        "stage": "chat-0001",
-                        "stage_type": "agent",
-                    }}),
-                )]),
-            )
-            .unwrap();
+        {
+            let store = gremlin.state.store_ref();
+            let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = checkpoint
+                .decode_object()
+                .expect("decode fixture checkpoint");
+            candidate.insert(
+                ACTIVE_INVOCATIONS.into(),
+                serde_json::json!({"stale-execution": {
+                    "stage": "chat-0001",
+                    "stage_type": "agent",
+                }}),
+            );
+            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(checkpoint.version(), &bytes)
+                    .expect("replace fixture checkpoint"),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            );
+        }
         assert_eq!(
             store.read_field(ACTIVE_INVOCATIONS),
             Some(serde_json::json!({

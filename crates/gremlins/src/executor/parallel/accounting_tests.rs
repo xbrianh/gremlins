@@ -279,13 +279,22 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
         .state
         .initialize_definition(&serde_json::to_vec(&snapshot).unwrap())
         .unwrap();
-    gremlin.state.patch(
-        &[],
-        &serde_json::Map::from_iter([(
+    {
+        let store = gremlin.state.store_ref();
+        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+        candidate.insert(
             "definition_path".into(),
             json!(path.join("definition.json")),
-        )]),
-    );
+        );
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(snapshot.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied,
+        );
+    }
     let interrupted = async {
         gate.reached.notified().await;
         crate::executor::accounting_test_support::wait_for_projection(

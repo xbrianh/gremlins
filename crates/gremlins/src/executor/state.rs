@@ -266,8 +266,6 @@ impl StateData {
 
     // --- delegating writes ---
 
-    delegate!(pub store, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
-    delegate!(pub store, fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>);
     pub fn record_stage_error(&self, class: &str, detail: &str) {
         record_stage_error(self.store.as_ref(), class, detail);
     }
@@ -499,9 +497,17 @@ mod tests {
     fn seeded_attempt(sandbox: &crate::test_support::Sandbox) -> (PathBuf, StateData) {
         let path = seed(sandbox, "gr-test");
         let data = StateData::open("gr-test").unwrap();
-        let mut fields = Map::new();
-        fields.insert("attempt".into(), Value::String("a1".into()));
-        data.patch(&[], &fields);
+        let store = data.store_ref();
+        let snapshot = store.read_checkpoint().expect("read attempt checkpoint");
+        let mut candidate = snapshot.decode_object().expect("decode attempt checkpoint");
+        candidate.insert("attempt".into(), Value::String("a1".into()));
+        let bytes = serde_json::to_vec(&candidate).expect("encode attempt checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(snapshot.version(), &bytes)
+                .expect("seed attempt checkpoint"),
+            CheckpointWrite::Applied
+        );
         (path, data)
     }
 
@@ -564,12 +570,20 @@ mod tests {
             let sf = seed(sandbox, "gr-test");
             let d = StateData::open("gr-test").unwrap();
             assert_eq!(d.get_field("stage").unwrap(), "implement");
-            let mut fields = Map::new();
-            fields.insert(
+            let store = d.store_ref();
+            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+            candidate.insert(
                 "cursor".into(),
                 serde_json::json!({"name": "review", "type": "agent", "done": false}),
             );
-            d.patch(&[], &fields);
+            let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .expect("seed fixture checkpoint"),
+                CheckpointWrite::Applied
+            );
             assert_eq!(d.get_field("stage").unwrap(), "review");
             let _ = sf;
         });
@@ -605,21 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn patch_merges_and_deletes() {
-        with_sandbox(None, |sandbox| {
-            let (sf, d) = seeded_attempt(sandbox);
-            let mut fields = Map::new();
-            fields.insert("stage".into(), Value::String("review".into()));
-            d.patch(&["sub_stage".into()], &fields);
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw.get("attempt").unwrap(), "a1");
-            assert_eq!(raw.get("stage").unwrap(), "review");
-            assert_eq!(raw.get("id").unwrap(), "gr-test");
-            assert!(!raw.contains_key("sub_stage"));
-        });
-    }
-
-    #[test]
     fn record_stage_error_requires_attempt() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
@@ -633,9 +632,17 @@ mod tests {
                     .starts_with("bail_")
             }));
 
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let store = d.store_ref();
+            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+            candidate.insert("attempt".into(), Value::String("a1".into()));
+            let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .expect("seed fixture checkpoint"),
+                CheckpointWrite::Applied
+            );
             d.record_stage_error("other", "boom");
             let bail = state_dir.join("bail_a1.json");
             assert!(bail.exists());
@@ -1560,14 +1567,19 @@ mod tests {
                 store.initialize_definition(b"original definition").unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
-                store
-                    .try_patch(
-                        &[],
-                        serde_json::json!({"status": "done", "exit_code": 0})
-                            .as_object()
-                            .unwrap(),
-                    )
-                    .unwrap();
+                let snapshot = store.read_checkpoint().expect("read terminal checkpoint");
+                let mut candidate = snapshot
+                    .decode_object()
+                    .expect("decode terminal checkpoint");
+                candidate.insert("status".into(), Value::from("done"));
+                candidate.insert("exit_code".into(), Value::from(0));
+                let bytes = serde_json::to_vec(&candidate).expect("encode terminal checkpoint");
+                assert_eq!(
+                    store
+                        .replace_checkpoint(snapshot.version(), &bytes)
+                        .expect("seed terminal checkpoint"),
+                    CheckpointWrite::Applied
+                );
                 assert!(store.publish_blob_if_absent("finished", b"").unwrap());
                 let before = store.state_tree();
                 let mut names = store.list_blobs("").unwrap();
@@ -1620,17 +1632,22 @@ mod tests {
                     let store = FileSystemStateStore::create(id, &initial, false).unwrap();
 
                     if name == "preserved_keys" {
-                        store
-                            .try_patch(
-                                &[],
-                                &Map::from_iter([(
-                                    ACTIVE_INVOCATIONS.into(),
-                                    serde_json::json!({
-                                        "parent": {"stage": "build", "stage_type": "agent"}
-                                    }),
-                                )]),
-                            )
-                            .unwrap();
+                        let snapshot = store.read_checkpoint().expect("read fork checkpoint");
+                        let mut candidate =
+                            snapshot.decode_object().expect("decode fork checkpoint");
+                        candidate.insert(
+                            ACTIVE_INVOCATIONS.into(),
+                            serde_json::json!({
+                                "parent": {"stage": "build", "stage_type": "agent"}
+                            }),
+                        );
+                        let bytes = serde_json::to_vec(&candidate).expect("encode fork checkpoint");
+                        assert_eq!(
+                            store
+                                .replace_checkpoint(snapshot.version(), &bytes)
+                                .expect("seed fork checkpoint"),
+                            CheckpointWrite::Applied
+                        );
                         let ordinary = store.fork("gr-child").await.unwrap();
                         assert!(
                             ordinary.read_field(ACTIVE_INVOCATIONS).is_none(),
@@ -1942,8 +1959,17 @@ mod tests {
     }
 
     fn checkpoint_replace_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {
-        let seed = serde_json::json!({"nested": {"left": 1, "right": 2}, "sibling": true});
-        store.try_patch(&[], seed.as_object().unwrap()).unwrap();
+        let snapshot = store.read_checkpoint().expect("read initial checkpoint");
+        let mut candidate = snapshot.decode_object().expect("decode initial checkpoint");
+        candidate.insert("nested".into(), serde_json::json!({"left": 1, "right": 2}));
+        candidate.insert("sibling".into(), Value::Bool(true));
+        let bytes = serde_json::to_vec(&candidate).expect("encode initial checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(snapshot.version(), &bytes)
+                .expect("seed replacement scenario"),
+            CheckpointWrite::Applied
+        );
         let first = store.read_checkpoint().unwrap();
         let stale = store.read_checkpoint().unwrap();
         assert_eq!(first.bytes(), stale.bytes());
@@ -1980,35 +2006,17 @@ mod tests {
         );
         assert_eq!(saved["sibling"], Value::Bool(true));
 
-        let before_patch = store.read_checkpoint().unwrap();
-        sibling
-            .try_patch(
-                &[],
-                &Map::from_iter([("interleaved".into(), Value::from(5))]),
-            )
-            .unwrap();
-        assert_eq!(
-            store
-                .replace_checkpoint(before_patch.version(), before_patch.bytes())
-                .unwrap(),
-            CheckpointWrite::Conflict
-        );
-        assert_eq!(
-            store.read_checkpoint().unwrap().decode_object().unwrap()["interleaved"],
-            5
-        );
-
         // Byte identity intentionally permits ABA when exactly the same bytes return.
         let current = store.read_checkpoint().unwrap();
         assert_eq!(
             store
-                .replace_checkpoint(current.version(), before_patch.bytes())
+                .replace_checkpoint(current.version(), stale.bytes())
                 .unwrap(),
             CheckpointWrite::Applied
         );
         assert_eq!(
             store
-                .replace_checkpoint(before_patch.version(), before_patch.bytes())
+                .replace_checkpoint(stale.version(), stale.bytes())
                 .unwrap(),
             CheckpointWrite::Applied
         );
@@ -2282,12 +2290,16 @@ mod tests {
     async fn memory_store_bail_and_virtual_open() {
         let store = memory_store::MemoryStore::default();
         store.publish_blob_if_absent("state.json", b"{}").unwrap();
-        store
-            .try_patch(
-                &[],
-                &Map::from_iter([("attempt".into(), Value::from("current"))]),
-            )
-            .unwrap();
+        let snapshot = store.read_checkpoint().expect("read bail checkpoint");
+        let mut candidate = snapshot.decode_object().expect("decode bail checkpoint");
+        candidate.insert("attempt".into(), Value::from("current"));
+        let bytes = serde_json::to_vec(&candidate).expect("encode bail checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(snapshot.version(), &bytes)
+                .expect("seed bail checkpoint"),
+            CheckpointWrite::Applied
+        );
         record_stage_error(&store, "other", "structured bail");
         assert_eq!(stage_error(&store).unwrap()["detail"], "structured bail");
         assert_eq!(

@@ -341,17 +341,6 @@ impl StateStore for MemoryStore {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default()
     }
-    fn patch(&self, delete: &[String], fields: &Map<String, Value>) {
-        let _ = self.try_patch(delete, fields);
-    }
-    fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError> {
-        let mut data = self.0.lock().unwrap();
-        for key in delete {
-            data.state.remove(key);
-        }
-        data.state.extend(fields.clone());
-        Ok(())
-    }
     fn clear_finished(&self) -> Result<(), String> {
         self.0.lock().unwrap().blobs.remove("finished");
         Ok(())

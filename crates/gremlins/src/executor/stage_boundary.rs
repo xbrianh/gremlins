@@ -297,18 +297,19 @@ mod tests {
         let (_sandbox, worker) = GremlinBuilder::new([])
             .id(&format!("guards-{}", super::super::state::token_hex(16)))
             .build();
-        worker
-            .state
-            .store_ref()
-            .try_patch(
-                &[],
-                serde_json::json!({
-                    "cursor": {"name": "pipeline", "type": "sequence", "done": false}
-                })
-                .as_object()
+        let store = worker.state.store_ref();
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut state = snapshot.decode_object().unwrap();
+        state.insert(
+            "cursor".into(),
+            serde_json::json!({"name": "pipeline", "type": "sequence", "done": false}),
+        );
+        assert!(matches!(
+            store
+                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
                 .unwrap(),
-            )
-            .unwrap();
+            super::super::state::contracts::CheckpointWrite::Applied
+        ));
         let guards: Vec<_> = (0..8)
             .map(|_| StageInvocation::new(&worker, "pipeline/worker", "exec", None))
             .collect();

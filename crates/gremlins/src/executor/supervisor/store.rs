@@ -74,12 +74,21 @@ mod tests {
         let _sandbox = Sandbox::new();
         let (store, registry) = fixture();
         for revision in [Value::Null, json!(123), json!("missing")] {
-            store.patch(
-                &[],
-                json!({"definition_revision": revision})
-                    .as_object()
-                    .unwrap(),
-            );
+            {
+                let store = &store;
+                let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+                let mut candidate = checkpoint
+                    .decode_object()
+                    .expect("decode fixture checkpoint");
+                candidate.insert("definition_revision".into(), revision);
+                let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+                assert_eq!(
+                    store
+                        .replace_checkpoint(checkpoint.version(), &bytes)
+                        .expect("replace fixture checkpoint"),
+                    crate::executor::state::contracts::CheckpointWrite::Applied
+                );
+            }
             let error = match read_definition("gr-store-definition", &registry).await {
                 Ok(_) => panic!("invalid committed revision used the definition alias"),
                 Err(error) => error,

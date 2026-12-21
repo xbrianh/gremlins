@@ -761,7 +761,17 @@ mod tests {
             }
         }
 
-        let mut fixture = RunFixture::with_state(true, json!({}));
+        let mut fixture = RunFixture::new(chat_gremlin());
+        let store = fixture.gremlin.state.store_ref();
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut state = snapshot.decode_object().unwrap();
+        state.insert("kind".into(), json!("chat"));
+        assert!(matches!(
+            store
+                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                .unwrap(),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        ));
         let spec = "anthropic/retained-chat-persistence";
         fixture.backend(
             spec,
@@ -922,15 +932,6 @@ mod tests {
     }
 
     impl RunFixture {
-        fn with_state(chat: bool, mut fields: serde_json::Value) -> Self {
-            let fixture = Self::new(chat_gremlin());
-            if chat {
-                fields["kind"] = json!("chat");
-            }
-            fixture.state(fields);
-            fixture
-        }
-
         fn new((sandbox, gremlin): (Sandbox, Gremlin)) -> Self {
             let rx = Subscription::for_run(&gremlin);
             Self {
@@ -960,10 +961,6 @@ mod tests {
                 "agent",
             );
             (node, invocation)
-        }
-
-        fn state(&self, fields: serde_json::Value) {
-            self.gremlin.state.patch(&[], fields.as_object().unwrap());
         }
 
         fn reopen(&mut self) {
@@ -1086,7 +1083,7 @@ mod tests {
             (UsageMode::Reported, Outcome::Failure, 306),
         ] {
             // Sandbox owns the environment lock until after the restore guard drops.
-            let mut fixture = RunFixture::with_state(false, json!({}));
+            let mut fixture = RunFixture::new(chat_gremlin());
             let _restore = RestoreLogLevel(std::env::var_os("GREMLINS_LOG_LEVEL"));
             std::env::set_var("GREMLINS_LOG_LEVEL", "debug");
             fixture.backend(
@@ -1107,7 +1104,17 @@ mod tests {
 
     #[tokio::test]
     async fn agent_lifecycle_logs_use_model_context_without_text_prefixes() {
-        let mut fixture = RunFixture::with_state(true, json!({}));
+        let mut fixture = RunFixture::new(chat_gremlin());
+        let store = fixture.gremlin.state.store_ref();
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut state = snapshot.decode_object().unwrap();
+        state.insert("kind".into(), json!("chat"));
+        assert!(matches!(
+            store
+                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                .unwrap(),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        ));
         fixture.backend(
             "openai/lifecycle-log-context",
             usage_backend(UsageMode::Reported, Outcome::Success),
@@ -1446,8 +1453,18 @@ mod tests {
     #[tokio::test]
     async fn chat_real_loop_correction_and_next_turn_usage() {
         within(30, "real loop correction and next turn", async {
-            let mut fixture =
-                RunFixture::with_state(true, json!({"token_usage": {"prompt_tokens": 900}}));
+            let mut fixture = RunFixture::new(chat_gremlin());
+            let store = fixture.gremlin.state.store_ref();
+            let snapshot = store.read_checkpoint().unwrap();
+            let mut state = snapshot.decode_object().unwrap();
+            state.insert("kind".into(), json!("chat"));
+            state.insert("token_usage".into(), json!({"prompt_tokens": 900}));
+            assert!(matches!(
+                store
+                    .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                    .unwrap(),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            ));
             let backend = usage_backend(
                 UsageMode::Native(Some(fixture.gremlin.execution_inputs.clone())),
                 Outcome::Success,
@@ -1499,7 +1516,22 @@ mod tests {
             for (is_chat, missing_output) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
-                let mut fixture = RunFixture::with_state(is_chat, json!({}));
+                let mut fixture = RunFixture::new(chat_gremlin());
+                if is_chat {
+                    let store = fixture.gremlin.state.store_ref();
+                    let snapshot = store.read_checkpoint().unwrap();
+                    let mut state = snapshot.decode_object().unwrap();
+                    state.insert("kind".into(), json!("chat"));
+                    assert!(matches!(
+                        store
+                            .replace_checkpoint(
+                                snapshot.version(),
+                                &serde_json::to_vec(&state).unwrap(),
+                            )
+                            .unwrap(),
+                        crate::executor::state::contracts::CheckpointWrite::Applied
+                    ));
+                }
                 let backend = usage_backend(UsageMode::Native(None), Outcome::Success);
                 fixture.backend("anthropic/native-done-barrier", backend);
                 let (mut node, invocation) = fixture.stage(1, CHAT_A).await;
@@ -1535,7 +1567,17 @@ mod tests {
 
     #[tokio::test]
     async fn chat_corrupt_usage_history_fails_before_backend_request() {
-        let mut fixture = RunFixture::with_state(true, json!({}));
+        let mut fixture = RunFixture::new(chat_gremlin());
+        let store = fixture.gremlin.state.store_ref();
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut state = snapshot.decode_object().unwrap();
+        state.insert("kind".into(), json!("chat"));
+        assert!(matches!(
+            store
+                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                .unwrap(),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        ));
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         fixture.backend("anthropic/session-chat-corrupt-history", backend.clone());
         std::fs::write(
@@ -1555,7 +1597,17 @@ mod tests {
     #[tokio::test]
     async fn chat_native_failure_flushes_corrected_and_task_usage_before_error() {
         within(30, "native failure accounting", async {
-            let mut fixture = RunFixture::with_state(true, json!({}));
+            let mut fixture = RunFixture::new(chat_gremlin());
+            let store = fixture.gremlin.state.store_ref();
+            let snapshot = store.read_checkpoint().unwrap();
+            let mut state = snapshot.decode_object().unwrap();
+            state.insert("kind".into(), json!("chat"));
+            assert!(matches!(
+                store
+                    .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                    .unwrap(),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            ));
             for (outcome, turns) in [(Outcome::Failure, 1), (Outcome::Success, 2)] {
                 let backend = usage_backend(UsageMode::Reported, outcome);
                 fixture.backend("anthropic/session_chat-failed-usage", backend.clone());
@@ -1614,7 +1666,17 @@ mod tests {
     }
 
     async fn assert_cancelled_chat_recovery(_name: &str, retry: bool) {
-        let mut fixture = RunFixture::with_state(true, json!({}));
+        let mut fixture = RunFixture::new(chat_gremlin());
+        let store = fixture.gremlin.state.store_ref();
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut state = snapshot.decode_object().unwrap();
+        state.insert("kind".into(), json!("chat"));
+        assert!(matches!(
+            store
+                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                .unwrap(),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        ));
         clear_model_selection(&mut fixture.gremlin);
         let backend = Arc::new(ChatCancellationBackend::default());
         fixture.backend(&format!("openai/chat-cancel-{_name}"), backend.clone());

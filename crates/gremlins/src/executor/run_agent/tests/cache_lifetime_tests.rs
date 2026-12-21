@@ -2,7 +2,17 @@ use super::*;
 
 #[tokio::test]
 async fn request_cache_key_survives_chat_submissions_but_not_new_chats() {
-    let mut fixture = RunFixture::with_state(true, json!({}));
+    let mut fixture = RunFixture::new(chat_gremlin());
+    let store = fixture.gremlin.state.store_ref();
+    let snapshot = store.read_checkpoint().unwrap();
+    let mut state = snapshot.decode_object().unwrap();
+    state.insert("kind".into(), json!("chat"));
+    assert!(matches!(
+        store
+            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+            .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    ));
     let spec = "openai/executor-chat-cache-lifetime";
     let model = ModelURI::parse(spec).unwrap();
     let backend = request_backend(3);
@@ -31,7 +41,7 @@ async fn request_cache_key_survives_chat_submissions_but_not_new_chats() {
 
 #[tokio::test]
 async fn request_cache_key_is_fresh_for_each_nonchat_stage_invocation() {
-    let mut fixture = RunFixture::with_state(false, json!({}));
+    let mut fixture = RunFixture::new(chat_gremlin());
     let spec = "openai/executor-stage-cache-lifetime";
     let backend = request_backend(2);
     fixture.backend(spec, backend.clone());

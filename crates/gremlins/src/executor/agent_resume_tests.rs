@@ -182,12 +182,20 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         .unwrap();
     let (_sandbox, mut gremlin) = GremlinBuilder::new([stage.clone()]).model(&spec).build();
     let node = StaticDefinition::stub().convert_stage(stage);
-    gremlin.state.patch(
-        &[],
-        json!({"attempt": "review-old", "cursor": pipeline_cursor(stage_path)})
-            .as_object()
-            .unwrap(),
-    );
+    {
+        let store = gremlin.state.store_ref();
+        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+        candidate.insert("attempt".into(), json!("review-old"));
+        candidate.insert("cursor".into(), pipeline_cursor(stage_path));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(snapshot.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied,
+        );
+    }
     gremlin.loop_iter = "1~outer~2~inner~3".into();
     let uri = pipeline_conversation_uri(&gremlin.loop_iter, stage_path);
     if stale {
@@ -242,12 +250,23 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         ("1~outer~2~inner~3", "different/inner/check"),
     ] {
         gremlin.loop_iter = scope.into();
-        gremlin.state.patch(
-            &[],
-            json!({"attempt": "review-new", "cursor": pipeline_cursor(if scoped { path } else { "" })})
-                .as_object()
-                .unwrap(),
-        );
+        {
+            let store = gremlin.state.store_ref();
+            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+            candidate.insert("attempt".into(), json!("review-new"));
+            candidate.insert(
+                "cursor".into(),
+                pipeline_cursor(if scoped { path } else { "" }),
+            );
+            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .expect("replace fixture checkpoint"),
+                crate::executor::state::contracts::CheckpointWrite::Applied,
+            );
+        }
         let invocation = StageInvocation::enter(gremlin.id.as_str(), "outer/inner/check", "agent");
         let error = run_agent(&node, &mut gremlin, &invocation, None, None)
             .await

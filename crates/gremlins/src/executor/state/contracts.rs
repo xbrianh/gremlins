@@ -544,11 +544,6 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- writes ---
 
-    fn patch(&self, delete: &[String], fields: &Map<String, Value>);
-
-    /// Merge fields under the state lock, reporting read and write failures.
-    fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>;
-
     /// Read the usage checkpoint, returning None only when it is absent.
     fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>;
 

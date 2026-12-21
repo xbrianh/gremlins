@@ -61,12 +61,19 @@ fn install(script: &ScriptedModel) -> String {
 
 async fn stage(run: &mut Gremlin, name: &str) -> Result<(), super::RunError> {
     run.cancel_token = Some(CancelToken::new());
-    run.state.patch(
-        &[],
-        json!({"cursor": {"name": name, "type": "agent", "done": false}})
-            .as_object()
-            .unwrap(),
+    let store = run.state.store_ref();
+    let snapshot = store.read_checkpoint().unwrap();
+    let mut state = snapshot.decode_object().unwrap();
+    state.insert(
+        "cursor".into(),
+        json!({"name": name, "type": "agent", "done": false}),
     );
+    assert!(matches!(
+        store
+            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+            .unwrap(),
+        super::state::contracts::CheckpointWrite::Applied
+    ));
     let node = StaticDefinition::stub().convert_stage(
         AgentBuilder::new(name)
             .prompt("Use the provided temporary storage and finish.")
@@ -97,8 +104,16 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
         let settings = crate::config::Config::load().unwrap();
         run.runtime_config = RuntimeConfig::snapshot(Arc::new(settings), None);
         if chat {
-            run.state
-                .patch(&[], json!({"kind": "chat"}).as_object().unwrap());
+            let store = run.state.store_ref();
+            let snapshot = store.read_checkpoint().unwrap();
+            let mut state = snapshot.decode_object().unwrap();
+            state.insert("kind".into(), json!("chat"));
+            assert!(matches!(
+                store
+                    .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                    .unwrap(),
+                super::state::contracts::CheckpointWrite::Applied
+            ));
         }
         let path = run.ensure_scratchpad().unwrap();
         assert!(!path.starts_with(run.cwd()));

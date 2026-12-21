@@ -86,7 +86,18 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
     }
     let gremlin = GremlinView::from("gr-active-sort").unwrap();
     assert_eq!(gremlin.active_invocations(), expected);
-    store.patch(&[], json!({"status": "done"}).as_object().unwrap());
+    {
+        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+        candidate.insert("status".into(), json!("done"));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(snapshot.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied,
+        );
+    }
     assert!(gremlin.active_invocations().is_empty());
 }
 
@@ -329,12 +340,19 @@ fn status_view_is_typed_and_preserves_output_keys() {
     assert!(!common.contains_key("bail_info"));
     assert_eq!(view.info_json().len(), 18);
     assert_eq!(view.info_json()["bail_info"], Value::Null);
-    store.patch(
-        &[],
-        json!({"status": "done", "exit_code": 7})
-            .as_object()
-            .unwrap(),
-    );
+    {
+        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+        candidate.insert("status".into(), json!("done"));
+        candidate.insert("exit_code".into(), json!(7));
+        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(snapshot.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            crate::executor::state::contracts::CheckpointWrite::Applied,
+        );
+    }
     std::fs::write(store.root_dir().join("finished"), b"").unwrap();
     let terminal = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(terminal.status, "done");
@@ -438,12 +456,18 @@ fn definition_bytes_revision_is_authoritative() {
     std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), committed);
     for revision in [Value::Null, json!(42), json!("missing"), json!("")] {
-        store.patch(
-            &[],
-            json!({"definition_revision": revision})
-                .as_object()
-                .unwrap(),
-        );
+        {
+            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+            candidate.insert("definition_revision".into(), revision);
+            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .expect("replace fixture checkpoint"),
+                crate::executor::state::contracts::CheckpointWrite::Applied,
+            );
+        }
         assert!(gremlin.definition_bytes().is_err());
     }
 }

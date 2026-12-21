@@ -66,7 +66,17 @@ async fn chat_compaction_policy_is_inherited_with_independent_descendant_state()
             [false, true, false, false],
         ),
     ] {
-        let mut fixture = RunFixture::with_state(true, json!({}));
+        let mut fixture = RunFixture::new(chat_gremlin());
+        let store = fixture.gremlin.state.store_ref();
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut state = snapshot.decode_object().unwrap();
+        state.insert("kind".into(), json!("chat"));
+        assert!(matches!(
+            store
+                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+                .unwrap(),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        ));
         let limits = &mut fixture.gremlin.runtime_config.limits;
         limits.compaction_threshold_tokens = threshold;
         limits.max_prompt_bytes = 16_384;
@@ -236,7 +246,17 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
     use rig_core::test_utils::MockStreamEvent as E;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let mut fixture = RunFixture::with_state(true, json!({}));
+    let mut fixture = RunFixture::new(chat_gremlin());
+    let store = fixture.gremlin.state.store_ref();
+    let snapshot = store.read_checkpoint().unwrap();
+    let mut state = snapshot.decode_object().unwrap();
+    state.insert("kind".into(), json!("chat"));
+    assert!(matches!(
+        store
+            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+            .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    ));
     fixture
         .gremlin
         .runtime_config
@@ -425,7 +445,17 @@ impl Backend for SubmissionBackend {
 async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_disabled() {
     use crate::definition::ChatDefinition;
 
-    let mut fixture = RunFixture::with_state(true, json!({}));
+    let mut fixture = RunFixture::new(chat_gremlin());
+    let store = fixture.gremlin.state.store_ref();
+    let snapshot = store.read_checkpoint().unwrap();
+    let mut state = snapshot.decode_object().unwrap();
+    state.insert("kind".into(), json!("chat"));
+    assert!(matches!(
+        store
+            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+            .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    ));
     let spec = "anthropic/carried-chat";
     let model = ModelURI::parse(spec).unwrap();
     let backend = Arc::new(SubmissionBackend {

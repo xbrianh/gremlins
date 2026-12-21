@@ -1345,13 +1345,21 @@ mod accounting_barrier_tests {
         assert!(!stopping.is_finished());
         assert_eq!(state.borrow().status, "running");
         let updated_model = "openai/late-stop-model";
-        gremlin
-            .state
-            .try_patch(
-                &[],
-                &Map::from_iter([("model".into(), serde_json::json!(updated_model))]),
-            )
-            .unwrap();
+        {
+            let store = gremlin.state.store_ref();
+            let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+            let mut candidate = checkpoint
+                .decode_object()
+                .expect("decode fixture checkpoint");
+            candidate.insert("model".into(), serde_json::json!(updated_model));
+            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(checkpoint.version(), &bytes)
+                    .expect("replace fixture checkpoint"),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            );
+        }
         drop(last_done_tx); // panic/abort releases the barrier by sender destruction.
         let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
             .await

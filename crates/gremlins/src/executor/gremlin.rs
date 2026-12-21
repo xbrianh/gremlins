@@ -1503,22 +1503,28 @@ mod tests {
     }
 
     #[test]
-    fn terminal_state_touches_finished_and_patches() {
+    fn terminal_publication_clears_invocations_and_marks_finished() {
         fn assert_terminal_state(
             store: &dyn state::contracts::StateStore,
             exit_code: i32,
             status: &str,
         ) {
             seed_terminal_identity(store);
-            store
-                .try_patch(
-                    &[],
-                    &serde_json::from_value(serde_json::json!({
-                        ACTIVE_INVOCATIONS: {"running": {"stage": "build", "stage_type": "agent"}}
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
+            {
+                let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+                let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+                candidate.insert(
+                    ACTIVE_INVOCATIONS.into(),
+                    serde_json::json!({"running": {"stage": "build", "stage_type": "agent"}}),
+                );
+                let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
+                assert_eq!(
+                    store
+                        .replace_checkpoint(snapshot.version(), &bytes)
+                        .expect("replace fixture checkpoint"),
+                    crate::executor::state::contracts::CheckpointWrite::Applied,
+                );
+            }
             Gremlin::publish_terminal_state("gr-terminal-test", store, exit_code).unwrap();
             assert!(store.read_field(ACTIVE_INVOCATIONS).is_none());
             assert!(store.exists(FINISHED_MARKER));
