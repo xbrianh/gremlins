@@ -452,7 +452,6 @@ mod tests {
         let ExecutorStage::Agent { stage, .. } = first else {
             unreachable!()
         };
-        assert!(stage.project_guidance);
         assert_eq!(stage.prompts, ["turn 1"]);
         assert_eq!(stage.retained_inputs, instructions);
         assert!(matches!(
@@ -466,7 +465,6 @@ mod tests {
         let ExecutorStage::Agent { stage, .. } = second else {
             unreachable!()
         };
-        assert!(!stage.project_guidance);
         assert!(stage.retained_inputs.is_empty());
 
         def.set_pending("turn 3", &model("openai/gpt-4"), "sys", None);

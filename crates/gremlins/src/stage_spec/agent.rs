@@ -57,7 +57,6 @@ mod tests {
         assert_eq!(agent.prompts, vec!["hi".to_string()]);
         assert_eq!(agent.outputs_map.get("bind-key").unwrap(), "bind-val");
         assert!(agent.landscape);
-        assert!(agent.project_guidance);
         assert_eq!(
             agent.options.get("key").unwrap(),
             &serde_json::Value::String("val".to_string())

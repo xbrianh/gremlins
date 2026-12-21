@@ -1,44 +1,6 @@
 use super::*;
-use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
-use crate::definition::chat::ChatDefinition;
-use rig_core::completion::{CompletionRequest, Usage};
+use rig_core::completion::CompletionRequest;
 use rig_core::message::UserContent;
-use rig_core::test_utils::MockStreamEvent as E;
-
-struct RequestBackend(Scripted);
-
-#[async_trait::async_trait]
-impl Backend for RequestBackend {
-    async fn run(
-        &self,
-        params: RunParams,
-        interactive: InteractiveSession,
-    ) -> Result<CompletedRun, ClientError> {
-        let prompt = params.prompt.clone();
-        let mut ctx = test_ctx(params.cwd.clone());
-        ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
-        ctx.params = params;
-        let mut opts = loop_opts(None);
-        opts.provider = "openai";
-        run_agent_loop(
-            self.0.clone().erase("project-guidance"),
-            &prompt,
-            ctx,
-            crate::clients::CancelToken::new(),
-            opts,
-            interactive,
-        )
-        .await
-    }
-
-    fn model(&self) -> &str {
-        "project-guidance"
-    }
-
-    fn name(&self) -> &'static str {
-        "openai"
-    }
-}
 
 fn user_texts(request: &CompletionRequest) -> Vec<String> {
     request
@@ -58,24 +20,6 @@ fn user_texts(request: &CompletionRequest) -> Vec<String> {
         })
         .filter(|text| !text.is_empty())
         .collect()
-}
-
-async fn execute(fixture: &mut RunFixture, node: &ExecutorStage) {
-    let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
-    fixture.execute(node, &invocation).await.unwrap();
-}
-
-async fn submit(fixture: &mut RunFixture, prompt: &str, model: &ModelURI) {
-    let chat = fixture
-        .gremlin
-        .definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<ChatDefinition>()
-        .unwrap();
-    chat.set_pending(prompt, model, "Answer the operator.", None);
-    let node = fixture.gremlin.definition.next_stage().await.unwrap();
-    execute(fixture, &node).await;
 }
 
 fn assert_guided_prompt(text: &str, task: &str) {
@@ -109,13 +53,7 @@ async fn project_guidance_orders_pipeline_prompt_and_only_seeds_first_chat_turn(
     .unwrap();
     let spec = "openai/executor-project-guidance";
     let model = ModelURI::parse(spec).unwrap();
-    let backend = Arc::new(RequestBackend(Scripted::new((0..3).map(|_| {
-        vec![
-            E::text("The answer is ready."),
-            E::tool_call("done", "Done", json!({"summary": "finished"})),
-            E::final_response(Usage::new()),
-        ]
-    }))));
+    let backend = request_backend(3);
     fixture.backend(spec, backend.clone());
     let node = StaticDefinition::stub().convert_stage(
         AgentBuilder::new("guided-pipeline")
@@ -124,23 +62,19 @@ async fn project_guidance_orders_pipeline_prompt_and_only_seeds_first_chat_turn(
             .build()
             .unwrap(),
     );
-    execute(&mut fixture, &node).await;
-    let requests = backend.0.requests();
+    execute_node(&mut fixture, &node).await;
+    let requests = backend.requests();
     assert_eq!(requests.len(), 1);
     let texts = user_texts(&requests[0]);
     assert_eq!(texts.len(), 1);
     assert_guided_prompt(&texts[0], "Perform the pipeline task.");
 
     fixture.state(json!({"kind": "chat"}));
-    fixture.gremlin.definition = Box::new(ChatDefinition::new(
-        "chat".into(),
-        "chat.yaml".into(),
-        model.clone(),
-        "Answer the operator.".into(),
-    ));
-    submit(&mut fixture, CHAT_A, &model).await;
-    submit(&mut fixture, CHAT_B, &model).await;
-    let requests = backend.0.requests();
+    let stages = chat_stages(&mut fixture, &model, [CHAT_A, CHAT_B]).await;
+    for stage in &stages {
+        execute_node(&mut fixture, stage).await;
+    }
+    let requests = backend.requests();
     assert_eq!(requests.len(), 3, "one actual request per invocation");
     let first = user_texts(&requests[1]);
     assert_eq!(first.len(), 1);

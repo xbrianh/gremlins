@@ -714,13 +714,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.prompt, "Line 1\n\nLine 2\n\nLine 3");
-        assert_eq!(
-            prepared.user_prompt(None),
-            format!(
-                "Your working directory is: {}\nYour scratchpad for temporary files is: {}\n\nLine 1\n\nLine 2\n\nLine 3",
-                prepared.cwd, prepared.scratchpad
-            )
-        );
     }
 
     #[test]

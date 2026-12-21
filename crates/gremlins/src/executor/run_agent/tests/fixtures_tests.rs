@@ -1,7 +1,88 @@
 use super::*;
+use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
 use crate::clients::{
     conversation::Conversation, execution_input::InputRegistry, protocol::UsageStats,
 };
+use crate::definition::chat::ChatDefinition;
+use rig_core::completion::Usage;
+use rig_core::test_utils::MockStreamEvent as E;
+
+pub(super) struct RequestBackend(Scripted);
+
+impl RequestBackend {
+    pub(super) fn requests(&self) -> Vec<rig_core::completion::CompletionRequest> {
+        self.0.requests()
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for RequestBackend {
+    async fn run(
+        &self,
+        params: RunParams,
+        interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        let prompt = params.prompt.clone();
+        let mut ctx = test_ctx(params.cwd.clone());
+        ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
+        ctx.params = params;
+        let mut opts = loop_opts(None);
+        opts.provider = "openai";
+        run_agent_loop(
+            self.0.clone().erase("scripted-request"),
+            &prompt,
+            ctx,
+            crate::clients::CancelToken::new(),
+            opts,
+            interactive,
+        )
+        .await
+    }
+
+    fn model(&self) -> &str {
+        "scripted-request"
+    }
+
+    fn name(&self) -> &'static str {
+        "openai"
+    }
+}
+
+pub(super) fn request_backend(turns: usize) -> Arc<RequestBackend> {
+    Arc::new(RequestBackend(Scripted::new((0..turns).map(|_| {
+        vec![
+            E::text("The answer is ready."),
+            E::tool_call("done", "Done", json!({"summary": "finished"})),
+            E::final_response(Usage::new()),
+        ]
+    }))))
+}
+
+pub(super) async fn execute_node(fixture: &mut RunFixture, node: &ExecutorStage) {
+    let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
+    fixture.execute(node, &invocation).await.unwrap();
+}
+
+pub(super) async fn chat_stages<'a>(
+    fixture: &mut RunFixture,
+    model: &ModelURI,
+    prompts: impl IntoIterator<Item = &'a str>,
+) -> Vec<ExecutorStage> {
+    let mut chat = ChatDefinition::new(
+        "chat".into(),
+        "chat.yaml".into(),
+        model.clone(),
+        "Answer the operator.".into(),
+    );
+    let mut stages = Vec::new();
+    for prompt in prompts {
+        chat.set_pending(prompt, model, "Answer the operator.", None);
+        stages.push(chat.next_stage().await.unwrap());
+    }
+    // Execution uses the installed definition's chat-lifetime cache key.
+    fixture.gremlin.definition = Box::new(chat);
+    stages
+}
 
 fn captured_error() -> ClientError {
     ClientError::Runtime {
