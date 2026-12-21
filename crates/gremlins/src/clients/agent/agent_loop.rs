@@ -3438,8 +3438,13 @@ mod tests {
                     );
                 } else {
                     assert!(prompt.contains("not finished"), "{name}: {prompt}");
-                    assert!(!prompt.contains("Done rejected"), "{name}: {prompt}");
-                    assert!(!prompt.contains("then call Done"), "{name}: {prompt}");
+                    let reason = if missing {
+                        "required.md"
+                    } else {
+                        "review the answer"
+                    };
+                    assert!(prompt.contains(reason), "{name}: {prompt}");
+                    assert!(prompt.contains("then finish again."), "{name}: {prompt}");
                 }
             }
             assert_eq!(

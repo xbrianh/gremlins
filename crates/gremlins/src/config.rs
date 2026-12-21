@@ -384,7 +384,7 @@ struct ScratchpadSection {
 }
 
 /// The `done-nudge` section of settings.yaml.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DoneNudgeSection {
     pipeline: Option<bool>,
@@ -1894,6 +1894,10 @@ hooks:
             let merged = Config::load_for_overlay(overlay.path()).unwrap();
             assert_eq!(merged.limits().done_nudge, pipeline);
             assert_eq!(merged.chat_done_nudge(), chat);
+            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
+            let settings: serde_yaml::Value = serde_yaml::from_str(&inspected).unwrap();
+            assert_eq!(settings["done-nudge"]["pipeline"].as_bool(), Some(pipeline));
+            assert_eq!(settings["done-nudge"]["chat"].as_bool(), Some(chat));
         }
         let tasks = config.default_task_models.unwrap();
         assert_eq!(tasks["Scout"], "user:scout");
@@ -2961,8 +2965,6 @@ model-profiles:
                 std::env::remove_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS");
             }
             let cfg = Config::load_for_overlay(overlay.path()).unwrap();
-            assert!(cfg.limits().done_nudge);
-            assert!(!cfg.chat_done_nudge());
             assert_eq!(
                 cfg.limits().compaction_threshold_tokens,
                 NonZeroU64::new(pipeline),

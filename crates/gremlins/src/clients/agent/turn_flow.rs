@@ -191,12 +191,11 @@ async fn accept_finish(
     } = turn;
     let answer = saved_answer.unwrap_or(text);
     let reminder = if let (false, Some(done)) = (nested, done) {
-        let transcript = assessment_transcript(state, turn, saved_answer);
         match assess(
             done,
             tool_ctx.command_context.cwd.as_deref(),
             done_summary,
-            &transcript,
+            || assessment_transcript(state, turn, saved_answer),
             cancel,
         )
         .await?

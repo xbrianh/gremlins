@@ -175,7 +175,7 @@ pub(crate) async fn assess(
     done: &DoneAssessment,
     cwd: Option<&Path>,
     summary: &str,
-    transcript: &[DoneMessage],
+    build: impl Fn() -> Vec<DoneMessage>,
     cancel: &CancelToken,
 ) -> Result<Assessment, ClientError> {
     let signal = CancelToken::new();
@@ -184,8 +184,21 @@ pub(crate) async fn assess(
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        if let Some(reminder) =
-            missing_outputs(done, cwd, summary, || transcript.to_vec(), &signal).await?
+        let mut retained = None;
+        if let Some(reminder) = missing_outputs(
+            done,
+            cwd,
+            summary,
+            || {
+                let transcript = build();
+                if done.check.is_some() {
+                    retained = Some(transcript.clone());
+                }
+                transcript
+            },
+            &signal,
+        )
+        .await?
         {
             return Ok(Assessment::Retry(format!(
                 "The work is not finished: {reminder}\nWrite each file using the Write tool, then finish again."
@@ -203,7 +216,7 @@ pub(crate) async fn assess(
                 summary: summary.to_string(),
                 cwd: cwd.map(Path::to_path_buf).unwrap_or_default(),
                 outputs: done.outputs.clone(),
-                transcript: transcript.to_vec(),
+                transcript: retained.unwrap_or_else(build),
                 cancel: signal.clone(),
             })
             .await
@@ -353,11 +366,11 @@ mod tests {
             })),
         };
         let cancel = CancelToken::new();
-        let first = assess(&done, None, "s", &[], &cancel).await.unwrap();
+        let first = assess(&done, None, "s", Vec::new, &cancel).await.unwrap();
         assert!(matches!(first, Assessment::Retry(m) if m.contains("out.txt")));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         std::fs::write(&path, "").unwrap();
-        let second = assess(&done, None, "s", &[], &cancel).await.unwrap();
+        let second = assess(&done, None, "s", Vec::new, &cancel).await.unwrap();
         assert!(matches!(second, Assessment::Accept));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -378,7 +391,7 @@ mod tests {
                 artifact: None,
             };
             assert!(matches!(
-                assess(&done, None, "s", &[], &cancel).await,
+                assess(&done, None, "s", Vec::new, &cancel).await,
                 Err(ClientError::Cancelled)
             ));
         }
@@ -409,7 +422,7 @@ mod tests {
                 let _ = release_rx.recv();
             });
             entered_rx.await.unwrap();
-            let assessment = assess(&done, None, "s", &[], &cancel);
+            let assessment = assess(&done, None, "s", Vec::new, &cancel);
             tokio::pin!(assessment);
             assert!(futures::poll!(&mut assessment).is_pending());
             cancel.cancel();
@@ -440,7 +453,7 @@ mod tests {
             })),
         };
         assert!(matches!(
-            assess(&done, None, "s", &[], &cancel).await,
+            assess(&done, None, "s", Vec::new, &cancel).await,
             Err(ClientError::Cancelled)
         ));
     }
@@ -477,7 +490,7 @@ mod tests {
                 DoneVerdict::Error("boom".into())
             })),
         };
-        assert!(assess(&done, None, "s", &[], &CancelToken::new())
+        assert!(assess(&done, None, "s", Vec::new, &CancelToken::new())
             .await
             .is_err());
     }
@@ -502,7 +515,7 @@ mod tests {
         });
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            assess(&done, None, "s", &[], &cancel),
+            assess(&done, None, "s", Vec::new, &cancel),
         )
         .await
         .expect("native check must not be awaited");
@@ -519,7 +532,7 @@ mod tests {
             check: Some(DoneCheck::new(|_| std::future::pending()).reaping()),
         };
         let cancel = CancelToken::new();
-        let assessment = assess(&done, None, "s", &[], &cancel);
+        let assessment = assess(&done, None, "s", Vec::new, &cancel);
         tokio::pin!(assessment);
         assert!(futures::poll!(&mut assessment).is_pending());
         cancel.cancel();
@@ -592,7 +605,7 @@ mod tests {
             trigger.cancel();
         });
         let began = std::time::Instant::now();
-        let result = assess(&done, Some(dir.path()), "s", &[], &cancel).await;
+        let result = assess(&done, Some(dir.path()), "s", Vec::new, &cancel).await;
         assert!(matches!(result, Err(ClientError::Cancelled)));
         assert!(began.elapsed() < std::time::Duration::from_secs(1));
         let pid: i32 = std::fs::read_to_string(&pid)

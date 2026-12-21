@@ -7,7 +7,6 @@
 //! Persisted chat turns and compaction storage live in `chat_conversation`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::agent::done_assess::DoneAssessment;
@@ -328,7 +327,6 @@ pub(crate) async fn run_agent_with_client(
     let prepopulated_conversation: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(conv);
 
-    let required_outputs = prepared.required_outputs();
     let mut done_check = agent.done_check.clone();
     let mut artifact_check = None;
     let is_dsl = agent
@@ -347,42 +345,31 @@ pub(crate) async fn run_agent_with_client(
         }
         // Standalone runs have no supervisor to serve the CLI query. Leave
         // `artifact` unset so Done checks the resolved checkout paths instead.
-        if let (false, Some(registry)) = (
-            required_outputs.is_empty(),
-            gremlin.runtime_config.registry.clone(),
-        ) {
-            let scope_outputs = prepared
-                .output_uris
-                .iter()
-                .filter_map(|(key, uri, _)| {
-                    prepared
-                        .output_paths
-                        .get(key)
-                        .map(|p| (uri.clone(), PathBuf::from(p)))
-                })
-                .collect();
-            artifact_check = Some(crate::executor::dsl_done::dsl_artifact_check(
-                crate::executor::dsl_done::ArtifactParams {
-                    run_id: gremlin.id.to_string(),
-                    pending_scopes: registry.pending_scopes(),
-                    env: gremlin.env.clone(),
-                    checkout_root: artifact_dir.canonicalize()?,
-                    scope_outputs,
-                    required_uris: required_outputs.iter().map(|o| o.uri.clone()).collect(),
-                },
-            ));
+        if let Some(registry) = gremlin.runtime_config.registry.as_ref() {
+            let mut scope_outputs = Vec::new();
+            let mut required_uris = Vec::new();
+            for (_, uri, path, optional) in prepared.outputs() {
+                if !optional {
+                    required_uris.push(uri.clone());
+                }
+                scope_outputs.push((uri, path));
+            }
+            if !required_uris.is_empty() {
+                artifact_check = Some(crate::executor::dsl_done::dsl_artifact_check(
+                    crate::executor::dsl_done::ArtifactParams {
+                        run_id: gremlin.id.to_string(),
+                        pending_scopes: registry.pending_scopes(),
+                        env: gremlin.env.clone(),
+                        checkout_root: artifact_dir.canonicalize()?,
+                        scope_outputs,
+                        required_uris,
+                    },
+                ));
+            }
         }
     }
     let done_assessment = Some(DoneAssessment::new(
-        prepared
-            .output_uris
-            .iter()
-            .filter_map(|(key, uri, optional)| {
-                prepared
-                    .output_paths
-                    .get(key)
-                    .map(|path| (key.clone(), uri.clone(), PathBuf::from(path), *optional))
-            }),
+        prepared.outputs(),
         done_check,
         artifact_check,
         gremlin.runtime_config.limits.done_nudge,
