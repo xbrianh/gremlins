@@ -186,9 +186,26 @@ impl Gremlin {
         name: &str,
     ) -> Result<(), RunError> {
         self.flush_accounting().await?;
+        {
+            let tree = self.state.state_tree();
+            let frame = branch_path.iter().fold(tree.get("cursor"), |frame, key| {
+                frame.and_then(|frame| frame.get(key))
+            });
+            // A stale false can still stage redundantly; the writer rechecks under locks.
+            if frame
+                .and_then(|frame| frame.get("done"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Ok(());
+            }
+        }
+        let source = child.teardown.state.store_ref();
+        let keys = source.keys().await;
+        let outputs = Self::resolve_publication_sources(source, &keys).await?;
         self.state
             .store_ref()
-            .publish_branch_outputs(child.teardown.state.store_ref(), branch_path, name)
+            .publish_branch_outputs(outputs, branch_path, name)
             .await?;
         Ok(())
     }

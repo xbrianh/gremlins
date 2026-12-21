@@ -26,15 +26,29 @@ impl Gremlin {
             path.push("child".into());
             frame = child;
         }
-        store
-            .publish_stage_outputs_cancellable(
-                local,
-                produced_keys,
-                &path,
-                self.cancel_token.clone(),
-            )
-            .await
-            .map_err(publication_error)
+        async {
+            let outputs = Self::resolve_publication_sources(local, produced_keys).await?;
+            store
+                .publish_stage_outputs_cancellable(outputs, &path, self.cancel_token.clone())
+                .await
+        }
+        .await
+        .map_err(publication_error)
+    }
+
+    pub(super) async fn resolve_publication_sources(
+        source: &dyn StateStore,
+        keys: &[String],
+    ) -> Result<Vec<(String, String)>, StateError> {
+        let mut outputs = Vec::with_capacity(keys.len());
+        for key in keys {
+            let uri = source
+                .data_uri(key)
+                .await
+                .map_err(|error| StateError::Other(error.to_string()))?;
+            outputs.push((key.clone(), uri));
+        }
+        Ok(outputs)
     }
 
     pub(in crate::executor) fn complete_cursor(&self, path: &[String]) -> Result<(), StateError> {

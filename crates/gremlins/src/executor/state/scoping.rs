@@ -128,23 +128,22 @@ impl StateStore for ScopedFileSystemStateStore {
 
     async fn publish_branch_outputs(
         &self,
-        local: &dyn StateStore,
+        outputs: Vec<(String, String)>,
         branch_path: &[String],
         namespace: &str,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_branch_outputs(local, branch_path, namespace)
+            .publish_branch_outputs(outputs, branch_path, namespace)
             .await
     }
     async fn publish_stage_outputs_cancellable(
         &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
+        outputs: Vec<(String, String)>,
         cursor_path: &[String],
         cancellation: Option<CancellationToken>,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_stage_outputs_cancellable(local, produced_keys, cursor_path, cancellation)
+            .publish_stage_outputs_cancellable(outputs, cursor_path, cancellation)
             .await
     }
     delegate!(inner, fn replace_checkpoint_durable(&self, replacement: &DurableCheckpointReplacement) -> Result<CheckpointWrite, StateError>);

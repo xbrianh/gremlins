@@ -155,8 +155,7 @@ impl MemoryStore {
 impl StateStore for MemoryStore {
     async fn publish_stage_outputs_cancellable(
         &self,
-        _local: &dyn StateStore,
-        _produced_keys: &[String],
+        _outputs: Vec<(String, String)>,
         _cursor_path: &[String],
         _cancellation: Option<super::contracts::CancellationToken>,
     ) -> Result<(), StateError> {
@@ -164,7 +163,7 @@ impl StateStore for MemoryStore {
     }
     async fn publish_branch_outputs(
         &self,
-        _local: &dyn StateStore,
+        _outputs: Vec<(String, String)>,
         _branch_path: &[String],
         _namespace: &str,
     ) -> Result<(), StateError> {

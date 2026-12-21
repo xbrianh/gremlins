@@ -1,7 +1,7 @@
 //! Durable execution progress and output publication share one state snapshot.
-use super::contracts::{
-    CancellationToken, CheckpointAppend, DuplicateArtifact, StateError, StateStore,
-};
+#[cfg(test)]
+use super::contracts::StateStore;
+use super::contracts::{CancellationToken, CheckpointAppend, DuplicateArtifact, StateError};
 use super::durable::{acquire_lock, durable_replace, read_json_map};
 use super::fields::now_stamp;
 use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, WriterLease};
@@ -302,62 +302,13 @@ fn same_cursor_occurrence(first: Option<&Value>, current: Option<&Value>, path: 
     }
 }
 
-pub(super) async fn publish(
+pub(super) async fn publish_outputs(
     store: &FileSystemStateStore,
-    local: &dyn StateStore,
-    keys: &[String],
-    cursor_path: &[String],
-    cancellation: Option<CancellationToken>,
-) -> Result<(), StateError> {
-    publish_outputs(store, local, keys, cursor_path, cancellation, None).await
-}
-
-pub(super) async fn publish_branch(
-    store: &FileSystemStateStore,
-    local: &dyn StateStore,
-    branch_path: &[String],
-    namespace: &str,
-) -> Result<(), StateError> {
-    // Deliberate unlocked precheck: completed retries must not touch a local
-    // store that may already have been removed. A stale false may cause redundant
-    // staging (and source errors); publish_sync rechecks done under both locks.
-    if frame_mut(&mut store.state_tree(), branch_path)
-        .and_then(|frame| frame.get("done"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return Ok(());
-    }
-    publish_outputs(
-        store,
-        local,
-        &local.keys().await,
-        branch_path,
-        None,
-        Some(namespace.to_owned()),
-    )
-    .await
-}
-
-async fn publish_outputs(
-    store: &FileSystemStateStore,
-    local: &dyn StateStore,
-    keys: &[String],
+    outputs: Vec<(String, String)>,
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
     namespace: Option<String>,
 ) -> Result<(), StateError> {
-    // Resolve sources before taking locks. The checkout remains alive until this
-    // operation returns; its files are private and cannot change concurrently.
-    let mut outputs = Vec::new();
-    for key in keys {
-        let source = local
-            .data_uri(key)
-            .await
-            .map_err(|e| StateError::Other(e.to_string()))?;
-        outputs.push((key.clone(), source));
-    }
-
     let root = store.root_dir().to_owned();
     let cursor_path = cursor_path.to_vec();
     store
@@ -665,13 +616,17 @@ mod tests {
         main.commit("artifact://child/skipped", "https://old-primary")
             .await
             .unwrap();
+        let mut outputs = Vec::new();
         for key in ["fresh", "existing", "skipped"] {
             local
                 .write_into_registry(&Uri::parse(&format!("artifact://{key}")).unwrap(), key)
                 .await
                 .unwrap();
+            let key = format!("artifact://{key}");
+            let source = local.data_uri(&key).await.unwrap();
+            outputs.push((key, source));
         }
-        main.publish_branch_outputs(&local, &path, "child")
+        main.publish_branch_outputs(outputs, &path, "child")
             .await
             .unwrap();
         let snapshot = main.state_tree();
@@ -709,7 +664,7 @@ mod tests {
             "https://old-primary"
         );
         std::fs::remove_dir_all(local.root_dir()).unwrap();
-        main.publish_branch_outputs(&local, &path, "child")
+        main.publish_branch_outputs(vec![], &path, "child")
             .await
             .unwrap();
         assert_eq!(main.state_tree(), snapshot);
@@ -807,18 +762,17 @@ mod tests {
     async fn branch_copy_failure_preserves_outputs_and_completion() {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
-        let local = store(&temp.path().join("local"));
         commit_entry(&main, &[], json!({"type":"branch","done":false})).unwrap();
-        local
-            .commit(
-                "artifact://missing",
-                temp.path().join("absent").to_str().unwrap(),
-            )
-            .await
-            .unwrap();
         let before = main.state_tree();
         assert!(main
-            .publish_branch_outputs(&local, &[], "branch")
+            .publish_branch_outputs(
+                vec![(
+                    "artifact://missing".into(),
+                    temp.path().join("absent").to_str().unwrap().to_owned(),
+                )],
+                &[],
+                "branch",
+            )
             .await
             .is_err());
         assert_eq!(main.state_tree(), before);
@@ -844,7 +798,6 @@ mod tests {
     async fn cancelled_empty_publication_preserves_cursor_after_lock_wait() {
         let temp = tempfile::tempdir().unwrap();
         let main = Arc::new(store(&temp.path().join("main")));
-        let local = store(&temp.path().join("local"));
         commit_entry(main.as_ref(), &[], json!({"type":"exec","done":false})).unwrap();
         let before = main.state_tree();
         let lock = acquire_lock(&main.registry_path()).unwrap();
@@ -853,7 +806,7 @@ mod tests {
             let main = main.clone();
             let cancellation = cancellation.clone();
             tokio::spawn(async move {
-                main.publish_stage_outputs_cancellable(&local, &[], &[], Some(cancellation))
+                main.publish_stage_outputs_cancellable(vec![], &[], Some(cancellation))
                     .await
             })
         };
@@ -870,18 +823,17 @@ mod tests {
     async fn copy_failure_cleans_staged_files_and_preserves_snapshot() {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
-        let local = store(&temp.path().join("local"));
         commit_entry(&main, &[], json!({"type":"exec","done":false})).unwrap();
-        local
-            .commit(
-                "artifact://missing",
-                temp.path().join("absent").to_str().unwrap(),
-            )
-            .await
-            .unwrap();
         let before = main.state_tree();
         assert!(main
-            .publish_stage_outputs_cancellable(&local, &local.keys().await, &[], None)
+            .publish_stage_outputs_cancellable(
+                vec![(
+                    "artifact://missing".into(),
+                    temp.path().join("absent").to_str().unwrap().to_owned(),
+                )],
+                &[],
+                None,
+            )
             .await
             .is_err());
         assert_eq!(main.state_tree(), before);
@@ -892,7 +844,6 @@ mod tests {
     async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
-        let local = store(&temp.path().join("local"));
         commit_entry(
             &main,
             &[],
@@ -902,17 +853,16 @@ mod tests {
         main.commit("artifact://duplicate", "https://old")
             .await
             .unwrap();
-        local
-            .commit("artifact://fresh", "https://fresh")
-            .await
-            .unwrap();
-        local
-            .commit("artifact://duplicate", "https://new")
-            .await
-            .unwrap();
         let before = main.state_tree();
         assert!(main
-            .publish_stage_outputs_cancellable(&local, &local.keys().await, &[], None)
+            .publish_stage_outputs_cancellable(
+                vec![
+                    ("artifact://fresh".into(), "https://fresh".into()),
+                    ("artifact://duplicate".into(), "https://new".into()),
+                ],
+                &[],
+                None,
+            )
             .await
             .is_err());
         assert!(!main.is_registered("artifact://fresh").await);
@@ -936,7 +886,7 @@ mod tests {
         .unwrap();
         let checkout = main.checkout_registry(&[input.into()]).await.unwrap();
         assert_eq!(checkout.store.content(input, None).await.unwrap(), "plan");
-        main.publish_stage_outputs_cancellable(checkout.store.as_ref(), &[], &[], None)
+        main.publish_stage_outputs_cancellable(vec![], &[], None)
             .await
             .unwrap();
         let snapshot = main.state_tree();
@@ -964,9 +914,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checkout.store.keys().await, keys[..1]);
-        main.publish_stage_outputs_cancellable(checkout.store.as_ref(), &keys[..1], &[], None)
-            .await
-            .unwrap();
+        main.publish_stage_outputs_cancellable(
+            vec![(
+                keys[0].clone(),
+                checkout.store.data_uri(&keys[0]).await.unwrap(),
+            )],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(main.content(&keys[0], None).await.unwrap(), "output");
         assert!(!main.is_registered(&keys[1]).await);
         assert_eq!(main.state_tree()["cursor"]["done"], true);
@@ -984,21 +941,18 @@ mod tests {
             "child_index":1,"child":{"name":"leaf","type":"agent","done":false}}),
         )
         .unwrap();
+        let mut outputs = Vec::new();
         for key in ["artifact://one", "artifact://two"] {
             local
                 .write_into_registry(&Uri::parse(key).unwrap(), key)
                 .await
                 .unwrap();
+            outputs.push((key.to_owned(), local.data_uri(key).await.unwrap()));
         }
         let publishing_cursor = main.state_tree()["cursor"].clone();
-        main.publish_stage_outputs_cancellable(
-            &local,
-            &local.keys().await,
-            &["child".into()],
-            None,
-        )
-        .await
-        .unwrap();
+        main.publish_stage_outputs_cancellable(outputs, &["child".into()], None)
+            .await
+            .unwrap();
         let snapshot = main.state_tree();
         assert_eq!(snapshot["cursor"]["child_index"], 2);
         assert_eq!(snapshot["cursor"]["iteration"], 2);
@@ -1019,8 +973,7 @@ mod tests {
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         assert_eq!(reopened.keys().await.len(), 2);
         assert_eq!(reopened.state_tree(), snapshot);
-        let empty = store(&temp.path().join("empty"));
-        main.publish_stage_outputs_cancellable(&empty, &[], &[], None)
+        main.publish_stage_outputs_cancellable(vec![], &[], None)
             .await
             .unwrap();
         let completed = main.state_tree();
@@ -1046,16 +999,10 @@ mod tests {
         .unwrap();
         let mut tasks = Vec::new();
         for name in ["left", "right"] {
-            let local = store(&temp.path().join(name));
-            local
-                .commit(&format!("artifact://{name}"), &format!("https://{name}"))
-                .await
-                .unwrap();
             let main = main.clone();
             tasks.push(tokio::spawn(async move {
                 main.publish_stage_outputs_cancellable(
-                    &local,
-                    &local.keys().await,
+                    vec![(format!("artifact://{name}"), format!("https://{name}"))],
                     &["branches".into(), name.into()],
                     None,
                 )

@@ -128,23 +128,22 @@ impl StateStore for PublicationStore {
     }
     async fn publish_stage_outputs_cancellable(
         &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
+        outputs: Vec<(String, String)>,
         path: &[String],
         cancellation: Option<crate::executor::state::contracts::CancellationToken>,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_stage_outputs_cancellable(local, produced_keys, path, cancellation)
+            .publish_stage_outputs_cancellable(outputs, path, cancellation)
             .await
     }
     async fn publish_branch_outputs(
         &self,
-        local: &dyn StateStore,
+        outputs: Vec<(String, String)>,
         path: &[String],
         namespace: &str,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_branch_outputs(local, path, namespace)
+            .publish_branch_outputs(outputs, path, namespace)
             .await
     }
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {

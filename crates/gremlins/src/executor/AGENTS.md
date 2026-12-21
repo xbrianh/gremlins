@@ -348,11 +348,24 @@ produced keys returned by a successful local agent or exec commit, never inferre
 from checkout keys, bindings or permissions. Runners retain the checkout through
 the await and supply only stage-specific storage error conversion. Gremlin checks
 its cancellation token before observing its own current cursor, follows only
-enclosing sequence child frames, and publishes on its exact retained backing with
-that same token, including for empty produced lists. Storage and forwarding stores
-carry the token through the final post-lock commit check; late storage failures
-retain the caller's stage context rather than becoming early cancellation.
-Branch publication remains separate in `gremlin/workspace.rs`.
+enclosing sequence child frames, and resolves each selected key once through the
+borrowed source's `data_uri`, preserving order and duplicates without interpreting
+the opaque URI. Resolution and destination failures share the runner's once-only
+stage-specific conversion. Gremlin submits owned key/URI pairs on its exact retained
+backing with that same token, including for empty produced lists. Storage and
+forwarding stores carry the token through the final post-lock commit check; late
+storage failures retain the caller's stage context rather than becoming early
+cancellation.
+
+Branch publication in `gremlin/workspace.rs` flushes accounting first, then checks
+exactly the branch path from the parent's current cursor, including an empty path.
+Only boolean `done: true` skips publication without touching the retained child.
+Otherwise Gremlin lists that child's exact backing once and uses the same resolver
+for every key, submitting even empty pairs. The destination receives no source
+store authority: its registered writer owns staging, locks, lease checks and commit.
+The unlocked parent retry check avoids touching removed child sources; the writer's
+authoritative locked done recheck prevents duplicate commits. A stale false may
+still cause redundant staging or a source error before that locked recheck.
 
 `Gremlin::enter_cursor` and `Gremlin::complete_cursor` own entry and completion
 meaning, checked snapshot decoding, planning and conditional publication on the

@@ -1270,7 +1270,6 @@ mod lifecycle_event_tests {
 #[cfg(test)]
 mod accounting_barrier_tests {
     use super::*;
-    use serde_json::Map;
 
     #[tokio::test]
     async fn stop_waits_for_external_chat_producer_without_holding_registry_lock() {
@@ -1398,18 +1397,12 @@ mod accounting_barrier_tests {
         let task = {
             let store = store.clone();
             tokio::spawn(async move {
-                let local = crate::executor::state::FileSystemStateStore::create(
-                    "local",
-                    &Map::new(),
-                    true,
-                )
-                .unwrap();
-                local
-                    .commit("artifact://out", "https://output")
-                    .await
-                    .unwrap();
                 store
-                    .publish_branch_outputs(&local, &[], "branch")
+                    .publish_branch_outputs(
+                        vec![("artifact://out".into(), "https://output".into())],
+                        &[],
+                        "branch",
+                    )
                     .await
                     .unwrap();
             })

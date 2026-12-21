@@ -529,20 +529,22 @@ pub trait StateStore: Send + Sync + Debug {
     /// Write `data` as `state.json` into the store's directory.
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
 
-    /// Publish a primitive's produced bindings and progress in one durable snapshot.
+    /// Publish caller-selected, resolved key/source-URI pairs and primitive progress
+    /// in one durable snapshot. Pairs are owned and ordered; no source store is needed.
     async fn publish_stage_outputs_cancellable(
         &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
+        outputs: Vec<(String, String)>,
         cursor_path: &[String],
         cancellation: Option<CancellationToken>,
     ) -> Result<(), StateError>;
 
     /// Publish a branch's namespaced outputs and completion in one durable snapshot.
+    /// Accept caller-selected, resolved key/source-URI pairs, including an empty list.
     /// Existing bindings are preserved, including unprefixed join aliases.
+    /// Completion is rechecked under the publication locks after staging.
     async fn publish_branch_outputs(
         &self,
-        local: &dyn StateStore,
+        outputs: Vec<(String, String)>,
         branch_path: &[String],
         namespace: &str,
     ) -> Result<(), StateError>;

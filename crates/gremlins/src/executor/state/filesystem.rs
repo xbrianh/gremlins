@@ -343,21 +343,21 @@ impl StateStore for FileSystemStateStore {
 
     async fn publish_branch_outputs(
         &self,
-        local: &dyn StateStore,
+        outputs: Vec<(String, String)>,
         branch_path: &[String],
         namespace: &str,
     ) -> Result<(), StateError> {
-        progress::publish_branch(self, local, branch_path, namespace).await
+        progress::publish_outputs(self, outputs, branch_path, None, Some(namespace.to_owned()))
+            .await
     }
 
     async fn publish_stage_outputs_cancellable(
         &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
+        outputs: Vec<(String, String)>,
         cursor_path: &[String],
         cancellation: Option<CancellationToken>,
     ) -> Result<(), StateError> {
-        progress::publish(self, local, produced_keys, cursor_path, cancellation).await
+        progress::publish_outputs(self, outputs, cursor_path, cancellation, None).await
     }
 
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
