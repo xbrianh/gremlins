@@ -677,43 +677,14 @@ pub trait StateStore: Send + Sync + Debug {
         child_gremlin_id: &str,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
 
-    /// Fork this store into a new attempt directory under the same gremlin id.
+    /// Fork into a new attempt, comparing source state before publication.
     ///
-    /// `keys` are the artifact keys to preserve (stage outputs before the
-    /// resume point plus bootstrap artifacts). `rewind_state` is the rewound
-    /// `state.json` for the new attempt. Backends that do not support resuming
-    /// into a new attempt return [`std::io::ErrorKind::Unsupported`].
-    async fn fork_to_stage(
-        &self,
-        keys: &[String],
-        rewind_state: &Map<String, Value>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let _ = (keys, rewind_state);
-        Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "fork_to_stage not supported for this store type",
-        )))
-    }
-
-    /// Fork into a new attempt, optionally replacing its definition snapshot.
-    /// Existing backends retain their flagless behavior; replacement requires
-    /// explicit backend support.
-    async fn fork_to_stage_with_definition(
-        &self,
-        keys: &[String],
-        rewind_state: &Map<String, Value>,
-        definition: Option<&[u8]>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        if definition.is_some() {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "definition replacement not supported for this store type",
-            )));
-        }
-        self.fork_to_stage(keys, rewind_state).await
-    }
-
-    /// Atomically reject stale source state before publishing a new attempt.
+    /// `expected` is the full materialized source state used in planning,
+    /// distinct from `rewind_state`, the rewind target for the new attempt.
+    /// `keys` select the artifacts retained in that attempt. Optional `definition`
+    /// bytes replace the carried definition snapshot; `None` retains it.
+    /// Supporting backends compare the source against `expected` and reject
+    /// stale state before publishing the new attempt.
     async fn fork_to_stage_conditional(
         &self,
         _expected: &Map<String, Value>,

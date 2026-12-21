@@ -303,7 +303,6 @@ impl StateData {
     delegate!(pub store, async fn keys(&self) -> Vec<String>);
     delegate!(pub store, async fn join(&self, other: &(dyn StateStore + Sync), collision: Collision, key_prefix: Option<&str>) -> Result<usize, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn fork(&self, child_gremlin_id: &str) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
-    delegate!(pub store, async fn fork_to_stage(&self, keys: &[String], rewind_state: &Map<String, Value>) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn checkout_registry(&self, keys: &[String]) -> Result<Checkout, Box<dyn std::error::Error>>);
 
     // --- methods with guards that stay on StateData ---
@@ -1650,6 +1649,7 @@ mod tests {
                     store.write_into_registry(&uri_a, "A").await.unwrap();
                     store.write_into_registry(&uri_b, "B").await.unwrap();
 
+                    let source = store.state_tree();
                     let mut rewind = Map::new();
                     rewind.insert("id".into(), Value::String(id.into()));
                     rewind.insert(
@@ -1665,7 +1665,12 @@ mod tests {
                     }
 
                     let forked = store
-                        .fork_to_stage(&["artifact://a".to_string()], &rewind)
+                        .fork_to_stage_conditional(
+                            &source,
+                            &["artifact://a".to_string()],
+                            &rewind,
+                            None,
+                        )
                         .await
                         .unwrap();
 
@@ -1730,14 +1735,16 @@ mod tests {
                 let original = b"{\"name\":\"parent\"}";
                 let replacement = b"{\"name\":\"replacement\"}";
                 store.initialize_definition(original).unwrap();
-                let initial = store.state_tree();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
+                let source = store.state_tree();
+                let rewind = source.clone();
 
                 let forked = store
-                    .fork_to_stage_with_definition(
+                    .fork_to_stage_conditional(
+                        &source,
                         &["artifact://kept".to_string()],
-                        &initial,
+                        &rewind,
                         Some(replacement),
                     )
                     .await
@@ -1756,10 +1763,14 @@ mod tests {
                     store.content("artifact://kept", None).await.unwrap(),
                     "preserved"
                 );
-                assert_eq!(read_state_json(Some(&store.state_file())), initial);
+                assert_eq!(read_state_json(Some(&store.state_file())), source);
 
-                // The legacy entry point still copies the parent's snapshot.
-                let copied = forked.fork_to_stage(&[], &initial).await.unwrap();
+                let successor_source = forked.state_tree();
+                let rewind = successor_source.clone();
+                let copied = forked
+                    .fork_to_stage_conditional(&successor_source, &[], &rewind, None)
+                    .await
+                    .unwrap();
                 let bytes = copied.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
             });
@@ -1805,18 +1816,19 @@ mod tests {
                 let store = FileSystemStateStore::create(id, &initial, false).unwrap();
                 let original = b"{\"name\":\"parent\"}";
                 store.initialize_definition(original).unwrap();
-                let initial = store.state_tree();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
+                let source = store.state_tree();
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
                 let entries = || directory_entries(store.root_dir().parent().unwrap());
                 let before = entries();
-                let mut rewind = initial.clone();
+                let mut rewind = source.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
                 set_resume_write_failure(Some("fork-definition"));
                 let result = store
-                    .fork_to_stage_with_definition(
+                    .fork_to_stage_conditional(
+                        &source,
                         &["artifact://kept".to_string()],
                         &rewind,
                         Some(b"replacement"),
@@ -1829,7 +1841,7 @@ mod tests {
                 let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
                 assert_eq!(selected.len(), 1);
                 assert_eq!(selected[0].id, id);
-                assert_eq!(selected[0].snapshot, initial);
+                assert_eq!(selected[0].snapshot, source);
                 let reopened = FileSystemStateStore::open(id).unwrap();
                 assert_eq!(reopened.root_dir(), store.root_dir());
                 assert_eq!(std::fs::read(reopened.state_file()).unwrap(), state_before);
@@ -1841,7 +1853,7 @@ mod tests {
                     std::fs::read(reopened.root_dir().join("definition.json")).unwrap(),
                     original
                 );
-                assert_eq!(read_state_json(Some(&reopened.state_file())), initial);
+                assert_eq!(read_state_json(Some(&reopened.state_file())), source);
                 assert_eq!(
                     reopened.content("artifact://kept", None).await.unwrap(),
                     "preserved"
@@ -1857,13 +1869,15 @@ mod tests {
                 let mut initial = Map::new();
                 initial.insert("id".into(), Value::String("gr-failure".into()));
                 let store = FileSystemStateStore::create("gr-failure", &initial, false).unwrap();
-                // Fail while carrying the log, after the replacement was written.
+                let source = store.state_tree();
+                let rewind = source.clone();
+                // Fail while carrying the log, before staged replacement initialization.
                 std::fs::create_dir(store.root_dir().join("log")).unwrap();
                 let parent = store.root_dir().parent().unwrap();
                 let entries = || directory_entries(parent);
                 let before = entries();
                 assert!(store
-                    .fork_to_stage_with_definition(&[], &initial, Some(b"replacement"))
+                    .fork_to_stage_conditional(&source, &[], &rewind, Some(b"replacement"))
                     .await
                     .is_err());
                 assert!(!attempt_dir_path("gr-failure", 2).exists());
@@ -1896,22 +1910,19 @@ mod tests {
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
                 let entries = || directory_entries(parent_dir.parent().unwrap());
                 let before = entries();
-                let mut rewind = initial.clone();
+                let source = store.state_tree();
+                let mut rewind = source.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
                 let keys = ["artifact://kept".to_string()];
 
                 let cases = [
-                    ("legacy", None),
+                    ("inherited", None),
                     ("replacement", Some(b"replacement".as_slice())),
                 ];
                 for (name, definition) in cases {
-                    let result = if definition.is_none() {
-                        store.fork_to_stage(&keys, &rewind).await
-                    } else {
-                        store
-                            .fork_to_stage_with_definition(&keys, &rewind, definition)
-                            .await
-                    };
+                    let result = store
+                        .fork_to_stage_conditional(&source, &keys, &rewind, definition)
+                        .await;
                     let error = result.unwrap_err();
                     let error = error.downcast_ref::<std::io::Error>().unwrap();
                     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");

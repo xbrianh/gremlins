@@ -737,25 +737,6 @@ impl StateStore for FileSystemStateStore {
         self.checkout_registry(keys).await
     }
 
-    async fn fork_to_stage(
-        &self,
-        keys: &[String],
-        rewind_state: &Map<String, Value>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        self.fork_to_stage_with_definition(keys, rewind_state, None)
-            .await
-    }
-
-    async fn fork_to_stage_with_definition(
-        &self,
-        keys: &[String],
-        rewind_state: &Map<String, Value>,
-        definition: Option<&[u8]>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        self.fork_to_stage_conditional(&self.state_tree(), keys, rewind_state, definition)
-            .await
-    }
-
     async fn fork_to_stage_conditional(
         &self,
         expected: &Map<String, Value>,

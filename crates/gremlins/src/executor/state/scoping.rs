@@ -256,23 +256,6 @@ impl StateStore for ScopedFileSystemStateStore {
     ) -> Result<Checkout, Box<dyn std::error::Error>> {
         self.inner.checkout_registry(keys).await
     }
-    async fn fork_to_stage(
-        &self,
-        keys: &[String],
-        rewind_state: &Map<String, Value>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        self.inner.fork_to_stage(keys, rewind_state).await
-    }
-    async fn fork_to_stage_with_definition(
-        &self,
-        keys: &[String],
-        rewind_state: &Map<String, Value>,
-        definition: Option<&[u8]>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        self.inner
-            .fork_to_stage_with_definition(keys, rewind_state, definition)
-            .await
-    }
     delegate!(inner, fn clean(&self));
     delegate!(inner, fn state_uri_display(&self) -> String);
     delegate!(inner, fn artifact_uri_display(&self) -> String);
