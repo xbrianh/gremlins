@@ -85,7 +85,8 @@ mod tests {
              scratchpad:\n  clear-after-chat-turn: false\n  clear-after-pipeline-stage: true\n\
              max-prompt-bytes: 5678\n\
              backoff:\n  turn-retry:\n  - 2.0\n  - 5.0\n  - 10.0\n  - 60.0\n  - 120.0\n\
-             \x20\x20timeout-retry:\n  - 5.0\n  - 15.0\n  - 30.0\n",
+             \x20\x20timeout-retry:\n  - 5.0\n  - 15.0\n  - 30.0\n\
+             read:\n  max-tokens: 25000\n",
             sandbox.join("config/settings.yaml").display(),
             overlay.join("settings.yaml").display(),
             sandbox.join("state").display(),

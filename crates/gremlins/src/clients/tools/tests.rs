@@ -3539,6 +3539,7 @@ async fn invoke_read_budget_policy_table() {
     let single_line = format!("{}\n", "oversized payload ".repeat(1024));
     std::fs::write(dir.join("single.txt"), &single_line).unwrap();
     std::fs::write(dir.join("small.txt"), "alpha\nbeta\n").unwrap();
+    let suggested_limit = regex::Regex::new(r"limit\s*[=:]\s*(\d+)").unwrap();
     for case in cases {
         let mut c = ctx(&dir);
         c.max_read_tokens = std::num::NonZeroU64::new(512).unwrap();
@@ -3645,8 +3646,7 @@ async fn invoke_read_budget_policy_table() {
             assert!(!result.contains("limit="), "{result}");
             continue;
         }
-        let suggested = regex::Regex::new(r"limit\s*[=:]\s*(\d+)")
-            .unwrap()
+        let suggested = suggested_limit
             .captures(&result)
             .unwrap_or_else(|| panic!("{} missing concrete suggested limit: {result}", case.name))
             [1]

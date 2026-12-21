@@ -673,7 +673,7 @@ async fn chat_profile_scout_model_is_used_and_reset_on_reused_and_resumed_turns(
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin() {
-    use crate::clients::agent::scripted::read_call;
+    use crate::clients::agent::scripted::bash_call;
     use crate::clients::client::install_test_backend;
     use crate::executor::supervisor::{
         chat::handle_chat, rpc::ReplyWriter, run_registry::RunRegistry,
@@ -693,9 +693,15 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     let script = named_mock(
         "chat-limits",
         [
-            scripted_turn([read_call("read-small", &path)]),
+            scripted_turn([bash_call(
+                "print-small",
+                &format!("cat '{}'", path.display()),
+            )]),
             reply_turn("small complete", "done"),
-            scripted_turn([read_call("read-large", &path)]),
+            scripted_turn([bash_call(
+                "print-large",
+                &format!("cat '{}'", path.display()),
+            )]),
             reply_turn("large complete", "done"),
         ],
     );
@@ -722,7 +728,7 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
         // Only the request handler may reload configuration; keep the same live task.
         std::fs::write(sandbox.join("config/settings.yaml"), settings(cap)).unwrap();
         handle_chat(
-            &json!({"text": "read probe.txt", "turn": format!("limit-{index}"), "project_root": sandbox.path()}),
+            &json!({"text": "Print probe.txt with Bash", "turn": format!("limit-{index}"), "project_root": sandbox.path()}),
             &writer, &registry, &session,
         ).await;
         let reply: serde_json::Value =
@@ -743,11 +749,11 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     let small = request_tool_results(&requests[1])
         .into_iter()
         .find(|result| result.contains("cap-probe-"))
-        .expect("first turn must receive the Read result");
+        .expect("first turn must receive the Bash result");
     let large = request_tool_results(&requests[3])
         .into_iter()
         .rfind(|result| result.contains("cap-probe-"))
-        .expect("second turn must receive the Read result");
+        .expect("second turn must receive the Bash result");
     assert!(small.len() <= 256, "{small}");
     assert!(!small.contains(&payload), "first turn must truncate");
     assert!(

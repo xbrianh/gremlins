@@ -1,4 +1,4 @@
-use std::io::{BufRead, Cursor, Read};
+use std::io::{BufRead, Cursor};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -248,6 +248,7 @@ impl ReadRange {
 mod tests {
     use super::*;
 
+    use std::io::Read;
     use std::sync::Arc;
 
     use crate::executor::state::FileSystemStateStore;

@@ -2,7 +2,7 @@ use super::*;
 use crate::builders::agent::AgentBuilder;
 use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, RunContext};
 use crate::clients::agent::scripted::{
-    read_call, reply_turn, request_tool_results, scripted_turn, ScriptedModel,
+    bash_call, reply_turn, request_tool_results, scripted_turn, ScriptedModel,
 };
 use crate::clients::backend::Backend;
 use crate::clients::client::install_test_backend;
@@ -48,7 +48,7 @@ impl Backend for LimitsBackend {
 async fn execute(gremlin: &mut Gremlin, spec: &str) {
     let node = StaticDefinition::stub().convert_stage(
         AgentBuilder::new("read-probe")
-            .prompt("Read probe.txt and finish.")
+            .prompt("Print probe.txt with Bash and finish.")
             .model(crate::model_uri::ModelURI::parse(spec).unwrap())
             .build()
             .unwrap(),
@@ -95,7 +95,10 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
         ScriptedModel::from_turns(
             name,
             [
-                scripted_turn([read_call("read-probe", &path)]),
+                scripted_turn([bash_call(
+                    "print-probe",
+                    &format!("cat '{}'", path.display()),
+                )]),
                 reply_turn("read complete", "done"),
             ],
         )
@@ -130,7 +133,7 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
         request_tool_results(&requests[1])
             .into_iter()
             .find(|result| result.contains("cap-probe-"))
-            .expect("actual Read result must reach the next model request")
+            .expect("actual Bash result must reach the next model request")
     };
     let small_result = result(&small_script);
     let large_result = result(&large_script);
