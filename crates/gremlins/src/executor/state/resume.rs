@@ -125,7 +125,8 @@ fn publish_definition_unlocked(
     }
     state.extend(fields.clone());
     if let Some(bytes) = definition {
-        super::revision::append_filesystem(dir, &mut state, bytes, revision_metadata)?;
+        let id = super::revision::prepare_revision(&mut state, bytes, revision_metadata)?;
+        super::revision::archive(dir, &id, bytes)?;
     }
     // Commit evidence travels atomically with state and survives worker patches,
     // even if writing the journal's committed flag fails after publication.

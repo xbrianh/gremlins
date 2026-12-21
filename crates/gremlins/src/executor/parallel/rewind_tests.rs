@@ -127,10 +127,12 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
     // An independent rewind publishes a newer attempt under the same ID after
     // planning. Dispatch must still use the original pinned bindings.
+    let (prepared, payload) =
+        crate::executor::gremlin::prepare_rewind_destination(&before, &before, None).unwrap();
     let newer = source
         .state
         .store_ref()
-        .fork_to_stage_conditional(&before, &[], &before, None)
+        .fork_to_stage_conditional(&before, &[], &prepared, payload.as_ref())
         .await
         .unwrap();
     newer

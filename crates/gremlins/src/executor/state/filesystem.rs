@@ -6,7 +6,7 @@ use super::contracts::{
     CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision, MissingArtifact, StateError,
     StateStore, StreamChunk, StreamWriter,
 };
-use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
+use super::contracts::{RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
     existing_attempt_dir, latest_attempt_dir, read_state_json, strip_attempt_suffix, write_state,
@@ -743,7 +743,7 @@ impl StateStore for FileSystemStateStore {
         expected: &Map<String, Value>,
         keys: &[String],
         rewind_state: &Map<String, Value>,
-        definition: Option<&[u8]>,
+        definition: Option<&super::contracts::DefinitionRevisionPayload>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         let _lock = acquire_lock_async(&self.state_file()).await?;
         resume::recover_unlocked(self.root.path())?;
@@ -857,10 +857,6 @@ impl StateStore for FileSystemStateStore {
             }
             None => None,
         };
-        if let Some(bytes) = selected.filter(|_| definition.is_none()) {
-            std::fs::write(tmp_dir.join("definition.json"), &bytes)?;
-        }
-
         // Preserve full history for log, debug, and analyze across `--stage` resumes.
         for name in [RUN_LOG_BLOB, TOKEN_USAGE_JSONL] {
             if self.exists(name) {
@@ -876,17 +872,12 @@ impl StateStore for FileSystemStateStore {
                 &tmp_dir.join("definition-revisions"),
             )?;
         }
-        let mut child_state = rewind_state.clone();
-        child_state.remove(ACTIVE_INVOCATIONS);
-        for field in ["definition_revision", "definition_history"] {
-            child_state.remove(field);
-            if let Some(value) = expected.get(field) {
-                child_state.insert(field.into(), value.clone());
-            }
+        if let Some(bytes) = selected.filter(|_| definition.is_none()) {
+            durable_replace_private(&tmp_dir.join("definition.json"), &bytes)?;
         }
-        if let Some(bytes) = definition {
-            super::revision::append_filesystem(&tmp_dir, &mut child_state, bytes, &Map::new())?;
-            super::revision::insert_publication_id(&mut child_state)?;
+        if let Some(payload) = definition {
+            let (id, bytes) = payload.contents();
+            super::revision::archive(&tmp_dir, id, bytes)?;
             resume_write_failure("snapshot")?;
             resume_write_failure("alias")?;
             durable_replace_private(&tmp_dir.join("definition.json"), bytes)?;
@@ -895,10 +886,10 @@ impl StateStore for FileSystemStateStore {
         if definition.is_some() {
             durable_replace_private(
                 &tmp_dir.join("state.json"),
-                &serde_json::to_vec(&child_state)?,
+                &serde_json::to_vec(rewind_state)?,
             )?;
         } else {
-            child_store.write_state(&child_state)?;
+            child_store.write_state(rewind_state)?;
         }
 
         // Rewrite registry paths before publication. No fallible preparation

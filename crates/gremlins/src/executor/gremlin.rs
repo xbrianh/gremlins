@@ -33,6 +33,8 @@ mod land;
 mod launch;
 mod progress;
 mod resume;
+#[cfg(test)]
+pub(in crate::executor) use resume::prepare_rewind_destination;
 mod runtime;
 mod scratchpad;
 #[cfg(test)]

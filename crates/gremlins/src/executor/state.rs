@@ -75,6 +75,7 @@ mod resume_history_fixture;
 #[cfg(test)]
 pub(in crate::executor) use resume_history_fixture::AttemptPin;
 mod revision;
+pub(in crate::executor) use revision::{insert_publication_id, prepare_revision};
 
 fn finished_marker_absent(state_dir: &Path) -> bool {
     matches!(
@@ -1665,12 +1666,16 @@ mod tests {
                         );
                     }
 
+                    let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                        &source, &rewind, None,
+                    )
+                    .unwrap();
                     let forked = store
                         .fork_to_stage_conditional(
                             &source,
                             &["artifact://a".to_string()],
-                            &rewind,
-                            None,
+                            &prepared,
+                            payload.as_ref(),
                         )
                         .await
                         .unwrap();
@@ -1741,17 +1746,44 @@ mod tests {
                 let source = store.state_tree();
                 let rewind = source.clone();
 
+                let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                    &source,
+                    &rewind,
+                    Some(replacement),
+                )
+                .unwrap();
                 let forked = store
                     .fork_to_stage_conditional(
                         &source,
                         &["artifact://kept".to_string()],
-                        &rewind,
-                        Some(replacement),
+                        &prepared,
+                        payload.as_ref(),
                     )
                     .await
                     .unwrap();
                 let bytes = forked.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
+                let replaced = forked.state_tree();
+                assert_eq!(
+                    read_definition_archive(
+                        forked.as_ref(),
+                        replaced["definition_revision"].as_str().unwrap(),
+                    )
+                    .unwrap(),
+                    replacement
+                );
+                let history = replaced["definition_history"].as_array().unwrap();
+                let source_history = source["definition_history"].as_array().unwrap();
+                assert_eq!(history.len(), source_history.len() + 1);
+                assert_eq!(&history[..source_history.len()], source_history.as_slice());
+                assert_eq!(
+                    history.last().unwrap()["predecessor"],
+                    source["definition_revision"]
+                );
+                assert_eq!(
+                    history.last().unwrap()["id"],
+                    replaced["definition_revision"]
+                );
                 assert_eq!(
                     std::fs::read(store.root_dir().join("definition.json")).unwrap(),
                     original
@@ -1768,12 +1800,35 @@ mod tests {
 
                 let successor_source = forked.state_tree();
                 let rewind = successor_source.clone();
+                let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                    &successor_source,
+                    &rewind,
+                    None,
+                )
+                .unwrap();
                 let copied = forked
-                    .fork_to_stage_conditional(&successor_source, &[], &rewind, None)
+                    .fork_to_stage_conditional(&successor_source, &[], &prepared, payload.as_ref())
                     .await
                     .unwrap();
                 let bytes = copied.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
+                let inherited = copied.state_tree();
+                assert_eq!(
+                    inherited["definition_revision"],
+                    replaced["definition_revision"]
+                );
+                assert_eq!(
+                    inherited["definition_history"],
+                    replaced["definition_history"]
+                );
+                assert_eq!(
+                    read_definition_archive(
+                        copied.as_ref(),
+                        inherited["definition_revision"].as_str().unwrap(),
+                    )
+                    .unwrap(),
+                    replacement
+                );
             });
         });
     }
@@ -1827,13 +1882,19 @@ mod tests {
                 let mut rewind = source.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
                 for fault in ["fork-definition", "alias"] {
+                    let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                        &source,
+                        &rewind,
+                        Some(b"replacement"),
+                    )
+                    .unwrap();
                     set_resume_write_failure(Some(fault));
                     let result = store
                         .fork_to_stage_conditional(
                             &source,
                             &["artifact://kept".to_string()],
-                            &rewind,
-                            Some(b"replacement"),
+                            &prepared,
+                            payload.as_ref(),
                         )
                         .await;
                     set_resume_write_failure(None);
@@ -1893,8 +1954,14 @@ mod tests {
                 let parent = store.root_dir().parent().unwrap();
                 let entries = || directory_entries(parent);
                 let before = entries();
+                let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                    &source,
+                    &rewind,
+                    Some(b"replacement"),
+                )
+                .unwrap();
                 assert!(store
-                    .fork_to_stage_conditional(&source, &[], &rewind, Some(b"replacement"))
+                    .fork_to_stage_conditional(&source, &[], &prepared, payload.as_ref())
                     .await
                     .is_err());
                 assert!(!attempt_dir_path("gr-failure", 2).exists());
@@ -1937,8 +2004,12 @@ mod tests {
                     ("replacement", Some(b"replacement".as_slice())),
                 ];
                 for (name, definition) in cases {
+                    let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                        &source, &rewind, definition,
+                    )
+                    .unwrap();
                     let result = store
-                        .fork_to_stage_conditional(&source, &keys, &rewind, definition)
+                        .fork_to_stage_conditional(&source, &keys, &prepared, payload.as_ref())
                         .await;
                     let error = result.unwrap_err();
                     let error = error.downcast_ref::<std::io::Error>().unwrap();

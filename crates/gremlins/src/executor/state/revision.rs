@@ -8,7 +8,9 @@ use super::durable::{stage, sync_dir};
 
 pub(super) const PUBLICATION_ID: &str = "resume_publication_id";
 
-pub(super) fn insert_publication_id(state: &mut Map<String, Value>) -> Result<(), String> {
+pub(in crate::executor) fn insert_publication_id(
+    state: &mut Map<String, Value>,
+) -> Result<(), String> {
     state.insert(
         PUBLICATION_ID.into(),
         Value::String(super::secure_token_hex(16).map_err(|e| e.to_string())?),
@@ -16,30 +18,30 @@ pub(super) fn insert_publication_id(state: &mut Map<String, Value>) -> Result<()
     Ok(())
 }
 
-fn archive(dir: &Path, bytes: &[u8]) -> Result<String, String> {
-    let id = super::secure_token_hex(16).map_err(|e| e.to_string())?;
+pub(super) fn archive(dir: &Path, id: &str, bytes: &[u8]) -> Result<(), String> {
+    let name = super::blob_names::definition_archive_name(id)?;
     let revisions = dir.join("definition-revisions");
     fs::create_dir_all(&revisions).map_err(|e| e.to_string())?;
     stage(&revisions, bytes)?
-        .persist_noclobber(revisions.join(format!("{id}.json")))
+        .persist_noclobber(dir.join(name))
         .map_err(|e| e.to_string())?;
     sync_dir(&revisions)?;
     sync_dir(dir)?;
-    Ok(id)
+    Ok(())
 }
 
-pub(super) fn append_filesystem(
-    dir: &Path,
+pub(in crate::executor) fn prepare_revision(
     state: &mut Map<String, Value>,
     bytes: &[u8],
     metadata: &Map<String, Value>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let prepared = prepare(state, bytes, metadata);
-    let id = archive(dir, bytes)?;
-    append(state, id, &prepared)
+    let id = super::secure_token_hex(16).map_err(|e| e.to_string())?;
+    append(state, id.clone(), &prepared)?;
+    Ok(id)
 }
 
-pub(super) fn prepare(
+fn prepare(
     state: &Map<String, Value>,
     bytes: &[u8],
     metadata: &Map<String, Value>,
@@ -69,7 +71,7 @@ pub(super) fn prepare(
     entry
 }
 
-pub(super) fn append(
+fn append(
     state: &mut Map<String, Value>,
     id: String,
     metadata: &Map<String, Value>,

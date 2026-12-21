@@ -1,5 +1,6 @@
 use super::memory_store::MemoryStore;
 use super::*;
+use crate::executor::gremlin::prepare_rewind_destination;
 use crate::executor::state::contracts::StateStore;
 
 #[path = "publication_boundary_tests.rs"]
@@ -266,10 +267,12 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                 let expected = store.state_tree();
                 let mut child_fields = expected.clone();
                 child_fields.insert("attempt".into(), Value::from(2));
+                let (destination, payload) =
+                    prepare_rewind_destination(&expected, &child_fields, Some(b"B")).unwrap();
                 if rewind_first {
                     std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
                     let child = store
-                        .fork_to_stage_conditional(&expected, &[], &child_fields, Some(b"B"))
+                        .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
                         .await
                         .unwrap();
                     assert_eq!(store.state_tree(), expected);
@@ -328,7 +331,7 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                         .unwrap();
                     let committed = store.state_tree();
                     let result = store
-                        .fork_to_stage_conditional(&expected, &[], &child_fields, Some(b"B"))
+                        .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
                         .await;
                     assert!(result.unwrap_err().to_string().contains("conflict"));
                     assert_eq!(store.state_tree(), committed);
@@ -352,8 +355,10 @@ fn filesystem_stage_fork_rejects_stale_plans() {
             let mut changed = expected.clone();
             changed.insert("status".into(), Value::String("changed".into()));
             store.write_state(&changed).unwrap();
+            let (destination, payload) =
+                prepare_rewind_destination(&expected, &expected, None).unwrap();
             let result = store
-                .fork_to_stage_conditional(&expected, &[], &expected, None)
+                .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
                 .await;
             assert!(result.unwrap_err().to_string().contains("conflict"));
             assert_eq!(store.state_tree(), changed);
@@ -366,8 +371,10 @@ fn filesystem_stage_fork_rejects_stale_plans() {
             let suppressed = store.state_tree();
             assert!(!suppressed.contains_key("progress_history"));
             let planning_error = read_planning_state(&store).unwrap_err();
+            let (destination, payload) =
+                prepare_rewind_destination(&suppressed, &suppressed, None).unwrap();
             let error = store
-                .fork_to_stage_conditional(&suppressed, &[], &suppressed, None)
+                .fork_to_stage_conditional(&suppressed, &[], &destination, payload.as_ref())
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), planning_error.to_string());
@@ -379,13 +386,15 @@ fn filesystem_stage_fork_rejects_stale_plans() {
             assert!(!attempt_dir_path(id, 2).exists());
 
             store.write_state(&changed).unwrap();
+            let (destination, payload) =
+                prepare_rewind_destination(&changed, &changed, None).unwrap();
             store
-                .fork_to_stage_conditional(&changed, &[], &changed, None)
+                .fork_to_stage_conditional(&changed, &[], &destination, payload.as_ref())
                 .await
                 .unwrap();
             // Even unchanged parent state cannot publish a second successor.
             let result = store
-                .fork_to_stage_conditional(&changed, &[], &changed, None)
+                .fork_to_stage_conditional(&changed, &[], &destination, payload.as_ref())
                 .await;
             assert!(result.unwrap_err().to_string().contains("conflict"));
         });
@@ -414,8 +423,11 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 assert!(store
                     .publish_resume_conditional(&expected, &Map::new(), replacement, &Map::new())
                     .is_err());
+                // Keep invalid-predecessor rejection at the backend boundary.
+                let (destination, payload) =
+                    prepare_rewind_destination(&expected, &expected, replacement).unwrap();
                 assert!(store
-                    .fork_to_stage_conditional(&expected, &[], &expected, replacement)
+                    .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
                     .await
                     .is_err());
                 assert_eq!(entries(), before);
@@ -427,18 +439,21 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
             }
             std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
             store.initialize_definition(b"committed").unwrap();
+            let committed = store.state_tree();
             for revision in [
                 Value::Null,
                 Value::from(42),
                 Value::from("missing"),
                 Value::from(""),
             ] {
-                let mut invalid = store.state_tree();
+                let mut invalid = committed.clone();
                 invalid.insert("definition_revision".into(), revision);
                 store.write_state(&invalid).unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
+                let (destination, payload) =
+                    prepare_rewind_destination(&invalid, &invalid, Some(b"replacement")).unwrap();
                 assert!(store
-                    .fork_to_stage_conditional(&invalid, &[], &invalid, Some(b"replacement"))
+                    .fork_to_stage_conditional(&invalid, &[], &destination, payload.as_ref())
                     .await
                     .is_err());
                 assert_eq!(entries(), before);

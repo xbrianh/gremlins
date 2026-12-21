@@ -145,6 +145,26 @@ impl CheckpointVersion {
     }
 }
 
+/// Assigned immutable definition bytes for a prepared successor, not a path.
+#[derive(Debug)]
+pub struct DefinitionRevisionPayload {
+    id: String,
+    bytes: Vec<u8>,
+}
+
+impl DefinitionRevisionPayload {
+    pub(in crate::executor) fn new(id: String, bytes: &[u8]) -> Self {
+        Self {
+            id,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    pub(super) fn contents(&self) -> (&str, &[u8]) {
+        (&self.id, &self.bytes)
+    }
+}
+
 /// Opaque identity for an executor-reserved append stream, not a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReservedStream(u8);
@@ -682,7 +702,8 @@ pub trait StateStore: Send + Sync + Debug {
     /// `expected` is the full materialized source state used in planning,
     /// distinct from `rewind_state`, the rewind target for the new attempt.
     /// `keys` select the artifacts retained in that attempt. Optional `definition`
-    /// bytes replace the carried definition snapshot; `None` retains it.
+    /// carries assigned immutable replacement bytes; `None` inherits the selected archive.
+    /// The prepared destination checkpoint is written without edits.
     /// Supporting backends compare the source against `expected` and reject
     /// stale state before publishing the new attempt.
     async fn fork_to_stage_conditional(
@@ -690,7 +711,7 @@ pub trait StateStore: Send + Sync + Debug {
         _expected: &Map<String, Value>,
         _keys: &[String],
         _rewind_state: &Map<String, Value>,
-        _definition: Option<&[u8]>,
+        _definition: Option<&DefinitionRevisionPayload>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         Err("conditional stage fork is unsupported by this state store".into())
     }

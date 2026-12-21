@@ -133,10 +133,19 @@ The same private transition owns child seeding; no worker can swap backing.
 Only the registry receives the prepared writable Gremlin; handlers receive a stage or
 owned error, never a claim, store or writable handle.
 
+Gremlin prepares the successor entirely in memory before calling storage: it clears
+active invocations, inherits the exact source revision/history (including absence),
+and only for replacement appends one revision and assigns a fresh publication ID.
+The shared pure revision preparation path serves live, memory and staged publication.
+An opaque payload pairs the assigned revision ID with the original immutable bytes.
+Preparation failure returns the predecessor without staging or writes.
+
 Filesystem rewind prepares a hidden successor while holding the source lock through
-promotion. Replacement and live publication share immutable revision creation, but
-hidden preparation never uses the live recovery journal: it durably installs the
-replacement alias and one final checkpoint with a fresh publication ID before
+promotion. It validates the whole materialized source and predecessor archive even
+for replacements, carries the archive tree, and persists supplied assigned bytes
+without clobbering. Storage writes the supplied checkpoint without edits or successor
+ID/history generation. Hidden preparation never uses the live recovery journal: it
+durably installs the replacement alias and one final checkpoint before
 registry path rewriting and atomic attempt promotion. Any staging failure removes
 the hidden attempt and prevents dispatch. Inherited rewinds carry committed archive
 bytes, not the editable alias. Visible initialization and resume retain journaled

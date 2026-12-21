@@ -93,6 +93,35 @@ impl ClaimedRecoveryError {
     }
 }
 
+pub(in crate::executor) fn prepare_rewind_destination(
+    expected: &serde_json::Map<String, Value>,
+    planned: &serde_json::Map<String, Value>,
+    replacement: Option<&[u8]>,
+) -> Result<
+    (
+        serde_json::Map<String, Value>,
+        Option<state::contracts::DefinitionRevisionPayload>,
+    ),
+    String,
+> {
+    let mut destination = planned.clone();
+    destination.remove(state::contracts::ACTIVE_INVOCATIONS);
+    for field in ["definition_revision", "definition_history"] {
+        destination.remove(field);
+        if let Some(value) = expected.get(field) {
+            destination.insert(field.into(), value.clone());
+        }
+    }
+    let payload = replacement
+        .map(|bytes| {
+            let id = state::prepare_revision(&mut destination, bytes, &Default::default())?;
+            state::insert_publication_id(&mut destination)?;
+            Ok::<_, String>(state::contracts::DefinitionRevisionPayload::new(id, bytes))
+        })
+        .transpose()?;
+    Ok((destination, payload))
+}
+
 impl Gremlin {
     /// Recover an unstarted persisted worker under borrowed inactive-run authority.
     pub(in crate::executor) fn recover_resume_claimed(
@@ -203,10 +232,15 @@ impl Gremlin {
             self.accounting.get().is_none(),
             "rewind after accounting initialization"
         );
+        let (destination, payload) =
+            match prepare_rewind_destination(expected, planned, replacement) {
+                Ok(prepared) => prepared,
+                Err(error) => return Err((Box::new(self), error)),
+            };
         let backing = match self
             .state
             .store_ref()
-            .fork_to_stage_conditional(expected, keys, planned, replacement)
+            .fork_to_stage_conditional(expected, keys, &destination, payload.as_ref())
             .await
         {
             Ok(backing) => backing,
@@ -723,9 +757,11 @@ mod snapshot_tests {
             .store_ref()
             .publish_resume_conditional(&expected, &fields, None, &serde_json::Map::new())
             .is_err());
+        let (destination, payload) =
+            prepare_rewind_destination(&expected, &expected, None).unwrap();
         assert!(data
             .store_ref()
-            .fork_to_stage_conditional(&expected, &[], &expected, None)
+            .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
             .await
             .is_err());
         assert_eq!(data.state_tree(), changed);

@@ -146,11 +146,9 @@ impl MemoryStore {
         next.extend(fields.clone());
         if let Some(bytes) = definition {
             resume_write_failure("snapshot").map_err(|e| e.to_string())?;
-            let id = secure_token_hex(16).map_err(|e| e.to_string())?;
+            let id = revision::prepare_revision(&mut next, bytes, metadata)?;
             data.blobs
                 .insert(format!("definition-revisions/{id}.json"), bytes.to_vec());
-            let metadata = revision::prepare(&next, bytes, metadata);
-            revision::append(&mut next, id, &metadata)?;
         }
         resume_write_failure("metadata").map_err(|e| e.to_string())?;
         if invalidate_finished {
