@@ -2,7 +2,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use crate::executor::{
-    gremlin::{Gremlin, GremlinConfig, LandPreparation},
+    gremlin::{Gremlin, GremlinConfig, GremlinView, LandPreparation},
     supervisor::{handle_resume, run_registry::RunRegistry},
 };
 use crate::{config, definition::StaticDefinition, test_support::GitSandbox};
@@ -58,7 +58,7 @@ fn registry() -> (Arc<RunRegistry>, tokio::sync::watch::Receiver<bool>) {
     (Arc::new(RunRegistry::new(shutdown)), receiver)
 }
 
-async fn resume(registry: &Arc<RunRegistry>, id: &str, stage: Option<&str>) {
+async fn resume(registry: &Arc<RunRegistry>, id: &str, stage: Option<&str>) -> GremlinView {
     let mut request = json!({"id": id});
     if let Some(stage) = stage {
         request["stage"] = json!(stage);
@@ -72,9 +72,10 @@ async fn resume(registry: &Arc<RunRegistry>, id: &str, stage: Option<&str>) {
     })
     .await
     .expect("resumed run did not finish");
-    let run = Gremlin::from(id).unwrap();
+    let run = GremlinView::from(id).unwrap();
     assert!(run.is_finished());
     assert_eq!(run.exit_code(), Some(0));
+    run
 }
 
 fn assert_output(path: impl AsRef<Path>, expected: &str) {
@@ -118,7 +119,7 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
     assert!(run.is_finished());
     assert_output(fixture.repo_path().join("result"), "original");
     // These are deliberately operator edits to the saved, editable script blobs.
-    let dir = run.state.state_dir();
+    let dir = run.status_view().state_dir;
     run.state
         .store_ref()
         .delete_blob("bin/lib/common.sh")
@@ -131,13 +132,13 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
     scripts(&fixture, "project-edited");
     fs::write(fixture.repo_path().join("release"), "").unwrap();
     let (registry, _shutdown) = registry();
-    resume(&registry, &id, None).await;
-    assert_eq!(Gremlin::from(&id).unwrap().state.state_dir(), dir);
+    let resumed = resume(&registry, &id, None).await;
+    assert_eq!(resumed.status_view().state_dir, dir);
     assert_output(fixture.repo_path().join("result"), "saved-edited");
     fs::remove_file(fixture.repo_path().join("result")).unwrap();
-    resume(&registry, &id, Some("report")).await;
+    let resumed = resume(&registry, &id, Some("report")).await;
     assert_ne!(
-        Gremlin::from(&id).unwrap().state.state_dir(),
+        resumed.status_view().state_dir,
         dir,
         "stage resume must fork an attempt"
     );
@@ -170,7 +171,7 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
         .as_str()
         .unwrap()
         .to_owned();
-    let child = Gremlin::from(&child_id).unwrap();
+    let child = GremlinView::from(&child_id).unwrap();
     let output = fixture.repo_path().join("run-branch");
     assert!(child.is_finished());
     assert_eq!(child.exit_code(), Some(1));
@@ -191,9 +192,7 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
     fs::write(fixture.repo_path().join("release"), "").unwrap();
     resume(&registry, &child_id, None).await;
     assert_output(&output, "parent-saved");
-    let mut child = Gremlin::from(&child_id).unwrap();
-    child.attach_clean_cmds().unwrap();
-    child.clean(true).await;
+    registry.remove_run(&child_id, true).await.unwrap();
     assert_output(
         fixture.repo_path().join(format!("clean-{child_id}")),
         "parent-saved",
