@@ -216,6 +216,12 @@ impl InactiveRunClaim {
     }
 }
 
+/// Pins live membership while a session parks its chat worker.
+/// Keep this lease only through the synchronous session mutation, never teardown.
+pub(super) struct LiveMembership<'a> {
+    _guard: tokio::sync::RwLockReadGuard<'a, HashMap<String, RunHandle>>,
+}
+
 // ── RunRegistry ─────────────────────────────────────────────────────────
 
 /// Shared registry owning the run map, connection counter, per-id locks, and
@@ -394,16 +400,29 @@ impl RunRegistry {
         })
     }
 
-    /// Swap a run's cancel token. Returns `true` if the id was live.
-    pub(crate) async fn set_run_cancel(&self, id: &str, cancel: Arc<CancelToken>) -> bool {
+    /// Restore only the turn that still owns this registration's cancel token.
+    pub(super) async fn restore_chat_turn_cancel(
+        &self,
+        id: &str,
+        turn: &Arc<CancelToken>,
+        persistent: Arc<CancelToken>,
+    ) -> bool {
         let mut runs = self.runs.write().await;
-        match runs.get_mut(id) {
-            Some(handle) => {
-                handle.cancel = cancel;
-                true
-            }
-            None => false,
+        let Some(handle) = runs.get_mut(id) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&handle.cancel, turn) {
+            return false;
         }
+        handle.cancel = persistent;
+        true
+    }
+
+    pub(super) async fn live_membership(&self, id: &str) -> Option<LiveMembership<'_>> {
+        let guard = self.runs.read().await;
+        guard
+            .contains_key(id)
+            .then_some(LiveMembership { _guard: guard })
     }
 
     // ── Id locks ────────────────────────────────────────────────────────
@@ -520,22 +539,25 @@ impl RunRegistry {
         }
     }
 
-    /// Bind before spawning an externally owned chat stage. On false, do not
-    /// start it. Move the matching sender into the stage task, dropping it only
-    /// after production ends (including panic/abort), not during runner cleanup.
-    pub(crate) async fn bind_run_producer(&self, id: &str, done: oneshot::Receiver<()>) -> bool {
+    /// Admit before spawning: token identity, producer exclusion and token swap
+    /// share the stop lock. Retain the returned sender through all turn cleanup;
+    /// a stage task must also retain a clone until it exits, including panic/abort.
+    pub(super) async fn admit_chat_turn(
+        &self,
+        id: &str,
+        persistent: &Arc<CancelToken>,
+        turn: Arc<CancelToken>,
+    ) -> Option<Arc<oneshot::Sender<()>>> {
         let mut runs = self.runs.write().await;
-        let Some(handle) = runs.get_mut(id) else {
-            return false;
-        };
-        handle.producer_done.retain_mut(|receiver| {
-            matches!(
-                receiver.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            )
-        });
-        handle.producer_done.push(done);
-        true
+        let handle = runs.get_mut(id)?;
+        if !Arc::ptr_eq(&handle.cancel, persistent) || has_active_producers(handle) {
+            return None;
+        }
+        handle.producer_done.clear();
+        let (done, receiver) = oneshot::channel();
+        handle.producer_done.push(receiver);
+        handle.cancel = turn;
+        Some(Arc::new(done))
     }
 
     /// Check membership before parsing, holding `runs` through the change.
@@ -575,8 +597,9 @@ impl RunRegistry {
 
     // ── Stop ────────────────────────────────────────────────────────────
 
-    /// Stop a run: remove from map, cancel/abort task, publish terminal state,
-    /// release log subscription. Returns `None` when the id was not live.
+    /// Remove membership, cancel/join tasks and admitted turns, stop commands,
+    /// flush accounting, drain writers/logs, then publish terminal state.
+    /// Returns `None` when the id was not live.
     pub(crate) async fn stop_run(&self, id: &str) -> Option<StoppedRun> {
         // Completion callbacks also acquire the map lock. Never join while holding it.
         let mut handle = self.runs.write().await.remove(id)?;
@@ -590,7 +613,8 @@ impl RunRegistry {
                 }
             }
         }
-        // Chat stages have no registry-owned task. Unwind them before the cut.
+        // Admitted chat turns retain this barrier through runner cleanup and
+        // stage exit. Never await them under the map lock.
         for producer in handle.producer_done.drain(..) {
             let _ = producer.await;
         }
@@ -793,6 +817,12 @@ impl RunRegistry {
     ) -> Option<Gremlin> {
         let mut runs = self.runs.write().await;
         let handle = runs.get_mut(&id)?;
+        if has_active_producers(handle) {
+            return None;
+        }
+        handle
+            .store
+            .patch(&[state::contracts::ACTIVE_INVOCATIONS.into()], &Map::new());
         handle.cancel = cancel;
         Some(gremlin)
     }
@@ -962,6 +992,15 @@ fn terminal_publication_failure(id: &str, error: &impl std::fmt::Display) -> Str
         },
     );
     diagnostic
+}
+
+fn has_active_producers(handle: &mut RunHandle) -> bool {
+    handle.producer_done.iter_mut().any(|receiver| {
+        matches!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        )
+    })
 }
 
 async fn close_run_log(handle: &mut RunHandle, id: &str) {
@@ -1316,21 +1355,50 @@ mod accounting_barrier_tests {
             .unwrap()
             .state_tx
             .subscribe();
-        let (done_tx, done_rx) = oneshot::channel();
-        assert!(registry.bind_run_producer(&id, done_rx).await);
+        let turn = CancelToken::new();
+        let done_tx = registry
+            .admit_chat_turn(&id, &cancel, turn.clone())
+            .await
+            .unwrap();
+        assert!(
+            !registry
+                .restore_chat_turn_cancel(&id, &CancelToken::new(), cancel.clone())
+                .await
+        );
+        assert!(
+            registry
+                .restore_chat_turn_cancel(&id, &turn, cancel.clone())
+                .await
+        );
+        // Restoring the token cannot admit another turn before cleanup exits.
+        assert!(registry
+            .admit_chat_turn(&id, &cancel, CancelToken::new())
+            .await
+            .is_none());
+        drop(done_tx);
+        let done_tx = registry
+            .admit_chat_turn(&id, &cancel, turn.clone())
+            .await
+            .unwrap();
+        let last_done_tx = done_tx.clone();
         let stopping = {
             let registry = registry.clone();
             let id = id.clone();
             tokio::spawn(async move { registry.stop_run(&id).await })
         };
-        cancel.cancelled().await;
+        turn.cancelled().await;
         assert!(!stopping.is_finished());
         assert_eq!(state.borrow().status, "running");
         // Also proves stop released its map lock before awaiting the producer.
         assert!(!registry.contains_run(&id).await);
-        let (_, late_rx) = oneshot::channel();
-        assert!(!registry.bind_run_producer(&id, late_rx).await);
-        drop(done_tx); // panic/abort releases the barrier by sender destruction.
+        assert!(registry
+            .admit_chat_turn(&id, &cancel, CancelToken::new())
+            .await
+            .is_none());
+        drop(done_tx);
+        assert!(!stopping.is_finished());
+        assert_eq!(state.borrow().status, "running");
+        drop(last_done_tx); // panic/abort releases the barrier by sender destruction.
         tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
             .await
             .unwrap()

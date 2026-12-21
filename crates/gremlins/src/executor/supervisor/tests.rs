@@ -87,7 +87,9 @@ async fn reusable_chat_gremlin_id_returns_none_when_done_turn_has_no_gremlin() {
         done: rx,
         hard: Arc::new(AtomicBool::new(false)),
     };
-    session_task.set_current_turn(turn).await;
+    assert!(session_task.add_chat_id("grem-1").await);
+    assert!(session_task.set_current_turn(turn).await);
+    assert!(session_task.remove_chat_id("grem-1").await);
     // gremlin was stopped externally — chat_gremlins is empty
 
     let result = tokio::time::timeout(
@@ -938,8 +940,8 @@ async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
         done: done_rx,
         hard: Arc::new(AtomicBool::new(false)),
     };
-    session_task.set_current_turn(turn).await;
-    session_task.add_chat_id("chat-stop").await;
+    assert!(session_task.add_chat_id("chat-stop").await);
+    assert!(session_task.set_current_turn(turn).await);
 
     let sessions: super::SessionRegistry = Arc::new(Mutex::new(HashMap::from([(
         session_id,

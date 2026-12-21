@@ -34,8 +34,9 @@ A session's chat gremlin is owned by a single long-lived task
   controller claim or fall back to a fresh prompt. Its nonce is an input
   freshness check, not an attachment lease or display capability.
 - `chat_gremlin_task` loops one `PromptMsg` at a time (racing the persistent
-  cancel token). Between turns the gremlin is *parked* in the session; `run_turn`
-  takes it out at turn start and the `TurnRunner` re-parks it on every exit path.
+  cancel token). It takes the session's parked gremlin without a parking lease;
+  returning it uses session-owned guarded parking, which rejects stale or retired
+  ownership.
 
 ### Turn lifecycle
 
@@ -43,15 +44,20 @@ A session's chat gremlin is owned by a single long-lived task
    session's parked gremlin (matching id + live handle) or calls
    `spawn_fresh_chat_gremlin` to reserve an id, build the gremlin, and start a
    task.
-2. `handle_chat` queues a `PromptMsg`; the task takes the gremlin out of the
-   session, installs a **fresh per-turn child `CancelToken`**, and runs exactly
-   one `next_stage` → `run_chat_stage` loop. The actual stage invocation binds
-   the caller token, stage name and fresh execution ID for input and native bus output.
-3. When the turn completes, cancels, or errors, `TurnRunner` runs the terminal
-   path exactly once: re-park the gremlin, restore the run-map token to the
-   persistent one, clear `current_turn`, signal `done`, and publish the terminal
-   event on the bus (`done` / `ended` / `error`). Request sockets carry only
-   acknowledgments; display readers never participate in terminal cleanup.
+2. `handle_chat` queues a `PromptMsg`. The task takes the parked worker and waits
+   for wake release if applicable. Registry admission then atomically checks live
+   membership and cancel-token identity, granting a producer lifetime spanning
+   setup through cleanup, not just stage execution. The task conditionally installs
+   `CurrentTurn` with a fresh per-turn child `CancelToken`; installation requires
+   eligible session ownership and a vacant turn slot. It runs one
+   `next_stage` → `run_chat_stage` loop. The stage invocation binds the caller
+   token, stage name and fresh execution ID.
+3. On completion, cancellation, or error, `TurnRunner` owns the terminal path:
+   guarded parking, conditional restoration of the matching run-map token and
+   clearing of the matching `current_turn`, `done`, and the terminal bus event
+   (`done` / `ended` / `error`). Retain admitted lifetimes through cleanup.
+   Lost-worker cleanup releases all lifetimes before self-stop to avoid waiting
+   on itself. Request sockets carry acknowledgments, not cleanup authority.
 
 ### Chat gremlin reuse
 
@@ -78,6 +84,9 @@ Two cancel tokens govern a chat gremlin:
   turn's event loop races; soft marks `ChatDefinition::interrupted` and preserves
   the per-turn artifact, hard clears both. Execution teardown revokes input;
   terminal display remains on the event bus.
+
+Stop wakes/cancels admitted work before waiting on the lifetime barrier, including
+work still in setup or terminal cleanup; waiting first can deadlock.
 
 ### Background Bash commands
 
@@ -142,12 +151,17 @@ process environment captured once at startup.
 
 ## Key invariants
 
-- **A gremlin is in exactly one place at a time.** While a turn runs, the
-  gremlin is removed from the session and held by `run_turn`. After the turn,
-  `TurnRunner` re-parks it.
-- **`TurnRunner` owns the terminal path.** Once a turn proceeds, every exit must
-  go through a `TurnRunner` method. A no-receipt wake re-parks before installing
-  any turn state and reports `Empty` to the handler, without a terminal event.
+- **A gremlin has one owner.** `run_turn` holds the worker outside the session;
+  `TurnRunner` returns it only through guarded parking. Only the session actor
+  acquires a separate live-membership lease during reinsert, holding it through
+  the synchronous commit that checks eligible ownership, worker identity and
+  parked-slot vacancy. It drops the lease before replying and never awaits with
+  it held.
+- **`TurnRunner` owns the terminal path.** Every admitted exit retains shared
+  lifetime protection through setup and cleanup. A no-receipt wake uses guarded
+  parking before installing turn state and reports `Empty`, without a terminal event.
+  Registry token restoration and session turn clearing must match the installed
+  token identity; turn installation instead checks eligible ownership and vacancy.
 - **The persistent task is the only driver.** The gremlin is never driven
   outside `chat_gremlin_task`; untargeted `handle_chat` only queues idle prompts,
   while targeted corrections go through exact execution input.

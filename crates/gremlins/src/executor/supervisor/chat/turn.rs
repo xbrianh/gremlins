@@ -11,10 +11,11 @@
 //! For each prompt the task:
 //!
 //! 1. takes the gremlin out of its session,
-//! 2. installs a *fresh* per-turn [`CancelToken`] on it,
-//! 3. runs exactly one agent loop turn (`next_stage` → `run_chat_stage`),
-//!    publishing events to the bus, and
-//! 4. restores the run-map cancel token and re-parks the gremlin.
+//! 2. after wake release, atomically admits setup through cleanup with a fresh
+//!    per-turn [`CancelToken`] and shared producer lifetime,
+//! 3. runs exactly one agent loop turn (`next_stage` → `run_chat_stage`), and
+//! 4. conditionally restores the token and parks under live membership before
+//!    releasing the lifetime and signaling turn completion.
 //!
 //! Two cancel tokens govern the task. A *persistent* token (the handle's
 //! [`ChatGremlinHandle::cancel`]) stops the task for good — when it fires the
@@ -82,10 +83,12 @@ async fn spawn_chat_gremlin_inner(
     session_task: SessionTaskHandle,
     redrive: bool,
 ) -> Option<ChatGremlinHandle> {
-    gremlin
-        .state
-        .store_ref()
-        .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
+    if !redrive {
+        gremlin
+            .state
+            .store_ref()
+            .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
+    }
 
     let id = gremlin.id.to_string();
     let cancel = CancelToken::new();
@@ -205,8 +208,8 @@ fn publish_unstarted_end(id: &str, turn: Option<&str>) {
 
 /// Run exactly one turn for `prompt`, publishing events to the bus.
 ///
-/// Takes the gremlin out of its session, installs a fresh per-turn cancel token
-/// on it, runs the stage, then re-parks it on every exit path.
+/// Takes the worker, resolves wake release, then admits before any backing write.
+/// Completion conditionally restores the token and attempts guarded parking.
 async fn run_turn(
     id: &str,
     persistent: &Arc<CancelToken>,
@@ -275,6 +278,21 @@ async fn run_turn(
         }
     }
 
+    // Admission follows wake release: stop never waits for an acknowledgment.
+    let turn_cancel = CancelToken::new();
+    let Some(producer) = registry
+        .admit_chat_turn(id, persistent, turn_cancel.clone())
+        .await
+    else {
+        if let Some(receipt) = notice_receipt {
+            receipt.restore();
+        }
+        persistent.cancel();
+        drop(gremlin);
+        publish_unstarted_end(id, turn.as_deref());
+        return;
+    };
+
     // ── Prepare the gremlin for this turn ──────────────────────────────
 
     let trusted_section = crate::skills::build_system_prompt_section(&all_skills);
@@ -295,7 +313,6 @@ async fn run_turn(
     }
 
     // A fresh per-turn child cancel token.
-    let turn_cancel = CancelToken::new();
     let (done_tx, done_rx) = watch::channel(false);
     let done_tx = Arc::new(done_tx);
     let hard = Arc::new(AtomicBool::new(false));
@@ -312,7 +329,7 @@ async fn run_turn(
     gremlin.cancel_token = Some(turn_cancel.clone());
 
     // Announce the in-flight turn so cancel / stop / compact can find it.
-    session_task
+    if !session_task
         .set_current_turn(CurrentTurn {
             id: id.to_string(),
             turn: turn.clone(),
@@ -320,7 +337,20 @@ async fn run_turn(
             done: done_rx.clone(),
             hard: hard.clone(),
         })
-        .await;
+        .await
+    {
+        if let Some(receipt) = notice_receipt {
+            receipt.restore();
+        }
+        registry
+            .restore_chat_turn_cancel(id, &turn_cancel, persistent.clone())
+            .await;
+        persistent.cancel();
+        drop(gremlin);
+        drop(producer);
+        publish_unstarted_end(id, turn.as_deref());
+        return;
+    }
 
     let corr_id = turn_corr(id, turn.as_deref());
     let mut runner = TurnRunner::new(TurnRunnerCfg {
@@ -334,7 +364,14 @@ async fn run_turn(
         done: done_tx,
         hard: hard.clone(),
         notice_receipt,
+        producer,
     });
+
+    if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
+        let checkpoint = gremlin.definition.clone_box();
+        runner.stop_before_stage(gremlin, checkpoint).await;
+        return;
+    }
 
     // Refresh the reused gremlin's definition so a `/model`
     // change takes effect on the next turn rather than only after the chat
@@ -368,10 +405,6 @@ async fn run_turn(
     gremlin.runtime_config.default_task_models = None;
     gremlin.runtime_config.limits = limits;
     gremlin.runtime_config.clear_scratchpad = clear_scratchpad;
-    runner
-        .registry
-        .set_run_cancel(&runner.id, runner.turn_cancel.clone())
-        .await;
     if !wake {
         let command_context = gremlin.command_context(Some(gremlin.env.clone()));
         for requested in &requested_skills {
@@ -482,16 +515,6 @@ async fn run_turn(
         model,
     );
     runner.bind_corr(invocation.corr_id());
-    #[cfg(test)]
-    session_task
-        .set_current_turn(CurrentTurn {
-            id: id.to_owned(),
-            turn: runner.turn.clone(),
-            cancel: runner.turn_cancel.clone(),
-            done: done_rx,
-            hard,
-        })
-        .await;
     runner
         .write_event(EventKind::TurnStarted {
             stage_run_id: invocation.stage_run_id.clone(),
@@ -515,6 +538,13 @@ async fn run_turn(
             .await;
     }
 
+    if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
+        drop(invocation);
+        runner
+            .stop_before_stage(gremlin, definition_checkpoint)
+            .await;
+        return;
+    }
     runner.run(stage, gremlin, invocation, client).await;
 }
 

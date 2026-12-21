@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinError;
 
 use crate::clients::cancel::CancelToken;
@@ -34,6 +34,12 @@ mod tests;
 
 type RunTaskOutput = (Result<(), RunError>, Gremlin);
 
+// Field order also protects a spawned future that is dropped before its first poll.
+struct StageProducer {
+    invocation: Option<StageInvocation>,
+    _lifetime: Arc<oneshot::Sender<()>>,
+}
+
 /// Owns re-parking, cancel-token restoration, and completion notification.
 pub(super) struct TurnRunner {
     pub(super) id: String,
@@ -46,6 +52,7 @@ pub(super) struct TurnRunner {
     done: Arc<watch::Sender<bool>>,
     hard: Arc<AtomicBool>,
     notice_receipt: Option<NoticeReceipt>,
+    producer: Option<Arc<oneshot::Sender<()>>>,
 }
 
 pub(super) struct TurnRunnerCfg {
@@ -59,6 +66,7 @@ pub(super) struct TurnRunnerCfg {
     pub done: Arc<watch::Sender<bool>>,
     pub hard: Arc<AtomicBool>,
     pub notice_receipt: Option<NoticeReceipt>,
+    pub producer: Arc<oneshot::Sender<()>>,
 }
 
 impl TurnRunner {
@@ -74,6 +82,7 @@ impl TurnRunner {
             done: cfg.done,
             hard: cfg.hard,
             notice_receipt: cfg.notice_receipt,
+            producer: Some(cfg.producer),
         }
     }
 
@@ -126,13 +135,10 @@ impl TurnRunner {
         // Retain these outside the stage task: panic/abort drops its Gremlin.
         let accounting = Arc::clone(&gremlin.accounting);
         let store = gremlin.state.store_handle();
-        let (producer_done, producer_rx) = tokio::sync::oneshot::channel();
-        if !self.registry.bind_run_producer(&self.id, producer_rx).await {
-            self.persistent.cancel();
-            self.abort(gremlin, "run stopped before stage started")
-                .await;
-            return;
-        }
+        let production = StageProducer {
+            invocation: Some(invocation),
+            _lifetime: self.producer.as_ref().expect("admitted turn").clone(),
+        };
         if let Some(chat) = gremlin
             .definition
             .as_any_mut()
@@ -141,10 +147,10 @@ impl TurnRunner {
             chat.save_compaction_prompt_tokens();
         }
         let mut task = tokio::spawn(async move {
+            let mut production = production;
+            let invocation = production.invocation.take().expect("stage invocation");
             let result = run_chat_stage_with_client(&stage, &mut gremlin, invocation, client).await;
-            // Stop waits for this sender, not TurnRunner cleanup (which can
-            // itself call stop_run when the task loses its Gremlin).
-            drop(producer_done);
+            drop(production);
             (result, gremlin)
         });
         let mut saw_done = false;
@@ -180,6 +186,10 @@ impl TurnRunner {
             None
         };
         let (gremlin, mut end) = self.classify_task_result(result, saw_done);
+        let lost_worker = gremlin.is_none();
+        if lost_worker {
+            self.persistent.cancel();
+        }
         if let Some(error) = accounting_error {
             let message = format!("accounting flush failed: {error}");
             super::super::lifecycle::record_run_error(&self.id, &store, &message);
@@ -204,6 +214,9 @@ impl TurnRunner {
         };
         if discard {
             self.restore_notices();
+            if let Some(turn_num) = turn_num {
+                chat_conversation::clear_chat_turn_artifact(store.as_ref(), turn_num).await;
+            }
         }
         if let Some(mut gremlin) = gremlin {
             if !matches!(end, TurnEnd::Complete) {
@@ -213,21 +226,7 @@ impl TurnRunner {
                     chat.restore_compaction_prompt_tokens();
                 }
             }
-            if discard {
-                if let Some(turn_num) = turn_num {
-                    chat_conversation::clear_chat_turn_artifact(
-                        gremlin.state.store_ref(),
-                        turn_num,
-                    )
-                    .await;
-                }
-            }
             self.reinsert(gremlin).await;
-        } else {
-            // The stage task lost its gremlin. Retire the prompt task rather
-            // than accepting further turns that can never execute.
-            self.persistent.cancel();
-            let _ = self.registry.stop_run(&self.id).await;
         }
         match end {
             TurnEnd::Complete => {}
@@ -238,6 +237,12 @@ impl TurnRunner {
                 .await;
             }
             TurnEnd::Failed(message) => self.publish_failure(&self.corr_id, message),
+        }
+        // All stage and cleanup writes precede release. Self-stop must not
+        // await the receiver while retaining its own sender.
+        self.producer.take();
+        if lost_worker {
+            let _ = self.registry.stop_run(&self.id).await;
         }
         self.clear_turn_and_signal().await;
     }
@@ -340,7 +345,8 @@ impl TurnRunner {
         emit_corr_event(corr, EventKind::Ended { reason: message });
     }
 
-    async fn clear_turn_and_signal(&self) {
+    async fn clear_turn_and_signal(&mut self) {
+        self.producer.take();
         self.session_task
             .clear_current_turn(self.turn_cancel.clone())
             .await;
@@ -355,15 +361,20 @@ impl TurnRunner {
         }
     }
 
-    async fn restore_run_cancel(&self) {
+    async fn restore_run_cancel(&self) -> bool {
         self.registry
-            .set_run_cancel(&self.id, self.persistent.clone())
-            .await;
+            .restore_chat_turn_cancel(&self.id, &self.turn_cancel, self.persistent.clone())
+            .await
     }
 
     async fn reinsert(&self, mut gremlin: Gremlin) {
         gremlin.cancel_token = None;
-        self.restore_run_cancel().await;
-        self.session_task.reinsert_gremlin(&self.id, gremlin).await;
+        if !self.restore_run_cancel().await {
+            self.persistent.cancel();
+            return;
+        }
+        if !self.session_task.reinsert_gremlin(&self.id, gremlin).await {
+            self.persistent.cancel();
+        }
     }
 }

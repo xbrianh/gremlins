@@ -67,18 +67,29 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
         registry.clone(),
         None,
     );
+    let persistent = CancelToken::new();
+    let turn_cancel = CancelToken::new();
+    let gremlin = registry
+        .register_chat_gremlin(id.clone(), gremlin, persistent.clone())
+        .await;
+    assert!(session.add_chat_id(&id).await);
+    let producer = registry
+        .admit_chat_turn(&id, &persistent, turn_cancel.clone())
+        .await
+        .unwrap();
     let (_subscriber, mut events) = subscribe_run(&id);
     let mut runner = TurnRunner::new(TurnRunnerCfg {
         corr_id: CorrId::new().with_run(&id).with_turn_token("setup"),
         id,
         turn: Some("setup".into()),
-        turn_cancel: CancelToken::new(),
-        persistent: CancelToken::new(),
+        turn_cancel,
+        persistent,
         registry,
         session_task: session.clone(),
         done: Arc::new(watch::channel(false).0),
         hard: Arc::default(),
         notice_receipt: None,
+        producer,
     });
     runner.turn_cancel.cancel();
     runner.stop_before_stage(gremlin, checkpoint).await;

@@ -131,6 +131,12 @@ Each `RunHandle` carries:
 - The gremlin's `StateStore`
 - An optional shared `BackgroundCommands` table (session chat only)
 
+Chat turns hold a shared admitted lifetime from setup through terminal cleanup,
+not just stage execution. Registry admission atomically checks live membership
+and cancel-token identity and grants exclusion against stop; an ID alone is not
+authority. Stop cancels producers before waiting on the admitted-lifetime barrier,
+so blocked setup and execution can wake and release their lifetimes.
+
 Stop cleanup first cancels/joins the active run task and chat producers, then
 stops table-owned commands. The table signals every process group before
 awaiting any pump; pumps reap, drain output, and close streams. Only then flush
@@ -277,9 +283,15 @@ Retired-run events and stale replies must be ignored.
   input). The session id uses a `sess-` prefix to never collide with gremlin
   ids.
 - **Chat gremlins are session-scoped.** A session owns its chat
-  gremlins (in `session_task.rs::SessionState`); they are parked in
-  `chat_gremlins` between turns. A turn
-  removes its gremlin while running and re-inserts it when done.
+  gremlins (in `session_task.rs::SessionState`). The driver takes a parked worker,
+  waits for wake release if applicable, then obtains registry admission before
+  conditionally installing the current turn. Installation requires eligible session
+  ownership and a vacant turn slot. The admitted producer lifetime spans setup
+  through cleanup; only the session actor acquires a separate live-membership
+  lease during reinsert, checking eligible ownership, worker identity and vacancy
+  before parking. Run-map token restoration and session turn clearing check token
+  identity; stale cleanup cannot overwrite a replacement. Lost-worker cleanup
+  releases all admitted lifetimes before self-stop, avoiding a wait on itself.
 - **Display is not input authority.** Bus display/lifecycle frames carry identity
   and descriptive `stage_type`, never a writable capability. Agent type does not
   guarantee backend input support or continued liveness.

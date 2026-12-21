@@ -1,8 +1,266 @@
 use super::super::create_chat_gremlin;
 use super::*;
 use crate::model_uri::ModelURI;
+use std::future::Future;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+struct DriverBackend {
+    entered: mpsc::UnboundedSender<()>,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+    panic: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::clients::backend::Backend for DriverBackend {
+    async fn run(
+        &self,
+        _: crate::clients::backend::RunParams,
+        _: crate::clients::interactive::InteractiveSession,
+    ) -> Result<crate::clients::protocol::CompletedRun, crate::clients::backend::ClientError> {
+        let release = self.release.lock().unwrap().take().unwrap();
+        self.entered.send(()).unwrap();
+        release.await.unwrap();
+        assert!(!self.panic, "scripted lost chat worker");
+        Ok(serde_json::from_value(serde_json::json!({
+            "exit_code": 0, "text_result": "complete"
+        }))
+        .unwrap())
+    }
+
+    fn model(&self) -> &str {
+        "driver-race"
+    }
+}
+
+async fn real_driver_race(panic: bool) {
+    use crate::events::{subscribe_run, EventKind, Recv};
+    use crate::executor::gremlin::GremlinView;
+    use crate::executor::supervisor::{chat::spawn_chat_gremlin, prompt_msg::PromptMsg};
+    use crate::test_support::within;
+
+    let sandbox = crate::test_support::Sandbox::new();
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let actual = spawn_session_task(
+        sandbox.path().into(),
+        "sess-driver-race".into(),
+        registry.clone(),
+        None,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = SessionTaskHandle::new(tx);
+    let (parking_tx, mut parking_rx) = mpsc::unbounded_channel();
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let target = actual.clone();
+    let mailbox = tokio::spawn(async move {
+        let mut initial_parking = true;
+        let mut accepted_cancel = None;
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                SessionTaskMsg::AddChatId { id, respond } => {
+                    let _ = respond.send(target.add_chat_id(&id).await);
+                }
+                SessionTaskMsg::ReinsertGremlin { .. } if !initial_parking => {
+                    parking_tx
+                        .send(msg)
+                        .unwrap_or_else(|_| panic!("test parking receiver closed"));
+                }
+                SessionTaskMsg::ReinsertGremlin {
+                    id,
+                    gremlin,
+                    respond,
+                } => {
+                    initial_parking = false;
+                    let _ = respond.send(target.reinsert_gremlin(&id, gremlin).await);
+                }
+                SessionTaskMsg::ChatHandleOp {
+                    op: ChatHandleOp::Set(handle),
+                    respond,
+                } => {
+                    let reply = target.chat_handle_op(ChatHandleOp::Set(handle)).await;
+                    let _ = respond.send(reply);
+                }
+                SessionTaskMsg::TakeGremlin { id, respond } => {
+                    let _ = respond.send(target.take_gremlin(&id).await);
+                }
+                SessionTaskMsg::SetCurrentTurn { turn, respond } => {
+                    let cancel = turn.cancel.clone();
+                    let done = turn.done.clone();
+                    let accepted = target.set_current_turn(turn).await;
+                    if accepted {
+                        accepted_cancel = Some(cancel.clone());
+                        turn_tx.send((cancel, done)).unwrap();
+                    }
+                    let _ = respond.send(accepted);
+                }
+                SessionTaskMsg::ClearCurrentTurn { cancel, respond } => {
+                    let matches = accepted_cancel
+                        .as_ref()
+                        .is_some_and(|accepted| Arc::ptr_eq(accepted, &cancel));
+                    target.clear_current_turn(cancel.clone()).await;
+                    if matches {
+                        accepted_cancel = None;
+                        clear_tx.send(cancel).unwrap();
+                    }
+                    let _ = respond.send(matches);
+                }
+                _ => panic!("unexpected real driver session operation"),
+            }
+        }
+    });
+    let id = registry.reserve_chat_id().await.unwrap();
+    let model = format!(
+        "model://anthropic/driver-race-{}",
+        crate::executor::state::token_hex(8)
+    );
+    let (entered, mut entered_rx) = mpsc::unbounded_channel();
+    let (release, released) = oneshot::channel();
+    crate::clients::client::install_test_backend(
+        &model,
+        Arc::new(DriverBackend {
+            entered,
+            release: Mutex::new(Some(released)),
+            panic,
+        }),
+    );
+    let model = ModelURI::parse(&model).unwrap();
+    let gremlin = create_chat_gremlin(
+        &id,
+        &model,
+        "helpful",
+        sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    let view = GremlinView::from(&id).unwrap();
+    let (_subscriber, mut events) = subscribe_run(&id);
+    let handle = within(
+        10,
+        "spawn real chat driver",
+        spawn_chat_gremlin(gremlin, registry.clone(), session),
+    )
+    .await
+    .unwrap();
+    assert!(
+        handle
+            .send(PromptMsg {
+                wake_decision: None,
+                text: "run scripted turn".into(),
+                context: String::new(),
+                turn: Some("race-turn".into()),
+                chat_model: model,
+                task_models: None,
+                limits: Default::default(),
+                clear_scratchpad: false,
+                tool_hooks: None,
+                system_prompt: "helpful".into(),
+                project_root: sandbox.path().into(),
+                env: HashMap::new(),
+                requested_skills: Vec::new(),
+                all_skills: Arc::new(Vec::new()),
+            })
+            .await
+    );
+    within(10, "backend entered", entered_rx.recv())
+        .await
+        .unwrap();
+    let (cancel, mut done) = within(10, "current turn installed", turn_rx.recv())
+        .await
+        .unwrap();
+    assert!(!*done.borrow());
+    assert!(!view.is_finished());
+    release.send(()).unwrap();
+
+    if !panic {
+        let parking = within(10, "post-stage parking request", parking_rx.recv())
+            .await
+            .unwrap();
+        let mut stop = Box::pin(registry.stop_run(&id));
+        std::future::poll_fn(|cx| {
+            assert!(
+                stop.as_mut().poll(cx).is_pending(),
+                "stop must wait for runner cleanup"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(!registry.contains_run(&id).await);
+        assert!(!view.is_finished());
+        assert!(!*done.borrow());
+        let SessionTaskMsg::ReinsertGremlin {
+            id: parked_id,
+            gremlin,
+            respond,
+        } = parking
+        else {
+            unreachable!();
+        };
+        assert_eq!(parked_id, id);
+        assert!(
+            !within(
+                10,
+                "reject parking after removal",
+                actual.reinsert_gremlin(&id, gremlin)
+            )
+            .await
+        );
+        respond.send(false).unwrap();
+        within(10, "stop finishes after cleanup", stop).await;
+    }
+    within(10, "turn completion", done.wait_for(|done| *done))
+        .await
+        .unwrap();
+    let cleared = within(10, "matching current turn clear", clear_rx.recv())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&cancel, &cleared));
+    assert!(actual.get_current_turn().await.is_none());
+    assert!(!registry.contains_run(&id).await);
+    assert!(view.is_finished());
+    assert!(actual.get_chat_gremlin_keys().await.is_empty());
+    if panic {
+        let mut failure = false;
+        within(10, "lost worker failure and Ended", async {
+            loop {
+                let Recv::Event(event) = events.recv().await else {
+                    panic!("event bus closed")
+                };
+                match event.into_kind() {
+                    EventKind::Error { message, turn } => {
+                        assert_eq!(turn.as_deref(), Some("race-turn"));
+                        assert_eq!(message, "agent panicked");
+                        failure = true;
+                    }
+                    EventKind::Ended { reason } => {
+                        assert!(failure);
+                        assert_eq!(reason, "agent panicked");
+                        break;
+                    }
+                    EventKind::Done { .. } => panic!("lost worker cannot succeed"),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(parking_rx.try_recv().is_err());
+    }
+    actual.teardown(true).await;
+    mailbox.abort();
+    let _ = mailbox.await;
+}
+
+#[tokio::test]
+async fn real_driver_stop_waits_for_post_stage_parking_and_matching_clear() {
+    real_driver_race(false).await;
+}
+
+#[tokio::test]
+async fn real_driver_lost_worker_releases_producer_before_self_stop() {
+    real_driver_race(true).await;
+}
 
 #[tokio::test]
 async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
@@ -393,6 +651,7 @@ async fn replacement_commit_after_close_does_not_publish_reservation() {
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let session = spawn_session_task(dir.path().into(), "sess-owner".into(), registry, None);
+    assert!(session.add_chat_id("chat-old").await);
     let cancel = CancelToken::new();
     let (done, done_rx) = watch::channel(false);
     session

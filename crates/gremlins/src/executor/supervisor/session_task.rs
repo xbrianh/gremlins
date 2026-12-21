@@ -212,6 +212,13 @@ impl SessionState {
         }
     }
 
+    fn owns_active_chat(&self, id: &str) -> bool {
+        !self.closed
+            && !self.torn_down
+            && self.retirement_done.is_none()
+            && self.chat_ids.contains(id)
+    }
+
     fn release_input_claims(&mut self) {
         for claim in self
             .input_claims
@@ -411,7 +418,7 @@ pub(crate) enum SessionTaskMsg {
     },
     SetCurrentTurn {
         turn: CurrentTurn,
-        respond: oneshot::Sender<()>,
+        respond: oneshot::Sender<bool>,
     },
     /// Clear `current_turn` if it still points at `cancel` (Arc identity).
     ClearCurrentTurn {
@@ -572,16 +579,17 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(None)
     }
 
-    pub(crate) async fn set_current_turn(&self, turn: CurrentTurn) {
+    /// Install a turn only while the session is open, owns its id, and is idle.
+    pub(crate) async fn set_current_turn(&self, turn: CurrentTurn) -> bool {
         let (respond, rx) = oneshot::channel();
         if self
             .tx
             .send(SessionTaskMsg::SetCurrentTurn { turn, respond })
             .is_err()
         {
-            return;
+            return false;
         }
-        let _ = rx.await;
+        rx.await.unwrap_or(false)
     }
 
     pub(crate) async fn clear_current_turn(&self, cancel: Arc<CancelToken>) {
@@ -927,16 +935,13 @@ async fn run_session_task(
                 gremlin,
                 respond,
             } => {
-                // Re-insert only if the session still owns the id *and* the
-                // run-map entry is still live. The run map lives in the shared
-                // registry, so ask it before mutating our own state.
-                let owned = state.chat_ids.contains(&id);
-                let live = owned && registry.contains_run(&id).await;
-                // Re-check ownership after the registry await: this handler
-                // awaits, so other session messages (e.g. `RemoveChatId` from
-                // a control-side stop or a racing teardown) can be processed
-                // while we wait and invalidate the earlier check.
-                let reinserted = if live && state.chat_ids.contains(&id) {
+                let membership = registry.live_membership(&id).await;
+                // Pin registry membership through the synchronous parking commit.
+                let reinserted = if membership.is_some()
+                    && state.owns_active_chat(&id)
+                    && gremlin.id.as_str() == id
+                    && !state.chat_gremlins.contains_key(&id)
+                {
                     // Commit the session chat identity only once registration succeeds.
                     if state.reserved_chat_run_id.as_deref() == Some(id.as_str()) {
                         state.reserved_chat_run_id = None;
@@ -946,6 +951,7 @@ async fn run_session_task(
                 } else {
                     false
                 };
+                drop(membership);
                 let _ = respond.send(reinserted);
             }
 
@@ -959,8 +965,11 @@ async fn run_session_task(
             }
 
             SessionTaskMsg::SetCurrentTurn { turn, respond } => {
-                state.current_turn = Some(turn);
-                let _ = respond.send(());
+                let accepted = state.owns_active_chat(&turn.id) && state.current_turn.is_none();
+                if accepted {
+                    state.current_turn = Some(turn);
+                }
+                let _ = respond.send(accepted);
             }
 
             SessionTaskMsg::ClearCurrentTurn { cancel, respond } => {
