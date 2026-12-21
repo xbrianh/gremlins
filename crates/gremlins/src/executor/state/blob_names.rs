@@ -43,22 +43,29 @@ pub(super) fn replacement_blob_name(blob: ReservedBlob) -> Result<&'static str, 
     }
 }
 
-/// Reserved streams remain readable, but generic mutation must not bypass CAS.
+/// Reserved storage remains readable, but generic mutation must not bypass its locks.
 pub(super) fn validate_blob_write_name(name: &str) -> Result<(), StateError> {
     validate_blob_name(name)?;
     let reserved = super::history::journal_name(super::history::JOURNAL_SLOT)?;
     let mut components = Path::new(name)
         .components()
         .filter(|component| !matches!(component, std::path::Component::CurDir));
-    if components.next().is_some_and(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case(reserved))
-    }) {
-        return Err(StateError::Other(format!(
-            "reserved stream cannot be mutated as a blob: {name:?}"
-        )));
+    if let Some(first) = components
+        .next()
+        .and_then(|component| component.as_os_str().to_str())
+    {
+        let kind = if first.eq_ignore_ascii_case(reserved) {
+            Some("stream")
+        } else if first.eq_ignore_ascii_case(REGISTRY) {
+            Some("registry")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            return Err(StateError::Other(format!(
+                "reserved {kind} cannot be mutated as a blob: {name:?}"
+            )));
+        }
     }
     Ok(())
 }

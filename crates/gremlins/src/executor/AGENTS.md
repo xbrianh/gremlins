@@ -349,6 +349,13 @@ use shared blocking writers, prepare the encoded registry and reconciled checkpo
 under one data guard, then check the lease before installing both together. Without
 an override object the checkpoint stays untouched; decode, collision and cancelled
 admission failures install neither value.
+`state/blob_names.rs` alone owns the physical reservation: generic
+`publish_blob_if_absent`, `delete_blob` and `append_stream` reject the base registry
+and reserved history stream before side effects, even when absent. After ordinary
+name validation, the first non-current-directory component is compared with ASCII
+case-insensitive equality; descendants are reserved, unrelated nested basenames
+and similar prefixes are not. Both backends use the shared write validator;
+generic reads and dedicated, guarded registry operations remain available.
 `state/artifacts.rs` owns filesystem registry I/O. Explicit filesystem
 registry edits hold registry then checkpoint locks, replace the registry first, and
 replace the checkpoint only when reconciliation finds an object override map (even

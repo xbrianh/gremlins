@@ -2308,6 +2308,9 @@ mod tests {
             ".//progress-history.jsonl",
             "progress-history.jsonl/",
             "progress-history.jsonl/part",
+            "registry.json",
+            "./REGISTRY.JSON",
+            "registry.json/part",
         ] {
             assert!(
                 store.publish_blob_if_absent(name, b"bypass").is_err(),

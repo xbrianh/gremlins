@@ -475,6 +475,13 @@ pub struct Checkout {
 /// The set of operations that the executor runtime requires from a storage
 /// backend: state.json reads/writes, blob I/O, and artifact registry
 /// operations.
+///
+/// Generic mutations (`publish_blob_if_absent`, `delete_blob`, `append_stream`)
+/// reject the base registry and reserved history stream before any side effects,
+/// even when absent. `blob_names` owns this physical reservation: after ordinary
+/// name validation, compare the first non-current-directory component using ASCII
+/// case-insensitive equality, including descendants but not unrelated nested names
+/// or similar prefixes. Generic reads and dedicated registry operations remain available.
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync + Debug {
     /// Wait for registered backing jobs, including queued writes whose calling
