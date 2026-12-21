@@ -75,6 +75,24 @@ impl AttemptPin {
         Self { directory }
     }
 
+    pub(in crate::executor) fn edit_saved_script_helper(&self) {
+        let store = FileSystemStateStore::from_path(self.directory.clone());
+        store
+            .delete_blob("bin/lib/common.sh")
+            .expect("delete saved script helper");
+        assert!(store
+            .publish_blob_if_absent("bin/lib/common.sh", b"VALUE='saved-edited'\n")
+            .expect("publish edited saved script helper"));
+    }
+
+    pub(in crate::executor) fn recorded_root_branch_child_id(&self) -> String {
+        Value::Object(strict_record(&self.directory))
+            .pointer("/cursor/branches/branch/cursor_run_id")
+            .and_then(Value::as_str)
+            .expect("recorded root branch child ID is a string")
+            .to_owned()
+    }
+
     pub(in crate::executor) fn definition_mirror(&self) -> Vec<u8> {
         fs::read(self.directory.join("definition.json")).expect("read definition mirror")
     }

@@ -3,6 +3,7 @@
 
 use crate::executor::{
     gremlin::{Gremlin, GremlinConfig, GremlinView, LandPreparation},
+    state::AttemptPin,
     supervisor::{handle_resume, run_registry::RunRegistry},
 };
 use crate::{config, definition::StaticDefinition, test_support::GitSandbox};
@@ -100,9 +101,12 @@ async fn saved_scripts_init_to_completion_uses_snapshot_and_makes_nonexec_runnab
     }
     scripts(&fixture, "original");
     let mut run = init(&fixture);
+    let id = run.id.to_string();
     scripts(&fixture, "project-edited");
-    assert_eq!(run.run(None).await.unwrap(), 0);
-    assert!(run.is_finished());
+    let result = run.run(None).await;
+    drop(run);
+    assert_eq!(result.unwrap(), 0);
+    assert!(GremlinView::from(&id).unwrap().is_finished());
     assert_output(fixture.repo_path().join("result"), "original");
 }
 
@@ -115,31 +119,26 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
     scripts(&fixture, "original");
     let mut run = init(&fixture);
     let id = run.id.to_string();
-    assert!(run.run(None).await.is_err());
-    assert!(run.is_finished());
-    assert_output(fixture.repo_path().join("result"), "original");
-    // These are deliberately operator edits to the saved, editable script blobs.
-    let dir = run.status_view().state_dir;
-    run.state
-        .store_ref()
-        .delete_blob("bin/lib/common.sh")
-        .unwrap();
-    run.state
-        .store_ref()
-        .publish_blob_if_absent("bin/lib/common.sh", b"VALUE='saved-edited'\n")
-        .unwrap();
+    let result = run.run(None).await;
     drop(run);
+    assert!(result.is_err());
+    assert!(GremlinView::from(&id).unwrap().is_finished());
+    assert_output(fixture.repo_path().join("result"), "original");
+    let (registry, _shutdown) = registry();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let original = AttemptPin::select(claim.id());
+    original.edit_saved_script_helper();
+    drop(claim);
     scripts(&fixture, "project-edited");
     fs::write(fixture.repo_path().join("release"), "").unwrap();
-    let (registry, _shutdown) = registry();
-    let resumed = resume(&registry, &id, None).await;
-    assert_eq!(resumed.status_view().state_dir, dir);
+    resume(&registry, &id, None).await;
+    assert_eq!(AttemptPin::select(&id), original);
     assert_output(fixture.repo_path().join("result"), "saved-edited");
     fs::remove_file(fixture.repo_path().join("result")).unwrap();
-    let resumed = resume(&registry, &id, Some("report")).await;
+    resume(&registry, &id, Some("report")).await;
     assert_ne!(
-        resumed.status_view().state_dir,
-        dir,
+        AttemptPin::select(&id),
+        original,
         "stage resume must fork an attempt"
     );
     assert_output(fixture.repo_path().join("result"), "saved-edited");
@@ -162,22 +161,21 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
     }
     scripts(&fixture, "parent-saved");
     let mut parent = init(&fixture);
+    let id = parent.id.to_string();
     let (registry, _shutdown) = registry();
     parent.runtime_config.registry = Some(registry.clone());
     scripts(&fixture, "project-edited");
-    assert!(parent.run(None).await.is_err());
-    let cursor = parent.state.read_field("cursor").unwrap();
-    let child_id = cursor["branches"]["branch"]["cursor_run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let result = parent.run(None).await;
+    drop(parent);
+    assert!(result.is_err());
+    let parent = AttemptPin::select(&id);
+    let child_id = parent.recorded_root_branch_child_id();
     let child = GremlinView::from(&child_id).unwrap();
     let output = fixture.repo_path().join("run-branch");
     assert!(child.is_finished());
     assert_eq!(child.exit_code(), Some(1));
     assert_output(&output, "parent-saved");
     drop(child);
-    drop(parent);
     let land = LandPreparation::open(&child_id).unwrap();
     let saved_scripts = land.materialize_scripts().unwrap();
     let scripts_path = saved_scripts.path().to_path_buf();
