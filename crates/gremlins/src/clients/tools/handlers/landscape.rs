@@ -145,13 +145,13 @@ fn landscape_sync(
 mod tests {
     use super::*;
 
-    /// No default and no explicit `token_budget` → unlimited (no cap error).
+    /// No default and no explicit `token_budget` → unlimited.
     #[test]
     fn token_budget_no_config_no_explicit_is_unlimited() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result = landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, None).unwrap();
-        assert!(!result.is_empty());
+        assert!(result.contains("fn|main"), "{result}");
     }
 
     /// Caller supplies `token_budget` → it overrides the default.
@@ -170,12 +170,12 @@ mod tests {
             Some(0),
         )
         .unwrap();
-        assert!(!result.is_empty());
+        assert!(result.contains("fn|main"), "{result}");
     }
 
-    /// Token budget of zero returns `Error: budget exceeded`.
+    /// Even a zero budget returns a notice directing callers to narrower paths.
     #[test]
-    fn token_budget_zero_exceeds() {
+    fn token_budget_zero_returns_omission_notice() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result = landscape_sync(
@@ -184,18 +184,24 @@ mod tests {
             r#"{"file_path":".","token_budget":0}"#,
             None,
         )
-        .unwrap_err();
-        assert!(result.contains("Error: budget exceeded"), "{result}");
+        .unwrap();
+        assert_eq!(
+            result,
+            "1 entries omitted. Call Landscape on a subdirectory or file to see them.\n"
+        );
     }
 
     /// With no explicit `token_budget`, the supplied default applies.
-    /// A zero default caps everything, proving the fallback is consulted.
+    /// A zero default omits the file, proving the fallback is consulted.
     #[test]
     fn token_budget_falls_back_to_config_default() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result =
-            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap_err();
-        assert!(result.contains("Error: budget exceeded"), "{result}");
+            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap();
+        assert_eq!(
+            result,
+            "1 entries omitted. Call Landscape on a subdirectory or file to see them.\n"
+        );
     }
 }
