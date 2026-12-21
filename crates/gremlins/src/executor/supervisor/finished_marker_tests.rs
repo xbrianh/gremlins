@@ -15,7 +15,7 @@ use crate::{
     executor::state::{
         contracts::{
             CheckpointAppend, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
-            MissingArtifact, StateError, StateStore, FINISHED_MARKER,
+            MissingArtifact, StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
         },
         StateData,
     },
@@ -147,7 +147,26 @@ impl StateStore for CountingStore {
     }
 
     delegate!(inner, fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
-    delegate!(inner, fn replace_checkpoint(&self, expected: &CheckpointVersion, bytes: &[u8]) -> Result<CheckpointWrite, StateError>);
+    fn replace_checkpoint(
+        &self,
+        expected: &CheckpointVersion,
+        bytes: &[u8],
+    ) -> Result<CheckpointWrite, StateError> {
+        let candidate: Map<String, Value> = serde_json::from_slice(bytes)?;
+        let terminal = candidate
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .is_some_and(|exit| {
+                candidate.get("status").and_then(Value::as_str)
+                    == Some(if exit == 0 { "done" } else { "stopped" })
+            })
+            && candidate.get("ended_at").is_some_and(Value::is_string)
+            && !candidate.contains_key(ACTIVE_INVOCATIONS);
+        if terminal && self.fault == TerminalFault::Patch {
+            return Err(injected_error("patch"));
+        }
+        self.inner.replace_checkpoint(expected, bytes)
+    }
     delegate!(inner, fn replace_checkpoint_with_append(&self, expected: &CheckpointVersion, bytes: &[u8], append: &CheckpointAppend) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
@@ -208,12 +227,7 @@ impl StateStore for CountingStore {
     delegate!(inner, fn blob_uri_display(&self, name: &str) -> String);
     delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
 
-    fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError> {
-        if fields.contains_key("exit_code") && self.fault == TerminalFault::Patch {
-            return Err(injected_error("patch"));
-        }
-        self.inner.try_patch(delete, fields)
-    }
+    delegate!(inner, fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>);
 
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         self.inner.data_uri(key).await

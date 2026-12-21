@@ -21,12 +21,17 @@ pub type CancellationToken = Arc<crate::clients::CancelToken>;
 /// store-writing tasks. Out-of-band writers are not covered.
 ///
 /// `Gremlin` owns terminal-field meaning, ordering and marker-collision policy.
-/// Using the caller's exact borrowed store, it checks the terminal-field patch,
-/// then calls `publish_blob_if_absent` and requires `true`. Patch failure prevents
-/// marker publication; publication errors and `false` collisions fail completion.
-/// These writes are not transactional: terminal fields, even `exit_code = 0`,
-/// may remain committed without a marker after publication failure. The backend
-/// supplies storage primitives only, not terminal lifecycle policy.
+/// On the exact retained backing, its terminal publisher validates the checkpoint's
+/// string ID against its owning run. Conditional full checkpoint replacement guards
+/// the original `attempt`, `status`, `exit_code`, `ended_at` and `active_invocations`,
+/// including missing versus null. Only explicit version conflicts trigger fresh
+/// reads and merges of unrelated sibling edits; guarded-field changes fail.
+/// It checks marker absence before each write; only `Applied` permits marker-last
+/// `publish_blob_if_absent`, requiring `true`. Errors never retry, including read
+/// or decode errors, uncertain durability and marker failures or `false` collisions.
+/// These separate writes are not atomic: terminal fields, even `exit_code = 0`,
+/// may remain committed without a marker. The backend supplies storage primitives
+/// only, not terminal lifecycle policy.
 ///
 /// Direct callers receive publication errors. Registry-managed publication
 /// failure yields a failed receipt, stopped watch state and one failure event,

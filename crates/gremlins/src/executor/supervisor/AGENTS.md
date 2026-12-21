@@ -171,8 +171,17 @@ its string-read semantics, without constructing a client. Consuming
 `TerminalOwner::finish` drains store writers, releases its accounting slot,
 closes/joins the run log, removes the registered run log-level override even if
 close fails, and invokes Gremlin's private publisher exactly once:
-fallibly patch terminal fields and clear active invocations, then publish the
-finished marker. Session teardown and chat replacement
+validate the checkpoint's string ID against its owning run on the exact retained
+backing, then conditionally replace the full checkpoint with terminal fields and
+cleared active invocations. The original `attempt`, `status`, `exit_code`,
+`ended_at` and `active_invocations` are guarded, including missing versus null.
+Only explicit version conflicts trigger fresh reads and merges of unrelated
+sibling edits; guarded-field changes fail. Marker absence is checked before each
+write; only `Applied` permits marker-last `publish_blob_if_absent`, requiring
+`true`. Errors never retry, including uncertain durability and marker failures
+or `false` collisions. These separate writes are not atomic: terminal fields,
+even `exit_code = 0`, may remain committed without a marker.
+Session teardown and chat replacement
 use this same stop path, so old commands cannot survive into a replacement chat.
 Registered close failure is logged externally and alone does not alter the exit
 or fail publication. The typed finish result retains publication failure separately

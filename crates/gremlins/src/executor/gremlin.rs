@@ -69,7 +69,8 @@ use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
 use crate::executor::state::contracts::{
-    CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
+    CheckpointSnapshot, CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS,
+    FINISHED_MARKER,
 };
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
@@ -605,7 +606,11 @@ impl TerminalOwner {
             }
         };
         TerminalFinish {
-            publication: Gremlin::publish_terminal_state(self.store.as_ref(), exit_code),
+            publication: Gremlin::publish_terminal_state(
+                self.id.as_str(),
+                self.store.as_ref(),
+                exit_code,
+            ),
             direct,
         }
     }
@@ -665,7 +670,7 @@ impl Gremlin {
             !self.is_daemon_run,
             "terminal authority already transferred"
         );
-        Self::publish_terminal_state(self.state.store_ref(), 1)
+        Self::publish_terminal_state(self.id.as_str(), self.state.store_ref(), 1)
     }
 
     /// Consume a direct worker after the worker cut and retain only artifact backing.
@@ -722,25 +727,78 @@ impl Gremlin {
     }
 
     /// Call only after all run-owned writers have been drained and closed.
-    fn publish_terminal_state(store: &dyn StateStore, exit_code: i32) -> Result<(), StateError> {
-        if store.exists(FINISHED_MARKER) {
-            return Err(StateError::Other(
-                "terminal publication preflight: finished marker already exists".into(),
-            ));
-        }
-        let fields: Map<String, Value> = [
-            (
+    fn publish_terminal_state(
+        id: &str,
+        store: &dyn StateStore,
+        exit_code: i32,
+    ) -> Result<(), StateError> {
+        let snapshot = store
+            .read_checkpoint()
+            .map_err(|error| StateError::Other(format!("terminal state patch read: {error}")))?;
+        Self::commit_terminal_state(id, store, exit_code, snapshot)
+    }
+
+    fn commit_terminal_state(
+        id: &str,
+        store: &dyn StateStore,
+        exit_code: i32,
+        mut snapshot: CheckpointSnapshot,
+    ) -> Result<(), StateError> {
+        let mut candidate = snapshot
+            .decode_object()
+            .map_err(|error| StateError::Other(format!("terminal state patch decode: {error}")))?;
+        let observations = [
+            "attempt",
+            "status",
+            "exit_code",
+            "ended_at",
+            ACTIVE_INVOCATIONS,
+        ]
+        .map(|key| (key, candidate.get(key).cloned()));
+        let ended_at = state::now_stamp();
+        loop {
+            if candidate.get("id").and_then(Value::as_str) != Some(id)
+                || observations
+                    .iter()
+                    .any(|(key, value)| candidate.get(*key) != value.as_ref())
+            {
+                return Err(StateError::Other(
+                    "terminal conflict: owning identity or terminal fields changed".into(),
+                ));
+            }
+            if store.try_exists(FINISHED_MARKER).map_err(|error| {
+                StateError::Other(format!("terminal publication preflight: {error}"))
+            })? {
+                return Err(StateError::Other(
+                    "terminal publication preflight: finished marker already exists".into(),
+                ));
+            }
+            candidate.remove(ACTIVE_INVOCATIONS);
+            candidate.insert(
                 "status".into(),
                 if exit_code == 0 { "done" } else { "stopped" }.into(),
-            ),
-            ("ended_at".into(), state::now_stamp().into()),
-            ("exit_code".into(), exit_code.into()),
-        ]
-        .into_iter()
-        .collect();
-        store
-            .try_patch(&[ACTIVE_INVOCATIONS.into()], &fields)
-            .map_err(|error| StateError::Other(format!("terminal state patch: {error}")))?;
+            );
+            candidate.insert("exit_code".into(), exit_code.into());
+            candidate.insert("ended_at".into(), ended_at.clone().into());
+            let bytes = serde_json::to_vec(&candidate).map_err(|error| {
+                StateError::Other(format!("terminal state patch serialize: {error}"))
+            })?;
+            match store
+                .replace_checkpoint(snapshot.version(), &bytes)
+                .map_err(|error| {
+                    StateError::Other(format!("terminal state patch replace: {error}"))
+                })? {
+                CheckpointWrite::Applied => break,
+                CheckpointWrite::Conflict => {
+                    snapshot = store.read_checkpoint().map_err(|error| {
+                        StateError::Other(format!("terminal state patch read: {error}"))
+                    })?;
+                    candidate = snapshot.decode_object().map_err(|error| {
+                        StateError::Other(format!("terminal state patch decode: {error}"))
+                    })?;
+                }
+            }
+        }
         let published = store
             .publish_blob_if_absent(FINISHED_MARKER, b"")
             .map_err(|error| StateError::Other(format!("terminal marker publication: {error}")))?;
@@ -1426,11 +1484,24 @@ mod tests {
 
         assert!(!view.is_finished());
         assert_eq!(view.exit_code(), None);
-        Gremlin::publish_terminal_state(gremlin.state.store_ref(), 17).unwrap();
+        Gremlin::publish_terminal_state(gremlin.id.as_str(), gremlin.state.store_ref(), 17)
+            .unwrap();
         assert!(view.is_finished());
         assert_eq!(view.exit_code(), Some(17));
         gremlin.state.store_handle().clear_finished().unwrap();
         assert!(!view.is_finished(), "finished checks must not be cached");
+    }
+
+    fn seed_terminal_identity(store: &dyn StateStore) {
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut tree = snapshot.decode_object().unwrap();
+        tree.insert("id".into(), "gr-terminal-test".into());
+        assert_eq!(
+            store
+                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&tree).unwrap())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
     }
 
     #[test]
@@ -1440,19 +1511,20 @@ mod tests {
             exit_code: i32,
             status: &str,
         ) {
+            seed_terminal_identity(store);
             store.patch_map_entry(
                 ACTIVE_INVOCATIONS,
                 "running",
                 Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
             );
-            Gremlin::publish_terminal_state(store, exit_code).unwrap();
+            Gremlin::publish_terminal_state("gr-terminal-test", store, exit_code).unwrap();
             assert!(store.read_field(ACTIVE_INVOCATIONS).is_none());
             assert!(store.exists(FINISHED_MARKER));
             let raw = store.state_tree();
             assert_eq!(raw["status"], status);
             assert_eq!(raw["exit_code"], exit_code);
             assert!(raw["ended_at"].is_string());
-            Gremlin::publish_terminal_state(store, exit_code + 1).unwrap_err();
+            Gremlin::publish_terminal_state("gr-terminal-test", store, exit_code + 1).unwrap_err();
             assert_eq!(store.state_tree(), raw);
         }
 
@@ -1466,10 +1538,84 @@ mod tests {
     }
 
     #[test]
+    fn terminal_publication_merges_siblings_but_preserves_competing_winners() {
+        enum ConcurrentEdit {
+            Sibling,
+            Identity,
+            Attempt,
+            Finish,
+        }
+
+        fn exercise(store: &dyn StateStore) {
+            for edit in [
+                ConcurrentEdit::Sibling,
+                ConcurrentEdit::Identity,
+                ConcurrentEdit::Attempt,
+                ConcurrentEdit::Finish,
+            ] {
+                let snapshot = store.read_checkpoint().unwrap();
+                let seed = serde_json::json!({
+                    "id": "gr-terminal-test",
+                    "sibling": {"before": true},
+                    "history_boundary": {"opaque": [1, 2, 3]}
+                });
+                assert_eq!(
+                    store
+                        .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&seed).unwrap())
+                        .unwrap(),
+                    CheckpointWrite::Applied
+                );
+                let first = store.read_checkpoint().unwrap();
+                let mut winner = first.decode_object().unwrap();
+                match edit {
+                    ConcurrentEdit::Sibling => {
+                        winner["sibling"]["concurrent"] = true.into();
+                    }
+                    ConcurrentEdit::Identity => {
+                        winner.insert("id".into(), "gr-other".into());
+                    }
+                    ConcurrentEdit::Attempt => {
+                        winner.insert("attempt".into(), 2.into());
+                    }
+                    ConcurrentEdit::Finish => {
+                        winner.insert("status".into(), "done".into());
+                        winner.insert("exit_code".into(), 0.into());
+                        winner.insert("ended_at".into(), "competing finish".into());
+                    }
+                }
+                let bytes = serde_json::to_vec(&winner).unwrap();
+                assert_eq!(
+                    store.replace_checkpoint(first.version(), &bytes).unwrap(),
+                    CheckpointWrite::Applied
+                );
+                let result = Gremlin::commit_terminal_state("gr-terminal-test", store, 0, first);
+                if !matches!(edit, ConcurrentEdit::Sibling) {
+                    assert!(result.is_err());
+                    assert_eq!(store.read_checkpoint().unwrap().bytes(), bytes);
+                    assert!(!store.try_exists(FINISHED_MARKER).unwrap());
+                } else {
+                    result.unwrap();
+                    let committed = store.read_checkpoint().unwrap().decode_object().unwrap();
+                    assert_eq!(committed["sibling"], winner["sibling"]);
+                    assert_eq!(committed["history_boundary"], winner["history_boundary"]);
+                    assert_eq!(committed["status"], "done");
+                    assert!(store.try_exists(FINISHED_MARKER).unwrap());
+                    store.clear_finished().unwrap();
+                }
+            }
+        }
+        let _sandbox = Sandbox::new();
+        let data = StateData::new("gr-terminal-test", &Map::new(), false).unwrap();
+        exercise(data.store_ref());
+        exercise(&state::memory_store::MemoryStore::default());
+    }
+
+    #[test]
     fn finished_marker_is_last_write() {
         let _sandbox = Sandbox::new();
         let data = StateData::new("gr-terminal-test", &Map::new(), false).unwrap();
-        Gremlin::publish_terminal_state(data.store_ref(), 0).unwrap();
+        seed_terminal_identity(data.store_ref());
+        Gremlin::publish_terminal_state("gr-terminal-test", data.store_ref(), 0).unwrap();
         state::assert_finished_marker_mtime_is_last(&data);
         let raw = data.store_ref().state_tree();
         assert_eq!(raw["status"], "done");
