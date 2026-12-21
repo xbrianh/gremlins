@@ -43,8 +43,8 @@ use crate::tui::stream_pane::StreamPane;
 use crate::tui::stream_pane::{StreamEntry, StreamKind};
 use crate::tui::theme::DEFAULT_THEME;
 use crate::tui::widgets::{
-    layout_widgets, render_command_tooltip, render_wrapped_tail, InfoBarWidget, InputBarWidget,
-    LiveAreaWidget, StreamingWidget, TranscriptWidget,
+    layout_widgets, render_command_tooltip, render_wrapped_tail, wrapped_line_rows, InfoBarWidget,
+    InputBarWidget, LiveAreaWidget, StreamingWidget, TranscriptWidget,
 };
 
 /// Approximate number of rows reserved at the bottom of the screen for the
@@ -188,93 +188,76 @@ impl<B: Backend> LiveArea<B> {
         &mut self,
         lines: &[ratatui::text::Line<'static>],
         width: u16,
-    ) -> io::Result<u16> {
-        use ratatui::widgets::{Paragraph, Widget, Wrap};
-
-        let height = {
-            let h = Paragraph::new(lines.to_vec())
-                .wrap(Wrap { trim: false })
-                .line_count(width);
-            if h == 0 {
-                return Ok(0);
-            }
-            h.min(u16::MAX as usize) as u16
-        };
-
-        log::debug!(
-            "LiveArea::commit_scrollback rows={height} lines={}",
-            lines.len()
-        );
-
-        // Render the overflow content into a temporary buffer.
-        let area = Rect::new(0, 0, width, height);
-        let mut tmp = Buffer::empty(area);
-        Paragraph::new(lines.to_vec())
-            .wrap(Wrap { trim: false })
-            .render(area, &mut tmp);
-
-        #[cfg(feature = "telemetry")]
-        {
-            let fingerprints: Vec<String> = (0..height)
-                .map(|y| {
-                    let row: String = (0..width).map(|x| tmp[(x, y)].symbol()).collect();
-                    let trimmed = row.trim_end();
-                    let preview: String = trimmed.chars().take(40).collect();
-                    format!("{}|{}c", preview, trimmed.len())
-                })
-                .collect();
-            log::info!(
-                "SCROLLBACK_COMMIT rows={height} cells=[{}]",
-                fingerprints.join(" ; "),
-            );
-        }
-
-        // The terminal scroll region is only `region_rows` tall, so a
-        // single draw+scroll can commit at most that many rows. Commit the
-        // overflow in chunks so a response taller than the viewport is
-        // preserved in full instead of being clipped.
+    ) -> io::Result<usize> {
+        let width = width.min(self.cols);
         let region_rows = self.scrollable_rows();
-        let mut committed = 0u16;
-        while committed < height {
-            let chunk = (height - committed).min(region_rows);
-            if chunk == 0 {
-                break;
+        if width == 0 || region_rows == 0 || lines.is_empty() {
+            return Ok(0);
+        }
+        let heights: Vec<_> = lines
+            .iter()
+            .map(|line| line_wrapped_height(line, width))
+            .collect();
+        let total = heights.iter().copied().fold(0usize, usize::saturating_add);
+        let page_rows = total.min(usize::from(region_rows)) as u16;
+        if page_rows == 0 {
+            return Ok(0);
+        }
+        let mut page = Buffer::empty(Rect::new(0, 0, width, page_rows));
+        let mut populated = 0;
+        let mut committed = 0usize;
+        for (line, height) in lines.iter().zip(heights) {
+            if populated > 0 && height > usize::from(page_rows - populated) {
+                self.commit_scrollback_page(&mut page, populated)?;
+                committed += usize::from(populated);
+                populated = 0;
             }
-
-            // Write this chunk at the top of the scroll region.
-            let mut cells: Vec<(u16, u16, &Cell)> = Vec::new();
-            for y in 0..chunk {
-                for x in 0..width {
-                    cells.push((x, y, &tmp[(x, committed + y)]));
+            if height <= usize::from(page_rows) {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .render(Rect::new(0, populated, width, height as u16), &mut page);
+                populated += height as u16;
+            } else {
+                for row in wrapped_line_rows(line, width) {
+                    if populated == page_rows {
+                        self.commit_scrollback_page(&mut page, populated)?;
+                        committed += usize::from(populated);
+                        populated = 0;
+                    }
+                    Paragraph::new(row).render(Rect::new(0, populated, width, 1), &mut page);
+                    populated += 1;
                 }
             }
-            self.backend
-                .draw(cells.into_iter())
-                .map_err(|e| io::Error::other(e.to_string()))?;
-
-            // Push the chunk into terminal scrollback.
-            self.backend
-                .scroll_region_up(0..region_rows, chunk)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-
-            // Keep prev buffer in lockstep with the terminal.
-            shift_buffer_up(&mut self.prev, region_rows, chunk);
-
-            // Capture for tests.
-            for y in 0..chunk {
-                let row: String = (0..width as usize)
-                    .map(|x| tmp[(x as u16, committed + y)].symbol())
-                    .collect();
-                self.scrollback_log.push(trim_trailing_whitespace(&row));
-            }
-
-            committed += chunk;
         }
-
+        if populated > 0 {
+            self.commit_scrollback_page(&mut page, populated)?;
+            committed += usize::from(populated);
+        }
         self.backend
             .flush()
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(committed)
+    }
+
+    fn commit_scrollback_page(&mut self, page: &mut Buffer, populated: u16) -> io::Result<()> {
+        let width = page.area.width;
+        let cells = (0..populated).flat_map(|y| (0..width).map(move |x| (x, y)));
+        self.backend
+            .draw(cells.map(|(x, y)| (x, y, &page[(x, y)])))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.backend
+            .scroll_region_up(0..self.scrollable_rows(), populated)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let region_rows = self.scrollable_rows();
+        shift_buffer_up(&mut self.prev, region_rows, populated);
+        for y in 0..populated {
+            let row: String = (0..width).map(|x| page[(x, y)].symbol()).collect();
+            self.scrollback_log.push(trim_trailing_whitespace(&row));
+        }
+        #[cfg(feature = "telemetry")]
+        log::info!("SCROLLBACK_COMMIT rows={populated}");
+        page.reset();
+        Ok(())
     }
 
     /// Render one frame.
@@ -3009,6 +2992,18 @@ mod tests {
         assert_eq!(la_sb, be_sb);
         assert!(la_sb[0].contains("alpha"));
         assert!(la_sb[1].contains("beta"));
+
+        let mut live = new_live(5, 5); // 3 scrollable rows
+        let lines = vec![plain("aa b界 11111 aa b界 22222 aa b界 33333")];
+        let committed = live.commit_scrollback(&lines, 5).unwrap();
+        // Each over-width wrapped row needs an extra physical row for 界.
+        let expected = [
+            "aa b", "界", "11111", "aa b", "界", "22222", "aa b", "界", "33333",
+        ];
+        let be_sb = backend_scrollback(live.backend());
+        assert_eq!(be_sb, expected);
+        assert_eq!(live.scrollback(), be_sb);
+        assert_eq!(committed, expected.len());
     }
 
     #[test]
