@@ -747,7 +747,7 @@ impl StateStore for FileSystemStateStore {
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         let _lock = acquire_lock_async(&self.state_file()).await?;
         resume::recover_unlocked(self.root.path())?;
-        if &self.state_tree() != expected {
+        if &super::history::read_planning_state(self)? != expected {
             return Err("resume conflict: state changed since planning".into());
         }
         if self.root.is_temp() {

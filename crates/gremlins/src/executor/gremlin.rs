@@ -814,7 +814,8 @@ impl Gremlin {
     ) -> Result<(PathBuf, usize), String> {
         let id = claim.id();
         let gremlin = Self::open_claimed(&claim).map_err(|e| format!("gremlin {id}: {e}"))?;
-        let expected = gremlin.state.state_tree();
+        let expected = state::read_planning_state(gremlin.state.store_ref())
+            .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
         let status = expected.get("status").and_then(Value::as_str).unwrap_or("");
         if status != "done" && status != "stopped" {
             return Err(format!(

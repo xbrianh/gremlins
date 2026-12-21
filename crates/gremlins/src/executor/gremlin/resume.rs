@@ -132,7 +132,12 @@ impl Gremlin {
                 "child selection claim identity mismatch".into(),
             ));
         }
-        let expected = self.state.state_tree();
+        let expected = state::read_planning_state(self.state.store_ref()).map_err(|error| {
+            RunError::Message(format!(
+                "gremlin {}: failed to read planning state: {error}",
+                self.id
+            ))
+        })?;
         if expected.get("id").and_then(Value::as_str) != Some(self.id.as_str()) {
             return Err(RunError::Message(
                 "child selection state identity mismatch".into(),
@@ -301,7 +306,16 @@ impl Gremlin {
         } else {
             None
         };
-        let expected = self.state.state_tree();
+        let expected = match state::read_planning_state(self.state.store_ref()) {
+            Ok(expected) => expected,
+            Err(error) => {
+                let error = RunError::Message(format!(
+                    "gremlin {}: failed to read planning state: {error}",
+                    self.id
+                ));
+                return Err((Box::new(self), error));
+            }
+        };
         let mut fields = expected.clone();
         fields.insert("cursor".into(), seed.cursor);
         fields.remove("parallel_attempts");
@@ -378,7 +392,8 @@ impl Gremlin {
             .map_err(|error| error.into_resume_error(id))?;
         gremlin.install_config(Arc::clone(&cfg));
 
-        let expected_state = gremlin.state.state_tree();
+        let expected_state = state::read_planning_state(gremlin.state.store_ref())
+            .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
         let status = snapshot_str(&expected_state, "status");
         if status == "running" {
             return Err(format!("gremlin {id} is already running — use stop first"));

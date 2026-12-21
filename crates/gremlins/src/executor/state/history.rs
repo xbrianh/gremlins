@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::contracts::{CheckpointAppend, ReservedStream, StateError};
+use super::contracts::{CheckpointAppend, ReservedStream, StateError, StateStore};
 
 const CHECKPOINT: &str = "progress_history_bytes";
 const JOURNAL: &str = "progress-history.jsonl";
@@ -58,18 +58,42 @@ std::thread_local! {
     pub(super) static REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn boundary(state: &Map<String, Value>) -> Result<Option<u64>, StateError> {
+    state
+        .get(CHECKPOINT)
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or_else(|| StateError::Other("invalid progress history checkpoint".into()))
+        })
+        .transpose()
+}
+
+/// Read a full planning projection from one checkpoint's committed history.
+pub(in crate::executor) fn read_planning_state(
+    store: &dyn StateStore,
+) -> Result<Map<String, Value>, StateError> {
+    let mut state = store.read_checkpoint()?.decode_object()?;
+    if let Some(committed) = boundary(&state)? {
+        let bytes = if committed == 0 {
+            Vec::new()
+        } else {
+            store.read_stream(JOURNAL, 0..committed)?.bytes
+        };
+        materialize_bytes(&mut state, &bytes)?;
+    }
+    Ok(state)
+}
+
 pub(super) fn materialize(
     state_file: &Path,
     state: &mut Map<String, Value>,
 ) -> Result<(), StateError> {
-    let Some(committed) = state.get(CHECKPOINT) else {
+    let Some(committed) = boundary(state)? else {
         return Ok(());
     };
     #[cfg(test)]
     REPLAYS.set(REPLAYS.get() + 1);
-    let committed = committed
-        .as_u64()
-        .ok_or_else(|| StateError::Other("invalid progress history checkpoint".into()))?;
     let mut bytes = Vec::new();
     if committed > 0 {
         std::fs::File::open(state_file.with_file_name(JOURNAL))?
@@ -89,12 +113,9 @@ pub(super) fn materialize_bytes(
     state: &mut Map<String, Value>,
     bytes: &[u8],
 ) -> Result<(), StateError> {
-    let Some(committed) = state.get(CHECKPOINT) else {
+    let Some(committed) = boundary(state)? else {
         return Ok(());
     };
-    let committed = committed
-        .as_u64()
-        .ok_or_else(|| StateError::Other("invalid progress history checkpoint".into()))?;
     let length = usize::try_from(committed)
         .map_err(|_| StateError::Other("progress history boundary overflow".into()))?;
     if bytes.len() < length {

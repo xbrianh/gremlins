@@ -347,7 +347,8 @@ fn filesystem_stage_fork_rejects_stale_plans() {
             let mut initial = Map::new();
             initial.insert("id".into(), Value::String(id.into()));
             let store = FileSystemStateStore::create(id, &initial, false).unwrap();
-            let expected = store.state_tree();
+            store.initialize_definition(b"committed").unwrap();
+            let expected = read_planning_state(&store).unwrap();
             let mut changed = expected.clone();
             changed.insert("status".into(), Value::String("changed".into()));
             store.write_state(&changed).unwrap();
@@ -357,6 +358,27 @@ fn filesystem_stage_fork_rejects_stale_plans() {
             assert!(result.unwrap_err().to_string().contains("conflict"));
             assert_eq!(store.state_tree(), changed);
             assert!(!attempt_dir_path(id, 2).exists());
+
+            let mut unreadable = changed.clone();
+            unreadable.insert("progress_history_bytes".into(), Value::from(10));
+            store.write_state(&unreadable).unwrap();
+            let before = store.read_checkpoint().unwrap();
+            let suppressed = store.state_tree();
+            assert!(!suppressed.contains_key("progress_history"));
+            let planning_error = read_planning_state(&store).unwrap_err();
+            let error = store
+                .fork_to_stage_conditional(&suppressed, &[], &suppressed, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), planning_error.to_string());
+            assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+            assert_eq!(
+                FileSystemStateStore::open(id).unwrap().root_dir(),
+                store.root_dir()
+            );
+            assert!(!attempt_dir_path(id, 2).exists());
+
+            store.write_state(&changed).unwrap();
             store
                 .fork_to_stage_conditional(&changed, &[], &changed, None)
                 .await

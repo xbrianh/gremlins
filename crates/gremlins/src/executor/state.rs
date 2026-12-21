@@ -54,6 +54,7 @@ pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::{resolve_state_file, FileSystemStateStore};
 use scoping::delegate;
 mod history;
+pub(in crate::executor) use history::read_planning_state;
 #[cfg(test)]
 pub(crate) mod memory_store;
 #[cfg(test)]
@@ -2065,6 +2066,7 @@ mod tests {
             for store in [&filesystem as &dyn StateStore, &memory] {
                 store.write_state(&state).unwrap();
                 let before = store.read_checkpoint().unwrap();
+                assert!(read_planning_state(store).is_err());
                 let tree = store.state_tree();
                 assert!(!tree.contains_key("progress_history_bytes"));
                 assert!(!tree.contains_key("progress_history"));
@@ -2104,7 +2106,8 @@ mod tests {
                     Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
                 ));
                 let before = store.read_checkpoint().unwrap();
-                let expected = store.state_tree();
+                let expected = read_planning_state(store).unwrap();
+                assert_eq!(store.state_tree(), expected);
                 assert!(!expected.contains_key("progress_history_bytes"));
                 assert_eq!(expected["progress_history"], inline);
                 assert_eq!(expected["progress_history_complete"], complete);
@@ -2206,7 +2209,8 @@ mod tests {
         let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
         assert!(!raw.contains_key("progress_history"));
         assert_eq!(raw["progress_history_bytes"], expected_journal.len() as u64);
-        let expected = store.state_tree();
+        let expected = read_planning_state(store).unwrap();
+        assert_eq!(store.state_tree(), expected);
         assert_eq!(
             expected["progress_history"],
             serde_json::json!([winner, next])

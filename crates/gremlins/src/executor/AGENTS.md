@@ -107,7 +107,15 @@ live membership before config or storage access. It lends the claim to
 registration. No detached wrapper or claim reacquisition intervenes.
 
 Gremlin owns global/overlay config, persisted opening and recovery, then captures
-one full expected-state snapshot. Eligibility, attempt/bail checks, committed
+one checked full expected-state snapshot via `state::read_planning_state` on its
+retained backing. This reads one checkpoint and replays only its committed history
+prefix; missing or corrupt committed history aborts planning without fallback.
+Observer `state_tree` reads remain best-effort and suppress failed replay; their
+lossy projections must never authorize resume, selection, snapshot or rewind.
+Filesystem rewind uses the same checked read after recovery under the existing
+source writer lock, before staging or promotion. Ordinary resume still merges
+fields into the raw checkpoint, retaining its boundary rather than persisting a
+materialized duplicate. Eligibility, attempt/bail checks, committed
 `definition_revision` reads, model replacement and cursor validation use that
 snapshot. Running runs are rejected; done requires an explicit stage; otherwise
 stopped or a recorded bail is required. Invalid model input is rejected after
