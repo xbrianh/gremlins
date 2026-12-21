@@ -82,7 +82,7 @@ fn publication_contract_for_filesystem_and_memory() {
         let initial = state.state_tree();
         for fault in ["snapshot", "metadata"] {
             set_resume_write_failure(Some(fault));
-            let result = state.publish_resume_conditional(
+            let result = state.store_ref().publish_resume_conditional(
                 &initial,
                 &Map::new(),
                 Some(b"failed snapshot"),

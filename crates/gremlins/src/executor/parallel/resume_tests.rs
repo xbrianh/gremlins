@@ -219,7 +219,15 @@ async fn regression(nested: bool) {
     let completed_revision = committed_revision(&completed_id);
     let pinned = resumed.state.state_tree();
     let original = resumed.pinned_definition_bytes(&pinned).unwrap();
-    propagate_selection(&mut resumed, &selection).unwrap();
+    let original_override = resumed.model_override.clone();
+    let other_claim = registry.claim_inactive_run(&slow_id).await.unwrap();
+    assert!(resumed
+        .apply_selection_claimed(&other_claim, &selection)
+        .is_err());
+    assert_eq!(resumed.state.state_tree(), pinned);
+    assert_eq!(resumed.model_override, original_override);
+    drop(other_claim);
+    resumed.apply_selection_claimed(&claim, &selection).unwrap();
     assert_eq!(resumed.pinned_definition_bytes(&pinned).unwrap(), original);
     let live =
         crate::executor::gremlin::definition_bytes_from_store(resumed.state.store_ref()).unwrap();

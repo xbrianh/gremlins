@@ -21,7 +21,7 @@ semantics. Keep those seams intact.
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
-| `gremlin/resume.rs` | `ResumeModelInput` and `Gremlin::prepare_resume_claimed`: config, recovery, snapshot-based resume/model/cursor planning, and conditional publication or rewind fork. |
+| `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: resume planning, claimed child selection publication, and conditional publication or rewind fork. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
@@ -127,6 +127,18 @@ owned error, never a claim, store or writable handle.
 
 Parallel child recovery keeps the same inactive-run claim through preparation and
 registration. Completed and terminal children return without relaunch admission.
+After recovery and config installation, parallel supplies the parent's already resolved
+selection and borrowed claim to `Gremlin::apply_selection_claimed`. Gremlin rejects a
+claim ID mismatch before any read, then validates the worker's string ID in one
+materialized state observation before selecting its archived definition. It uses
+that same observation for pinned reads and conditional publication on the exact
+retained backing, never reopening by ID or reading the definition alias. Complete
+serialized selection equality returns without publication or override changes.
+Otherwise Gremlin transforms and validates the expanded definition, publishes once
+with the resolved default model fields and empty explicit metadata, then installs
+the worker override only on success. Storage owns locked whole-state comparison,
+journaling and completion-marker invalidation. Errors do not retry and prevent
+runtime initialization and dispatch. No selection leaves this path unchanged.
 Only after successful runtime initialization does parallel ask the retained worker
 for `Gremlin::admit_relaunch_claimed`. Gremlin checks the claim against its actual
 identity before storage access, then durably deletes the finished marker on its

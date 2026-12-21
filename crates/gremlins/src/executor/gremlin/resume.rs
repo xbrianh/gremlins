@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{Gremlin, InactiveRunClaim};
 use crate::config;
-use crate::definition::StaticDefinition;
+use crate::definition::{ResolvedModelSelection, StaticDefinition};
 use crate::executor::state;
 use crate::executor::RunError;
 
@@ -69,6 +69,59 @@ pub(in crate::executor) enum ResumeModelInput {
 }
 
 impl Gremlin {
+    /// Publish an inherited resolved selection on this claimed worker's backing.
+    pub(in crate::executor) fn apply_selection_claimed(
+        &mut self,
+        claim: &InactiveRunClaim,
+        selection: &ResolvedModelSelection,
+    ) -> Result<(), RunError> {
+        if claim.id() != self.id.as_str() {
+            return Err(RunError::Message(
+                "child selection claim identity mismatch".into(),
+            ));
+        }
+        let expected = self.state.state_tree();
+        if expected.get("id").and_then(Value::as_str) != Some(self.id.as_str()) {
+            return Err(RunError::Message(
+                "child selection state identity mismatch".into(),
+            ));
+        }
+        let bytes = self.pinned_definition_bytes(&expected)?;
+        let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
+            .map_err(|e| RunError::Message(e.to_string()))?;
+        let root = snapshot
+            .as_object_mut()
+            .ok_or_else(|| RunError::Message("invalid child definition snapshot".into()))?;
+        let resolved = serde_json::json!(selection);
+        if root.get("resolved_model_selection") == Some(&resolved) {
+            return Ok(());
+        }
+        root.insert("resolved_model_selection".into(), resolved);
+        root.insert(
+            "default_model".into(),
+            selection.default_model.clone().into(),
+        );
+        let bytes = serde_json::to_vec(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
+        StaticDefinition::from_expanded_bytes(&bytes, None, None)
+            .map_err(|e| RunError::Message(e.to_string()))?;
+        let fields = serde_json::json!({
+            "model": selection.default_model,
+            "model_override": selection.default_model,
+            "model_selection_profile": null,
+        });
+        self.state
+            .store_ref()
+            .publish_resume_conditional(
+                &expected,
+                fields.as_object().unwrap(),
+                Some(&bytes),
+                &Default::default(),
+            )
+            .map_err(RunError::Message)?;
+        self.model_override = Some(selection.default_model.clone());
+        Ok(())
+    }
+
     /// Consume an unstarted predecessor only after atomic publication selects
     /// its successor. Failure leaves the exact predecessor with its owner.
     async fn rewind_claimed(

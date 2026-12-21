@@ -57,43 +57,6 @@ fn awaiting_first_stage(child: &Gremlin) -> bool {
             .is_some_and(Vec::is_empty)
 }
 
-fn propagate_selection(
-    child: &mut Gremlin,
-    selection: &crate::definition::ResolvedModelSelection,
-) -> Result<(), RunError> {
-    let expected = child.state.state_tree();
-    let bytes = child.pinned_definition_bytes(&expected)?;
-    let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
-        .map_err(|e| RunError::Message(e.to_string()))?;
-    let root = snapshot
-        .as_object_mut()
-        .ok_or_else(|| RunError::Message("invalid child definition snapshot".into()))?;
-    let resolved = serde_json::json!(selection);
-    if root.get("resolved_model_selection") == Some(&resolved) {
-        return Ok(());
-    }
-    root.insert("resolved_model_selection".into(), resolved);
-    root.insert(
-        "default_model".into(),
-        selection.default_model.clone().into(),
-    );
-    let bytes = serde_json::to_vec(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
-    crate::definition::StaticDefinition::from_expanded_bytes(&bytes, None, None)
-        .map_err(|e| RunError::Message(e.to_string()))?;
-    let fields = serde_json::json!({"model":selection.default_model,"model_override":selection.default_model,"model_selection_profile":null});
-    child
-        .state
-        .publish_resume_conditional(
-            &expected,
-            fields.as_object().unwrap(),
-            Some(&bytes),
-            &Default::default(),
-        )
-        .map_err(RunError::Message)?;
-    child.model_override = Some(selection.default_model.clone());
-    Ok(())
-}
-
 use identity::child_id;
 
 /// Run a parallel group: fork one child per stage, launch via supervisor,
@@ -485,7 +448,7 @@ impl<'a> ParallelGroup<'a> {
         }
         child.install_config(gremlin.runtime_config.settings.clone());
         if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
-            propagate_selection(&mut child, selection)?;
+            child.apply_selection_claimed(claim, selection)?;
         }
         child.runtime_config.registry = Some(registry.clone());
         // Fork snapshots need no external source path, but runtime

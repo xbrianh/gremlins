@@ -281,7 +281,6 @@ impl StateData {
     }
 
     delegate!(pub store, fn publish_snapshot_conditional(&self, expected: &Map<String, Value>, definition: &[u8]) -> Result<(), String>);
-    delegate!(pub store, fn publish_resume_conditional(&self, expected: &Map<String, Value>, fields: &Map<String, Value>, definition: Option<&[u8]>, metadata: &Map<String, Value>) -> Result<(), String>);
     delegate!(pub store, fn initialize_definition(&self, definition: &[u8]) -> Result<(), String>);
 
     // --- locality ---
