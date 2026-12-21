@@ -1,8 +1,8 @@
 //! Key-restricted filesystem checkout wrapper.
 use super::contracts::{
     CancellationToken, Checkout, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, MissingArtifact, StateError, StateStore, StreamChunk,
-    StreamWriter,
+    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact, StateError,
+    StateStore, StreamChunk, StreamWriter,
 };
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
@@ -157,14 +157,12 @@ impl StateStore for ScopedFileSystemStateStore {
             .publish_stage_outputs_cancellable(local, produced_keys, cursor_path, cancellation)
             .await
     }
+    delegate!(inner, fn replace_checkpoint_durable(&self, replacement: &DurableCheckpointReplacement) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
     delegate!(inner, fn replace_checkpoint(&self, expected: &CheckpointVersion, bytes: &[u8]) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn replace_checkpoint_with_append(&self, expected: &CheckpointVersion, bytes: &[u8], append: &CheckpointAppend) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
-    delegate!(inner, fn publish_snapshot_conditional(&self, expected: &Map<String, Value>, definition: &[u8]) -> Result<(), String>);
-    delegate!(inner, fn publish_resume_conditional(&self, expected: &Map<String, Value>, fields: &Map<String, Value>, definition: Option<&[u8]>, metadata: &Map<String, Value>) -> Result<(), String>);
-    delegate!(inner, fn initialize_definition(&self, definition: &[u8]) -> Result<(), String>);
     delegate!(inner, fn recover_resume(&self) -> Result<bool, String>);
     delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
     delegate!(inner, fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>);

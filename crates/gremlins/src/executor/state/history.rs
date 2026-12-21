@@ -73,7 +73,14 @@ fn boundary(state: &Map<String, Value>) -> Result<Option<u64>, StateError> {
 pub(in crate::executor) fn read_planning_state(
     store: &dyn StateStore,
 ) -> Result<Map<String, Value>, StateError> {
-    let mut state = store.read_checkpoint()?.decode_object()?;
+    planning_projection(store, &store.read_checkpoint()?)
+}
+
+pub(in crate::executor) fn planning_projection(
+    store: &dyn StateStore,
+    snapshot: &super::contracts::CheckpointSnapshot,
+) -> Result<Map<String, Value>, StateError> {
+    let mut state = snapshot.decode_object()?;
     if let Some(committed) = boundary(&state)? {
         let bytes = if committed == 0 {
             Vec::new()

@@ -77,9 +77,11 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
     let alias = dir.join("definition.json");
     let bytes = fs::read(&alias).unwrap();
     fs::remove_file(&alias).unwrap();
-    state::FileSystemStateStore::from_path(dir.clone())
-        .initialize_definition(&bytes)
-        .unwrap();
+    crate::executor::gremlin::publication::initialize(
+        &state::FileSystemStateStore::from_path(dir.clone()),
+        &bytes,
+    )
+    .unwrap();
     state::progress::commit_entry(
         state::StateData::open(ID).unwrap().store_ref(),
         &[],

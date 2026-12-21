@@ -383,8 +383,7 @@ impl Gremlin {
                 .map_err(|e| RunError::Message(e.to_string()))?;
             let snapshot =
                 serde_json::to_vec(&expanded).map_err(|e| RunError::Message(e.to_string()))?;
-            child_state
-                .initialize_definition(&snapshot)
+            super::publication::initialize(child_state.store_ref(), &snapshot)
                 .map_err(RunError::Message)?;
         }
         Ok(())

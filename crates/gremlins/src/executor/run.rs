@@ -1831,11 +1831,11 @@ mod tests {
                 .unwrap(),
         );
         gremlin.definition_path = Some(path);
-        gremlin
-            .state
-            .store_ref()
-            .initialize_definition(&gremlin.definition.serialize().unwrap())
-            .unwrap();
+        crate::executor::gremlin::publication::initialize(
+            gremlin.state.store_ref(),
+            &gremlin.definition.serialize().unwrap(),
+        )
+        .unwrap();
         (sandbox, gremlin)
     }
 
@@ -2131,11 +2131,11 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         gremlin
             .definition
             .with_model(&model("unknown-run-default/model"));
-        gremlin
-            .state
-            .store_ref()
-            .initialize_definition(&gremlin.definition.serialize().unwrap())
-            .unwrap();
+        crate::executor::gremlin::publication::initialize(
+            gremlin.state.store_ref(),
+            &gremlin.definition.serialize().unwrap(),
+        )
+        .unwrap();
         gremlin.definition = Box::new(StaticDefinition::stub());
 
         let directory = gremlin.state.state_dir();
@@ -2347,10 +2347,11 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
                 .expect("replace fixture checkpoint"),
             CheckpointWrite::Applied,
         );
-        gremlin
-            .state
-            .initialize_definition(&gremlin.definition.serialize().unwrap())
-            .unwrap();
+        crate::executor::gremlin::publication::initialize(
+            gremlin.state.store_ref(),
+            &gremlin.definition.serialize().unwrap(),
+        )
+        .unwrap();
 
         let (_sub, mut event_rx) = crate::events::subscribe_all();
 

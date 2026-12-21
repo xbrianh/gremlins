@@ -127,7 +127,7 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
                 .unwrap(),
         )
         .unwrap();
-    store.initialize_definition(b"original").unwrap();
+    crate::executor::gremlin::publication::initialize(&store, b"original").unwrap();
     let expected = store.state_tree();
     {
         let store = &store;
@@ -145,9 +145,9 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
         );
     }
     let changed = store.state_tree();
-    assert!(store
-        .publish_snapshot_conditional(&expected, b"replacement")
-        .is_err());
+    assert!(
+        crate::executor::gremlin::publication::refresh(&store, &expected, b"replacement").is_err()
+    );
     assert_eq!(store.state_tree(), changed);
     assert_eq!(
         fs::read(dir.path().join("definition.json")).unwrap(),
@@ -161,4 +161,25 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
         .unwrap(),
         b"original"
     );
+    crate::executor::state::set_resume_write_failure(Some("alias"));
+    let result = crate::executor::gremlin::publication::refresh(&store, &changed, b"committed");
+    crate::executor::state::set_resume_write_failure(None);
+    result.unwrap();
+    let expected = store.state_tree();
+    let checkpoint = store.read_checkpoint().unwrap();
+    let files = || {
+        fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = files();
+    let error = crate::executor::gremlin::publication::refresh(&store, &expected, b"replacement")
+        .unwrap_err();
+    assert!(error.contains("conflict"), "{error}");
+    assert_eq!(files(), before);
+    assert_eq!(store.read_checkpoint().unwrap().bytes(), checkpoint.bytes());
+    assert_eq!(store.read_blob("definition.json").unwrap(), b"original");
 }

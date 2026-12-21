@@ -114,8 +114,9 @@ pub(in crate::executor) fn prepare_rewind_destination(
     }
     let payload = replacement
         .map(|bytes| {
-            let id = state::prepare_revision(&mut destination, bytes, &Default::default())?;
-            state::insert_publication_id(&mut destination)?;
+            let id =
+                super::publication::prepare_revision(&mut destination, bytes, &Default::default())?;
+            super::publication::insert_publication_id(&mut destination)?;
             Ok::<_, String>(state::contracts::DefinitionRevisionPayload::new(id, bytes))
         })
         .transpose()?;
@@ -195,15 +196,14 @@ impl Gremlin {
             "model_override": selection.default_model,
             "model_selection_profile": null,
         });
-        self.state
-            .store_ref()
-            .publish_resume_conditional(
-                &expected,
-                fields.as_object().unwrap(),
-                Some(&bytes),
-                &Default::default(),
-            )
-            .map_err(RunError::Message)?;
+        super::publication::resume(
+            self.state.store_ref(),
+            &expected,
+            fields.as_object().unwrap(),
+            Some(&bytes),
+            &Default::default(),
+        )
+        .map_err(RunError::Message)?;
         self.model_override = Some(selection.default_model.clone());
         Ok(())
     }
@@ -534,16 +534,14 @@ impl Gremlin {
                     .clone()
                 })
                 .unwrap_or_default();
-            gremlin
-                .state
-                .store_ref()
-                .publish_resume_conditional(
-                    &expected_state,
-                    &running,
-                    replacement.as_ref().map(|(_, bytes)| bytes.as_slice()),
-                    &metadata,
-                )
-                .map_err(|e| format!("gremlin {id}: failed to publish resume state: {e}"))?;
+            super::publication::resume(
+                gremlin.state.store_ref(),
+                &expected_state,
+                &running,
+                replacement.as_ref().map(|(_, bytes)| bytes.as_slice()),
+                &metadata,
+            )
+            .map_err(|e| format!("gremlin {id}: failed to publish resume state: {e}"))?;
             stage
         };
         if let Some((model, _)) = replacement {
@@ -753,10 +751,14 @@ mod snapshot_tests {
             .as_object()
             .unwrap()
             .clone();
-        assert!(data
-            .store_ref()
-            .publish_resume_conditional(&expected, &fields, None, &serde_json::Map::new())
-            .is_err());
+        assert!(super::super::publication::resume(
+            data.store_ref(),
+            &expected,
+            &fields,
+            None,
+            &serde_json::Map::new()
+        )
+        .is_err());
         let (destination, payload) =
             prepare_rewind_destination(&expected, &expected, None).unwrap();
         assert!(data

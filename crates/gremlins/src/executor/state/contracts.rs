@@ -165,6 +165,52 @@ impl DefinitionRevisionPayload {
     }
 }
 
+/// The only reserved deletion admitted by durable checkpoint publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::executor) struct ReservedDeletion(());
+
+impl ReservedDeletion {
+    pub(in crate::executor) const FINISHED: Self = Self(());
+}
+
+/// A complete executor-planned publication on one exact checkpoint version.
+#[derive(Debug)]
+pub struct DurableCheckpointReplacement {
+    expected: CheckpointVersion,
+    checkpoint: Vec<u8>,
+    payload: Option<DefinitionRevisionPayload>,
+    deletion: Option<ReservedDeletion>,
+}
+
+impl DurableCheckpointReplacement {
+    pub(in crate::executor) fn new(
+        expected: CheckpointVersion,
+        checkpoint: Vec<u8>,
+        payload: Option<DefinitionRevisionPayload>,
+        deletion: Option<ReservedDeletion>,
+    ) -> Self {
+        Self {
+            expected,
+            checkpoint,
+            payload,
+            deletion,
+        }
+    }
+
+    pub(super) fn expected(&self) -> &CheckpointVersion {
+        &self.expected
+    }
+    pub(super) fn checkpoint(&self) -> &[u8] {
+        &self.checkpoint
+    }
+    pub(super) fn payload(&self) -> Option<&DefinitionRevisionPayload> {
+        self.payload.as_ref()
+    }
+    pub(super) fn deletion(&self) -> Option<ReservedDeletion> {
+        self.deletion
+    }
+}
+
 /// Opaque identity for an executor-reserved append stream, not a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReservedStream(u8);
@@ -507,33 +553,17 @@ pub trait StateStore: Send + Sync + Debug {
             .await
     }
 
-    /// Compare the entire planned state under the publication lock before writing.
-    /// Backends must not implement this as a separate read followed by a write.
-    /// Success includes durable terminal-marker invalidation before dispatch.
-    /// Errors after commit must identify that publication committed and requires recovery.
-    fn publish_resume_conditional(
+    /// Conditionally publish a complete checkpoint and its assigned immutable payload.
+    /// Under one writer lock, refuse pending recovery, validate the selected attempt,
+    /// compare the exact checkpoint version and validate physical predecessors before
+    /// writing anything. A conflict changes nothing and does not consume recovery.
+    /// The supplied checkpoint bytes are installed unchanged; storage never replans.
+    /// Success includes durable retirement of the optional reserved deletion. Errors
+    /// may be indeterminate or committed and must never be retried implicitly.
+    fn replace_checkpoint_durable(
         &self,
-        _expected: &Map<String, Value>,
-        _fields: &Map<String, Value>,
-        _definition: Option<&[u8]>,
-        _metadata: &Map<String, Value>,
-    ) -> Result<(), String> {
-        Err("conditional resume publication is unsupported by this state store".into())
-    }
-
-    /// Replace a terminal run's active definition conditionally, preserving terminal markers.
-    fn publish_snapshot_conditional(
-        &self,
-        _expected: &Map<String, Value>,
-        _definition: &[u8],
-    ) -> Result<(), String> {
-        Err("conditional snapshot publication is unsupported by this state store".into())
-    }
-
-    /// Publish the launch snapshot and its initial immutable revision.
-    fn initialize_definition(&self, _definition: &[u8]) -> Result<(), String> {
-        Err("definition initialization is unsupported by this state store".into())
-    }
+        replacement: &DurableCheckpointReplacement,
+    ) -> Result<CheckpointWrite, StateError>;
 
     /// Restore an interrupted resume. Returns whether a recovery journal existed.
     fn recover_resume(&self) -> Result<bool, String> {

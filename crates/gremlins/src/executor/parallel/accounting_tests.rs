@@ -275,10 +275,11 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     gremlin.runtime_config.registry = Some(registry.clone());
     let path = gremlin.state.state_dir();
     let id = gremlin.id.to_string();
-    gremlin
-        .state
-        .initialize_definition(&serde_json::to_vec(&snapshot).unwrap())
-        .unwrap();
+    crate::executor::gremlin::publication::initialize(
+        gremlin.state.store_ref(),
+        &serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
     {
         let store = gremlin.state.store_ref();
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");

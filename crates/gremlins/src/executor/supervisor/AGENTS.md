@@ -89,7 +89,7 @@ reject live membership before config/storage access, then lend it to
 `Gremlin::prepare_resume_claimed`. Gremlin owns config, recovery, one full
 expected-state snapshot, eligibility, committed definition/model interpretation,
 cursor validation and rewind planning. Ordinary resume uses
-`publish_resume_conditional`; explicit-stage rewind awaits
+the private Gremlin definition publisher; explicit-stage rewind awaits
 `fork_to_stage_conditional`. Both compare the whole snapshot and fail without
 retry. The registry retains the same claim through awaited `launch_run`
 registration, with no detached wrapper or lock reacquisition. The handler only

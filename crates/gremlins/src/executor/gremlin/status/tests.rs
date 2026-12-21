@@ -452,7 +452,7 @@ fn definition_bytes_revision_is_authoritative() {
     let store = create("gr-definition", json!({}));
     let gremlin = GremlinView::from("gr-definition").unwrap();
     let committed = br#"{"stages":[]}"#;
-    store.initialize_definition(committed).unwrap();
+    crate::executor::gremlin::publication::initialize(&store, committed).unwrap();
     std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), committed);
     for revision in [Value::Null, json!(42), json!("missing"), json!("")] {
@@ -488,8 +488,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
             {"name": "publish", "type": "exec", "options": {"cmds": ["true"]}}
         ]
     });
-    store
-        .initialize_definition(&serde_json::to_vec(&saved).unwrap())
+    crate::executor::gremlin::publication::initialize(&store, &serde_json::to_vec(&saved).unwrap())
         .unwrap();
     std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
     let gremlin = GremlinView::from("gr-snapshot").unwrap();
@@ -524,7 +523,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
 fn definition_snapshot_rejects_corrupt_saved_bytes() {
     let _sandbox = Sandbox::new();
     let store = create("gr-corrupt-snapshot", json!({}));
-    store.initialize_definition(b"not a definition").unwrap();
+    crate::executor::gremlin::publication::initialize(&store, b"not a definition").unwrap();
     let gremlin = GremlinView::from("gr-corrupt-snapshot").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), b"not a definition");
     let error = gremlin.definition_snapshot().unwrap_err();

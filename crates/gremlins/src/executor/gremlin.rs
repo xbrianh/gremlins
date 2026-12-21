@@ -32,6 +32,10 @@ mod fork;
 mod land;
 mod launch;
 mod progress;
+#[cfg(not(test))]
+mod publication;
+#[cfg(test)]
+pub(in crate::executor) mod publication;
 mod resume;
 #[cfg(test)]
 pub(in crate::executor) use resume::prepare_rewind_destination;
@@ -844,9 +848,7 @@ impl Gremlin {
         let bytes = definition
             .serialize()
             .map_err(|e| format!("gremlin {id}: failed to serialize definition: {e}"))?;
-        gremlin
-            .state
-            .publish_snapshot_conditional(&expected, &bytes)
+        publication::refresh(gremlin.state.store_ref(), &expected, &bytes)
             .map_err(|e| format!("gremlin {id}: failed to publish snapshot: {e}"))?;
         let result = (definition_path.clone(), bytes.len());
         drop(gremlin);
@@ -2388,9 +2390,11 @@ mod tests {
             let alias = self.state_dir.join("definition.json");
             if let Ok(bytes) = std::fs::read(&alias) {
                 std::fs::remove_file(&alias).unwrap();
-                FileSystemStateStore::from_path(self.state_dir.clone())
-                    .initialize_definition(&bytes)
-                    .unwrap();
+                publication::initialize(
+                    &FileSystemStateStore::from_path(self.state_dir.clone()),
+                    &bytes,
+                )
+                .unwrap();
             }
         }
 

@@ -3,8 +3,8 @@
 use super::blob_names::replacement_blob_name;
 use super::contracts::{
     validate_replacements, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, MissingArtifact, StateError, StateStore, StreamChunk,
-    StreamWriter, STREAM_PART_SIZE,
+    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact, StateError,
+    StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
 };
 use super::*;
 use std::sync::Mutex;
@@ -44,6 +44,31 @@ fn materialize_memory(data: &MemoryData, state: &mut Map<String, Value>) -> Resu
         state,
         data.blobs.get(name).map(Vec::as_slice).unwrap_or(&[]),
     )
+}
+
+fn validate_predecessor(data: &MemoryData) -> Result<(), StateError> {
+    match data.state.get("definition_revision") {
+        Some(Value::String(id)) => {
+            let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
+            if !data.blobs.contains_key(&name) {
+                return Err(StateError::Other(
+                    "failed to read predecessor definition: selected archive is missing".into(),
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(StateError::Other(
+                "invalid definition_revision: expected a string".into(),
+            ));
+        }
+        None if data.blobs.contains_key("definition.json") => {
+            return Err(StateError::Other(
+                "saved definition has no committed revision".into(),
+            ));
+        }
+        None => (),
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -124,42 +149,6 @@ impl MemoryStore {
     pub(crate) fn resume_stream_writes(&self) {
         self.0.lock().unwrap().stream_writes_blocked = false;
     }
-
-    fn publish(
-        &self,
-        expected: &Map<String, Value>,
-        fields: &Map<String, Value>,
-        definition: Option<&[u8]>,
-        metadata: &Map<String, Value>,
-        invalidate_finished: bool,
-    ) -> Result<(), String> {
-        let mut data = self.0.lock().unwrap();
-        let mut current = data.state.clone();
-        materialize_memory(&data, &mut current).map_err(|error| error.to_string())?;
-        if &current != expected {
-            return Err("resume conflict: state changed since planning".into());
-        }
-        let mut next = data.state.clone();
-        if !next.contains_key("definition_revision") && data.blobs.contains_key("definition.json") {
-            return Err("saved definition has no committed revision".into());
-        }
-        next.extend(fields.clone());
-        if let Some(bytes) = definition {
-            resume_write_failure("snapshot").map_err(|e| e.to_string())?;
-            let id = revision::prepare_revision(&mut next, bytes, metadata)?;
-            data.blobs
-                .insert(format!("definition-revisions/{id}.json"), bytes.to_vec());
-        }
-        resume_write_failure("metadata").map_err(|e| e.to_string())?;
-        if invalidate_finished {
-            resume_write_failure("terminal-marker").map_err(|e| e.to_string())?;
-        }
-        data.state = next;
-        if invalidate_finished {
-            data.blobs.remove("finished");
-        }
-        Ok(())
-    }
 }
 
 #[async_trait::async_trait]
@@ -226,23 +215,49 @@ impl StateStore for MemoryStore {
         self.0.lock().unwrap().state = state.clone();
         Ok(())
     }
-    fn publish_resume_conditional(
+    fn replace_checkpoint_durable(
         &self,
-        expected: &Map<String, Value>,
-        fields: &Map<String, Value>,
-        definition: Option<&[u8]>,
-        metadata: &Map<String, Value>,
-    ) -> Result<(), String> {
-        self.publish(expected, fields, definition, metadata, true)
-    }
-    fn initialize_definition(&self, bytes: &[u8]) -> Result<(), String> {
-        self.publish(
-            &self.state_tree(),
-            &Map::new(),
-            Some(bytes),
-            &Map::new(),
-            false,
-        )
+        replacement: &DurableCheckpointReplacement,
+    ) -> Result<CheckpointWrite, StateError> {
+        let mut data = self.0.lock().unwrap();
+        let next: Map<String, Value> = serde_json::from_slice(replacement.checkpoint())?;
+        if !replacement
+            .expected()
+            .matches(read_map_checkpoint(&data.state)?.bytes())
+        {
+            return Ok(CheckpointWrite::Conflict);
+        }
+        validate_predecessor(&data)?;
+        let archive = replacement
+            .payload()
+            .map(|payload| {
+                let (id, bytes) = payload.contents();
+                let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
+                if data.blobs.contains_key(&name) {
+                    return Err(StateError::Other(
+                        "definition revision already exists".into(),
+                    ));
+                }
+                Ok((name, bytes))
+            })
+            .transpose()?;
+        if archive.is_some() {
+            resume_write_failure("snapshot")?;
+        }
+        resume_write_failure("metadata")?;
+        if replacement.deletion().is_some() {
+            resume_write_failure("terminal-marker")?;
+            resume_write_failure("terminal-marker-sync")?;
+        }
+        if let Some((name, bytes)) = archive {
+            data.blobs.insert(name, bytes.to_vec());
+            data.blobs.insert("definition.json".into(), bytes.to_vec());
+        }
+        data.state = next;
+        if replacement.deletion().is_some() {
+            data.blobs.remove(super::contracts::FINISHED_MARKER);
+        }
+        Ok(CheckpointWrite::Applied)
     }
     fn recover_resume(&self) -> Result<bool, String> {
         Ok(false)

@@ -60,8 +60,8 @@ before config/storage access. `Gremlin::prepare_resume_claimed` borrows it to ow
 config, recovery, one full expected-state snapshot, persisted eligibility,
 committed definition/model semantics, cursor validation and rewind planning.
 Invalid model input is rejected after eligibility; rewinds also validate the saved
-cursor. Ordinary resume calls `publish_resume_conditional`; explicit-stage rewind
-awaits `fork_to_stage_conditional`. Both compare the whole snapshot and fail
+cursor. Ordinary resume calls the private Gremlin definition publisher;
+explicit-stage rewind awaits `fork_to_stage_conditional`. Both compare the whole snapshot and fail
 without retry. The registry retains the same claim through awaited `launch_run`
 registration, never a detached wrapper or lock reacquisition.
 

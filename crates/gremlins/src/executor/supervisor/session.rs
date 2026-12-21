@@ -621,8 +621,7 @@ mod definition_tests {
     async fn committed_revision_ignores_stale_and_missing_alias() {
         let _sandbox = Sandbox::new();
         let (store, registry) = fixture();
-        store
-            .initialize_definition(&definition("committed"))
+        crate::executor::gremlin::publication::initialize(&store, &definition("committed"))
             .unwrap();
         write_blob(&store, "definition.json", &definition("stale"));
         let expected = crate::definition::StaticDefinition::from_expanded_bytes(

@@ -431,23 +431,32 @@ pub fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result<(), St
     Ok(())
 }
 
-pub(crate) fn validate_resume_attempt(dir: &Path) -> Result<(), String> {
+pub(crate) fn validate_resume_attempt(dir: &Path) -> Result<bool, String> {
     let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
-        return Ok(());
+        return Ok(true);
     };
-    let Some(base) = strip_attempt_suffix(name) else {
-        return Ok(());
+    let Some(id) = strip_attempt_suffix(name) else {
+        return Ok(true);
     };
-    let id = base;
     let state = read_state_json(Some(&dir.join("state.json")));
     // Arbitrary backend paths are not part of persisted attempt discovery.
     if state.get("id").and_then(Value::as_str) != Some(id.as_str()) {
-        return Ok(());
+        return Ok(true);
     }
-    if latest_attempt_dir(&id).map_err(|error| error.to_string())? != dir {
-        return Err("resume conflict: a newer attempt exists".into());
+    let root = match config::state_root().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.to_string()),
+    };
+    let parent = dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent.canonicalize().map_err(|error| error.to_string())? != root {
+        return Ok(true);
     }
-    Ok(())
+    let selected = latest_attempt_dir(&id).map_err(|error| error.to_string())?;
+    Ok(selected.file_name() == dir.file_name())
 }
 
 fn lock_path(sf: &Path) -> PathBuf {

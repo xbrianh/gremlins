@@ -3,7 +3,7 @@ use super::*;
 use crate::artifacts::uri::Uri;
 use crate::executor::state::contracts::{
     CheckpointAppend, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
-    CheckpointWrite, MissingArtifact, StreamChunk, StreamWriter,
+    CheckpointWrite, DurableCheckpointReplacement, MissingArtifact, StreamChunk, StreamWriter,
 };
 use serde_json::Map;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -99,6 +99,7 @@ impl StateStore for PublicationStore {
             .await
     }
 
+    delegate!(fn replace_checkpoint_durable(&self, replacement: &DurableCheckpointReplacement) -> Result<CheckpointWrite, StateError>);
     delegate!(fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
     delegate!(fn replace_checkpoint(&self, expected: &CheckpointVersion, replacement: &[u8]) -> Result<CheckpointWrite, StateError>);
     delegate!(fn replace_checkpoint_with_append(&self, expected: &CheckpointVersion, replacement: &[u8], append: &CheckpointAppend) -> Result<CheckpointWrite, StateError>);

@@ -121,8 +121,8 @@ snapshot. Running runs are rejected; done requires an explicit stage; otherwise
 stopped or a recorded bail is required. Invalid model input is rejected after
 eligibility; valid selections resolve against overlay config and replace the
 committed definition's model selection. Validate the saved cursor even for rewinds.
-Ordinary resume uses `publish_resume_conditional`; explicit-stage rewind plans
-cursor/history/artifact retention and uses awaited `fork_to_stage_conditional`.
+Ordinary resume uses the private Gremlin definition publisher; explicit-stage
+rewind plans cursor/history/artifact retention and uses awaited `fork_to_stage_conditional`.
 Both compare the whole expected state; conflicts fail without retry. Ordinary
 resume retains its worker and backing. Explicit rewind consumes an unstarted
 worker under the borrowed exact-ID claim and constructs a distinct worker only
@@ -133,12 +133,24 @@ The same private transition owns child seeding; no worker can swap backing.
 Only the registry receives the prepared writable Gremlin; handlers receive a stage or
 owned error, never a claim, store or writable handle.
 
-Gremlin prepares the successor entirely in memory before calling storage: it clears
-active invocations, inherits the exact source revision/history (including absence),
-and only for replacement appends one revision and assigns a fresh publication ID.
-The shared pure revision preparation path serves live, memory and staged publication.
-An opaque payload pairs the assigned revision ID with the original immutable bytes.
-Preparation failure returns the predecessor without staging or writes.
+The private Gremlin publication owner observes one raw checkpoint and derives its
+checked planning projection by bounded history replay from that same observation.
+Conditional live publication compares the entire supplied expectation, merges only
+supplied edits into the raw object, appends one assigned revision when replacing
+definition bytes, and always assigns a fresh publication ID. Initialization and
+resume recover the exact backing before observation; refresh never recovers.
+The required durable replacement accepts the exact version, complete encoded
+checkpoint, optional immutable payload and optional reserved finished deletion.
+Storage compares versions and refuses pending recovery under its writer lock
+before checking the unedited predecessor and persisting supplied bytes unchanged.
+Neither conflicts nor errors trigger replanning or retries.
+
+Rewind prepares its successor entirely in memory before calling storage: it clears
+active invocations and inherits the exact source revision/history (including absence).
+The same pure revision preparation code appends assigned replacement history and
+mints publication IDs without invoking live publication. An opaque payload pairs
+the assigned revision ID with the original immutable bytes. Preparation failure
+returns the predecessor without staging or writes.
 
 Filesystem rewind prepares a hidden successor while holding the source lock through
 promotion. It validates the whole materialized source and predecessor archive even
@@ -186,9 +198,10 @@ retained backing, never reopening by ID or reading the definition alias. Complet
 serialized selection equality returns without publication or override changes.
 Otherwise Gremlin transforms and validates the expanded definition, publishes once
 with the resolved default model fields and empty explicit metadata, then installs
-the worker override only on success. Storage owns locked whole-state comparison,
-journaling and completion-marker invalidation. Errors do not retry and prevent
-runtime initialization and dispatch. No selection leaves this path unchanged.
+the worker override only on success. Gremlin compares the checked projection and
+supplies a complete successor. Storage owns locked exact-version comparison,
+journaling and durable marker removal. Errors do not retry and prevent runtime
+initialization and dispatch. No selection leaves this path unchanged.
 Only after successful runtime initialization does parallel ask the retained worker
 for `Gremlin::admit_relaunch_claimed`. Gremlin checks the claim against its actual
 identity before storage access, then durably deletes the finished marker on its

@@ -738,10 +738,11 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
             state_dir.join("closed").display(), marker.display()
         )]}
     });
-    state
-        .store_handle()
-        .initialize_definition(&serde_json::to_vec(&definition).unwrap())
-        .unwrap();
+    crate::executor::gremlin::publication::initialize(
+        state.store_handle().as_ref(),
+        &serde_json::to_vec(&definition).unwrap(),
+    )
+    .unwrap();
     drop(state);
     let (subscription, mut events) = crate::events::subscribe_run(id);
     let claim = registry.acquire_id_lock(id).await;
@@ -801,9 +802,11 @@ async fn handle_artifact_reads_live_run_map_store() {
     let disk_definition = serde_json::json!({"default_model": "openai/echo", "stages": [
         {"name": "persisted-only", "type": "exec", "options": {"cmds": ["true"]}}
     ]});
-    persisted
-        .initialize_definition(&serde_json::to_vec(&disk_definition).unwrap())
-        .unwrap();
+    crate::executor::gremlin::publication::initialize(
+        persisted.as_ref(),
+        &serde_json::to_vec(&disk_definition).unwrap(),
+    )
+    .unwrap();
     persisted
         .write_into_registry(
             &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
@@ -817,9 +820,11 @@ async fn handle_artifact_reads_live_run_map_store() {
     let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
         {"name": "registered-only", "type": "exec", "options": {"cmds": ["true"]}}
     ]});
-    live.store_handle()
-        .initialize_definition(&serde_json::to_vec(&definition).unwrap())
-        .unwrap();
+    crate::executor::gremlin::publication::initialize(
+        live.store_handle().as_ref(),
+        &serde_json::to_vec(&definition).unwrap(),
+    )
+    .unwrap();
     gremlin.state = live;
     let store = gremlin.state.store_handle();
     let live_display = store.state_uri_display();

@@ -62,9 +62,11 @@ mod tests {
             {"name": "build/ab", "type": "exec", "options": {"cmds": ["true"]}},
             {"name": "review", "type": "agent", "prompt": ["Review."]}
         ]});
-        store
-            .initialize_definition(&serde_json::to_vec(&definition).unwrap())
-            .unwrap();
+        crate::executor::gremlin::publication::initialize(
+            &store,
+            &serde_json::to_vec(&definition).unwrap(),
+        )
+        .unwrap();
         let (shutdown, _) = tokio::sync::watch::channel(false);
         (store, Arc::new(RunRegistry::new(shutdown)))
     }

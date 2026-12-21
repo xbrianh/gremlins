@@ -10,7 +10,7 @@ fn initialize_resume_definition(store: &dyn StateStore, source: &std::path::Path
         "stages": [{"name": "work", "type": "agent", "prompt": ["Do not dispatch."]}]
     }))
     .unwrap();
-    store.initialize_definition(&bytes).unwrap();
+    crate::executor::gremlin::publication::initialize(store, &bytes).unwrap();
     let definition =
         crate::definition::r#static::StaticDefinition::deserialize_owned(&bytes).unwrap();
     let stage = definition.convert_stage(definition.stages()[0].clone());
@@ -291,9 +291,14 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
                 .as_object()
                 .unwrap()
                 .clone();
-            writer
-                .publish_resume_conditional(&expected, &fields, Some(bytes.as_bytes()), &Map::new())
-                .unwrap();
+            crate::executor::gremlin::publication::resume(
+                &writer,
+                &expected,
+                &fields,
+                Some(bytes.as_bytes()),
+                &Map::new(),
+            )
+            .unwrap();
             std::thread::yield_now();
         }
     });
@@ -345,7 +350,8 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                memory.publish_resume_conditional(
+                crate::executor::gremlin::publication::resume(
+                    &memory,
                     &expected,
                     &Map::new(),
                     Some(format!("winner {index}").as_bytes()),
@@ -371,7 +377,8 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     let winner = read_definition(&state);
     set_resume_write_failure(Some("metadata"));
     let reset = ResetFailure;
-    let failure = memory.publish_resume_conditional(
+    let failure = crate::executor::gremlin::publication::resume(
+        &memory,
         &committed,
         &Map::new(),
         Some(b"uncommitted successor"),

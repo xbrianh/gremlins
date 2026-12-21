@@ -54,7 +54,7 @@ pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::{resolve_state_file, FileSystemStateStore};
 use scoping::delegate;
 mod history;
-pub(in crate::executor) use history::read_planning_state;
+pub(in crate::executor) use history::{planning_projection, read_planning_state};
 #[cfg(test)]
 pub(crate) mod memory_store;
 #[cfg(test)]
@@ -75,7 +75,7 @@ mod resume_history_fixture;
 #[cfg(test)]
 pub(in crate::executor) use resume_history_fixture::AttemptPin;
 mod revision;
-pub(in crate::executor) use revision::{insert_publication_id, prepare_revision};
+pub(in crate::executor) use revision::PUBLICATION_ID;
 
 fn finished_marker_absent(state_dir: &Path) -> bool {
     matches!(
@@ -283,9 +283,6 @@ impl StateData {
     pub fn clear_stage_error(&self, attempt: &str) -> Result<(), StateError> {
         clear_stage_error(self.store.as_ref(), attempt)
     }
-
-    delegate!(pub store, fn publish_snapshot_conditional(&self, expected: &Map<String, Value>, definition: &[u8]) -> Result<(), String>);
-    delegate!(pub store, fn initialize_definition(&self, definition: &[u8]) -> Result<(), String>);
 
     // --- locality ---
 
@@ -1555,7 +1552,11 @@ mod tests {
                     .collect();
                 let store: Box<dyn StateStore + Send + Sync> =
                     Box::new(FileSystemStateStore::create(id, &initial, false).unwrap());
-                store.initialize_definition(b"original definition").unwrap();
+                crate::executor::gremlin::publication::initialize(
+                    store.as_ref(),
+                    b"original definition",
+                )
+                .unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let snapshot = store.read_checkpoint().expect("read terminal checkpoint");
@@ -1740,7 +1741,7 @@ mod tests {
                 let store = FileSystemStateStore::create("gr-definition", &initial, false).unwrap();
                 let original = b"{\"name\":\"parent\"}";
                 let replacement = b"{\"name\":\"replacement\"}";
-                store.initialize_definition(original).unwrap();
+                crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let source = store.state_tree();
@@ -1871,7 +1872,7 @@ mod tests {
                 initial.insert("status".into(), Value::String("stopped".into()));
                 let store = FileSystemStateStore::create(id, &initial, false).unwrap();
                 let original = b"{\"name\":\"parent\"}";
-                store.initialize_definition(original).unwrap();
+                crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let source = store.state_tree();
@@ -1987,7 +1988,7 @@ mod tests {
                 std::fs::create_dir_all(&parent_dir).unwrap();
                 let store = FileSystemStateStore::from_path(parent_dir.clone());
                 store.write_state(&initial).unwrap();
-                store.initialize_definition(b"original").unwrap();
+                crate::executor::gremlin::publication::initialize(&store, b"original").unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
@@ -2143,14 +2144,14 @@ mod tests {
                 assert!(!tree.contains_key("progress_history"));
                 assert!(!tree.contains_key("progress_history_complete"));
                 assert_eq!(tree["unrelated"], serde_json::json!("preserved"));
-                assert!(store
-                    .publish_resume_conditional(
-                        &tree,
-                        &Map::from_iter([("edited".into(), Value::Bool(true))]),
-                        None,
-                        &Map::new(),
-                    )
-                    .is_err());
+                assert!(crate::executor::gremlin::publication::resume(
+                    store,
+                    &tree,
+                    &Map::from_iter([("edited".into(), Value::Bool(true))]),
+                    None,
+                    &Map::new(),
+                )
+                .is_err());
                 assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
             }
         }
@@ -2184,14 +2185,14 @@ mod tests {
                 assert_eq!(expected["progress_history_complete"], complete);
                 assert_eq!(expected["unrelated"], "preserved");
                 assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
-                store
-                    .publish_resume_conditional(
-                        &expected,
-                        &Map::from_iter([("edited".into(), Value::Bool(true))]),
-                        None,
-                        &Map::new(),
-                    )
-                    .unwrap();
+                crate::executor::gremlin::publication::resume(
+                    store,
+                    &expected,
+                    &Map::from_iter([("edited".into(), Value::Bool(true))]),
+                    None,
+                    &Map::new(),
+                )
+                .unwrap();
                 let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
                 assert_eq!(raw["progress_history_bytes"], 0);
                 assert_eq!(raw["progress_history"], inline);
@@ -2286,14 +2287,14 @@ mod tests {
             expected["progress_history"],
             serde_json::json!([winner, next])
         );
-        sibling
-            .publish_resume_conditional(
-                &expected,
-                &Map::from_iter([("edited".into(), Value::Bool(true))]),
-                None,
-                &Map::new(),
-            )
-            .unwrap();
+        crate::executor::gremlin::publication::resume(
+            sibling,
+            &expected,
+            &Map::from_iter([("edited".into(), Value::Bool(true))]),
+            None,
+            &Map::new(),
+        )
+        .unwrap();
         let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
         assert_eq!(raw["edited"], true);
         assert_eq!(raw["progress_history_bytes"], expected_journal.len() as u64);

@@ -274,8 +274,7 @@ fn write_launch_snapshot(
             runtime_config.launch_model_selection(_definition, model_override);
         let json_bytes = serde_json::to_vec(&snapshot)
             .map_err(|e| RunError::Message(format!("failed to serialize definition: {e}")))?;
-        state
-            .initialize_definition(&json_bytes)
+        super::publication::initialize(state.store_ref(), &json_bytes)
             .map_err(|e| RunError::Message(format!("failed to write hermetic definition: {e}")))?;
     }
     Ok(())

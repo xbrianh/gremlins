@@ -14,8 +14,8 @@ use crate::{
     executor::state::{
         contracts::{
             CheckpointAppend, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
-            CheckpointWrite, MissingArtifact, StateError, StateStore, ACTIVE_INVOCATIONS,
-            FINISHED_MARKER,
+            CheckpointWrite, DurableCheckpointReplacement, MissingArtifact, StateError, StateStore,
+            ACTIVE_INVOCATIONS, FINISHED_MARKER,
         },
         StateData,
     },
@@ -146,6 +146,7 @@ impl StateStore for CountingStore {
         self.inner.drain_writers().await;
     }
 
+    delegate!(inner, fn replace_checkpoint_durable(&self, replacement: &DurableCheckpointReplacement) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
     fn replace_checkpoint(
         &self,

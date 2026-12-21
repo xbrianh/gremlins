@@ -3,8 +3,9 @@ use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{
     validate_replacements, CancellationToken, Checkout, CheckpointAppend, CheckpointReplacement,
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision, MissingArtifact, StateError,
-    StateStore, StreamChunk, StreamWriter,
+    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision,
+    DurableCheckpointReplacement, MissingArtifact, StateError, StateStore, StreamChunk,
+    StreamWriter,
 };
 use super::contracts::{RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{
@@ -421,26 +422,11 @@ impl StateStore for FileSystemStateStore {
         write_state(self.root.path(), data)
     }
 
-    fn publish_resume_conditional(
+    fn replace_checkpoint_durable(
         &self,
-        expected: &Map<String, Value>,
-        fields: &Map<String, Value>,
-        definition: Option<&[u8]>,
-        metadata: &Map<String, Value>,
-    ) -> Result<(), String> {
-        resume::publish(self.root.path(), fields, definition, expected, metadata)
-    }
-
-    fn publish_snapshot_conditional(
-        &self,
-        expected: &Map<String, Value>,
-        definition: &[u8],
-    ) -> Result<(), String> {
-        resume::publish_definition(self.root.path(), expected, definition)
-    }
-
-    fn initialize_definition(&self, definition: &[u8]) -> Result<(), String> {
-        resume::initialize(self.root.path(), definition)
+        replacement: &DurableCheckpointReplacement,
+    ) -> Result<CheckpointWrite, StateError> {
+        resume::replace_checkpoint(self.root.path(), replacement)
     }
 
     fn recover_resume(&self) -> Result<bool, String> {
