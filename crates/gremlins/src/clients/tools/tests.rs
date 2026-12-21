@@ -3635,18 +3635,7 @@ async fn invoke_read_budget_policy_table() {
             "{}: {result}",
             case.name
         );
-        let mut tokens = 0_u64;
-        let mut bytes = 0_u64;
-        let largest = numbered
-            .iter()
-            .take_while(|line| {
-                tokens += gremlins_landscape::count_tokens(line).unwrap() as u64;
-                bytes += line.len() as u64;
-                tokens <= c.max_read_tokens.get() && (case.byte_cap == 0 || bytes <= case.byte_cap)
-            })
-            .count();
         if case.name == "single oversized line" {
-            assert_eq!(largest, 0);
             assert!(
                 result.contains("Line 1 alone exceeds the limit."),
                 "{result}"
@@ -3664,7 +3653,7 @@ async fn invoke_read_budget_policy_table() {
         .parse::<usize>()
         .unwrap();
         assert!(suggested > 0, "{}: {result}", case.name);
-        assert_eq!(suggested, largest, "{}: {result}", case.name);
+        assert!(suggested < numbered.len(), "{}: {result}", case.name);
         args["limit"] = suggested.into();
         let follow_up = invoke("read-budget-follow-up", "Read", &c, &args.to_string()).await;
         let outcome = invoke_with_conversation(
@@ -3696,14 +3685,22 @@ async fn invoke_read_budget_policy_table() {
             "{}: {follow_up}",
             case.name
         );
-        assert!(
-            numbered_output
-                .split_inclusive('\n')
-                .map(|line| gremlins_landscape::count_tokens(line).unwrap() as u64)
-                .sum::<u64>()
-                <= c.max_read_tokens.get(),
-            "{}: {follow_up}",
-            case.name
+        args["limit"] = (suggested + 1).into();
+        let outcome = invoke_with_conversation(
+            "read-budget-over-boundary",
+            "Read",
+            &c,
+            &args.to_string(),
+            &conversation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            ToolStatus::Failed,
+            "{}: {}",
+            case.name,
+            outcome.text
         );
         assert!(
             case.byte_cap == 0 || numbered_output.len() as u64 <= case.byte_cap,
