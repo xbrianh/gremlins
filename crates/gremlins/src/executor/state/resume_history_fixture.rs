@@ -32,6 +32,12 @@ pub(in crate::executor) struct RecordSnapshot {
     bytes: Vec<u8>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(in crate::executor) struct EnclosingValues {
+    model: Value,
+    task_models: Value,
+}
+
 pub(in crate::executor) struct RejectionFixture {
     directory: PathBuf,
     original: Map<String, Value>,
@@ -46,6 +52,12 @@ impl std::fmt::Debug for AttemptPin {
 impl std::fmt::Debug for TreeSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TreeSnapshot")
+    }
+}
+
+impl std::fmt::Debug for EnclosingValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnclosingValues")
     }
 }
 
@@ -80,6 +92,50 @@ impl AttemptPin {
         let _: Map<String, Value> =
             serde_json::from_slice(&bytes).expect("state record is a JSON object");
         RecordSnapshot { bytes }
+    }
+
+    pub(in crate::executor) fn set_stopped(&self) {
+        let mut record = strict_record(&self.directory);
+        record.insert("status".into(), json!("stopped"));
+        durable::write_state(&self.directory, &record).expect("write stopped status");
+    }
+
+    pub(in crate::executor) fn seed_selection_profile(&self, profile: Option<&str>) {
+        let mut record = strict_record(&self.directory);
+        match profile {
+            Some(profile) => {
+                record.insert("model_selection_profile".into(), json!(profile));
+            }
+            None => {
+                record.remove("model_selection_profile");
+            }
+        }
+        durable::write_state(&self.directory, &record).expect("write selection profile");
+    }
+
+    pub(in crate::executor) fn assert_null_selection_profile(&self) {
+        let record = strict_record(&self.directory);
+        assert_eq!(record.get("model_selection_profile"), Some(&Value::Null));
+    }
+
+    pub(in crate::executor) fn enclosing_values(
+        &self,
+        scout: &str,
+        implement: &str,
+    ) -> EnclosingValues {
+        let record = strict_record(&self.directory);
+        let model = record
+            .get("enclosing_model")
+            .expect("saved enclosing model");
+        let task_models = record
+            .get("enclosing_task_models")
+            .expect("saved enclosing task models");
+        assert_eq!(task_models["Scout"], scout);
+        assert_eq!(task_models["Implement"], implement);
+        EnclosingValues {
+            model: model.clone(),
+            task_models: task_models.clone(),
+        }
     }
 
     pub(in crate::executor) fn assert_history(&self, snapshots: &[&[u8]]) {

@@ -6,7 +6,7 @@ use crate::clients::agent::scripted::{named_mock, reply_turn, ScriptedBackend};
 use crate::clients::client::install_test_backend;
 use crate::definition::ExecutorStage;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state;
+use crate::executor::state::{self, AttemptPin};
 use crate::executor::supervisor::{handle_launch, handle_resume};
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
@@ -14,10 +14,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-
-pub(super) fn read_json(path: impl AsRef<Path>) -> Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-}
 
 pub(super) fn source(sandbox: &Sandbox, program: Value) -> PathBuf {
     let path = sandbox.join("project/.gremlins/context.json");
@@ -75,12 +71,6 @@ pub(super) fn initial_cursor(dir: &Path, name: &str) -> Value {
     state::progress::cursor_frame(&definition.convert_stage(stage))
 }
 
-pub(super) fn stopped(dir: &Path) {
-    let mut data = read_json(dir.join("state.json"));
-    data["status"] = json!("stopped");
-    state::write_state(dir, data.as_object().unwrap()).unwrap();
-}
-
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn project_settings_are_isolated_and_reloaded_before_resume() {
@@ -124,12 +114,12 @@ async fn project_settings_are_isolated_and_reloaded_before_resume() {
         let user_config = crate::config::global_config().unwrap();
         assert_eq!(user_config.default_model(), Some("openai/true"));
         assert!(!user_config.default_model_by_stage().0.contains_key("run"));
-        let dir = Gremlin::from(&id).unwrap().state.state_dir();
-        runs.push((id, dir, overlay));
+        let pin = AttemptPin::select(&id);
+        runs.push((id, pin, overlay));
     }
     assert_eq!(scripts[0].requests().len(), 1);
     assert_eq!(scripts[1].requests().len(), 1);
-    let (id, dir, overlay) = &runs[0];
+    let (id, launch_pin, overlay) = &runs[0];
     fs::write(
         overlay.join("settings.yaml"),
         format!("default-model-by-stage:\n  run: {}\n", specs[2]),
@@ -139,20 +129,15 @@ async fn project_settings_are_isolated_and_reloaded_before_resume() {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, id).await;
     assert_eq!(scripts[2].requests().len(), 1);
+    let current_pin = AttemptPin::select(id);
     fs::write(overlay.join("settings.yaml"), "paths: {}\n").unwrap();
-    let before = fs::read(dir.join("state.json")).unwrap();
+    let launch_before = launch_pin.record_snapshot();
+    let current_before = current_pin.record_snapshot();
     let response = handle_resume(&json!({"id": id, "stage": "run"}), &registry).await;
     assert_eq!(response["type"], "error", "{response}");
-    assert_eq!(fs::read(dir.join("state.json")).unwrap(), before);
-}
-
-fn bytes(dir: &Path) -> (Vec<u8>, Vec<u8>) {
-    (
-        fs::read(dir.join("state.json")).unwrap(),
-        fs::read(dir.join("definition.json")).unwrap_or_else(|error| {
-            panic!("missing definition snapshot in {}: {error}", dir.display())
-        }),
-    )
+    assert_eq!(AttemptPin::select(id), current_pin);
+    assert_eq!(launch_pin.record_snapshot(), launch_before);
+    assert_eq!(current_pin.record_snapshot(), current_before);
 }
 
 async fn child_context(explicit: bool) {
@@ -183,56 +168,44 @@ async fn child_context(explicit: bool) {
     let parent_id = launch(&registry, &path, None).await;
     let child_id = format!("{parent_id}.fanout.1.branch");
     let sibling_id = format!("{parent_id}.fanout.1.sibling");
-    let parent_dir = Gremlin::from(&parent_id).unwrap().state.state_dir();
-    let sibling_dir = Gremlin::from(&sibling_id).unwrap().state.state_dir();
-    let child_dir = Gremlin::from(&child_id).unwrap().state.state_dir();
-    let parent_before = bytes(&parent_dir);
-    let sibling_before = bytes(&sibling_dir);
-    let before = read_json(child_dir.join("definition.json"));
+    let parent = AttemptPin::select(&parent_id);
+    let sibling = AttemptPin::select(&sibling_id);
+    let branch_pin = AttemptPin::select(&child_id);
+    let parent_before = (parent.record_snapshot(), parent.definition_mirror());
+    let sibling_before = (sibling.record_snapshot(), sibling.definition_mirror());
+    let before: Value = serde_json::from_slice(&branch_pin.definition_mirror()).unwrap();
     assert_eq!(before["stages"].as_array().unwrap().len(), 1);
     assert_eq!(before["stages"][0]["name"], "branch");
-    let context = read_json(child_dir.join("state.json"));
-    assert_eq!(
-        context["enclosing_task_models"]["Scout"],
-        "openai/enclosing-scout"
-    );
-    assert_eq!(
-        context["enclosing_task_models"]["Implement"],
-        "openai/parallel-implement"
-    );
-    stopped(&child_dir);
+    let context =
+        branch_pin.enclosing_values("openai/enclosing-scout", "openai/parallel-implement");
+    branch_pin.set_stopped();
     resume(&registry, &child_id, Some("openai/replacement")).await;
+    assert_eq!(AttemptPin::select(&child_id), branch_pin);
     let mut expected = before;
     expected["default_model"] = json!("openai/replacement");
     expected["resolved_model_selection"] = json!({
         "requested": "openai/replacement", "default_model": "openai/replacement",
         "stage_models_exact": {}, "stage_models_prefix": {}, "task_models": null
     });
-    assert_eq!(read_json(child_dir.join("definition.json")), expected);
-    let snapshot = fs::read(child_dir.join("definition.json")).unwrap();
-    stopped(&child_dir);
-    resume(&registry, &child_id, None).await;
+    let snapshot = branch_pin.definition_mirror();
     assert_eq!(
-        fs::read(child_dir.join("definition.json")).unwrap(),
-        snapshot
+        serde_json::from_slice::<Value>(&snapshot).unwrap(),
+        expected
+    );
+    branch_pin.set_stopped();
+    resume(&registry, &child_id, None).await;
+    assert_eq!(AttemptPin::select(&child_id), branch_pin);
+    assert_eq!(branch_pin.definition_mirror(), snapshot);
+    assert_eq!(
+        branch_pin.enclosing_values("openai/enclosing-scout", "openai/parallel-implement"),
+        context
     );
     let mut worker = Gremlin::from(&child_id).unwrap();
-    assert_eq!(
-        worker.state.state_dir(),
-        child_dir,
-        "ID resume must not fork"
-    );
     assert_eq!(worker.model_override.as_deref(), Some("openai/replacement"));
     assert_eq!(
         worker.enclosing_model.as_ref().map(ToString::to_string),
         explicit.then(|| "model://openai/enclosing".to_owned())
     );
-    let reloaded = read_json(child_dir.join("state.json"));
-    assert_eq!(
-        reloaded["enclosing_task_models"],
-        context["enclosing_task_models"]
-    );
-    assert_eq!(reloaded["enclosing_model"], context["enclosing_model"]);
     assert_eq!(
         worker.enclosing_task_models.as_ref().unwrap()["Scout"],
         "openai/enclosing-scout"
@@ -252,8 +225,14 @@ async fn child_context(explicit: bool) {
         worker.definition.next_stage().await.unwrap(),
         ExecutorStage::Done
     ));
-    assert_eq!(bytes(&parent_dir), parent_before);
-    assert_eq!(bytes(&sibling_dir), sibling_before);
+    assert_eq!(
+        (parent.record_snapshot(), parent.definition_mirror()),
+        parent_before
+    );
+    assert_eq!(
+        (sibling.record_snapshot(), sibling.definition_mirror()),
+        sibling_before
+    );
 }
 
 #[tokio::test]
@@ -293,37 +272,29 @@ model-profiles:
     );
     let (registry, _shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, Some("profile/launch")).await;
-    let dir = Gremlin::from(&id).unwrap().state.state_dir();
-    // Old states derive selection from model_override; an explicit empty
-    // context must not accidentally select that override's profile.
-    let mut legacy = read_json(dir.join("state.json"));
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("model_selection_profile");
-    state::write_state(&dir, legacy.as_object().unwrap()).unwrap();
+    let pin = AttemptPin::select(&id);
+    // Missing selection derives from the override; empty selection does not.
+    pin.seed_selection_profile(None);
     let mut legacy_worker = Gremlin::from(&id).unwrap();
     legacy_worker.install_config(crate::config::init_global().unwrap());
     assert_eq!(
         legacy_worker.runtime_config.profile_stage_models_exact["mapped"],
         "openai/launch-mapped"
     );
-    legacy["model_selection_profile"] = json!("");
-    state::write_state(&dir, legacy.as_object().unwrap()).unwrap();
+    drop(legacy_worker);
+    pin.seed_selection_profile(Some(""));
     let mut empty_worker = Gremlin::from(&id).unwrap();
     empty_worker.install_config(crate::config::init_global().unwrap());
     assert!(!empty_worker
         .runtime_config
         .profile_stage_models_exact
         .contains_key("mapped"));
-    legacy["model_selection_profile"] = json!("profile/launch");
-    state::write_state(&dir, legacy.as_object().unwrap()).unwrap();
-    stopped(&dir);
+    drop(empty_worker);
+    pin.seed_selection_profile(Some("profile/launch"));
+    pin.set_stopped();
     resume(&registry, &id, Some("profile/replacement")).await;
-    assert_eq!(
-        read_json(dir.join("state.json"))["model_selection_profile"],
-        Value::Null
-    );
+    assert_eq!(AttemptPin::select(&id), pin);
+    pin.assert_null_selection_profile();
     let mut flagged = Gremlin::from(&id).unwrap();
     flagged.install_config(crate::config::init_global().unwrap());
     flagged.init_runtime(None).await.unwrap();
@@ -346,10 +317,12 @@ model-profiles:
                 .to_string()
         );
     }
-    let snapshot = fs::read(dir.join("definition.json")).unwrap();
-    stopped(&dir);
+    drop(flagged);
+    let snapshot = pin.definition_mirror();
+    pin.set_stopped();
     resume(&registry, &id, None).await;
-    assert_eq!(fs::read(dir.join("definition.json")).unwrap(), snapshot);
+    assert_eq!(AttemptPin::select(&id), pin);
+    assert_eq!(pin.definition_mirror(), snapshot);
     let mut worker = Gremlin::from(&id).unwrap();
     worker.install_config(crate::config::init_global().unwrap());
     assert_eq!(worker.model_override.as_deref(), Some("openai/replacement"));
