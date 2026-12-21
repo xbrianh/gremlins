@@ -543,10 +543,6 @@ impl StateStore for FileSystemStateStore {
         self.content(uri_str, json_path).await
     }
 
-    async fn is_registered(&self, key: &str) -> bool {
-        self.is_registered(key).await
-    }
-
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         self.path_for_uri(uri).await
     }

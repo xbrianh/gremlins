@@ -86,10 +86,7 @@ pub async fn resolve_interpolation_map(
             let json_path = caps.get(2).map(|m| m.as_str());
             let content_raw = caps.get(3).is_some() || caps.get(4).is_some();
 
-            // For optional content(), skip the lookup if the artifact isn't
-            // registered — avoids relying on downcast for MissingArtifact,
-            // which breaks across the async_trait vtable boundary.
-            if optional && !artifacts.is_registered(&uri_str).await {
+            if optional && artifacts.data_uri(&uri_str).await.is_err() {
                 log::debug!(
                     "resolve: {var:?} = content({uri_str:?})? -> (empty, artifact not registered)"
                 );
@@ -111,8 +108,6 @@ pub async fn resolve_interpolation_map(
                     result.insert(var.clone(), trimmed);
                 }
                 Err(_e) if optional => {
-                    // Shouldn't happen (we already checked is_registered),
-                    // but tolerate it gracefully.
                     log::debug!(
                         "resolve: {var:?} = content({uri_str:?})? -> (empty, content failed)"
                     );

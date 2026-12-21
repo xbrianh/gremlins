@@ -103,13 +103,12 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     validate_resume_cursor(&stages, &cursor).unwrap();
     let keys_before = gremlin.state.store_ref().keys().await;
     assert_eq!(keys_before, vec!["artifact://1~inner~1/result.txt"]);
-    assert!(
-        !gremlin
-            .state
-            .store_ref()
-            .is_registered("artifact://1~inner~2/result.txt")
-            .await
-    );
+    assert!(gremlin
+        .state
+        .store_ref()
+        .data_uri("artifact://1~inner~2/result.txt")
+        .await
+        .is_err());
     assert_eq!(count(root, "before"), 1);
     assert_eq!(count(root, "first"), 2);
     assert_eq!(count(root, "after"), 1);
@@ -121,13 +120,12 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     interrupt(&stage, &mut resumed, root, 3).await;
     assert_eq!(snapshot(&resumed.state.state_dir())["cursor"], cursor);
     assert_eq!(resumed.state.store_ref().keys().await, keys_before);
-    assert!(
-        !resumed
-            .state
-            .store_ref()
-            .is_registered("artifact://1~inner~2/result.txt")
-            .await
-    );
+    assert!(resumed
+        .state
+        .store_ref()
+        .data_uri("artifact://1~inner~2/result.txt")
+        .await
+        .is_err());
     assert_eq!(count(root, "first"), 2);
     assert_eq!(count(root, "before"), 1);
 
@@ -245,13 +243,12 @@ async fn committed_last_child_boundary_finishes_parent_without_replaying_child()
     run_stage(&sibling, &mut resumed).await.unwrap();
     assert_eq!(count(root, "child"), 1);
     assert_eq!(count(root, "sibling"), 1);
-    assert!(
-        resumed
-            .state
-            .store_ref()
-            .is_registered("artifact://committed.txt")
-            .await
-    );
+    assert!(resumed
+        .state
+        .store_ref()
+        .data_uri("artifact://committed.txt")
+        .await
+        .is_ok());
     assert_eq!(snapshot(&resumed.state.state_dir())["cursor"]["done"], true);
 }
 
@@ -489,13 +486,12 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     let cursor = snapshot(&gremlin.state.state_dir())["cursor"].clone();
     assert_eq!(cursor["child_index"], 1);
     assert_eq!(cursor["child"]["name"], "consumer");
-    assert!(
-        !gremlin
-            .state
-            .store_ref()
-            .is_registered("artifact://result.txt")
-            .await
-    );
+    assert!(gremlin
+        .state
+        .store_ref()
+        .data_uri("artifact://result.txt")
+        .await
+        .is_err());
     let mut still_missing = reopen(&gremlin, stages.clone(), root);
     let stage = next(&mut still_missing).await;
     assert!(run_stage(&stage, &mut still_missing).await.is_err());
@@ -504,13 +500,12 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     assert_eq!(count(root, "after"), 0);
     assert_eq!(snapshot(&still_missing.state.state_dir())["cursor"], cursor);
     assert_eq!(still_missing.resume_cursor.as_ref(), Some(&cursor));
-    assert!(
-        !still_missing
-            .state
-            .store_ref()
-            .is_registered("artifact://result.txt")
-            .await
-    );
+    assert!(still_missing
+        .state
+        .store_ref()
+        .data_uri("artifact://result.txt")
+        .await
+        .is_err());
     still_missing
         .state
         .write_into_registry(
@@ -525,12 +520,11 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     assert_eq!(count(root, "before"), 1);
     assert_eq!(count(root, "consumer"), 1);
     assert_eq!(count(root, "after"), 1);
-    assert!(
-        resumed
-            .state
-            .store_ref()
-            .is_registered("artifact://result.txt")
-            .await
-    );
+    assert!(resumed
+        .state
+        .store_ref()
+        .data_uri("artifact://result.txt")
+        .await
+        .is_ok());
     assert_eq!(snapshot(&resumed.state.state_dir())["cursor"]["done"], true);
 }

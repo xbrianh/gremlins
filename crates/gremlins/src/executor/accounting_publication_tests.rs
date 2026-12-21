@@ -142,9 +142,6 @@ impl StateStore for PublicationStore {
     ) -> Result<String, Box<dyn std::error::Error>> {
         self.inner.content(uri, path).await
     }
-    async fn is_registered(&self, key: &str) -> bool {
-        self.inner.is_registered(key).await
-    }
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         self.inner.path_for_uri(uri).await
     }

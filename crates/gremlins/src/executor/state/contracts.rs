@@ -480,13 +480,14 @@ pub(crate) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
 /// Read-only artifact access for interpolation and other lookup consumers.
 #[async_trait::async_trait]
 pub trait ArtifactRead: Send + Sync {
+    /// Resolve the effective binding for `key`, regardless of its string value
+    /// or the availability of any referenced file.
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
     async fn content(
         &self,
         uri: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>>;
-    async fn is_registered(&self, key: &str) -> bool;
 }
 
 #[async_trait::async_trait]
@@ -500,9 +501,6 @@ impl<T: StateStore + ?Sized> ArtifactRead for T {
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
         StateStore::content(self, uri, json_path).await
-    }
-    async fn is_registered(&self, key: &str) -> bool {
-        StateStore::is_registered(self, key).await
     }
 }
 
@@ -698,7 +696,8 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- artifact registry ---
 
-    /// Return the data URI (storage path or external URI) bound to `key`.
+    /// Return the effective data URI binding (storage path or external URI) for `key`.
+    /// A binding succeeds regardless of its string value or referenced file availability.
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
 
     /// Read the content of the artifact identified by `uri_str`,
@@ -708,9 +707,6 @@ pub trait StateStore: Send + Sync + Debug {
         uri_str: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>>;
-
-    /// Whether `key` is currently registered.
-    async fn is_registered(&self, key: &str) -> bool;
 
     /// Compute the canonical filesystem path for `uri` without touching the registry.
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>;
@@ -869,7 +865,7 @@ pub(super) async fn join_state_via_content<D: StateStore + Sync + ?Sized>(
         };
 
         // Check for collisions on the primary destination key.
-        if dest.is_registered(&dest_key).await {
+        if dest.data_uri(&dest_key).await.is_ok() {
             match collision {
                 Collision::Error => {
                     let existing = dest.data_uri(&dest_key).await.unwrap_or_default();
@@ -885,7 +881,7 @@ pub(super) async fn join_state_via_content<D: StateStore + Sync + ?Sized>(
 
         // When a prefix is in use, also check collisions on the
         // original (un-prefixed) key before committing anything.
-        if key_prefix.is_some() && key != dest_key && dest.is_registered(&key).await {
+        if key_prefix.is_some() && key != dest_key && dest.data_uri(&key).await.is_ok() {
             match collision {
                 Collision::Error => {
                     let existing = dest.data_uri(&key).await.unwrap_or_default();
@@ -913,7 +909,7 @@ pub(super) async fn join_state_via_content<D: StateStore + Sync + ?Sized>(
         // Also register under the original (un-prefixed) key so
         // downstream stages can reference child artifacts by their
         // bound URI.
-        if key_prefix.is_some() && key != dest_key && !dest.is_registered(&key).await {
+        if key_prefix.is_some() && key != dest_key && dest.data_uri(&key).await.is_err() {
             let alias_uri = Uri::parse(&key).map_err(|e| {
                 Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,

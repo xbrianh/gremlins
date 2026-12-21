@@ -239,10 +239,6 @@ impl FileSystemStateStore {
         }
     }
 
-    pub async fn is_registered(&self, key: &str) -> bool {
-        self.read_registry_json().await.contains_key(key)
-    }
-
     pub async fn keys(&self) -> Vec<String> {
         self.read_registry_json().await.into_keys().collect()
     }
@@ -337,7 +333,7 @@ impl FileSystemStateStore {
                 };
 
                 // Collision check on primary destination key.
-                if self.is_registered(&dest_key).await {
+                if self.data_uri(&dest_key).await.is_ok() {
                     match collision {
                         Collision::Error => {
                             let existing = self.data_uri(&dest_key).await.unwrap_or_default();
@@ -352,7 +348,7 @@ impl FileSystemStateStore {
                 }
 
                 // Collision check on original key when prefix is in use.
-                if key_prefix.is_some() && key != dest_key && self.is_registered(&key).await {
+                if key_prefix.is_some() && key != dest_key && self.data_uri(&key).await.is_ok() {
                     match collision {
                         Collision::Error => {
                             let existing = self.data_uri(&key).await.unwrap_or_default();
@@ -389,7 +385,8 @@ impl FileSystemStateStore {
                     merged += 1;
 
                     // Alias under original key.
-                    if key_prefix.is_some() && key != dest_key && !self.is_registered(&key).await {
+                    if key_prefix.is_some() && key != dest_key && self.data_uri(&key).await.is_err()
+                    {
                         self.commit(&key, &dest_path_str).await?;
                         merged += 1;
                     }
@@ -399,7 +396,8 @@ impl FileSystemStateStore {
                     self.commit(&dest_key, &data_uri).await?;
                     merged += 1;
 
-                    if key_prefix.is_some() && key != dest_key && !self.is_registered(&key).await {
+                    if key_prefix.is_some() && key != dest_key && self.data_uri(&key).await.is_err()
+                    {
                         self.commit(&key, &data_uri).await?;
                         merged += 1;
                     }
@@ -427,8 +425,7 @@ impl FileSystemStateStore {
         let mut allowed = HashSet::new();
 
         for key in keys {
-            if self.is_registered(key).await {
-                let data_uri = self.data_uri(key).await?;
+            if let Ok(data_uri) = self.data_uri(key).await {
                 let uri = Uri::parse(key).map_err(|e| {
                     Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,

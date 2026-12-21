@@ -130,8 +130,8 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
             pending["cursor"]["type"],
             if agent { "agent" } else { "exec" }
         );
-        assert!(!store.is_registered("artifact://one.txt").await);
-        assert!(!store.is_registered("artifact://two.txt").await);
+        assert!(store.data_uri("artifact://one.txt").await.is_err());
+        assert!(store.data_uri("artifact://two.txt").await.is_err());
         if !interrupt {
             std::fs::write(&release, "").unwrap();
             tokio::time::timeout(Duration::from_secs(15), execution)
@@ -142,8 +142,8 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
     }
     if interrupt {
         assert_eq!(snapshot(&dir)["cursor"]["name"], "writer");
-        assert!(!store.is_registered("artifact://one.txt").await);
-        assert!(!store.is_registered("artifact://two.txt").await);
+        assert!(store.data_uri("artifact://one.txt").await.is_err());
+        assert!(store.data_uri("artifact://two.txt").await.is_err());
         // Release the backend or command still running after the future was dropped.
         std::fs::write(&release, "").unwrap();
         if agent {
@@ -151,8 +151,8 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
         }
     } else {
         assert_eq!(snapshot(&dir)["cursor"]["done"], true);
-        assert!(store.is_registered("artifact://one.txt").await);
-        assert!(store.is_registered("artifact://two.txt").await);
+        assert!(store.data_uri("artifact://one.txt").await.is_ok());
+        assert!(store.data_uri("artifact://two.txt").await.is_ok());
     }
 }
 
@@ -206,8 +206,8 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
         result = &mut execution => panic!("primitive completed before barrier: {result:?}"),
         () = wait_for(&ready) => {}
     }
-    assert!(!store.is_registered("artifact://one.txt").await);
-    assert!(!store.is_registered("artifact://two.txt").await);
+    assert!(store.data_uri("artifact://one.txt").await.is_err());
+    assert!(store.data_uri("artifact://two.txt").await.is_err());
     if cancel {
         // Cancel the live execution; do not simulate cancellation by dropping it.
         token.cancel();
@@ -225,8 +225,8 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
         pending["cursor"]["type"],
         if agent { "agent" } else { "exec" }
     );
-    assert!(!store.is_registered("artifact://one.txt").await);
-    assert!(!store.is_registered("artifact://two.txt").await);
+    assert!(store.data_uri("artifact://one.txt").await.is_err());
+    assert!(store.data_uri("artifact://two.txt").await.is_err());
 }
 
 #[tokio::test]
@@ -328,7 +328,7 @@ async fn duplicate_publication(agent: bool) {
         .await
         .unwrap();
     assert!(run_stage(&stage, &mut gremlin).await.is_err());
-    assert!(!gremlin.state.is_registered("artifact://one.txt").await);
+    assert!(gremlin.state.data_uri("artifact://one.txt").await.is_err());
     assert_eq!(
         snapshot(&gremlin.state.state_dir())["cursor"]["name"],
         "writer"
@@ -379,8 +379,8 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
             .expect("writer with a missing output must finish")
             .is_err()
     );
-    assert!(!gremlin.state.is_registered("artifact://one.txt").await);
-    assert!(!gremlin.state.is_registered("artifact://two.txt").await);
+    assert!(gremlin.state.data_uri("artifact://one.txt").await.is_err());
+    assert!(gremlin.state.data_uri("artifact://two.txt").await.is_err());
     let pending = snapshot(&gremlin.state.state_dir());
     assert_eq!(pending["cursor"]["name"], "writer");
     assert_eq!(
@@ -453,8 +453,8 @@ async fn retrying_failed_agent_publishes_outputs_and_completes_cursor() {
         "{result:?}"
     );
     run_stage(&stage, &mut gremlin).await.unwrap();
-    assert!(gremlin.state.is_registered("artifact://one.txt").await);
-    assert!(gremlin.state.is_registered("artifact://two.txt").await);
+    assert!(gremlin.state.data_uri("artifact://one.txt").await.is_ok());
+    assert!(gremlin.state.data_uri("artifact://two.txt").await.is_ok());
     assert_eq!(snapshot(&gremlin.state.state_dir())["cursor"]["done"], true);
 }
 

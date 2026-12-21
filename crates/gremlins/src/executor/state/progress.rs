@@ -502,7 +502,7 @@ mod tests {
                 .unwrap(),
             "existing"
         );
-        assert!(!main.is_registered("artifact://skipped").await);
+        assert!(main.data_uri("artifact://skipped").await.is_err());
         assert_eq!(
             main.data_uri("artifact://child/skipped").await.unwrap(),
             "https://old-primary"
@@ -638,7 +638,7 @@ mod tests {
         drop(write);
         drop(lock);
         drain.await;
-        assert!(!main.is_registered("artifact://key").await);
+        assert!(main.data_uri("artifact://key").await.is_err());
     }
 
     #[tokio::test]
@@ -769,7 +769,7 @@ mod tests {
             )
             .await
             .is_err());
-            assert!(!main.is_registered("artifact://fresh").await);
+            assert!(main.data_uri("artifact://fresh").await.is_err());
             assert_eq!(main.state_tree(), before);
         }
     }
@@ -831,7 +831,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(main.content(&keys[0], None).await.unwrap(), "output");
-        assert!(!main.is_registered(&keys[1]).await);
+        assert!(main.data_uri(&keys[1]).await.is_err());
         assert_eq!(main.state_tree()["cursor"]["done"], true);
     }
 

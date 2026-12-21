@@ -502,10 +502,6 @@ impl StateStore for MemoryStore {
     ) -> Result<String, Box<dyn std::error::Error>> {
         Err("unsupported".into())
     }
-    async fn is_registered(&self, key: &str) -> bool {
-        let data = self.0.lock().unwrap();
-        effective_registry(&data).contains_key(key)
-    }
     async fn path_for_uri(&self, _: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         Err("unsupported".into())
     }

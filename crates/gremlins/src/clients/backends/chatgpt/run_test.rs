@@ -333,7 +333,7 @@ impl HttpMiddleware for WriteAfterReminder {
             let requests = self.http.requests();
             let state = self.state.upgrade().expect("run still owns the state");
             for uri in [REPORT, EMPTY, OPTIONAL] {
-                assert!(!state.is_registered(uri).await, "premature commit of {uri}");
+                assert!(state.data_uri(uri).await.is_err(), "premature commit of {uri}");
             }
             if requests.len() != 2 {
                 return Ok(());

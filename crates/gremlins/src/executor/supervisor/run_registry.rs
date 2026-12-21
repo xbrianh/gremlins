@@ -1450,7 +1450,7 @@ mod accounting_barrier_tests {
         }
         assert!(root.join("finished").exists());
         assert_eq!(store.state_tree()["cursor"]["done"], false);
-        assert!(!store.is_registered("artifact://branch/out").await);
+        assert!(store.data_uri("artifact://branch/out").await.is_err());
         assert!(!has_staging());
     }
     #[tokio::test]

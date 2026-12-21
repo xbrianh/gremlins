@@ -443,7 +443,7 @@ mod result_assertions {
     impl DirectRunResult {
         pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
             assert_eq!(
-                self.state.is_registered(key).await,
+                self.state.data_uri(key).await.is_ok(),
                 expected,
                 "artifact: {key}"
             );
@@ -1295,7 +1295,7 @@ async fn register_stage_inputs(
             continue;
         }
         let uri_str = format!("artifact://{key}");
-        if state.is_registered(&uri_str).await {
+        if state.data_uri(&uri_str).await.is_ok() {
             continue;
         }
         match Uri::parse(&uri_str) {

@@ -198,7 +198,7 @@ pub async fn prepare_exec(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && main_state.is_registered(&uri_str).await {
+        if !optional && main_state.data_uri(&uri_str).await.is_ok() {
             return Err(ExecError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -497,7 +497,7 @@ mod tests {
         let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
         let err = commit_exec(&prepared, &store).await.unwrap_err();
         assert!(matches!(err, ExecError::MissingArtifact { .. }));
-        assert!(!store.is_registered("artifact://out.txt").await);
+        assert!(store.data_uri("artifact://out.txt").await.is_err());
     }
 
     #[tokio::test]
@@ -516,7 +516,7 @@ mod tests {
         let fw = HashMap::new();
         let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
         commit_exec(&prepared, &store).await.unwrap();
-        assert!(!store.is_registered("artifact://out.txt").await);
+        assert!(store.data_uri("artifact://out.txt").await.is_err());
     }
 
     #[tokio::test]
@@ -537,7 +537,7 @@ mod tests {
         fs::write(&prepared.output_paths["out"], "data").unwrap();
         let produced = commit_exec(&prepared, &store).await.unwrap();
         assert_eq!(produced, ["artifact://out.txt"]);
-        assert!(store.is_registered("artifact://out.txt").await);
+        assert!(store.data_uri("artifact://out.txt").await.is_ok());
     }
 
     // --- run_shell integration: injection payloads are not executed ---

@@ -178,10 +178,6 @@ impl StateStore for ScopedFileSystemStateStore {
         self.inner.content(uri_str, json_path).await
     }
 
-    async fn is_registered(&self, key: &str) -> bool {
-        self.allowed_keys.contains(key) && self.inner.is_registered(key).await
-    }
-
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         self.check_key(&uri.to_string())?;
         self.inner.path_for_uri(uri).await

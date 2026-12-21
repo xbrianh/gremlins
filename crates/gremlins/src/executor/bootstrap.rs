@@ -430,7 +430,7 @@ mod tests {
         let (_sandbox, gremlin) =
             bootstrapped(bootstrap, &[("plan", &source.to_string_lossy())]).await;
 
-        assert!(gremlin.state.is_registered("artifact://plan.md").await);
+        assert!(gremlin.state.data_uri("artifact://plan.md").await.is_ok());
         assert_artifact(&gremlin, "artifact://plan.md", "# plan\n").await;
     }
 
@@ -455,7 +455,7 @@ mod tests {
         let bootstrap = binding_bootstrap("plan", "artifact://plan.md");
         let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
-        assert!(!gremlin.state.is_registered("artifact://plan.md").await);
+        assert!(gremlin.state.data_uri("artifact://plan.md").await.is_err());
     }
 
     #[tokio::test]
@@ -483,14 +483,17 @@ mod tests {
         };
         let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
-        assert!(
-            gremlin
-                .state
-                .is_registered("artifact://nested/pr.txt")
-                .await
-        );
+        assert!(gremlin
+            .state
+            .data_uri("artifact://nested/pr.txt")
+            .await
+            .is_ok());
         assert_artifact(&gremlin, "artifact://nested/pr.txt", "123").await;
-        assert!(!gremlin.state.is_registered("artifact://report.txt").await);
+        assert!(gremlin
+            .state
+            .data_uri("artifact://report.txt")
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -507,7 +510,7 @@ mod tests {
         };
         let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
-        assert!(gremlin.state.is_registered(uri).await);
+        assert!(gremlin.state.data_uri(uri).await.is_ok());
         assert_artifact(&gremlin, uri, "ABC").await;
     }
 
@@ -604,7 +607,7 @@ mod tests {
         // No stage_input for "note" — the default should be used.
         let (_sandbox, gremlin) = bootstrapped(default_note_bootstrap(), &[]).await;
 
-        assert!(gremlin.state.is_registered("artifact://note.txt").await);
+        assert!(gremlin.state.data_uri("artifact://note.txt").await.is_ok());
         assert_artifact(&gremlin, "artifact://note.txt", "default value").await;
     }
 

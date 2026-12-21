@@ -561,7 +561,11 @@ Direct callers receive publication errors. On terminal-publication failure, the 
 
 The registry is URI-based (`artifact://scope/key`). `is_registered_uri`
 accepts both a bare key and its `artifact://` form because pipelines
-spell guards/stop conditions either way.
+spell guards/stop conditions either way. Successful `data_uri(key)` resolution
+is the single-key registration check: an effective binding counts regardless of
+its string value or whether a referenced file exists. Scoped lookups enforce
+checkout permissions before resolving the binding. `missing_artifacts` instead
+answers whether bindings refer to existing regular files.
 
 The walker (`gremlins-landscape`) builds the outline; the `Landscape` tool
 handler (`clients/tools/handlers/landscape.rs`) serves it on demand. Agent stages

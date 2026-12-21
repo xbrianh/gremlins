@@ -179,7 +179,7 @@ pub async fn prepare_agent(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && main_state.is_registered(&uri_str).await {
+        if !optional && main_state.data_uri(&uri_str).await.is_ok() {
             return Err(AgentError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -751,7 +751,7 @@ mod tests {
             .unwrap();
         std::fs::write(&prepared.outputs[0].path, "").unwrap();
         commit_agent(&prepared, &store).await.unwrap();
-        assert!(store.is_registered("artifact://out.md").await);
+        assert!(store.data_uri("artifact://out.md").await.is_ok());
     }
 
     #[tokio::test]
@@ -783,8 +783,8 @@ mod tests {
         let err = commit_agent(&prepared, &store).await.unwrap_err();
         assert!(matches!(err, AgentError::MissingArtifact { key, .. } if key == "b"));
         // The file that was written is still committed.
-        assert!(store.is_registered("artifact://a.md").await);
-        assert!(!store.is_registered("artifact://b.md").await);
+        assert!(store.data_uri("artifact://a.md").await.is_ok());
+        assert!(store.data_uri("artifact://b.md").await.is_err());
     }
 
     #[tokio::test]
@@ -818,8 +818,8 @@ mod tests {
         std::fs::write(&required.path, "content").unwrap();
         let produced = commit_agent(&prepared, &store).await.unwrap();
         assert_eq!(produced, ["artifact://a.md"]);
-        assert!(store.is_registered("artifact://a.md").await);
-        assert!(!store.is_registered("artifact://b.md").await);
+        assert!(store.data_uri("artifact://a.md").await.is_ok());
+        assert!(store.data_uri("artifact://b.md").await.is_err());
     }
 
     #[tokio::test]

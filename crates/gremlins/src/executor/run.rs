@@ -124,7 +124,7 @@ fn prepare_child_cursor(
 /// Whether `key` is registered, accepting both a bare key and its `artifact://` URI:
 /// guards and stop conditions are spelled either way in the wild.
 async fn is_registered_uri(state: &dyn StateStore, key: &str) -> bool {
-    state.is_registered(key).await || state.is_registered(&format!("artifact://{key}")).await
+    state.data_uri(key).await.is_ok() || state.data_uri(&format!("artifact://{key}")).await.is_ok()
 }
 
 /// An unavailable loop reference is false, never a literal registry key.
@@ -1676,7 +1676,7 @@ mod tests {
             .unwrap()];
         let (_sandbox, mut gremlin) = stage_fixture(stages);
         dispatch_first(&mut gremlin).await.unwrap();
-        assert!(gremlin.state.is_registered("artifact://writer.md").await);
+        assert!(gremlin.state.data_uri("artifact://writer.md").await.is_ok());
     }
 
     #[tokio::test]

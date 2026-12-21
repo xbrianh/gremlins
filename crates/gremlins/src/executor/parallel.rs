@@ -1340,12 +1340,11 @@ mod tests {
         let cursor = gremlin.state.read_field("cursor").unwrap();
         assert_eq!(cursor["branches"]["writer"]["done"], true);
         assert_eq!(cursor["branches"]["writer"]["cursor_run_id"], id);
-        assert!(
-            gremlin
-                .state
-                .is_registered("artifact://writer/out.txt")
-                .await
-        );
+        assert!(gremlin
+            .state
+            .data_uri("artifact://writer/out.txt")
+            .await
+            .is_ok());
     }
 
     // --- Artifact merge ---
@@ -1382,8 +1381,9 @@ mod tests {
         let merged_key = "writer/nested/out";
         let registered = gremlin
             .state
-            .is_registered(&format!("artifact://{merged_key}"))
-            .await;
+            .data_uri(&format!("artifact://{merged_key}"))
+            .await
+            .is_ok();
         assert!(registered, "parent registry should contain {merged_key}");
         assert_eq!(
             gremlin

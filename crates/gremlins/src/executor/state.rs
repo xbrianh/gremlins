@@ -299,7 +299,6 @@ impl StateData {
 
     delegate!(pub store, async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>);
     delegate!(pub store, async fn content(&self, uri_str: &str, json_path: Option<&str>) -> Result<String, Box<dyn std::error::Error>>);
-    delegate!(pub store, async fn is_registered(&self, key: &str) -> bool);
     delegate!(pub store, async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>);
     delegate!(pub store, async fn write_into_registry(&self, uri: &Uri, content: &str) -> Result<String, Box<dyn std::error::Error>>);
@@ -1204,7 +1203,7 @@ mod tests {
         let uri = Uri::parse("artifact://later.txt").unwrap();
         let path = store.path_for_uri(&uri).await.unwrap();
         assert!(path.ends_with("later.txt"));
-        assert!(!store.is_registered("artifact://later.txt").await);
+        assert!(store.data_uri("artifact://later.txt").await.is_err());
     }
 
     #[tokio::test]
@@ -1232,7 +1231,6 @@ mod tests {
             );
 
             assert_eq!(store.keys().await, vec![overridden.to_owned()]);
-            assert!(!store.is_registered(hidden).await);
             assert!(store.data_uri(hidden).await.is_err());
             assert_eq!(store.data_uri(overridden).await.unwrap(), override_uri);
 
@@ -1247,8 +1245,6 @@ mod tests {
             let mut keys = store.keys().await;
             keys.sort();
             assert_eq!(keys, vec![hidden.to_owned(), overridden.to_owned()]);
-            assert!(store.is_registered(hidden).await);
-            assert!(store.is_registered(overridden).await);
             assert_eq!(store.data_uri(hidden).await.unwrap(), fresh);
             assert_eq!(store.data_uri(overridden).await.unwrap(), override_uri);
         }
@@ -1322,7 +1318,7 @@ mod tests {
             .commit("artifact://gone.txt", &missing.to_string_lossy())
             .await
             .unwrap();
-        assert!(store.is_registered("artifact://gone.txt").await);
+        assert!(store.data_uri("artifact://gone.txt").await.is_ok());
     }
 
     #[tokio::test]
@@ -1403,7 +1399,7 @@ mod tests {
         let store = FileSystemStateStore::from_path(state_dir);
         let uri = Uri::parse("artifact://dst.txt").unwrap();
         let path = store.copy_into_registry(&uri, &src).await.unwrap();
-        assert!(store.is_registered("artifact://dst.txt").await);
+        assert!(store.data_uri("artifact://dst.txt").await.is_ok());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "copied");
     }
 
@@ -1447,9 +1443,9 @@ mod tests {
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
         let store = FileSystemStateStore::from_path(state_dir);
         let path = write_file(&store, "dead.txt", "data").await;
-        assert!(store.is_registered("artifact://dead.txt").await);
+        assert!(store.data_uri("artifact://dead.txt").await.is_ok());
         std::fs::remove_file(&path).unwrap();
-        assert!(store.is_registered("artifact://dead.txt").await);
+        assert!(store.data_uri("artifact://dead.txt").await.is_ok());
     }
 
     #[tokio::test]
@@ -1484,15 +1480,16 @@ mod tests {
                 assert!(count >= 1, "{name}: count");
                 assert!(
                     store
-                        .is_registered(&format!("artifact://{prefix}/{key}"))
-                        .await,
+                        .data_uri(&format!("artifact://{prefix}/{key}"))
+                        .await
+                        .is_ok(),
                     "{name}: prefixed key"
                 );
             } else {
                 assert_eq!(count, 1, "{name}: count");
             }
             let uri = format!("artifact://{key}");
-            assert!(store.is_registered(&uri).await, "{name}: original key");
+            assert!(store.data_uri(&uri).await.is_ok(), "{name}: original key");
             assert_eq!(
                 store.content(&uri, None).await.unwrap(),
                 value,
@@ -1601,7 +1598,7 @@ mod tests {
             for (key, value) in files {
                 let uri = format!("artifact://{key}");
                 assert_eq!(
-                    localized.is_registered(&uri).await,
+                    localized.data_uri(&uri).await.is_ok(),
                     selected.contains(&key),
                     "{name}: registration {key}"
                 );
@@ -1805,7 +1802,7 @@ mod tests {
                         "{name}: content"
                     );
                     assert!(
-                        !fs.is_registered("artifact://b").await,
+                        fs.data_uri("artifact://b").await.is_err(),
                         "{name}: excluded key"
                     );
                     let reopened = FileSystemStateStore::open(id).unwrap();

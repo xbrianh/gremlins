@@ -53,7 +53,7 @@ impl LandPreparation {
         .await
         .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
         for key in inputs {
-            if self.state.is_registered(&key).await {
+            if self.state.data_uri(&key).await.is_ok() {
                 keys.push(key);
             }
         }
