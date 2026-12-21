@@ -6,6 +6,7 @@ use super::contracts::{
     CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
     MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
 };
+use super::writers::{check_writer, BlockingWriters};
 use super::*;
 use std::sync::Mutex;
 
@@ -72,7 +73,7 @@ fn validate_predecessor(data: &MemoryData) -> Result<(), StateError> {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MemoryStore(Arc<Mutex<MemoryData>>);
+pub(crate) struct MemoryStore(Arc<Mutex<MemoryData>>, BlockingWriters);
 
 struct MemoryStreamWriter {
     store: Arc<Mutex<MemoryData>>,
@@ -153,6 +154,10 @@ impl MemoryStore {
 
 #[async_trait::async_trait]
 impl StateStore for MemoryStore {
+    async fn drain_writers(&self) {
+        self.1.drain().await;
+    }
+
     async fn publish_stage_outputs_cancellable(
         &self,
         _outputs: Vec<(String, String)>,
@@ -375,18 +380,24 @@ impl StateStore for MemoryStore {
         replacement: Vec<u8>,
         replacements: Vec<CheckpointReplacement>,
     ) -> Result<CheckpointWrite, StateError> {
-        let mut data = self.0.lock().unwrap();
-        validate_replacements(&replacements)?;
-        let next: Map<String, Value> = serde_json::from_slice(&replacement)?;
-        if !expected.matches(read_map_checkpoint(&data.state)?.bytes()) {
-            return Ok(CheckpointWrite::Conflict);
-        }
-        for companion in replacements {
-            let name = replacement_blob_name(companion.blob())?;
-            data.blobs.insert(name.into(), companion.bytes().to_vec());
-        }
-        data.state = next;
-        Ok(CheckpointWrite::Applied)
+        let shared = self.0.clone();
+        self.1
+            .run(move |lease| {
+                let mut data = shared.lock().unwrap();
+                check_writer(lease)?;
+                validate_replacements(&replacements)?;
+                let next: Map<String, Value> = serde_json::from_slice(&replacement)?;
+                if !expected.matches(read_map_checkpoint(&data.state)?.bytes()) {
+                    return Ok(CheckpointWrite::Conflict);
+                }
+                for companion in replacements {
+                    let name = replacement_blob_name(companion.blob())?;
+                    data.blobs.insert(name.into(), companion.bytes().to_vec());
+                }
+                data.state = next;
+                Ok(CheckpointWrite::Applied)
+            })
+            .await
     }
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         Err(MissingArtifact { key: key.into() })

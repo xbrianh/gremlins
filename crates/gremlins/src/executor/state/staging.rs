@@ -2,7 +2,8 @@
 use super::artifacts::read_base_registry;
 use super::contracts::{CancellationToken, CheckpointAppend, StateError};
 use super::durable::{acquire_lock, durable_replace_phased, read_json_map, ReplaceError};
-use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, WriterLease};
+use super::filesystem::{is_file_artifact, FileSystemStateStore};
+use super::writers::{check_writer, WriterLease};
 use crate::core::durable::sync;
 use serde_json::{Map, Value};
 use std::collections::HashMap;

@@ -4,9 +4,10 @@ use super::bindings;
 use super::contracts::StateStore;
 use super::contracts::{CancellationToken, CheckpointAppend, StateError};
 use super::fields::now_stamp;
-use super::filesystem::{FileSystemStateStore, WriterLease};
+use super::filesystem::FileSystemStateStore;
 use super::projection;
 use super::staging::StagedPublication;
+use super::writers::WriterLease;
 use crate::definition::ExecutorStage;
 use serde_json::{Map, Value};
 

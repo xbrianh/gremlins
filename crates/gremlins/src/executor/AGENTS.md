@@ -26,7 +26,7 @@ semantics. Keep those seams intact.
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/progress.rs` | Worker-owned cursor transitions and primitive output publication. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (target association, branch completion decisions and cursor/output planning), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (target association, branch completion decisions and cursor/output planning), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
 | `accounting/` | `journal` owns checkpoint format and inclusion, validation, deduplication, replay, complete state encoding, RunUsage and guarded conflict retries over generic storage; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
@@ -504,6 +504,16 @@ flushes and releases. One writer owns each stream. Drop keeps flushed bytes and
 releases ownership after any in-progress flush ends.
 Repeated invocations append without truncating. Before terminal completion,
 drain in-flight store writers, including writes whose callers were aborted.
+`StateStore::drain_writers` is required and wrappers forward it unchanged to the
+same backing. Both filesystem and memory backends use private `state/writers.rs`:
+register before spawning, including queued blocking jobs; clones and stream writers
+share the backing's registrations. Dropping a calling future cancels queued and
+post-lock mutation admission, not an already admitted publication. Release every
+job capture, including temporary backing ownership and stream locks, before its
+drain permit. Drain waits for these jobs; it does not permanently close admission.
+Companion checkpoint publication checks cancellation after the writer lock and
+before mutation, never between companions or before the final checkpoint once
+admitted. Finish that ordered publication or propagate its storage error.
 
 **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed, every stream the run started is flushed and closed, and its terminal fields are set. This ordering applies to success, failure, stop and kill, but does not promise infallible persistence. The run joins every writer it starts before terminal publication; stop and kill also wait for the run task and its log writer. Never detach store-writing tasks. Out-of-band writers are not covered.
 

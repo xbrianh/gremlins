@@ -477,8 +477,14 @@ pub struct Checkout {
 /// operations.
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync + Debug {
-    /// Wait for blocking writes whose calling tasks may already have been aborted.
-    async fn drain_writers(&self) {}
+    /// Wait for registered backing jobs, including queued writes whose calling
+    /// futures were dropped or tasks aborted. Both filesystem and memory backends
+    /// register before spawning; clones and stream writers share the backing's jobs.
+    /// Dropping the calling future cancels queued and post-lock mutation admission,
+    /// not an already admitted publication. Jobs release all captures, including
+    /// temporary backing ownership and stream locks, before drain can complete.
+    /// Wrappers must forward to the same backing; this is not a permanent close.
+    async fn drain_writers(&self);
 
     /// Open at the end, creating the stream if missing. Reopening is normal.
     /// Opening a stream with a live writer is an error.
@@ -637,8 +643,12 @@ pub trait StateStore: Send + Sync + Debug {
     /// observe intermediate values. Errors may leave any completed companions or a
     /// complete new checkpoint visible with uncertain durability; no rollback is
     /// promised, and errors must never be converted into conflicts or retried here.
-    /// Filesystem jobs are registered for drain, retain temporary backing ownership,
-    /// and check cancellation after acquiring the lock and before mutation.
+    /// Both filesystem and memory backends obey the shared registration, admission
+    /// and drain rule in [`StateStore::drain_writers`], retaining backing ownership
+    /// and checking cancellation after acquiring the lock and before mutation.
+    /// Once admitted, do not check cancellation between companion writes or between
+    /// the final companion and checkpoint: finish the ordered publication or return
+    /// its storage error even if the calling future is dropped.
     async fn replace_checkpoint_with_replacements(
         &self,
         expected: CheckpointVersion,

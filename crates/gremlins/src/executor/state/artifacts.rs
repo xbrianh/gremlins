@@ -5,8 +5,9 @@ use super::contracts::{
     Checkout, Collision, DuplicateArtifact, MissingArtifact, StateError, StateStore,
 };
 use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
-use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, StateRoot};
+use super::filesystem::{is_file_artifact, FileSystemStateStore, StateRoot};
 use super::scoping::ScopedFileSystemStateStore;
+use super::writers::check_writer;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};

@@ -42,6 +42,7 @@ mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]
 pub(crate) mod watch_fixture;
+mod writers;
 pub use fields::{default_for, field_names, now_stamp};
 mod scoping;
 pub(crate) use durable::attempt_dir_path;
@@ -2527,6 +2528,14 @@ mod native_storage_tests {
                 .parent()
                 .unwrap()
                 .to_owned();
+            let memory = memory_store::MemoryStore::default();
+            let memory_sibling = memory.clone();
+            memory
+                .write_state(
+                    &serde_json::from_value(serde_json::json!({"original": true})).unwrap(),
+                )
+                .unwrap();
+            let memory_checkpoint = memory.read_checkpoint().unwrap();
             let parent_version = parent.read_checkpoint().unwrap().version().clone();
             let checkout_version = checkout.store.read_checkpoint().unwrap().version().clone();
             let (entered, started) = tokio::sync::oneshot::channel();
@@ -2550,6 +2559,16 @@ mod native_storage_tests {
                 br#"{"updated":true}"#.to_vec(),
                 replacements,
             ));
+            let mut memory_write = Box::pin(memory.replace_checkpoint_with_replacements(
+                memory_checkpoint.version().clone(),
+                br#"{"updated":true}"#.to_vec(),
+                vec![CheckpointReplacement::new(
+                    ReservedBlob::SLOT_0,
+                    b"checkpoint".to_vec(),
+                )],
+            ));
+            assert!(futures::poll!(memory_write.as_mut()).is_pending());
+            drop(memory_write);
             assert!(futures::poll!(parent_write.as_mut()).is_pending());
             assert!(futures::poll!(checkout_write.as_mut()).is_pending());
             let mut registry_write = Box::pin(
@@ -2572,13 +2591,21 @@ mod native_storage_tests {
             drop(checkout_write);
             drop(checkout);
             let mut drain = Box::pin(parent.drain_writers());
+            let mut memory_drain = Box::pin(memory_sibling.drain_writers());
             assert!(futures::poll!(drain.as_mut()).is_pending());
+            assert!(futures::poll!(memory_drain.as_mut()).is_pending());
             assert!(checkout_path.join("state.json").is_file());
             assert!(registry_path.is_dir());
             assert!(publication_path.is_dir());
             release.send(()).unwrap();
             drain.await;
+            memory_drain.await;
             gate.await.unwrap();
+            assert_eq!(
+                memory.read_checkpoint().unwrap().bytes(),
+                memory_checkpoint.bytes()
+            );
+            assert!(!memory.try_exists("usage_checkpoint.json").unwrap());
             assert!(!checkout_path.exists());
             assert!(!registry_path.exists());
             assert!(!publication_path.exists());
