@@ -8,6 +8,8 @@ const COMPLETION_GUIDANCE: &str = "End each turn with a tool call. If work remai
 
 const CHILD_COMPLETION_GUIDANCE: &str = "Your audience is the parent agent, not the end user. Return the complete result the parent needs as ordinary assistant text before calling Done. Example: Assistant text: \"The timeout is 30 seconds, set in `config.rs:42`.\" Then call Done(summary=\"Configuration inspected\"). Do not put the result only in Done.summary.";
 
+const TOOL_CALL_GUIDANCE: &str = "Make every tool call that doesn't need another call's result in the same turn. For example, read all the files you already know you need, and run independent searches together. Leave a call for a later turn only when it needs an earlier result. Calls in one turn run at the same time. Never put two calls that change the same file in one turn, or a call that depends on another call's effect. Put several edits to one file in a single `Edit` call.";
+
 const SCRATCHPAD_GUIDANCE: &str = "Put temporary files in $GREMLINS_SCRATCHPAD, not in the project. Do not use it to pass anything to another stage.";
 
 /// System prompt injected into every agent stage. Carries the tool roster,
@@ -28,6 +30,7 @@ replacements), Grep (regex search), Glob (find files \
 by pattern), Bash (shell commands), Task, Done\n\
 Edit is for code changes (not Bash scripts/sed). Read/Grep/Glob are for file inspection (not shell sed/grep/tail).\n\
 </tools>\n\
+{TOOL_CALL_GUIDANCE}\n\
 {COMPLETION_GUIDANCE}\n\
 {SCRATCHPAD_GUIDANCE}\n\
 <directories>\n\
@@ -54,6 +57,7 @@ replacements), Grep (regex search), Glob (find files \
 by pattern), Bash (shell commands), Task, Done\n\
 Edit is for code changes (not Bash scripts/sed). Read/Grep/Glob are for file inspection (not shell sed/grep/tail).\n\
 </tools>\n\
+{TOOL_CALL_GUIDANCE}\n\
 {COMPLETION_GUIDANCE}\n\
 {CHILD_COMPLETION_GUIDANCE}\n\
 {SCRATCHPAD_GUIDANCE}\n\
@@ -77,6 +81,7 @@ Landscape (structural outline), Read (read files), Write (create files), Edit (t
 replacements), Grep (regex search), Glob (find files \
 by pattern), Bash (shell commands), Done\n\
 </tools>\n\
+{TOOL_CALL_GUIDANCE}\n\
 {COMPLETION_GUIDANCE}\n\
 {CHILD_COMPLETION_GUIDANCE}\n\
 {SCRATCHPAD_GUIDANCE}\n\
@@ -132,6 +137,10 @@ mod tests {
             assert!(
                 prompt.contains(COMPLETION_GUIDANCE),
                 "{name} prompt must include the completion protocol"
+            );
+            assert!(
+                prompt.contains(TOOL_CALL_GUIDANCE),
+                "{name} prompt must include the tool call guidance"
             );
         }
         assert!(!agent.contains(CHILD_COMPLETION_GUIDANCE));
