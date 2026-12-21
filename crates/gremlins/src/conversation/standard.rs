@@ -845,6 +845,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_tool_results_preserve_operator_text_across_compaction() {
+        use crate::clients::conversation::Conversation;
+        use rig_core::message::{CallId, ToolName};
+
+        for (operator, compact) in [(true, false), (false, true), (true, true)] {
+            let (mut conversation, _) = compactable();
+            conversation.record_turn("answer", &[], &[], compact.then_some(11), None);
+            let result = Message::tool_result(
+                CallId::from_wire("read"),
+                ToolName::new("Read").unwrap(),
+                "evidence",
+            );
+            conversation.finish_turn(vec![result.clone()]);
+            if operator {
+                conversation.inject_operator("focus here");
+            }
+            conversation.set_local_summarizer(|_, _, _, _, _, _| {
+                Box::pin(async { Ok((Message::user("handoff"), None, None)) })
+            });
+
+            let turn = conversation.render_turn(false, None).await.unwrap();
+            let expected = if compact {
+                if operator {
+                    Message::user("\n\n[operator]: focus here")
+                } else {
+                    Message::user("Continue.")
+                }
+            } else {
+                let Message::User { mut content } = result else {
+                    unreachable!()
+                };
+                content.push(UserContent::text("\n\n[operator]: focus here"));
+                Message::User { content }
+            };
+            assert_eq!(
+                turn.next_user_prompt, expected,
+                "operator={operator}, compact={compact}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn automatic_compaction_does_not_retry_after_no_useful_reduction() {
         use crate::clients::conversation::Conversation;
         let (mut conversation, backend) = compactable();
@@ -1065,6 +1107,83 @@ mod tests {
         ctx
     }
 
+    #[tokio::test]
+    async fn tool_round_requests_and_transcript_contain_only_ordered_results() {
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "tool evidence").unwrap();
+        let read = |id: &str| {
+            MockStreamEvent::tool_call(
+                id,
+                "Read",
+                serde_json::json!({ "file_path": note.to_str().unwrap() }),
+            )
+        };
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                read("r1"),
+                read("r2"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+            vec![
+                read("r3"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+            vec![
+                MockStreamEvent::text("finished"),
+                MockStreamEvent::tool_call(
+                    "done",
+                    "Done",
+                    serde_json::json!({"summary": "finished"}),
+                ),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+        ]);
+        let mut ctx = test_ctx(Some(dir.path().to_path_buf()));
+        ctx.idle_timeout = 5.0;
+        ctx.params.idle_timeout = Some(5.0);
+        let run = run_agent_loop(
+            model.clone().erase(),
+            "read the note",
+            ctx,
+            CancelToken::new(),
+            loop_opts(None),
+            InteractiveSession::unattached(),
+        )
+        .await
+        .unwrap();
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3);
+        let transcript = run
+            .conversation
+            .as_ref()
+            .expect("finalized conversation")
+            .messages();
+        for (index, ids) in [(1, vec!["r1", "r2"]), (2, vec!["r3"])] {
+            let message = requests[index].chat_history.last().unwrap().as_ref();
+            let Message::User { content } = message else {
+                panic!("tool results must be the final user message");
+            };
+            let calls: Vec<_> = content
+                .iter()
+                .map(|block| {
+                    let UserContent::ToolResult(result) = block else {
+                        panic!("tool-result messages must contain only results");
+                    };
+                    result.call.to_string()
+                })
+                .collect();
+            assert_eq!(calls, ids);
+            assert_eq!(
+                transcript.iter().filter(|entry| *entry == message).count(),
+                1
+            );
+        }
+    }
+
     /// A parent agent-loop turn with prior assistant/tool-result history that
     /// emits `Task(kind="Fork")` must hand the child the snapshot of that
     /// history (including the current user prompt), followed by the Fork
@@ -1144,7 +1263,7 @@ mod tests {
         let history = &fork_req.chat_history;
         // The child inherits the parent's conversation as static history:
         // system + User(stage_prompt) + Assistant(tool_call) +
-        // User(tool_result + Continue. + fork prompt) = 4 messages.
+        // User(tool_result + fork prompt) = 4 messages.
         assert_eq!(history.len(), 4, "unexpected fork history: {history:#?}");
 
         // Fork system prompt leads the child history.

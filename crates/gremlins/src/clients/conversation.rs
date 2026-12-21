@@ -37,7 +37,11 @@ impl PendingPrompt {
         }
         (
             Some(Message::User { content: results }),
-            Self::new(Message::User { content: text }),
+            if text.is_empty() {
+                Self::default()
+            } else {
+                Self::new(Message::User { content: text })
+            },
         )
     }
 
@@ -49,14 +53,14 @@ impl PendingPrompt {
         messages
     }
 
-    /// Merge tool results into one continuation, rejecting unexpected message roles.
+    /// Merge tool results into one pending prompt, rejecting unexpected message roles.
     ///
     /// # Panics
     /// Panics if any result is not a user message.
     pub(crate) fn after_tools(results: Vec<Message>) -> Self {
         let mut results = results.into_iter();
         let Some(mut prompt) = results.next() else {
-            return Self::new(Self::continuation());
+            return Self::default();
         };
         let Message::User { content } = &mut prompt else {
             panic!("tool results must be user messages");
@@ -67,7 +71,6 @@ impl PendingPrompt {
             };
             content.extend(blocks);
         }
-        content.push(UserContent::text("Continue."));
         Self::new(prompt)
     }
 
@@ -323,7 +326,7 @@ pub(crate) trait Conversation: Send + Sync {
         origin: Option<Origin>,
     );
 
-    /// Record tool-result messages into history.
+    /// Set the pending user prompt to the tool-result messages.
     fn finish_turn(&mut self, results: Vec<rig_core::completion::Message>);
 
     /// Commit the pending prompt and replayable output when an operator pauses

@@ -402,10 +402,9 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
         panic!("tool continuation must be a user message");
     };
     use rig_core::completion::message::{ToolResultContent, UserContent};
-    let [UserContent::ToolResult(draft), UserContent::ToolResult(notes), UserContent::Text(continuation)] =
-        content.as_slice()
+    let [UserContent::ToolResult(draft), UserContent::ToolResult(notes)] = content.as_slice()
     else {
-        panic!("both tool results and continuation must share one user message");
+        panic!("the user message must contain only both tool results");
     };
     for (result, id, payload) in [
         (draft, "read-draft", "draft context"),
@@ -420,7 +419,6 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
             "missing payload for {id}"
         );
     }
-    assert_eq!(continuation.text, "Continue.");
     let messages = run
         .conversation
         .as_ref()
