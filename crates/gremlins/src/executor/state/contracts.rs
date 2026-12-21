@@ -13,7 +13,27 @@ use crate::artifacts::uri::Uri;
 /// Shared execution cancellation used by transactional publication.
 pub type CancellationToken = Arc<crate::clients::CancelToken>;
 
-/// **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+/// **Finished-marker guarantee.** If this marker exists, the attempt is done:
+/// all run-owned blob publications have completed, streams are flushed and
+/// closed, and terminal fields are set. Success, failure, stop and kill share
+/// this ordering, not a promise of infallible persistence. Runs join all their
+/// writers; stop and kill also await the run task and log writer. Never detach
+/// store-writing tasks. Out-of-band writers are not covered.
+///
+/// `Gremlin` owns terminal-field meaning, ordering and marker-collision policy.
+/// Using the caller's exact borrowed store, it checks the terminal-field patch,
+/// then calls `publish_blob_if_absent` and requires `true`. Patch failure prevents
+/// marker publication; publication errors and `false` collisions fail completion.
+/// These writes are not transactional: terminal fields, even `exit_code = 0`,
+/// may remain committed without a marker after publication failure. The backend
+/// supplies storage primitives only, not terminal lifecycle policy.
+///
+/// Direct callers receive publication errors. Registry-managed publication
+/// failure yields a failed receipt, stopped watch state and one failure event,
+/// without promising a persisted failure rewrite. Readers check the marker,
+/// read once and trust it; never add sleeps, retries or length checks. Incomplete
+/// data behind a marker requires a writer-side fix and a regression case in
+/// `finished_marker_is_last_write`.
 pub(crate) const FINISHED_MARKER: &str = "finished";
 pub(crate) const RUN_LOG_BLOB: &str = "log";
 pub(crate) const ACTIVE_INVOCATIONS: &str = "active_invocations";
@@ -381,15 +401,7 @@ pub trait StateStore: Send + Sync + Debug {
     fn patch(&self, delete: &[String], fields: &Map<String, Value>);
 
     /// Merge fields under the state lock, reporting read and write failures.
-    fn try_patch(
-        &self,
-        _delete: &[String],
-        _fields: &Map<String, Value>,
-    ) -> Result<(), StateError> {
-        Err(StateError::Other(
-            "fallible patch unsupported by this store".into(),
-        ))
-    }
+    fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>;
 
     /// Atomically update one map entry, preserving sibling entries and empty objects.
     /// Inserts replace missing or malformed maps; removals leave them untouched.
@@ -416,9 +428,6 @@ pub trait StateStore: Send + Sync + Debug {
         token_usage: Value,
         revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError>;
-
-    /// Create the `finished` marker and patch terminal fields.
-    fn write_terminal_state(&self, exit_code: i32);
 
     // --- artifact registry ---
 

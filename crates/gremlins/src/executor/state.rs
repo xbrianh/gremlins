@@ -80,6 +80,21 @@ pub(super) fn finished_marker_absent(state_dir: &Path) -> bool {
     )
 }
 
+#[cfg(test)]
+pub(super) fn assert_finished_marker_mtime_is_last(data: &StateData) {
+    let root = data.state_dir();
+    assert!(
+        std::fs::metadata(root.join("state.json"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            <= std::fs::metadata(root.join(contracts::FINISHED_MARKER))
+                .unwrap()
+                .modified()
+                .unwrap()
+    );
+}
+
 /// A selected attempt snapshot and display-only locations, without a storage handle.
 pub(super) struct DiscoveredAttempt {
     pub(super) id: String,
@@ -312,13 +327,6 @@ impl StateData {
             gremlin_id: Some("test".into()),
             store: Arc::new(FileSystemStateStore::from_path(state_dir.to_path_buf())),
         }
-    }
-
-    pub fn write_terminal_state(&self, exit_code: i32) {
-        if self.gremlin_id.as_deref().unwrap_or("").is_empty() {
-            return;
-        }
-        self.store.write_terminal_state(exit_code);
     }
 }
 
@@ -949,55 +957,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_state_touches_finished_and_patches() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            d.store_ref().patch_map_entry(
-                ACTIVE_INVOCATIONS,
-                "running",
-                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
-            );
-            d.write_terminal_state(0);
-            assert!(d.read_field(ACTIVE_INVOCATIONS).is_none());
-            let state_dir = sf.parent().unwrap();
-            assert!(state_dir.join("finished").exists());
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw.get("status").unwrap(), "done");
-            assert_eq!(raw.get("exit_code").unwrap(), 0);
-
-            d.store_ref().patch_map_entry(
-                ACTIVE_INVOCATIONS,
-                "running",
-                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
-            );
-            d.write_terminal_state(3);
-            assert!(d.read_field(ACTIVE_INVOCATIONS).is_none());
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw.get("status").unwrap(), "stopped");
-            assert_eq!(raw.get("exit_code").unwrap(), 3);
-        });
-    }
-
-    #[test]
-    fn finished_marker_is_last_write() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            d.write_terminal_state(0);
-            let finished = sf.parent().unwrap().join("finished");
-            assert!(
-                std::fs::metadata(&sf).unwrap().modified().unwrap()
-                    <= std::fs::metadata(finished).unwrap().modified().unwrap()
-            );
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw["status"], "done");
-            assert_eq!(raw["exit_code"], 0);
-            assert!(raw["ended_at"].is_string());
-        });
-    }
-
-    #[test]
     fn state_data_new_creates_dir_and_writes_state() {
         with_sandbox(None, |sandbox| {
             let mut payload = Map::new();
@@ -1597,6 +1556,59 @@ mod tests {
     // --- artifact_dir tests ---
 
     #[test]
+    fn failed_self_fork_preserves_source_through_state_store() {
+        with_sandbox(None, |_| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let id = "gr-self-fork";
+                let initial = [("id".into(), Value::String(id.into()))]
+                    .into_iter()
+                    .collect();
+                let store: Box<dyn StateStore + Send + Sync> =
+                    Box::new(FileSystemStateStore::create(id, &initial, false).unwrap());
+                store.initialize_definition(b"original definition").unwrap();
+                let uri = Uri::new("artifact".into(), "kept".into());
+                store.write_into_registry(&uri, "preserved").await.unwrap();
+                store
+                    .try_patch(
+                        &[],
+                        serde_json::json!({"status": "done", "exit_code": 0})
+                            .as_object()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                assert!(store.publish_blob_if_absent("finished", b"").unwrap());
+                let before = store.state_tree();
+                let mut names = store.list_blobs("").unwrap();
+                names.sort();
+                let blobs: Vec<_> = names
+                    .iter()
+                    .map(|name| (name.clone(), store.read_blob(name).unwrap()))
+                    .collect();
+
+                store.fork(id).await.unwrap_err();
+                assert_eq!(store.state_tree(), before);
+                let mut after_names = store.list_blobs("").unwrap();
+                after_names.sort();
+                assert_eq!(after_names, names);
+                for (name, bytes) in blobs {
+                    assert_eq!(store.read_blob(&name).unwrap(), bytes, "{name}");
+                }
+                assert_eq!(
+                    store.content("artifact://kept", None).await.unwrap(),
+                    "preserved"
+                );
+                let reopened: Box<dyn StateStore + Send + Sync> =
+                    Box::new(FileSystemStateStore::open(id).unwrap());
+                assert_eq!(reopened.state_tree(), before);
+                assert_eq!(
+                    reopened.content("artifact://kept", None).await.unwrap(),
+                    "preserved"
+                );
+            });
+        });
+    }
+
+    #[test]
     fn fork_to_stage_success_cases() {
         let cases = [
             ("preserved_keys", "gr-fork", "build", "review"),
@@ -2042,6 +2054,14 @@ mod tests {
                 }
                 data.extend(fields.clone());
             }
+            fn try_patch(
+                &self,
+                delete: &[String],
+                fields: &Map<String, Value>,
+            ) -> Result<(), StateError> {
+                self.patch(delete, fields);
+                Ok(())
+            }
             fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
                 patch_map(&mut self.0.lock().unwrap(), key, entry_id, value);
             }
@@ -2058,9 +2078,6 @@ mod tests {
                 _token_usage: Value,
                 _revision: u64,
             ) -> Result<crate::usage::RunUsage, StateError> {
-                unimplemented!()
-            }
-            fn write_terminal_state(&self, _exit_code: i32) {
                 unimplemented!()
             }
             async fn data_uri(&self, _key: &str) -> Result<String, MissingArtifact> {

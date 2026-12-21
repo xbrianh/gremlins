@@ -263,11 +263,15 @@ impl StateStore for MemoryStore {
             .unwrap_or_default()
     }
     fn patch(&self, delete: &[String], fields: &Map<String, Value>) {
+        let _ = self.try_patch(delete, fields);
+    }
+    fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError> {
         let mut data = self.0.lock().unwrap();
         for key in delete {
             data.state.remove(key);
         }
         data.state.extend(fields.clone());
+        Ok(())
     }
     fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
         patch_map(&mut self.0.lock().unwrap().state, key, entry_id, value);
@@ -316,7 +320,6 @@ impl StateStore for MemoryStore {
         Ok(crate::usage::RunUsage::from_tree(&data.state))
     }
     fn accumulate_token_usage(&self, _: &HashMap<String, i64>) {}
-    fn write_terminal_state(&self, _: i32) {}
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         Err(MissingArtifact { key: key.into() })
     }

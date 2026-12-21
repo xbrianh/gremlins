@@ -139,8 +139,10 @@ async fn seed_rewind_child(child: &mut Gremlin, seed: RewindSeed) -> Result<(), 
         .fork_to_stage_conditional(&expected, &[], &fields, None)
         .await
         .map_err(|error| RunError::Message(error.to_string()))?;
+    child.state.swap_store(forked);
     if let Some(retained) = retained {
-        forked
+        child
+            .state
             .join(
                 retained.store.as_ref(),
                 crate::executor::state::contracts::Collision::Error,
@@ -153,13 +155,13 @@ async fn seed_rewind_child(child: &mut Gremlin, seed: RewindSeed) -> Result<(), 
         for (key, binding) in source.bindings {
             let uri = crate::artifacts::uri::Uri::parse(&key)
                 .map_err(|error| RunError::Message(error.to_string()))?;
-            forked
+            child
+                .state
                 .copy_into_registry(&uri, std::path::Path::new(&binding))
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;
         }
     }
-    child.state.swap_store(forked);
     Ok(())
 }
 
@@ -459,6 +461,7 @@ impl<'a> ParallelGroup<'a> {
         // All dispatch errors share the concurrent stop/reap path below.
         let dispatch: Result<(), RunError> = async {
             loop {
+                let mut recovered = None;
                 while first_error.is_none() && futs.len() < limit {
                     if gremlin
                         .cancel_token
@@ -495,15 +498,7 @@ impl<'a> ParallelGroup<'a> {
                     let child = self
                         .prepare_child(gremlin, entry, &claim, &child_name)
                         .await?;
-                    if completed
-                        || (child.is_finished() && child.exit_code() == Some(0))
-                        || child
-                            .state
-                            .read_field("cursor")
-                            .and_then(|f| f.get("done").cloned())
-                            .and_then(|v| v.as_bool())
-                            == Some(true)
-                    {
+                    if completed || child.has_published_success() {
                         self.publish_child_outputs(gremlin, &child, &child_name)
                             .await?;
                         child_results.push(ChildOutcome {
@@ -514,6 +509,36 @@ impl<'a> ParallelGroup<'a> {
                         drop(claim);
                         continue;
                     }
+                    if child
+                        .state
+                        .read_field("cursor")
+                        .is_some_and(|cursor| cursor["done"] == true)
+                    {
+                        let raw = child.state.state_tree();
+                        let code = raw
+                            .get("exit_code")
+                            .and_then(|value| value.as_i64())
+                            .unwrap_or(1);
+                        let message = if code == 0 {
+                            "child terminal publication was not successful".into()
+                        } else {
+                            child_failure_reason(&raw, child.state.stage_error().as_ref(), code)
+                        };
+                        recovered = Some((
+                            child_id,
+                            ChildOutcome {
+                                outcome: Err(RunError::StageFailed {
+                                    stage: child_name.clone(),
+                                    message,
+                                    source: None,
+                                }),
+                                child_name,
+                                gremlin: Some(child),
+                            },
+                        ));
+                        drop(claim);
+                        break;
+                    }
                     let LaunchResult {
                         state_rx,
                         gremlin_rx,
@@ -521,15 +546,19 @@ impl<'a> ParallelGroup<'a> {
                     active.insert(child_id.clone());
                     futs.push(wait_child(child_name, child_id, state_rx, gremlin_rx));
                 }
-                let next = tokio::select! {
-                    result = futs.next() => result,
-                    _ = async {
-                        match &gremlin.cancel_token {
-                            Some(token) => token.cancelled().await,
-                            None => std::future::pending::<()>().await,
+                let next = if recovered.is_some() {
+                    recovered
+                } else {
+                    tokio::select! {
+                        result = futs.next() => result,
+                        _ = async {
+                            match &gremlin.cancel_token {
+                                Some(token) => token.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            return Err(RunError::Message("parallel group cancelled".into()));
                         }
-                    } => {
-                        return Err(RunError::Message("parallel group cancelled".into()));
                     }
                 };
                 let Some((child_id, result)) = next else {
@@ -596,7 +625,7 @@ impl<'a> ParallelGroup<'a> {
         child.scripts = gremlin.scripts.clone();
         // Successful terminal runs normally have no cursor. Do not
         // initialize runtime or relaunch during publication recovery.
-        if completed || (child.is_finished() && child.exit_code() == Some(0)) {
+        if completed || child.has_published_success() {
             return Ok(child);
         }
         if child
@@ -609,6 +638,9 @@ impl<'a> ParallelGroup<'a> {
             child = Gremlin::open_claimed(claim)?;
         }
         let cursor = child.state.read_field("cursor");
+        if cursor.as_ref().is_some_and(|cursor| cursor["done"] == true) {
+            return Ok(child);
+        }
         if cursor.is_none() && !awaiting_first_stage(&child) {
             return Err(RunError::Message(format!(
                 "child {child_id} has no resume cursor"
@@ -679,9 +711,14 @@ impl<'a> ParallelGroup<'a> {
             )
             .await
         {
-            child.state.write_terminal_state(1);
+            let publication = Gremlin::publish_terminal_state(child.state.store_ref(), 1);
             cleanup_child_workspace(child_name, Some(child)).await;
-            return Err(error);
+            return Err(match publication {
+                Ok(()) => error,
+                Err(secondary) => error.with_finalization(RunError::Message(format!(
+                    "child {child_id} ({child_name}) terminal publication failed after setup failure: {secondary}"
+                ))),
+            });
         }
         let admission = serde_json::json!({
             "parallel_admitted": seed.is_none(),
@@ -694,9 +731,14 @@ impl<'a> ParallelGroup<'a> {
             .map_err(RunError::Message)?;
         if let Some(seed) = seed {
             if let Err(error) = seed_rewind_child(&mut child, seed).await {
-                child.state.write_terminal_state(1);
+                let publication = Gremlin::publish_terminal_state(child.state.store_ref(), 1);
                 cleanup_child_workspace(child_name, Some(child)).await;
-                return Err(error);
+                return Err(match publication {
+                    Ok(()) => error,
+                    Err(secondary) => error.with_finalization(RunError::Message(format!(
+                        "child {child_id} ({child_name}) terminal publication failed after setup failure: {secondary}"
+                    ))),
+                });
             }
         }
         parent_store.cursor_enter(
@@ -919,12 +961,21 @@ async fn wait_child(
         Some(child) => {
             let raw = child.state.state_tree();
             let code = raw.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(1);
-            if code == 0 {
+            let terminal = state_rx.borrow();
+            if terminal.status == "done" && code == 0 {
                 Ok(())
             } else {
+                let reason = if code == 0 {
+                    format!(
+                        "child terminal publication was not successful (supervisor status: {})",
+                        terminal.status
+                    )
+                } else {
+                    child_failure_reason(&raw, child.state.stage_error().as_ref(), code)
+                };
                 Err(RunError::StageFailed {
                     stage: child_name.clone(),
-                    message: child_failure_reason(&raw, child.state.stage_error().as_ref(), code),
+                    message: reason,
                     source: None,
                 })
             }

@@ -72,12 +72,29 @@ pub enum RunError {
     #[error("cancelled")]
     Cancelled,
 
+    #[error(transparent)]
+    TerminalPublication(Box<RunError>),
+
+    #[error("{primary}; finalization failed: {secondary}")]
+    Finalization {
+        #[source]
+        primary: Box<RunError>,
+        secondary: Box<RunError>,
+    },
+
     /// `state.json` I/O failed.
     #[error(transparent)]
     State(#[from] StateError),
 }
 
 impl RunError {
+    pub(crate) fn with_finalization(self, secondary: RunError) -> Self {
+        Self::Finalization {
+            primary: Box::new(self),
+            secondary: Box::new(secondary),
+        }
+    }
+
     pub(crate) fn accounting_conflict_request_id(&self) -> Option<&str> {
         match self {
             Self::StageFailed {
@@ -85,6 +102,10 @@ impl RunError {
                 ..
             } => error.accounting_conflict_request_id(),
             Self::State(error) => error.accounting_conflict_request_id(),
+            Self::TerminalPublication(error) => error.accounting_conflict_request_id(),
+            Self::Finalization { primary, secondary } => primary
+                .accounting_conflict_request_id()
+                .or_else(|| secondary.accounting_conflict_request_id()),
             _ => None,
         }
     }

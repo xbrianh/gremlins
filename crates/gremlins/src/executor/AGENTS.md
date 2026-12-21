@@ -153,7 +153,11 @@ releases ownership after any in-progress flush ends.
 Repeated invocations append without truncating. Before terminal completion,
 drain in-flight store writers, including writes whose callers were aborted.
 
-**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed and every stream the run started is flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed, every stream the run started is flushed and closed, and its terminal fields are set. This ordering applies to success, failure, stop and kill, but does not promise infallible persistence. The run joins every writer it starts before terminal publication; stop and kill also wait for the run task and its log writer. Never detach store-writing tasks. Out-of-band writers are not covered.
+
+`Gremlin` owns terminal-field meaning, publication order and marker-collision policy, using the exact borrowed store supplied by the caller. It applies a checked terminal-field patch before `publish_blob_if_absent(FINISHED_MARKER, ...)`, and requires `true`. A patch error prevents marker publication; a publication error or `false` collision fails completion. The writes are not one transaction: terminal fields, even `exit_code = 0`, can remain committed without a marker after publication fails. `StateStore` provides backend primitives only, not lifecycle policy.
+
+Direct callers receive publication errors. On terminal-publication failure, the registry produces a failed receipt, stopped watch state and a single failure event, not success or a guaranteed persisted failure rewrite. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. Incomplete data behind a marker is a writer-side ordering bug; add a case to `finished_marker_is_last_write`.
 
 The registry is URI-based (`artifact://scope/key`). `is_registered_uri`
 accepts both a bare key and its `artifact://` form because pipelines
@@ -186,9 +190,11 @@ parallel groups use the same registry for claiming and launching, including nest
 children. Registration transfers exclusion to live membership; release the claim
 before waiting for child completion.
 `RunRegistry::launch_claimed_child` registers a run and spawns its task;
-`handle_run_finished` removes it, publishes the terminal `RunState`, emits
-the terminal bus event, and closes the run log. Stop paths
-perform their own terminal cleanup.
+`handle_run_finished` closes the run log before terminal publication, removes
+the run, publishes the terminal `RunState`, and emits one terminal bus event.
+Terminal-publication failure yields a failed receipt, stopped watch state and
+one failure event. Stop paths perform their own terminal cleanup under the
+same publication policy.
 
 The lock protocol serializes daemon startup: parent CLI acquires
 `executor.lock`, dups the fd, and spawns `gremlins serve <fd>`; the child
@@ -257,10 +263,12 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
   bindings for file exchange and the worktree for disposable installs.
 - **Bootstrap/exec failures must not crash the daemon.** They surface as
   `RunError::BootstrapFailed` / `RunError::StageFailed`, recorded via
-  `record_stage_error`, and the run finishes with a terminal state.
+  `record_stage_error`; terminal-state publication is attempted and its failures
+  must surface too.
 - **`Gremlin::run` owns `finish`.** Every exit path — success, bail, or
-  error — must call `finish` so client reaping, final usage publication, and
-  `write_terminal_state` always run.
+  error — must call `finish` for client reaping and final usage publication.
+  Terminal publication is checked and fallible; propagate its errors rather
+  than treating a cleanup attempt as proof of persisted completion.
 
 ## Where to look for…
 

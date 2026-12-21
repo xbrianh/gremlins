@@ -65,7 +65,9 @@ use crate::core::env_file;
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
-use crate::executor::state::contracts::{StateError, StateStore, FINISHED_MARKER};
+use crate::executor::state::contracts::{
+    StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
+};
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
 use crate::executor::supervisor::run_registry::InactiveRunClaim;
@@ -396,6 +398,40 @@ pub struct Gremlin {
 }
 
 impl Gremlin {
+    /// Call only after all run-owned writers have been drained and closed.
+    pub(in crate::executor) fn publish_terminal_state(
+        store: &dyn StateStore,
+        exit_code: i32,
+    ) -> Result<(), StateError> {
+        if store.exists(FINISHED_MARKER) {
+            return Err(StateError::Other(
+                "terminal publication preflight: finished marker already exists".into(),
+            ));
+        }
+        let fields: Map<String, Value> = [
+            (
+                "status".into(),
+                if exit_code == 0 { "done" } else { "stopped" }.into(),
+            ),
+            ("ended_at".into(), state::now_stamp().into()),
+            ("exit_code".into(), exit_code.into()),
+        ]
+        .into_iter()
+        .collect();
+        store
+            .try_patch(&[ACTIVE_INVOCATIONS.into()], &fields)
+            .map_err(|error| StateError::Other(format!("terminal state patch: {error}")))?;
+        let published = store
+            .publish_blob_if_absent(FINISHED_MARKER, b"")
+            .map_err(|error| StateError::Other(format!("terminal marker publication: {error}")))?;
+        if !published {
+            return Err(StateError::Other(
+                "terminal marker publication: finished marker collision".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Refresh the recorded source while retaining inactive-run authority through publication.
     pub(in crate::executor) fn snapshot_claimed(
         claim: InactiveRunClaim,
@@ -556,6 +592,16 @@ impl Gremlin {
     /// The run's recorded exit code, if any (the same field status/info read).
     pub fn exit_code(&self) -> Option<i32> {
         exit_code(&self.state)
+    }
+
+    /// Successful recovery requires publication, not merely terminal fields.
+    pub(in crate::executor) fn has_published_success(&self) -> bool {
+        self.exit_code() == Some(0)
+            && self
+                .state
+                .store_ref()
+                .read_blob(FINISHED_MARKER)
+                .is_ok_and(|marker| marker.is_empty())
     }
 
     /// Adapt a live executor to the model resolution inputs.
@@ -1069,11 +1115,55 @@ mod tests {
 
         assert!(!view.is_finished());
         assert_eq!(view.exit_code(), None);
-        gremlin.state.write_terminal_state(17);
+        Gremlin::publish_terminal_state(gremlin.state.store_ref(), 17).unwrap();
         assert!(view.is_finished());
         assert_eq!(view.exit_code(), Some(17));
         gremlin.state.store_handle().clear_finished().unwrap();
         assert!(!view.is_finished(), "finished checks must not be cached");
+    }
+
+    #[test]
+    fn terminal_state_touches_finished_and_patches() {
+        fn assert_terminal_state(
+            store: &dyn state::contracts::StateStore,
+            exit_code: i32,
+            status: &str,
+        ) {
+            store.patch_map_entry(
+                ACTIVE_INVOCATIONS,
+                "running",
+                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+            );
+            Gremlin::publish_terminal_state(store, exit_code).unwrap();
+            assert!(store.read_field(ACTIVE_INVOCATIONS).is_none());
+            assert!(store.exists(FINISHED_MARKER));
+            let raw = store.state_tree();
+            assert_eq!(raw["status"], status);
+            assert_eq!(raw["exit_code"], exit_code);
+            assert!(raw["ended_at"].is_string());
+            Gremlin::publish_terminal_state(store, exit_code + 1).unwrap_err();
+            assert_eq!(store.state_tree(), raw);
+        }
+
+        for (exit_code, status) in [(0, "done"), (3, "stopped")] {
+            let _sandbox = Sandbox::new();
+            let data = StateData::new("gr-terminal-test", &Map::new(), false).unwrap();
+            assert_terminal_state(data.store_ref(), exit_code, status);
+            let memory = state::memory_store::MemoryStore::default();
+            assert_terminal_state(&memory, exit_code, status);
+        }
+    }
+
+    #[test]
+    fn finished_marker_is_last_write() {
+        let _sandbox = Sandbox::new();
+        let data = StateData::new("gr-terminal-test", &Map::new(), false).unwrap();
+        Gremlin::publish_terminal_state(data.store_ref(), 0).unwrap();
+        state::assert_finished_marker_mtime_is_last(&data);
+        let raw = data.store_ref().state_tree();
+        assert_eq!(raw["status"], "done");
+        assert_eq!(raw["exit_code"], 0);
+        assert!(raw["ended_at"].is_string());
     }
 
     #[test]

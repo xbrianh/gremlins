@@ -34,7 +34,7 @@ use crate::executor::socket;
 
 use super::chat::CurrentTurn;
 use super::chat_handle::ChatGremlinHandle;
-use super::run_registry::{ControllerClaim, RunRegistry};
+use super::run_registry::{ControllerClaim, RunRegistry, StoppedRun};
 use super::SessionRegistry;
 use super::{input_rules, lifecycle};
 use crate::clients::execution_input::InputSender;
@@ -1160,13 +1160,12 @@ async fn complete_chat_retirement(job: ChatRetirement, registry: &Arc<RunRegistr
         }
         // Stop first so the registry removes the run-map entry and publishes
         // the terminal state; the reap below must not race a still-live handle.
-        if registry.stop_run(id).await.is_some() {
-            lifecycle::reap_client_for(id);
+        let stopped = registry.stop_run(id).await;
+        lifecycle::reap_client_for(id);
+        if matches!(stopped, Some(StoppedRun::Published)) {
             emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
-        } else {
-            // Absence can mean completion is still closing its writers, not an orphan.
-            lifecycle::reap_client_for(id);
         }
+        // Publication failures are reported once by the registry; retirement continues.
     }
 
     // Drop parked gremlins only after their run-map entries are gone.

@@ -192,7 +192,6 @@ impl StateStore for ScopedFileSystemStateStore {
             .write_usage_projections(checkpoint, jsonl, token_usage, revision)
             .await
     }
-    delegate!(inner, fn write_terminal_state(&self, exit_code: i32));
 
     // --- artifact methods: check key, then delegate ---
 

@@ -44,8 +44,9 @@ use crate::executor::stage_boundary::{stage_path, StageInvocation};
 use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
+use super::super::error_response;
 use super::super::prompt_msg::{PromptMsg, WakeDecision};
-use super::super::run_registry::RunRegistry;
+use super::super::run_registry::{RunRegistry, StoppedRun};
 use super::super::session_task::SessionTaskHandle;
 use super::turn_runner::{TurnRunner, TurnRunnerCfg};
 use super::{ok_response, CurrentTurn};
@@ -526,7 +527,8 @@ async fn run_turn(
 /// in-flight child token (aborting the current turn instead of letting it drain)
 /// and the persistent token (ending the task; later prompt sends fail).
 ///
-/// Acknowledges the request with an `ok` response.
+/// Acknowledges with `ok`, except when this permanent stop fails to publish
+/// terminal state: cancellation still completes, but the reply is an error.
 pub(crate) async fn handle_cancel_chat(
     request: &Value,
     writer: &SharedWriter,
@@ -546,17 +548,19 @@ pub(crate) async fn handle_cancel_chat(
     // (so the turn aborts now instead of draining to completion) and the
     // persistent token (so the task exits and later prompt sends fail).
     if mode == "permanent" {
+        let mut response = ok_response(serde_json::json!({}));
         if let Some(handle) = session_task.take_chat_handle().await {
             let snapshot = session_task.get_current_turn().await;
             if snapshot.as_ref().is_some_and(|cur| cur.id == handle.id) {
                 let _ = session_task.cancel_turn(Some(&handle.id)).await;
             }
             handle.cancel.cancel();
-            let _ = registry.stop_run(&handle.id).await;
+            let stopped = registry.stop_run(&handle.id).await;
+            if let Some(StoppedRun::PublicationFailed(diagnostic)) = stopped {
+                response = error_response(&diagnostic);
+            }
         }
-        let _ = writer
-            .write_json_line(&ok_response(serde_json::json!({})))
-            .await;
+        let _ = writer.write_json_line(&response).await;
         return;
     }
 

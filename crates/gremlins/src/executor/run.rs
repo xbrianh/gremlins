@@ -372,6 +372,9 @@ async fn run_stage_scoped(
             Err(RunError::Client(error)) => Some(format!("error: {error}")),
             Err(RunError::State(error)) => Some(format!("error: {error}")),
             Err(RunError::Cancelled) => Some("error: cancelled".into()),
+            Err(error @ (RunError::Finalization { .. } | RunError::TerminalPublication(_))) => {
+                Some(format!("error: {error}"))
+            }
             Ok(()) => None,
         };
         if let Some(line) = line {
@@ -714,6 +717,16 @@ impl Gremlin {
         outcome: Result<RunCompletion, RunError>,
         finish_result: Result<(), RunError>,
     ) -> Result<RunCompletion, RunError> {
+        if matches!(
+            &finish_result,
+            Err(RunError::Finalization { .. } | RunError::TerminalPublication(_))
+        ) {
+            return match (outcome, finish_result) {
+                (Err(primary), Err(secondary)) => Err(primary.with_finalization(secondary)),
+                (_, Err(error)) => Err(error),
+                _ => unreachable!(),
+            };
+        }
         // Keep stage attribution when finish repeats the same sticky duplicate error.
         if let (Err(stage_error), Err(finish_error)) = (&outcome, &finish_result) {
             if stage_error.accounting_conflict_request_id().is_some()
@@ -772,7 +785,16 @@ impl Gremlin {
             exit_code = 1;
         }
         if !self.is_daemon_run {
-            self.state.write_terminal_state(exit_code);
+            if let Err(error) = Self::publish_terminal_state(self.state.store_ref(), exit_code) {
+                let mut error = RunError::TerminalPublication(Box::new(error.into()));
+                if let Err(close) = close_result {
+                    error = RunError::from(close).with_finalization(error);
+                }
+                if let Err(accounting) = accounting_result {
+                    error = RunError::from(accounting).with_finalization(error);
+                }
+                return Err(error);
+            }
         }
         accounting_result.and(close_result).map_err(RunError::from)
     }
@@ -2004,6 +2026,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let mut resumed = Gremlin::open_claimed(&claim).unwrap();
         resumed.definition_path = Some(definition_path);
         resumed.workdir = workdir;
+        resumed.state.clear_finished().unwrap();
         assert_eq!(resumed.run(None).await.unwrap(), 0);
         assert_feedback_artifacts(&resumed).await;
         // Completed iterations must not run again on resume.
@@ -2377,6 +2400,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
                 .into_iter()
                 .collect(),
         );
+        gremlin.state.clear_finished().unwrap();
         assert_stage_failed(gremlin.run(None).await, "bad");
         let events = drain_events(&mut event_rx);
         let fresh_bad_id = bad_id;

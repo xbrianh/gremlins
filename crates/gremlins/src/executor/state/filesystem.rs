@@ -13,13 +13,12 @@ use super::durable::{
     write_state, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
-use super::fields::{as_i64, default_for, now_stamp, patch_map};
+use super::fields::{as_i64, default_for, patch_map};
 use super::{history, progress, projection, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -387,7 +386,7 @@ impl StateStore for FileSystemStateStore {
     }
 
     fn clear_finished(&self) -> Result<(), String> {
-        match std::fs::remove_file(self.root.path().join("finished")) {
+        match std::fs::remove_file(self.root.path().join(FINISHED_MARKER)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.to_string()),
@@ -580,18 +579,6 @@ impl StateStore for FileSystemStateStore {
         });
     }
 
-    fn write_terminal_state(&self, exit_code: i32) {
-        let mut fields = Map::new();
-        fields.insert(
-            "status".into(),
-            Value::String(if exit_code == 0 { "done" } else { "stopped" }.into()),
-        );
-        fields.insert("ended_at".into(), Value::String(now_stamp()));
-        fields.insert("exit_code".into(), Value::from(exit_code));
-        self.patch(&[ACTIVE_INVOCATIONS.into()], &fields);
-        let _ = File::create(self.root.path().join(FINISHED_MARKER));
-    }
-
     // --- artifact methods ---
 
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
@@ -689,12 +676,14 @@ impl StateStore for FileSystemStateStore {
             Ok(Box::new(child_store))
         } else {
             let child_dir = attempt_dir_path(child_gremlin_id, 1);
+            if child_dir == self.root.path() {
+                return Err(Box::new(StateError::Other(format!(
+                    "cannot fork state store onto its source: {}",
+                    child_dir.display()
+                ))));
+            }
             tokio::fs::create_dir_all(&child_dir).await?;
             let child_ad = child_dir.join("artifacts");
-            tokio::fs::create_dir_all(&child_ad).await?;
-            if parent_ad.is_dir() {
-                copy_dir_sync(&parent_ad, &child_ad)?;
-            }
             // Build the store directly: state.json is not written until after
             // the registry is seeded, so `open` (which requires a recorded id)
             // cannot resolve the directory yet.
@@ -702,6 +691,11 @@ impl StateStore for FileSystemStateStore {
                 writers: self.writers.clone(),
                 root: StateRoot::Path(child_dir),
             };
+            child_store.clear_finished().map_err(StateError::Other)?;
+            tokio::fs::create_dir_all(&child_ad).await?;
+            if parent_ad.is_dir() {
+                copy_dir_sync(&parent_ad, &child_ad)?;
+            }
             self.seed_fork_registry(&child_store, &child_ad, &parent_ad, true)
                 .await?;
             let mut initial = Map::new();

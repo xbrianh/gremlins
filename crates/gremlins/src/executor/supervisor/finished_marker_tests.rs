@@ -13,7 +13,7 @@ use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
     executor::state::{
-        contracts::{MissingArtifact, StateError, StateStore},
+        contracts::{MissingArtifact, StateError, StateStore, FINISHED_MARKER},
         StateData,
     },
     model_uri::ModelURI,
@@ -22,13 +22,32 @@ use crate::{
 };
 use tokio::sync::{oneshot, watch};
 
-use super::{chat::create_chat_gremlin, ops::control::handle_stop, run_registry::RunRegistry};
+use super::{
+    chat::create_chat_gremlin,
+    ops::control::handle_stop,
+    run_registry::{LaunchOutcome, RunRegistry},
+};
 
 #[derive(Debug)]
 struct CountingStore {
     inner: Arc<dyn StateStore + Send + Sync>,
     terminal_writes: Arc<AtomicUsize>,
+    fault: TerminalFault,
     command_probe: Option<Arc<CommandProbe>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TerminalFault {
+    #[default]
+    None,
+    Patch,
+    Marker,
+}
+
+fn injected_error(operation: &str) -> StateError {
+    StateError::Io(std::io::Error::other(format!(
+        "injected terminal {operation} failure"
+    )))
 }
 
 #[derive(Debug, Default)]
@@ -152,7 +171,15 @@ impl StateStore for CountingStore {
     delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
     delegate!(inner, fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>);
     delegate!(inner, fn exists(&self, name: &str) -> bool);
-    delegate!(inner, fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>);
+    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
+        if name == FINISHED_MARKER {
+            self.terminal_writes.fetch_add(1, Ordering::SeqCst);
+            if self.fault == TerminalFault::Marker {
+                return Err(injected_error("marker"));
+            }
+        }
+        self.inner.publish_blob_if_absent(name, bytes)
+    }
     delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);
     delegate!(inner, fn read_str(&self, field: &str) -> String);
     delegate!(inner, fn read_field(&self, field: &str) -> Option<Value>);
@@ -174,9 +201,11 @@ impl StateStore for CountingStore {
     }
     delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
 
-    fn write_terminal_state(&self, exit_code: i32) {
-        self.terminal_writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.write_terminal_state(exit_code);
+    fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError> {
+        if fields.contains_key("exit_code") && self.fault == TerminalFault::Patch {
+            return Err(injected_error("patch"));
+        }
+        self.inner.try_patch(delete, fields)
     }
 
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
@@ -305,6 +334,7 @@ async fn race(stop: bool) {
         Box::new(CountingStore {
             inner: gremlin.state.store_handle(),
             terminal_writes: terminal_writes.clone(),
+            fault: TerminalFault::None,
             command_probe: None,
         }),
     );
@@ -368,6 +398,131 @@ async fn race(stop: bool) {
     assert_eq!(terminal_writes.load(Ordering::SeqCst), 1);
 }
 
+async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
+    let sandbox = Sandbox::new();
+    let id = format!("terminal-fault-{}", crate::executor::state::token_hex(8));
+    let mut gremlin = create_chat_gremlin(
+        &id,
+        &ModelURI::parse("openai/true").unwrap(),
+        "helpful",
+        sandbox.path(),
+        &Default::default(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    gremlin.state = StateData::from_store(
+        gremlin.state.gremlin_id.clone(),
+        Box::new(CountingStore {
+            inner: gremlin.state.store_handle(),
+            terminal_writes: attempts.clone(),
+            fault,
+            command_probe: None,
+        }),
+    );
+    let store = gremlin.state.store_handle();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    gremlin.definition = Box::new(WritingDefinition {
+        inner: gremlin.definition,
+        id: id.clone(),
+        store: store.clone(),
+        stop,
+        accepted: accepted.clone(),
+    });
+    let (subscription, mut events) = crate::events::subscribe_run(&id);
+    let (shutdown, mut shutdown_rx) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let (tx, rx) = oneshot::channel();
+    registry
+        .launch_run_with_outcome(
+            gremlin,
+            "starting".into(),
+            None,
+            "fault".into(),
+            true,
+            Some(tx),
+        )
+        .await;
+    if stop {
+        while accepted.load(Ordering::SeqCst) < 10 {
+            tokio::task::yield_now().await;
+        }
+        let response = handle_stop(&serde_json::json!({"id": id}), &registry).await;
+        assert_eq!(response["type"], "error", "{fault:?}: {response}");
+    }
+    assert_eq!(rx.await.unwrap(), LaunchOutcome::Failure);
+    // The receipt precedes terminal events; idle notification follows them.
+    if !stop {
+        shutdown_rx.wait_for(|idle| *idle).await.unwrap();
+    }
+    drop(subscription);
+    let (mut failed, mut completed, mut stopped) = (0, 0, 0);
+    loop {
+        match events.recv().await {
+            crate::events::Recv::Event(event) => match event.kind() {
+                EventKind::RunFailed { exit_code, error } => {
+                    failed += 1;
+                    assert_eq!(*exit_code, 1);
+                    let detail = error.as_deref().expect("publication failure detail");
+                    assert!(detail.contains(&format!(
+                        "failed to publish terminal state for gremlin {id}"
+                    )));
+                    let operation = match fault {
+                        TerminalFault::Patch => "patch",
+                        TerminalFault::Marker => "marker",
+                        TerminalFault::None => unreachable!(),
+                    };
+                    assert!(detail.contains(&format!("injected terminal {operation} failure")));
+                }
+                EventKind::RunCompleted { exit_code } => {
+                    completed += 1;
+                    assert_eq!(*exit_code, 0);
+                }
+                EventKind::RunStopped {} => stopped += 1,
+                _ => {}
+            },
+            crate::events::Recv::Closed => break,
+            other => panic!("unexpected lifecycle receive result: {other:?}"),
+        }
+    }
+    assert_eq!(failed, 1);
+    assert_eq!(completed, 0);
+    assert_eq!(stopped, 0);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        usize::from(fault != TerminalFault::Patch)
+    );
+    assert!(!store.exists(FINISHED_MARKER));
+    let tree = store.state_tree();
+    if fault != TerminalFault::Patch {
+        assert_eq!(tree["status"], if stop { "stopped" } else { "done" });
+        assert_eq!(tree["exit_code"], if stop { 1 } else { 0 });
+        assert!(tree["ended_at"].is_string());
+    } else {
+        assert!(tree.get("exit_code").is_none_or(Value::is_null));
+        assert!(tree.get("ended_at").is_none_or(Value::is_null));
+        assert_ne!(store.read_str("status"), "done");
+        assert_ne!(store.read_str("status"), "stopped");
+    }
+    if !stop {
+        assert_eq!(accepted.load(Ordering::SeqCst), 32);
+        assert_eq!(store.read_blob("final").unwrap(), b"complete");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_publication_fault_table() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        for stop in [false, true] {
+            for fault in [TerminalFault::Patch, TerminalFault::Marker] {
+                terminal_fault_case(stop, fault).await;
+            }
+        }
+    })
+    .await
+    .expect("terminal publication did not finish");
+}
+
 #[tokio::test]
 async fn success_marker_race() {
     for _ in 0..50 {
@@ -408,6 +563,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             Box::new(CountingStore {
                 inner: gremlin.state.store_handle(),
                 terminal_writes: terminal_writes.clone(),
+                fault: TerminalFault::None,
                 command_probe: Some(probe.clone()),
             }),
         );

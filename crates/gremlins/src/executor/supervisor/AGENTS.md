@@ -120,9 +120,16 @@ Each `RunHandle` carries:
 Stop cleanup first cancels/joins the active run task and chat producers, then
 stops table-owned commands. The table signals every process group before
 awaiting any pump; pumps reap, drain output, and close streams. Only then flush
-accounting, drain store writers, close the run log, and write terminal state and
-the finished marker. Session teardown and chat replacement use this same stop
-path, so old commands cannot survive into a replacement chat.
+accounting, drain store writers, close/join the run log, and call
+`Gremlin::publish_terminal_state`: fallibly patch terminal fields and clear active
+invocations, then publish the finished marker. Session teardown and chat replacement
+use this same stop path, so old commands cannot survive into a replacement chat.
+Publication failure never skips cleanup or restores live membership: watch receives
+`stopped`, and any first-launch receipt receives `Failure`, not `Stopped`.
+`stop_run` returns `None` only for an absent run; a removed live run returns
+`StoppedRun::Published` or `StoppedRun::PublicationFailed(diagnostic)`. Callers reap
+on either result. Only `Published` permits a caller-owned `RunStopped` event or
+successful stop response; failed publication is not an already-terminal fallback.
 
 The `RunLog` worker owns the lossless bus subscription and lazily opens the sole
 run log append stream for a nonempty batch. It batches queued durable appends
@@ -153,10 +160,17 @@ Before appending to an unterminated log, `RunLog` preserves the tail and writes
 valid but unterminated JSON. The seal shares the batch's flush or sync; it is
 not synced separately.
 
-`RunRegistry::handle_run_finished` removes the entry, publishes the terminal
-`RunState`, emits the terminal bus event, and closes the shared run log.
-If a stop already removed the entry, completion is a no-op; stop paths own
-that terminal publication and cleanup.
+`RunRegistry::handle_run_finished` retains the map lock while draining store
+writers, closing/joining the shared run log, and attempting terminal publication.
+It resolves the launch receipt and removes the entry even if publication fails,
+then releases the lock before publishing watch state and the terminal bus event.
+Successful publication preserves the execution outcome (including bail); failed
+publication forces watch `stopped` and launch receipt `Failure`, even for success
+or bail. The registry owns the single diagnostic `RunFailed` event for publication
+failure, emitted outside the map lock; consumers must not emit a second failure
+or `RunStopped`. Normal completion emits its usual terminal event only after
+successful publication. If stop already removed the entry, completion is a no-op;
+stop owns publication and cleanup, and its caller owns `RunStopped` only on success.
 
 ### Op dispatch
 

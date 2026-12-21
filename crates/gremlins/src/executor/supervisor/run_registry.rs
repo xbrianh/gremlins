@@ -120,9 +120,12 @@ pub(crate) struct RunState {
 /// Writer-side backing retained for run lifecycle operations.
 pub(crate) type StoreHandle = Arc<dyn state::contracts::StateStore + Send + Sync>;
 
-/// What `stop_run` hands back when the id was live: the run's state
-/// broadcaster so the caller can finish client cleanup.
-pub(crate) type StoppedRun = watch::Sender<RunState>;
+/// Terminal publication result for a run that was live and has been cleaned up.
+#[derive(Debug)]
+pub(crate) enum StoppedRun {
+    Published,
+    PublicationFailed(String),
+}
 
 // ── LaunchResult ──────────────────────────────────────────────────────
 
@@ -587,13 +590,23 @@ impl RunRegistry {
         }
         handle.store.drain_writers().await;
         close_run_log(&mut handle, id).await;
-        handle.store.write_terminal_state(1);
+        let publication = Gremlin::publish_terminal_state(handle.store.as_ref(), 1);
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
         if let Some(tx) = handle.launch_outcome.take() {
-            let _ = tx.send(LaunchOutcome::Stopped);
+            let _ = tx.send(if publication.is_ok() {
+                LaunchOutcome::Stopped
+            } else {
+                LaunchOutcome::Failure
+            });
         }
 
-        Some(handle.state_tx.clone())
+        Some(match publication {
+            Ok(()) => StoppedRun::Published,
+            Err(error) => {
+                let diagnostic = terminal_publication_failure(id, &error);
+                StoppedRun::PublicationFailed(diagnostic)
+            }
+        })
     }
 
     /// Stop a child run and run the full reap path: terminal state, store write,
@@ -833,8 +846,12 @@ impl RunRegistry {
         // Observers must not resume a run while its completion writes are pending.
         handle.store.drain_writers().await;
         close_run_log(handle, &id).await;
-        let outcome = LaunchOutcome::completed(completion);
-        handle.store.write_terminal_state(result);
+        let publication = Gremlin::publish_terminal_state(handle.store.as_ref(), result);
+        let outcome = if publication.is_ok() {
+            LaunchOutcome::completed(completion)
+        } else {
+            LaunchOutcome::Failure
+        };
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(outcome);
         }
@@ -842,18 +859,29 @@ impl RunRegistry {
         drop(runs);
         let _ = handle.state_tx.send(terminal_state(
             &id,
-            if result == 0 { "done" } else { "stopped" },
+            if publication.is_ok() && result == 0 {
+                "done"
+            } else {
+                "stopped"
+            },
         ));
 
-        let event = if result == 0 {
-            EventKind::RunCompleted { exit_code: 0 }
-        } else {
-            EventKind::RunFailed {
-                exit_code: result,
-                error: None,
+        match publication {
+            Err(error) => {
+                terminal_publication_failure(&id, &error);
             }
-        };
-        emit_corr_event(&corr_id, event);
+            Ok(()) => {
+                let event = if result == 0 {
+                    EventKind::RunCompleted { exit_code: 0 }
+                } else {
+                    EventKind::RunFailed {
+                        exit_code: result,
+                        error: None,
+                    }
+                };
+                emit_corr_event(&corr_id, event);
+            }
+        }
 
         if notify_shutdown {
             self.check_idle();
@@ -906,6 +934,19 @@ struct LaunchCommon {
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
     run_log: Option<RunLog>,
     background_commands: Option<crate::clients::tools::BackgroundCommands>,
+}
+
+fn terminal_publication_failure(id: &str, error: &impl std::fmt::Display) -> String {
+    let diagnostic = format!("failed to publish terminal state for gremlin {id}: {error}");
+    log::error!("{diagnostic}");
+    emit_corr_event(
+        &CorrId::new().with_run(id),
+        EventKind::RunFailed {
+            exit_code: 1,
+            error: Some(diagnostic.clone()),
+        },
+    );
+    diagnostic
 }
 
 async fn close_run_log(handle: &mut RunHandle, id: &str) {

@@ -17,7 +17,7 @@ use crate::events::{emit_corr_event, CorrId, EventKind, RunLogLevel};
 use crate::executor::gremlin::{Gremlin, GremlinConfig, ResumeModelInput};
 use crate::executor::state;
 
-use super::super::run_registry::RunRegistry;
+use super::super::run_registry::{RunRegistry, StoppedRun};
 use super::super::session_task::SessionTaskHandle;
 use super::super::{error_response, ok_response, valid_id, SessionRegistry};
 
@@ -268,10 +268,15 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
     // `Some` reply means the id was live and the reap below is still ours.
     let stopped = registry.stop_run(id).await;
 
-    if stopped.is_some() {
+    if let Some(stopped) = stopped {
         super::super::lifecycle::reap_client_for(id);
-        emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
-        return ok_response(serde_json::json!({"id": id, "status": "stopping"}));
+        return match stopped {
+            StoppedRun::Published => {
+                emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
+                ok_response(serde_json::json!({"id": id, "status": "stopping"}))
+            }
+            StoppedRun::PublicationFailed(diagnostic) => error_response(&diagnostic),
+        };
     }
 
     let state_store = match state::FileSystemStateStore::open(id) {
