@@ -169,6 +169,7 @@ mod tests {
                 interpolation_map: Default::default(),
                 outputs_map: Default::default(),
                 landscape: true,
+                project_guidance: true,
                 done_check: None,
                 tool_hooks: None,
                 retained_inputs: Vec::new(),

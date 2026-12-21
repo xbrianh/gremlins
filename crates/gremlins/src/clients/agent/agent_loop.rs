@@ -160,6 +160,7 @@ impl LoopState {
     pub(super) fn new(
         system_prompt: Option<String>,
         prompt: &str,
+        compaction_task_prompt: Option<&str>,
         prepopulated_conversation: Box<dyn Conversation>,
         reminder_budget: usize,
         completion_nudge_budget: usize,
@@ -177,7 +178,10 @@ impl LoopState {
         // Always apply the stage prompt so chat continuations (built by
         // run.rs with an empty "" initial prompt) receive the stage
         // instructions in their first user message.
-        conv.install_task_prompt(prompt);
+        conv.install_task_prompt(compaction_task_prompt.unwrap_or(prompt));
+        if compaction_task_prompt.is_some() {
+            conv.set_next_prompt(prompt);
+        }
         // Chat continuations are built with preserve_reasoning=false
         // hardcoded. Apply the run's actual setting here.
         conv.set_preserve_reasoning(preserve_reasoning_in_history);
@@ -972,6 +976,7 @@ pub(crate) async fn run_agent_loop(
         std::mem::take(&mut ctx.params.usage_history),
         &model,
         prompt,
+        ctx.params.compaction_task_prompt.as_deref(),
         ctx.params.system_prompt.clone(),
         &tool_ctx,
         &tool_defs,
@@ -1072,6 +1077,7 @@ pub(crate) async fn run_agent_loop_nested(
         Vec::new(),
         &model,
         prompt,
+        None,
         system_prompt,
         &nested_tool_ctx,
         &tool_defs,
@@ -1138,6 +1144,7 @@ pub(crate) async fn run_agent_loop_core(
     usage_history: Vec<ModelCallUsage>,
     model: &DynModel<Completion>,
     prompt: &str,
+    compaction_task_prompt: Option<&str>,
     system_prompt: Option<String>,
     tool_ctx: &AgentLoopRuntime,
     tool_defs: &[ToolDefinition],
@@ -1166,6 +1173,7 @@ pub(crate) async fn run_agent_loop_core(
     let mut state = LoopState::new(
         system_prompt,
         prompt,
+        compaction_task_prompt,
         prepopulated_conversation,
         reminder_budget,
         completion_nudge_budget,
@@ -1585,6 +1593,7 @@ mod tests {
         let mut state = LoopState::new(
             Some("system".into()),
             "pending",
+            None,
             Box::new(conv),
             0,
             0,

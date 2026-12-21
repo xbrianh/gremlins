@@ -151,6 +151,7 @@ pub mod exec_runner;
 pub mod gremlin;
 pub(crate) mod model_resolution;
 pub mod parallel;
+mod project_guidance;
 pub mod run;
 pub mod run_agent;
 pub mod run_exec;

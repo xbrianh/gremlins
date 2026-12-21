@@ -19,6 +19,8 @@ pub struct Agent {
     /// Defaults to `true`. The tool is registry-backed and contributes
     /// nothing to the system prompt.
     pub landscape: bool,
+    /// Whether to load root project guidance for this stage. Never serialized.
+    pub project_guidance: bool,
     /// Native in-process assessor of a proposed `Done`. Never serialized.
     pub done_check: Option<DoneCheck>,
     /// Tool hooks captured for this chat turn.
@@ -45,6 +47,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("bind-key".to_string(), "bind-val".to_string())]),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),

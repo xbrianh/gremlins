@@ -272,6 +272,7 @@ fn hook_debug_without_payload_uses_logger_not_run_route() {
     let state = LoopState::new(
         None,
         "hi",
+        None,
         test_ctx(None).prepopulated_conversation,
         0,
         0,

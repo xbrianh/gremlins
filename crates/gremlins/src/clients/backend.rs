@@ -20,6 +20,9 @@ pub struct RunParams {
     /// Prior conversational request records for this exact native chat run.
     pub(crate) usage_history: Vec<crate::events::ModelCallUsage>,
     pub prompt: String,
+    /// Replacement task text to replay after compaction when the initial
+    /// request includes nonretained context.
+    pub(crate) compaction_task_prompt: Option<String>,
     pub label: String,
     pub model: Option<String>,
     /// Display identity for events, independent of the request model.
@@ -87,6 +90,7 @@ impl RunParams {
             defer_done: false,
             usage_history: Vec::new(),
             prompt: String::new(),
+            compaction_task_prompt: None,
             label: String::new(),
             model: None,
             event_model: None,
@@ -121,6 +125,7 @@ impl Clone for RunParams {
             defer_done: self.defer_done,
             usage_history: self.usage_history.clone(),
             prompt: self.prompt.clone(),
+            compaction_task_prompt: self.compaction_task_prompt.clone(),
             label: self.label.clone(),
             model: self.model.clone(),
             event_model: self.event_model.clone(),

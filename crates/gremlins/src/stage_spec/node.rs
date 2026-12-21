@@ -623,6 +623,7 @@ mod tests {
                 interpolation_map: HashMap::new(),
                 outputs_map,
                 landscape: true,
+                project_guidance: true,
                 done_check: None,
                 tool_hooks: None,
                 retained_inputs: Vec::new(),

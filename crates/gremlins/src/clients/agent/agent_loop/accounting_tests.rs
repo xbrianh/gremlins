@@ -407,6 +407,7 @@ async fn delegated_run(
             &model,
             "delegate",
             None,
+            None,
             &runtime,
             &tools::tool_definitions(
                 &crate::clients::tools::runtime::ToolPolicy {
