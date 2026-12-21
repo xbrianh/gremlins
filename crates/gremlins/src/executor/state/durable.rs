@@ -202,8 +202,31 @@ pub(super) fn durable_append(
     Ok(())
 }
 
-pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
+pub(super) fn stage(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    crate::core::durable::sync(file.as_file()).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+pub(super) fn sync_dir(dir: &Path) -> Result<(), String> {
+    File::open(dir)
+        .and_then(|file| crate::core::durable::sync(&file))
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
+    durable_replace_with_mode(path, bytes, 0o666)
+}
+
+pub(super) fn durable_replace_private(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
+    durable_replace_with_mode(path, bytes, 0o600)
+}
+
+fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StateError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     #[cfg(test)]
     replacement_probe(path, ReplaceFault::Start)?;
     let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));
@@ -211,6 +234,7 @@ pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateErro
     let mut file = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
+        .mode(mode)
         .open(&tmp)?;
     file.write_all(bytes)?;
     crate::core::durable::sync(&file)?;

@@ -1825,39 +1825,55 @@ mod tests {
                 let before = entries();
                 let mut rewind = source.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
-                set_resume_write_failure(Some("fork-definition"));
-                let result = store
-                    .fork_to_stage_conditional(
-                        &source,
-                        &["artifact://kept".to_string()],
-                        &rewind,
-                        Some(b"replacement"),
-                    )
-                    .await;
-                set_resume_write_failure(None);
-                assert!(result.unwrap_err().to_string().contains("fork-definition"));
-                assert!(!attempt_dir_path(id, 2).exists());
-                assert_eq!(entries(), before);
-                let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
-                assert_eq!(selected.len(), 1);
-                assert_eq!(selected[0].id, id);
-                assert_eq!(selected[0].snapshot, source);
-                let reopened = FileSystemStateStore::open(id).unwrap();
-                assert_eq!(reopened.root_dir(), store.root_dir());
-                assert_eq!(std::fs::read(reopened.state_file()).unwrap(), state_before);
-                assert_eq!(
-                    std::fs::read(reopened.registry_path()).unwrap(),
-                    registry_before
-                );
-                assert_eq!(
-                    std::fs::read(reopened.root_dir().join("definition.json")).unwrap(),
-                    original
-                );
-                assert_eq!(read_state_json(Some(&reopened.state_file())), source);
-                assert_eq!(
-                    reopened.content("artifact://kept", None).await.unwrap(),
-                    "preserved"
-                );
+                for fault in ["fork-definition", "alias"] {
+                    set_resume_write_failure(Some(fault));
+                    let result = store
+                        .fork_to_stage_conditional(
+                            &source,
+                            &["artifact://kept".to_string()],
+                            &rewind,
+                            Some(b"replacement"),
+                        )
+                        .await;
+                    set_resume_write_failure(None);
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains(&format!("injected resume {fault} write failure")),
+                        "{fault}"
+                    );
+                    assert!(!attempt_dir_path(id, 2).exists());
+                    assert_eq!(entries(), before);
+                    let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
+                    assert_eq!(selected.len(), 1);
+                    assert_eq!(selected[0].id, id);
+                    assert_eq!(selected[0].snapshot, source);
+                    let reopened = FileSystemStateStore::open(id).unwrap();
+                    assert_eq!(reopened.root_dir(), store.root_dir());
+                    assert_eq!(std::fs::read(reopened.state_file()).unwrap(), state_before);
+                    assert_eq!(
+                        std::fs::read(reopened.registry_path()).unwrap(),
+                        registry_before
+                    );
+                    assert_eq!(
+                        std::fs::read(reopened.root_dir().join("definition.json")).unwrap(),
+                        original
+                    );
+                    assert_eq!(
+                        crate::executor::state::read_definition_archive(
+                            &reopened,
+                            source["definition_revision"].as_str().unwrap(),
+                        )
+                        .unwrap(),
+                        original
+                    );
+                    assert_eq!(read_state_json(Some(&reopened.state_file())), source);
+                    assert_eq!(
+                        reopened.content("artifact://kept", None).await.unwrap(),
+                        "preserved"
+                    );
+                }
             });
         });
     }

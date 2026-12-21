@@ -8,8 +8,9 @@ use super::contracts::{
 };
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{
-    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, existing_attempt_dir,
-    latest_attempt_dir, read_state_json, strip_attempt_suffix, write_state, RemoveOnDrop,
+    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
+    existing_attempt_dir, latest_attempt_dir, read_state_json, strip_attempt_suffix, write_state,
+    RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -856,7 +857,7 @@ impl StateStore for FileSystemStateStore {
             }
             None => None,
         };
-        if let Some(bytes) = selected {
+        if let Some(bytes) = selected.filter(|_| definition.is_none()) {
             std::fs::write(tmp_dir.join("definition.json"), &bytes)?;
         }
 
@@ -883,10 +884,21 @@ impl StateStore for FileSystemStateStore {
                 child_state.insert(field.into(), value.clone());
             }
         }
-        resume_write_failure("metadata")?;
-        child_store.write_state(&child_state)?;
         if let Some(bytes) = definition {
-            child_store.initialize_definition(bytes)?;
+            super::revision::append_filesystem(&tmp_dir, &mut child_state, bytes, &Map::new())?;
+            super::revision::insert_publication_id(&mut child_state)?;
+            resume_write_failure("snapshot")?;
+            resume_write_failure("alias")?;
+            durable_replace_private(&tmp_dir.join("definition.json"), bytes)?;
+        }
+        resume_write_failure("metadata")?;
+        if definition.is_some() {
+            durable_replace_private(
+                &tmp_dir.join("state.json"),
+                &serde_json::to_vec(&child_state)?,
+            )?;
+        } else {
+            child_store.write_state(&child_state)?;
         }
 
         // Rewrite registry paths before publication. No fallible preparation

@@ -1,5 +1,43 @@
-//! Backend-independent revision preparation and opaque history publication.
+//! Shared immutable revision creation and opaque history publication.
+use std::fs;
+use std::path::Path;
+
 use serde_json::{Map, Value};
+
+use super::durable::{stage, sync_dir};
+
+pub(super) const PUBLICATION_ID: &str = "resume_publication_id";
+
+pub(super) fn insert_publication_id(state: &mut Map<String, Value>) -> Result<(), String> {
+    state.insert(
+        PUBLICATION_ID.into(),
+        Value::String(super::secure_token_hex(16).map_err(|e| e.to_string())?),
+    );
+    Ok(())
+}
+
+fn archive(dir: &Path, bytes: &[u8]) -> Result<String, String> {
+    let id = super::secure_token_hex(16).map_err(|e| e.to_string())?;
+    let revisions = dir.join("definition-revisions");
+    fs::create_dir_all(&revisions).map_err(|e| e.to_string())?;
+    stage(&revisions, bytes)?
+        .persist_noclobber(revisions.join(format!("{id}.json")))
+        .map_err(|e| e.to_string())?;
+    sync_dir(&revisions)?;
+    sync_dir(dir)?;
+    Ok(id)
+}
+
+pub(super) fn append_filesystem(
+    dir: &Path,
+    state: &mut Map<String, Value>,
+    bytes: &[u8],
+    metadata: &Map<String, Value>,
+) -> Result<(), String> {
+    let prepared = prepare(state, bytes, metadata);
+    let id = archive(dir, bytes)?;
+    append(state, id, &prepared)
+}
 
 pub(super) fn prepare(
     state: &Map<String, Value>,

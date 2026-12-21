@@ -253,6 +253,8 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
 
 #[test]
 fn ordinary_and_rewind_publications_conflict_in_both_orders() {
+    use std::os::unix::fs::PermissionsExt;
+
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             for rewind_first in [false, true] {
@@ -280,9 +282,33 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                     assert!(result.unwrap_err().contains("newer attempt"));
                     assert_eq!(store.state_tree(), expected);
                     let child_state = child.state_tree();
+                    assert_eq!(child_state["attempt"], 2);
+                    assert_eq!(
+                        crate::executor::state::read_definition_archive(
+                            child.as_ref(),
+                            child_state["definition_revision"].as_str().unwrap(),
+                        )
+                        .unwrap(),
+                        b"B"
+                    );
+                    assert_eq!(child.read_blob("definition.json").unwrap(), b"B");
+                    for name in ["definition.json", "state.json"] {
+                        let metadata =
+                            std::fs::metadata(attempt_dir_path(&id, 2).join(name)).unwrap();
+                        assert_eq!(metadata.permissions().mode() & 0o077, 0, "{name}");
+                    }
                     assert_eq!(
                         child_state["definition_history"].as_array().unwrap().len(),
                         2
+                    );
+                    assert_eq!(
+                        child_state["definition_history"][0],
+                        expected["definition_history"][0]
+                    );
+                    assert_eq!(child_state["definition_history"][1]["attempt"], 2);
+                    assert_eq!(
+                        child_state["definition_history"][1]["id"],
+                        child_state["definition_revision"]
                     );
                     assert_eq!(
                         child_state["definition_history"][1]["predecessor"],

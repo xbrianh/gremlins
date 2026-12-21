@@ -125,6 +125,15 @@ The same private transition owns child seeding; no worker can swap backing.
 Only the registry receives the prepared writable Gremlin; handlers receive a stage or
 owned error, never a claim, store or writable handle.
 
+Filesystem rewind prepares a hidden successor while holding the source lock through
+promotion. Replacement and live publication share immutable revision creation, but
+hidden preparation never uses the live recovery journal: it durably installs the
+replacement alias and one final checkpoint with a fresh publication ID before
+registry path rewriting and atomic attempt promotion. Any staging failure removes
+the hidden attempt and prevents dispatch. Inherited rewinds carry committed archive
+bytes, not the editable alias. Visible initialization and resume retain journaled
+publication, including deferred alias repair after a committed live publication.
+
 Ordinary resume and recorded parallel child restoration request a usable worker
 through `Gremlin::recover_resume_claimed`, consuming an unstarted persisted worker
 under a borrowed claim. Gremlin rejects a claim ID mismatch before storage access

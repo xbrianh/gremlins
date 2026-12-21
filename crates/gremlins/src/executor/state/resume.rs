@@ -1,16 +1,15 @@
 //! Lock-scoped resume publication with a durable commit-aware recovery journal.
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::blob_names::definition_archive_name;
-use super::durable::{acquire_lock, resume_write_failure};
+use super::durable::{acquire_lock, resume_write_failure, stage, sync_dir};
+use super::revision::PUBLICATION_ID;
 
 const JOURNAL: &str = ".resume-model-recovery.json";
-const PUBLICATION_ID: &str = "resume_publication_id";
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
@@ -19,24 +18,11 @@ struct Journal {
     invalidate_finished: bool,
 }
 
-fn stage(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    crate::core::durable::sync(file.as_file()).map_err(|e| e.to_string())?;
-    Ok(file)
-}
-
 fn replace(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     stage(dir, bytes)?
         .persist(dir.join(name))
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-fn sync_dir(dir: &Path) -> Result<(), String> {
-    fs::File::open(dir)
-        .and_then(|file| crate::core::durable::sync(&file))
-        .map_err(|e| e.to_string())
 }
 
 fn invalidate_finished(dir: &Path) -> Result<(), String> {
@@ -48,29 +34,6 @@ fn invalidate_finished(dir: &Path) -> Result<(), String> {
     }
     resume_write_failure("terminal-marker-sync").map_err(|e| e.to_string())?;
     sync_dir(dir)
-}
-
-fn archive(dir: &Path, bytes: &[u8]) -> Result<String, String> {
-    let id = super::secure_token_hex(16).map_err(|e| e.to_string())?;
-    let revisions = dir.join("definition-revisions");
-    fs::create_dir_all(&revisions).map_err(|e| e.to_string())?;
-    stage(&revisions, bytes)?
-        .persist_noclobber(revisions.join(format!("{id}.json")))
-        .map_err(|e| e.to_string())?;
-    sync_dir(&revisions)?;
-    sync_dir(dir)?;
-    Ok(id)
-}
-
-fn append_revision(
-    dir: &Path,
-    state: &mut Map<String, Value>,
-    bytes: &[u8],
-    metadata: &Map<String, Value>,
-) -> Result<(), String> {
-    let prepared = super::revision::prepare(state, bytes, metadata);
-    let id = archive(dir, bytes)?;
-    super::revision::append(state, id, &prepared)
 }
 
 pub(super) fn initialize(dir: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -161,14 +124,11 @@ fn publish_definition_unlocked(
     }
     state.extend(fields.clone());
     if let Some(bytes) = definition {
-        append_revision(dir, &mut state, bytes, revision_metadata)?;
+        super::revision::append_filesystem(dir, &mut state, bytes, revision_metadata)?;
     }
     // Commit evidence travels atomically with state and survives worker patches,
     // even if writing the journal's committed flag fails after publication.
-    state.insert(
-        PUBLICATION_ID.into(),
-        Value::String(super::secure_token_hex(16).map_err(|e| e.to_string())?),
-    );
+    super::revision::insert_publication_id(&mut state)?;
     let target_state = serde_json::to_string(&state).map_err(|e| e.to_string())?;
     let metadata = stage(dir, target_state.as_bytes())?;
     let snapshot = definition.map(|bytes| stage(dir, bytes)).transpose()?;
