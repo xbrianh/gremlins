@@ -52,10 +52,18 @@ use scoping::delegate;
 mod history;
 #[cfg(test)]
 pub(crate) mod memory_store;
+#[cfg(test)]
+mod parallel_fixture;
 pub(crate) mod progress;
 pub(crate) mod projection;
 #[cfg(test)]
 mod publication_tests;
+#[cfg(test)]
+pub(in crate::executor) use parallel_fixture::{
+    assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop,
+    assert_terminal_cursor, committed_revision, inner_done_published, outer_done_published,
+    stopped_parallel_frame,
+};
 mod resume;
 #[cfg(test)]
 mod resume_history_fixture;

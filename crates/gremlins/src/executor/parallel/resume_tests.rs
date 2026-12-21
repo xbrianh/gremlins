@@ -5,6 +5,10 @@ use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::builders::exec::ExecBuilder;
 use crate::definition::StageSpec;
 use crate::executor::gremlin::GremlinView;
+use crate::executor::state::{
+    assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop, committed_revision,
+    inner_done_published, outer_done_published, stopped_parallel_frame,
+};
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::Value;
 use std::path::Path;
@@ -22,14 +26,6 @@ fn counted(root: &Path, name: &str) -> StageSpec {
         name,
         &format!("echo run >> '{}'", root.join(name).display()),
     )
-}
-
-fn cursor(id: &str) -> Value {
-    Gremlin::from(id)
-        .unwrap()
-        .state
-        .read_field("cursor")
-        .unwrap()
 }
 
 async fn until(mut predicate: impl FnMut() -> bool) {
@@ -132,14 +128,9 @@ async fn regression(nested: bool) {
     let launched = registry.launch_claimed_child(claim, parent).await.unwrap();
     until(|| {
         assert_eq!(launched.state_rx.borrow().status, "running");
-        count(root, "leaf") == 2 && {
-            let frame = cursor(&id);
-            frame["child"]["child"]["branches"]["done"]["done"] == true
-                && (!nested
-                    || cursor(&format!("{id}.fanout.2.slow"))["child"]["branches"]["inner_done"]
-                        ["done"]
-                        == true)
-        }
+        count(root, "leaf") == 2
+            && outer_done_published(&id)
+            && (!nested || inner_done_published(&format!("{id}.fanout.2.slow")))
     })
     .await;
     registry.stop_and_reap(&id).await;
@@ -151,25 +142,18 @@ async fn regression(nested: bool) {
     registry.stop_and_reap(&format!("{id}.fanout.2.slow")).await;
     drop(launched);
 
-    let before = cursor(&id);
-    assert_eq!(before["child"]["iteration"], 2);
-    let branches = &before["child"]["child"]["branches"];
-    let slow_id = branches["slow"]["cursor_run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(slow_id, format!("{id}.fanout.2.slow"));
-    assert_eq!(
-        branches["done"]["cursor_run_id"],
-        format!("{id}.fanout.2.done")
+    let before = stopped_parallel_frame(&id);
+    let slow_id = before.assert_round_children(
+        2,
+        &format!("{id}.fanout.2.slow"),
+        &format!("{id}.fanout.2.done"),
     );
-    assert_eq!(cursor(&slow_id)["child_index"], 1);
+    assert_saved_child_index(&slow_id, 1);
     let mut reopened = Gremlin::from(&slow_id).unwrap();
     reopened.init_runtime(None).await.unwrap();
     assert_eq!(reopened.loop_iter, "1~rounds~2");
     if !nested {
-        assert_eq!(branches["queued"]["done"], false);
-        assert!(branches["queued"].get("cursor_run_id").is_none());
+        before.assert_queued_unadmitted();
         assert!(GremlinView::from(&format!("{id}.fanout.2.queued")).is_err());
     }
     for (name, expected) in [
@@ -188,7 +172,7 @@ async fn regression(nested: bool) {
         assert_eq!(count(root, name), expected, "before resume: {name}");
     }
     let mut resumed = Gremlin::from(&id).unwrap();
-    assert_eq!(resumed.state.read_field("cursor"), Some(before));
+    before.assert_worker_cursor(&resumed.state);
     let artifact_key = |ordinal: usize, name: &str| {
         let branch = if name == "done" { "done" } else { "slow" };
         let mut child_id = format!("{id}.fanout.{ordinal}.{branch}");
@@ -225,13 +209,7 @@ async fn regression(nested: bool) {
         task_models: Some([("Scout".into(), "openai/parallel-resume-rejected".into())].into()),
     };
     let completed_id = format!("{id}.fanout.2.done");
-    let revision = |id: &str| {
-        Gremlin::from(id)
-            .unwrap()
-            .state
-            .read_str("definition_revision")
-    };
-    let completed_revision = revision(&completed_id);
+    let completed_revision = committed_revision(&completed_id);
     propagate_selection(&mut resumed, &selection).unwrap();
     resumed.init_runtime(None).await.unwrap();
     resumed.state.clear_finished().unwrap();
@@ -253,7 +231,7 @@ async fn regression(nested: bool) {
     .unwrap()
     .unwrap();
     until(|| parent_view.exit_code() == Some(0)).await;
-    assert_eq!(revision(&completed_id), completed_revision);
+    assert_eq!(committed_revision(&completed_id), completed_revision);
     let descendant = if nested {
         format!("{slow_id}.inner.1.leaf")
     } else {
@@ -289,10 +267,9 @@ async fn regression(nested: bool) {
         assert_eq!(count(root, "queued"), 2);
     }
     for ordinal in [1, 2] {
-        let child = Gremlin::from(&format!("{id}.fanout.{ordinal}.slow")).unwrap();
-        assert_eq!(
-            child.state.read_str("parallel_loop_iter"),
-            format!("1~rounds~{ordinal}")
+        assert_saved_loop(
+            &format!("{id}.fanout.{ordinal}.slow"),
+            &format!("1~rounds~{ordinal}"),
         );
     }
     for (key, expected) in [
@@ -353,11 +330,7 @@ async fn admitted_child_retries_bootstrap_in_original_workspace() {
         .is_err());
     let branch = parent.state.read_field("cursor").unwrap()["branches"]["leaf"].clone();
     let child_id = branch["cursor_run_id"].as_str().unwrap();
-    assert!(Gremlin::from(child_id)
-        .unwrap()
-        .state
-        .read_field("cursor")
-        .is_none());
+    assert_saved_cursor_presence(child_id, false);
     let attempt_dir = GremlinView::from(child_id)
         .unwrap()
         .status_view()
@@ -431,11 +404,7 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
         .is_err());
     let branch = parent.state.read_field("cursor").unwrap()["branches"]["branch"].clone();
     let child_id = branch["cursor_run_id"].as_str().unwrap();
-    assert!(Gremlin::from(child_id)
-        .unwrap()
-        .state
-        .read_field("cursor")
-        .is_some());
+    assert_saved_cursor_presence(child_id, true);
 
     for (spec, succeeds) in [
         ("openai/parallel-resume-selected", true),

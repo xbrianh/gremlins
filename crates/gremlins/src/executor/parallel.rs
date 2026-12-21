@@ -1522,11 +1522,11 @@ mod tests {
         let published = gremlin.state.state_tree();
         let mut cursor = gremlin.state.read_field("cursor").unwrap();
         let id = cursor["branches"]["writer"]["cursor_run_id"].clone();
-        let child = Gremlin::from(id.as_str().unwrap()).unwrap();
+        let child = GremlinView::from(id.as_str().unwrap()).unwrap();
         // Use the real terminal snapshot, not a manufactured done cursor.
         assert!(child.is_finished());
         assert_eq!(child.exit_code(), Some(0));
-        assert_eq!(child.state.read_field("cursor").unwrap()["done"], true);
+        state::assert_terminal_cursor(id.as_str().unwrap());
         // Reconstruct the crash window after child completion but before fan-in.
         cursor["branches"]["writer"]["done"] = false.into();
         cursor["finalized"] = false.into();
