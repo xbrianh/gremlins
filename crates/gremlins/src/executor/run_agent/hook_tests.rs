@@ -7,7 +7,7 @@ use crate::clients::agent::scripted::{
 };
 use crate::clients::client::install_test_backend;
 use crate::definition::StaticDefinition;
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{Gremlin, GremlinView};
 use crate::executor::test_harness::GremlinBuilder;
 use crate::model_uri::ModelURI;
 use crate::test_support::Sandbox;
@@ -44,6 +44,7 @@ fn install(script: &ScriptedModel) -> String {
 #[tokio::test]
 async fn markdown_pre_tool_use_exit_two_blocks_bash_but_run_can_finish() {
     let (sandbox, mut run) = GremlinBuilder::new([]).random_id().build();
+    let id = run.id.to_string();
     let side_effect = sandbox.join("must-not-exist");
     let script = ScriptedModel::from_turns(
         "markdown-blocked-bash",
@@ -63,13 +64,11 @@ async fn markdown_pre_tool_use_exit_two_blocks_bash_but_run_can_finish() {
         "cat >/dev/null; echo 'policy says no side effects' >&2; exit 2",
     );
 
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(15), run.run(None))
-            .await
-            .expect("blocked tool must not stall the run")
-            .unwrap(),
-        0
-    );
+    let result = tokio::time::timeout(Duration::from_secs(15), run.run(None))
+        .await
+        .expect("blocked tool must not stall the run");
+    drop(run);
+    assert_eq!(result.unwrap(), 0);
     assert!(!side_effect.exists(), "rejected Bash must never execute");
     let requests = script.requests();
     assert_eq!(requests.len(), 2);
@@ -79,13 +78,15 @@ async fn markdown_pre_tool_use_exit_two_blocks_bash_but_run_can_finish() {
             .any(|result| result.contains("policy says no side effects")),
         "hook rejection reason must reach the next model request"
     );
-    assert!(run.is_finished());
-    assert_eq!(run.exit_code(), Some(0));
+    let view = GremlinView::from(&id).unwrap();
+    assert!(view.is_finished());
+    assert_eq!(view.exit_code(), Some(0));
 }
 
 #[tokio::test]
 async fn markdown_broken_hook_in_task_fails_run_without_retry_and_cancels_sibling() {
     let (sandbox, mut run) = GremlinBuilder::new([]).random_id().build();
+    let id = run.id.to_string();
     let side_effect = sandbox.join("worker-must-not-exist");
     let worker_started = Arc::new(Notify::new());
     let sibling_started = Arc::new(Notify::new());
@@ -129,6 +130,7 @@ async fn markdown_broken_hook_in_task_fails_run_without_retry_and_cancels_siblin
     })
     .await
     .expect("fatal worker hook must cancel the unreleased sibling");
+    drop(run);
     let error = result
         .expect_err("a broken run hook must be terminal")
         .to_string();
@@ -140,10 +142,8 @@ async fn markdown_broken_hook_in_task_fails_run_without_retry_and_cancels_siblin
         3,
         "only parent and two workers: no retry or parent follow-up request"
     );
-    assert!(run.is_finished());
-    assert_eq!(run.exit_code(), Some(1));
-    assert_eq!(
-        run.state.read_field("status"),
-        Some(serde_json::json!("stopped"))
-    );
+    let view = GremlinView::from(&id).unwrap();
+    assert!(view.is_finished());
+    assert_eq!(view.exit_code(), Some(1));
+    assert_eq!(view.status_view().status, "stopped");
 }

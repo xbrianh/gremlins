@@ -924,8 +924,10 @@ mod tests {
         drop(writer);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(gremlin.run(None));
+        drop(gremlin);
         assert!(result.is_err());
-        assert!(gremlin.is_finished(), "run did not finish: {result:?}");
+        let view = GremlinView::from(&id).unwrap();
+        assert!(view.is_finished(), "run did not finish: {result:?}");
         // Exec failures finish the run with code 1 and may append diagnostics.
         let log = fs::read_to_string(&path).unwrap();
         let remaining = log.strip_prefix(&first).unwrap();
