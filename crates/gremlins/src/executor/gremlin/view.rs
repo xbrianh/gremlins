@@ -143,7 +143,12 @@ impl<S> GremlinView<S> {
         &self,
         uris: &[String],
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        self.state.store_ref().missing_artifacts(uris).await
+        let present = self.state.store_ref().bound_regular_files(uris).await?;
+        Ok(uris
+            .iter()
+            .filter(|uri| !present.contains(*uri))
+            .cloned()
+            .collect())
     }
 
     /// Read authoritative committed bytes independently of status validity.

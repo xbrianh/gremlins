@@ -559,6 +559,19 @@ impl StateStore for MemoryStore {
     ) -> Result<String, Box<dyn std::error::Error>> {
         Err("unsupported".into())
     }
+    async fn bound_regular_files(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+        let registry = {
+            let data = self.0.lock().unwrap();
+            let mut registry = read_base_registry(&data)?;
+            bindings::merge_outputs(&data.state, &mut registry);
+            registry.retain(|_, binding| !binding.starts_with(BINARY_DATA_URI_PREFIX));
+            registry
+        };
+        super::artifacts::bound_regular_files(keys, &registry).await
+    }
     async fn keys(&self) -> Vec<String> {
         let data = self.0.lock().unwrap();
         effective_registry(&data).into_keys().collect()

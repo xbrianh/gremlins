@@ -758,15 +758,19 @@ pub trait StateStore: Send + Sync + Debug {
     /// All artifact URIs currently registered.
     async fn keys(&self) -> Vec<String>;
 
-    /// The subset of `uris` with no registered regular file behind them, in
-    /// request order. Read-only; I/O and registry errors are reported, never
-    /// folded into "missing".
-    async fn missing_artifacts(
+    /// Return only requested keys whose current effective bindings refer to
+    /// existing regular files. Read one checked registry image per batch, even
+    /// for an empty request, merging current checkpoint overrides without history
+    /// replay. Follow symlinks for metadata; unbound keys, missing files and
+    /// non-regular files contribute nothing. Memory-owned inline bytes are not
+    /// files. Propagate registry and other metadata errors without a partial set.
+    /// Do not read payloads, synthesize paths or probe unrequested bindings.
+    /// Scoped stores admit every key before lookup. Storage owns lookup and file
+    /// metadata; callers own missing-list ordering and repetitions.
+    async fn bound_regular_files(
         &self,
-        _uris: &[String],
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        Err("artifact existence queries are unsupported by this store".into())
-    }
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>>;
 
     /// Fork this store for a child gremlin.
     ///

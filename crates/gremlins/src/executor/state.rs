@@ -1107,38 +1107,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_artifacts_uses_only_registered_files_without_writes() {
+    async fn bound_regular_files_uses_only_registered_files_without_writes() {
         let (tmp, artifacts) = setup_registry();
         let store = FileSystemStateStore::from_path(tmp.path().to_owned());
-        let keys = ["nested/orphan", "marker", "deleted", "directory", "unbound"]
-            .map(|name| format!("artifact://{name}"));
-        assert_eq!(store.missing_artifacts(&keys).await.unwrap(), keys);
+        let keys = [
+            "nested/orphan",
+            "marker",
+            "deleted",
+            "directory",
+            "unbound",
+            "inline",
+        ]
+        .map(|name| format!("artifact://{name}"));
+        assert!(store.bound_regular_files(&keys).await.unwrap().is_empty());
         assert!(!store.registry_path().exists());
-        assert!(!artifacts.join("nested").exists());
-
-        let marker = tmp.path().join("non-default-marker");
-        std::fs::write(&marker, []).unwrap();
-        std::fs::write(artifacts.join("unbound"), []).unwrap();
-        let deleted = tmp.path().join("deleted");
-        std::fs::write(&deleted, []).unwrap();
-        for (key, path) in keys[1..4]
-            .iter()
-            .zip([marker, deleted.clone(), artifacts.clone()])
-        {
-            store.commit(key, path.to_str().unwrap()).await.unwrap();
+        let memory = memory_store::MemoryStore::default();
+        for backing in [&store as &dyn StateStore, &memory as &dyn StateStore] {
+            assert!(backing.bound_regular_files(&[]).await.unwrap().is_empty());
+            let marker = tmp.path().join("non-default-marker");
+            std::fs::write(&marker, []).unwrap();
+            std::fs::write(artifacts.join("unbound"), []).unwrap();
+            let deleted = tmp.path().join("deleted");
+            std::fs::write(&deleted, []).unwrap();
+            for (key, path) in keys[1..4]
+                .iter()
+                .zip([marker, deleted.clone(), artifacts.clone()])
+            {
+                backing.commit(key, path.to_str().unwrap()).await.unwrap();
+            }
+            backing
+                .commit(&keys[5], "data:application/octet-stream,%00")
+                .await
+                .unwrap();
+            std::fs::remove_file(deleted).unwrap();
+            let before = std::fs::read(store.registry_path()).unwrap();
+            assert_eq!(
+                backing.bound_regular_files(&keys).await.unwrap(),
+                std::collections::HashSet::from([keys[1].clone()])
+            );
+            assert_eq!(std::fs::read(store.registry_path()).unwrap(), before);
+            assert!(!artifacts.join("nested").exists());
         }
-        std::fs::remove_file(deleted).unwrap();
-        let before = std::fs::read(store.registry_path()).unwrap();
-        assert_eq!(
-            store.missing_artifacts(&keys).await.unwrap(),
-            [&keys[0], &keys[2], &keys[3], &keys[4]].map(String::as_str)
-        );
-        assert_eq!(std::fs::read(store.registry_path()).unwrap(), before);
-        assert!(!artifacts.join("nested").exists());
+        let inline = "artifact://long-inline".to_string();
+        memory
+            .commit(
+                &inline,
+                &format!("data:application/octet-stream,{}", "%00".repeat(100)),
+            )
+            .await
+            .unwrap();
+        assert!(memory
+            .bound_regular_files(&[inline])
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
-    async fn missing_artifacts_preserves_operational_errors_and_checkout_restrictions() {
+    async fn bound_regular_files_preserves_operational_errors_and_checkout_restrictions() {
         let (tmp, _) = setup_registry();
         let store = FileSystemStateStore::from_path(tmp.path().to_owned());
         let keys = [
@@ -1147,10 +1173,14 @@ mod tests {
         ];
         let checkout = store.checkout_registry(&keys[..1]).await.unwrap();
         assert_eq!(
-            checkout.store.missing_artifacts(&keys[..1]).await.unwrap(),
-            keys[..1]
+            checkout
+                .store
+                .bound_regular_files(&keys[..1])
+                .await
+                .unwrap(),
+            std::collections::HashSet::new()
         );
-        assert!(checkout.store.missing_artifacts(&keys).await.is_err());
+        assert!(checkout.store.bound_regular_files(&keys).await.is_err());
 
         // A self-referential symlink deterministically fails metadata lookup,
         // including when tests run with elevated filesystem permissions.
@@ -1160,15 +1190,15 @@ mod tests {
             .commit(&keys[1], cyclic.to_str().unwrap())
             .await
             .unwrap();
-        assert!(store.missing_artifacts(&keys).await.is_err());
+        assert!(store.bound_regular_files(&keys).await.is_err());
         std::fs::write(store.registry_path(), "not json").unwrap();
-        assert!(store.missing_artifacts(&keys).await.is_err());
+        assert!(store.bound_regular_files(&keys).await.is_err());
         assert!(store.keys().await.is_empty()); // Recovery semantics of existing readers.
         std::fs::remove_file(store.registry_path()).unwrap();
         std::os::unix::fs::symlink("absent", store.registry_path()).unwrap();
-        assert!(store.missing_artifacts(&keys).await.is_err());
+        assert!(store.bound_regular_files(&keys).await.is_err());
         drop(tmp);
-        assert!(store.missing_artifacts(&keys).await.is_err());
+        assert!(store.bound_regular_files(&keys).await.is_err());
     }
 
     // --- FileSystemStateStore artifact tests ---

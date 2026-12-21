@@ -195,14 +195,14 @@ impl StateStore for ScopedFileSystemStateStore {
         keys
     }
 
-    async fn missing_artifacts(
+    async fn bound_regular_files(
         &self,
-        uris: &[String],
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        for uri in uris {
-            self.check_key(uri)?;
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+        for key in keys {
+            self.check_key(key)?;
         }
-        self.inner.missing_artifacts(uris).await
+        self.inner.bound_regular_files(keys).await
     }
 
     async fn fork(

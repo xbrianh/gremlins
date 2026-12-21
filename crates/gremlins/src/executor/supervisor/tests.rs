@@ -1528,8 +1528,16 @@ async fn artifact_exists_handler_validates_the_entire_request() {
     let _sandbox = Sandbox::new();
     let (registry, _shutdown) = spawn_test_actor().await;
     let initial = serde_json::Map::from_iter([("id".into(), "gr-1".into())]);
-    crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
-    let req = serde_json::json!({"id": "gr-1", "exists": ["artifact://b", "artifact://a", "artifact://b"]});
+    let store =
+        crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
+    store
+        .write_into_registry(
+            &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),
+            "present",
+        )
+        .await
+        .unwrap();
+    let req = serde_json::json!({"id": "gr-1", "exists": ["artifact://b", "artifact://present", "artifact://a", "artifact://b"]});
     let result = handle_artifact(&req, &registry).await;
     assert_eq!(
         result["missing"],

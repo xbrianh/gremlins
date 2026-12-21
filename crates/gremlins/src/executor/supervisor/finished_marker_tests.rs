@@ -234,6 +234,12 @@ impl StateStore for CountingStore {
     async fn keys(&self) -> Vec<String> {
         self.inner.keys().await
     }
+    async fn bound_regular_files(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+        self.inner.bound_regular_files(keys).await
+    }
     async fn fork(
         &self,
         id: &str,

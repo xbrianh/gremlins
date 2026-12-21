@@ -567,11 +567,12 @@ impl StateStore for FileSystemStateStore {
         self.keys().await
     }
 
-    async fn missing_artifacts(
+    async fn bound_regular_files(
         &self,
-        uris: &[String],
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        self.missing_artifacts(uris).await
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+        let registry = self.read_registry_strict().await?;
+        super::artifacts::bound_regular_files(keys, &registry).await
     }
 
     async fn fork(

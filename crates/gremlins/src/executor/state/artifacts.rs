@@ -1,4 +1,4 @@
-//! Filesystem artifact registry, localization, and fork seeding.
+//! Artifact file probes and filesystem registry, localization, and fork seeding.
 use super::bindings;
 use super::contracts::check_writer;
 use super::contracts::is_file_artifact;
@@ -30,6 +30,27 @@ pub(super) async fn read_bound_path_bytes(
         }));
     }
     Ok(tokio::fs::read(&path).await?)
+}
+
+pub(super) async fn bound_regular_files(
+    keys: &[String],
+    registry: &HashMap<String, String>,
+) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
+    let mut present = HashSet::new();
+    for key in keys {
+        let Some(path) = registry.get(key) else {
+            continue;
+        };
+        match tokio::fs::metadata(path).await {
+            Ok(meta) if meta.is_file() => {
+                present.insert(key.clone());
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Box::new(e)),
+        }
+    }
+    Ok(present)
 }
 
 impl FileSystemStateStore {
@@ -257,28 +278,6 @@ impl FileSystemStateStore {
             &mut registry,
         );
         Ok(registry)
-    }
-
-    pub async fn missing_artifacts(
-        &self,
-        uris: &[String],
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let registry = self.read_registry_strict().await?;
-        let mut missing = Vec::new();
-        for uri in uris {
-            let present = match registry.get(uri) {
-                None => false,
-                Some(path) => match tokio::fs::metadata(path).await {
-                    Ok(meta) => meta.is_file(),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(e) => return Err(Box::new(e)),
-                },
-            };
-            if !present {
-                missing.push(uri.clone());
-            }
-        }
-        Ok(missing)
     }
 
     /// Produce a localized store containing only the given keys.

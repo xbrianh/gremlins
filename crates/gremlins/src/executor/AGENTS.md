@@ -573,8 +573,23 @@ accepts both a bare key and its `artifact://` form because pipelines
 spell guards/stop conditions either way. Successful `data_uri(key)` resolution
 is the single-key registration check: an effective binding counts regardless of
 its string value or whether a referenced file exists. Scoped lookups enforce
-checkout permissions before resolving the binding. `missing_artifacts` instead
-answers whether bindings refer to existing regular files.
+checkout permissions before resolving the binding.
+
+`StateStore::bound_regular_files` owns checked binding lookup and physical file
+metadata on the exact backing. Each batch reads one current effective registry
+image, including empty requests, merging current checkpoint overrides without
+history replay. Broken registry reads and operational metadata errors propagate;
+unbound keys, missing files and non-regular files contribute nothing. Metadata
+follows symlinks, never reads payloads or probes unrequested bindings. Memory-owned
+inline binary bindings are bytes, not filenames. Scoped checkouts preflight every
+requested key before delegating one batch.
+
+`GremlinView::missing_artifacts` awaits that single batch on its retained backing
+and subtracts the present set from the original request, preserving order and
+repetitions. It knows no paths and performs no wire validation or deduplication;
+those belong to the query handler. Reads are current, not cached snapshots.
+Invocation-scoped queries remain separate from checkout admission and use the
+run registry's invocation scope lookup.
 
 The walker (`gremlins-landscape`) builds the outline; the `Landscape` tool
 handler (`clients/tools/handlers/landscape.rs`) serves it on demand. Agent stages
