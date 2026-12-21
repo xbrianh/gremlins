@@ -2859,9 +2859,8 @@ mod tests {
         runtime.block_on(gremlin.run(None)).unwrap();
         let payload = b"binary\0payload\n";
         let text = "committed 'text' $(must-not-run)";
-        // Preparation must reopen persisted state, not depend on a writer handle.
+        // Preparation opens persisted state independently of the launched writer.
         let id = gremlin.id.to_string();
-        drop(gremlin);
         let preparation = LandPreparation::open(&id).unwrap();
         let definition = read_land_definition(&preparation, None).unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
@@ -2893,17 +2892,16 @@ mod tests {
             result.stdout,
             [payload.as_slice(), text.as_bytes()].concat()
         );
-        let reader = Gremlin::from(&id).unwrap();
         assert_eq!(
             runtime
-                .block_on(reader.content("artifact://payload.bin", None))
+                .block_on(gremlin.content("artifact://payload.bin", None))
                 .unwrap()
                 .as_bytes(),
             payload
         );
         assert_eq!(
             runtime
-                .block_on(reader.content("artifact://message.txt", None))
+                .block_on(gremlin.content("artifact://message.txt", None))
                 .unwrap(),
             text
         );
@@ -2942,7 +2940,6 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(gremlin.run(None)).unwrap();
         let id = gremlin.id.to_string();
-        drop(gremlin);
         let preparation = LandPreparation::open(&id).unwrap();
         let definition = read_land_definition(&preparation, None).unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
@@ -2971,15 +2968,14 @@ mod tests {
             .expect("land output must have a writable temporary path");
         drop(prepared);
         assert!(!summary.exists());
-        let reader = Gremlin::from(&id).unwrap();
         assert_eq!(
             runtime
-                .block_on(reader.content("artifact://report", None))
+                .block_on(gremlin.content("artifact://report", None))
                 .unwrap(),
             "committed"
         );
         assert!(runtime
-            .block_on(reader.content("artifact://summary", None))
+            .block_on(gremlin.content("artifact://summary", None))
             .is_err());
     }
 

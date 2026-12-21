@@ -48,8 +48,10 @@ semantics. Keep those seams intact.
 - `Gremlin::init` starts a fresh run (generates id, reserves state dir,
   creates workdir, writes `state.json` and the hermetic
   `definition.json`).
-- `Gremlin::from` reconstructs a handle from a persisted state dir for
-  status/cleanup/recovery.
+- `Gremlin::from` is executor-only writable reopening for internal
+  cleanup/recovery and claimed operations. External readers use
+  `GremlinView::from`; external land checkouts use `LandPreparation::open`.
+  External writable construction starts a fresh run with `Gremlin::init`.
 - `Gremlin::fork` spins off a parallel child that inherits the parent's
   artifacts, environment, and optionally a fresh workspace.
 

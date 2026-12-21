@@ -5,19 +5,16 @@
 //! [`StateData`] handle, and it is the single
 //! place where a gremlin's environment is assembled.
 //!
-//! Three constructors cover the lifecycles the Python executor had:
-//! [`Gremlin::init`] starts a fresh run in its own workspace directory,
-//! [`Gremlin::from`] reconstructs a handle from a persisted state directory
-//! (for status checks, cleanup, and recovery), and [`Gremlin::fork`] spins off
-//! a child that inherits the parent's artifacts, environment, and — optionally
-//! — a fresh workspace.
+//! External callers launch fresh runs through [`Gremlin::init`], inspect
+//! persisted runs through [`GremlinView::from`], and prepare isolated land
+//! checkouts through [`LandPreparation::open`]. Writable reopening by ID is
+//! confined to the executor through `Gremlin::from`; it does not set up the
+//! runtime or change recovery semantics. Internal child creation uses
+//! [`Gremlin::fork`].
 //!
-//! Construction is cheap on purpose. `create` and `from` populate only the
-//! path and identity fields; the definition, the artifact registry, and the
-//! resolved environment are deferred to
-//! [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before it drives a
-//! single stage. A caller that only wants a handle — to read metadata, or to
-//! `clean` — never pays for the runtime.
+//! Definition loading, registry construction, and environment resolution are
+//! deferred to [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before
+//! driving a stage.
 //!
 //! The environment rules are the subtle part and live in [`resolve_env`]: the
 //! `GREMLIN*` system variables for the run ID, project root and workdir are
@@ -331,7 +328,7 @@ impl RuntimeConfig {
     }
 }
 
-/// One gremlin run, reconstructed from its state directory.
+/// The writable runtime handle for one gremlin run.
 pub struct Gremlin {
     pub id: GremlinId,
     /// Where the definition source lives, resolved at construction time but not
@@ -627,19 +624,17 @@ impl Gremlin {
             })
     }
 
-    /// Reconstruct a handle from a persisted state directory, without touching
-    /// the definition, the client, or the environment.
+    /// Reopen a writable handle from persisted state for executor operations
+    /// such as cleanup and recovery, without loading the definition, building
+    /// the client, or resolving the environment.
     ///
-    /// This is the cheap read: it resolves the paths a caller needs to inspect
-    /// a run — its workspace, its project, its definition — and nothing more. A
-    /// caller that only wants to read metadata, or to `clean` the run up,
-    /// never pays for a definition parse, a client build, or a bootstrap `source`.
+    /// Read-only callers use [`GremlinView::from`] instead.
     ///
-    /// `from` is deliberately lenient about a missing or unloadable snapshot —
-    /// status checks must still work — but strict about the state directory itself.
-    /// The definition is loaded later, by [`Gremlin::init_runtime`], where a
-    /// missing snapshot becomes a hard error.
-    pub fn from(id: &str) -> Result<Gremlin, RunError> {
+    /// Opening validates the state directory but does not require a loadable
+    /// definition snapshot. The definition is loaded later, by
+    /// [`Gremlin::init_runtime`], where a missing or unloadable snapshot becomes
+    /// a hard error.
+    pub(in crate::executor) fn from(id: &str) -> Result<Gremlin, RunError> {
         let (gremlin_id, state_data, raw) = view::open_run_state(id)?;
         let project_root = view::project_root_from_tree(&raw);
         let recorded_path = str_field(&raw, "definition_path");

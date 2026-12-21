@@ -1,5 +1,5 @@
 use super::*;
-use gremlins::{definition::StaticDefinition, executor::gremlin::Gremlin};
+use gremlins::{definition::StaticDefinition, executor::gremlin::GremlinView};
 use ratatui::backend::TestBackend;
 use serde_json::{json, Value};
 use std::{fs, process::Command, time::Duration};
@@ -385,7 +385,7 @@ async fn store_results() {
     )
     .unwrap();
     // Verify the persisted fixture before following its real run ID.
-    Gremlin::from("gr-tree")
+    GremlinView::from("gr-tree")
         .unwrap()
         .definition_snapshot()
         .unwrap();
@@ -526,7 +526,7 @@ async fn store_results() {
         b"corrupt definition",
     )
     .unwrap();
-    let error = Gremlin::from("gr-tree")
+    let error = GremlinView::from("gr-tree")
         .unwrap()
         .definition_snapshot()
         .unwrap_err()

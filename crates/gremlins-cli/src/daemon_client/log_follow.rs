@@ -486,7 +486,11 @@ impl LogFollow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gremlins::{events::EventKind, executor::gremlin::Gremlin};
+    use gremlins::{
+        definition::StaticDefinition,
+        events::EventKind,
+        executor::gremlin::{Gremlin, GremlinConfig},
+    };
     use std::{fs, io::Write, process::Command};
 
     fn history_record(kind: &str, text: &str, invocation: &str) -> LogRecord {
@@ -867,28 +871,39 @@ mod tests {
 
     fn follows_run() {
         assert!(LogFollow::start("gr-missing", None, Format::Text, None).is_err());
-        let root = gremlins::config::state_root();
-        let dir = root.join("gr-follow-test-0001");
-        fs::create_dir_all(&dir).unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("GREMLINS_SANDBOX_ROOT").unwrap());
+        fs::create_dir_all(root.join("config")).unwrap();
         fs::write(
-            dir.join("state.json"),
-            r#"{"id":"gr-follow-test","exit_code":null,"definition_path":"definition.json"}"#,
+            root.join("config/settings.yaml"),
+            "default-model: openai/gpt-4\n",
         )
         .unwrap();
-        gremlins::executor::state::contracts::StateStore::initialize_definition(
-            &gremlins::executor::state::FileSystemStateStore::from_path(dir.clone()),
-            br#"{"default_model":"openai/true","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
+        gremlins::config::clear_global();
+        let definition = StaticDefinition::from_expanded_bytes(
+            br#"{"default_model":"openai/gpt-4","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
+            None,
+            None,
         ).unwrap();
-        let (mut follow, initial) =
-            LogFollow::start("gr-follow-test", None, Format::Text, None).unwrap();
+        let mut gremlin = Gremlin::init(
+            "follow-test",
+            &root.join("follow-test.json"),
+            &definition,
+            &std::collections::HashMap::new(),
+            None,
+            &GremlinConfig::default(),
+            std::sync::Arc::new(gremlins::config::Config::default()),
+        )
+        .unwrap();
+        let id = gremlin.id.to_string();
+        let path = gremlin.status_view().log_file();
+        let (mut follow, initial) = LogFollow::start(&id, None, Format::Text, None).unwrap();
         assert!(initial.is_empty());
-        assert_eq!(follow.id(), "gr-follow-test");
+        assert_eq!(follow.id(), id);
         assert_eq!(
             follow.tick(),
             Tick::default(),
             "missing log retries without errors"
         );
-        let path = dir.join("log");
         let mut writer = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -907,7 +922,6 @@ mod tests {
         let last = log("last");
         writeln!(writer, "{last}").unwrap();
         drop(writer);
-        let mut gremlin = Gremlin::from("gr-follow-test").unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(gremlin.run(None));
         assert!(result.is_err());
@@ -922,21 +936,20 @@ mod tests {
                 lines: render(
                     remaining.lines().map(str::to_owned).collect(),
                     Format::Text,
-                    "gr-follow-test",
+                    &id,
                     None
                 ),
                 end: Some(End::Finished(Some(1)))
             }
         );
         assert_eq!(follow.tick(), Tick::default(), "completed follow must stop");
-        let (mut finished, initial) =
-            LogFollow::start("gr-follow-test", None, Format::Text, None).unwrap();
+        let (mut finished, initial) = LogFollow::start(&id, None, Format::Text, None).unwrap();
         assert_eq!(
             initial,
             render(
                 log.lines().map(str::to_owned).collect(),
                 Format::Text,
-                "gr-follow-test",
+                &id,
                 None
             )
         );
