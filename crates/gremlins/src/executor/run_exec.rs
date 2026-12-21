@@ -39,7 +39,6 @@ pub(crate) async fn run_exec(
     };
 
     let framework_subs = gremlin.framework_subs(&exec.name);
-    let _attempt = gremlin.state.read_str("attempt");
     let loop_iter = gremlin.loop_iter.clone();
 
     let msg = "exec: preparing".to_string();

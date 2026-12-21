@@ -572,8 +572,8 @@ mod snapshot_tests {
             data.stage_error_for_attempt("A").unwrap().unwrap()["detail"],
             "A detail"
         );
-        data.clear_stage_error("A");
-        data.clear_stage_error("A");
+        data.clear_stage_error("A").unwrap();
+        data.clear_stage_error("A").unwrap();
         assert!(!snapshot_has_bail(&data, &snapshot).unwrap());
         assert_eq!(data.stage_error().unwrap()["detail"], "B detail");
         assert!(!snapshot_has_bail(&data, &serde_json::Map::new()).unwrap());

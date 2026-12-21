@@ -28,7 +28,7 @@ semantics. Keep those seams intact.
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy `NativeJournal`, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
-| `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns attempt/`loop_iter`/bail bookkeeping. `run_stage` dispatches by `ExecutorStage` variant. |
+| `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns announcement, dispatch and `loop_iter` bookkeeping. Gremlin owns stage attempt setup and bail retirement. `run_stage` dispatches by `ExecutorStage` variant. |
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `LaunchResult::wait`, applies `ErrorPolicy`, publishes child outputs through the parent, and consumes terminal results for workspace cleanup. |
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
 | `agent_runner.rs` | Agent leaf execution: `prepare_agent` (resolve everything without touching the client) and `commit_agent` (verify outputs were produced). |
@@ -140,7 +140,7 @@ selection, the fallback order is:
 4. `default-model-by-stage` runtime config (exact → longest prefix).
 5. Definition `default_model`.
 
-### Worker launch options and model labels
+### Worker metadata and stage attempts
 
 `Gremlin::save_launch_options` saves the already escaped command and optional
 typed log level together before registration. The handler owns parsing, escaping
@@ -149,7 +149,8 @@ only after successful persistence. `Gremlin::save_model_label` receives the fina
 resolved string (including empty) from runtime installation or admitted chat at
 the existing publication point. Model selection remains with those callers.
 
-Private `gremlin/worker_mutations.rs` owns these two edits only, on the worker's
+Private `gremlin/worker_mutations.rs` owns these metadata edits and the named
+`prepare_stage_attempt(stage)` transition, on the worker's
 borrowed exact backing. It validates the string ID and retains original attempt,
 terminal fields and edit targets, including missing versus null. Launch merges
 objects without replacing siblings and rejects non-object containers; absent
@@ -162,6 +163,28 @@ Launch failure propagates after awaited cleanup, before registration or receipt.
 Model failures produce one external warning with operation, worker ID and cause;
 they remain nonfatal, without run-log writes, bus events or dispatch changes.
 Live policy and terminal publication retain their separate owners and policies.
+
+The serialized top-level stage turn announces `StageTransition`, asks Gremlin once
+to prepare its attempt, then dispatches. Nested dispatch never selects an attempt.
+Gremlin selects from one checked observation on its exact backing: a literal
+`<stage>-` prefix reuses the entire saved string, including resume suffixes;
+otherwise it allocates one `<stage>-<eight hex characters>` token. Missing, null,
+numeric and empty attempts allocate too. Only `attempt` changes. Even reuse
+requires checked replacement before cleanup. Original raw attempt and terminal
+fields (absent distinct from null), plus worker identity, guard every candidate.
+Only version conflicts retry with fresh candidate/version pairs, preserving
+siblings and the same selection; changed guarded fields reject the transition.
+Read, decode, serialization and storage errors never retry or restart selection.
+
+After `Applied` only, reuse synchronously clears exactly the selected attempt's
+bail once, outside the retry loop and before dispatch. Fresh selection never
+clears a bail. State owns the existing bail name and checked idempotent deletion.
+Replacement and deletion are separate writes, not an atomic backend transaction;
+they rely on the existing single-worker serialized stage turn. Attempt setup and
+cleanup failures warn externally with operation, worker ID and cause, without
+checkpoint contents. Both remain best-effort: no fallback, rollback, repeated
+delete, synthetic bail, run-log write or dispatch failure. Actual stage errors,
+Bail events and first-writer error recording remain authoritative.
 
 ### Active invocation ownership
 

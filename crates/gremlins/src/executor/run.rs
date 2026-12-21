@@ -6,7 +6,7 @@
 #[cfg(test)]
 use std::collections::HashMap;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::config;
 use crate::core::text::truncate;
@@ -222,7 +222,6 @@ async fn run_stage_scoped(
     }
     let stage_usage_path = sequences.join("/");
     let invocation_path = stage_path(sequences, stage.name());
-    let _ = gremlin.state.read_str("attempt");
     let tm = gremlin.enclosing_task_models.clone();
     let enc_tm = enclosing_task_models.or(tm.as_ref());
     let m = gremlin.enclosing_model.clone();
@@ -574,16 +573,7 @@ impl Gremlin {
             },
         );
 
-        let existing_attempt = self.state.read_str("attempt");
-        let attempt = if existing_attempt.starts_with(&format!("{}-", stage.name())) {
-            self.state.clear_stage_error(&existing_attempt);
-            existing_attempt
-        } else {
-            format!("{}-{}", stage.name(), state::token_hex(4))
-        };
-        let mut fields = Map::new();
-        fields.insert("attempt".into(), Value::String(attempt.clone()));
-        self.state.patch(&[], &fields);
+        self.prepare_stage_attempt(stage.name());
 
         let result = run_stage(stage, self).await;
 
@@ -801,6 +791,7 @@ mod tests {
     use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::task_kind::TaskKind;
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
+    use serde_json::Map;
 
     use crate::artifacts::uri::Uri;
     use crate::builders::agent::AgentBuilder;
@@ -2398,7 +2389,6 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let mut resumed = Gremlin::open_claimed(&retry_claim).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
         resumed.state.clear_finished().unwrap();
-        resumed.state.clear_stage_error(&first_attempt);
         resumed
             .state
             .try_patch(
@@ -2461,6 +2451,13 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let state_final = read_state(&state_dir);
         assert_eq!(state_final["cursor"], state_after["cursor"]);
         assert_eq!(state_final["parallel_tries"], state_after["parallel_tries"]);
+        let suffix = state_final["attempt"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("group-")
+            .unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
     #[tokio::test]

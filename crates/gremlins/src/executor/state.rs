@@ -287,8 +287,8 @@ impl StateData {
     }
     #[cfg(test)]
     delegate!(pub(crate) store, fn exists(&self, name: &str) -> bool);
-    pub fn clear_stage_error(&self, attempt: &str) {
-        clear_stage_error(self.store.as_ref(), attempt);
+    pub fn clear_stage_error(&self, attempt: &str) -> Result<(), StateError> {
+        clear_stage_error(self.store.as_ref(), attempt)
     }
 
     delegate!(pub store, fn publish_snapshot_conditional(&self, expected: &Map<String, Value>, definition: &[u8]) -> Result<(), String>);
@@ -483,8 +483,8 @@ pub(crate) fn stage_error_for_attempt(
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) {
-    let _ = store.delete_blob(&format!("bail_{attempt}.json"));
+pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) -> Result<(), StateError> {
+    store.delete_blob(&format!("bail_{attempt}.json"))
 }
 
 #[cfg(test)]
@@ -903,8 +903,8 @@ mod tests {
             stage_error_for_attempt(&store, "A").unwrap().unwrap()["detail"],
             "A detail"
         );
-        clear_stage_error(&store, "A");
-        clear_stage_error(&store, "A");
+        clear_stage_error(&store, "A").unwrap();
+        clear_stage_error(&store, "A").unwrap();
         assert!(stage_error_for_attempt(&store, "A").unwrap().is_none());
         assert!(stage_error(&store).is_some());
         for corrupt in ["not json", "[]", "null", "42"] {
@@ -1009,7 +1009,7 @@ mod tests {
             d.record_stage_error("other", "boom");
             let state_dir = sf.parent().unwrap();
             assert!(state_dir.join("bail_a1.json").exists());
-            d.clear_stage_error("a1");
+            d.clear_stage_error("a1").unwrap();
             assert!(!state_dir.join("bail_a1.json").exists());
         });
     }
@@ -2306,8 +2306,8 @@ mod tests {
                 .unwrap()["detail"],
             "old"
         );
-        clear_stage_error(&store, "historical");
-        clear_stage_error(&store, "historical");
+        clear_stage_error(&store, "historical").unwrap();
+        clear_stage_error(&store, "historical").unwrap();
         assert!(stage_error_for_attempt(&store, "historical")
             .unwrap()
             .is_none());
