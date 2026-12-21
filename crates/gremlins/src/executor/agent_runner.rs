@@ -335,9 +335,21 @@ impl AgentPrepared {
     }
 
     /// Workspace preamble + stage prompt (no harness system content).
-    pub fn user_prompt(&self) -> String {
+    pub(super) fn user_prompt(
+        &self,
+        guidance: Option<&super::project_guidance::ProjectGuidance>,
+    ) -> String {
         let preamble = build_workspace_preamble(&self.cwd, &self.scratchpad);
-        format!("{preamble}\n\n{}", self.prompt)
+        let Some(guidance) = guidance else {
+            return format!("{preamble}\n\n{}", self.prompt);
+        };
+        let text = guidance
+            .text
+            .replace("</project_guidance>", "&lt;/project_guidance&gt;");
+        format!(
+            "{preamble}\n\nProject guidance from {}, written by the project. The task that follows takes precedence.\n<project_guidance>\n{text}\n</project_guidance>\n\n{}",
+            guidance.file_name, self.prompt
+        )
     }
 }
 
@@ -387,6 +399,7 @@ mod tests {
             )]),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -414,6 +427,7 @@ mod tests {
             )]),
             outputs_map: HashMap::from([("key".to_string(), "artifact://out.md".to_string())]),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -442,6 +456,7 @@ mod tests {
             interpolation_map: HashMap::from([("missing".to_string(), "nonexistent".to_string())]),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -464,6 +479,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -499,6 +515,7 @@ mod tests {
                 "artifact://{loop_iter}/out.txt".to_string(),
             )]),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -532,6 +549,7 @@ mod tests {
             )]),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -555,6 +573,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("result?".to_string(), "artifact://out.md".to_string())]),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -605,6 +624,7 @@ mod tests {
             )]),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -628,6 +648,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -654,6 +675,7 @@ mod tests {
                 "artifact://{name}.md".to_string(),
             )]),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -682,6 +704,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -691,6 +714,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.prompt, "Line 1\n\nLine 2\n\nLine 3");
+        assert_eq!(
+            prepared.user_prompt(None),
+            format!(
+                "Your working directory is: {}\nYour scratchpad for temporary files is: {}\n\nLine 1\n\nLine 2\n\nLine 3",
+                prepared.cwd, prepared.scratchpad
+            )
+        );
     }
 
     #[test]
@@ -710,6 +740,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([(key.to_string(), uri.to_string())]),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -745,6 +776,7 @@ mod tests {
                 ("b".to_string(), "artifact://b.md".to_string()),
             ]),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -777,6 +809,7 @@ mod tests {
                 ("b?".to_string(), "artifact://b.md".to_string()),
             ]),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -811,6 +844,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -834,6 +868,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -871,6 +906,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: true,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),

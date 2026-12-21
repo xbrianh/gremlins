@@ -294,6 +294,7 @@ impl GremlinDefinition for ChatDefinition {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             landscape: true,
+            project_guidance: self.turn == 1,
             // Chat displays the completing turn, so earlier draft text cannot satisfy Done.
             done_check: Some(require_answer_text()),
             tool_hooks,
@@ -451,6 +452,7 @@ mod tests {
         let ExecutorStage::Agent { stage, .. } = first else {
             unreachable!()
         };
+        assert!(stage.project_guidance);
         assert_eq!(stage.prompts, ["turn 1"]);
         assert_eq!(stage.retained_inputs, instructions);
         assert!(matches!(
@@ -464,6 +466,7 @@ mod tests {
         let ExecutorStage::Agent { stage, .. } = second else {
             unreachable!()
         };
+        assert!(!stage.project_guidance);
         assert!(stage.retained_inputs.is_empty());
 
         def.set_pending("turn 3", &model("openai/gpt-4"), "sys", None);

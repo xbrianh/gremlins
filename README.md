@@ -388,6 +388,16 @@ Gremlins are Markdown documents: prompts and commands are written directly,
 while headings show the stage tree. For the complete syntax and runtime binding
 rules, see the [Gremlin Definition Reference](crates/gremlins/src/clients/mischief_dsl.md).
 
+### Project guidance
+
+Agent stages automatically load `AGENTS.md` from the working-directory root,
+using `CLAUDE.md` only when `AGENTS.md` is missing, empty, unreadable, or
+ineligible. Only regular files whose canonical paths stay within that root are
+eligible; parent and nested directories are not searched. Guidance is
+capped at `max_tool_output_bytes` (`max-tool-output-bytes` in settings, default
+64,000 bytes), with oversized content truncated. Pipeline agent stages load it
+for each stage; chat loads it only on the first turn.
+
 ### Write your first gremlin
 
 Create `.gremlins/summarize.gremlin.md`:

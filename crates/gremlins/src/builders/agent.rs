@@ -287,6 +287,7 @@ impl AgentBuilder {
             interpolation_map: self.interpolation_map,
             outputs_map: self.outputs_map,
             landscape: self.landscape,
+            project_guidance: true,
             done_check: self.done_check,
             tool_hooks: None,
             retained_inputs: Vec::new(),

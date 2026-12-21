@@ -386,12 +386,20 @@ pub(crate) async fn run_agent_with_client(
     let accounting = gremlin
         .ensure_accounting()
         .map_err(|error| stage_failed(&agent.name, error))?;
+    let guidance = if agent.project_guidance {
+        super::project_guidance::load(
+            std::path::Path::new(&prepared.cwd),
+            gremlin.runtime_config.limits.max_tool_output_bytes,
+        )
+    } else {
+        None
+    };
     let params = RunParams {
         defer_done: true,
         event_model: None,
         output_corr_id: corr_id.clone(),
         usage_history,
-        prompt: prepared.user_prompt(),
+        prompt: prepared.user_prompt(guidance.as_ref()),
         label: prepared.name.clone(),
         model: Some(client.model().to_string()),
         on_timeout_prompt: None,
@@ -589,7 +597,7 @@ pub(crate) async fn run_agent_with_client(
     // Earlier artifacts keep signed history; only this prompt and original retention survive.
     if matches!(&result, Err(RunError::Cancelled)) && is_chat {
         if let Some(turn_num) = chat_turn {
-            let messages = [Message::user(prepared.user_prompt())];
+            let messages = [Message::user(prepared.user_prompt(guidance.as_ref()))];
             if let Err(e) = persist_chat_conversation_turn_with_context(
                 gremlin.state.store_ref(),
                 turn_num,
@@ -647,6 +655,8 @@ mod tests {
     mod compaction;
     #[path = "fixtures_tests.rs"]
     mod fixtures;
+    #[path = "project_guidance_tests.rs"]
+    mod project_guidance;
     use super::*;
     use crate::builders::agent::AgentBuilder;
     use crate::clients::agent::scripted::Scripted;
