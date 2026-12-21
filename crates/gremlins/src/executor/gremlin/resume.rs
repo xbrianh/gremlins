@@ -68,7 +68,59 @@ pub(in crate::executor) enum ResumeModelInput {
     Invalid,
 }
 
+pub(in crate::executor) struct ClaimedRecoveryError(RecoveryFailure);
+
+enum RecoveryFailure {
+    Recovery(String),
+    Worker(RunError),
+}
+
+impl ClaimedRecoveryError {
+    fn into_resume_error(self, id: &str) -> String {
+        match self.0 {
+            RecoveryFailure::Recovery(error) => {
+                format!("gremlin {id}: failed to recover resume: {error}")
+            }
+            RecoveryFailure::Worker(error) => format!("gremlin {id}: {error}"),
+        }
+    }
+
+    pub(in crate::executor) fn into_child_error(self) -> RunError {
+        match self.0 {
+            RecoveryFailure::Recovery(error) => RunError::Message(error),
+            RecoveryFailure::Worker(error) => error,
+        }
+    }
+}
+
 impl Gremlin {
+    /// Recover an unstarted persisted worker under borrowed inactive-run authority.
+    pub(in crate::executor) fn recover_resume_claimed(
+        self,
+        claim: &InactiveRunClaim,
+    ) -> Result<Self, ClaimedRecoveryError> {
+        if claim.id() != self.id.as_str() {
+            return Err(ClaimedRecoveryError(RecoveryFailure::Worker(
+                RunError::Message(format!(
+                    "resume recovery claim identity mismatch: worker {}, claim {}",
+                    self.id,
+                    claim.id()
+                )),
+            )));
+        }
+        let recovered = self
+            .state
+            .store_ref()
+            .recover_resume()
+            .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Recovery(error)))?;
+        if !recovered {
+            return Ok(self);
+        }
+        drop(self);
+        Self::open_claimed(claim)
+            .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Worker(error)))
+    }
+
     /// Publish an inherited resolved selection on this claimed worker's backing.
     pub(in crate::executor) fn apply_selection_claimed(
         &mut self,
@@ -321,14 +373,9 @@ impl Gremlin {
             config::Config::load_for_overlay(&StaticDefinition::overlay_for(definition_path))
                 .map_err(|error| error.to_string())?,
         );
-        match gremlin.state.store_ref().recover_resume() {
-            Ok(true) => {
-                drop(gremlin);
-                gremlin = Self::open_claimed(claim).map_err(|e| format!("gremlin {id}: {e}"))?;
-            }
-            Ok(false) => {}
-            Err(e) => return Err(format!("gremlin {id}: failed to recover resume: {e}")),
-        }
+        gremlin = gremlin
+            .recover_resume_claimed(claim)
+            .map_err(|error| error.into_resume_error(id))?;
         gremlin.install_config(Arc::clone(&cfg));
 
         let expected_state = gremlin.state.state_tree();

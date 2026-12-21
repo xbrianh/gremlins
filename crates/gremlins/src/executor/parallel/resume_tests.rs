@@ -153,6 +153,17 @@ async fn regression(nested: bool) {
     );
     assert_saved_child_index(&slow_id, 1);
     let slow_claim = registry.claim_inactive_run(&slow_id).await.unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let extra = Gremlin::open_claimed(&slow_claim).unwrap();
+    match extra.recover_resume_claimed(&claim) {
+        Ok(_) => panic!("recovery accepted another run's claim"),
+        Err(error) => assert!(matches!(
+            error.into_child_error(),
+            RunError::Message(message) if message == format!(
+                "resume recovery claim identity mismatch: worker {slow_id}, claim {id}"
+            )
+        )),
+    }
     let mut reopened = Gremlin::open_claimed(&slow_claim).unwrap();
     reopened.init_runtime(None).await.unwrap();
     assert_eq!(reopened.loop_iter, "1~rounds~2");
@@ -177,7 +188,6 @@ async fn regression(nested: bool) {
     ] {
         assert_eq!(count(root, name), expected, "before resume: {name}");
     }
-    let claim = registry.claim_inactive_run(&id).await.unwrap();
     let mut resumed = Gremlin::open_claimed(&claim).unwrap();
     before.assert_worker_cursor(&resumed.state);
     let artifact_key = |ordinal: usize, name: &str| {

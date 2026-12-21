@@ -428,15 +428,9 @@ impl<'a> ParallelGroup<'a> {
         if completed || child.has_published_success() {
             return Ok(PreparedChild::Completed(child.into_child_result()));
         }
-        if child
-            .state
-            .store_ref()
-            .recover_resume()
-            .map_err(RunError::Message)?
-        {
-            drop(child);
-            child = Gremlin::open_claimed(claim)?;
-        }
+        child = child
+            .recover_resume_claimed(claim)
+            .map_err(|error| error.into_child_error())?;
         if child.terminal_cursor_done() {
             return Ok(PreparedChild::Terminal(child.into_child_result()));
         }

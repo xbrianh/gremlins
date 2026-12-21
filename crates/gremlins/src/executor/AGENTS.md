@@ -21,7 +21,7 @@ semantics. Keep those seams intact.
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
-| `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: resume planning, claimed child selection publication, and conditional publication or rewind fork. |
+| `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, and conditional publication or rewind fork. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
@@ -125,8 +125,22 @@ The same private transition owns child seeding; no worker can swap backing.
 Only the registry receives the prepared writable Gremlin; handlers receive a stage or
 owned error, never a claim, store or writable handle.
 
-Parallel child recovery keeps the same inactive-run claim through preparation and
-registration. Completed and terminal children return without relaunch admission.
+Ordinary resume and recorded parallel child restoration request a usable worker
+through `Gremlin::recover_resume_claimed`, consuming an unstarted persisted worker
+under a borrowed claim. Gremlin rejects a claim ID mismatch before storage access
+and recovers once on the exact retained backing. Storage alone interprets the
+journal: false returns the same worker; true (committed or uncommitted cleanup)
+drops it before one `open_claimed` under the same claim, transferring no stale
+fields. Recovery or reopen failure returns no worker and never retries. Private
+error conversions preserve each caller's diagnostics without exposing recovery
+outcomes. General opens and views do not recover; fresh child admission retains
+its newly prepared backing without reopening.
+
+Parallel owns scheduling, not worker invalidation; the registry alone creates
+claims and owns exclusion. Parallel child recovery keeps the same inactive-run
+claim through preparation and registration. Completed/published children skip
+recovery; terminal cursor checks inspect the returned worker. Completed and
+terminal children return without relaunch admission.
 After recovery and config installation, parallel supplies the parent's already resolved
 selection and borrowed claim to `Gremlin::apply_selection_claimed`. Gremlin rejects a
 claim ID mismatch before any read, then validates the worker's string ID in one
