@@ -50,11 +50,21 @@ impl Backend for CompactionBackend {
 #[tokio::test]
 async fn chat_compaction_policy_is_inherited_with_independent_descendant_state() {
     for (threshold, suppressed, parent_only, expected) in [
-        (Some(10), false, false, [true; 4]),
-        (Some(1000), false, false, [false; 4]),
+        (std::num::NonZeroU64::new(10), false, false, [true; 4]),
+        (std::num::NonZeroU64::new(1000), false, false, [false; 4]),
         (None, false, false, [false; 4]),
-        (Some(10), true, false, [false, false, true, true]),
-        (Some(10), false, true, [false, true, false, false]),
+        (
+            std::num::NonZeroU64::new(10),
+            true,
+            false,
+            [false, false, true, true],
+        ),
+        (
+            std::num::NonZeroU64::new(10),
+            false,
+            true,
+            [false, true, false, false],
+        ),
     ] {
         let mut fixture = RunFixture::with_state(true, json!({}));
         let limits = &mut fixture.gremlin.runtime_config.limits;
@@ -231,7 +241,7 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
         .gremlin
         .runtime_config
         .limits
-        .compaction_threshold_tokens = Some(10);
+        .compaction_threshold_tokens = std::num::NonZeroU64::new(10);
     let spec = "anthropic/executor-chat-compaction-lifetime";
     let model = ModelURI::parse(spec).unwrap();
     let backend = Arc::new(ChatCompactionBackend {
@@ -428,7 +438,7 @@ async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_d
         model.clone(),
         "Answer the operator.".into(),
     );
-    for (prompt, threshold) in [(CHAT_A, None), (CHAT_B, Some(10))] {
+    for (prompt, threshold) in [(CHAT_A, None), (CHAT_B, std::num::NonZeroU64::new(10))] {
         fixture
             .gremlin
             .runtime_config

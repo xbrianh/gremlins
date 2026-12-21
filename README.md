@@ -494,13 +494,17 @@ then built-in default, with these merge rules:
   project's list replaces the corresponding user's list.
 - `compaction.threshold-tokens`, `compaction.chat-threshold-tokens`,
   `landscape.max-tool-tokens`, and each
-  `scratchpad` key are individual values; a project's value wins.
+  `scratchpad` key are individual values; a project's value wins, and an omitted
+  project key inherits the user value. The two compaction keys are independent
+  and both default to `150000`; `0` disables automatic compaction for that scope
+  in either settings file.
 - Empty `default-model` and `tui-model` values count as unset, so the user's
   value still applies. `paths` always comes from the user file.
 - Pipeline config loading applies a valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS`
   override to the merged pipeline value; pipeline execution retains its stage
   override. Chat resolves this variable separately from each submission's
-  environment, as described below.
+  environment, as described below. For either scope, a valid environment value
+  of `0` disables automatic compaction.
 
 Settings are read once at launch, again at resume, and on every chat turn.
 Runs read the file from the overlay their definition comes from, never from
@@ -513,11 +517,11 @@ Definition settings and `--model` keep their existing precedence over these
 settings. `/model` saves a choice per project in `tui.json` in the user config
 directory. That choice overrides both files' `tui-model` for that project.
 Compaction has two independent scopes: `compaction.threshold-tokens` controls
-pipelines (default `150000`), while `compaction.chat-threshold-tokens` controls
-session chat and all its subagents (disabled by default). Both accept unsigned
-token counts. Omitting a project key inherits the user value; setting the chat
-key to `0` explicitly disables automatic compaction, even when the user enables
-it. Pipeline `0` remains an active zero-token threshold, not a disable switch.
+pipelines, while `compaction.chat-threshold-tokens` controls session chat and
+all its subagents. Both accept unsigned token counts and default to `150000`.
+Neither key inherits the other scope's value. Omitting a project key inherits
+the user value; setting either key to `0` in either settings file explicitly
+disables automatic compaction for that scope, even when the user enables it.
 For each chat submission, a supplied environment map replaces the captured daemon
 baseline, even when the map is empty. Only an omitted map uses that baseline.
 A valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS` in the resolved map overrides the
@@ -1398,13 +1402,13 @@ relied on in its result when the parent needs it.
 
 Automatic conversation compaction runs before the next request when the
 **previous request's prompt token count exceeds** the configured threshold.
-Use `compaction.threshold-tokens` for pipelines (default `150000`) and
-`compaction.chat-threshold-tokens` for session chat and all its subagents
-(disabled by default) in [`settings.yaml`](#project-settings). The project file
-merges the two keys independently over the user file. An omitted chat key
-inherits; an explicit `0` disables automatic compaction. A valid
-`GREMLINS_COMPACTION_THRESHOLD_TOKENS` takes precedence, with `0` disabling chat
-compaction only. Pipeline `0` keeps an active zero-token threshold; pipeline
+Use `compaction.threshold-tokens` for pipelines and
+`compaction.chat-threshold-tokens` for session chat and all its subagents in
+[`settings.yaml`](#project-settings). Both keys default to `150000`. The project
+file merges the two keys independently over the user file: an omitted project
+key inherits the user value, and `0` in either settings file disables automatic
+compaction for that scope. A valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS` takes
+precedence, with `0` disabling automatic compaction for either scope. Pipeline
 execution retains its stage override over the loaded config value. For chat, a
 supplied submission environment map replaces the captured daemon baseline—even an
 empty map. An omitted map uses that baseline. A valid override in the resolved map

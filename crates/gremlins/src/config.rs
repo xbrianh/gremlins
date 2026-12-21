@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -122,7 +123,7 @@ impl Default for BackoffConfig {
 pub(crate) struct RunLimits {
     pub(crate) max_tool_output_bytes: u64,
     pub(crate) max_prompt_bytes: u64,
-    pub(crate) compaction_threshold_tokens: Option<u64>,
+    pub(crate) compaction_threshold_tokens: Option<NonZeroU64>,
     pub(crate) max_landscape_tool_tokens: Option<u64>,
     pub(crate) turn_retry_backoff: Vec<f64>,
     pub(crate) timeout_retry_backoff: Vec<f64>,
@@ -133,7 +134,7 @@ impl Default for RunLimits {
         Self {
             max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
             max_prompt_bytes: DEFAULT_MAX_PROMPT_BYTES,
-            compaction_threshold_tokens: Some(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
+            compaction_threshold_tokens: NonZeroU64::new(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
             max_landscape_tool_tokens: None,
             turn_retry_backoff: DEFAULT_TURN_RETRY_BACKOFF.to_vec(),
             timeout_retry_backoff: DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec(),
@@ -284,7 +285,8 @@ pub struct Config {
     hooks: Hooks,
     path_overrides: PathOverrides,
     limits: RunLimits,
-    chat_compaction_threshold_tokens: Option<u64>,
+    pipeline_compaction_setting: Option<NonZeroU64>,
+    chat_compaction_threshold_tokens: Option<NonZeroU64>,
     scratchpad: ScratchpadConfig,
 }
 
@@ -808,22 +810,26 @@ impl Config {
             })
             .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES);
 
-        let chat_compaction_threshold_tokens = cfg_file
-            .compaction
-            .as_ref()
-            .and_then(|section| section.chat_threshold_tokens);
+        let chat_compaction_threshold_tokens = NonZeroU64::new(
+            cfg_file
+                .compaction
+                .as_ref()
+                .and_then(|section| section.chat_threshold_tokens)
+                .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
+        );
 
+        let pipeline_compaction_setting = NonZeroU64::new(
+            cfg_file
+                .compaction
+                .as_ref()
+                .and_then(|section| section.threshold_tokens)
+                .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
+        );
         // Pipeline compaction is the exception: the environment overrides settings.yaml.
         let compaction_threshold_tokens = std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .or_else(|| {
-                cfg_file
-                    .compaction
-                    .as_ref()
-                    .and_then(|c| c.threshold_tokens)
-            })
-            .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS);
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(pipeline_compaction_setting, NonZeroU64::new);
 
         let max_prompt_bytes = cfg_file
             .max_prompt_bytes
@@ -858,6 +864,7 @@ impl Config {
 
         Ok(Config {
             scratchpad,
+            pipeline_compaction_setting,
             chat_compaction_threshold_tokens,
             default_model,
             tui_model,
@@ -873,7 +880,7 @@ impl Config {
             path_overrides,
             limits: RunLimits {
                 max_tool_output_bytes,
-                compaction_threshold_tokens: Some(compaction_threshold_tokens),
+                compaction_threshold_tokens,
                 max_prompt_bytes,
                 max_landscape_tool_tokens,
                 turn_retry_backoff: backoff.turn_retry,
@@ -945,7 +952,7 @@ impl Config {
         &self.path_overrides
     }
 
-    pub(crate) fn chat_compaction_threshold_tokens(&self) -> Option<u64> {
+    pub(crate) fn chat_compaction_threshold_tokens(&self) -> Option<NonZeroU64> {
         self.chat_compaction_threshold_tokens
     }
 
@@ -1533,7 +1540,7 @@ pub(crate) fn completion_nudge_budget() -> usize {
 /// Default cap for tool output: 300 000 bytes.
 pub(crate) const DEFAULT_MAX_TOOL_OUTPUT_BYTES: u64 = 300_000;
 
-/// Default headless (pipeline) compaction threshold: 150 000 tokens.
+/// Default pipeline and chat compaction threshold: 150 000 tokens.
 pub(crate) const DEFAULT_COMPACTION_THRESHOLD_TOKENS: u64 = 150_000;
 
 /// Default ceiling for a serialized prompt: 1.5 MiB.
@@ -1738,8 +1745,14 @@ hooks:
             1234
         );
         let inherited = Config::load_for_overlay(overlay.path()).unwrap();
-        assert_eq!(inherited.limits.compaction_threshold_tokens, Some(150000));
-        assert_eq!(inherited.chat_compaction_threshold_tokens(), Some(100000));
+        assert_eq!(
+            inherited.limits.compaction_threshold_tokens,
+            NonZeroU64::new(150000)
+        );
+        assert_eq!(
+            inherited.chat_compaction_threshold_tokens(),
+            NonZeroU64::new(100000)
+        );
         fs::write(
             overlay.path().join("settings.yaml"),
             r#"default-model: ""
@@ -1806,18 +1819,32 @@ hooks:
                 200000,
             ),
             ("compaction: {threshold-tokens: 90000}", 90000, 100000),
+            ("compaction: {threshold-tokens: 0}", 0, 100000),
             ("compaction: {chat-threshold-tokens: 0}", 150000, 0),
         ] {
             fs::write(overlay.path().join("settings.yaml"), project).unwrap();
             let merged = Config::load_for_overlay(overlay.path()).unwrap();
-            assert_eq!(merged.limits.compaction_threshold_tokens, Some(pipeline));
-            assert_eq!(merged.chat_compaction_threshold_tokens(), Some(chat));
+            assert_eq!(
+                merged.limits.compaction_threshold_tokens,
+                NonZeroU64::new(pipeline)
+            );
+            assert_eq!(
+                merged.chat_compaction_threshold_tokens(),
+                NonZeroU64::new(chat)
+            );
             let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
+            assert!(inspected.contains(&format!("  threshold-tokens: {pipeline}\n")));
             assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
             std::env::set_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "555");
             let overridden = Config::load_for_overlay(overlay.path()).unwrap();
-            assert_eq!(overridden.limits.compaction_threshold_tokens, Some(555));
-            assert_eq!(overridden.chat_compaction_threshold_tokens(), Some(chat));
+            assert_eq!(
+                overridden.limits.compaction_threshold_tokens,
+                NonZeroU64::new(555)
+            );
+            assert_eq!(
+                overridden.chat_compaction_threshold_tokens(),
+                NonZeroU64::new(chat)
+            );
             let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
             assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
             std::env::remove_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS");
@@ -2845,29 +2872,57 @@ model-profiles:
     // --- compaction thresholds -----------------------------------------------
 
     #[test]
-    fn test_compaction_threshold_tokens_env_overrides_settings() {
+    fn test_compaction_threshold_tokens_resolution() {
         let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("settings.yaml"),
-            r#"{"compaction": {"threshold-tokens": 77777}}"#,
-        )
-        .unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "999");
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.limits().compaction_threshold_tokens, Some(999));
-    }
-
-    #[test]
-    fn test_compaction_threshold_tokens_env_fallback_no_settings_file() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "4242");
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.limits().compaction_threshold_tokens, Some(4242));
+        for (settings, environment, pipeline, inspected_pipeline, chat) in [
+            (None, None, 150000, 150000, 150000),
+            (
+                Some("compaction: {threshold-tokens: 0, chat-threshold-tokens: 0}"),
+                None,
+                0,
+                0,
+                0,
+            ),
+            (
+                Some("compaction: {threshold-tokens: 77777}"),
+                Some("999"),
+                999,
+                77777,
+                150000,
+            ),
+            (
+                Some("compaction: {threshold-tokens: 77777}"),
+                Some("0"),
+                0,
+                77777,
+                150000,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let overlay = tempfile::tempdir().unwrap();
+            let config_dir = dir.path().join("config");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            if let Some(settings) = settings {
+                std::fs::write(config_dir.join("settings.yaml"), settings).unwrap();
+            }
+            env.set("GREMLINS_SANDBOX_ROOT", dir.path());
+            if let Some(value) = environment {
+                env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", value);
+            } else {
+                std::env::remove_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS");
+            }
+            let cfg = Config::load_for_overlay(overlay.path()).unwrap();
+            assert_eq!(
+                cfg.limits().compaction_threshold_tokens,
+                NonZeroU64::new(pipeline),
+            );
+            assert_eq!(
+                cfg.chat_compaction_threshold_tokens(),
+                NonZeroU64::new(chat),
+            );
+            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
+            assert!(inspected.contains(&format!("  threshold-tokens: {inspected_pipeline}\n")));
+            assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
+        }
     }
 }

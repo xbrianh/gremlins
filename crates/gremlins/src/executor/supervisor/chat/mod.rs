@@ -21,6 +21,7 @@ use crate::skills::SkillInvocation;
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
@@ -85,12 +86,12 @@ pub(crate) fn resolve_chat_env(
 
 fn resolve_chat_compaction_threshold(
     env: &HashMap<String, String>,
-    setting: Option<u64>,
-) -> Option<u64> {
+    setting: Option<NonZeroU64>,
+) -> Option<NonZeroU64> {
     env.get("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
         .and_then(|value| value.parse::<u64>().ok())
-        .or(setting)
-        .filter(|threshold| *threshold != 0)
+        .map(NonZeroU64::new)
+        .unwrap_or(setting)
 }
 
 fn decode_requested_skills(request: &Value) -> Result<Vec<SkillInvocation>, String> {
@@ -637,11 +638,14 @@ mod compaction_policy_tests {
     #[test]
     fn chat_compaction_policy_uses_submission_environment_then_file_setting() {
         for (setting, override_value, expected) in [
-            (Some(1000), Some("10"), Some(10)),
-            (Some(1000), Some("0"), None),
-            (Some(1000), Some("invalid"), Some(1000)),
-            (Some(1000), None, Some(1000)),
-            (Some(0), None, None),
+            (NonZeroU64::new(1000), Some("10"), NonZeroU64::new(10)),
+            (NonZeroU64::new(1000), Some("0"), None),
+            (
+                NonZeroU64::new(1000),
+                Some("invalid"),
+                NonZeroU64::new(1000),
+            ),
+            (NonZeroU64::new(1000), None, NonZeroU64::new(1000)),
             (None, None, None),
         ] {
             let request = serde_json::json!({"env": override_value.map(|value| {

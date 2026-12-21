@@ -152,8 +152,16 @@ impl Config {
             paths,
             max_tool_output_bytes: limits.max_tool_output_bytes,
             compaction: CompactionSection {
-                threshold_tokens: limits.compaction_threshold_tokens,
-                chat_threshold_tokens: Some(config.chat_compaction_threshold_tokens.unwrap_or(0)),
+                threshold_tokens: Some(
+                    config
+                        .pipeline_compaction_setting
+                        .map_or(0, |value| value.get()),
+                ),
+                chat_threshold_tokens: Some(
+                    config
+                        .chat_compaction_threshold_tokens
+                        .map_or(0, |value| value.get()),
+                ),
             },
             scratchpad: config.scratchpad,
             max_prompt_bytes: limits.max_prompt_bytes,

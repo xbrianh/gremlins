@@ -189,6 +189,7 @@ impl StandardConversation {
         let mut remaining = self
             .limits
             .compaction_threshold_tokens
+            .map(std::num::NonZeroU64::get)
             .unwrap_or(MAX_RETAINED_CONTENT_BYTES)
             .min(MAX_RETAINED_CONTENT_BYTES) as usize;
         let mut text = String::new();
@@ -485,7 +486,10 @@ impl Conversation for StandardConversation {
         let Some(threshold) = self.limits.compaction_threshold_tokens else {
             return;
         };
-        if self.history.is_empty() && tokens > threshold && !self.compaction_state.is_suppressed() {
+        if self.history.is_empty()
+            && tokens > threshold.get()
+            && !self.compaction_state.is_suppressed()
+        {
             self.compaction_state.suppress();
             log::info!(
                 "compaction: run={:?} automatic disabled: first prompt of {} tokens exceeds threshold of {}",
@@ -494,7 +498,7 @@ impl Conversation for StandardConversation {
                 threshold
             );
         }
-        if awaiting_compaction_tokens && tokens > threshold {
+        if awaiting_compaction_tokens && tokens > threshold.get() {
             self.compaction_state.suppress();
             log::warn!(
                 "compaction: run={:?} automatic disabled: compacted prompt still exceeds threshold",
@@ -549,7 +553,7 @@ impl Conversation for StandardConversation {
             .compaction_threshold_tokens
             .is_some_and(|threshold| {
                 self.compaction_state
-                    .consume_if(|tokens| tokens > threshold)
+                    .consume_if(|tokens| tokens > threshold.get())
             })
         {
             let corr_id = self.loop_corr_id().cloned();
@@ -816,7 +820,7 @@ mod tests {
             Some(vec![Message::user("old"), Message::assistant("answer")]),
             Some(backend.clone()),
             RunLimits {
-                compaction_threshold_tokens: Some(10),
+                compaction_threshold_tokens: std::num::NonZeroU64::new(10),
                 ..Default::default()
             },
         );
