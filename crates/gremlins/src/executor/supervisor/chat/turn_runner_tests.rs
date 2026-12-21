@@ -1060,6 +1060,7 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     struct DiscardFirstSubmission {
+        model: String,
         script: ScriptedModel,
         submissions: std::sync::atomic::AtomicUsize,
     }
@@ -1088,8 +1089,19 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
             }
         }
 
+        fn name(&self) -> &'static str {
+            "openai"
+        }
+
         fn model(&self) -> &str {
-            "discard-compaction-test"
+            &self.model
+        }
+
+        fn build_model(
+            &self,
+            _spec: &str,
+        ) -> Option<rig_core::driver::DynModel<rig_core::operation::Completion>> {
+            Some(self.script.clone().erase())
         }
         fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
             Some(Default::default())
@@ -1127,6 +1139,7 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
             .unwrap()
             .to_string(),
         Arc::new(DiscardFirstSubmission {
+            model: format!("discard-compaction-{suffix}"),
             script: script.clone(),
             submissions: std::sync::atomic::AtomicUsize::new(0),
         }),
