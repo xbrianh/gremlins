@@ -186,23 +186,12 @@ pub(in crate::executor) struct RunIdClaim {
 /// Inactive-run authority after membership was checked under exact-ID serialization.
 pub(in crate::executor) struct InactiveRunClaim {
     claim: RunIdClaim,
+    registry: Arc<RunRegistry>,
 }
 
 impl InactiveRunClaim {
     pub(in crate::executor) fn id(&self) -> &str {
         &self.claim.id
-    }
-}
-
-/// Authority to prepare and register one child in the issuing registry.
-pub(in crate::executor) struct ChildPreparationClaim {
-    inactive: InactiveRunClaim,
-    registry: Arc<RunRegistry>,
-}
-
-impl ChildPreparationClaim {
-    pub(in crate::executor) fn id(&self) -> &str {
-        self.inactive.id()
     }
 }
 
@@ -414,7 +403,7 @@ impl RunRegistry {
 
     /// Publish only after excluding registered runs under the exact ID claim.
     pub(crate) async fn put_artifact(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         artifact: &str,
         content: &str,
@@ -427,7 +416,7 @@ impl RunRegistry {
 
     /// Refresh only the inactive run identified by the registry-issued claim.
     pub(crate) async fn snapshot_run(
-        &self,
+        self: &Arc<Self>,
         id: &str,
     ) -> Result<(std::path::PathBuf, usize), String> {
         let claim = self
@@ -457,30 +446,22 @@ impl RunRegistry {
     }
 
     /// Check membership only while holding serialization for the claimed identity.
-    async fn claim_inactive_run(&self, id: &str) -> Result<InactiveRunClaim, ()> {
+    pub(in crate::executor) async fn claim_inactive_run(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<InactiveRunClaim, ()> {
         let claim = self.acquire_id_lock(id).await;
         if self.contains_run(&claim.id).await {
             return Err(());
         }
-        Ok(InactiveRunClaim { claim })
-    }
-
-    /// Exclude daemon mutations from child preparation through registration.
-    pub(in crate::executor) async fn claim_child_preparation(
-        self: &Arc<Self>,
-        id: &str,
-    ) -> Result<ChildPreparationClaim, crate::executor::RunError> {
-        let inactive = self.claim_inactive_run(id).await.map_err(|()| {
-            crate::executor::RunError::Message(format!("child {id} is already running"))
-        })?;
-        Ok(ChildPreparationClaim {
-            inactive,
+        Ok(InactiveRunClaim {
+            claim,
             registry: Arc::clone(self),
         })
     }
 
     /// Retain removal authority through teardown and its lifecycle notification.
-    pub(crate) async fn remove_run(&self, id: &str, purge: bool) -> Result<(), String> {
+    pub(crate) async fn remove_run(self: &Arc<Self>, id: &str, purge: bool) -> Result<(), String> {
         let claim = self
             .claim_inactive_run(id)
             .await
@@ -709,7 +690,7 @@ impl RunRegistry {
     /// Consume preparation authority, retaining exclusion through registration.
     pub(in crate::executor) async fn launch_claimed_child(
         self: &Arc<Self>,
-        claim: ChildPreparationClaim,
+        claim: InactiveRunClaim,
         mut gremlin: Gremlin,
     ) -> Result<LaunchResult, crate::executor::RunError> {
         if !Arc::ptr_eq(self, &claim.registry) || gremlin.id.as_str() != claim.id() {

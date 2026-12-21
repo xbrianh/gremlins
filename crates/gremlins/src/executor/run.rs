@@ -1994,9 +1994,16 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_stage_failed(gremlin.run(None).await, "feedback");
         let cursor = gremlin.state.read_field("cursor").unwrap();
         assert_eq!(cursor["iteration"], 3);
-        let mut resumed = Gremlin::from(gremlin.id.as_str()).unwrap();
-        resumed.definition_path = Some(gremlin.state.state_dir().join("definition.json"));
-        resumed.workdir = gremlin.workdir.take();
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        let id = gremlin.id.to_string();
+        let definition_path = gremlin.state.state_dir().join("definition.json");
+        let workdir = gremlin.workdir.take();
+        drop(gremlin);
+
+        let claim = registry.claim_inactive_run(&id).await.unwrap();
+        let mut resumed = Gremlin::open_claimed(&claim).unwrap();
+        resumed.definition_path = Some(definition_path);
+        resumed.workdir = workdir;
         assert_eq!(resumed.run(None).await.unwrap(), 0);
         assert_feedback_artifacts(&resumed).await;
         // Completed iterations must not run again on resume.

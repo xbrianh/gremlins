@@ -27,7 +27,7 @@ impl Gremlin {
     ) -> Result<(Gremlin, String, String), String> {
         let id = claim.id();
         config::init_global().map_err(|error| format!("failed to load config: {error}"))?;
-        let mut gremlin = Self::from(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        let mut gremlin = Self::open_claimed(claim).map_err(|e| format!("gremlin {id}: {e}"))?;
         if gremlin.state.read_str("kind") == "chat" {
             return Err(format!(
                 "gremlin {id} is a chat gremlin and cannot be resumed"
@@ -43,7 +43,8 @@ impl Gremlin {
         );
         match gremlin.state.store_ref().recover_resume() {
             Ok(true) => {
-                gremlin = Self::from(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+                drop(gremlin);
+                gremlin = Self::open_claimed(claim).map_err(|e| format!("gremlin {id}: {e}"))?;
             }
             Ok(false) => {}
             Err(e) => return Err(format!("gremlin {id}: failed to recover resume: {e}")),

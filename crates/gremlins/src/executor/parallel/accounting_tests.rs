@@ -309,9 +309,10 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     drop(gremlin);
 
     // Reconstruct the parent from disk, rather than reusing its collector or handle.
-    let mut resumed = Gremlin::from(&id).unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let mut resumed = Gremlin::open_claimed(&claim).unwrap();
     resumed.init_runtime(None).await.unwrap();
-    resumed.runtime_config.registry = Some(registry);
+    resumed.runtime_config.registry = Some(registry.clone());
     let stage = resumed.definition.next_stage().await.unwrap();
     let release = async {
         gate.reached.notified().await;

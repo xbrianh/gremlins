@@ -91,7 +91,9 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         .get("model_override")
         .is_none());
 
-    let mut original = Gremlin::from(ID).unwrap();
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let claim = registry.claim_inactive_run(ID).await.unwrap();
+    let mut original = Gremlin::open_claimed(&claim).unwrap();
     original.install_config(settings);
     assert!(original.model_override.is_none());
     original.init_runtime(None).await.unwrap();
@@ -105,6 +107,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     );
     assert_eq!(original.state.read_str("model"), CONFIGURED);
     drop(original);
+    drop(claim);
     let parent_state = fs::read(parent.join("state.json")).unwrap();
     let parent_definition = fs::read(parent.join("definition.json")).unwrap();
     assert!(read_json(parent.join("definition.json"))
@@ -114,7 +117,6 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         .get("model_override")
         .is_none());
 
-    let (registry, _shutdown) = spawn_test_actor().await;
     let mut request = json!({ "id": ID, "model": REPLACEMENT });
     if let Some(stage) = stage {
         request["stage"] = json!(stage);
@@ -123,7 +125,8 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry).await;
 
-    let mut worker = Gremlin::from(ID).unwrap();
+    let claim = registry.claim_inactive_run(ID).await.unwrap();
+    let mut worker = Gremlin::open_claimed(&claim).unwrap();
     let resumed = worker.state.state_dir();
     let persisted = read_json(resumed.join("state.json"));
     assert_eq!(persisted["model"], REPLACEMENT);
@@ -181,6 +184,8 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         assert_eq!(resumed, parent);
         assert_eq!(attempts, 1, "ordinary resume must not fork");
     }
+    drop(worker);
+    drop(claim);
 }
 
 #[tokio::test]

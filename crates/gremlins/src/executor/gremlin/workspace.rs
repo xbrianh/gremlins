@@ -13,7 +13,7 @@ impl Gremlin {
         purge: bool,
     ) -> Result<(), String> {
         let id = claim.id();
-        let mut gremlin = Self::from(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        let mut gremlin = Self::open_claimed(claim).map_err(|e| format!("gremlin {id}: {e}"))?;
         if let Err(e) = gremlin.attach_clean_cmds() {
             log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
         }

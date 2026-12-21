@@ -6,11 +6,12 @@
 //! place where a gremlin's environment is assembled.
 //!
 //! External callers launch fresh runs through [`Gremlin::init`], inspect
-//! persisted runs through [`GremlinView::from`], and prepare isolated land
-//! checkouts through [`LandPreparation::open`]. Writable reopening by ID is
-//! confined to the executor through `Gremlin::from`; it does not set up the
-//! runtime or change recovery semantics. Internal child creation uses
-//! [`Gremlin::fork`].
+//! persisted runs through `GremlinView::from(id)` without a claim, and prepare
+//! isolated land checkouts through [`LandPreparation::open`]. Executor callers
+//! reopen a writable worker through `Gremlin::open_claimed(&claim)`, holding a
+//! registry-issued `InactiveRunClaim` for that exact inactive run; the claim
+//! supplies the ID. Reopening does not set up the runtime or change recovery
+//! semantics. Internal child creation uses [`Gremlin::fork`].
 //!
 //! Definition loading, registry construction, and environment resolution are
 //! deferred to [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before
@@ -400,7 +401,7 @@ impl Gremlin {
         claim: InactiveRunClaim,
     ) -> Result<(PathBuf, usize), String> {
         let id = claim.id();
-        let gremlin = Self::from(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        let gremlin = Self::open_claimed(&claim).map_err(|e| format!("gremlin {id}: {e}"))?;
         let expected = gremlin.state.state_tree();
         let status = expected.get("status").and_then(Value::as_str).unwrap_or("");
         if status != "done" && status != "stopped" {
@@ -433,6 +434,7 @@ impl Gremlin {
             .publish_snapshot_conditional(&expected, &bytes)
             .map_err(|e| format!("gremlin {id}: failed to publish snapshot: {e}"))?;
         let result = (definition_path.clone(), bytes.len());
+        drop(gremlin);
         drop(claim);
         Ok(result)
     }
@@ -619,7 +621,9 @@ impl Gremlin {
             })
     }
 
-    /// Reopen a writable handle from persisted state for executor operations
+    /// Reopen the exact inactive run authorized by a borrowed registry claim.
+    /// The caller retains the claim through preparation and publication or registration.
+    /// Reconstruct a writable handle for executor operations
     /// such as cleanup and recovery, without loading the definition, building
     /// the client, or resolving the environment.
     ///
@@ -629,8 +633,8 @@ impl Gremlin {
     /// definition snapshot. The definition is loaded later, by
     /// [`Gremlin::init_runtime`], where a missing or unloadable snapshot becomes
     /// a hard error.
-    pub(in crate::executor) fn from(id: &str) -> Result<Gremlin, RunError> {
-        let (gremlin_id, state_data, raw) = view::open_run_state(id)?;
+    pub(in crate::executor) fn open_claimed(claim: &InactiveRunClaim) -> Result<Gremlin, RunError> {
+        let (gremlin_id, state_data, raw) = view::open_run_state(claim.id())?;
         let project_root = view::project_root_from_tree(&raw);
         let recorded_path = str_field(&raw, "definition_path");
         let workdir = str_field(&raw, "workdir");
@@ -1448,7 +1452,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_then_from_roundtrips() {
+    async fn create_then_claimed_open_roundtrips() {
         let (_fx, mut launched) = git_fixture!(false);
         let id = launched.id.to_string();
         let scratchpad = launched.scratchpad.path().to_path_buf();
@@ -1460,7 +1464,10 @@ mod tests {
         let definition_name = launched.definition.name().to_string();
         drop(launched);
 
-        let mut opened = Gremlin::from(&id).unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim = registry.claim_inactive_run(&id).await.unwrap();
+        let mut opened = Gremlin::open_claimed(&claim).unwrap();
         assert_eq!(opened.id.as_str(), id);
         assert_eq!(opened.scratchpad.path(), scratchpad);
         assert_eq!(opened.state.state_uri_display(), state_display);
@@ -1485,7 +1492,7 @@ mod tests {
 
         // Claim the inactive run and purge it without initializing a worker.
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let registry = RunRegistry::new(shutdown_tx);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
         registry.remove_run(&id, true).await.unwrap();
 
         assert!(!state_dir.exists(), "state directory should be gone");
@@ -1495,7 +1502,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn from_then_run_triggers_lazy_init() {
+    async fn claimed_open_then_run_triggers_lazy_init() {
         let (fx, launched) = git_fixture!(false);
         let id = launched.id.to_string();
         let revision = launched.state.read_field("definition_revision").unwrap();
@@ -1504,7 +1511,10 @@ mod tests {
         std::fs::write(fx.definition_path(), "invalid source").unwrap();
         drop(launched);
 
-        let mut handle = Gremlin::from(&id).unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim = registry.claim_inactive_run(&id).await.unwrap();
+        let mut handle = Gremlin::open_claimed(&claim).unwrap();
         assert!(handle.definition.is_stub());
 
         // The resume path: reconstruct cheaply, then drive the run. The
@@ -1554,7 +1564,7 @@ mod tests {
         drop(child);
 
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let registry = RunRegistry::new(shutdown_tx);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
         registry.remove_run(&id, true).await.unwrap();
         assert!(fx.repo_path().join("child-clean-ran").exists());
         assert!(!fx.repo_path().join("parent-land-ran").exists());
@@ -1808,11 +1818,14 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn from_with_hermetic_snapshot_loads_saved_definition() {
+    async fn claimed_open_with_hermetic_snapshot_loads_saved_definition() {
         let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
         assert!(fx.state_dir.join("definition.json").is_file());
 
-        let mut gremlin = Gremlin::from(&fx.id).unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim = registry.claim_inactive_run(&fx.id).await.unwrap();
+        let mut gremlin = Gremlin::open_claimed(&claim).unwrap();
         assert_eq!(gremlin.project_root, fx.project_root);
         init_stub(&mut gremlin).await;
 
@@ -1825,7 +1838,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn clean_runs_clean_cmds_before_teardown() {
+    async fn claimed_open_runs_clean_cmds_before_teardown() {
         let fx = ResumeFixture::new("gr-clean-cmds");
         let state_dir = &fx.state_dir;
 
@@ -1842,7 +1855,10 @@ mod tests {
 
         fx.write_state(&definition_path, true);
 
-        let mut gremlin = Gremlin::from(&fx.id).unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim = registry.claim_inactive_run(&fx.id).await.unwrap();
+        let mut gremlin = Gremlin::open_claimed(&claim).unwrap();
         init_stub(&mut gremlin).await;
         assert!(!gremlin.definition.is_stub());
         assert_eq!(gremlin.definition.clean_cmds().len(), 1);
@@ -1862,7 +1878,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn attach_clean_cmds_snapshot_cases() {
+    async fn claimed_open_attach_clean_cmds_snapshot_cases() {
         let cases = [
             (
                 "loads_snapshot_without_source_definition",
@@ -1916,7 +1932,10 @@ mod tests {
             };
             fx.write_state(recorded_source, true);
 
-            let mut gremlin = Gremlin::from(&fx.id).unwrap();
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+            let registry = Arc::new(RunRegistry::new(shutdown_tx));
+            let claim = registry.claim_inactive_run(&fx.id).await.unwrap();
+            let mut gremlin = Gremlin::open_claimed(&claim).unwrap();
             assert!(
                 gremlin.definition.is_stub(),
                 "{name}: initial definition should be a stub"

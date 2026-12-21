@@ -200,7 +200,8 @@ async fn child_context(explicit: bool) {
         branch_pin.enclosing_values("openai/enclosing-scout", "openai/parallel-implement"),
         context
     );
-    let mut worker = Gremlin::from(&child_id).unwrap();
+    let claim = registry.claim_inactive_run(&child_id).await.unwrap();
+    let mut worker = Gremlin::open_claimed(&claim).unwrap();
     assert_eq!(worker.model_override.as_deref(), Some("openai/replacement"));
     assert_eq!(
         worker.enclosing_model.as_ref().map(ToString::to_string),
@@ -233,6 +234,8 @@ async fn child_context(explicit: bool) {
         (sibling.record_snapshot(), sibling.definition_mirror()),
         sibling_before
     );
+    drop(worker);
+    drop(claim);
 }
 
 #[tokio::test]
@@ -275,27 +278,32 @@ model-profiles:
     let pin = AttemptPin::select(&id);
     // Missing selection derives from the override; empty selection does not.
     pin.seed_selection_profile(None);
-    let mut legacy_worker = Gremlin::from(&id).unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let mut legacy_worker = Gremlin::open_claimed(&claim).unwrap();
     legacy_worker.install_config(crate::config::init_global().unwrap());
     assert_eq!(
         legacy_worker.runtime_config.profile_stage_models_exact["mapped"],
         "openai/launch-mapped"
     );
     drop(legacy_worker);
+    drop(claim);
     pin.seed_selection_profile(Some(""));
-    let mut empty_worker = Gremlin::from(&id).unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let mut empty_worker = Gremlin::open_claimed(&claim).unwrap();
     empty_worker.install_config(crate::config::init_global().unwrap());
     assert!(!empty_worker
         .runtime_config
         .profile_stage_models_exact
         .contains_key("mapped"));
     drop(empty_worker);
+    drop(claim);
     pin.seed_selection_profile(Some("profile/launch"));
     pin.set_stopped();
     resume(&registry, &id, Some("profile/replacement")).await;
     assert_eq!(AttemptPin::select(&id), pin);
     pin.assert_null_selection_profile();
-    let mut flagged = Gremlin::from(&id).unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let mut flagged = Gremlin::open_claimed(&claim).unwrap();
     flagged.install_config(crate::config::init_global().unwrap());
     flagged.init_runtime(None).await.unwrap();
     for expected in [
@@ -318,12 +326,14 @@ model-profiles:
         );
     }
     drop(flagged);
+    drop(claim);
     let snapshot = pin.definition_mirror();
     pin.set_stopped();
     resume(&registry, &id, None).await;
     assert_eq!(AttemptPin::select(&id), pin);
     assert_eq!(pin.definition_mirror(), snapshot);
-    let mut worker = Gremlin::from(&id).unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let mut worker = Gremlin::open_claimed(&claim).unwrap();
     worker.install_config(crate::config::init_global().unwrap());
     assert_eq!(worker.model_override.as_deref(), Some("openai/replacement"));
     worker.init_runtime(None).await.unwrap();
@@ -346,4 +356,6 @@ model-profiles:
                 .to_string()
         );
     }
+    drop(worker);
+    drop(claim);
 }

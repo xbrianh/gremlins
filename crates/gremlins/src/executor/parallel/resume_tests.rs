@@ -122,7 +122,7 @@ async fn regression(nested: bool) {
     parent.cancel_token = Some(crate::clients::CancelToken::new());
     let registry = seed.runtime_config.registry.clone().unwrap();
     let claim = registry
-        .claim_child_preparation(parent.id.as_str())
+        .claim_inactive_run(parent.id.as_str())
         .await
         .unwrap();
     let launched = registry.launch_claimed_child(claim, parent).await.unwrap();
@@ -149,9 +149,12 @@ async fn regression(nested: bool) {
         &format!("{id}.fanout.2.done"),
     );
     assert_saved_child_index(&slow_id, 1);
-    let mut reopened = Gremlin::from(&slow_id).unwrap();
+    let slow_claim = registry.claim_inactive_run(&slow_id).await.unwrap();
+    let mut reopened = Gremlin::open_claimed(&slow_claim).unwrap();
     reopened.init_runtime(None).await.unwrap();
     assert_eq!(reopened.loop_iter, "1~rounds~2");
+    drop(reopened);
+    drop(slow_claim);
     if !nested {
         before.assert_queued_unadmitted();
         assert!(GremlinView::from(&format!("{id}.fanout.2.queued")).is_err());
@@ -171,7 +174,8 @@ async fn regression(nested: bool) {
     ] {
         assert_eq!(count(root, name), expected, "before resume: {name}");
     }
-    let mut resumed = Gremlin::from(&id).unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let mut resumed = Gremlin::open_claimed(&claim).unwrap();
     before.assert_worker_cursor(&resumed.state);
     let artifact_key = |ordinal: usize, name: &str| {
         let branch = if name == "done" { "done" } else { "slow" };
@@ -215,10 +219,6 @@ async fn regression(nested: bool) {
     resumed.state.clear_finished().unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
     resumed.runtime_config.registry = Some(registry.clone());
-    let claim = registry
-        .claim_child_preparation(resumed.id.as_str())
-        .await
-        .unwrap();
     let finished = tokio::time::timeout(
         Duration::from_secs(20),
         registry
@@ -431,7 +431,10 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     )
     .unwrap();
     let resume_settings = config::init_global().unwrap();
-    let mut resumed = Gremlin::from(&id).unwrap();
+    drop(parent);
+    let registry = seed.runtime_config.registry.clone().unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let mut resumed = Gremlin::open_claimed(&claim).unwrap();
     resumed.install_config(resume_settings);
     resumed.definition_path = Some(resumed.state.state_dir().join("definition.json"));
     resumed.init_runtime(None).await.unwrap();

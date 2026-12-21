@@ -168,6 +168,19 @@ impl AttemptPin {
         assert_eq!(record.get("definition_revision"), Some(&predecessor));
     }
 
+    pub(in crate::executor) fn assert_nonempty_materialized_history(&self) {
+        let store = FileSystemStateStore::from_path(self.directory.clone());
+        let tree = store.state_tree();
+        let history = tree
+            .get("progress_history")
+            .and_then(Value::as_array)
+            .expect("materialized progress history is an array");
+        assert!(
+            !history.is_empty(),
+            "materialized progress history is nonempty"
+        );
+    }
+
     pub(in crate::executor) fn seed_acceptance_history(&self) {
         fs::write(
             self.directory.join("artifacts/acceptance-history"),

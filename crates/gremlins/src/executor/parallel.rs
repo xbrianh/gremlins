@@ -27,7 +27,7 @@ use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::stage_key;
 use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
-use crate::executor::supervisor::run_registry::ChildPreparationClaim;
+use crate::executor::supervisor::run_registry::InactiveRunClaim;
 use crate::executor::supervisor::{self, LaunchResult, RunState};
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
@@ -487,7 +487,9 @@ impl<'a> ParallelGroup<'a> {
                                 None => std::future::pending::<()>().await,
                             }
                         } => return Err(RunError::Message("parallel group cancelled".into())),
-                        claim = registry.claim_child_preparation(&child_id) => claim?,
+                        claim = registry.claim_inactive_run(&child_id) => claim.map_err(|()| {
+                            RunError::Message(format!("child {child_id} is already running"))
+                        })?,
                     };
                     let completed = entry.completed;
                     let child = self
@@ -572,7 +574,7 @@ impl<'a> ParallelGroup<'a> {
         &self,
         gremlin: &Gremlin,
         entry: PendingChild<'_>,
-        claim: &ChildPreparationClaim,
+        claim: &InactiveRunClaim,
         child_name: &str,
     ) -> Result<Gremlin, RunError> {
         if entry.recorded.is_some() {
@@ -585,12 +587,12 @@ impl<'a> ParallelGroup<'a> {
     async fn restore_child(
         &self,
         gremlin: &Gremlin,
-        claim: &ChildPreparationClaim,
+        claim: &InactiveRunClaim,
         completed: bool,
     ) -> Result<Gremlin, RunError> {
         let child_id = claim.id();
         let registry = &self.registry;
-        let mut child = Gremlin::from(child_id)?;
+        let mut child = Gremlin::open_claimed(claim)?;
         child.scripts = gremlin.scripts.clone();
         // Successful terminal runs normally have no cursor. Do not
         // initialize runtime or relaunch during publication recovery.
@@ -603,7 +605,8 @@ impl<'a> ParallelGroup<'a> {
             .recover_resume()
             .map_err(RunError::Message)?
         {
-            child = Gremlin::from(child_id)?;
+            drop(child);
+            child = Gremlin::open_claimed(claim)?;
         }
         let cursor = child.state.read_field("cursor");
         if cursor.is_none() && !awaiting_first_stage(&child) {
@@ -643,7 +646,7 @@ impl<'a> ParallelGroup<'a> {
         gremlin: &Gremlin,
         definition: &dyn GremlinDefinition,
         seed: Option<RewindSeed>,
-        claim: &ChildPreparationClaim,
+        claim: &InactiveRunClaim,
         child_name: &str,
     ) -> Result<Gremlin, RunError> {
         let child_id = claim.id();
@@ -1057,7 +1060,12 @@ mod tests {
             Err(RunError::StageFailed { .. })
         ));
         let branch = gremlin.state.read_field("cursor").unwrap()["branches"]["bad"].clone();
-        let child = Gremlin::from(branch["cursor_run_id"].as_str().unwrap()).unwrap();
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        let claim = registry
+            .claim_inactive_run(branch["cursor_run_id"].as_str().unwrap())
+            .await
+            .unwrap();
+        let child = Gremlin::open_claimed(&claim).unwrap();
         let sentinel = child
             .workdir
             .as_ref()
@@ -1066,6 +1074,8 @@ mod tests {
             .join("resume-sentinel");
         std::fs::write(&sentinel, "preserved").unwrap();
         damage(&child);
+        drop(child);
+        drop(claim);
 
         let error = run_group(&stage, &mut gremlin).await.unwrap_err();
         assert!(
@@ -1571,7 +1581,7 @@ mod tests {
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         let id = child_id(gremlin.id.as_str(), "group", 1, "writer");
-        let claim = registry.claim_child_preparation(&id).await.unwrap();
+        let claim = registry.claim_inactive_run(&id).await.unwrap();
         {
             let dispatch = run_group(&stage, &mut gremlin);
             tokio::pin!(dispatch);
@@ -1680,7 +1690,7 @@ mod tests {
             ))
             .unwrap();
         let claim = registry
-            .claim_child_preparation(gremlin.id.as_str())
+            .claim_inactive_run(gremlin.id.as_str())
             .await
             .unwrap();
         let mut launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();

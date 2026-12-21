@@ -17,7 +17,7 @@ semantics. Keep those seams intact.
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | `Gremlin` handle. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`from`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin.rs` | `Gremlin` handle. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
 | `gremlin/resume.rs` | `ResumeModelInput` and `Gremlin::prepare_resume_claimed`: config, recovery, snapshot-based resume/model/cursor planning, and conditional publication or rewind fork. |
@@ -48,14 +48,16 @@ semantics. Keep those seams intact.
 - `Gremlin::init` starts a fresh run (generates id, reserves state dir,
   creates workdir, writes `state.json` and the hermetic
   `definition.json`).
-- `Gremlin::from` is executor-only writable reopening for internal
-  cleanup/recovery and claimed operations. External readers use
-  `GremlinView::from`; external land checkouts use `LandPreparation::open`.
-  External writable construction starts a fresh run with `Gremlin::init`.
+- Executor callers reopen a writable worker with `Gremlin::open_claimed(&claim)`
+  for internal cleanup/recovery and claimed operations. The caller holds a
+  registry-issued `InactiveRunClaim` for that exact inactive run; the claim
+  supplies the ID. Read-only `GremlinView::from(id)` needs no claim; external
+  land checkouts use `LandPreparation::open`. External writable construction
+  starts a fresh run with `Gremlin::init`.
 - `Gremlin::fork` spins off a parallel child that inherits the parent's
   artifacts, environment, and optionally a fresh workspace.
 
-Construction is cheap on purpose: `init`/`from` only populate identity
+Construction is cheap on purpose: `init`/`open_claimed` only populate identity
 and paths. Definition loading, registry construction, client creation,
 and environment resolution are deferred to `Gremlin::init_runtime`,
 which `Gremlin::run` calls first. A caller that only wants to read
@@ -167,14 +169,22 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
 interactive handle, state store, and shared `RunLog` handle).
-`RunRegistry::claim_child_preparation(id)` grants an exact-ID
-`ChildPreparationClaim` before child preparation. Hold it through preparation
+`RunRegistry::claim_inactive_run(id)` on the owning `Arc` grants an exact-ID
+`InactiveRunClaim` after excluding live membership under the ID mutex. The registry
+alone constructs this non-cloneable token, retaining its issuing registry privately.
+Raw ID locks serialize stop but cannot authorize reconstruction.
+`Gremlin::open_claimed(&claim)` owns lazy writable reconstruction; read-only views
+and fresh creation remain separate. Callers keep the worker inside the claim's
+operation, including recovery reloads under the same claim. Snapshot, removal,
+artifact publication and resume retain authority through publication, teardown
+notification or awaited registration. Parallel callers hold it through preparation
 and `launch_claimed_child(claim, gremlin)` registration, or through completed-child
 publication when no launch is needed. Launch consumes the claim and checks both
 the Gremlin identity and issuing registry. Claim acquisition is a cancellable
 wait; parallel callers must keep it responsive to parent cancellation. Standalone
 parallel groups use the same registry for claiming and launching, including nested
-children.
+children. Registration transfers exclusion to live membership; release the claim
+before waiting for child completion.
 `RunRegistry::launch_claimed_child` registers a run and spawns its task;
 `handle_run_finished` removes it, publishes the terminal `RunState`, emits
 the terminal bus event, and closes the run log. Stop paths
