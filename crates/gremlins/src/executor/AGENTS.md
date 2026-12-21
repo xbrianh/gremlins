@@ -141,6 +141,16 @@ registry path rewriting and atomic attempt promotion. Any staging failure remove
 the hidden attempt and prevents dispatch. Inherited rewinds carry committed archive
 bytes, not the editable alias. Visible initialization and resume retain journaled
 publication, including deferred alias repair after a committed live publication.
+Conditional publication has a mandatory dispatch barrier under the existing writer
+lock: after checkpoint durability, remove the finished marker and sync its directory
+(even if already absent), then durably replace the committed journal with its marker
+obligation retired. Failure at either barrier is committed, recovery-required and
+prevents dispatch; it never rolls back or retries. Only alias repair and journal
+removal are deferred after retirement. Initialization and snapshot publication have
+no marker obligation and retain deferred journal-commit cleanup semantics.
+Recovery uses the journal's outstanding obligation, not commit status or marker
+presence, before alias repair. A retired journal leaves later completion markers
+intact. Recovery must remove the journal and sync its directory before succeeding.
 
 Ordinary resume and recorded parallel child restoration request a usable worker
 through `Gremlin::recover_resume_claimed`, consuming an unstarted persisted worker

@@ -199,7 +199,12 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
             .build()
             .unwrap()
             .block_on(async {
-                for fault in ["commit-sync", "terminal-marker", "terminal-marker-sync"] {
+                for fault in [
+                    "commit-sync",
+                    "terminal-marker",
+                    "terminal-marker-sync",
+                    "journal-commit",
+                ] {
                     let id = format!("gr-commit-sync-{}", secure_token_hex(8).unwrap());
                     let initial = json!({
                         "id": id, "kind": "boundary", "status": "stopped",

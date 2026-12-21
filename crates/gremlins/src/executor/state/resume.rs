@@ -15,6 +15,7 @@ const JOURNAL: &str = ".resume-model-recovery.json";
 struct Journal {
     committed_state: String,
     committed: bool,
+    // Outstanding durable marker-deletion obligation, independent of commit evidence.
     invalidate_finished: bool,
 }
 
@@ -171,13 +172,14 @@ fn publish_definition_unlocked(
         .map_err(|e| e.to_string())
         .and_then(|()| sync_dir(dir))
         .map_err(|error| format!("resume publication indeterminate after state rename: {error}; recover before retrying"))?;
-    journal.committed = true;
     if journal.invalidate_finished {
         invalidate_finished(dir).map_err(|error| {
             format!("resume publication committed; terminal marker invalidation failed: {error}; recover before retrying")
         })?;
+        journal.invalidate_finished = false;
     }
-    let cleanup = (|| {
+    journal.committed = true;
+    let retirement = (|| {
         #[cfg(test)]
         publication_boundary(dir, "after-commit");
         resume_write_failure("journal-commit").map_err(|e| e.to_string())?;
@@ -186,7 +188,16 @@ fn publish_definition_unlocked(
             JOURNAL,
             &serde_json::to_vec(&journal).map_err(|e| e.to_string())?,
         )?;
-        sync_dir(dir)?;
+        sync_dir(dir)
+    })();
+    if let Err(error) = retirement {
+        if invalidate_terminal {
+            return Err(format!("resume publication committed; journal retirement failed: {error}; recover before retrying"));
+        }
+        log::warn!("resume committed; recovery journal cleanup deferred: {error}");
+        return Ok(());
+    }
+    let cleanup = (|| {
         // Update the definition alias only after commit; revision-backed
         // readers use the durable archive while the alias is still unchanged.
         if let Some(snapshot) = snapshot {
@@ -697,13 +708,10 @@ mod tests {
     }
 
     #[test]
-    fn alias_failure_preserves_committed_history_and_later_update_on_restart() {
-        committed_history_and_later_update_survive_restart("alias");
-    }
-
-    #[test]
-    fn journal_commit_failure_preserves_committed_history_and_later_update_on_restart() {
-        committed_history_and_later_update_survive_restart("journal-commit");
+    fn committed_history_and_later_update_survive_cleanup_failures_on_restart() {
+        for fault in ["journal-commit", "alias", "journal-removal"] {
+            committed_history_and_later_update_survive_restart(fault);
+        }
     }
 
     fn committed_history_and_later_update_survive_restart(fault: &'static str) {
@@ -711,6 +719,7 @@ mod tests {
         let store = seed(dir.path());
         store.initialize_definition(b"revision A").unwrap();
         let predecessor = store.state_tree()["definition_revision"].clone();
+        fs::write(dir.path().join("finished"), b"predecessor completion").unwrap();
 
         set_resume_write_failure(Some(fault));
         let result = store.publish_resume_conditional(
@@ -720,7 +729,15 @@ mod tests {
             &Map::new(),
         );
         set_resume_write_failure(None);
-        result.unwrap();
+        if fault == "journal-commit" {
+            let error = result.unwrap_err();
+            assert!(error.contains("committed"), "{error}");
+            assert!(error.contains("recover before retrying"), "{error}");
+        } else {
+            result.unwrap();
+            assert!(!store.exists("finished"));
+            fs::write(dir.path().join("finished"), b"fresh worker completion\n").unwrap();
+        }
         let committed = store.state_tree();
         assert_ne!(committed["definition_revision"], predecessor);
         let journal: Value =
@@ -728,7 +745,11 @@ mod tests {
         assert_eq!(journal["committed"], fault != "journal-commit");
         assert_eq!(
             fs::read(dir.path().join("definition.json")).unwrap(),
-            b"revision A"
+            if fault == "journal-removal" {
+                b"revision B"
+            } else {
+                b"revision A"
+            }
         );
 
         super::super::locked_update(&dir.path().join("state.json"), |state| {
@@ -742,6 +763,12 @@ mod tests {
         let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
         assert!(reopened.recover_resume().unwrap());
         assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), updated);
+        if fault != "journal-commit" {
+            assert_eq!(
+                fs::read(dir.path().join("finished")).unwrap(),
+                b"fresh worker completion\n"
+            );
+        }
         let recovered = reopened.state_tree();
         assert_eq!(
             recovered["definition_revision"],
