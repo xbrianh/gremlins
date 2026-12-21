@@ -427,22 +427,11 @@ fn snapshot_has_bail(
         .map(|error| error.is_some())
 }
 
-fn resume_definition_bytes(
-    gremlin: &Gremlin,
-    snapshot: &serde_json::Map<String, Value>,
-) -> Result<Vec<u8>, String> {
-    let revision = snapshot
-        .get("definition_revision")
-        .and_then(Value::as_str)
-        .ok_or("saved definition has no valid committed revision")?;
-    gremlin.state.store_ref().read_definition_revision(revision)
-}
-
 fn load_definition_snapshot(
     gremlin: &Gremlin,
     snapshot: &serde_json::Map<String, Value>,
 ) -> Result<StaticDefinition, String> {
-    let bytes = resume_definition_bytes(gremlin, snapshot).map_err(|e| {
+    let bytes = gremlin.selected_definition_bytes(snapshot).map_err(|e| {
         format!(
             "gremlin {}: failed to read definition snapshot: {e}",
             gremlin.id.as_str()
@@ -466,7 +455,8 @@ fn prepare_resume_model(
         .trim()
         .to_owned();
     crate::clients::client::Client::parse(&concrete)?;
-    let bytes = resume_definition_bytes(gremlin, snapshot)
+    let bytes = gremlin
+        .selected_definition_bytes(snapshot)
         .map_err(|e| format!("failed to read definition snapshot: {e}"))?;
     let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
         .map_err(|e| e.to_string())?;

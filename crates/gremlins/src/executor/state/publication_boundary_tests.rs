@@ -118,7 +118,11 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                     assert_eq!(reopened.state_tree(), original);
                     assert_eq!(read_definition(&reopened), definition);
                     assert_eq!(
-                        reopened.read_definition_revision(revision).unwrap(),
+                        crate::executor::state::read_definition_archive(
+                            reopened.store_ref(),
+                            revision
+                        )
+                        .unwrap(),
                         definition
                     );
                     assert_eq!(memory.read_blob("finished").unwrap(), b"original");
@@ -174,7 +178,11 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     assert_eq!(reopened.state_tree(), original);
                     assert_eq!(read_definition(&reopened), definition);
                     assert_eq!(
-                        reopened.read_definition_revision(revision).unwrap(),
+                        crate::executor::state::read_definition_archive(
+                            reopened.store_ref(),
+                            revision
+                        )
+                        .unwrap(),
                         definition
                     );
                     assert_eq!(memory.read_blob("finished").unwrap(), b"original");
@@ -244,7 +252,11 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     let revision = committed["definition_revision"].as_str().unwrap();
                     assert_eq!(
                         read_definition(&reopened),
-                        reopened.read_definition_revision(revision).unwrap()
+                        crate::executor::state::read_definition_archive(
+                            reopened.store_ref(),
+                            revision
+                        )
+                        .unwrap()
                     );
                     assert!(!reopened.exists("finished"));
                     assert!(!registry.contains_run(&id).await);
@@ -286,7 +298,8 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     for _ in 0..200 {
         let snapshot = state.state_tree();
         let revision = snapshot["definition_revision"].as_str().unwrap();
-        let bytes = state.read_definition_revision(revision).unwrap();
+        let bytes =
+            crate::executor::state::read_definition_archive(state.store_ref(), revision).unwrap();
         match snapshot.get("snapshot_number") {
             Some(index) => assert_eq!(
                 bytes,
@@ -298,7 +311,7 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     }
     thread.join().unwrap();
     assert_eq!(
-        state.read_definition_revision(&predecessor).unwrap(),
+        crate::executor::state::read_definition_archive(state.store_ref(), &predecessor).unwrap(),
         original_bytes
     );
     assert_eq!(
@@ -365,15 +378,16 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     assert_eq!(reopened.state_tree(), committed);
     assert_eq!(read_definition(&reopened), winner);
     assert_eq!(
-        reopened
-            .read_definition_revision(&initial_revision)
+        crate::executor::state::read_definition_archive(reopened.store_ref(), &initial_revision)
             .unwrap(),
         initial_bytes
     );
     assert_eq!(
-        reopened
-            .read_definition_revision(committed["definition_revision"].as_str().unwrap())
-            .unwrap(),
+        crate::executor::state::read_definition_archive(
+            reopened.store_ref(),
+            committed["definition_revision"].as_str().unwrap(),
+        )
+        .unwrap(),
         winner
     );
 }

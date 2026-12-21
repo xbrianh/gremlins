@@ -62,7 +62,7 @@ fn propagate_selection(
     selection: &crate::definition::ResolvedModelSelection,
 ) -> Result<(), RunError> {
     let expected = child.state.state_tree();
-    let bytes = child.state.read_definition()?;
+    let bytes = child.pinned_definition_bytes(&expected)?;
     let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
         .map_err(|e| RunError::Message(e.to_string()))?;
     let root = snapshot

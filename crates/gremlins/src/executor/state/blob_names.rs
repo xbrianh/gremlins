@@ -1,5 +1,22 @@
-use super::contracts::{ReservedBlob, StateError, TOKEN_USAGE_JSONL};
+use super::contracts::{ReservedBlob, StateError, StateStore, TOKEN_USAGE_JSONL};
 use std::path::Path;
+
+pub(super) fn definition_archive_name(id: &str) -> Result<String, String> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("invalid definition revision ID".into());
+    }
+    Ok(format!("definition-revisions/{id}.json"))
+}
+
+/// Read one immutable archive without selecting an active revision or mutating storage.
+pub(in crate::executor) fn read_definition_archive(
+    store: &dyn StateStore,
+    id: &str,
+) -> Result<Vec<u8>, String> {
+    store
+        .read_blob(&definition_archive_name(id)?)
+        .map_err(|error| error.to_string())
+}
 
 pub(super) fn replacement_blob_name(blob: ReservedBlob) -> Result<&'static str, StateError> {
     if blob == ReservedBlob::SLOT_0 {

@@ -882,7 +882,7 @@ impl StateStore for FileSystemStateStore {
             resume_write_failure("fork-definition")?;
         }
         let selected = match expected.get("definition_revision") {
-            Some(Value::String(revision)) => Some(self.read_definition_revision(revision)?),
+            Some(Value::String(revision)) => Some(super::read_definition_archive(self, revision)?),
             Some(_) => return Err("invalid definition_revision: expected a string".into()),
             None if self.exists("definition.json") => {
                 return Err("saved definition has no committed revision".into());

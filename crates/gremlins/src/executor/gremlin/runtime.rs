@@ -94,23 +94,15 @@ impl Gremlin {
                 self.runtime_config.default_model.as_deref(),
             )
             .map_err(|error| RunError::Message(error.to_string()))?
-        } else if self.state.read_field("definition_revision").is_some() {
+        } else {
             // Parse the committed hermetic snapshot's already-expanded bytes.
-            let bytes = self
-                .state
-                .read_definition()
-                .map_err(|error| RunError::Message(error.to_string()))?;
+            let bytes = self.live_worker_definition_bytes("definition snapshot is missing")?;
             StaticDefinition::from_expanded_bytes(
                 &bytes,
                 self.model_override.as_deref(),
                 self.runtime_config.default_model.as_deref(),
             )
             .map_err(|error| RunError::Message(error.to_string()))?
-        } else {
-            return Err(RunError::Message(format!(
-                "gremlin {}: definition snapshot is missing",
-                self.id
-            )));
         };
 
         if let Some(cursor) = resume_cursor {

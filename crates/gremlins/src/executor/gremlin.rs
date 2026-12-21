@@ -1192,17 +1192,7 @@ impl Gremlin {
     /// keeps the handle's previous (stub) definition and decides whether to
     /// continue teardown without clean commands.
     fn attach_clean_cmds(&mut self) -> Result<(), RunError> {
-        if self.state.read_field("definition_revision").is_none() {
-            return Err(RunError::Message(format!(
-                "gremlin {}: definition snapshot not found",
-                self.id
-            )));
-        }
-
-        let bytes = self
-            .state
-            .read_definition()
-            .map_err(|error| RunError::Message(error.to_string()))?;
+        let bytes = self.live_worker_definition_bytes("definition snapshot not found")?;
 
         let definition = StaticDefinition::from_expanded_bytes(&bytes, None, None)
             .map_err(|error| RunError::Message(error.to_string()))?;
@@ -1971,7 +1961,8 @@ mod tests {
     }
 
     fn definition_snapshot(gremlin: &Gremlin) -> Value {
-        serde_json::from_slice(&gremlin.state.read_definition().unwrap()).unwrap()
+        serde_json::from_slice(&definition_bytes_from_store(gremlin.state.store_ref()).unwrap())
+            .unwrap()
     }
 
     fn assert_definition(gremlin: &Gremlin, name: &str) {

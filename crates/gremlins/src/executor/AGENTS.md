@@ -327,8 +327,11 @@ persistence beyond their lifetime.
 preserving lookup errors; `exists` is the shared lossy false-on-error convenience.
 `state_uri_display`, `artifact_uri_display` and `blob_uri_display` describe the
 backing's independent locations for presentation only, including directoryless stores.
-`StateData::read_definition` returns the committed
-immutable definition revision, not the editable `definition.json` file.
+`gremlin/definition_read` owns committed definition selection on retained backing.
+Live reads select from one checked checkpoint observation; worker planning reads
+select from the supplied state object. State's `read_definition_archive` validates
+an explicit revision ID and reads its immutable bytes, without selecting a run
+revision or consulting the editable `definition.json` alias.
 
 Command logs are append-only streams.
 Exec, bootstrap, fork, clean, and parallel join callers await

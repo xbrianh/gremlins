@@ -87,17 +87,19 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
             assert_eq!(revisions[1]["predecessor"], revisions[0]["id"]);
         }
         assert_eq!(
-            gremlin
-                .state
-                .read_definition_revision(history[0]["id"].as_str().unwrap())
-                .unwrap(),
+            crate::executor::state::read_definition_archive(
+                gremlin.state.store_ref(),
+                history[0]["id"].as_str().unwrap(),
+            )
+            .unwrap(),
             bytes
         );
         assert_eq!(
-            gremlin
-                .state
-                .read_definition_revision(tree["definition_revision"].as_str().unwrap())
-                .unwrap(),
+            crate::executor::state::read_definition_archive(
+                gremlin.state.store_ref(),
+                tree["definition_revision"].as_str().unwrap(),
+            )
+            .unwrap(),
             expected_bytes
         );
         assert_eq!(
@@ -152,9 +154,11 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
         b"original"
     );
     assert_eq!(
-        store
-            .read_definition_revision(changed["definition_revision"].as_str().unwrap())
-            .unwrap(),
+        crate::executor::state::read_definition_archive(
+            &store,
+            changed["definition_revision"].as_str().unwrap(),
+        )
+        .unwrap(),
         b"original"
     );
 }

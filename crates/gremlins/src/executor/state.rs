@@ -24,6 +24,7 @@ use crate::config;
 
 mod backend;
 mod blob_names;
+pub(super) use blob_names::read_definition_archive;
 pub mod contracts;
 use contracts::{Checkout, Collision, MissingArtifact, StateError, StateStore};
 
@@ -273,18 +274,6 @@ impl StateData {
     }
     delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);
     delegate!(pub store, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
-    /// Read the committed immutable definition revision.
-    pub(crate) fn read_definition(&self) -> Result<Vec<u8>, StateError> {
-        let revision = self.store.read_field("definition_revision");
-        let id = revision.as_ref().and_then(Value::as_str).ok_or_else(|| {
-            StateError::Io(std::io::Error::other(
-                "saved definition has no valid committed revision",
-            ))
-        })?;
-        self.store
-            .read_definition_revision(id)
-            .map_err(|e| StateError::Io(std::io::Error::other(e)))
-    }
     #[cfg(test)]
     delegate!(pub(crate) store, fn exists(&self, name: &str) -> bool);
     pub fn clear_stage_error(&self, attempt: &str) -> Result<(), StateError> {
@@ -294,7 +283,6 @@ impl StateData {
     delegate!(pub store, fn publish_snapshot_conditional(&self, expected: &Map<String, Value>, definition: &[u8]) -> Result<(), String>);
     delegate!(pub store, fn publish_resume_conditional(&self, expected: &Map<String, Value>, fields: &Map<String, Value>, definition: Option<&[u8]>, metadata: &Map<String, Value>) -> Result<(), String>);
     delegate!(pub store, fn initialize_definition(&self, definition: &[u8]) -> Result<(), String>);
-    delegate!(pub store, fn read_definition_revision(&self, id: &str) -> Result<Vec<u8>, String>);
 
     // --- locality ---
 

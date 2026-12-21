@@ -217,7 +217,18 @@ async fn regression(nested: bool) {
     };
     let completed_id = format!("{id}.fanout.2.done");
     let completed_revision = committed_revision(&completed_id);
+    let pinned = resumed.state.state_tree();
+    let original = resumed.pinned_definition_bytes(&pinned).unwrap();
     propagate_selection(&mut resumed, &selection).unwrap();
+    assert_eq!(resumed.pinned_definition_bytes(&pinned).unwrap(), original);
+    let live =
+        crate::executor::gremlin::definition_bytes_from_store(resumed.state.store_ref()).unwrap();
+    assert_ne!(live, original);
+    let committed: serde_json::Value = serde_json::from_slice(&live).unwrap();
+    assert_eq!(
+        committed["resolved_model_selection"],
+        serde_json::json!(selection)
+    );
     resumed.init_runtime(None).await.unwrap();
     resumed.admit_relaunch_claimed(&claim).unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());

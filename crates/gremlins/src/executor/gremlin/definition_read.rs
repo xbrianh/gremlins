@@ -1,5 +1,5 @@
 //! Read a run's authoritative committed definition without loading its runtime.
-use crate::executor::state::contracts::StateStore;
+use crate::executor::state::contracts::{StateError, StateStore};
 
 /// Failure to read a run's authoritative definition snapshot.
 #[derive(Debug)]
@@ -59,16 +59,73 @@ impl std::error::Error for DefinitionSnapshotError {
 pub(crate) fn definition_bytes_from_store(
     store: &dyn StateStore,
 ) -> Result<Vec<u8>, DefinitionReadError> {
-    let snapshot = store.state_tree();
+    let snapshot = definition_observation(store)?;
+    definition_bytes_from_snapshot(store, &snapshot)
+}
+
+fn definition_observation(
+    store: &dyn StateStore,
+) -> Result<serde_json::Map<String, serde_json::Value>, DefinitionReadError> {
+    store
+        .read_checkpoint()
+        .and_then(|checkpoint| checkpoint.decode_object())
+        .map_err(|error| DefinitionReadError::Revision(error.to_string()))
+}
+
+fn definition_bytes_from_snapshot(
+    store: &dyn StateStore,
+    snapshot: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<u8>, DefinitionReadError> {
     match snapshot.get("definition_revision") {
         Some(revision) => {
             let revision = revision
                 .as_str()
                 .ok_or(DefinitionReadError::InvalidRevision)?;
-            store
-                .read_definition_revision(revision)
+            crate::executor::state::read_definition_archive(store, revision)
                 .map_err(DefinitionReadError::Revision)
         }
         None => Err(DefinitionReadError::MissingRevision),
+    }
+}
+
+impl super::Gremlin {
+    pub(super) fn selected_definition_bytes(
+        &self,
+        snapshot: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Vec<u8>, String> {
+        definition_bytes_from_snapshot(self.state.store_ref(), snapshot).map_err(
+            |error| match error {
+                DefinitionReadError::MissingRevision | DefinitionReadError::InvalidRevision => {
+                    "saved definition has no valid committed revision".to_owned()
+                }
+                DefinitionReadError::Revision(detail) => detail,
+            },
+        )
+    }
+
+    /// Read the definition selected by a caller's planning observation on this worker.
+    pub(in crate::executor) fn pinned_definition_bytes(
+        &self,
+        snapshot: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Vec<u8>, StateError> {
+        self.selected_definition_bytes(snapshot)
+            .map_err(|detail| StateError::Io(std::io::Error::other(detail)))
+    }
+
+    pub(super) fn live_worker_definition_bytes(
+        &self,
+        missing: &str,
+    ) -> Result<Vec<u8>, crate::executor::RunError> {
+        use crate::executor::RunError;
+        let snapshot = definition_observation(self.state.store_ref())
+            .map_err(|error| RunError::Message(error.to_string()))?;
+        if snapshot
+            .get("definition_revision")
+            .is_none_or(serde_json::Value::is_null)
+        {
+            return Err(RunError::Message(format!("gremlin {}: {missing}", self.id)));
+        }
+        self.pinned_definition_bytes(&snapshot)
+            .map_err(|error| RunError::Message(error.to_string()))
     }
 }

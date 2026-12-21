@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::blob_names::definition_archive_name;
 use super::durable::{acquire_lock, resume_write_failure};
 
 const JOURNAL: &str = ".resume-model-recovery.json";
@@ -147,18 +148,8 @@ fn publish_definition_unlocked(
     };
     match state.get("definition_revision") {
         Some(Value::String(revision)) => {
-            if revision.is_empty()
-                || !revision
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return Err("invalid definition revision ID".into());
-            }
-            fs::read(
-                dir.join("definition-revisions")
-                    .join(format!("{revision}.json")),
-            )
-            .map_err(|error| error.to_string())?;
+            fs::read(dir.join(definition_archive_name(revision)?))
+                .map_err(|error| error.to_string())?;
         }
         Some(_) => return Err("invalid definition_revision: expected a string".into()),
         None if old_definition.is_some() => {
@@ -351,7 +342,9 @@ pub(super) fn recover_unlocked(dir: &Path) -> Result<bool, String> {
 mod tests {
     use super::*;
     use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::{set_resume_write_failure, FileSystemStateStore};
+    use crate::executor::state::{
+        read_definition_archive, set_resume_write_failure, FileSystemStateStore,
+    };
     use serde_json::json;
 
     fn seed(dir: &Path) -> FileSystemStateStore {
@@ -382,9 +375,7 @@ mod tests {
         let history = state["definition_history"].as_array().unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(
-            store
-                .read_definition_revision(history[0]["id"].as_str().unwrap())
-                .unwrap(),
+            read_definition_archive(&store, history[0]["id"].as_str().unwrap()).unwrap(),
             initial
         );
         assert_eq!(history[1]["predecessor"], history[0]["id"]);
@@ -393,8 +384,7 @@ mod tests {
             metadata["requested_selection"]
         );
         assert_eq!(
-            store
-                .read_definition_revision(state["definition_revision"].as_str().unwrap())
+            read_definition_archive(&store, state["definition_revision"].as_str().unwrap())
                 .unwrap(),
             b"new snapshot"
         );
@@ -416,9 +406,7 @@ mod tests {
             .enumerate()
         {
             assert_eq!(
-                store
-                    .read_definition_revision(history[index]["id"].as_str().unwrap())
-                    .unwrap(),
+                read_definition_archive(&store, history[index]["id"].as_str().unwrap()).unwrap(),
                 bytes
             );
             if index > 0 {
@@ -680,7 +668,7 @@ mod tests {
                 .len(),
             1
         );
-        assert!(store.read_definition_revision("../bad").is_err());
+        assert!(read_definition_archive(&store, "../bad").is_err());
     }
 
     #[test]
@@ -694,7 +682,8 @@ mod tests {
                 let store = FileSystemStateStore::from_path(dir.to_path_buf());
                 let state = store.state_tree();
                 let data = StateData::from_store(None, Box::new(store));
-                let bytes = data.read_definition().unwrap();
+                let bytes = crate::executor::gremlin::definition_bytes_from_store(data.store_ref())
+                    .unwrap();
                 // The alias is still old on both sides of the state commit.
                 assert_eq!(
                     fs::read(dir.join("definition.json")).unwrap(),

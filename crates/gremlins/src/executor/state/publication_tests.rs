@@ -9,7 +9,7 @@ mod stream_tests;
 use std::sync::Barrier;
 
 fn read_definition(state: &StateData) -> Vec<u8> {
-    state.read_definition().unwrap()
+    crate::executor::gremlin::definition_bytes_from_store(state.store_ref()).unwrap()
 }
 
 struct Registration(String);
@@ -129,7 +129,8 @@ fn publication_contract_for_filesystem_and_memory() {
         );
         let committed = state.state_tree();
         let revision = committed["definition_revision"].as_str().unwrap();
-        let bytes = state.read_definition_revision(revision).unwrap();
+        let bytes =
+            crate::executor::state::read_definition_archive(state.store_ref(), revision).unwrap();
         // The mutable compatibility alias is deliberately stale on restart.
         if filesystem {
             std::fs::write(dir.path().join("definition.json"), b"stale alias").unwrap();
@@ -209,9 +210,11 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
                 .as_str()
                 .is_some_and(|value| !value.is_empty()));
             assert_eq!(
-                store
-                    .read_definition_revision(entry["id"].as_str().unwrap())
-                    .unwrap(),
+                crate::executor::state::read_definition_archive(
+                    store.as_ref(),
+                    entry["id"].as_str().unwrap(),
+                )
+                .unwrap(),
                 bytes
             );
         }
@@ -233,9 +236,11 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
         assert_eq!(entry["attempt"], 2);
         assert_eq!(entry["predecessor"], history[1]["id"]);
         assert_eq!(
-            store
-                .read_definition_revision(entry["id"].as_str().unwrap())
-                .unwrap(),
+            crate::executor::state::read_definition_archive(
+                store.as_ref(),
+                entry["id"].as_str().unwrap(),
+            )
+            .unwrap(),
             valid
         );
         for generated in ["id", "predecessor", "timestamp"] {
@@ -284,11 +289,11 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                         expected["definition_revision"]
                     );
                     assert_eq!(
-                        child
-                            .read_definition_revision(
-                                expected["definition_revision"].as_str().unwrap()
-                            )
-                            .unwrap(),
+                        crate::executor::state::read_definition_archive(
+                            child.as_ref(),
+                            expected["definition_revision"].as_str().unwrap(),
+                        )
+                        .unwrap(),
                         b"A"
                     );
                 } else {

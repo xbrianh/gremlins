@@ -525,15 +525,6 @@ pub trait StateStore: Send + Sync + Debug {
         Err("definition initialization is unsupported by this state store".into())
     }
 
-    /// Read an immutable definition snapshot without consulting source files.
-    fn read_definition_revision(&self, id: &str) -> Result<Vec<u8>, String> {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            return Err("invalid definition revision ID".into());
-        }
-        self.read_blob(&format!("definition-revisions/{id}.json"))
-            .map_err(|e| e.to_string())
-    }
-
     /// Restore an interrupted resume. Returns whether a recovery journal existed.
     fn recover_resume(&self) -> Result<bool, String> {
         Err("resume recovery is unsupported by this state store".into())

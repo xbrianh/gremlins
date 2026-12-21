@@ -176,8 +176,7 @@ impl AttemptPin {
             assert!(ids.insert(id), "duplicate revision ID: {id}");
             assert_eq!(entry.get("predecessor"), Some(&predecessor));
             assert_eq!(
-                store
-                    .read_definition_revision(id)
+                crate::executor::state::read_definition_archive(&store, id)
                     .expect("read immutable revision"),
                 *expected
             );
