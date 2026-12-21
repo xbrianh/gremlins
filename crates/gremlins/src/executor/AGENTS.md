@@ -17,7 +17,7 @@ semantics. Keep those seams intact.
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | `Gremlin` handle. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin.rs` | Writable `Gremlin` worker and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
 | `gremlin/resume.rs` | `ResumeModelInput` and `Gremlin::prepare_resume_claimed`: config, recovery, snapshot-based resume/model/cursor planning, and conditional publication or rewind fork. |
@@ -28,7 +28,7 @@ semantics. Keep those seams intact.
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy `NativeJournal`, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns attempt/`loop_iter`/bail bookkeeping. `run_stage` dispatches by `ExecutorStage` variant. |
-| `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `RunState` channels, applies `ErrorPolicy`, merges artifacts, and cleans up children. |
+| `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `LaunchResult::wait`, applies `ErrorPolicy`, publishes child outputs through the parent, and consumes terminal results for workspace cleanup. |
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
 | `agent_runner.rs` | Agent leaf execution: `prepare_agent` (resolve everything without touching the client) and `commit_agent` (verify outputs were produced). |
 | `run_agent.rs` | Agent stage runner: `resolve_task_models`, `run_agent`, and tool-call accounting. |
@@ -195,6 +195,18 @@ the run, publishes the terminal `RunState`, and emits one terminal bus event.
 Terminal-publication failure yields a failed receipt, stopped watch state and
 one failure event. Stop paths perform their own terminal cleanup under the
 same publication policy.
+
+`LaunchResult` keeps its watch and result transport private. `current_status()`
+returns a cloned live observation; consuming `wait()` joins terminal status and
+optional `ChildResult` delivery. The result is not a writable worker: it exposes
+stored-exit assessment, workspace path, and consuming workspace cleanup only.
+Parallel scheduling combines supervisor status with assessment; stored exit zero
+alone does not establish supervisor success. Recovered workers convert with
+`into_child_result()` only when they will not launch. Terminal cursor observation
+is shared by workers and results without exposing backing state. Parent-owned
+`Gremlin::publish_child_outputs` keeps publication behind the worker boundary.
+Join commands include failed children with workspaces; cleanup follows the
+durable group-finalized cursor commit, never a failed group.
 
 The lock protocol serializes daemon startup: parent CLI acquires
 `executor.lock`, dups the fd, and spawns `gremlins serve <fd>`; the child

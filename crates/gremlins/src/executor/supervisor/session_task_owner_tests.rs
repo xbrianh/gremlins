@@ -171,7 +171,7 @@ async fn nested_stage_input_requires_exact_path() {
         .claim_inactive_run(gremlin.id.as_str())
         .await
         .unwrap();
-    let mut launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
+    let launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
     // Backend readiness follows the executor's real inbox registration.
     let events = bus
         .until(
@@ -220,16 +220,9 @@ async fn nested_stage_input_requires_exact_path() {
             .unwrap(),
         Delivery::Delivered
     );
-    let _gremlin = within(10, "nested agent completes", launched.gremlin_rx)
-        .await
-        .unwrap();
-    within(10, "nested run finishes", async {
-        while launched.state_rx.borrow().status == "running" {
-            launched.state_rx.changed().await.unwrap();
-        }
-    })
-    .await;
-    assert_eq!(launched.state_rx.borrow().status, "done");
+    let (state, child) = within(10, "nested run finishes", launched.wait()).await;
+    assert_eq!(state.status, "done");
+    assert!(child.is_some());
     session.teardown(true).await;
     registry.stop_run(run_id).await;
 }

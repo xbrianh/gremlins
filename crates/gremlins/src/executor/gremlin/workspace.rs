@@ -1,11 +1,151 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::{system_env, Gremlin, InactiveRunClaim};
+use serde_json::{Map, Value};
+
+use super::{system_env, Gremlin, GremlinId, InactiveRunClaim, StateData, WorkDir};
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::executor::{vars, RunError};
 
+/// Terminal child ownership, without execution or runtime capabilities.
+pub(in crate::executor) struct ChildResult {
+    teardown: WorkspaceTeardown,
+}
+
+struct WorkspaceTeardown {
+    id: GremlinId,
+    state: StateData,
+    workdir: Option<WorkDir>,
+    scratchpad: WorkDir,
+    project_root: PathBuf,
+    env: HashMap<String, String>,
+    scripts: Option<Arc<tempfile::TempDir>>,
+    clean_cmds: Vec<String>,
+}
+
+pub(in crate::executor) trait TerminalCursorObservation {
+    fn terminal_cursor_done(&self) -> bool;
+}
+
+fn terminal_cursor_done(state: &StateData) -> bool {
+    state
+        .read_field("cursor")
+        .is_some_and(|cursor| cursor["done"] == true)
+}
+
+impl TerminalCursorObservation for Gremlin {
+    fn terminal_cursor_done(&self) -> bool {
+        terminal_cursor_done(&self.state)
+    }
+}
+
+impl TerminalCursorObservation for ChildResult {
+    fn terminal_cursor_done(&self) -> bool {
+        terminal_cursor_done(&self.teardown.state)
+    }
+}
+
+impl ChildResult {
+    pub(in crate::executor) fn assessment(&self) -> Result<(), String> {
+        let code = self
+            .teardown
+            .state
+            .read_field("exit_code")
+            .and_then(|value| value.as_i64())
+            .unwrap_or(1);
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(child_failure_reason(
+                &self.teardown.state.state_tree(),
+                self.teardown.state.stage_error().as_ref(),
+                code,
+            ))
+        }
+    }
+
+    pub(in crate::executor) fn workspace_path(&self) -> Option<&Path> {
+        self.teardown.workdir.as_ref().map(WorkDir::path)
+    }
+
+    pub(in crate::executor) async fn clean(self) {
+        self.teardown.clean(false).await;
+    }
+}
+
+fn child_failure_reason(
+    raw: &Map<String, Value>,
+    bail: Option<&Map<String, Value>>,
+    exit_code: i64,
+) -> String {
+    let fallback = raw
+        .get("stage")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "starting")
+        .map(|s| format!("stage {s}: exited {exit_code}"))
+        .unwrap_or_else(|| format!("exited {exit_code}"));
+    match bail {
+        Some(bail) => {
+            let detail = bail.get("detail").and_then(Value::as_str).unwrap_or("");
+            let class = bail.get("class").and_then(Value::as_str).unwrap_or("");
+            if !detail.is_empty() {
+                if !class.is_empty() && class != "other" {
+                    format!("{class}: {detail}")
+                } else {
+                    detail.to_string()
+                }
+            } else {
+                fallback
+            }
+        }
+        None => fallback,
+    }
+}
+
 impl Gremlin {
+    pub(in crate::executor) fn into_child_result(self) -> ChildResult {
+        ChildResult {
+            teardown: self.into_teardown(),
+        }
+    }
+
+    fn into_teardown(self) -> WorkspaceTeardown {
+        let clean_cmds = if self.clean_cmds.is_empty() {
+            self.definition.clean_cmds().to_vec()
+        } else {
+            self.clean_cmds
+        };
+        WorkspaceTeardown {
+            id: self.id,
+            state: self.state,
+            workdir: self.workdir,
+            scratchpad: self.scratchpad,
+            project_root: self.project_root,
+            env: if self.env.is_empty() {
+                self.runtime_config.base_process_env
+            } else {
+                self.env
+            },
+            scripts: self.scripts,
+            clean_cmds,
+        }
+    }
+
+    pub(in crate::executor) async fn publish_child_outputs(
+        &mut self,
+        child: &ChildResult,
+        branch_path: &[String],
+        name: &str,
+    ) -> Result<(), RunError> {
+        self.flush_accounting().await?;
+        self.state
+            .store_ref()
+            .publish_branch_outputs(child.teardown.state.store_ref(), branch_path, name)
+            .await?;
+        Ok(())
+    }
+
     /// Remove only the persisted run identified by registry-checked authority.
     /// Loading cleanup commands does not initialize the execution runtime.
     pub(in crate::executor) async fn remove_claimed(
@@ -213,24 +353,20 @@ impl Gremlin {
     /// that nothing can trace back to a gremlin: if
     /// `state.json` is gone, every other asset is already gone.
     pub async fn clean(self, remove_state_dir: bool) {
+        self.into_teardown().clean(remove_state_dir).await;
+    }
+}
+
+impl WorkspaceTeardown {
+    pub(super) async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
         // marker reads as a crash, not an intentional cleanup.
         if let Err(error) = self.state.store_ref().publish_blob_if_absent("closed", &[]) {
             log::warn!("clean: could not touch closed marker: {error}");
         }
 
-        // Run clean commands before removing workspace.
-        // Forked children inherit the pipeline's clean commands; their own
-        // definition (a StageSpec) has none.
-        // Claimed removal loads commands into the definition but not
-        // the clean_cmds cache — fall back when the cache is empty.
         if !self.clean_cmds.is_empty() {
             self.run_clean_cmds(&self.clean_cmds).await;
-        } else {
-            let cmds = self.definition.clean_cmds();
-            if !cmds.is_empty() {
-                self.run_clean_cmds(cmds).await;
-            }
         }
 
         self.clean_workspace();
@@ -255,7 +391,12 @@ impl Gremlin {
     async fn run_clean_cmds(&self, cmds: &[String]) {
         let subst_vars = self.resolve_clean_artifacts(cmds).await;
         let (substituted, substitution_env) = Self::substitute_clean_commands(cmds, &subst_vars);
-        let scripts = match self.materialize_scripts() {
+        let scripts = match self
+            .scripts
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| super::scripts::materialize_scripts(&self.state))
+        {
             Ok(scripts) => scripts,
             Err(error) => {
                 log::warn!("clean: could not write scripts (continuing teardown): {error}");
@@ -347,11 +488,7 @@ impl Gremlin {
             self.workdir.as_ref().map(|w| w.path()),
             bin,
         );
-        let mut env: HashMap<String, String> = if self.env.is_empty() {
-            self.runtime_config.base_process_env.clone()
-        } else {
-            self.env.clone()
-        };
+        let mut env = self.env.clone();
         env.extend(system);
         env
     }
@@ -417,5 +554,56 @@ impl Gremlin {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::child_failure_reason;
+
+    fn stage_state(stage: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::json!({"stage": stage})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    fn bail_state(class: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::json!({"class": class, "detail": "artifact not bound: hello"})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn child_failure_reason_prefers_bail_detail_with_class() {
+        let raw = stage_state("starting");
+        let bail = bail_state("wiring");
+        assert_eq!(
+            child_failure_reason(&raw, Some(&bail), 1),
+            "wiring: artifact not bound: hello"
+        );
+    }
+
+    #[test]
+    fn child_failure_reason_omits_other_class_prefix() {
+        let raw = stage_state("starting");
+        let bail = bail_state("other");
+        assert_eq!(
+            child_failure_reason(&raw, Some(&bail), 1),
+            "artifact not bound: hello"
+        );
+    }
+
+    #[test]
+    fn child_failure_reason_falls_back_to_stage_field() {
+        let raw = stage_state("run");
+        assert_eq!(child_failure_reason(&raw, None, 3), "stage run: exited 3");
+    }
+
+    #[test]
+    fn child_failure_reason_falls_back_to_bare_exit_code() {
+        let raw = stage_state("starting");
+        assert_eq!(child_failure_reason(&raw, None, 2), "exited 2");
     }
 }

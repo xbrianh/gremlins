@@ -127,7 +127,7 @@ async fn regression(nested: bool) {
         .unwrap();
     let launched = registry.launch_claimed_child(claim, parent).await.unwrap();
     until(|| {
-        assert_eq!(launched.state_rx.borrow().status, "running");
+        assert_eq!(launched.current_status().status, "running");
         count(root, "leaf") == 2
             && outer_done_published(&id)
             && (!nested || inner_done_published(&format!("{id}.fanout.2.slow")))
@@ -140,7 +140,10 @@ async fn regression(nested: bool) {
             .await;
     }
     registry.stop_and_reap(&format!("{id}.fanout.2.slow")).await;
-    drop(launched);
+    let (stopped, _payload) = tokio::time::timeout(Duration::from_secs(20), launched.wait())
+        .await
+        .expect("stopped parent did not complete");
+    assert_eq!(stopped.status, "stopped");
 
     let before = stopped_parallel_frame(&id);
     let slow_id = before.assert_round_children(
@@ -219,18 +222,14 @@ async fn regression(nested: bool) {
     resumed.state.clear_finished().unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
     resumed.runtime_config.registry = Some(registry.clone());
-    let finished = tokio::time::timeout(
-        Duration::from_secs(20),
-        registry
-            .launch_claimed_child(claim, resumed)
-            .await
-            .unwrap()
-            .gremlin_rx,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    until(|| parent_view.exit_code() == Some(0)).await;
+    let launched = registry.launch_claimed_child(claim, resumed).await.unwrap();
+    let (terminal, finished) = tokio::time::timeout(Duration::from_secs(20), launched.wait())
+        .await
+        .expect("resumed parent did not complete");
+    assert_eq!(terminal.status, "done");
+    let finished = finished.expect("completed parent result");
+    assert!(parent_view.is_finished());
+    assert_eq!(parent_view.exit_code(), Some(0));
     assert_eq!(committed_revision(&completed_id), completed_revision);
     let descendant = if nested {
         format!("{slow_id}.inner.1.leaf")
@@ -289,7 +288,7 @@ async fn regression(nested: bool) {
             );
         }
     }
-    assert_eq!(finished.state.read_field("cursor").unwrap()["done"], true);
+    assert!(finished.terminal_cursor_done());
 }
 
 #[tokio::test]

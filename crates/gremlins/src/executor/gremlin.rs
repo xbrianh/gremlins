@@ -47,6 +47,7 @@ pub use land::{LandPreparation, LandPrepared};
 pub(in crate::executor) use resume::ResumeModelInput;
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 pub use view::GremlinView;
+pub(in crate::executor) use workspace::{ChildResult, TerminalCursorObservation};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

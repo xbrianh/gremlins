@@ -19,7 +19,7 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::accounting::AccountingCollector;
 use crate::executor::gremlin::{
-    validate_gremlin_id, Gremlin, GremlinStatus, GremlinView, ResumeModelInput,
+    validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, ResumeModelInput,
 };
 use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
@@ -129,12 +129,30 @@ pub(crate) enum StoppedRun {
 
 // ── LaunchResult ──────────────────────────────────────────────────────
 
-/// Result of [`RunRegistry::launch_claimed_child`]: a state watch receiver that fires when the
-/// child reaches a terminal state, and a oneshot receiver for the child
-/// [`Gremlin`] after its task completes.
+/// Child observations become available only after registry terminal cleanup.
 pub(crate) struct LaunchResult {
-    pub state_rx: watch::Receiver<RunState>,
-    pub gremlin_rx: oneshot::Receiver<Gremlin>,
+    state_rx: watch::Receiver<RunState>,
+    child_rx: oneshot::Receiver<ChildResult>,
+}
+
+impl LaunchResult {
+    pub(crate) fn current_status(&self) -> RunState {
+        self.state_rx.borrow().clone()
+    }
+
+    pub(in crate::executor) async fn wait(mut self) -> (RunState, Option<ChildResult>) {
+        loop {
+            let state = self.current_status();
+            if state.status == "done" || state.status == "stopped" {
+                break;
+            }
+            if self.state_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        let state = self.current_status();
+        (state, self.child_rx.await.ok())
+    }
 }
 
 type ControllerOwners = Arc<Mutex<HashMap<(String, String), Arc<()>>>>;
@@ -718,7 +736,7 @@ impl RunRegistry {
         let definition_name = definition_name_from_tree(&common.store.state_tree());
 
         let (go_tx, go_rx) = oneshot::channel::<()>();
-        let (gremlin_tx, gremlin_rx) = oneshot::channel();
+        let (child_tx, child_rx) = oneshot::channel();
 
         let task = spawn_run_task(
             Arc::clone(self),
@@ -728,7 +746,7 @@ impl RunRegistry {
             None,
             /* notify_shutdown */ false,
             go_rx,
-            Some(gremlin_tx),
+            Some(child_tx),
         );
 
         let initial = RunState {
@@ -763,10 +781,7 @@ impl RunRegistry {
 
         drop(claim);
         let _ = go_tx.send(());
-        Ok(LaunchResult {
-            state_rx,
-            gremlin_rx,
-        })
+        Ok(LaunchResult { state_rx, child_rx })
     }
 
     /// Re-drive only a still-registered chat, preserving its run-owned resources.
@@ -1009,16 +1024,26 @@ fn spawn_run_task(
     resume_from: Option<String>,
     notify_shutdown: bool,
     go_rx: oneshot::Receiver<()>,
-    gremlin_tx: Option<oneshot::Sender<Gremlin>>,
+    child_tx: Option<oneshot::Sender<ChildResult>>,
 ) -> tokio::task::JoinHandle<()> {
     let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
         Box::pin(async move {
             if go_rx.await.is_err() {
                 return;
             }
-            let (result, gremlin) = run_gremlin_task(gremlin, resume_from.as_deref()).await;
-            if let Some(tx) = gremlin_tx {
-                let _ = tx.send(gremlin);
+            let (mut result, gremlin) = run_gremlin_task(gremlin, resume_from.as_deref()).await;
+            if let Some(tx) = child_tx {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    gremlin.into_child_result()
+                })) {
+                    Ok(child_result) => {
+                        let _ = tx.send(child_result);
+                    }
+                    Err(_) => {
+                        drop(tx);
+                        result = RunCompletion::Exit(1);
+                    }
+                }
             }
             if !aborted.load(Ordering::Relaxed) {
                 registry

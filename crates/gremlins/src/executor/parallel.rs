@@ -4,7 +4,7 @@
 //! already-completed groups, forks one child gremlin per stage via
 //! [`Gremlin::fork`], launches each through [`supervisor::run_registry::RunRegistry::launch_claimed_child`] so
 //! they appear in `gremlins ls` with live status, awaits completion via
-//! [`watch::Receiver<RunState>`] channels, applies the group's
+//! [`LaunchResult::wait`], applies the group's
 //! [`ErrorPolicy`], merges artifacts from successful children into the parent
 //! registry, cleans up child worktrees (best-effort), and aggregates child
 //! costs into the parent.
@@ -19,16 +19,15 @@ use std::sync::Arc;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
-use tokio::sync::watch;
 
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{ChildResult, Gremlin, TerminalCursorObservation};
 use crate::executor::stage_boundary::stage_key;
 use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::supervisor::run_registry::InactiveRunClaim;
-use crate::executor::supervisor::{self, LaunchResult, RunState};
+use crate::executor::supervisor::{self, LaunchResult};
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 
@@ -216,39 +215,6 @@ fn propagate_selection(
 
 use identity::{child_id, resolve_try};
 
-/// Build a human-readable failure reason for a child that exited non-zero.
-///
-/// Prefers the recorded bail record first, then the child's state.json
-/// `stage` field, falling back to the bare exit code.
-fn child_failure_reason(
-    raw: &serde_json::Map<String, serde_json::Value>,
-    bail: Option<&serde_json::Map<String, serde_json::Value>>,
-    exit_code: i64,
-) -> String {
-    let fallback = raw
-        .get("stage")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && *s != "starting")
-        .map(|s| format!("stage {s}: exited {exit_code}"))
-        .unwrap_or_else(|| format!("exited {exit_code}"));
-    match bail {
-        Some(bail) => {
-            let detail = bail.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-            let class = bail.get("class").and_then(|v| v.as_str()).unwrap_or("");
-            if !detail.is_empty() {
-                if !class.is_empty() && class != "other" {
-                    format!("{class}: {detail}")
-                } else {
-                    detail.to_string()
-                }
-            } else {
-                fallback
-            }
-        }
-        None => fallback,
-    }
-}
-
 /// Run a parallel group: fork one child per stage, launch via supervisor,
 /// await completion, and apply the error policy.
 pub(crate) async fn run_parallel(
@@ -346,6 +312,12 @@ struct PendingChild<'a> {
     recorded: Option<String>,
     completed: bool,
     seed: Option<RewindSeed>,
+}
+
+enum PreparedChild {
+    Completed(ChildResult),
+    Terminal(ChildResult),
+    Launch(Box<Gremlin>),
 }
 
 struct ParallelGroup<'a> {
@@ -494,57 +466,46 @@ impl<'a> ParallelGroup<'a> {
                             RunError::Message(format!("child {child_id} is already running"))
                         })?,
                     };
-                    let completed = entry.completed;
-                    let child = self
+                    let prepared = self
                         .prepare_child(gremlin, entry, &claim, &child_name)
                         .await?;
-                    if completed || child.has_published_success() {
-                        self.publish_child_outputs(gremlin, &child, &child_name)
-                            .await?;
-                        child_results.push(ChildOutcome {
-                            child_name,
-                            outcome: Ok(()),
-                            gremlin: Some(child),
-                        });
-                        drop(claim);
-                        continue;
-                    }
-                    if child
-                        .state
-                        .read_field("cursor")
-                        .is_some_and(|cursor| cursor["done"] == true)
-                    {
-                        let raw = child.state.state_tree();
-                        let code = raw
-                            .get("exit_code")
-                            .and_then(|value| value.as_i64())
-                            .unwrap_or(1);
-                        let message = if code == 0 {
-                            "child terminal publication was not successful".into()
-                        } else {
-                            child_failure_reason(&raw, child.state.stage_error().as_ref(), code)
-                        };
-                        recovered = Some((
-                            child_id,
-                            ChildOutcome {
-                                outcome: Err(RunError::StageFailed {
-                                    stage: child_name.clone(),
-                                    message,
-                                    source: None,
-                                }),
+                    match prepared {
+                        PreparedChild::Completed(child) => {
+                            self.publish_child_outputs(gremlin, &child, &child_name)
+                                .await?;
+                            child_results.push(ChildOutcome {
                                 child_name,
+                                outcome: Ok(()),
                                 gremlin: Some(child),
-                            },
-                        ));
-                        drop(claim);
-                        break;
+                            });
+                            drop(claim);
+                            continue;
+                        }
+                        PreparedChild::Terminal(child) => {
+                            let message = child.assessment().err().unwrap_or_else(|| {
+                                "child terminal publication was not successful".into()
+                            });
+                            recovered = Some((
+                                child_id,
+                                ChildOutcome {
+                                    outcome: Err(RunError::StageFailed {
+                                        stage: child_name.clone(),
+                                        message,
+                                        source: None,
+                                    }),
+                                    child_name,
+                                    gremlin: Some(child),
+                                },
+                            ));
+                            drop(claim);
+                            break;
+                        }
+                        PreparedChild::Launch(child) => {
+                            let launched = registry.launch_claimed_child(claim, *child).await?;
+                            active.insert(child_id.clone());
+                            futs.push(wait_child(child_name, child_id, launched));
+                        }
                     }
-                    let LaunchResult {
-                        state_rx,
-                        gremlin_rx,
-                    } = registry.launch_claimed_child(claim, child).await?;
-                    active.insert(child_id.clone());
-                    futs.push(wait_child(child_name, child_id, state_rx, gremlin_rx));
                 }
                 let next = if recovered.is_some() {
                     recovered
@@ -605,12 +566,13 @@ impl<'a> ParallelGroup<'a> {
         entry: PendingChild<'_>,
         claim: &InactiveRunClaim,
         child_name: &str,
-    ) -> Result<Gremlin, RunError> {
+    ) -> Result<PreparedChild, RunError> {
         if entry.recorded.is_some() {
             self.restore_child(gremlin, claim, entry.completed).await
         } else {
             self.fork_child(gremlin, entry.definition, entry.seed, claim, child_name)
                 .await
+                .map(|child| PreparedChild::Launch(Box::new(child)))
         }
     }
     async fn restore_child(
@@ -618,7 +580,7 @@ impl<'a> ParallelGroup<'a> {
         gremlin: &Gremlin,
         claim: &InactiveRunClaim,
         completed: bool,
-    ) -> Result<Gremlin, RunError> {
+    ) -> Result<PreparedChild, RunError> {
         let child_id = claim.id();
         let registry = &self.registry;
         let mut child = Gremlin::open_claimed(claim)?;
@@ -626,7 +588,7 @@ impl<'a> ParallelGroup<'a> {
         // Successful terminal runs normally have no cursor. Do not
         // initialize runtime or relaunch during publication recovery.
         if completed || child.has_published_success() {
-            return Ok(child);
+            return Ok(PreparedChild::Completed(child.into_child_result()));
         }
         if child
             .state
@@ -637,20 +599,18 @@ impl<'a> ParallelGroup<'a> {
             drop(child);
             child = Gremlin::open_claimed(claim)?;
         }
-        let cursor = child.state.read_field("cursor");
-        if cursor.as_ref().is_some_and(|cursor| cursor["done"] == true) {
-            return Ok(child);
+        if child.terminal_cursor_done() {
+            return Ok(PreparedChild::Terminal(child.into_child_result()));
         }
+        let cursor = child.state.read_field("cursor");
         if cursor.is_none() && !awaiting_first_stage(&child) {
             return Err(RunError::Message(format!(
                 "child {child_id} has no resume cursor"
             )));
         }
         child.install_config(gremlin.runtime_config.settings.clone());
-        if cursor.as_ref().is_none_or(|f| f["done"] != true) {
-            if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
-                propagate_selection(&mut child, selection)?;
-            }
+        if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
+            propagate_selection(&mut child, selection)?;
         }
         child.runtime_config.registry = Some(registry.clone());
         // Fork snapshots need no external source path, but runtime
@@ -662,16 +622,8 @@ impl<'a> ParallelGroup<'a> {
         }
         child.scripts = gremlin.scripts.clone();
         child.init_runtime(None).await?;
-        if child
-            .state
-            .read_field("cursor")
-            .and_then(|f| f.get("done").cloned())
-            .and_then(|v| v.as_bool())
-            != Some(true)
-        {
-            child.state.clear_finished().map_err(RunError::Message)?;
-        }
-        Ok(child)
+        child.state.clear_finished().map_err(RunError::Message)?;
+        Ok(PreparedChild::Launch(Box::new(child)))
     }
     async fn fork_child(
         &self,
@@ -712,7 +664,7 @@ impl<'a> ParallelGroup<'a> {
             .await
         {
             let publication = Gremlin::publish_terminal_state(child.state.store_ref(), 1);
-            cleanup_child_workspace(child_name, Some(child)).await;
+            child.clean(false).await;
             return Err(match publication {
                 Ok(()) => error,
                 Err(secondary) => error.with_finalization(RunError::Message(format!(
@@ -732,7 +684,7 @@ impl<'a> ParallelGroup<'a> {
         if let Some(seed) = seed {
             if let Err(error) = seed_rewind_child(&mut child, seed).await {
                 let publication = Gremlin::publish_terminal_state(child.state.store_ref(), 1);
-                cleanup_child_workspace(child_name, Some(child)).await;
+                child.clean(false).await;
                 return Err(match publication {
                     Ok(()) => error,
                     Err(secondary) => error.with_finalization(RunError::Message(format!(
@@ -753,15 +705,12 @@ impl<'a> ParallelGroup<'a> {
     async fn publish_child_outputs(
         &self,
         gremlin: &mut Gremlin,
-        child: &Gremlin,
+        child: &ChildResult,
         child_name: &str,
     ) -> Result<(), RunError> {
-        gremlin.flush_accounting().await?;
         gremlin
-            .state
-            .store_ref()
-            .publish_branch_outputs(
-                child.state.store_ref(),
+            .publish_child_outputs(
+                child,
                 &branch_cursor_path(self.cursor_path, child_name),
                 child_name,
             )
@@ -847,12 +796,12 @@ async fn run_join_commands(
         };
         let cmd_strings: Vec<String> = join_spec.cmds.clone();
         for outcome in child_results {
-            let child_workdir = match &outcome.gremlin {
-                Some(g) => g
-                    .workdir
-                    .as_ref()
-                    .map(|w| w.path().to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+            let child_workdir = match outcome
+                .gremlin
+                .as_ref()
+                .and_then(ChildResult::workspace_path)
+            {
+                Some(path) => path.to_string_lossy().into_owned(),
                 None => continue,
             };
             if child_workdir.is_empty() {
@@ -926,7 +875,9 @@ async fn finalize_group(
     frame["finalized"] = true.into();
     parent_store.cursor_enter(cursor_path, frame)?;
     for outcome in child_results {
-        cleanup_child_workspace(&outcome.child_name, outcome.gremlin).await;
+        if let Some(child) = outcome.gremlin {
+            child.clean().await;
+        }
     }
     Ok(())
 }
@@ -935,44 +886,27 @@ async fn finalize_group(
 struct ChildOutcome {
     child_name: String,
     outcome: Result<(), RunError>,
-    gremlin: Option<Gremlin>,
+    gremlin: Option<ChildResult>,
 }
 
 async fn wait_child(
     child_name: String,
     child_id: String,
-    mut state_rx: watch::Receiver<RunState>,
-    gremlin_rx: tokio::sync::oneshot::Receiver<Gremlin>,
+    launched: LaunchResult,
 ) -> (String, ChildOutcome) {
-    loop {
-        let terminal = {
-            let state = state_rx.borrow();
-            state.status == "done" || state.status == "stopped"
-        };
-        if terminal {
-            break;
-        }
-        if state_rx.changed().await.is_err() {
-            break;
-        }
-    }
-    let gremlin = gremlin_rx.await.ok();
+    let (terminal, gremlin) = launched.wait().await;
     let outcome = match &gremlin {
         Some(child) => {
-            let raw = child.state.state_tree();
-            let code = raw.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(1);
-            let terminal = state_rx.borrow();
-            if terminal.status == "done" && code == 0 {
+            let assessment = child.assessment();
+            if terminal.status == "done" && assessment.is_ok() {
                 Ok(())
             } else {
-                let reason = if code == 0 {
+                let reason = assessment.err().unwrap_or_else(|| {
                     format!(
                         "child terminal publication was not successful (supervisor status: {})",
                         terminal.status
                     )
-                } else {
-                    child_failure_reason(&raw, child.state.stage_error().as_ref(), code)
-                };
+                });
                 Err(RunError::StageFailed {
                     stage: child_name.clone(),
                     message: reason,
@@ -992,16 +926,6 @@ async fn wait_child(
             gremlin,
         },
     )
-}
-
-/// Remove only the child's workspace, preserving state for forensics.
-async fn cleanup_child_workspace(child_name: &str, gremlin: Option<Gremlin>) {
-    match gremlin {
-        Some(child) => child.clean(false).await,
-        None => {
-            log::debug!("parallel group: child {child_name} left nothing to clean (no gremlin)")
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1744,7 +1668,7 @@ mod tests {
             .claim_inactive_run(gremlin.id.as_str())
             .await
             .unwrap();
-        let mut launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
+        let launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
         let ids = [&child, &grandchild];
         let paths = [&child_gate, &grandchild_gate];
         let mut injected = [false; 2];
@@ -1775,14 +1699,9 @@ mod tests {
                 originals.push(event);
             }
         }).await;
-        within(10, "registry parent completion", async {
-            while launched.state_rx.borrow().status == "running" {
-                launched.state_rx.changed().await.unwrap();
-            }
-        })
-        .await;
-        assert_eq!(launched.state_rx.borrow().status, "stopped");
-        let _finished = launched.gremlin_rx.await.unwrap();
+        let (terminal, finished) = within(10, "registry parent completion", launched.wait()).await;
+        assert_eq!(terminal.status, "stopped");
+        assert!(finished.is_some());
         drop(observer);
         while let Recv::Event(event) = rx.recv().await {
             originals.push(event);
@@ -1941,51 +1860,5 @@ mod tests {
             child_log.contains("exec: running"),
             "child log should contain its own log lines: {child_log}"
         );
-    }
-
-    fn stage_state(stage: &str) -> serde_json::Map<String, serde_json::Value> {
-        serde_json::json!({"stage": stage})
-            .as_object()
-            .unwrap()
-            .clone()
-    }
-
-    fn bail_state(class: &str) -> serde_json::Map<String, serde_json::Value> {
-        serde_json::json!({"class": class, "detail": "artifact not bound: hello"})
-            .as_object()
-            .unwrap()
-            .clone()
-    }
-
-    #[test]
-    fn child_failure_reason_prefers_bail_detail_with_class() {
-        let raw = stage_state("starting");
-        let bail = bail_state("wiring");
-        assert_eq!(
-            child_failure_reason(&raw, Some(&bail), 1),
-            "wiring: artifact not bound: hello"
-        );
-    }
-
-    #[test]
-    fn child_failure_reason_omits_other_class_prefix() {
-        let raw = stage_state("starting");
-        let bail = bail_state("other");
-        assert_eq!(
-            child_failure_reason(&raw, Some(&bail), 1),
-            "artifact not bound: hello"
-        );
-    }
-
-    #[test]
-    fn child_failure_reason_falls_back_to_stage_field() {
-        let raw = stage_state("run");
-        assert_eq!(child_failure_reason(&raw, None, 3), "stage run: exited 3");
-    }
-
-    #[test]
-    fn child_failure_reason_falls_back_to_bare_exit_code() {
-        let raw = stage_state("starting");
-        assert_eq!(child_failure_reason(&raw, None, 2), "exited 2");
     }
 }

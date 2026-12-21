@@ -82,9 +82,6 @@ pub(crate) use self::ops::{handle_chat_model, handle_compact};
 #[allow(unused_imports)]
 pub(crate) use self::chat::CurrentTurn;
 
-// RunState lives in `run_registry`.
-pub(crate) use self::run_registry::RunState;
-
 /// Validate `"id"` field from a JSON-RPC-style request against [`validate_gremlin_id`].
 pub(crate) fn valid_id(request: &Value) -> Result<&str, Value> {
     let id = request.get("id").and_then(|v| v.as_str()).unwrap_or("");

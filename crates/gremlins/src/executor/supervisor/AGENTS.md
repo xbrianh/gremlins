@@ -70,6 +70,20 @@ owner. Standalone parallel execution must share the same registry for claims and
 launches, including nested children. Registration hands exclusion to live
 membership and releases the claim before callers await child completion.
 
+Child transport is narrow: `LaunchResult` keeps both receivers private.
+`current_status()` clones a read-only status snapshot; consuming `wait()` gates
+its optional `ChildResult` on a terminal watch notification or disconnection. Executor completion
+queues `Gremlin::into_child_result()` before registry cleanup, preserving the
+existing ownership and send order without handing a writable Gremlin to the
+parent. The queued result cannot escape while the watch remains live and nonterminal,
+even if stop already removed membership but is still joining producers or draining
+writers. A disconnected nonterminal observation never authorizes success or outputs.
+An aborted executor can close the result channel, so terminal wait returns `None`
+rather than hanging. Stop never waits for this transport: it aborts and joins the
+task before publishing, preserving a queued workspace when send won the race.
+The child capability supplies assessment, terminal cursor observation, optional
+workspace path, and consuming cleanup only; it exposes no runtime or store.
+
 Resume uses `RunRegistry::resume_run`: acquire one exact-ID `InactiveRunClaim`,
 reject live membership before config/storage access, then lend it to
 `Gremlin::prepare_resume_claimed`. Gremlin owns config, recovery, one full
