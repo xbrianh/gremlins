@@ -93,6 +93,13 @@ pub struct GremlinStatus {
     recorded: Map<String, Value>,
 }
 
+/// Display the recorded definition without requiring a valid status or replaying history.
+pub(super) fn definition_name(tree: &Map<String, Value>) -> String {
+    let recorded = str_field(tree, "definition_path");
+    crate::core::discovery::definition_display_name(Path::new(&recorded))
+        .unwrap_or_else(|| str_field(tree, "kind"))
+}
+
 impl GremlinStatus {
     pub(crate) fn from_tree(id: &str, tree: &Map<String, Value>, state_dir: PathBuf) -> Self {
         let marker_absent =
@@ -112,9 +119,7 @@ impl GremlinStatus {
         let mut projected = tree.clone();
         state::projection::project(&mut projected);
         let tree = &projected;
-        let recorded = str_field(tree, "definition_path");
-        let definition = crate::core::discovery::definition_display_name(Path::new(&recorded))
-            .unwrap_or_else(|| str_field(tree, "kind"));
+        let definition = definition_name(tree);
         Self {
             id: id.to_owned(),
             status,

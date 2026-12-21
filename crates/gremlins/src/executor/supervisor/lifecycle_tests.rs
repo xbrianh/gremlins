@@ -1,6 +1,6 @@
 use super::*;
 use crate::events::{emit_corr_event, EventKind, Recv};
-use state::contracts::StateStore;
+use crate::executor::state::{self, contracts::StateStore};
 use std::sync::Arc;
 
 #[tokio::test]

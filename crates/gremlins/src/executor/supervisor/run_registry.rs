@@ -13,8 +13,6 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{oneshot, watch, RwLock};
 
-use serde_json::{Map, Value};
-
 use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::gremlin::{
@@ -23,7 +21,6 @@ use crate::executor::gremlin::{
 };
 use crate::executor::run::RunCompletion;
 use crate::executor::state;
-use crate::executor::str_field;
 use crate::executor::RunError;
 
 use super::lifecycle::reap_client_for;
@@ -98,9 +95,6 @@ pub(crate) struct RunHandle {
     pub state_tx: watch::Sender<RunState>,
     /// Interactive handle (supervisor → agent loop).
     interactive: InteractiveHandle,
-    /// State store handle for live state inspection, including runs in a
-    /// TempDir (ephemeral runs) rather than under config::state_root().
-    store: Arc<dyn state::contracts::StateStore + Send + Sync>,
     /// Exclusive authority for registered terminal completion.
     owner: TerminalOwner,
 }
@@ -119,16 +113,13 @@ pub(crate) struct RunState {
     pub started_at: String,
 }
 
-// ── Re-exports ──────────────────────────────────────────────────────────
+// ── Stop result ─────────────────────────────────────────────────────────
 
-/// Writer-side backing retained for run lifecycle operations.
-pub(crate) type StoreHandle = Arc<dyn state::contracts::StateStore + Send + Sync>;
-
-/// Terminal publication result for a run that was live and has been cleaned up.
+/// Terminal publication result and exact recorded model after live-run cleanup.
 #[derive(Debug)]
 pub(crate) enum StoppedRun {
-    Published,
-    PublicationFailed(String),
+    Published { model: String },
+    PublicationFailed { model: String, message: String },
 }
 
 // ── LaunchResult ──────────────────────────────────────────────────────
@@ -244,15 +235,6 @@ pub(crate) struct RunRegistry {
     /// Live pending-output scopes (in memory only, never serialized).
     pending_scopes: PendingScopes,
     controller_claims: ControllerClaims,
-}
-
-/// Pure helper shared with `state_view`: extract a human-readable definition
-/// name from a state tree.
-pub(crate) fn definition_name_from_tree(tree: &Map<String, Value>) -> String {
-    tree.get("definition_path")
-        .and_then(|v| v.as_str())
-        .and_then(|s| crate::core::discovery::definition_display_name(std::path::Path::new(s)))
-        .unwrap_or_else(|| str_field(tree, "kind"))
 }
 
 impl RunRegistry {
@@ -373,11 +355,11 @@ impl RunRegistry {
         &self,
         id: &str,
     ) -> Option<GremlinView<Result<GremlinStatus, RunError>>> {
-        let store = {
+        let observation = {
             let runs = self.runs.read().await;
-            runs.get(id).map(|handle| handle.store.clone())
+            runs.get(id).map(|handle| handle.owner.capture())
         }?;
-        Some(GremlinView::registered(id, store))
+        Some(observation.project())
     }
 
     pub(crate) async fn get_run_background_commands(
@@ -392,12 +374,12 @@ impl RunRegistry {
     }
 
     pub(super) async fn get_live_input(&self, id: &str) -> Option<LiveInput> {
-        let (interactive, store) = {
+        let (interactive, observation) = {
             let runs = self.runs.read().await;
             runs.get(id)
-                .map(|run| (run.interactive.clone(), run.store.clone()))
+                .map(|run| (run.interactive.clone(), run.owner.capture()))
         }?;
-        let status = GremlinView::registered(id, store).status_view();
+        let status = observation.project().status_view();
         Some(if status.is_ok_and(|status| status.kind == "chat") {
             LiveInput::Chat(interactive)
         } else {
@@ -586,14 +568,8 @@ impl RunRegistry {
         let previous = crate::events::run_log_level(id);
         if let Some(level) = requested {
             handle
-                .store
-                .try_patch(
-                    &[],
-                    &serde_json::Map::from_iter([(
-                        "log_level".to_string(),
-                        serde_json::json!(level.to_string()),
-                    )]),
-                )
+                .owner
+                .persist_log_level(level)
                 .map_err(|error| format!("failed to persist log level for {id}: {error}"))?;
             crate::events::set_run_log_level(id, level);
         }
@@ -627,6 +603,7 @@ impl RunRegistry {
             commands.stop_all().await;
         }
         handle.owner.flush_accounting().await;
+        let model = handle.owner.recorded_model();
         let publication = handle.owner.finish(1).await.publication;
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
         if let Some(tx) = handle.launch_outcome.take() {
@@ -638,19 +615,27 @@ impl RunRegistry {
         }
 
         Some(match publication {
-            Ok(()) => StoppedRun::Published,
+            Ok(()) => StoppedRun::Published { model },
             Err(error) => {
                 let diagnostic = terminal_publication_failure(id, &error);
-                StoppedRun::PublicationFailed(diagnostic)
+                StoppedRun::PublicationFailed {
+                    model,
+                    message: diagnostic,
+                }
             }
         })
     }
 
-    /// Stop a child run and run the full reap path: terminal state, store write,
-    /// and backend resource cleanup. A no-op when the id was not live.
+    /// Stop a child run and reap its captured recorded model after either live
+    /// publication outcome. A no-op when the id was not live.
     pub(crate) async fn stop_and_reap(self: &Arc<Self>, id: &str) {
-        if self.stop_run(id).await.is_some() {
-            reap_client_for(id);
+        if let Some(stopped) = self.stop_run(id).await {
+            let model = match stopped {
+                StoppedRun::Published { model } | StoppedRun::PublicationFailed { model, .. } => {
+                    model
+                }
+            };
+            reap_client_for(id, &model);
         }
     }
 
@@ -716,7 +701,6 @@ impl RunRegistry {
             Some(task),
             common.aborted,
             common.interactive,
-            common.store,
             common.owner,
             common.background_commands,
             initial,
@@ -751,7 +735,7 @@ impl RunRegistry {
         let corr_id = CorrId::new().with_run(&id);
         let common = launch_common(self, &mut gremlin);
         let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
-        let definition_name = definition_name_from_tree(&common.store.state_tree());
+        let definition_name = common.owner.definition_name();
 
         let (go_tx, go_rx) = oneshot::channel::<()>();
         let (child_tx, child_rx) = oneshot::channel();
@@ -780,7 +764,6 @@ impl RunRegistry {
                 Some(task),
                 common.aborted,
                 common.interactive,
-                common.store,
                 common.owner,
                 common.background_commands,
                 initial,
@@ -813,9 +796,7 @@ impl RunRegistry {
         if has_active_producers(handle) {
             return None;
         }
-        handle
-            .store
-            .patch(&[state::contracts::ACTIVE_INVOCATIONS.into()], &Map::new());
+        handle.owner.clear_stale_active_invocations();
         handle.cancel = cancel;
         Some(gremlin)
     }
@@ -839,7 +820,6 @@ impl RunRegistry {
                 None,
                 common.aborted,
                 common.interactive,
-                common.store,
                 common.owner,
                 common.background_commands,
                 RunState {
@@ -933,7 +913,6 @@ impl RunRegistry {
         task: Option<tokio::task::JoinHandle<()>>,
         aborted: Arc<AtomicBool>,
         interactive: InteractiveHandle,
-        store: StoreHandle,
         owner: TerminalOwner,
         background_commands: Option<crate::clients::tools::BackgroundCommands>,
         initial_state: RunState,
@@ -947,7 +926,6 @@ impl RunRegistry {
             task,
             aborted,
             interactive,
-            store,
             owner,
             background_commands,
             initial_state,
@@ -963,7 +941,6 @@ struct LaunchCommon {
     cancel: Option<Arc<CancelToken>>,
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
-    store: StoreHandle,
     owner: TerminalOwner,
     background_commands: Option<crate::clients::tools::BackgroundCommands>,
 }
@@ -991,10 +968,7 @@ fn has_active_producers(handle: &mut RunHandle) -> bool {
 }
 
 fn apply_persisted_log_level(gremlin: &Gremlin) {
-    let value = gremlin.state.store_handle().read_field("log_level");
-    let level = crate::events::RunLogLevel::from_json(value.as_ref())
-        .ok()
-        .flatten();
+    let level = gremlin.persisted_log_level();
     if let Some(level) = level {
         crate::events::set_run_log_level(&gremlin.id, level);
     } else {
@@ -1006,7 +980,6 @@ fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCo
     apply_persisted_log_level(gremlin);
     gremlin.runtime_config.registry = Some(Arc::clone(registry));
     let (interactive, _) = setup_gremlin_channels(gremlin);
-    let store = gremlin.state.store_handle();
     let owner = gremlin.transfer_registered_completion();
     let cancel = gremlin.cancel_token.clone();
     let aborted = Arc::new(AtomicBool::new(false));
@@ -1014,7 +987,6 @@ fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCo
         cancel,
         aborted,
         interactive,
-        store,
         owner,
         background_commands: gremlin.background_commands.clone(),
     }
@@ -1089,7 +1061,6 @@ fn insert_run_entry_inner(
     task: Option<tokio::task::JoinHandle<()>>,
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
-    store: StoreHandle,
     owner: TerminalOwner,
     background_commands: Option<crate::clients::tools::BackgroundCommands>,
     initial_state: RunState,
@@ -1104,7 +1075,6 @@ fn insert_run_entry_inner(
             aborted,
             state_tx,
             interactive,
-            store,
             owner,
             producer_done: Vec::new(),
             background_commands,
@@ -1300,6 +1270,7 @@ mod lifecycle_event_tests {
 #[cfg(test)]
 mod accounting_barrier_tests {
     use super::*;
+    use serde_json::Map;
 
     #[tokio::test]
     async fn stop_waits_for_external_chat_producer_without_holding_registry_lock() {
@@ -1319,7 +1290,7 @@ mod accounting_barrier_tests {
         let registry = Arc::new(RunRegistry::new(shutdown));
         let id = gremlin.id.to_string();
         let cancel = CancelToken::new();
-        let _gremlin = registry
+        let gremlin = registry
             .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
             .await;
         let mut state = registry
@@ -1373,11 +1344,20 @@ mod accounting_barrier_tests {
         drop(done_tx);
         assert!(!stopping.is_finished());
         assert_eq!(state.borrow().status, "running");
+        let updated_model = "openai/late-stop-model";
+        gremlin
+            .state
+            .try_patch(
+                &[],
+                &Map::from_iter([("model".into(), serde_json::json!(updated_model))]),
+            )
+            .unwrap();
         drop(last_done_tx); // panic/abort releases the barrier by sender destruction.
-        tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
             .await
             .unwrap()
             .unwrap();
+        assert!(matches!(stopped, Some(StoppedRun::Published { model }) if model == updated_model));
         state.changed().await.unwrap();
         assert_eq!(state.borrow().status, "stopped");
     }

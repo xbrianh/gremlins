@@ -161,7 +161,7 @@ drain in-flight store writers, including writes whose callers were aborted.
 
 **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed, every stream the run started is flushed and closed, and its terminal fields are set. This ordering applies to success, failure, stop and kill, but does not promise infallible persistence. The run joins every writer it starts before terminal publication; stop and kill also wait for the run task and its log writer. Never detach store-writing tasks. Out-of-band writers are not covered.
 
-`Gremlin` owns terminal-field meaning, run-error recording, persistence ordering and marker-collision policy. After channel/log setup and before dispatch or parking, `transfer_registered_completion` transfers one non-cloneable `TerminalOwner` to registry membership. It retains the exact backing store, the shared lazy accounting `OnceLock` (including collectors initialized later), and the same run log. Abort may destroy the worker without destroying terminal authority; no returned worker is needed for cleanup. The registry's inspection store is not terminal authority.
+`Gremlin` owns terminal-field meaning, run-error recording, persistence ordering and marker-collision policy. After channel/log setup and before dispatch or parking, `transfer_registered_completion` transfers one non-cloneable `TerminalOwner` to registry membership. It retains the exact backing store, the shared lazy accounting `OnceLock` (including collectors initialized later), and the same run log. Abort may destroy the worker without destroying terminal authority; no returned worker is needed for cleanup. Membership retains no second writable store: observation and named registered writes go through the owner. Its synchronous capture only retains owned identity and shared backing; consuming projection happens after the registry guard is released, including input classification. Status errors do not prevent other reads on that exact backing.
 
 The private borrowed execution body prepares, executes, completes a successful root cursor, establishes the worker accounting cut, emits the finished event, reaps clients and emits final usage in that order. The cut returns its adjusted exit and accounting result; it never drains, closes or publishes. Lifecycle reaches this body only through `drive_registered`, guarded by transferred authority, retaining separate execution and cut results for panic and bail handling.
 
@@ -188,7 +188,7 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 
 The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
-interactive handle, inspection store, and exclusive `TerminalOwner`).
+interactive handle, and exclusive `TerminalOwner`).
 `RunRegistry::claim_inactive_run(id)` on the owning `Arc` grants an exact-ID
 `InactiveRunClaim` after excluding live membership under the ID mutex. The registry
 alone constructs this non-cloneable token, retaining its issuing registry privately.
@@ -213,7 +213,7 @@ terminal bus event; observers cannot see an inactive gap before persistence.
 Terminal-publication failure yields a failed receipt, stopped watch state and
 one failure event. Stop instead removes membership before joins and releases
 the map lock, then aborts/joins the worker, joins admitted producers and background
-commands, establishes the extra accounting cut, and consumes the retained owner.
+commands, establishes the extra accounting cut, captures the current recorded model from the retained owner, and consumes that owner. Both stop publication outcomes carry this exact model to lifecycle client parsing and reaping; live stop never reopens backing by ID. Only session retirement may inspect persisted status when membership was absent, and an empty live model never triggers persisted fallback.
 Never await producer joins under the map lock.
 
 `LaunchResult` keeps its watch and result transport private. `current_status()`

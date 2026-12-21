@@ -586,8 +586,8 @@ pub(crate) async fn handle_cancel_chat(
             }
             handle.cancel.cancel();
             let stopped = registry.stop_run(&handle.id).await;
-            if let Some(StoppedRun::PublicationFailed(diagnostic)) = stopped {
-                response = error_response(&diagnostic);
+            if let Some(StoppedRun::PublicationFailed { message, .. }) = stopped {
+                response = error_response(&message);
             }
         }
         let _ = writer.write_json_line(&response).await;

@@ -126,15 +126,15 @@ Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle
 - A `watch::Sender<RunState>` for status broadcasts
-- One non-cloneable `TerminalOwner` owner for terminal completion
+- One non-cloneable `TerminalOwner` retaining registered backing and terminal authority
 - An `InteractiveHandle` for observation and exact execution inbox lookup
-- The gremlin's `StateStore` for live inspection, not terminal publication
 - An optional shared `BackgroundCommands` table (session chat only)
 
 After `setup_gremlin_channels` installs interactive channels and the run log,
 `launch_common` asks Gremlin to transfer one `TerminalOwner`, before
 worker dispatch or chat parking. Gremlin defines this non-cloneable owner and
-its persistence policy. It retains the exact backing store, the shared lazy
+its persistence policy. The registry keeps no separate writable backing carrier.
+The owner retains the exact backing store, the shared lazy
 accounting `OnceLock` (so a later-created collector is still covered), and the
 same run log. Membership retains it even when abort destroys the worker; no
 returned worker or child-result transport is required to finish. Lifecycle uses
@@ -165,7 +165,9 @@ run task and joining admitted chat producers. Never join them under the map
 lock: completion callbacks also acquire it. Stop then stops table-owned commands.
 The table signals every process group before awaiting any pump; pumps reap,
 drain output, and close streams. Only after these joins does the retained owner
-establish an extra accounting cut through the shared lazy collector. Consuming
+establish an extra accounting cut through the shared lazy collector. Immediately
+before consuming finish, stop captures the owner's current recorded model using
+its string-read semantics, without constructing a client. Consuming
 `TerminalOwner::finish` drains store writers, releases its accounting slot,
 closes/joins the run log, removes the registered run log-level override even if
 close fails, and invokes Gremlin's private publisher exactly once:
@@ -179,9 +181,15 @@ result to resolve receipts. Publication failure never skips cleanup or restores
 live membership: watch receives
 `stopped`, and any first-launch receipt receives `Failure`, not `Stopped`.
 `stop_run` returns `None` only for an absent run; a removed live run returns
-`StoppedRun::Published` or `StoppedRun::PublicationFailed(diagnostic)`. Callers reap
-on either result. Only `Published` permits a caller-owned `RunStopped` event or
-successful stop response; failed publication is not an already-terminal fallback.
+`StoppedRun::Published { model }` or `StoppedRun::PublicationFailed { model, message }`.
+Callers reap on either result using that exact captured model, including when it
+is empty; live reaping never reopens state by ID. Lifecycle owns client parsing,
+the empty-model skip, parse warnings and `reap_all`. Only `Published` permits a
+caller-owned `RunStopped` event or successful stop response; failed publication
+is not an already-terminal fallback. Session retirement alone may inspect a
+persisted `GremlinView` for the recorded model when membership was absent; it
+skips missing or unreadable state and keeps parked workers alive until retirement
+finishes. An empty live model never triggers persisted fallback.
 
 The `RunLog` worker owns the lossless bus subscription and lazily opens the sole
 run log append stream for a nonempty batch. It batches queued durable appends
@@ -299,8 +307,10 @@ Retired-run events and stale replies must be ignored.
 
 - **`RunRegistry` is the only authority on liveness.** A gremlin is "live" iff
   it has an entry in the map. `contains_run` answers membership without reading
-  state. `get_run_view` captures the backing under the run-map lock, releases
-  the lock, then constructs a read-only `GremlinView::registered`. Artifact and
+  state. `get_run_view` asks `TerminalOwner` to capture owned identity and shared
+  exact backing under the run-map lock without storage reads, status construction
+  or runtime setup. After releasing the lock it consumes that opaque read-only
+  observation into a fallible-status `GremlinView` exactly once. Artifact and
   definition readers resolve registered backing first, returning it even if status
   validation failed, then fall back to `GremlinView::persisted`. Persisted opens
   return an optional view; the resolver returns a view or wire error, mapping
@@ -334,7 +344,7 @@ Retired-run events and stale replies must be ignored.
 - **Control is exclusive per exact execution.** `RunRegistry::get_live_input`
   captures the interactive handle and its exact registered backing in one map
   lookup under one read lock. After releasing the lock, it consumes the local
-  `GremlinView::registered` status projection to classify only kind `chat` as
+  pending observation's status projection to classify only kind `chat` as
   chat; empty checkpoints, missing kinds and non-string kinds remain non-chat.
   Only a classified interactive handle escapes, never a store, view or run watch.
   The registry owns kind classification, not session authorization: `SessionState`

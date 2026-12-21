@@ -7,7 +7,6 @@ use crate::clients::interactive::{InteractiveHandle, InteractiveSessionFactory};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
-use crate::executor::state;
 
 use crate::events::{init_bus, CorrId, SubscriberRegistration};
 
@@ -78,14 +77,12 @@ pub(crate) async fn run_gremlin_task(
 
 // ── Terminal reap ──────────────────────────────────────────────────────
 
-pub(crate) fn reap_client_for(id: &str) {
-    let spec = state::StateData::open(id)
-        .map(|sd| sd.read_str("model"))
-        .unwrap_or_default();
+/// Reap the client recorded on the completed attempt, without reopening by ID.
+pub(crate) fn reap_client_for(id: &str, spec: &str) {
     if spec.is_empty() {
         return;
     }
-    match Client::parse(&spec) {
+    match Client::parse(spec) {
         Ok(client) => client.reap_all(id),
         Err(e) => log::warn!("reap_client_for {id}: failed to parse model spec {spec:?}: {e}"),
     }

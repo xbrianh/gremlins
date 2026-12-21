@@ -31,32 +31,39 @@ impl GremlinView {
     }
 }
 
-impl GremlinView<Result<GremlinStatus, RunError>> {
-    /// Capture a registered attempt without recovery or reopening by identity.
-    pub(in crate::executor) fn registered(
-        id: &str,
-        store: Arc<dyn StateStore + Send + Sync>,
-    ) -> Self {
-        let state = StateData::from_shared(Some(id.into()), store);
+/// An exact registered backing retained without reading or projecting it.
+/// Construction stays inside Gremlin; projection consumes the observation.
+pub(in crate::executor) struct RegisteredObservation {
+    id: GremlinId,
+    store: Arc<dyn StateStore + Send + Sync>,
+}
+
+impl RegisteredObservation {
+    pub(super) fn capture(id: GremlinId, store: Arc<dyn StateStore + Send + Sync>) -> Self {
+        Self { id, store }
+    }
+
+    /// Project only after releasing the registry membership guard.
+    pub(in crate::executor) fn project(self) -> GremlinView<Result<GremlinStatus, RunError>> {
+        let Self { id, store } = self;
+        let state = StateData::from_shared(Some(id.as_str().into()), store);
         let tree = state.store_ref().checkpoint_tree();
         let status = if tree.is_empty() {
             Err(RunError::Message("state is empty".into()))
         } else {
             Ok(GremlinStatus::live(
-                id,
+                id.as_str(),
                 &tree,
                 state.store_ref().state_uri_display().into(),
                 state.store_ref().artifact_uri_display().into(),
                 state.stage_error(),
             ))
         };
-        Self {
-            id: GremlinId(id.into()),
-            state,
-            status,
-        }
+        GremlinView { id, state, status }
     }
+}
 
+impl GremlinView<Result<GremlinStatus, RunError>> {
     /// Resolve persisted existence independently of status validity.
     pub(crate) fn persisted(id: &str) -> Result<Option<Self>, RunError> {
         let id = validate_gremlin_id(id).map_err(RunError::Message)?;

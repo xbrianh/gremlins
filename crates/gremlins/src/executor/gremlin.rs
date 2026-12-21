@@ -506,6 +506,36 @@ pub(in crate::executor) struct TerminalOwner {
 }
 
 impl TerminalOwner {
+    /// Retain the exact registered attempt without accessing its backing.
+    pub(in crate::executor) fn capture(&self) -> view::RegisteredObservation {
+        view::RegisteredObservation::capture(self.id.clone(), Arc::clone(&self.store))
+    }
+
+    /// Read the recorded definition label without status projection or history replay.
+    pub(in crate::executor) fn definition_name(&self) -> String {
+        status::definition_name(&self.store.checkpoint_tree())
+    }
+
+    pub(in crate::executor) fn persist_log_level(
+        &self,
+        level: crate::events::RunLogLevel,
+    ) -> Result<(), StateError> {
+        self.store.try_patch(
+            &[],
+            &Map::from_iter([("log_level".into(), Value::String(level.to_string()))]),
+        )
+    }
+
+    /// A registered chat may redrive only after its previous producers have exited.
+    pub(in crate::executor) fn clear_stale_active_invocations(&self) {
+        self.store.patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
+    }
+
+    /// Capture the recorded model after stop's producer and accounting barriers.
+    pub(in crate::executor) fn recorded_model(&self) -> String {
+        self.store.read_str("model")
+    }
+
     pub(in crate::executor) fn record_error(&self, detail: &str) {
         Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
     }
@@ -569,6 +599,14 @@ impl TerminalOwner {
 }
 
 impl Gremlin {
+    /// Decode the launching worker's saved policy; absent or invalid means no override.
+    pub(in crate::executor) fn persisted_log_level(&self) -> Option<crate::events::RunLogLevel> {
+        let value = self.state.read_field("log_level");
+        crate::events::RunLogLevel::from_json(value.as_ref())
+            .ok()
+            .flatten()
+    }
+
     /// Transfer once, after channel setup and before dispatch or parking.
     pub(in crate::executor) fn transfer_registered_completion(&mut self) -> TerminalOwner {
         assert!(

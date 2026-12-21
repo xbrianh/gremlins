@@ -269,13 +269,16 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
     let stopped = registry.stop_run(id).await;
 
     if let Some(stopped) = stopped {
-        super::super::lifecycle::reap_client_for(id);
         return match stopped {
-            StoppedRun::Published => {
+            StoppedRun::Published { model } => {
+                super::super::lifecycle::reap_client_for(id, &model);
                 emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
                 ok_response(serde_json::json!({"id": id, "status": "stopping"}))
             }
-            StoppedRun::PublicationFailed(diagnostic) => error_response(&diagnostic),
+            StoppedRun::PublicationFailed { model, message } => {
+                super::super::lifecycle::reap_client_for(id, &model);
+                error_response(&message)
+            }
         };
     }
 
