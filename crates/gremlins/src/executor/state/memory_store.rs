@@ -153,11 +153,12 @@ impl MemoryStore {
 
 #[async_trait::async_trait]
 impl StateStore for MemoryStore {
-    async fn publish_stage_outputs(
+    async fn publish_stage_outputs_cancellable(
         &self,
         _local: &dyn StateStore,
         _produced_keys: &[String],
         _cursor_path: &[String],
+        _cancellation: Option<super::contracts::CancellationToken>,
     ) -> Result<(), StateError> {
         unreachable!("resume publication tests do not execute stages")
     }

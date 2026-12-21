@@ -173,14 +173,15 @@ impl StateStore for CountingStore {
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
 
-    async fn publish_stage_outputs(
+    async fn publish_stage_outputs_cancellable(
         &self,
         local: &dyn StateStore,
         produced_keys: &[String],
         path: &[String],
+        cancellation: Option<crate::executor::state::contracts::CancellationToken>,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_stage_outputs(local, produced_keys, path)
+            .publish_stage_outputs_cancellable(local, produced_keys, path, cancellation)
             .await
     }
     async fn publish_branch_outputs(

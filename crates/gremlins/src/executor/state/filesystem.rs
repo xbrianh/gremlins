@@ -350,16 +350,6 @@ impl StateStore for FileSystemStateStore {
         progress::publish_branch(self, local, branch_path, namespace).await
     }
 
-    async fn publish_stage_outputs(
-        &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
-        cursor_path: &[String],
-    ) -> Result<(), StateError> {
-        self.publish_stage_outputs_cancellable(local, produced_keys, cursor_path, None)
-            .await
-    }
-
     async fn publish_stage_outputs_cancellable(
         &self,
         local: &dyn StateStore,

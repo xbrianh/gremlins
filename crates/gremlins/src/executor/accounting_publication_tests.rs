@@ -126,14 +126,15 @@ impl StateStore for PublicationStore {
     async fn drain_writers(&self) {
         self.inner.drain_writers().await;
     }
-    async fn publish_stage_outputs(
+    async fn publish_stage_outputs_cancellable(
         &self,
         local: &dyn StateStore,
         produced_keys: &[String],
         path: &[String],
+        cancellation: Option<crate::executor::state::contracts::CancellationToken>,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_stage_outputs(local, produced_keys, path)
+            .publish_stage_outputs_cancellable(local, produced_keys, path, cancellation)
             .await
     }
     async fn publish_branch_outputs(

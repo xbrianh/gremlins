@@ -530,11 +530,12 @@ pub trait StateStore: Send + Sync + Debug {
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
 
     /// Publish a primitive's produced bindings and progress in one durable snapshot.
-    async fn publish_stage_outputs(
+    async fn publish_stage_outputs_cancellable(
         &self,
         local: &dyn StateStore,
         produced_keys: &[String],
         cursor_path: &[String],
+        cancellation: Option<CancellationToken>,
     ) -> Result<(), StateError>;
 
     /// Publish a branch's namespaced outputs and completion in one durable snapshot.
@@ -545,24 +546,6 @@ pub trait StateStore: Send + Sync + Debug {
         branch_path: &[String],
         namespace: &str,
     ) -> Result<(), StateError>;
-
-    /// Cancellable publication, compatible with existing backend implementations.
-    async fn publish_stage_outputs_cancellable(
-        &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
-        cursor_path: &[String],
-        cancellation: Option<CancellationToken>,
-    ) -> Result<(), StateError> {
-        if cancellation
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            return Err(StateError::Other("stage publication cancelled".into()));
-        }
-        self.publish_stage_outputs(local, produced_keys, cursor_path)
-            .await
-    }
 
     /// Conditionally publish a complete checkpoint and its assigned immutable payload.
     /// Under one writer lock, refuse pending recovery, validate the selected attempt,

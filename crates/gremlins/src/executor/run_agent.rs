@@ -551,25 +551,11 @@ pub(crate) async fn run_agent_with_client(
             .await
             .map_err(|error| agent_commit_err(error, &prepared.name))?;
 
-        if gremlin
-            .cancel_token
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            return Err(RunError::Cancelled);
-        }
-        // Publish outputs and progress in one durable snapshot.
         gremlin
-            .state
-            .store_ref()
-            .publish_stage_outputs_cancellable(
-                local_registry.as_ref(),
-                &produced_keys,
-                &crate::executor::state::progress::primitive_cursor_path(gremlin.state.store_ref()),
-                gremlin.cancel_token.clone(),
-            )
-            .await
-            .map_err(|error| stage_failed(&prepared.name, error))?;
+            .publish_primitive_outputs(local_registry.as_ref(), &produced_keys, |error| {
+                stage_failed(&prepared.name, error)
+            })
+            .await?;
 
         if gremlin.runtime_config.clear_scratchpad {
             if let Err(error) = gremlin.clear_scratchpad() {

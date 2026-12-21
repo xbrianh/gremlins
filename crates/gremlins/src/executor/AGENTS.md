@@ -24,6 +24,7 @@ semantics. Keep those seams intact.
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, and conditional publication or rewind fork. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
+| `gremlin/progress.rs` | Worker-owned cursor transitions and primitive output publication. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
@@ -341,6 +342,17 @@ existing writer lock as other state mutations. Successful replacement is durable
 through file sync, atomic rename and directory sync before returning. Scoped and
 test wrappers delegate both operations unchanged; storage does not interpret
 checkpoint fields or own lifecycle policy.
+
+`Gremlin::publish_primitive_outputs` in `gremlin/progress.rs` receives exactly the
+produced keys returned by a successful local agent or exec commit, never inferred
+from checkout keys, bindings or permissions. Runners retain the checkout through
+the await and supply only stage-specific storage error conversion. Gremlin checks
+its cancellation token before observing its own current cursor, follows only
+enclosing sequence child frames, and publishes on its exact retained backing with
+that same token, including for empty produced lists. Storage and forwarding stores
+carry the token through the final post-lock commit check; late storage failures
+retain the caller's stage context rather than becoming early cancellation.
+Branch publication remains separate in `gremlin/workspace.rs`.
 
 `Gremlin::enter_cursor` and `Gremlin::complete_cursor` own entry and completion
 meaning, checked snapshot decoding, planning and conditional publication on the

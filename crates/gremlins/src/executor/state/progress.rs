@@ -50,17 +50,6 @@ pub(crate) fn branch_cursor_frame(name: &str, cursor_run_id: Option<&Value>) -> 
     frame
 }
 
-/// A fork owns its cursor, so a primitive only traverses enclosing sequences.
-pub(crate) fn primitive_cursor_path(state: &dyn StateStore) -> Vec<String> {
-    let mut frame = state.read_field("cursor").unwrap_or(Value::Null);
-    let mut path = Vec::new();
-    while let Some(child) = frame.get("child").cloned() {
-        path.push("child".into());
-        frame = child;
-    }
-    path
-}
-
 const OUTPUTS: &str = "published_outputs";
 
 pub(super) fn merge_outputs(state: &Map<String, Value>, registry: &mut HashMap<String, String>) {
@@ -897,7 +886,7 @@ mod tests {
             .unwrap();
         let before = main.state_tree();
         assert!(main
-            .publish_stage_outputs(&local, &local.keys().await, &[])
+            .publish_stage_outputs_cancellable(&local, &local.keys().await, &[], None)
             .await
             .is_err());
         assert_eq!(main.state_tree(), before);
@@ -928,7 +917,7 @@ mod tests {
             .unwrap();
         let before = main.state_tree();
         assert!(main
-            .publish_stage_outputs(&local, &local.keys().await, &[])
+            .publish_stage_outputs_cancellable(&local, &local.keys().await, &[], None)
             .await
             .is_err());
         assert!(!main.is_registered("artifact://fresh").await);
@@ -952,7 +941,7 @@ mod tests {
         .unwrap();
         let checkout = main.checkout_registry(&[input.into()]).await.unwrap();
         assert_eq!(checkout.store.content(input, None).await.unwrap(), "plan");
-        main.publish_stage_outputs(checkout.store.as_ref(), &[], &[])
+        main.publish_stage_outputs_cancellable(checkout.store.as_ref(), &[], &[], None)
             .await
             .unwrap();
         let snapshot = main.state_tree();
@@ -978,7 +967,7 @@ mod tests {
             .write_into_registry(&Uri::parse(&keys[0]).unwrap(), "output")
             .await
             .unwrap();
-        main.publish_stage_outputs(checkout.store.as_ref(), &keys[..1], &[])
+        main.publish_stage_outputs_cancellable(checkout.store.as_ref(), &keys[..1], &[], None)
             .await
             .unwrap();
         assert_eq!(main.content(&keys[0], None).await.unwrap(), "output");
@@ -1005,9 +994,14 @@ mod tests {
                 .unwrap();
         }
         let publishing_cursor = main.state_tree()["cursor"].clone();
-        main.publish_stage_outputs(&local, &local.keys().await, &["child".into()])
-            .await
-            .unwrap();
+        main.publish_stage_outputs_cancellable(
+            &local,
+            &local.keys().await,
+            &["child".into()],
+            None,
+        )
+        .await
+        .unwrap();
         let snapshot = main.state_tree();
         assert_eq!(snapshot["cursor"]["child_index"], 2);
         assert_eq!(snapshot["cursor"]["iteration"], 2);
@@ -1029,7 +1023,9 @@ mod tests {
         assert_eq!(reopened.keys().await.len(), 2);
         assert_eq!(reopened.state_tree(), snapshot);
         let empty = store(&temp.path().join("empty"));
-        main.publish_stage_outputs(&empty, &[], &[]).await.unwrap();
+        main.publish_stage_outputs_cancellable(&empty, &[], &[], None)
+            .await
+            .unwrap();
         let completed = main.state_tree();
         assert_eq!(completed["cursor"]["done"], true);
         assert_eq!(
@@ -1060,10 +1056,11 @@ mod tests {
                 .unwrap();
             let main = main.clone();
             tasks.push(tokio::spawn(async move {
-                main.publish_stage_outputs(
+                main.publish_stage_outputs_cancellable(
                     &local,
                     &local.keys().await,
                     &["branches".into(), name.into()],
+                    None,
                 )
                 .await
                 .unwrap();

@@ -126,16 +126,6 @@ impl StateStore for ScopedFileSystemStateStore {
 
     // --- state methods: delegate to inner ---
 
-    async fn publish_stage_outputs(
-        &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
-        cursor_path: &[String],
-    ) -> Result<(), StateError> {
-        self.inner
-            .publish_stage_outputs(local, produced_keys, cursor_path)
-            .await
-    }
     async fn publish_branch_outputs(
         &self,
         local: &dyn StateStore,

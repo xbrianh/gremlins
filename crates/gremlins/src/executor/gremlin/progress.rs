@@ -2,6 +2,41 @@ use super::*;
 use crate::executor::state::contracts::CheckpointSnapshot;
 
 impl Gremlin {
+    pub(in crate::executor) async fn publish_primitive_outputs(
+        &self,
+        local: &dyn StateStore,
+        produced_keys: &[String],
+        publication_error: impl FnOnce(StateError) -> RunError,
+    ) -> Result<(), RunError> {
+        if self
+            .cancel_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(RunError::Cancelled);
+        }
+
+        let store = self.state.store_ref();
+        let mut frame = store.read_field("cursor").unwrap_or(Value::Null);
+        let mut path = Vec::new();
+        while frame.get("type").and_then(Value::as_str) == Some("sequence") {
+            let Some(child) = frame.get("child").cloned() else {
+                break;
+            };
+            path.push("child".into());
+            frame = child;
+        }
+        store
+            .publish_stage_outputs_cancellable(
+                local,
+                produced_keys,
+                &path,
+                self.cancel_token.clone(),
+            )
+            .await
+            .map_err(publication_error)
+    }
+
     pub(in crate::executor) fn complete_cursor(&self, path: &[String]) -> Result<(), StateError> {
         let (snapshot, first) = self.observe_cursor_completion()?;
         self.commit_cursor_completion(path, snapshot, first)
