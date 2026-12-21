@@ -3545,6 +3545,8 @@ async fn invoke_read_budget_policy_table() {
     std::fs::write(dir.join("single.txt"), &single_line).unwrap();
     std::fs::write(dir.join("small.txt"), "alpha\nbeta\n").unwrap();
     let suggested_limit = regex::Regex::new(r"limit\s*[=:]\s*(\d+)").unwrap();
+    let first_line = regex::Regex::new(r"(?i)\bline\s+1\b").unwrap();
+    let single_line_description = regex::Regex::new(r"(?i)\b(alone|single)\b").unwrap();
     for case in cases {
         let mut c = ctx(&dir);
         c.max_read_tokens = std::num::NonZeroU64::new(512).unwrap();
@@ -3634,12 +3636,7 @@ async fn invoke_read_budget_policy_table() {
         }
         if case.name == "single oversized line" {
             assert!(
-                regex::Regex::new(r"(?i)\bline\s+1\b")
-                    .unwrap()
-                    .is_match(&result)
-                    && regex::Regex::new(r"(?i)\b(alone|single)\b")
-                        .unwrap()
-                        .is_match(&result),
+                first_line.is_match(&result) && single_line_description.is_match(&result),
                 "{result}"
             );
             assert!(!result.contains("1|"), "{result}");
