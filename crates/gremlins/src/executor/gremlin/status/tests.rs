@@ -1,6 +1,6 @@
 use super::*;
-use crate::executor::gremlin::definition_read::{definition_bytes_from_store, DefinitionReadError};
-use crate::executor::gremlin::{Gremlin, GremlinView};
+use crate::executor::gremlin::definition_read::DefinitionReadError;
+use crate::executor::gremlin::GremlinView;
 use crate::executor::state::contracts::StateStore;
 use crate::executor::state::FileSystemStateStore;
 use crate::test_support::Sandbox;
@@ -205,9 +205,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
         json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}}),
     );
     std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
-    let gremlin = Gremlin::from("gr-status").unwrap();
-    assert!(gremlin.definition.is_stub());
-    let view = gremlin.status_view();
+    let view = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(view.status, "running");
     assert_eq!(list_runs()[0].view.status, "running");
     assert_eq!(view.common_json()["status"], "running");
@@ -239,7 +237,6 @@ fn status_view_is_typed_and_preserves_output_keys() {
     assert!(!common.contains_key("bail_info"));
     assert_eq!(view.info_json().len(), 18);
     assert_eq!(view.info_json()["bail_info"], Value::Null);
-    assert!(gremlin.definition.is_stub());
     store.patch(
         &[],
         json!({"status": "done", "exit_code": 7})
@@ -247,7 +244,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
             .unwrap(),
     );
     std::fs::write(store.root_dir().join("finished"), b"").unwrap();
-    let terminal = gremlin.status_view();
+    let terminal = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(terminal.status, "done");
     assert_eq!(terminal.exit_code(), Some(7));
 }
@@ -302,7 +299,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
         }
         let before = store.state_tree();
         assert_eq!(
-            Gremlin::from(&id).unwrap().status_view().status,
+            GremlinView::from(&id).unwrap().status_view().status,
             expected,
             "{id}"
         );
@@ -330,7 +327,7 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
     std::os::unix::fs::symlink(state::contracts::FINISHED_MARKER, &marker).unwrap();
     assert!(marker.try_exists().is_err());
     assert_eq!(
-        Gremlin::from("gr-marker-error")
+        GremlinView::from("gr-marker-error")
             .unwrap()
             .status_view()
             .status,
@@ -343,12 +340,11 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
 fn definition_bytes_revision_is_authoritative() {
     let _sandbox = Sandbox::new();
     let store = create("gr-definition", json!({}));
-    let gremlin = Gremlin::from("gr-definition").unwrap();
+    let gremlin = GremlinView::from("gr-definition").unwrap();
     let committed = br#"{"stages":[]}"#;
     store.initialize_definition(committed).unwrap();
     std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), committed);
-    assert_eq!(definition_bytes_from_store(&store).unwrap(), committed);
     for revision in [Value::Null, json!(42), json!("missing"), json!("")] {
         store.patch(
             &[],
@@ -380,7 +376,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
         .initialize_definition(&serde_json::to_vec(&saved).unwrap())
         .unwrap();
     std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
-    let gremlin = Gremlin::from("gr-snapshot").unwrap();
+    let gremlin = GremlinView::from("gr-snapshot").unwrap();
     let before = store.state_tree();
     let mut definition = gremlin.definition_snapshot().unwrap();
     assert_eq!(definition.name(), "saved");
@@ -413,7 +409,7 @@ fn definition_snapshot_rejects_corrupt_saved_bytes() {
     let _sandbox = Sandbox::new();
     let store = create("gr-corrupt-snapshot", json!({}));
     store.initialize_definition(b"not a definition").unwrap();
-    let gremlin = Gremlin::from("gr-corrupt-snapshot").unwrap();
+    let gremlin = GremlinView::from("gr-corrupt-snapshot").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), b"not a definition");
     let error = gremlin.definition_snapshot().unwrap_err();
     assert!(matches!(
@@ -515,11 +511,9 @@ fn listings_and_info_project_active_nested_cursor_without_writing_state() {
         assert_eq!(runs[0].view.info_json()["stage"], "work");
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
-        let gremlin = Gremlin::from(id).unwrap();
-        let info = gremlin.status_view().info_json();
+        let info = GremlinView::from(id).unwrap().status_view().info_json();
         assert_eq!(info["status"], "running");
         assert_eq!(info["stage"], "work");
-        assert!(gremlin.definition.is_stub());
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

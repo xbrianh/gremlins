@@ -530,11 +530,6 @@ impl Gremlin {
         usage_ledger(&self.state)
     }
 
-    /// Read the authoritative committed definition.
-    pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
-        definition_bytes_from_store(self.state.store_ref())
-    }
-
     /// Parse the saved definition without initializing or advancing the runtime.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
         definition_snapshot_from_store(self.state.store_ref())
