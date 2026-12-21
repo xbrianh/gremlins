@@ -341,6 +341,15 @@ impl ConversationIdentity {
     }
 }
 
+/// One command form or skill hint, prepared without rendering or I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooltipRow {
+    pub invocation: String,
+    pub summary: String,
+    pub applies: bool,
+    pub highlighted: bool,
+}
+
 /// Shared read-only state handed to widget measurement and rendering.
 pub struct RenderContext<'a> {
     pub now: chrono::DateTime<chrono::Utc>,
@@ -368,6 +377,7 @@ pub struct RenderContext<'a> {
     pub watch_tree: Option<&'a super::stage_tree::StageTree>,
     pub watch_follow_error: Option<&'a str>,
     pub completion_preview: Option<&'a str>,
+    pub tooltip: Option<&'a [TooltipRow]>,
     pub history_search: Option<HistorySearchRender<'a>>,
 }
 

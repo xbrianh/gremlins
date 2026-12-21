@@ -18,6 +18,7 @@
 pub use crate::tui::render_context::{HistorySearchRender, RenderContext};
 use ratatui::{buffer::Buffer, layout::Rect, text::Line};
 
+mod command_tooltip;
 mod info_bar;
 mod input_bar;
 mod layout;
@@ -25,6 +26,7 @@ mod lines;
 mod streaming;
 mod transcript;
 
+pub(crate) use command_tooltip::render_command_tooltip;
 pub use info_bar::InfoBarWidget;
 pub use input_bar::InputBarWidget;
 pub(crate) use layout::layout_widgets;

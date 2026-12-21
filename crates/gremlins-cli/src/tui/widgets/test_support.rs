@@ -38,6 +38,7 @@ pub(super) fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> 
         watch_tree: None,
         watch_follow_error: None,
         completion_preview: None,
+        tooltip: None,
         history_search: None,
     }
 }

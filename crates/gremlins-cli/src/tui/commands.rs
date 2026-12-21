@@ -7,9 +7,9 @@ enum Applicability {
     SelectedExecution,
 }
 
-struct CommandForm {
+pub(super) struct CommandForm {
     arguments: &'static str,
-    summary: &'static str,
+    pub(super) summary: &'static str,
     applicability: Applicability,
 }
 
@@ -177,26 +177,37 @@ pub(super) fn builtin_names<'a>() -> impl Iterator<Item = &'a str> {
     COMMAND_DESCRIPTIONS.iter().map(|command| command.name)
 }
 
-fn invocation_text(name: &str, form: &CommandForm) -> String {
-    if form.arguments.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("/{name} {}", form.arguments)
+impl CommandForm {
+    pub(super) fn applies(&self, controllable: bool) -> bool {
+        match self.applicability {
+            Applicability::Always => true,
+            Applicability::OutsideSelectedExecution => !controllable,
+            Applicability::SelectedExecution => controllable,
+        }
     }
+
+    pub(super) fn invocation_text(&self, name: &str) -> String {
+        if self.arguments.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {}", self.arguments)
+        }
+    }
+}
+
+pub(super) fn command_forms(name: &str) -> Option<&'static [CommandForm]> {
+    COMMAND_DESCRIPTIONS
+        .iter()
+        .find(|command| command.name == name)
+        .map(|command| command.forms)
 }
 
 /// All documented forms, without an input echo (including context-specific forms).
 pub(super) fn usage_lines(name: &str) -> Vec<String> {
-    COMMAND_DESCRIPTIONS
-        .iter()
-        .find(|command| command.name == name)
+    command_forms(name)
         .into_iter()
-        .flat_map(|command| {
-            command
-                .forms
-                .iter()
-                .map(move |form| format!("usage: {}", invocation_text(command.name, form)))
-        })
+        .flatten()
+        .map(|form| format!("usage: {}", form.invocation_text(name)))
         .collect()
 }
 
@@ -242,7 +253,7 @@ pub enum CommandResult {
     Background { action: String, id: Option<String> },
 }
 
-fn skill_invocation(rest: &str) -> Option<SkillInvocation> {
+pub(super) fn skill_invocation(rest: &str) -> Option<SkillInvocation> {
     let rest = rest.trim_start();
     let mut quote = None;
     let mut escaped = false;
@@ -519,7 +530,7 @@ fn append_command_help(lines: &mut Vec<String>, applicability: Applicability) {
             if form.applicability == applicability {
                 lines.push(format!(
                     "  {} — {}",
-                    invocation_text(command.name, form),
+                    form.invocation_text(command.name),
                     form.summary
                 ));
             }
@@ -569,6 +580,9 @@ fn help_text() -> Vec<String> {
             .to_string(),
         "  Ctrl+G           — open external editor".to_string(),
         "  Tab              — complete command and skill names or filepaths (Shift+Tab cycles back)".to_string(),
+        "  /                — show matching commands and skills with arguments and descriptions".to_string(),
+        "  Selected command hints remain visible while typing arguments; unavailable forms are dimmed.".to_string(),
+        "  Esc              — hide hints without changing the draft or interrupting; hidden until the first word changes".to_string(),
         "".to_string(),
         "scrolling: use terminal scrollback / tmux copy mode".to_string(),
     ]);

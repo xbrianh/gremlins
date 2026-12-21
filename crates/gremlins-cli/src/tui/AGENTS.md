@@ -138,6 +138,12 @@ Interrupts hold automatic wakes until an explicit operator prompt; `/clear`
 drops both due and held wake state. Background ownership remains
 chat-only; headless and nested Task execution are unchanged.
 
+### Slash completion
+
+Typing `/` automatically opens a panel of matching command and skill names with argument hints and descriptions. Tab cycles forward through names and highlights the current choice; Shift+Tab cycles backward. Preserve existing filepath completion. Once arguments are entered, retain the command or skill's argument tooltip.
+
+Esc consumes only the panel dismissal: preserve the draft and do not interrupt execution. Keep the panel hidden until the first word changes; a second Esc follows normal handling.
+
 ### Controls
 
 `/pause` pauses; `/step` and `/continue` single-step one turn. Bare `/resume-execution` resumes autonomous execution. Selected `/quit` also resumes; `/quit <reason>` and `/bail <reason>` bail with that reason. Outside a selected execution, `/quit` exits the TUI.
@@ -148,6 +154,7 @@ chat-only; headless and nested Task execution are unchanged.
 - Main-screen rendering uses diff-driven double buffering. `invalidate()` forces a repaint. Fatal errors restore terminal and real stderr before reporting visibly and returning a nonzero result.
 - The shared layout pipeline is `finalize → measure → allocate → drain overflow → paint`. Width travels down and desired height travels up. Type erasure is per-frame, not long-lived widget ownership.
 - Chat layout is transcript, reasoning band, input bar, info bar. Only the transcript FIFO produces scrollback overflow. Input and info bars stay pinned.
+- The slash-completion panel and argument tooltip are painted over the transcript, not allocated layout rows. They never enter the transcript FIFO or cause scrollback; showing, cycling, and hiding them must not drain transcript content.
 - Prompt, response, system, and committed tool blocks share one styled FIFO. Model text is sealed before a new tool appears, preserving arrival order.
 - Live tool titles reserve wrapped rows immediately, even without output: chrome gold `◆ ` and upright theme text. Routed call IDs own independent slots; Task progress updates that same title with stats. Live output is display-only, tail-anchored, capped, and ANSI-stripped.
 - All tools use the same completed commit path, including title-only tools: `◇ ` and italic titles, danger-coloured when the required `ToolResult.status.is_unsuccessful()` is true, otherwise subtle grey, retaining a short body tail. Both session chat and selected execution pass the decoded typed status; never infer failure from output text or JSON fields. The committed FIFO and terminal scrollback retain this colour. Live styling never enters the FIFO or scrollback; finishing one call leaves active siblings unchanged.
