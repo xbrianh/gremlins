@@ -74,14 +74,16 @@ fn append_revision(
 }
 
 pub(super) fn initialize(dir: &Path, bytes: &[u8]) -> Result<(), String> {
-    publish(dir, &Map::new(), Some(bytes), None, &Map::new())
+    let _lock = acquire_lock(&dir.join("state.json")).map_err(|e| e.to_string())?;
+    recover_unlocked(dir)?;
+    publish_definition_unlocked(dir, &Map::new(), Some(bytes), None, &Map::new(), false)
 }
 
 pub(super) fn publish(
     dir: &Path,
     fields: &Map<String, Value>,
     definition: Option<&[u8]>,
-    expected: Option<&Map<String, Value>>,
+    expected: &Map<String, Value>,
     revision_metadata: &Map<String, Value>,
 ) -> Result<(), String> {
     let _lock = acquire_lock(&dir.join("state.json")).map_err(|e| e.to_string())?;
@@ -90,9 +92,9 @@ pub(super) fn publish(
         dir,
         fields,
         definition,
-        expected,
+        Some(expected),
         revision_metadata,
-        expected.is_some(),
+        true,
     )
 }
 
@@ -500,17 +502,25 @@ mod tests {
     fn recovery_only_invalidates_markers_for_conditional_publications() {
         for conditional in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let store = seed(dir.path());
+            let store = if conditional {
+                seed(dir.path())
+            } else {
+                fs::write(dir.path().join("state.json"), b"{}").unwrap();
+                FileSystemStateStore::from_path(dir.path().to_path_buf())
+            };
             fs::write(dir.path().join("finished"), b"original").unwrap();
             let expected = store.state_tree();
             set_resume_write_failure(Some("commit-sync"));
-            let result = publish(
-                dir.path(),
-                &Map::new(),
-                Some(b"successor"),
-                conditional.then_some(&expected),
-                &Map::new(),
-            );
+            let result = if conditional {
+                store.publish_resume_conditional(
+                    &expected,
+                    json!({"status":"running"}).as_object().unwrap(),
+                    Some(b"successor"),
+                    &Map::new(),
+                )
+            } else {
+                store.initialize_definition(b"successor")
+            };
             set_resume_write_failure(None);
             assert!(result.unwrap_err().contains("indeterminate"));
             let checkpoint = dir.path().join("state.json");
@@ -522,7 +532,7 @@ mod tests {
                     .committed
             );
             let marker = fs::read(dir.path().join("finished")).unwrap();
-            let alias = fs::read(dir.path().join("definition.json")).unwrap();
+            let alias = fs::read(dir.path().join("definition.json")).ok();
             let saved_checkpoint = dir.path().join("saved-state.json");
             fs::rename(&checkpoint, &saved_checkpoint).unwrap();
             for fault in [
@@ -540,7 +550,7 @@ mod tests {
                 assert!(error.contains("resume recovery indeterminate"), "{error}");
                 assert_eq!(fs::read(dir.path().join(JOURNAL)).unwrap(), journal);
                 assert_eq!(fs::read(dir.path().join("finished")).unwrap(), marker);
-                assert_eq!(fs::read(dir.path().join("definition.json")).unwrap(), alias);
+                assert_eq!(fs::read(dir.path().join("definition.json")).ok(), alias);
                 assert_eq!(fs::read(&saved_checkpoint).unwrap(), successor);
                 match fault {
                     None => assert!(!checkpoint.exists()),
@@ -559,6 +569,9 @@ mod tests {
             drop(store);
             let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
             assert!(reopened.recover_resume().unwrap());
+            if conditional {
+                assert_eq!(reopened.state_tree()["status"], "running");
+            }
             assert_eq!(fs::read(&checkpoint).unwrap(), successor);
             assert_eq!(
                 fs::read(dir.path().join("definition.json")).unwrap(),
@@ -596,7 +609,12 @@ mod tests {
         fs::remove_file(dir.path().join("definition.json")).unwrap();
         fs::create_dir(dir.path().join("definition.json")).unwrap();
         let error = store
-            .publish_resume(&Map::new(), Some(b"successor"))
+            .publish_resume_conditional(
+                &store.state_tree(),
+                &Map::new(),
+                Some(b"successor"),
+                &Map::new(),
+            )
             .unwrap_err();
         assert!(error.contains("predecessor definition"));
         assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), original);
@@ -606,28 +624,6 @@ mod tests {
                 .unwrap()
                 .count(),
             1
-        );
-    }
-
-    #[test]
-    fn indeterminate_commit_retains_evidence_and_recovers_visible_revision() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = seed(dir.path());
-        set_resume_write_failure(Some("commit-sync"));
-        let result = store.publish_resume(
-            json!({"status":"running"}).as_object().unwrap(),
-            Some(b"successor"),
-        );
-        set_resume_write_failure(None);
-        assert!(result.unwrap_err().contains("indeterminate"));
-        assert!(dir.path().join(JOURNAL).exists());
-        let committed = store.state_tree();
-        assert_eq!(committed["status"], "running");
-        assert!(store.recover_resume().unwrap());
-        assert_eq!(store.state_tree(), committed);
-        assert_eq!(
-            fs::read(dir.path().join("definition.json")).unwrap(),
-            b"successor"
         );
     }
 
@@ -700,9 +696,11 @@ mod tests {
                 }
             });
         });
-        let result = store.publish_resume(
+        let result = store.publish_resume_conditional(
+            &store.state_tree(),
             json!({"status":"running"}).as_object().unwrap(),
             Some(b"new snapshot"),
+            &Map::new(),
         );
         PUBLICATION_BOUNDARY.with(|hook| *hook.borrow_mut() = None);
         result.unwrap();
@@ -717,9 +715,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = seed(dir.path());
         set_resume_write_failure(Some("alias"));
-        let result = store.publish_resume(
+        let result = store.publish_resume_conditional(
+            &store.state_tree(),
             json!({"status":"running"}).as_object().unwrap(),
             Some(b"new snapshot"),
+            &Map::new(),
         );
         set_resume_write_failure(None);
         result.unwrap();
@@ -753,9 +753,11 @@ mod tests {
         let predecessor = store.state_tree()["definition_revision"].clone();
 
         set_resume_write_failure(Some(fault));
-        let result = store.publish_resume(
+        let result = store.publish_resume_conditional(
+            &store.state_tree(),
             json!({"status":"running"}).as_object().unwrap(),
             Some(b"revision B"),
+            &Map::new(),
         );
         set_resume_write_failure(None);
         result.unwrap();
@@ -838,7 +840,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = seed(dir.path());
             store
-                .publish_resume(json!({"status":"running"}).as_object().unwrap(), definition)
+                .publish_resume_conditional(
+                    &store.state_tree(),
+                    json!({"status":"running"}).as_object().unwrap(),
+                    definition,
+                    &Map::new(),
+                )
                 .unwrap();
             assert_eq!(store.state_tree()["cost"], 7);
             assert_eq!(store.state_tree()["status"], "running");
@@ -854,9 +861,11 @@ mod tests {
             let state = fs::read(dir.path().join("state.json")).unwrap();
             let definition = fs::read(dir.path().join("definition.json")).unwrap();
             set_resume_write_failure(Some(fault));
-            let result = store.publish_resume(
+            let result = store.publish_resume_conditional(
+                &store.state_tree(),
                 json!({"status":"running"}).as_object().unwrap(),
                 Some(br#"{"model":"new"}"#),
+                &Map::new(),
             );
             set_resume_write_failure(None);
             assert!(result.is_err(), "{fault}");
@@ -873,14 +882,19 @@ mod tests {
     fn generic_writes_ignore_resume_metadata_fault() {
         let dir = tempfile::tempdir().unwrap();
         let store = seed(dir.path());
+        let mut checkpoint = store.state_tree();
+        checkpoint.insert("cost".into(), json!(8));
         let fields = json!({"status":"running"}).as_object().unwrap().clone();
         set_resume_write_failure(Some("metadata"));
-        let write = store.write_state(&fields);
-        let atomic = super::super::atomic_write_json(&dir.path().join("state.json"), &fields);
-        let publication = store.publish_resume(&fields, None);
+        let write = store.write_state(&checkpoint);
+        let atomic = super::super::atomic_write_json(&dir.path().join("state.json"), &checkpoint);
+        let publication =
+            store.publish_resume_conditional(&store.state_tree(), &fields, None, &Map::new());
         set_resume_write_failure(None);
         write.unwrap();
         atomic.unwrap();
-        assert!(publication.is_err());
+        assert!(publication
+            .unwrap_err()
+            .contains("injected resume metadata write failure"));
     }
 }

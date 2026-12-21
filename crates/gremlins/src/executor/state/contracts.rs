@@ -487,16 +487,6 @@ pub trait StateStore: Send + Sync + Debug {
             .await
     }
 
-    /// Merge resume fields under the state lock, optionally replacing the definition.
-    /// Backends must explicitly opt in to transactional resume publication.
-    fn publish_resume(
-        &self,
-        _fields: &Map<String, Value>,
-        _definition: Option<&[u8]>,
-    ) -> Result<(), String> {
-        Err("resume publication is unsupported by this state store".into())
-    }
-
     /// Compare the entire planned state under the publication lock before writing.
     /// Backends must not implement this as a separate read followed by a write.
     /// Success includes durable terminal-marker invalidation before dispatch.

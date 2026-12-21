@@ -96,7 +96,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let child_id = format!("{}.new", parent.id);
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
-    let child = parent
+    let mut child = parent
         .fork(
             &child_id,
             parent.id.as_str(),
@@ -140,6 +140,32 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         )
         .await
         .unwrap();
+    let before_admission = child.state.store_ref().read_checkpoint().unwrap();
+    let other_claim = registry
+        .claim_inactive_run(&format!("{}.other", parent.id))
+        .await
+        .unwrap();
+    assert!(child
+        .admit_fresh_child_claimed(&other_claim, "outer/group", Some(&seed))
+        .is_err());
+    assert_eq!(
+        child.state.store_ref().read_checkpoint().unwrap().bytes(),
+        before_admission.bytes()
+    );
+    child
+        .admit_fresh_child_claimed(&claim, "outer/group", Some(&seed))
+        .unwrap();
+    let admitted = child
+        .state
+        .store_ref()
+        .read_checkpoint()
+        .unwrap()
+        .decode_object()
+        .unwrap();
+    let mut expected = before_admission.decode_object().unwrap();
+    expected.insert("parallel_admitted".into(), json!(false));
+    expected.insert("model_stage_prefix".into(), json!("outer/group"));
+    assert_eq!(admitted, expected);
     let child = child
         .prepare_rewind_child(seed, &claim)
         .await

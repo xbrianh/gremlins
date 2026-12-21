@@ -24,7 +24,7 @@ use crate::config;
 
 mod backend;
 mod blob_names;
-pub(super) use blob_names::read_definition_archive;
+pub(super) use blob_names::{definition_alias_present, read_definition_archive};
 pub mod contracts;
 use contracts::{Checkout, Collision, MissingArtifact, StateError, StateStore};
 

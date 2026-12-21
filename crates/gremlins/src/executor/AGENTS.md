@@ -57,7 +57,16 @@ semantics. Keep those seams intact.
   land checkouts use `LandPreparation::open`. External writable construction
   starts a fresh run with `Gremlin::init`.
 - `Gremlin::fork` spins off a parallel child that inherits the parent's
-  artifacts, environment, and optionally a fresh workspace.
+  artifacts, environment, and optionally a fresh workspace. After fork commands,
+  parallel passes the existing claim, derived model prefix and optional rewind
+  seed to `Gremlin::admit_fresh_child_claimed`. Gremlin validates claim identity
+  before backing access, recovers deferred initialization cleanup once, and checks
+  one checkpoint's worker identity, running status and committed definition.
+  One version-matched replacement records bootstrap admission and prefix together,
+  preserving all other fields. Conflicts and errors fail without retry, seeding,
+  parent cursor entry or registration. This fresh admission creates no journal or
+  marker edit; it is distinct from recovered-child relaunch admission below.
+  The claim remains held through rewind handoff and registration.
 
 Construction is cheap on purpose: `init`/`open_claimed` only populate identity
 and paths. Definition loading, registry construction, client creation,

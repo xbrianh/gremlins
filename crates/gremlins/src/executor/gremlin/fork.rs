@@ -3,15 +3,63 @@ use std::path::Path;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
-use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, WorkDir, FORK_TRANSIENT};
+use super::{
+    inherit, validate_gremlin_id, Gremlin, GremlinId, InactiveRunClaim, RewindSeed, WorkDir,
+    FORK_TRANSIENT,
+};
 use crate::clients::client::Client;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
+use crate::executor::state::contracts::{CheckpointWrite, StateError};
 use crate::executor::state::{self, StateData};
 use crate::executor::{str_field, RunError};
 use crate::model_uri::ModelURI;
 
 impl Gremlin {
+    /// Admit a fresh, unregistered child on its retained backing under its claim.
+    pub(in crate::executor) fn admit_fresh_child_claimed(
+        &mut self,
+        claim: &InactiveRunClaim,
+        model_stage_prefix: &str,
+        seed: Option<&RewindSeed>,
+    ) -> Result<(), RunError> {
+        if claim.id() != self.id.as_str() {
+            return Err(RunError::Message(format!(
+                "fresh child claim identity mismatch: worker {}, claim {}",
+                self.id,
+                claim.id()
+            )));
+        }
+        let store = self.state.store_ref();
+        store.recover_resume().map_err(RunError::Message)?;
+        let checkpoint = store.read_checkpoint()?;
+        let mut candidate = checkpoint.decode_object()?;
+        if candidate.get("id").and_then(Value::as_str) != Some(self.id.as_str())
+            || candidate.get("status").and_then(Value::as_str) != Some("running")
+        {
+            return Err(RunError::Message(
+                "fresh child checkpoint identity or running status mismatch".into(),
+            ));
+        }
+        let alias_present = state::definition_alias_present(store)?;
+        if candidate.contains_key("definition_revision") || alias_present {
+            self.selected_definition_bytes(&candidate)
+                .map_err(RunError::Message)?;
+        }
+        candidate.insert("parallel_admitted".into(), Value::Bool(seed.is_none()));
+        candidate.insert(
+            "model_stage_prefix".into(),
+            Value::String(model_stage_prefix.to_owned()),
+        );
+        let bytes = serde_json::to_vec(&candidate).map_err(StateError::from)?;
+        match store.replace_checkpoint(checkpoint.version(), &bytes)? {
+            CheckpointWrite::Applied => Ok(()),
+            CheckpointWrite::Conflict => Err(RunError::Message(
+                "fresh child admission conflict: checkpoint changed".into(),
+            )),
+        }
+    }
+
     /// Fork a child gremlin: copy artifacts, create a workspace, and seed a
     /// fresh `state.json` carrying the child's identity.
     ///

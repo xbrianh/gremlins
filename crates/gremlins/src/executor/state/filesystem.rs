@@ -420,14 +420,6 @@ impl StateStore for FileSystemStateStore {
         write_state(self.root.path(), data)
     }
 
-    fn publish_resume(
-        &self,
-        fields: &Map<String, Value>,
-        definition: Option<&[u8]>,
-    ) -> Result<(), String> {
-        resume::publish(self.root.path(), fields, definition, None, &Map::new())
-    }
-
     fn publish_resume_conditional(
         &self,
         expected: &Map<String, Value>,
@@ -435,13 +427,7 @@ impl StateStore for FileSystemStateStore {
         definition: Option<&[u8]>,
         metadata: &Map<String, Value>,
     ) -> Result<(), String> {
-        resume::publish(
-            self.root.path(),
-            fields,
-            definition,
-            Some(expected),
-            metadata,
-        )
+        resume::publish(self.root.path(), fields, definition, expected, metadata)
     }
 
     fn publish_snapshot_conditional(

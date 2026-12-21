@@ -1,6 +1,17 @@
 use super::contracts::{ReservedBlob, StateError, StateStore, TOKEN_USAGE_JSONL};
 use std::path::Path;
 
+/// Check the editable alias is readable without using it as a definition.
+pub(in crate::executor) fn definition_alias_present(
+    store: &dyn StateStore,
+) -> Result<bool, StateError> {
+    match store.read_blob("definition.json") {
+        Ok(_) => Ok(true),
+        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn definition_archive_name(id: &str) -> Result<String, String> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("invalid definition revision ID".into());

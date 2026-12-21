@@ -546,15 +546,7 @@ impl<'a> ParallelGroup<'a> {
                 ))),
             });
         }
-        let admission = serde_json::json!({
-            "parallel_admitted": seed.is_none(),
-            "model_stage_prefix": prefix,
-        });
-        child
-            .state
-            .store_ref()
-            .publish_resume(admission.as_object().unwrap(), None)
-            .map_err(RunError::Message)?;
+        child.admit_fresh_child_claimed(claim, &prefix, seed.as_ref())?;
         if let Some(seed) = seed {
             child = match child.prepare_rewind_child(seed, claim).await {
                 Ok(successor) => successor,
