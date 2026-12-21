@@ -81,6 +81,7 @@ mod tests {
              paths:\n  state-root: {}\n  work-root: {}\n  config-root: {}\n  project-root: {}\n  overlay-dir: {}\n\
              max-tool-output-bytes: 300000\n\
              compaction:\n  threshold-tokens: 150000\n  chat-threshold-tokens: 150000\n\
+             done-nudge:\n  pipeline: true\n  chat: false\n\
              scratchpad:\n  clear-after-chat-turn: false\n  clear-after-pipeline-stage: true\n\
              max-prompt-bytes: 5678\n\
              backoff:\n  turn-retry:\n  - 2.0\n  - 5.0\n  - 10.0\n  - 60.0\n  - 120.0\n\

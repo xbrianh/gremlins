@@ -311,6 +311,7 @@ pub(crate) async fn handle_chat(
         (None, None)
     };
     let mut limits = cfg.limits().clone();
+    limits.done_nudge = cfg.chat_done_nudge();
     limits.compaction_threshold_tokens =
         resolve_chat_compaction_threshold(&env, cfg.chat_compaction_threshold_tokens());
     let prompt = PromptMsg {

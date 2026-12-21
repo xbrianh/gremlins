@@ -65,6 +65,7 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
             None,
             false,
             crate::conversation::new_blank_conversation("hi", false, None),
+            None,
         )
         .await;
         match expected {
@@ -155,6 +156,7 @@ async fn dropped_nested_loop_reports_cancellation_only_when_parent_cancelled() {
             None,
             false,
             crate::conversation::new_blank_conversation("hi", false, None),
+            None,
         ));
         assert!(futures::poll!(future.as_mut()).is_pending());
         tokio::time::timeout(Duration::from_secs(5), started.notified())
@@ -291,6 +293,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         None,
         None,
         false,
+        None,
     ));
     tokio::time::timeout(
         Duration::from_secs(10),

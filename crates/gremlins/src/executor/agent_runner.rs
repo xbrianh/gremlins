@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::stage_spec::done_check::DoneOutput;
-
 use thiserror::Error;
 
 use crate::artifacts::loop_refs::replace_loop_references;
@@ -31,13 +29,19 @@ pub struct DoneCommand {
 }
 
 #[derive(Debug)]
+struct PreparedOutput {
+    key: String,
+    uri: String,
+    path: String,
+    optional: bool,
+}
+
+#[derive(Debug)]
 pub struct AgentPrepared {
     pub name: String,
     pub prompt: String,
     pub model: Option<String>,
-    pub(crate) output_paths: HashMap<String, String>,
-    /// (key, uri_str, optional)
-    pub(crate) output_uris: Vec<(String, String, bool)>,
+    outputs: Vec<PreparedOutput>,
     pub expected_artifact_paths: Vec<String>,
     pub cwd: String,
     pub(super) scratchpad: String,
@@ -53,19 +57,16 @@ pub struct AgentPrepared {
 }
 
 impl AgentPrepared {
-    /// Required (non-optional) outputs with their resolved local write paths.
-    pub(crate) fn required_outputs(&self) -> Vec<DoneOutput> {
-        self.output_uris
-            .iter()
-            .filter(|(_, _, optional)| !optional)
-            .filter_map(|(key, uri, _)| {
-                self.output_paths.get(key).map(|path| DoneOutput {
-                    key: key.clone(),
-                    uri: uri.clone(),
-                    path: PathBuf::from(path),
-                })
-            })
-            .collect()
+    /// Declared outputs paired with their resolved local write paths, in order.
+    pub(super) fn outputs(&self) -> impl Iterator<Item = (String, String, PathBuf, bool)> + '_ {
+        self.outputs.iter().map(|output| {
+            (
+                output.key.clone(),
+                output.uri.clone(),
+                PathBuf::from(&output.path),
+                output.optional,
+            )
+        })
     }
 }
 
@@ -153,7 +154,7 @@ pub async fn prepare_agent(
     let mut interpolation_map: HashMap<String, String> = content_interpolated;
     interpolation_map.extend(filepath_interpolated);
     let mut output_paths: HashMap<String, String> = HashMap::new();
-    let mut output_uris: Vec<(String, String, bool)> = Vec::new();
+    let mut outputs = Vec::new();
     for (raw_key, raw_uri_str) in &agent.outputs_map {
         let k = vars::substitute_vars(raw_key, &str_opts, &interpolation_map, framework_subs);
         let optional = k.ends_with('?');
@@ -191,8 +192,13 @@ pub async fn prepare_agent(
                 name: name.clone(),
                 detail: e.to_string(),
             })?;
-        output_paths.insert(key.clone(), path);
-        output_uris.push((key, uri_str, optional));
+        output_paths.insert(key.clone(), path.clone());
+        outputs.push(PreparedOutput {
+            key,
+            uri: uri_str,
+            path,
+            optional,
+        });
     }
 
     // Merge: bind output paths shadow interpolation keys on collision
@@ -213,10 +219,10 @@ pub async fn prepare_agent(
         .map(|raw| vars::substitute_vars(raw, &str_opts, &subst_vars, framework_subs));
 
     // Only required outputs gate `Done`; optional ones may stay unwritten.
-    let expected_artifact_paths: Vec<String> = output_uris
+    let expected_artifact_paths: Vec<String> = outputs
         .iter()
-        .filter(|(_, _, optional)| !optional)
-        .filter_map(|(key, _, _)| output_paths.get(key).cloned())
+        .filter(|output| !output.optional)
+        .map(|output| output.path.clone())
         .collect();
 
     // The gremlin's kind is "chat" (set programmatically by the chat builder,
@@ -262,8 +268,7 @@ pub async fn prepare_agent(
         name: name.clone(),
         prompt,
         model,
-        output_paths,
-        output_uris,
+        outputs,
         expected_artifact_paths,
         cwd: String::new(),
         scratchpad: String::new(),
@@ -286,22 +291,22 @@ pub async fn commit_agent(
     local_state: &dyn StateStore,
 ) -> Result<Vec<String>, AgentError> {
     let mut produced_keys = Vec::new();
-    for (key, uri_str, optional) in &prepared.output_uris {
-        let path = &prepared.output_paths[key];
+    for output in &prepared.outputs {
+        let path = &output.path;
         let produced = tokio::fs::metadata(path).await.is_ok();
         if produced {
             local_state
-                .commit(uri_str, path)
+                .commit(&output.uri, path)
                 .await
                 .map_err(|e| AgentError::Generic {
                     name: prepared.name.clone(),
                     detail: e.to_string(),
                 })?;
-            produced_keys.push(uri_str.clone());
-        } else if !*optional {
+            produced_keys.push(output.uri.clone());
+        } else if !output.optional {
             return Err(AgentError::MissingArtifact {
                 name: prepared.name.clone(),
-                key: key.clone(),
+                key: output.key.clone(),
             });
         }
     }
@@ -417,9 +422,8 @@ mod tests {
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
             .await
             .unwrap();
-        // output_paths should contain the registered path, not "interp-val"
-        assert!(prepared.output_paths.contains_key("key"));
-        let path = &prepared.output_paths["key"];
+        // The bound path shadows the interpolation value.
+        let path = &prepared.outputs[0].path;
         assert!(path.contains("out.md"));
         // The prompt should use the bind path (shadow)
         assert!(prepared.prompt.contains("out.md"));
@@ -474,7 +478,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                prepared.output_uris[0].1,
+                prepared.outputs[0].uri,
                 format!("artifact://{expected}/out.txt")
             );
         }
@@ -503,7 +507,7 @@ mod tests {
         let prepared = prepare_agent(&agent, &store, &store, "1~my-agent~3", &fw)
             .await
             .unwrap();
-        assert_eq!(prepared.output_uris[0].1, "artifact://1~my-agent~3/out.txt");
+        assert_eq!(prepared.outputs[0].uri, "artifact://1~my-agent~3/out.txt");
     }
 
     #[tokio::test]
@@ -559,8 +563,8 @@ mod tests {
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
             .await
             .unwrap();
-        assert_eq!(prepared.output_uris[0].0, "result");
-        assert!(prepared.output_uris[0].2); // optional
+        assert_eq!(prepared.outputs[0].key, "result");
+        assert!(prepared.outputs[0].optional); // optional
     }
 
     #[tokio::test]
@@ -658,8 +662,8 @@ mod tests {
         let prepared = prepare_agent(&agent, &store, &store, "", &fw)
             .await
             .unwrap();
-        assert_eq!(prepared.output_uris[0].0, "my-agent");
-        assert!(prepared.output_uris[0].1.contains("my-agent.md"));
+        assert_eq!(prepared.outputs[0].key, "my-agent");
+        assert!(prepared.outputs[0].uri.contains("my-agent.md"));
     }
 
     #[tokio::test]
@@ -721,7 +725,7 @@ mod tests {
         let prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
             .await
             .unwrap();
-        std::fs::write(&prepared.output_paths["out"], "").unwrap();
+        std::fs::write(&prepared.outputs[0].path, "").unwrap();
         commit_agent(&prepared, &store).await.unwrap();
         assert!(store.is_registered("artifact://out.md").await);
     }
@@ -749,8 +753,8 @@ mod tests {
             .await
             .unwrap();
         // Pin iteration order so the missing bind is evaluated last.
-        prepared.output_uris.sort_by(|x, y| x.0.cmp(&y.0));
-        std::fs::write(&prepared.output_paths["a"], "content").unwrap();
+        prepared.outputs.sort_by(|x, y| x.key.cmp(&y.key));
+        std::fs::write(&prepared.outputs[0].path, "content").unwrap();
         let err = commit_agent(&prepared, &store).await.unwrap_err();
         assert!(matches!(err, AgentError::MissingArtifact { key, .. } if key == "b"));
         // The file that was written is still committed.
@@ -780,7 +784,12 @@ mod tests {
         let prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
             .await
             .unwrap();
-        std::fs::write(&prepared.output_paths["a"], "content").unwrap();
+        let required = prepared
+            .outputs
+            .iter()
+            .find(|output| !output.optional)
+            .unwrap();
+        std::fs::write(&required.path, "content").unwrap();
         let produced = commit_agent(&prepared, &store).await.unwrap();
         assert_eq!(produced, ["artifact://a.md"]);
         assert!(store.is_registered("artifact://a.md").await);

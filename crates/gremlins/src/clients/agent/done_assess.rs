@@ -2,7 +2,7 @@
 //! presence check followed by the stage's optional user function.
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::clients::cancel::CancelToken;
@@ -12,7 +12,7 @@ use crate::stage_spec::done_check::{DoneCheck, DoneContext, DoneMessage, DoneOut
 use super::agent_loop::cancelled_error;
 
 /// Execution-local data for assessing a stage's `Done`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct DoneAssessment {
     /// Required (non-optional) outputs, resolved to local write paths.
     pub(crate) outputs: Vec<DoneOutput>,
@@ -20,22 +20,58 @@ pub(crate) struct DoneAssessment {
     pub(crate) check: Option<DoneCheck>,
     /// Replaces the native presence check when set (DSL stages use the CLI).
     pub(crate) artifact: Option<DoneCheck>,
+    has_optional_outputs: bool,
+    nudge: bool,
 }
 
 impl DoneAssessment {
+    /// Declared outputs, paired with whether each output is optional.
+    pub(crate) fn new(
+        outputs: impl IntoIterator<Item = (String, String, PathBuf, bool)>,
+        check: Option<DoneCheck>,
+        artifact: Option<DoneCheck>,
+        nudge: bool,
+    ) -> Self {
+        let mut required = Vec::new();
+        let mut has_optional_outputs = false;
+        for (key, uri, path, optional) in outputs {
+            if optional {
+                has_optional_outputs = true;
+            } else {
+                required.push(DoneOutput { key, uri, path });
+            }
+        }
+        Self {
+            outputs: required,
+            check,
+            artifact,
+            has_optional_outputs,
+            nudge,
+        }
+    }
+
+    /// Whether a text-only answer should enter the normal finish assessment.
+    pub(crate) fn assess_text_turn(&self) -> bool {
+        (!self.outputs.is_empty() && !self.has_optional_outputs) || !self.nudge
+    }
+
+    /// Children inherit completion policy, not their parent's obligations.
+    pub(crate) fn child(&self) -> Self {
+        Self::new([], None, None, self.nudge)
+    }
+
     /// An assessment that only requires the given files to exist.
-    pub(crate) fn from_paths(paths: &[std::path::PathBuf]) -> Option<Self> {
-        (!paths.is_empty()).then(|| Self {
-            outputs: paths
-                .iter()
-                .map(|path| DoneOutput {
-                    key: path.display().to_string(),
-                    uri: String::new(),
-                    path: path.clone(),
-                })
-                .collect(),
-            check: None,
-            artifact: None,
+    pub(crate) fn from_paths(paths: &[PathBuf]) -> Option<Self> {
+        (!paths.is_empty()).then(|| {
+            Self::new(
+                paths
+                    .iter()
+                    .cloned()
+                    .map(|path| (path.display().to_string(), String::new(), path, false)),
+                None,
+                None,
+                true,
+            )
         })
     }
 }
@@ -139,7 +175,7 @@ pub(crate) async fn assess(
     done: &DoneAssessment,
     cwd: Option<&Path>,
     summary: &str,
-    transcript: &[DoneMessage],
+    build: impl Fn() -> Vec<DoneMessage>,
     cancel: &CancelToken,
 ) -> Result<Assessment, ClientError> {
     let signal = CancelToken::new();
@@ -148,11 +184,24 @@ pub(crate) async fn assess(
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        if let Some(reminder) =
-            missing_outputs(done, cwd, summary, || transcript.to_vec(), &signal).await?
+        let mut retained = None;
+        if let Some(reminder) = missing_outputs(
+            done,
+            cwd,
+            summary,
+            || {
+                let transcript = build();
+                if done.check.is_some() {
+                    retained = Some(transcript.clone());
+                }
+                transcript
+            },
+            &signal,
+        )
+        .await?
         {
             return Ok(Assessment::Retry(format!(
-                "Done rejected: {reminder}\nWrite each file using the Write tool, then call Done."
+                "The work is not finished: {reminder}\nWrite each file using the Write tool, then finish again."
             )));
         }
         let Some(check) = &done.check else {
@@ -167,15 +216,15 @@ pub(crate) async fn assess(
                 summary: summary.to_string(),
                 cwd: cwd.map(Path::to_path_buf).unwrap_or_default(),
                 outputs: done.outputs.clone(),
-                transcript: transcript.to_vec(),
+                transcript: retained.unwrap_or_else(build),
                 cancel: signal.clone(),
             })
             .await
         {
             DoneVerdict::Accept => Ok(Assessment::Accept),
-            DoneVerdict::Retry(diagnostic) => {
-                Ok(Assessment::Retry(format!("Done rejected: {diagnostic}")))
-            }
+            DoneVerdict::Retry(diagnostic) => Ok(Assessment::Retry(format!(
+                "The work is not finished: {diagnostic}\nAddress this feedback, then finish again."
+            ))),
             DoneVerdict::Error(message) => {
                 Err(operational(format!("done check failed: {message}")))
             }
@@ -255,8 +304,11 @@ mod tests {
     async fn missing_outputs_builds_transcript_only_for_artifact_checks() {
         let cancel = CancelToken::new();
         let mut done = DoneAssessment {
+            has_optional_outputs: false,
+            nudge: true,
             check: Some(DoneCheck::new(|_| async { DoneVerdict::Accept })),
-            ..Default::default()
+            outputs: Vec::new(),
+            artifact: None,
         };
         assert!(missing_outputs(
             &done,
@@ -304,6 +356,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let done = DoneAssessment {
+            has_optional_outputs: false,
+            nudge: true,
             outputs: vec![output(path.clone())],
             artifact: None,
             check: Some(DoneCheck::new(move |_| {
@@ -312,11 +366,11 @@ mod tests {
             })),
         };
         let cancel = CancelToken::new();
-        let first = assess(&done, None, "s", &[], &cancel).await.unwrap();
+        let first = assess(&done, None, "s", Vec::new, &cancel).await.unwrap();
         assert!(matches!(first, Assessment::Retry(m) if m.contains("out.txt")));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         std::fs::write(&path, "").unwrap();
-        let second = assess(&done, None, "s", &[], &cancel).await.unwrap();
+        let second = assess(&done, None, "s", Vec::new, &cancel).await.unwrap();
         assert!(matches!(second, Assessment::Accept));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -330,12 +384,14 @@ mod tests {
         cancel.cancel();
         for path in [dir.path().join("missing"), regular.join("child"), regular] {
             let done = DoneAssessment {
+                has_optional_outputs: false,
+                nudge: true,
                 outputs: vec![output(path)],
                 check: None,
                 artifact: None,
             };
             assert!(matches!(
-                assess(&done, None, "s", &[], &cancel).await,
+                assess(&done, None, "s", Vec::new, &cancel).await,
                 Err(ClientError::Cancelled)
             ));
         }
@@ -352,6 +408,8 @@ mod tests {
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let done = DoneAssessment {
+                has_optional_outputs: false,
+                nudge: true,
                 outputs: vec![output(dir.path().join("missing"))],
                 check: None,
                 artifact: None,
@@ -364,7 +422,7 @@ mod tests {
                 let _ = release_rx.recv();
             });
             entered_rx.await.unwrap();
-            let assessment = assess(&done, None, "s", &[], &cancel);
+            let assessment = assess(&done, None, "s", Vec::new, &cancel);
             tokio::pin!(assessment);
             assert!(futures::poll!(&mut assessment).is_pending());
             cancel.cancel();
@@ -382,6 +440,8 @@ mod tests {
         let cancel = CancelToken::new();
         let trigger = cancel.clone();
         let done = DoneAssessment {
+            has_optional_outputs: false,
+            nudge: true,
             outputs: vec![],
             artifact: None,
             check: Some(DoneCheck::new(move |_| {
@@ -393,7 +453,7 @@ mod tests {
             })),
         };
         assert!(matches!(
-            assess(&done, None, "s", &[], &cancel).await,
+            assess(&done, None, "s", Vec::new, &cancel).await,
             Err(ClientError::Cancelled)
         ));
     }
@@ -422,13 +482,15 @@ mod tests {
         let outputs = [output(dir.path().to_path_buf())];
         assert_eq!(unsatisfied(&outputs).unwrap().len(), 1);
         let done = DoneAssessment {
+            has_optional_outputs: false,
+            nudge: true,
             outputs: vec![],
             artifact: None,
             check: Some(DoneCheck::new(|_| async {
                 DoneVerdict::Error("boom".into())
             })),
         };
-        assert!(assess(&done, None, "s", &[], &CancelToken::new())
+        assert!(assess(&done, None, "s", Vec::new, &CancelToken::new())
             .await
             .is_err());
     }
@@ -437,6 +499,8 @@ mod tests {
     async fn noncooperative_native_check_is_not_awaited_despite_reaping_artifact() {
         let cancel = CancelToken::new();
         let done = DoneAssessment {
+            has_optional_outputs: false,
+            nudge: true,
             outputs: vec![],
             artifact: Some(DoneCheck::new(|_| async { DoneVerdict::Accept }).reaping()),
             check: Some(DoneCheck::new(|_| async {
@@ -451,7 +515,7 @@ mod tests {
         });
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            assess(&done, None, "s", &[], &cancel),
+            assess(&done, None, "s", Vec::new, &cancel),
         )
         .await
         .expect("native check must not be awaited");
@@ -461,12 +525,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stuck_reaping_check_is_dropped_after_cancel_grace() {
         let done = DoneAssessment {
+            has_optional_outputs: false,
+            nudge: true,
             outputs: vec![],
             artifact: None,
             check: Some(DoneCheck::new(|_| std::future::pending()).reaping()),
         };
         let cancel = CancelToken::new();
-        let assessment = assess(&done, None, "s", &[], &cancel);
+        let assessment = assess(&done, None, "s", Vec::new, &cancel);
         tokio::pin!(assessment);
         assert!(futures::poll!(&mut assessment).is_pending());
         cancel.cancel();
@@ -520,6 +586,8 @@ mod tests {
             started.display()
         );
         let done = DoneAssessment {
+            has_optional_outputs: false,
+            nudge: true,
             outputs: vec![],
             artifact: None,
             check: Some(dsl_done_check(DslDoneParams {
@@ -537,7 +605,7 @@ mod tests {
             trigger.cancel();
         });
         let began = std::time::Instant::now();
-        let result = assess(&done, Some(dir.path()), "s", &[], &cancel).await;
+        let result = assess(&done, Some(dir.path()), "s", Vec::new, &cancel).await;
         assert!(matches!(result, Err(ClientError::Cancelled)));
         assert!(began.elapsed() < std::time::Duration::from_secs(1));
         let pid: i32 = std::fs::read_to_string(&pid)

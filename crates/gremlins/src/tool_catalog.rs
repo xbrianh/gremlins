@@ -118,7 +118,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Done",
-        description: "End each turn with a tool call. Text alone does not finish the turn. If work remains, call the next work tool. When the assignment is complete, give the answer as ordinary assistant text and immediately call Done once as the sole tool in that turn. Call Done only after the request is fully done. For child agents, the audience is the parent agent, not the end user. When explicitly told your previous answer is saved, do not repeat it; confirm completion with Done alone. Do not put the answer in this call: tool arguments are not the answer. If work remains, continue it instead of calling Done with a progress update.",
+        description: "End each turn with a tool call. If work remains, call the next work tool. When the assignment is complete, give the answer as ordinary assistant text and immediately call Done once as the sole tool in that turn. Call Done only after the request is fully done. For child agents, the audience is the parent agent, not the end user. When explicitly told your previous answer is saved, do not repeat it; confirm completion with Done alone. Do not put the answer in this call: tool arguments are not the answer. If work remains, continue it instead of calling Done with a progress update.",
         fields: &[
             FieldSpec { name: "summary", description: "A short internal completion label of a few words describing what was done. The user does not see it as the response. Do not repeat, quote, or paraphrase the answer in it.", ty: "string", required: true, validated: true },
         ],

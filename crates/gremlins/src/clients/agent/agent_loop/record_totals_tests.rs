@@ -122,8 +122,9 @@ async fn interrupted_correction_folds_local_records_before_stage_end_without_col
     let release = Arc::new(Notify::new());
     let started = assessing.clone();
     let gate = release.clone();
-    ctx.params.done = Some(DoneAssessment {
-        check: Some(crate::stage_spec::done_check::DoneCheck::new(move |_| {
+    ctx.params.done = Some(DoneAssessment::new(
+        [],
+        Some(crate::stage_spec::done_check::DoneCheck::new(move |_| {
             let started = started.clone();
             let gate = gate.clone();
             async move {
@@ -132,8 +133,9 @@ async fn interrupted_correction_folds_local_records_before_stage_end_without_col
                 crate::stage_spec::done_check::DoneVerdict::Accept
             }
         })),
-        ..Default::default()
-    });
+        None,
+        true,
+    ));
     ctx.params.usage_history = vec![history()];
     let agent = tokio::spawn(run_agent_loop(
         rig_core::driver::Model::new(

@@ -123,6 +123,7 @@ impl Default for BackoffConfig {
 pub(crate) struct RunLimits {
     pub(crate) max_tool_output_bytes: u64,
     pub(crate) max_prompt_bytes: u64,
+    pub(crate) done_nudge: bool,
     pub(crate) compaction_threshold_tokens: Option<NonZeroU64>,
     pub(crate) max_landscape_tool_tokens: Option<u64>,
     pub(crate) turn_retry_backoff: Vec<f64>,
@@ -134,6 +135,7 @@ impl Default for RunLimits {
         Self {
             max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
             max_prompt_bytes: DEFAULT_MAX_PROMPT_BYTES,
+            done_nudge: true,
             compaction_threshold_tokens: NonZeroU64::new(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
             max_landscape_tool_tokens: None,
             turn_retry_backoff: DEFAULT_TURN_RETRY_BACKOFF.to_vec(),
@@ -285,6 +287,7 @@ pub struct Config {
     hooks: Hooks,
     path_overrides: PathOverrides,
     limits: RunLimits,
+    chat_done_nudge: bool,
     pipeline_compaction_setting: Option<NonZeroU64>,
     chat_compaction_threshold_tokens: Option<NonZeroU64>,
     scratchpad: ScratchpadConfig,
@@ -380,6 +383,14 @@ struct ScratchpadSection {
     clear_after_pipeline_stage: Option<bool>,
 }
 
+/// The `done-nudge` section of settings.yaml.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoneNudgeSection {
+    pipeline: Option<bool>,
+    chat: Option<bool>,
+}
+
 /// The `compaction` section of settings.yaml.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -463,6 +474,8 @@ settings_schemas! {
         max_tool_output_bytes: Option<u64>,
         #[serde(default)]
         compaction: Option<CompactionSection>,
+        #[serde(rename = "done-nudge", default)]
+        done_nudge: Option<DoneNudgeSection>,
         #[serde(default)]
         scratchpad: Option<ScratchpadSection>,
         #[serde(rename = "max-prompt-bytes", default)]
@@ -525,6 +538,13 @@ impl ProjectConfigFile {
                     .or(base.clear_after_pipeline_stage);
             }
             self.scratchpad = Some(section);
+        }
+        if let Some(mut section) = project.done_nudge {
+            if let Some(base) = self.done_nudge.take() {
+                section.pipeline = section.pipeline.or(base.pipeline);
+                section.chat = section.chat.or(base.chat);
+            }
+            self.done_nudge = Some(section);
         }
         if let Some(mut section) = project.compaction {
             if let Some(base) = self.compaction.take() {
@@ -810,6 +830,12 @@ impl Config {
             })
             .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES);
 
+        let done_nudge = cfg_file.done_nudge.as_ref();
+        let pipeline_done_nudge = done_nudge
+            .and_then(|section| section.pipeline)
+            .unwrap_or(true);
+        let chat_done_nudge = done_nudge.and_then(|section| section.chat).unwrap_or(false);
+
         let chat_compaction_threshold_tokens = NonZeroU64::new(
             cfg_file
                 .compaction
@@ -866,6 +892,7 @@ impl Config {
             scratchpad,
             pipeline_compaction_setting,
             chat_compaction_threshold_tokens,
+            chat_done_nudge,
             default_model,
             tui_model,
             stage_models: stage_models.unwrap_or_default(),
@@ -879,6 +906,7 @@ impl Config {
             hooks: cfg_file.hooks,
             path_overrides,
             limits: RunLimits {
+                done_nudge: pipeline_done_nudge,
                 max_tool_output_bytes,
                 compaction_threshold_tokens,
                 max_prompt_bytes,
@@ -950,6 +978,10 @@ impl Config {
 
     pub fn path_overrides(&self) -> &PathOverrides {
         &self.path_overrides
+    }
+
+    pub(crate) fn chat_done_nudge(&self) -> bool {
+        self.chat_done_nudge
     }
 
     pub(crate) fn chat_compaction_threshold_tokens(&self) -> Option<NonZeroU64> {
@@ -1699,6 +1731,9 @@ mod tests {
         let _sandbox = Sandbox::with_config(Some(
             r#"default-model: profile/shared
 tui-model: user:tui
+done-nudge:
+  pipeline: false
+  chat: true
 scratchpad:
   clear-after-chat-turn: true
   clear-after-pipeline-stage: false
@@ -1745,6 +1780,8 @@ hooks:
             1234
         );
         let inherited = Config::load_for_overlay(overlay.path()).unwrap();
+        assert!(!inherited.limits().done_nudge);
+        assert!(inherited.chat_done_nudge());
         assert_eq!(
             inherited.limits.compaction_threshold_tokens,
             NonZeroU64::new(150000)
@@ -1848,6 +1885,19 @@ hooks:
             let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
             assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
             std::env::remove_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS");
+        }
+        for (project, pipeline, chat) in [
+            ("done-nudge: {pipeline: true}", true, true),
+            ("done-nudge: {chat: false}", false, false),
+        ] {
+            fs::write(overlay.path().join("settings.yaml"), project).unwrap();
+            let merged = Config::load_for_overlay(overlay.path()).unwrap();
+            assert_eq!(merged.limits().done_nudge, pipeline);
+            assert_eq!(merged.chat_done_nudge(), chat);
+            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
+            let settings: serde_yaml::Value = serde_yaml::from_str(&inspected).unwrap();
+            assert_eq!(settings["done-nudge"]["pipeline"].as_bool(), Some(pipeline));
+            assert_eq!(settings["done-nudge"]["chat"].as_bool(), Some(chat));
         }
         let tasks = config.default_task_models.unwrap();
         assert_eq!(tasks["Scout"], "user:scout");
@@ -2873,6 +2923,9 @@ model-profiles:
 
     #[test]
     fn test_compaction_threshold_tokens_resolution() {
+        assert!(RunLimits::default().done_nudge);
+        assert!(Config::default().limits().done_nudge);
+        assert!(!Config::default().chat_done_nudge());
         let mut env = EnvGuard::lock();
         for (settings, environment, pipeline, inspected_pipeline, chat) in [
             (None, None, 150000, 150000, 150000),

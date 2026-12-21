@@ -1060,6 +1060,7 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     struct DiscardFirstSubmission {
+        model: String,
         script: ScriptedModel,
         submissions: std::sync::atomic::AtomicUsize,
     }
@@ -1088,8 +1089,19 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
             }
         }
 
+        fn name(&self) -> &'static str {
+            "openai"
+        }
+
         fn model(&self) -> &str {
-            "discard-compaction-test"
+            &self.model
+        }
+
+        fn build_model(
+            &self,
+            _spec: &str,
+        ) -> Option<rig_core::driver::DynModel<rig_core::operation::Completion>> {
+            Some(self.script.clone().erase())
         }
         fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
             Some(Default::default())
@@ -1127,6 +1139,7 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
             .unwrap()
             .to_string(),
         Arc::new(DiscardFirstSubmission {
+            model: format!("discard-compaction-{suffix}"),
             script: script.clone(),
             submissions: std::sync::atomic::AtomicUsize::new(0),
         }),
@@ -1167,5 +1180,83 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
     assert!(format!("{:?}", requests[2]).contains("submission-1"));
     assert!(!format!("{:?}", requests[2]).contains("retained-compaction-summary"));
     assert!(format!("{:?}", requests[5]).contains("retained-compaction-summary"));
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn default_chat_text_answer_completes_once() {
+    use crate::clients::client::install_test_backend;
+    use crate::executor::supervisor::{
+        chat::handle_chat, rpc::ReplyWriter, run_registry::RunRegistry,
+        session_task::spawn_session_task,
+    };
+    use crate::test_support::Sandbox;
+    use rig_core::test_utils::MockStreamEvent;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = crate::executor::state::token_hex(8);
+    let spec = format!("openai/text-chat-{suffix}");
+    let sandbox = Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
+    let script = named_mock(
+        "text-chat",
+        [scripted_turn([MockStreamEvent::text(
+            "The complete answer",
+        )])],
+    );
+    install_test_backend(
+        &crate::model_uri::ModelURI::parse(&spec)
+            .unwrap()
+            .to_string(),
+        Arc::new(ScriptedBackend(script.clone())),
+    );
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let (_subscription, mut events) = crate::events::subscribe_all();
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    handle_chat(
+        &json!({"text": "hello", "turn": "text-only", "project_root": sandbox.path()}),
+        &writer,
+        &registry,
+        &session,
+    )
+    .await;
+    let reply: serde_json::Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["type"], "ok", "{reply}");
+    let id = reply["chat_run_id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while script.requests().is_empty() || !session.is_idle_for_chat().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("text-only chat must complete");
+    let events: Vec<_> = crate::test_support::drain_events(&mut events)
+        .into_iter()
+        .filter(|event| event.corr_id().run() == Some(id))
+        .collect();
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.kind() {
+            EventKind::Done { text, summary } => Some((text.as_str(), summary.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed, vec![("The complete answer", "")]);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event.kind(), EventKind::Ended { .. })));
+    assert_eq!(script.requests().len(), 1);
     session.teardown(true).await;
 }
