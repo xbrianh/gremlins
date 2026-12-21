@@ -1,15 +1,15 @@
 //! Durable execution progress and output publication share one state snapshot.
 use super::artifacts::read_base_registry;
+use super::bindings;
 #[cfg(test)]
 use super::contracts::StateStore;
-use super::contracts::{CancellationToken, CheckpointAppend, DuplicateArtifact, StateError};
+use super::contracts::{CancellationToken, CheckpointAppend, StateError};
 use super::durable::{acquire_lock, durable_replace, read_json_map};
 use super::fields::now_stamp;
 use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, WriterLease};
 use super::projection;
 use crate::definition::ExecutorStage;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use std::fs::File;
 
 /// Durable structural frame used to reconstruct ordinary resume dispatch.
@@ -49,20 +49,6 @@ pub(crate) fn branch_cursor_frame(name: &str, cursor_run_id: Option<&Value>) -> 
         frame["cursor_run_id"] = reference.clone();
     }
     frame
-}
-
-const OUTPUTS: &str = "published_outputs";
-
-pub(super) fn merge_outputs(state: &Map<String, Value>, registry: &mut HashMap<String, String>) {
-    if let Some(outputs) = state.get(OUTPUTS).and_then(Value::as_object) {
-        for (key, value) in outputs {
-            if let Some(path) = value.as_str() {
-                registry.insert(key.clone(), path.to_owned());
-            } else if value.is_null() {
-                registry.remove(key);
-            }
-        }
-    }
 }
 
 fn frame_mut<'a>(state: &'a mut Map<String, Value>, path: &[String]) -> Option<&'a mut Value> {
@@ -395,46 +381,8 @@ fn publish_sync(
         return Ok(());
     }
     check_cancel(lease, &cancellation)?;
-    let mut registry = read_base_registry(&rp)?;
-    merge_outputs(&state, &mut registry);
-    let mut bindings = Vec::new();
-    for (primary, alias, source, destination) in staged {
-        if branch && registry.contains_key(&primary) {
-            continue;
-        }
-        if let Some(alias) = alias {
-            registry.insert(primary.clone(), destination.clone());
-            bindings.push((primary.clone(), source.clone(), destination.clone()));
-            if alias != primary && !registry.contains_key(&alias) {
-                registry.insert(alias.clone(), destination.clone());
-                bindings.push((alias, source, destination));
-            }
-        } else {
-            bindings.push((primary, source, destination));
-        }
-    }
-    for (key, source, _) in &bindings {
-        if let Some(existing) = registry.get(key).filter(|_| !branch) {
-            return Err(StateError::Other(
-                DuplicateArtifact {
-                    key: key.clone(),
-                    existing: existing.clone(),
-                    incoming: source.clone(),
-                }
-                .to_string(),
-            ));
-        }
-    }
-    let published = state
-        .entry(OUTPUTS)
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| StateError::Other("invalid published output map".into()))?;
-    let mut history_outputs = Map::new();
-    for (key, _, destination) in bindings {
-        history_outputs.insert(key.clone(), Value::String(destination.clone()));
-        published.insert(key, Value::String(destination));
-    }
+    let registry = read_base_registry(&rp)?;
+    let history_outputs = bindings::plan_publication(&mut state, registry, staged)?;
     let append = plan_completion(&mut state, cursor_path, history_outputs)?;
     let bytes = serde_json::to_vec(&state)?;
     store.append_checkpoint_locked(&append)?;
@@ -450,6 +398,7 @@ fn publish_sync(
 
 #[cfg(test)]
 mod tests {
+    use super::super::bindings::OUTPUTS;
     use super::*;
     use crate::artifacts::uri::Uri;
     use serde_json::json;

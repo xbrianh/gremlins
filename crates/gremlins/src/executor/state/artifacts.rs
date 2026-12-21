@@ -1,11 +1,11 @@
 //! Filesystem artifact registry, localization, and fork seeding.
+use super::bindings;
 use super::contracts::join_state_via_content;
 use super::contracts::{
     Checkout, Collision, DuplicateArtifact, MissingArtifact, StateError, StateStore,
 };
 use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
 use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, StateRoot};
-use super::progress;
 use super::scoping::ScopedFileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
@@ -53,7 +53,7 @@ impl FileSystemStateStore {
                 HashMap::new()
             }
         };
-        progress::merge_outputs(
+        bindings::merge_outputs(
             &self
                 .read_checkpoint()
                 .and_then(|snapshot| snapshot.decode_object())
@@ -93,7 +93,7 @@ impl FileSystemStateStore {
                     Some(bytes) => serde_json::from_slice(&bytes)?,
                     None => Map::new(),
                 };
-                progress::merge_outputs(&state, &mut data);
+                bindings::merge_outputs(&state, &mut data);
                 // Non-Send errors must not escape the blocking worker.
                 let result =
                     apply(&mut data).map_err(|error| StateError::Other(error.to_string()))?;
@@ -103,19 +103,7 @@ impl FileSystemStateStore {
                     .collect();
                 check_writer(lease)?;
                 durable_replace(&rp, &serde_json::to_vec(&data_map)?)?;
-                if let Some(outputs) = state
-                    .get_mut("published_outputs")
-                    .and_then(Value::as_object_mut)
-                {
-                    for (key, value) in outputs.iter_mut() {
-                        // Tombstones prevent readers of an older registry snapshot
-                        // from resurrecting a deleted published key.
-                        *value = data
-                            .get(key)
-                            .cloned()
-                            .map(Value::String)
-                            .unwrap_or(Value::Null);
-                    }
+                if bindings::reconcile_outputs(&mut state, &data) {
                     durable_replace(&state_file, &serde_json::to_vec(&state)?)?;
                 }
                 Ok(result)
@@ -289,7 +277,7 @@ impl FileSystemStateStore {
             }
             Err(e) => Err(e),
         }?;
-        progress::merge_outputs(
+        bindings::merge_outputs(
             &self
                 .read_checkpoint()
                 .and_then(|snapshot| snapshot.decode_object())

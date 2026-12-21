@@ -26,7 +26,7 @@ semantics. Keep those seams intact.
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/progress.rs` | Worker-owned cursor transitions and primitive output publication. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (staging and cursor/output transactions), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
 | `accounting/` | `journal` owns checkpoint format and inclusion, validation, deduplication, replay, complete state encoding, RunUsage and guarded conflict retries over generic storage; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
@@ -335,6 +335,15 @@ mutation is rename-atomic. `StateStore` merges state I/O and the artifact
 registry into one backend seam, so tests can substitute an in-memory or
 scoped store.
 
+Private `state/bindings.rs` owns backend-independent effective binding reads,
+existing-override reconciliation and publication planning over in-memory maps only.
+`state/artifacts.rs` owns registry I/O; both readers apply the pure merge. Explicit
+registry edits hold registry then checkpoint locks, replace the registry first, and
+replace the checkpoint only when reconciliation finds an object override map (even
+empty or unchanged). Reconciliation updates only existing override keys to strings
+or null tombstones; ordinary new registry keys do not create overrides. `bindings`
+has no storage, staging or cursor dependencies; callers do not interpret overrides.
+
 `read_checkpoint()` returns a fallible snapshot with an exact-content version;
 `replace_checkpoint(&version, bytes)` conditionally replaces that checkpoint only
 when its current contents still match. Comparison and replacement use the same
@@ -366,8 +375,14 @@ for every key. After resolution, Gremlin assigns each primary as
 and preserves the original key as its alias, submitting ordered triples even for
 empty batches. The destination receives exact targets, not naming policy or source
 store authority: its registered writer owns staging, locks, lease checks and commit.
-Under both locks it skips occupied primaries and binds each accepted primary and
-any distinct free alias to one staged destination, considering earlier accepted keys.
+Under registry then checkpoint locks, `state/progress.rs` reads the checked base
+registry and calls the pure `state/bindings.rs` publication planner before history
+append. The planner owns checkpoint override merging and collision policy: alias-bearing
+items skip occupied primaries and bind each accepted primary and distinct free alias
+to one staged destination, considering earlier accepted keys. Primitive items reject
+primaries in the pre-batch effective map; repeated fresh keys keep the last destination.
+Only accepted bindings reach completion history. The batch distinction remains with
+the writer for the locked done recheck, including empty branch batches.
 The unlocked parent retry check avoids touching removed child sources; the writer's
 authoritative locked done recheck prevents duplicate commits. A stale false may
 still cause redundant staging or a source error before that locked recheck.

@@ -3,9 +3,10 @@
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives, `artifacts` registry operations, and `scoping` access
-//! restrictions. `progress` alone owns atomic cursor/output publication; `resume`
-//! owns definition/state recovery transactions. These transaction owners share
-//! the state lock rather than publishing separate artifacts and cursor snapshots.
+//! restrictions. Private `bindings` owns pure effective-read, reconciliation and
+//! publication rules over in-memory maps. `progress` owns staging and atomic
+//! cursor/output publication, planning bindings under registry then state locks
+//! held through commit; `resume` owns definition/state recovery transactions.
 //! Reads are rename-atomic snapshots. Accounting owns usage journal reads and
 //! folding and publication planning over generic blob and stream reads. Storage
 //! conditionally publishes opaque reserved-blob replacements before a complete
@@ -29,6 +30,7 @@ pub mod contracts;
 use contracts::{Checkout, Collision, MissingArtifact, StateError, StateStore};
 
 mod artifacts;
+mod bindings;
 mod durable;
 #[cfg(test)]
 pub(in crate::executor) use durable::log_policy_fixture;
@@ -1336,7 +1338,7 @@ mod tests {
         // A reader that obtained the registry before deletion must also see
         // the deletion when it subsequently merges the new state snapshot.
         let mut stale = HashMap::from([("artifact://a".into(), "old".into())]);
-        progress::merge_outputs(&reopened.state_tree(), &mut stale);
+        bindings::merge_outputs(&reopened.state_tree(), &mut stale);
         assert!(!stale.contains_key("artifact://a"));
         reopened
             .locked_write(|data| {
