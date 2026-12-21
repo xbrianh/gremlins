@@ -16,8 +16,9 @@ pub use super::render_context::{ActiveRun, ConversationStatus, Target};
 use crate::daemon_client::Execution;
 pub(crate) use conversations::{ComposerAction, Conversations, Receipt};
 
-use crate::tui::completion::CompletionState;
+use crate::tui::completion::{self, CompletionState, SkillEntry};
 use crate::tui::input_buffer::InputBuffer;
+use crate::tui::render_context::TooltipRow;
 
 /// Find the nearest listed run using the bus's dot-only hierarchy rule.
 fn nearest_listed_run(id: &str, listed: impl Fn(&str) -> bool, include_self: bool) -> Option<&str> {
@@ -121,6 +122,12 @@ pub struct App {
     /// Active filepath-completion state for the main input bar. The state is
     /// inert (no filesystem access); the completion module owns all I/O.
     pub completion: Option<CompletionState>,
+    /// Caller-supplied skill metadata used by slash-command tooltips.
+    pub skills: Vec<SkillEntry>,
+    /// Current slash-command tooltip rows, absent when hidden or inapplicable.
+    pub tooltip: Option<Vec<TooltipRow>>,
+    /// A dismissed tooltip stays hidden until the first whitespace-delimited word changes.
+    tooltip_hidden_word: Option<String>,
     /// Skill invocations waiting for the next operator message. Populated by `/skill`;
     /// consumed by that message, left alone by wakes, and cleared by `/clear`.
     pub pending_skills: Vec<SkillInvocation>,
@@ -212,6 +219,9 @@ impl App {
             history_cursor: None,
             width: 80,
             completion: None,
+            skills: Vec::new(),
+            tooltip: None,
+            tooltip_hidden_word: None,
             pending_skills: Vec::new(),
             history_search: None,
         }
@@ -813,6 +823,39 @@ impl App {
         }
     }
 
+    /// Refresh tooltip display state without discovering skills or accessing I/O.
+    pub fn refresh_tooltip(&mut self, controllable: bool) {
+        let word = self.input.text().split_whitespace().next();
+        if self.tooltip_hidden_word.as_deref() != word {
+            self.tooltip_hidden_word = None;
+        }
+        self.tooltip = if self.screen.is_chat()
+            && self.history_search.is_none()
+            && self.tooltip_hidden_word.is_none()
+        {
+            completion::rows(
+                self.input.text(),
+                self.input_cursor,
+                &self.skills,
+                controllable,
+                self.completion.as_ref(),
+            )
+        } else {
+            None
+        };
+    }
+
+    /// Dismiss the tooltip for this command word without changing the draft.
+    pub fn hide_tooltip(&mut self) {
+        self.tooltip_hidden_word = self
+            .input
+            .text()
+            .split_whitespace()
+            .next()
+            .map(str::to_owned);
+        self.tooltip = None;
+    }
+
     // ── Completion helpers ──────────────────────────────────────
 
     /// Store a fresh completion state.
@@ -1139,6 +1182,55 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_tooltip_stays_hidden_until_command_word_changes() {
+        let mut app = super::App::new();
+        app.skills.push(super::SkillEntry {
+            name: "roll".into(),
+            argument_hint: None,
+            description: "Roll dice".into(),
+        });
+        app.replace_input("/ro".into());
+        app.reset_cursor_to_end();
+        app.refresh_tooltip(false);
+        assert!(app.tooltip.is_some());
+
+        app.hide_tooltip();
+        assert_eq!(app.input.text(), "/ro");
+        app.refresh_tooltip(false);
+        assert!(app.tooltip.is_none());
+
+        app.insert_char('l');
+        app.refresh_tooltip(false);
+        assert_eq!(app.input.text(), "/rol");
+        assert!(app
+            .tooltip
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|row| row.invocation == "/roll" && row.summary == "Roll dice"));
+    }
+
+    #[test]
+    fn tooltip_is_only_visible_in_chat_outside_history_search() {
+        let mut app = super::App::new();
+        app.replace_input("/quit".into());
+        app.reset_cursor_to_end();
+        app.refresh_tooltip(false);
+        assert!(app.tooltip.is_some());
+
+        app.screen = super::Screen::Runs;
+        app.refresh_tooltip(false);
+        assert!(app.tooltip.is_none());
+
+        app.screen = super::Screen::Chat;
+        app.enter_search();
+        app.replace_input("/quit".into());
+        app.reset_cursor_to_end();
+        app.refresh_tooltip(false);
+        assert!(app.tooltip.is_none());
+    }
+
     #[test]
     fn removal_retains_unrevisioned_measured_usage_and_unrelated_updates_preserve_it() {
         let mut app = super::App::new();

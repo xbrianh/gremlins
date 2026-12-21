@@ -1,10 +1,135 @@
 //! Slash-command, skill-name, and filepath tab-completion for the main input bar.
 //!
-//! This module owns all filesystem access for completion. The event loop and
-//! [`App`](crate::tui::app::App) stay I/O-free: they only call
-//! [`complete`] and keep the returned inert [`CompletionState`].
+//! This module owns filesystem access for path completion and pure slash hints.
+//! Callers discover skill metadata and retain the inert [`CompletionState`].
 
 use std::path::{Path, PathBuf};
+
+use super::render_context::TooltipRow;
+
+/// Display metadata supplied by the caller; completion never discovers skills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillEntry {
+    pub name: String,
+    pub argument_hint: Option<String>,
+    pub description: String,
+}
+
+fn matching_names<'a>(prefix: &str, skills: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut names: Vec<String> = super::commands::builtin_names()
+        .chain(skills)
+        .filter(|name| name.starts_with(prefix) && shlex::try_quote(name).is_ok())
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Pure command-form and skill hints for the first slash word.
+/// Active name completion preserves its full candidate set while cycling.
+/// Filesystem candidates never become tooltip rows.
+pub fn rows(
+    input: &str,
+    cursor: usize,
+    skills: &[SkillEntry],
+    controllable: bool,
+    completion: Option<&CompletionState>,
+) -> Option<Vec<TooltipRow>> {
+    if cursor > input.len() || !input.is_char_boundary(cursor) {
+        return None;
+    }
+    use super::commands::{skill_invocation, COMMAND_DESCRIPTIONS};
+
+    let result: Vec<TooltipRow> = if let Some(state) = completion {
+        state.name_prefix.as_ref()?;
+        state
+            .candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, candidate)| {
+                let name = skill_invocation(candidate.strip_prefix('/')?)?.name;
+                let mut row = name_row(&name, skills, controllable);
+                row.highlighted = index == state.index;
+                Some(row)
+            })
+            .collect()
+    } else if let Some((prefix, _)) = slash_word(input, cursor) {
+        matching_names(prefix, skills.iter().map(|skill| skill.name.as_str()))
+            .iter()
+            .map(|name| name_row(name, skills, controllable))
+            .collect()
+    } else {
+        let invocation = skill_invocation(input.trim_start().strip_prefix('/')?)?;
+        if let Some(command) = COMMAND_DESCRIPTIONS
+            .iter()
+            .find(|command| command.name == invocation.name)
+        {
+            let applicable = command
+                .forms
+                .iter()
+                .any(|form| form_applies(form, controllable));
+            command
+                .forms
+                .iter()
+                .filter(|form| !applicable || form_applies(form, controllable))
+                .map(|form| builtin_row(&invocation.name, form, controllable))
+                .collect()
+        } else if skills.iter().any(|skill| skill.name == invocation.name) {
+            vec![name_row(&invocation.name, skills, controllable)]
+        } else {
+            Vec::new()
+        }
+    };
+    (!result.is_empty()).then_some(result)
+}
+
+fn form_applies(form: &super::commands::CommandForm, controllable: bool) -> bool {
+    use super::commands::Applicability;
+    match form.applicability {
+        Applicability::Always => true,
+        Applicability::OutsideSelectedExecution => !controllable,
+        Applicability::SelectedExecution => controllable,
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn builtin_row(name: &str, form: &super::commands::CommandForm, controllable: bool) -> TooltipRow {
+    TooltipRow {
+        invocation: collapse_whitespace(&format!("/{name} {}", form.arguments)),
+        summary: collapse_whitespace(form.summary),
+        applies: form_applies(form, controllable),
+        highlighted: false,
+    }
+}
+
+fn name_row(name: &str, skills: &[SkillEntry], controllable: bool) -> TooltipRow {
+    if let Some(command) = super::commands::COMMAND_DESCRIPTIONS
+        .iter()
+        .find(|command| command.name == name)
+    {
+        let form = command
+            .forms
+            .iter()
+            .find(|form| form_applies(form, controllable))
+            .unwrap_or(&command.forms[0]);
+        return builtin_row(name, form, controllable);
+    }
+    let quoted = shlex::try_quote(name).expect("parsed names are renderable");
+    let skill = skills.iter().find(|skill| skill.name == name);
+    let hint = skill.and_then(|skill| skill.argument_hint.as_deref());
+    TooltipRow {
+        invocation: collapse_whitespace(
+            &hint.map_or_else(|| format!("/{quoted}"), |hint| format!("/{quoted} {hint}")),
+        ),
+        summary: collapse_whitespace(skill.map_or("", |skill| skill.description.as_str())),
+        applies: true,
+        highlighted: false,
+    }
+}
 
 /// The result of one completion step.
 ///
@@ -259,13 +384,7 @@ fn entry_path_word(dir: &Path, name: &str, is_dir: bool) -> String {
 pub fn complete(input: &str, cursor: usize, skill_names: &[String]) -> Option<CompletionState> {
     let word = path_word(input, cursor)?;
     if let Some((prefix, span)) = slash_word(input, cursor) {
-        let mut names: Vec<String> = super::commands::builtin_names()
-            .chain(skill_names.iter().map(String::as_str))
-            .filter(|name| name.starts_with(prefix) && shlex::try_quote(name).is_ok())
-            .map(str::to_owned)
-            .collect();
-        names.sort();
-        names.dedup();
+        let names = matching_names(prefix, skill_names.iter().map(String::as_str));
         if !names.is_empty() {
             let prefix = common_prefix(&names);
             let name_prefix = Some(if prefix.is_empty() {
@@ -358,6 +477,211 @@ fn word_start(input: &str, cursor: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooltip_rows_table() {
+        let skills = vec![
+            SkillEntry {
+                name: "review".into(),
+                argument_hint: Some("  <diff>\n\t [mode]  ".into()),
+                description: " Review\n\t changes  ".into(),
+            },
+            SkillEntry {
+                name: "quit".into(),
+                argument_hint: None,
+                description: "must not shadow builtin".into(),
+            },
+            SkillEntry {
+                name: "review".into(),
+                argument_hint: None,
+                description: "duplicate".into(),
+            },
+            SkillEntry {
+                name: "bad\0name".into(),
+                argument_hint: None,
+                description: "unrenderable".into(),
+            },
+        ];
+        let active = CompletionState {
+            candidates: vec!["/review".into(), "/mystery".into(), "/quit".into()],
+            absolutes: vec![],
+            name_prefix: Some("/".into()),
+            index: 1,
+            span: 0..1,
+        };
+        let path = CompletionState {
+            name_prefix: None,
+            ..active.clone()
+        };
+        let skills = [
+            skills,
+            vec![SkillEntry {
+                name: "query notes".into(),
+                argument_hint: Some("<args>".into()),
+                description: " Quoted\n skill ".into(),
+            }],
+        ]
+        .concat();
+        for (input, cursor, controllable, completion, invocations, applies, highlighted) in [
+            (
+                "/quit",
+                5,
+                false,
+                None,
+                vec!["/quit"],
+                vec![true],
+                vec![false],
+            ),
+            (
+                "/quit",
+                5,
+                true,
+                None,
+                vec!["/quit"],
+                vec![true],
+                vec![false],
+            ),
+            (
+                "/quit ",
+                6,
+                false,
+                None,
+                vec!["/quit"],
+                vec![true],
+                vec![false],
+            ),
+            (
+                "/quit ",
+                6,
+                true,
+                None,
+                vec!["/quit", "/quit <reason>"],
+                vec![true, true],
+                vec![false, false],
+            ),
+            (
+                "/qu",
+                3,
+                false,
+                None,
+                vec!["/'query notes' <args>", "/quit"],
+                vec![true, true],
+                vec![false, false],
+            ),
+            (
+                "/",
+                1,
+                false,
+                Some(&active),
+                vec!["/review <diff> [mode]", "/mystery", "/quit"],
+                vec![true, true, true],
+                vec![false, true, false],
+            ),
+            ("/quit", 5, false, Some(&path), vec![], vec![], vec![]),
+            (
+                "/bg ",
+                4,
+                false,
+                None,
+                vec!["/bg", "/bg <id>", "/bg stop <id>"],
+                vec![true; 3],
+                vec![false; 3],
+            ),
+            (
+                "/review",
+                7,
+                false,
+                None,
+                vec!["/review <diff> [mode]"],
+                vec![true],
+                vec![false],
+            ),
+            (
+                "  /review arg",
+                13,
+                true,
+                None,
+                vec!["/review <diff> [mode]"],
+                vec![true],
+                vec![false],
+            ),
+            (
+                "/'query notes' arg",
+                18,
+                false,
+                None,
+                vec!["/'query notes' <args>"],
+                vec![true],
+                vec![false],
+            ),
+            (
+                "/artifact ",
+                10,
+                false,
+                None,
+                vec![
+                    "/artifact <id> --list",
+                    "/artifact <id> <artifact://uri> [--json-path <path>]",
+                ],
+                vec![true, true],
+                vec![false, false],
+            ),
+            (
+                "/pause ",
+                7,
+                false,
+                None,
+                vec!["/pause"],
+                vec![false],
+                vec![false],
+            ),
+            ("/unknown", 8, false, None, vec![], vec![], vec![]),
+            ("/tmp/x", 6, false, None, vec![], vec![], vec![]),
+            ("hello /review", 13, false, None, vec![], vec![], vec![]),
+            ("/é", 2, false, None, vec![], vec![], vec![]),
+            ("/review", 99, false, None, vec![], vec![], vec![]),
+            ("/bad", 4, false, None, vec![], vec![], vec![]),
+        ] {
+            let actual = rows(input, cursor, &skills, controllable, completion).unwrap_or_default();
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|row| row.invocation.as_str())
+                    .collect::<Vec<_>>(),
+                invocations,
+                "{input}"
+            );
+            assert_eq!(
+                actual.iter().map(|row| row.applies).collect::<Vec<_>>(),
+                applies,
+                "{input}"
+            );
+            assert_eq!(
+                actual.iter().map(|row| row.highlighted).collect::<Vec<_>>(),
+                highlighted,
+                "{input}"
+            );
+            for row in &actual {
+                assert_eq!(row.invocation, collapse_whitespace(&row.invocation));
+                assert_eq!(row.summary, collapse_whitespace(&row.summary));
+                assert_ne!(row.summary, "must not shadow builtin");
+                if row.invocation.starts_with("/review") {
+                    assert_eq!(row.summary, "Review changes");
+                }
+            }
+        }
+        let all = rows("/", 1, &skills, false, None).unwrap();
+        assert!(all
+            .iter()
+            .all(|row| row.summary != "must not shadow builtin"));
+        assert_eq!(
+            all.iter()
+                .filter(|row| row.invocation == "/review <diff> [mode]")
+                .count(),
+            1
+        );
+    }
+
     use std::sync::{Mutex, MutexGuard};
 
     #[test]

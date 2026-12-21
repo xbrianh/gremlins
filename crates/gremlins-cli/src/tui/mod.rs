@@ -393,6 +393,12 @@ fn route_submission<B: ratatui::backend::Backend>(
     }
 }
 
+fn selected_execution_controllable(app: &App, attachment: &Attachment) -> bool {
+    attachment.target.as_ref() == Some(&app.selected_target)
+        && attachment.execution.is_some()
+        && app.conversation_status(&app.selected_target) != ConversationStatus::ReadOnly
+}
+
 fn selected_control<B: ratatui::backend::Backend>(
     app: &mut App,
     live: &mut LiveArea<B>,
@@ -407,11 +413,7 @@ fn selected_control<B: ratatui::backend::Backend>(
     let input = app.input.text().trim();
     let (command, reason) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let reason = reason.trim();
-    if command == "/quit"
-        && reason.is_empty()
-        && (attachment.target.as_ref() != Some(&app.selected_target)
-            || attachment.execution.is_none()
-            || app.conversation_status(&app.selected_target) == ConversationStatus::ReadOnly)
+    if command == "/quit" && reason.is_empty() && !selected_execution_controllable(app, attachment)
     {
         return false;
     }
@@ -1773,6 +1775,17 @@ fn discover_current_project_skills(
     Ok(gremlins::skills::discover(&root, &config))
 }
 
+fn skill_entries(skills: &[gremlins::skills::LoadedSkill]) -> Vec<completion::SkillEntry> {
+    gremlins::skills::operator_visible_skills(skills)
+        .map(|loaded| completion::SkillEntry {
+            name: loaded.skill.name.clone(),
+            argument_hint: (!loaded.skill.argument_hint.is_empty())
+                .then(|| loaded.skill.argument_hint.clone()),
+            description: loaded.skill.description.clone(),
+        })
+        .collect()
+}
+
 /// Path to the persisted input history file, under `$state_root/tui/`.
 fn history_path() -> std::path::PathBuf {
     gremlins::config::state_root()
@@ -1960,8 +1973,22 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     // ── Active-turn interrupt state (soft -> hard -> no-op) ──
     let mut interrupt = SessionChatInterrupt::default();
 
+    let (skills_tx, mut skills_rx) = mpsc::unbounded_channel();
+    let mut skills_loading = false;
+    let mut slash_input = false;
+
     // ── Event loop ────────────────────────────────────────────────
     loop {
+        let starts_with_slash = app.input.text().trim_start().starts_with('/');
+        if starts_with_slash && !slash_input && !skills_loading {
+            skills_loading = true;
+            let skills_tx = skills_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let skills = discover_current_project_skills().unwrap_or_default();
+                let _ = skills_tx.send(skill_entries(&skills));
+            });
+        }
+        slash_input = starts_with_slash;
         watch_seeds.reconcile(watch_seed_owners(&attachment, &watch_follow));
         if let Some((tag, request)) = background::take_refresh_request(&mut app) {
             client.request_async(tag, request);
@@ -1975,6 +2002,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         dispatch_watch_store_reads(&mut app, &watch_follow, &store_tx);
         // Reconcile before composing so a new selection never renders stale output.
         watch_log.reconcile(&app, &watch_log_tx, live_area);
+        let controllable = selected_execution_controllable(&app, &attachment);
+        app.refresh_tooltip(controllable);
         screen_app::compose(
             live_area,
             &app,
@@ -1982,6 +2011,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         )?;
 
         tokio::select! {
+            Some(skills) = skills_rx.recv() => {
+                app.skills = skills;
+                skills_loading = false;
+            }
             Some(event) = watch_log_rx.recv() => {
                 watch_log.apply(event, live_area);
             }
@@ -2261,6 +2294,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 );
                                 continue;
                             }
+                            if app.tooltip.is_some() {
+                                app.hide_tooltip();
+                                continue;
+                            }
 
                             if log_follow.take().is_some() {
                                 continue;
@@ -2356,9 +2393,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 let cursor = app.input_cursor.min(app.input.len());
                                 let names: Vec<String> = if completion::slash_word(app.input.text(), cursor).is_some() {
                                     let skills = discover_current_project_skills().unwrap_or_default();
-                                    gremlins::skills::operator_visible_skills(&skills)
-                                        .map(|loaded| loaded.skill.name.clone())
-                                        .collect()
+                                    app.skills = skill_entries(&skills);
+                                    app.skills.iter().map(|skill| skill.name.clone()).collect()
                                 } else {
                                     Vec::new()
                                 };

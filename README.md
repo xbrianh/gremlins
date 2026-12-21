@@ -1220,7 +1220,9 @@ for calls rejected by a pre hook.
 
 ### Skill arguments
 
-Use `/<skill> [arguments]` to send a session-chat message and run a skill right away, or `/skill <name> [arguments]` to queue its instructions and wait for the next message. Builtin commands always win over skill names, including selected-execution controls outside a selection; use `/skill <name>` for a colliding name. Tab completes command and skill names (Shift+Tab cycles back). Quote a skill name containing spaces, for example `/"my skill" "hello world"`. Both forms preserve raw argument quoting, backslashes, and internal spacing. The model's `LoadSkill` tool also accepts an optional `arguments` string.
+Use `/<skill> [arguments]` to send a session-chat message and run a skill right away, or `/skill <name> [arguments]` to queue its instructions and wait for the next message. Builtin commands always win over skill names, including selected-execution controls outside a selection; use `/skill <name>` for a colliding name. Quote a skill name containing spaces, for example `/"my skill" "hello world"`. Both forms preserve raw argument quoting, backslashes, and internal spacing. The model's `LoadSkill` tool also accepts an optional `arguments` string.
+
+Typing `/` automatically opens a completion panel with matching command and skill names, argument hints, and descriptions. `Tab` cycles forward through names and highlights the current choice; `Shift+Tab` cycles backward. Existing filepath completion still works. After entering arguments, the selected command or skill's argument tooltip remains visible. `Esc` hides the panel without clearing the draft or interrupting execution, and keeps it hidden until the first word changes; a second `Esc` performs its normal action.
 
 In `SKILL.md`, `arguments` declares positional names as a space-separated string, comma-separated string, or YAML list (default: empty).
 

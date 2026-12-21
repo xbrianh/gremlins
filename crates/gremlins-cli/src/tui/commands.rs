@@ -1,21 +1,21 @@
 use gremlins::skills::SkillInvocation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Applicability {
+pub(super) enum Applicability {
     Always,
     OutsideSelectedExecution,
     SelectedExecution,
 }
 
-struct CommandForm {
-    arguments: &'static str,
-    summary: &'static str,
-    applicability: Applicability,
+pub(super) struct CommandForm {
+    pub(super) arguments: &'static str,
+    pub(super) summary: &'static str,
+    pub(super) applicability: Applicability,
 }
 
-struct CommandDescription {
-    name: &'static str,
-    forms: &'static [CommandForm],
+pub(super) struct CommandDescription {
+    pub(super) name: &'static str,
+    pub(super) forms: &'static [CommandForm],
 }
 
 // Metadata only: parsing and operations remain in dispatch and the event loop.
@@ -32,7 +32,7 @@ macro_rules! command {
     };
 }
 
-static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
+pub(super) static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
     command!("ls", ("", "list gremlins", Always)),
     command!(
         "launch",
@@ -242,7 +242,7 @@ pub enum CommandResult {
     Background { action: String, id: Option<String> },
 }
 
-fn skill_invocation(rest: &str) -> Option<SkillInvocation> {
+pub(super) fn skill_invocation(rest: &str) -> Option<SkillInvocation> {
     let rest = rest.trim_start();
     let mut quote = None;
     let mut escaped = false;
@@ -569,6 +569,9 @@ fn help_text() -> Vec<String> {
             .to_string(),
         "  Ctrl+G           — open external editor".to_string(),
         "  Tab              — complete command and skill names or filepaths (Shift+Tab cycles back)".to_string(),
+        "  /                — show matching commands and skills with arguments and descriptions".to_string(),
+        "  Selected command hints remain visible while typing arguments; unavailable forms are dimmed.".to_string(),
+        "  Esc              — hide hints without changing the draft or interrupting; hidden until the first word changes".to_string(),
         "".to_string(),
         "scrolling: use terminal scrollback / tmux copy mode".to_string(),
     ]);

@@ -93,7 +93,7 @@ Both skill forms preserve raw argument quoting, backslashes, and internal spacin
 - `Ctrl+C` — dismiss watch layers first; during an active session chat turn, soft interrupt first and hard cancel on a repeat within one second. Outside an active request, repeat within one second to exit.
 - `Ctrl+D` on an empty input — exit the TUI.
 - `Ctrl+L` — redraw the screen.
-- `Esc` — in `/watch`, close an open live log first, then return to chat; in chat, dismiss a correction draft without interrupting its execution.
+- `Esc` — hide an open slash-completion panel without clearing the draft or interrupting execution; it stays hidden until the first word changes. A second `Esc` performs the normal action: in `/watch`, close an open live log first, then return to chat; in chat, dismiss a correction draft without interrupting its execution.
 - `Ctrl+W` — enter the watch screen from chat; inside `/watch`, toggle the selected gremlin's live log (open it, or close an open pane); exits to chat when there is no selection left to follow.
 - `Ctrl+O` — in `/watch`: open or close the selected gremlin's live log.
 - `j` / `k` / `Up` / `Down` — in `/watch`: move between run rows, or tree rows while following.
@@ -103,7 +103,8 @@ Both skill forms preserve raw argument quoting, backslashes, and internal spacin
 - `s` — in `/watch`: stop the selected gremlin.
 - `r` — in `/watch`: resume the selected gremlin.
 - `Ctrl+G` — open the external editor to compose multi-line input.
-- `Tab` — complete command and skill names or filepaths; `Shift+Tab` cycles back.
+- Typing `/` automatically opens a panel showing matching command and skill names, argument hints, and descriptions. After entering arguments, the command or skill's argument tooltip remains visible.
+- `Tab` — cycle forward through command and skill names, highlighting the current choice; `Shift+Tab` cycles backward. Existing filepath completion still works.
 
 ### Interaction model
 

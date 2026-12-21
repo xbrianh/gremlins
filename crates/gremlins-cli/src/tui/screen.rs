@@ -43,8 +43,8 @@ use crate::tui::stream_pane::StreamPane;
 use crate::tui::stream_pane::{StreamEntry, StreamKind};
 use crate::tui::theme::DEFAULT_THEME;
 use crate::tui::widgets::{
-    layout_widgets, render_wrapped_tail, InfoBarWidget, InputBarWidget, LiveAreaWidget,
-    StreamingWidget, TranscriptWidget,
+    layout_widgets, render_command_tooltip, render_wrapped_tail, InfoBarWidget, InputBarWidget,
+    LiveAreaWidget, StreamingWidget, TranscriptWidget,
 };
 
 /// Approximate number of rows reserved at the bottom of the screen for the
@@ -367,6 +367,12 @@ impl<B: Backend> LiveArea<B> {
             widget.render(chunk, &mut self.curr, ctx);
         }
 
+        if chat_layout {
+            if let Some(rows) = ctx.tooltip {
+                let anchor = self.rows.saturating_sub(self.reserved_rows);
+                render_command_tooltip(&mut self.curr, anchor, rows);
+            }
+        }
         self.draw(|_| {})
     }
 
@@ -1748,6 +1754,63 @@ mod tests {
     };
     use crate::tui::theme::DEFAULT_THEME;
     use ratatui::{backend::TestBackend, buffer::Buffer, style::Style, text::Line as TuiLine};
+
+    #[test]
+    fn command_tooltip_frames_restore_chat_and_never_enter_scrollback() {
+        use crate::tui::render_context::TooltipRow;
+
+        let app = App::new();
+        let mut ctx = render_context(&app, "0");
+        let rows: Vec<_> = (0..9)
+            .map(|index| TooltipRow {
+                invocation: format!("/tooltip-{index}"),
+                summary: format!("overlay-only-{index}"),
+                applies: index != 2,
+                highlighted: index == 8,
+            })
+            .collect();
+        let mut live = LiveArea::with_backend(TestBackend::new(64, 16), 64, 16);
+        live.bind_target(&app.selected_target);
+        for index in 0..30 {
+            live.push_transcript_line(format!("transcript row {index}"));
+        }
+        live.compose_context(&ctx).unwrap();
+        let first = live.backend().buffer().clone();
+        let scrollback = live.scrollback().to_vec();
+        let terminal_scrollback = backend_scrollback(live.backend());
+        assert!(!scrollback.is_empty());
+
+        ctx.tooltip = Some(&rows);
+        live.compose_context(&ctx).unwrap();
+        let second = live.backend().buffer().clone();
+        assert_ne!(second, first);
+        let rendered = dump_buffer(&second);
+        assert!(rendered.contains("» /tooltip-8"));
+        assert!(rendered.contains("4 more"));
+        assert_eq!(live.scrollback(), scrollback);
+        assert_eq!(backend_scrollback(live.backend()), terminal_scrollback);
+
+        ctx.tooltip = None;
+        live.compose_context(&ctx).unwrap();
+        assert_eq!(live.backend().buffer(), &first);
+        assert_eq!(live.scrollback(), scrollback);
+        assert_eq!(backend_scrollback(live.backend()), terminal_scrollback);
+
+        ctx.tooltip = Some(&rows);
+        for index in 30..60 {
+            live.push_transcript_line(format!("transcript row {index}"));
+        }
+        live.compose_context(&ctx).unwrap();
+        assert!(live.scrollback().len() > scrollback.len());
+        for history in [
+            live.scrollback().to_vec(),
+            backend_scrollback(live.backend()),
+        ] {
+            assert!(history.iter().all(|line| !line.contains("tooltip-")
+                && !line.contains("overlay-only-")
+                && !line.contains("more")));
+        }
+    }
 
     #[test]
     fn watch_body_measurement_matches_painted_layout_without_mutation() {
