@@ -26,6 +26,8 @@ use contracts::{Checkout, Collision, MissingArtifact, StateError, StateStore};
 
 mod artifacts;
 mod durable;
+#[cfg(test)]
+pub(in crate::executor) use durable::log_policy_fixture;
 mod fields;
 mod filesystem;
 mod streams;

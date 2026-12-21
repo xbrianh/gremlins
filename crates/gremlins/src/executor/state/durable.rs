@@ -252,6 +252,73 @@ pub fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
     Ok(serde_json::from_str(&std::fs::read_to_string(sf)?)?)
 }
 
+/// Storage-only arrangements for supervisor log-policy scenarios.
+#[cfg(test)]
+pub(in crate::executor) mod log_policy_fixture {
+    use super::{attempt_dir_path, latest_attempt_dir, lock_path, write_state};
+    use serde_json::{json, Map, Value};
+    use std::{fs, path::PathBuf};
+
+    fn record(id: &str) -> (PathBuf, Map<String, Value>) {
+        let dir = latest_attempt_dir(id).expect("existing log-policy attempt");
+        let bytes = fs::read(dir.join("state.json")).expect("read log-policy record");
+        let data: Map<String, Value> =
+            serde_json::from_slice(&bytes).expect("decode log-policy record");
+        assert_eq!(data.get("id"), Some(&json!(id)));
+        (dir, data)
+    }
+
+    pub(in crate::executor) fn assert_saved_log_level(id: &str, expected: Option<&str>) {
+        let (_, data) = record(id);
+        assert_eq!(
+            data.get("log_level"),
+            expected.map(|level| json!(level)).as_ref()
+        );
+    }
+
+    pub(in crate::executor) fn seed_stopped_process(id: &str, pid: u32, started_at: &str) {
+        let (dir, mut data) = record(id);
+        assert_eq!(data.get("status"), Some(&json!("stopped")));
+        data.insert("pid".into(), json!(pid));
+        data.insert("started_at".into(), json!(started_at));
+        data.insert("pid_recorded_at".into(), json!(started_at));
+        write_state(&dir, &data).expect("seed stopped process");
+    }
+
+    pub(in crate::executor) fn move_stopped_attempt_to_child(id: &str, child: &str) {
+        let (original, mut data) = record(id);
+        assert_eq!(data.get("status"), Some(&json!("stopped")));
+        let dir = attempt_dir_path(child, 1);
+        fs::rename(original, &dir).expect("move complete stopped attempt");
+        data.insert("id".into(), json!(child));
+        data.insert("status".into(), json!("stopped"));
+        write_state(&dir, &data).expect("record child identity");
+    }
+
+    pub(in crate::executor) struct LevelWriteFault {
+        lock: PathBuf,
+    }
+
+    impl Drop for LevelWriteFault {
+        fn drop(&mut self) {
+            // Leave lock creation to the normal writer, including during unwind.
+            if let Err(error) = fs::remove_dir(&self.lock) {
+                if !std::thread::panicking() {
+                    panic!("remove state lock obstruction: {error}");
+                }
+            }
+        }
+    }
+
+    pub(in crate::executor) fn block_level_write(id: &str) -> LevelWriteFault {
+        let (dir, _) = record(id);
+        let lock = lock_path(&dir.join("state.json"));
+        fs::remove_file(&lock).expect("remove existing state lock");
+        fs::create_dir(&lock).expect("obstruct state lock creation");
+        LevelWriteFault { lock }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static RESUME_WRITE_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
