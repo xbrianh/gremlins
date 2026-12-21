@@ -1224,6 +1224,8 @@ Use `/<skill> [arguments]` to send a session-chat message and run a skill right 
 
 In `SKILL.md`, `arguments` declares positional names as a space-separated string, comma-separated string, or YAML list (default: empty).
 
+`argument-hint` is optional display text shown after the skill name in `/skills`. Strings are shown as written; YAML lists of strings are joined with `, ` and enclosed in brackets, so `[issue-number]` displays as `[issue-number]`. Other value types produce an empty hint without discarding the skill's other metadata. Hints do not affect argument expansion; use `arguments` to declare positional names.
+
 Only the skill body expands these placeholders:
 
 | Placeholder | Becomes |

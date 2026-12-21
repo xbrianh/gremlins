@@ -259,9 +259,7 @@ fn entry_path_word(dir: &Path, name: &str, is_dir: bool) -> String {
 pub fn complete(input: &str, cursor: usize, skill_names: &[String]) -> Option<CompletionState> {
     let word = path_word(input, cursor)?;
     if let Some((prefix, span)) = slash_word(input, cursor) {
-        let mut names: Vec<String> = super::commands::BUILTIN_COMMANDS
-            .iter()
-            .filter_map(|command| command.strip_prefix('/'))
+        let mut names: Vec<String> = super::commands::builtin_names()
             .chain(skill_names.iter().map(String::as_str))
             .filter(|name| name.starts_with(prefix) && shlex::try_quote(name).is_ok())
             .map(str::to_owned)

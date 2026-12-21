@@ -161,9 +161,9 @@ chat-only; headless and nested Task execution are unchanged.
 
 ### Slash commands
 
-1. Add/reuse a `CommandResult` variant and update `dispatch()` in `commands.rs`.
-2. Handle it in `mod.rs` using `DaemonSession` for I/O.
-3. Update `help_text()` and tests. Exact selected-execution controls are resolved before ordinary dispatch.
+1. Describe the command once in the table in `commands.rs`: its name, forms, arguments, summaries, and when each form applies. Help, usage errors, and completion names come from that table.
+2. Add/reuse a `CommandResult` variant and update `dispatch()` in `commands.rs`.
+3. Handle it in `mod.rs` using `DaemonSession` for I/O, and update tests. Exact selected-execution controls are resolved before ordinary dispatch.
 
 `/compact` immediately commits its command echo and `compacting…` before the
 asynchronous session request. `format_socket_response` renders counts and

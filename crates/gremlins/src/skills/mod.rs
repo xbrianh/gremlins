@@ -93,6 +93,14 @@ pub struct Skill {
     #[serde(default, deserialize_with = "deser_name_list")]
     pub(crate) arguments: Vec<String>,
 
+    /// Display-only argument guidance for the operator index.
+    #[serde(
+        default,
+        rename = "argument-hint",
+        deserialize_with = "deser_argument_hint"
+    )]
+    pub argument_hint: String,
+
     /// Raw markdown body (everything after the `---` fence).
     #[serde(skip)]
     pub body: String,
@@ -125,6 +133,7 @@ impl Default for Skill {
             user_invocable: true,
             allowed_tools: Vec::new(),
             arguments: Vec::new(),
+            argument_hint: String::new(),
             body: String::new(),
             dir: PathBuf::new(),
             source: SkillSource::Project,
@@ -197,6 +206,24 @@ where
     }
 
     deserializer.deserialize_any(BoolVisitor)
+}
+
+/// Unsupported hint shapes are ignored without discarding other metadata.
+fn deser_argument_hint<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_yaml::Value::String(hint) => hint,
+        serde_yaml::Value::Sequence(items) => items
+            .iter()
+            .map(serde_yaml::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .map(|hints| format!("[{}]", hints.join(", ")))
+            .unwrap_or_default(),
+        _ => String::new(),
+    })
 }
 
 /// Accept space-separated, comma-separated, and YAML list formats.
@@ -643,7 +670,7 @@ pub fn render_operator_index(skills: &[LoadedSkill]) -> String {
     if !project.is_empty() {
         out.push_str("project skills:\n");
         for s in &project {
-            out.push_str(&format!("  {} — {}\n", s.skill.name, s.skill.description));
+            render_operator_entry(&mut out, &s.skill);
         }
     }
 
@@ -653,7 +680,7 @@ pub fn render_operator_index(skills: &[LoadedSkill]) -> String {
         }
         out.push_str("user-global skills:\n");
         for s in &user {
-            out.push_str(&format!("  {} — {}\n", s.skill.name, s.skill.description));
+            render_operator_entry(&mut out, &s.skill);
         }
     }
 
@@ -662,6 +689,15 @@ pub fn render_operator_index(skills: &[LoadedSkill]) -> String {
     }
 
     out
+}
+
+fn render_operator_entry(out: &mut String, skill: &Skill) {
+    out.push_str(&format!("  {}", skill.name));
+    if !skill.argument_hint.is_empty() {
+        out.push(' ');
+        out.push_str(&skill.argument_hint);
+    }
+    out.push_str(&format!(" — {}\n", skill.description));
 }
 
 // ---------------------------------------------------------------------------
@@ -875,10 +911,30 @@ mod tests {
 
     #[test]
     fn parse_frontmatter_with_unknown_fields_is_silent() {
-        let text = "---\nname: test\nmodel: gpt-5\nargument-hint: 'some hint'\ncontext: some-context\n---\nbody\n";
+        let text = "---\nname: test\nmodel: gpt-5\ncontext: some-context\n---\nbody\n";
         let skill = parse_skill_text(text).unwrap();
         assert_eq!(skill.name, "test");
         assert_eq!(skill.body, "body\n");
+    }
+
+    #[test]
+    fn argument_hint_tolerates_shapes_without_losing_metadata() {
+        for (value, expected) in [
+            ("'[issue] [target]'", "[issue] [target]"),
+            ("[issue-number]", "[issue-number]"),
+            ("[issue, target]", "[issue, target]"),
+            ("{issue: target}", ""),
+        ] {
+            let text = format!(
+                    "---\nname: test\ndescription: retained description\nargument-hint: {value}\nauthor: retained author\n---\nbody\n"
+                );
+            let skill = parse_skill_text(&text).unwrap();
+            assert_eq!(skill.argument_hint, expected, "argument-hint: {value}");
+            assert_eq!(skill.name, "test");
+            assert_eq!(skill.description, "retained description");
+            assert_eq!(skill.author, "retained author");
+            assert_eq!(skill.body, "body\n");
+        }
     }
 
     // ── Name / description defaults ──
@@ -999,6 +1055,7 @@ mod tests {
                 skill: Skill {
                     name: "visible".into(),
                     description: "shown".into(),
+                    argument_hint: "[issue] [target]".into(),
                     source: SkillSource::Project,
                     ..Default::default()
                 },
@@ -1016,7 +1073,7 @@ mod tests {
             },
         ];
         let index = render_operator_index(&skills);
-        assert!(index.contains("visible"));
+        assert!(index.contains("  visible [issue] [target] — shown\n"));
         assert!(!index.contains("hidden"));
     }
 
