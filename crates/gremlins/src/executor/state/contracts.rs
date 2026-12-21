@@ -735,24 +735,29 @@ pub trait StateStore: Send + Sync + Debug {
     /// Compute the canonical filesystem path for `uri` without touching the registry.
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>;
 
-    /// Bind `key` to `path` and persist.
+    /// Bind `key` to opaque `path` and persist. Identical rebinding is allowed;
+    /// a different effective binding is a conflict, even for local inline payloads.
     async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>;
 
-    /// Write `content` to the path for `uri`, then commit.
-    async fn write_into_registry(
+    /// Place exact payload bytes under `uri` and return the opaque resulting binding.
+    /// Replaces local payload content, not an arbitrary external binding.
+    /// Text callers own UTF-8 encoding; storage does not interpret the payload.
+    async fn write_bound_bytes(
         &self,
         uri: &Uri,
-        content: &str,
+        bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>>;
 
-    /// Copy a filesystem file into the registry under `uri`.
+    /// Copy exact filesystem bytes into the registry under `uri`.
+    /// The default reads bytes then delegates to `write_bound_bytes`; filesystem
+    /// stores copy directly, preserving source permissions.
     async fn copy_into_registry(
         &self,
         uri: &Uri,
         source: &Path,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let content = tokio::fs::read_to_string(source).await?;
-        self.write_into_registry(uri, &content).await
+        let bytes = tokio::fs::read(source).await?;
+        self.write_bound_bytes(uri, &bytes).await
     }
 
     /// All artifact URIs currently registered.

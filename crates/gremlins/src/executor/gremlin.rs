@@ -1300,7 +1300,7 @@ async fn register_stage_inputs(
         }
         match Uri::parse(&uri_str) {
             Ok(uri) => {
-                if let Err(error) = state.write_into_registry(&uri, value).await {
+                if let Err(error) = state.write_bound_bytes(&uri, value.as_bytes()).await {
                     log::warn!("launch: could not register stage input {key:?}: {error}");
                 }
             }

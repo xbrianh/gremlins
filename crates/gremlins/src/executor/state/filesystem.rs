@@ -547,12 +547,12 @@ impl StateStore for FileSystemStateStore {
         self.commit(key, path).await
     }
 
-    async fn write_into_registry(
+    async fn write_bound_bytes(
         &self,
         uri: &Uri,
-        content: &str,
+        bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>> {
-        self.write_into_registry(uri, content).await
+        self.write_bound_bytes(uri, bytes).await
     }
 
     async fn copy_into_registry(

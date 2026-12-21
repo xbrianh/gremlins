@@ -273,6 +273,27 @@ impl StreamWriter for MemoryStreamWriter {
 }
 
 impl MemoryStore {
+    async fn edit_registry(
+        &self,
+        edit: impl FnOnce(&mut HashMap<String, String>) -> Result<(), StateError> + Send + 'static,
+    ) -> Result<(), StateError> {
+        let shared = self.0.clone();
+        self.1
+            .run(move |lease| {
+                let mut data = shared.lock().unwrap();
+                check_writer(lease)?;
+                let (registry, checkpoint) =
+                    bindings::plan_edit(read_base_registry(&data)?, data.state.clone(), edit)?;
+                check_writer(lease)?;
+                data.blobs.insert(REGISTRY.into(), registry);
+                if let Some(checkpoint) = checkpoint {
+                    data.state = checkpoint;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     pub(crate) fn fail_stream_write_after(&self, bytes: usize) {
         self.0.lock().unwrap().partial_stream_failure = Some(bytes);
     }
@@ -528,34 +549,33 @@ impl StateStore for MemoryStore {
         Err("unsupported".into())
     }
     async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let shared = self.0.clone();
         let key = key.to_owned();
         let path = path.to_owned();
-        self.1
-            .run(move |lease| {
-                let mut data = shared.lock().unwrap();
-                check_writer(lease)?;
-                let (registry, checkpoint) = bindings::plan_edit(
-                    read_base_registry(&data)?,
-                    data.state.clone(),
-                    |registry| bindings::bind(registry, &key, &path).map(|_| ()),
-                )?;
-                check_writer(lease)?;
-                data.blobs.insert(REGISTRY.into(), registry);
-                if let Some(checkpoint) = checkpoint {
-                    data.state = checkpoint;
-                }
-                Ok(())
-            })
+        self.edit_registry(move |registry| bindings::bind(registry, &key, &path).map(|_| ()))
             .await?;
         Ok(())
     }
-    async fn write_into_registry(
+    async fn write_bound_bytes(
         &self,
-        _: &Uri,
-        _: &str,
+        uri: &Uri,
+        bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>> {
-        Err("unsupported".into())
+        let key = uri.to_string();
+        let binding = binary_data_uri(bytes);
+        let incoming = binding.clone();
+        self.edit_registry(move |registry| {
+            if registry
+                .get(&key)
+                .is_some_and(|existing| existing.starts_with(BINARY_DATA_URI_PREFIX))
+            {
+                registry.insert(key, incoming);
+                Ok(())
+            } else {
+                bindings::bind(registry, &key, &incoming).map(|_| ())
+            }
+        })
+        .await?;
+        Ok(binding)
     }
     async fn bound_regular_files(
         &self,

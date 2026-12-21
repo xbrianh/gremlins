@@ -150,7 +150,7 @@ impl Fixture {
     async fn with_ready(stage: StageSpec) -> Self {
         let fx = Self::new(stage, false).await;
         let uri = Uri::parse(READY).unwrap();
-        fx.store.write_into_registry(&uri, "ready").await.unwrap();
+        fx.store.write_bound_bytes(&uri, b"ready").await.unwrap();
         fx
     }
     fn spawn(&mut self) -> Option<String> {

@@ -344,6 +344,25 @@ or referenced files return `MissingArtifact` with the original key. The blanket
 JSON object-key selection. Interpolation, run queries and content helpers use that
 reader; storage does not select JSON or decode text for these queries.
 
+`StateStore::write_bound_bytes` places exact bytes, including empty or non-UTF-8
+payloads, and returns the resulting opaque binding. Text callers own encoding;
+`StateData::write_into_registry` is their UTF-8 adapter on the same backing.
+Filesystem placement validates the canonical path, writes it with `tokio::fs::write`,
+then commits and returns that path. Replacement retains this write-before-commit
+behavior; it adds no atomicity or durability guarantee. Memory encodes bytes in its
+own inline binding representation and may replace an effective local inline slot;
+other bindings still use the shared conflict rules. Explicit `commit` remains
+identical-only even for inline bindings. Memory decides replacement inside the same
+registered, guarded map edit as commit, without a separate payload map or pre-read.
+
+`copy_into_registry` defaults to reading exact bytes from the source and awaiting
+`write_bound_bytes`. Filesystem stores instead use `tokio::fs::copy` directly,
+preserving permissions. Scoped stores check the destination key before any write
+or copy source I/O, then delegate the exact operation to their inner store;
+publication and counting wrappers likewise forward both operations unchanged.
+Checkout localization preserves direct file copying and encodes non-file text
+content at the call site before byte placement.
+
 Private `state/bindings.rs` owns backend-independent effective binding reads,
 explicit single-key edits, existing-override reconciliation and publication planning
 over in-memory maps only. Explicit edits insert opaque strings, accept identical
@@ -357,7 +376,8 @@ override object always yields a checkpoint, even when empty or unchanged.
 no second registry: its base is the blob named by `state/blob_names.rs`'s registry
 constant, also used by filesystem registry paths. Reads log malformed bases and
 merge overrides over an empty map; mutations reject malformed bases. Memory commits
-use shared blocking writers, prepare the encoded registry and reconciled checkpoint
+and byte writes use one private map-edit path with shared blocking writers. They
+prepare the encoded registry and reconciled checkpoint
 under one data guard, then check the lease before installing both together. Without
 an override object the checkpoint stays untouched; decode, collision and cancelled
 admission failures install neither value.

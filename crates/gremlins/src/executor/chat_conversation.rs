@@ -105,7 +105,7 @@ async fn persist_conversation_artifact(
     })
     .map_err(|e| format!("chat: failed to serialize conversation artifact for turn {turn}: {e}"))?;
     let uri = Uri::parse(&conversation_uri(turn))?;
-    store.write_into_registry(&uri, &json).await
+    store.write_bound_bytes(&uri, json.as_bytes()).await
 }
 
 /// Reclaim superseded payloads after a replacement turn has completed successfully.
@@ -124,7 +124,7 @@ pub(crate) async fn finalize_chat_conversation_turn(
     let empty = conversation_to_json(&[], None)?;
     for previous in 1..turn {
         let uri = Uri::parse(&conversation_uri(previous))?;
-        store.write_into_registry(&uri, &empty).await?;
+        store.write_bound_bytes(&uri, empty.as_bytes()).await?;
     }
     Ok(())
 }
@@ -142,7 +142,7 @@ pub(crate) fn chat_turn_from_stage_name(name: &str) -> Option<usize> {
 pub(crate) async fn clear_chat_turn_artifact(store: &dyn StateStore, turn: usize) {
     if let Ok(uri) = Uri::parse(&conversation_uri(turn)) {
         if let Ok(json) = conversation_to_json(&[], None) {
-            let _ = store.write_into_registry(&uri, &json).await;
+            let _ = store.write_bound_bytes(&uri, json.as_bytes()).await;
         }
     }
 }
@@ -307,7 +307,7 @@ pub(crate) async fn persist_compacted_conversation_with_context(
             continue;
         };
         let json = conversation_to_json(&[], None)?;
-        store.write_into_registry(&uri, &json).await?;
+        store.write_bound_bytes(&uri, json.as_bytes()).await?;
     }
     Ok(())
 }
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(prefix_len.committed_prefix_len(), messages.len());
         let damaged = Uri::parse(&conversation_uri(2)).unwrap();
         store
-            .write_into_registry(&damaged, "not json")
+            .write_bound_bytes(&damaged, b"not json")
             .await
             .unwrap();
         let error = restore_chat_snapshot(&store, 2)
@@ -353,7 +353,7 @@ mod tests {
             .unwrap();
         let unrelated = Uri::parse("artifact://conversation/notes.json").unwrap();
         store
-            .write_into_registry(&unrelated, "retain")
+            .write_bound_bytes(&unrelated, b"retain")
             .await
             .unwrap();
         let compacted = vec![Message::assistant("summary")];

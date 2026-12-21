@@ -15,6 +15,7 @@ use super::{
     resolve_filepath_source_values,
 };
 use crate::clients::client::Client;
+use crate::executor::state::contracts::StateStore;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
@@ -808,9 +809,9 @@ async fn handle_artifact_reads_live_run_map_store() {
     )
     .unwrap();
     persisted
-        .write_into_registry(
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
-            "persisted artifact",
+            b"persisted artifact",
         )
         .await
         .unwrap();
@@ -829,9 +830,9 @@ async fn handle_artifact_reads_live_run_map_store() {
     let store = gremlin.state.store_handle();
     let live_display = store.state_uri_display();
     store
-        .write_into_registry(
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
-            r#"{"message":"live artifact"}"#,
+            br#"{"message":"live artifact"}"#,
         )
         .await
         .unwrap();
@@ -1531,9 +1532,9 @@ async fn artifact_exists_handler_validates_the_entire_request() {
     let store =
         crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
     store
-        .write_into_registry(
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),
-            "present",
+            b"present",
         )
         .await
         .unwrap();

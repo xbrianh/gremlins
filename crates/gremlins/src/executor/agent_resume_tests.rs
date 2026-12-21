@@ -8,6 +8,7 @@ use crate::clients::InteractiveSession;
 use crate::definition::StaticDefinition;
 use crate::executor::chat_conversation::conversation_to_json;
 use crate::executor::stage_boundary::StageInvocation;
+use crate::executor::state::contracts::StateStore;
 use crate::executor::state::{FileSystemStateStore, StateData};
 use crate::executor::test_harness::GremlinBuilder;
 use crate::executor::RunError;
@@ -21,9 +22,11 @@ async fn saved_agent_history_is_isolated_by_stage_and_structural_iteration() {
     let store = FileSystemStateStore::create("gr-agent-resume", &Default::default(), true).unwrap();
     let saved = pipeline_conversation_uri("1~outer~2~inner~3", "outer/inner/check");
     store
-        .write_into_registry(
+        .write_bound_bytes(
             &Uri::parse(&saved).unwrap(),
-            &conversation_to_json(&[Message::user("saved execution only")], None).unwrap(),
+            conversation_to_json(&[Message::user("saved execution only")], None)
+                .unwrap()
+                .as_bytes(),
         )
         .await
         .unwrap();
@@ -52,9 +55,11 @@ async fn long_structural_paths_can_save_and_reload_checkpoints() {
     let path = format!("{name}/{name}/{name}");
     let uri = pipeline_conversation_uri("1", &path);
     store
-        .write_into_registry(
+        .write_bound_bytes(
             &Uri::parse(&uri).unwrap(),
-            &conversation_to_json(&[Message::user("saved")], None).unwrap(),
+            conversation_to_json(&[Message::user("saved")], None)
+                .unwrap()
+                .as_bytes(),
         )
         .await
         .unwrap();
@@ -75,15 +80,15 @@ async fn unsaved_agent_execution_starts_without_history() {
     let uri = pipeline_conversation_uri("1~loop~2", "loop/build");
     assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
     store
-        .write_into_registry(
+        .write_bound_bytes(
             &Uri::parse(&uri).unwrap(),
-            &conversation_to_json(&[], None).unwrap(),
+            conversation_to_json(&[], None).unwrap().as_bytes(),
         )
         .await
         .unwrap();
     assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
     store
-        .write_into_registry(&Uri::parse(&uri).unwrap(), "invalid")
+        .write_bound_bytes(&Uri::parse(&uri).unwrap(), b"invalid")
         .await
         .unwrap();
     assert!(pipeline_history(&store, &uri).await.is_err());

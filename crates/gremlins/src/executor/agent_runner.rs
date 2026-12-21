@@ -374,7 +374,10 @@ mod tests {
 
     async fn register_file(store: &FileSystemStateStore, name: &str, content: &str) -> String {
         let uri = Uri::parse(&format!("artifact://{name}")).unwrap();
-        store.write_into_registry(&uri, content).await.unwrap()
+        store
+            .write_bound_bytes(&uri, content.as_bytes())
+            .await
+            .unwrap()
     }
 
     fn ensure_artifact_dir(tmp: &tempfile::TempDir) -> PathBuf {
@@ -534,10 +537,7 @@ mod tests {
         let store = make_state_store(ad.clone());
         // Pre-register the artifact that content() will look up
         let plan_uri = Uri::parse("artifact://1~my-agent~2/plan.md").unwrap();
-        store
-            .write_into_registry(&plan_uri, "# Plan")
-            .await
-            .unwrap();
+        store.write_bound_bytes(&plan_uri, b"# Plan").await.unwrap();
         // Register bind for the output so verify doesn't fail
         let agent = Agent {
             name: "test".to_string(),

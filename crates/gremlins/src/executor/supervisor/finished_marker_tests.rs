@@ -224,13 +224,21 @@ impl StateStore for CountingStore {
     async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
         self.inner.commit(key, path).await
     }
-    async fn write_into_registry(
+    async fn write_bound_bytes(
         &self,
         uri: &crate::artifacts::uri::Uri,
-        content: &str,
+        bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>> {
-        self.inner.write_into_registry(uri, content).await
+        self.inner.write_bound_bytes(uri, bytes).await
     }
+    async fn copy_into_registry(
+        &self,
+        uri: &crate::artifacts::uri::Uri,
+        source: &Path,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        self.inner.copy_into_registry(uri, source).await
+    }
+
     async fn keys(&self) -> Vec<String> {
         self.inner.keys().await
     }

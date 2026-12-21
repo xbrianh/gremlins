@@ -455,7 +455,10 @@ mod tests {
         let mut outputs = Vec::new();
         for key in ["fresh", "existing", "skipped"] {
             local
-                .write_into_registry(&Uri::parse(&format!("artifact://{key}")).unwrap(), key)
+                .write_bound_bytes(
+                    &Uri::parse(&format!("artifact://{key}")).unwrap(),
+                    key.as_bytes(),
+                )
                 .await
                 .unwrap();
             let key = format!("artifact://{key}");
@@ -795,7 +798,7 @@ mod tests {
         let main = store(&temp.path().join("main"));
         let input = "artifact://plan.md";
         let original = main
-            .write_into_registry(&Uri::parse(input).unwrap(), "plan")
+            .write_bound_bytes(&Uri::parse(input).unwrap(), b"plan")
             .await
             .unwrap();
         commit_entry(
@@ -835,7 +838,7 @@ mod tests {
         assert!(checkout.store.keys().await.is_empty());
         checkout
             .store
-            .write_into_registry(&Uri::parse(&keys[0]).unwrap(), "output")
+            .write_bound_bytes(&Uri::parse(&keys[0]).unwrap(), b"output")
             .await
             .unwrap();
         assert_eq!(checkout.store.keys().await, keys[..1]);
@@ -875,7 +878,7 @@ mod tests {
         let mut outputs = Vec::new();
         for key in ["artifact://one", "artifact://two"] {
             local
-                .write_into_registry(&Uri::parse(key).unwrap(), key)
+                .write_bound_bytes(&Uri::parse(key).unwrap(), key.as_bytes())
                 .await
                 .unwrap();
             outputs.push((key.to_owned(), local.data_uri(key).await.unwrap()));

@@ -209,9 +209,9 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .await
         .unwrap();
     newer
-        .write_into_registry(
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse(keep).unwrap(),
-            "new attempt",
+            b"new attempt",
         )
         .await
         .unwrap();

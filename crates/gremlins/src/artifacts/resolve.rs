@@ -208,6 +208,7 @@ pub(crate) async fn resolve_checkout_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::state::contracts::StateStore;
     use crate::executor::state::FileSystemStateStore;
     use std::fs;
     use tempfile::TempDir;
@@ -224,7 +225,10 @@ mod tests {
 
     async fn register_file(store: &FileSystemStateStore, name: &str, content: &str) -> String {
         let uri = crate::artifacts::uri::Uri::parse(&format!("artifact://{name}")).unwrap();
-        store.write_into_registry(&uri, content).await.unwrap()
+        store
+            .write_bound_bytes(&uri, content.as_bytes())
+            .await
+            .unwrap()
     }
 
     fn unwrap_result<T>(r: Result<T, ResolveError>) -> T {

@@ -307,7 +307,13 @@ impl StateData {
     }
     delegate!(pub store, async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>);
-    delegate!(pub store, async fn write_into_registry(&self, uri: &Uri, content: &str) -> Result<String, Box<dyn std::error::Error>>);
+    pub async fn write_into_registry(
+        &self,
+        uri: &Uri,
+        content: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        self.store.write_bound_bytes(uri, content.as_bytes()).await
+    }
     delegate!(pub store, async fn copy_into_registry(&self, uri: &Uri, source: &Path) -> Result<String, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn keys(&self) -> Vec<String>);
     delegate!(pub store, async fn fork(&self, child_gremlin_id: &str) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
@@ -1053,7 +1059,10 @@ mod tests {
 
     async fn write_file(store: &FileSystemStateStore, name: &str, content: &str) -> String {
         let uri = Uri::parse(&format!("artifact://{name}")).unwrap();
-        store.write_into_registry(&uri, content).await.unwrap()
+        store
+            .write_bound_bytes(&uri, content.as_bytes())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1214,18 +1223,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_write_into_registry_persists_and_roundtrip() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir.clone());
-        let uri = Uri::new("artifact".to_string(), "foo.txt".to_string());
-        let path = store.write_into_registry(&uri, "hello").await.unwrap();
-        assert!(path.contains("foo.txt"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
-
-        // Reload from disk
-        let store2 = FileSystemStateStore::from_path(state_dir);
-        assert_eq!(store2.data_uri("artifact://foo.txt").await.unwrap(), path);
+    async fn test_write_bound_bytes_persists_and_roundtrip() {
+        let (tmp, _) = setup_registry();
+        let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
+        let memory = memory_store::MemoryStore::default();
+        let uri = Uri::parse("artifact://foo.bin").unwrap();
+        let key = "artifact://foo.bin";
+        for store in [&filesystem as &dyn StateStore, &memory] {
+            for bytes in [&[0x00, 0xFF, 0x41][..], &[][..], &[0xFE, 0x25][..]] {
+                let binding = store.write_bound_bytes(&uri, bytes).await.unwrap();
+                assert_eq!(store.data_uri(key).await.unwrap(), binding);
+                assert_eq!(store.read_bound_bytes(key).await.unwrap(), bytes);
+            }
+        }
+        let path = filesystem.data_uri(key).await.unwrap();
+        assert!(path.contains("foo.bin"));
+        assert_eq!(std::fs::read(&path).unwrap(), [0xFE, 0x25]);
+        let reopened = FileSystemStateStore::from_path(tmp.path().to_owned());
+        assert_eq!(reopened.data_uri(key).await.unwrap(), path);
+        assert_eq!(reopened.read_bound_bytes(key).await.unwrap(), [0xFE, 0x25]);
     }
 
     #[tokio::test]
@@ -1425,15 +1441,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_copy_into_registry() {
-        let (tmp, artifact_dir) = setup_registry();
-        let src = tmp.path().join("src.txt");
-        std::fs::write(&src, "copied").unwrap();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let uri = Uri::parse("artifact://dst.txt").unwrap();
-        let path = store.copy_into_registry(&uri, &src).await.unwrap();
-        assert!(store.data_uri("artifact://dst.txt").await.is_ok());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "copied");
+        let (tmp, _) = setup_registry();
+        let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
+        let memory = memory_store::MemoryStore::default();
+        let src = tmp.path().join("src.bin");
+        let bytes = [0x00, 0xFF, 0x41, 0x25];
+        let uri = Uri::parse("artifact://dst.bin").unwrap();
+        let key = "artifact://dst.bin";
+        for store in [&filesystem as &dyn StateStore, &memory] {
+            std::fs::write(&src, bytes).unwrap();
+            let binding = store.copy_into_registry(&uri, &src).await.unwrap();
+            std::fs::remove_file(&src).unwrap();
+            assert_eq!(store.data_uri(key).await.unwrap(), binding);
+            assert_eq!(store.read_bound_bytes(key).await.unwrap(), bytes);
+        }
+        let path = filesystem.data_uri(key).await.unwrap();
+        assert!(path.contains("dst.bin"));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[tokio::test]
@@ -1585,7 +1609,7 @@ mod tests {
                 )
                 .unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
-                store.write_into_registry(&uri, "preserved").await.unwrap();
+                store.write_bound_bytes(&uri, b"preserved").await.unwrap();
                 let snapshot = store.read_checkpoint().expect("read terminal checkpoint");
                 let mut candidate = snapshot
                     .decode_object()
@@ -1680,8 +1704,8 @@ mod tests {
 
                     let uri_a = Uri::new("artifact".into(), "a".into());
                     let uri_b = Uri::new("artifact".into(), "b".into());
-                    store.write_into_registry(&uri_a, "A").await.unwrap();
-                    store.write_into_registry(&uri_b, "B").await.unwrap();
+                    store.write_bound_bytes(&uri_a, b"A").await.unwrap();
+                    store.write_bound_bytes(&uri_b, b"B").await.unwrap();
 
                     let source = store.state_tree();
                     let mut rewind = Map::new();
@@ -1776,7 +1800,7 @@ mod tests {
                 let replacement = b"{\"name\":\"replacement\"}";
                 crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
-                store.write_into_registry(&uri, "preserved").await.unwrap();
+                store.write_bound_bytes(&uri, b"preserved").await.unwrap();
                 let source = store.state_tree();
                 let rewind = source.clone();
 
@@ -1911,7 +1935,7 @@ mod tests {
                 let original = b"{\"name\":\"parent\"}";
                 crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
-                store.write_into_registry(&uri, "preserved").await.unwrap();
+                store.write_bound_bytes(&uri, b"preserved").await.unwrap();
                 let source = store.state_tree();
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
@@ -2029,7 +2053,7 @@ mod tests {
                 store.write_state(&initial).unwrap();
                 crate::executor::gremlin::publication::initialize(&store, b"original").unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
-                store.write_into_registry(&uri, "preserved").await.unwrap();
+                store.write_bound_bytes(&uri, b"preserved").await.unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
                 let entries = || directory_entries(parent_dir.parent().unwrap());

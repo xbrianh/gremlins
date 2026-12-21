@@ -449,7 +449,7 @@ mod tests {
 
         // A sibling already committed this URI.
         let uri = Uri::parse("artifact://out.txt").unwrap();
-        store.write_into_registry(&uri, "existing").await.unwrap();
+        store.write_bound_bytes(&uri, b"existing").await.unwrap();
 
         let fw = HashMap::new();
 

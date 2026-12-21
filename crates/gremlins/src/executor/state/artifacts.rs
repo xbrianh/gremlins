@@ -201,14 +201,14 @@ impl FileSystemStateStore {
         .await
     }
 
-    /// Write `content` to the path for `uri`, then commit. For bootstrap ingestion.
-    pub async fn write_into_registry(
+    /// Write exact bytes to the canonical path, then commit its binding.
+    pub(super) async fn write_bound_bytes(
         &self,
         uri: &Uri,
-        content: &str,
+        bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>> {
         let path = self.path_for_uri(uri).await?;
-        tokio::fs::write(&path, content).await?;
+        tokio::fs::write(&path, bytes).await?;
         self.commit(&uri.to_string(), &path).await?;
         Ok(path)
     }
@@ -299,9 +299,11 @@ impl FileSystemStateStore {
                     let src_path = PathBuf::from(&data_uri);
                     new_store.copy_into_registry(&uri, &src_path).await?;
                 } else {
-                    // Non-file artifact: read content as string and write.
+                    // Non-file artifact: localize the encoded text content.
                     let content = ArtifactRead::content(self, key, None).await?;
-                    new_store.write_into_registry(&uri, &content).await?;
+                    new_store
+                        .write_bound_bytes(&uri, content.as_bytes())
+                        .await?;
                 }
             } else {
                 // Key is not yet registered — pre-create the path so that
