@@ -428,7 +428,9 @@ fn selected_control<B: ratatui::backend::Backend>(
     let reason = reason.to_owned();
     app.clear_input();
     if op == "bail" && reason.is_empty() {
-        live.push_transcript_line("usage: /bail <reason>".to_string());
+        for line in commands::usage_lines("bail") {
+            live.push_transcript_line(line);
+        }
     } else if app.conversation_status(&app.selected_target) == ConversationStatus::ReadOnly {
         live.push_transcript_line("selected conversation is read-only".to_string());
     } else {

@@ -93,6 +93,14 @@ pub struct Skill {
     #[serde(default, deserialize_with = "deser_name_list")]
     pub(crate) arguments: Vec<String>,
 
+    /// Display-only argument guidance for the operator index.
+    #[serde(
+        default,
+        rename = "argument-hint",
+        deserialize_with = "deser_argument_hint"
+    )]
+    pub argument_hint: String,
+
     /// Raw markdown body (everything after the `---` fence).
     #[serde(skip)]
     pub body: String,
@@ -125,6 +133,7 @@ impl Default for Skill {
             user_invocable: true,
             allowed_tools: Vec::new(),
             arguments: Vec::new(),
+            argument_hint: String::new(),
             body: String::new(),
             dir: PathBuf::new(),
             source: SkillSource::Project,
@@ -197,6 +206,120 @@ where
     }
 
     deserializer.deserialize_any(BoolVisitor)
+}
+
+/// Unsupported hint shapes are ignored without discarding other metadata.
+fn deser_argument_hint<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserializer
+        .deserialize_any(HintVisitor(HintList))
+        .map(Option::unwrap_or_default)
+}
+
+/// Sequence handling differs between a whole hint and an individual list item.
+trait HintSequence {
+    fn read<'de, A: serde::de::SeqAccess<'de>>(seq: A) -> Result<Option<String>, A::Error>;
+}
+
+struct HintList;
+struct HintItem(Option<String>);
+struct HintVisitor<S>(S);
+
+impl HintSequence for HintList {
+    fn read<'de, A: serde::de::SeqAccess<'de>>(mut seq: A) -> Result<Option<String>, A::Error> {
+        let mut hints = Vec::new();
+        while let Some(HintItem(item)) = seq.next_element()? {
+            let Some(item) = item else {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                return Ok(None);
+            };
+            hints.push(item);
+        }
+        Ok(Some(format!("[{}]", hints.join(", "))))
+    }
+}
+
+impl HintSequence for HintItem {
+    fn read<'de, A: serde::de::SeqAccess<'de>>(mut seq: A) -> Result<Option<String>, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+impl<'de> Deserialize<'de> for HintItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(HintVisitor(HintItem(None)))
+            .map(HintItem)
+    }
+}
+
+impl<'de, S: HintSequence> serde::de::Visitor<'de> for HintVisitor<S> {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an argument hint")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i128<E: serde::de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u128<E: serde::de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        S::read(seq)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(None)
+    }
+
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        let (_, payload) = data.variant::<serde::de::IgnoredAny>()?;
+        serde::de::VariantAccess::newtype_variant::<serde::de::IgnoredAny>(payload)?;
+        Ok(None)
+    }
 }
 
 /// Accept space-separated, comma-separated, and YAML list formats.
@@ -643,7 +766,7 @@ pub fn render_operator_index(skills: &[LoadedSkill]) -> String {
     if !project.is_empty() {
         out.push_str("project skills:\n");
         for s in &project {
-            out.push_str(&format!("  {} — {}\n", s.skill.name, s.skill.description));
+            render_operator_entry(&mut out, &s.skill);
         }
     }
 
@@ -653,7 +776,7 @@ pub fn render_operator_index(skills: &[LoadedSkill]) -> String {
         }
         out.push_str("user-global skills:\n");
         for s in &user {
-            out.push_str(&format!("  {} — {}\n", s.skill.name, s.skill.description));
+            render_operator_entry(&mut out, &s.skill);
         }
     }
 
@@ -662,6 +785,15 @@ pub fn render_operator_index(skills: &[LoadedSkill]) -> String {
     }
 
     out
+}
+
+fn render_operator_entry(out: &mut String, skill: &Skill) {
+    out.push_str(&format!("  {}", skill.name));
+    if !skill.argument_hint.is_empty() {
+        out.push(' ');
+        out.push_str(&skill.argument_hint);
+    }
+    out.push_str(&format!(" — {}\n", skill.description));
 }
 
 // ---------------------------------------------------------------------------
@@ -875,10 +1007,42 @@ mod tests {
 
     #[test]
     fn parse_frontmatter_with_unknown_fields_is_silent() {
-        let text = "---\nname: test\nmodel: gpt-5\nargument-hint: 'some hint'\ncontext: some-context\n---\nbody\n";
+        let text = "---\nname: test\nmodel: gpt-5\ncontext: some-context\n---\nbody\n";
         let skill = parse_skill_text(text).unwrap();
         assert_eq!(skill.name, "test");
         assert_eq!(skill.body, "body\n");
+    }
+
+    #[test]
+    fn argument_hint_tolerates_shapes_without_losing_metadata() {
+        for (value, expected) in [
+            ("'[issue] [target]'", "[issue] [target]"),
+            ("[issue-number]", "[issue-number]"),
+            ("[issue, target]", "[issue, target]"),
+            ("{issue: target}", ""),
+            ("18446744073709551616", ""),
+            ("[!placeholder issue, target]", ""),
+            ("[]", "[]"),
+            ("['', target]", "[, target]"),
+            ("[[issue], target]", ""),
+            ("[issue, {target: nested}, remaining]", ""),
+            ("!placeholder {issue: target}", ""),
+            ("null", ""),
+            ("true", ""),
+            ("1.5", ""),
+            ("-1", ""),
+            ("1", ""),
+        ] {
+            let text = format!(
+                    "---\nname: test\ndescription: retained description\nargument-hint: {value}\nauthor: retained author\n---\nbody\n"
+                );
+            let skill = parse_skill_text(&text).unwrap();
+            assert_eq!(skill.argument_hint, expected, "argument-hint: {value}");
+            assert_eq!(skill.name, "test");
+            assert_eq!(skill.description, "retained description");
+            assert_eq!(skill.author, "retained author");
+            assert_eq!(skill.body, "body\n");
+        }
     }
 
     // ── Name / description defaults ──
@@ -999,6 +1163,7 @@ mod tests {
                 skill: Skill {
                     name: "visible".into(),
                     description: "shown".into(),
+                    argument_hint: "[issue] [target]".into(),
                     source: SkillSource::Project,
                     ..Default::default()
                 },
@@ -1016,7 +1181,7 @@ mod tests {
             },
         ];
         let index = render_operator_index(&skills);
-        assert!(index.contains("visible"));
+        assert!(index.contains("  visible [issue] [target] — shown\n"));
         assert!(!index.contains("hidden"));
     }
 

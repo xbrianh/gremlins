@@ -1,32 +1,210 @@
 use gremlins::skills::SkillInvocation;
 
-/// Reserved slash commands, including controls for selected executions.
-pub const BUILTIN_COMMANDS: &[&str] = &[
-    "/ls",
-    "/launch",
-    "/info",
-    "/artifact",
-    "/bg",
-    "/stop",
-    "/resume",
-    "/log",
-    "/watch",
-    "/model",
-    "/config",
-    "/skills",
-    "/skill",
-    "/compact",
-    "/chat",
-    "/clear",
-    "/new",
-    "/help",
-    "/quit",
-    "/continue",
-    "/pause",
-    "/step",
-    "/resume-execution",
-    "/bail",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Applicability {
+    Always,
+    OutsideSelectedExecution,
+    SelectedExecution,
+}
+
+struct CommandForm {
+    arguments: &'static str,
+    summary: &'static str,
+    applicability: Applicability,
+}
+
+struct CommandDescription {
+    name: &'static str,
+    forms: &'static [CommandForm],
+}
+
+// Metadata only: parsing and operations remain in dispatch and the event loop.
+macro_rules! command {
+    ($name:literal, $(($arguments:literal, $summary:literal, $applicability:ident)),+ $(,)?) => {
+        CommandDescription {
+            name: $name,
+            forms: &[$(CommandForm {
+                arguments: $arguments,
+                summary: $summary,
+                applicability: Applicability::$applicability,
+            }),+],
+        }
+    };
+}
+
+static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
+    command!("ls", ("", "list gremlins", Always)),
+    command!(
+        "launch",
+        ("<definition> [--key value ...]", "start a gremlin", Always)
+    ),
+    command!("info", ("<id>", "show gremlin info", Always)),
+    command!(
+        "artifact",
+        ("<id> --list", "list a gremlin's artifact keys", Always),
+        (
+            "<id> <artifact://uri> [--json-path <path>]",
+            "show artifact content",
+            Always
+        )
+    ),
+    command!(
+        "bg",
+        ("", "list this session's background commands", Always),
+        (
+            "<id>",
+            "show captured output (full ID or unique prefix)",
+            Always
+        ),
+        ("stop <id>", "stop a background command", Always)
+    ),
+    command!("stop", ("<id>", "stop a gremlin", Always)),
+    command!("resume", ("<id>", "resume a gremlin", Always)),
+    command!(
+        "log",
+        (
+            "<id>",
+            "tail and follow unfiltered until the run ends (CLI: gremlins log ID --corr PREFIX)",
+            Always
+        )
+    ),
+    command!(
+        "watch",
+        (
+            "",
+            "one row per run; ↑/↓ move, Enter opens aggregate, Ctrl+W/Ctrl+O toggles tree/log",
+            Always
+        )
+    ),
+    command!(
+        "model",
+        ("", "show the TUI chat model", Always),
+        ("<spec>", "set the TUI chat model", Always),
+        ("clear", "clear the TUI chat model", Always)
+    ),
+    command!(
+        "config",
+        (
+            "",
+            "show this project's effective settings and the files read",
+            Always
+        )
+    ),
+    command!("skills", ("", "list available operator skills", Always)),
+    command!(
+        "skill",
+        (
+            "<name> [arguments]",
+            "queue skill instructions and raw arguments for the next message",
+            Always
+        )
+    ),
+    command!(
+        "compact",
+        (
+            "",
+            "compact conversation history to reduce context usage",
+            Always
+        )
+    ),
+    command!(
+        "chat",
+        ("", "chat is always active (type directly)", Always)
+    ),
+    command!(
+        "clear",
+        ("", "restart only the selected session chat", Always)
+    ),
+    command!(
+        "new",
+        ("", "restart only the selected session chat", Always)
+    ),
+    command!("help", ("", "show this help", Always)),
+    command!(
+        "quit",
+        (
+            "",
+            "outside a selected execution, exit the TUI",
+            OutsideSelectedExecution
+        ),
+        (
+            "",
+            "resume the selected execution autonomously.",
+            SelectedExecution
+        ),
+        (
+            "<reason>",
+            "bail the selected execution with a reason.",
+            SelectedExecution
+        )
+    ),
+    command!(
+        "continue",
+        (
+            "",
+            "single-step the selected execution (one turn).",
+            SelectedExecution
+        )
+    ),
+    command!(
+        "pause",
+        ("", "pause the selected execution.", SelectedExecution)
+    ),
+    command!(
+        "step",
+        (
+            "",
+            "single-step the selected execution (one turn).",
+            SelectedExecution
+        )
+    ),
+    command!(
+        "resume-execution",
+        (
+            "",
+            "resume the selected execution autonomously (bare command only).",
+            SelectedExecution
+        )
+    ),
+    command!(
+        "bail",
+        ("<reason>", "alias for /quit <reason>.", SelectedExecution)
+    ),
 ];
+
+/// Reserved builtin names, without a leading slash, including selected controls.
+pub(super) fn builtin_names<'a>() -> impl Iterator<Item = &'a str> {
+    COMMAND_DESCRIPTIONS.iter().map(|command| command.name)
+}
+
+fn invocation_text(name: &str, form: &CommandForm) -> String {
+    if form.arguments.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {}", form.arguments)
+    }
+}
+
+/// All documented forms, without an input echo (including context-specific forms).
+pub(super) fn usage_lines(name: &str) -> Vec<String> {
+    COMMAND_DESCRIPTIONS
+        .iter()
+        .find(|command| command.name == name)
+        .into_iter()
+        .flat_map(|command| {
+            command
+                .forms
+                .iter()
+                .map(move |form| format!("usage: {}", invocation_text(command.name, form)))
+        })
+        .collect()
+}
+
+fn usage_error(name: &str) -> CommandResult {
+    let mut lines = vec![format!("> /{name}")];
+    lines.extend(usage_lines(name));
+    CommandResult::Lines(lines)
+}
 
 #[derive(Debug)]
 pub enum StoreQuery {
@@ -102,10 +280,7 @@ fn skill_command(rest: &str) -> CommandResult {
     if let Some(invocation) = skill_invocation(rest) {
         return CommandResult::ActivateSkill(invocation);
     }
-    CommandResult::Lines(vec![
-        "> /skill".to_string(),
-        "usage: /skill <name> [arguments]".to_string(),
-    ])
+    usage_error("skill")
 }
 
 /// Parse slash-command `input` and dispatch.
@@ -120,7 +295,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
     let raw_body = &input.trim_start()[1..];
     let invocation = skill_invocation(raw_body);
     if let Some(invocation) = invocation.as_ref() {
-        if !BUILTIN_COMMANDS.contains(&format!("/{}", invocation.name).as_str()) {
+        if !builtin_names().any(|name| name == invocation.name) {
             return Some(CommandResult::RunSkill(invocation.clone()));
         }
     }
@@ -157,27 +332,21 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                 action: "stop".to_string(),
                 id: Some((*id).to_string()),
             },
-            _ => CommandResult::Lines(vec![
-                "> /bg".to_string(),
-                "usage: /bg | /bg <id> | /bg stop <id>".to_string(),
-            ]),
+            _ => usage_error("bg"),
         }),
         "launch" => {
             let definition = args.first().copied().unwrap_or("");
             if definition.is_empty() {
-                return Some(CommandResult::Lines(vec![
-                    "> /launch".to_string(),
-                    "usage: /launch <definition> [--key value ...]".to_string(),
-                ]));
+                return Some(usage_error("launch"));
             }
 
             let raw_args: Vec<String> = args[1..].iter().map(|s| s.to_string()).collect();
             if let Err(e) = validate_launch_args(&raw_args) {
-                return Some(CommandResult::Lines(vec![
-                    "> /launch".to_string(),
-                    "usage: /launch <definition> [--key value ...]".to_string(),
-                    e,
-                ]));
+                let CommandResult::Lines(mut lines) = usage_error("launch") else {
+                    unreachable!()
+                };
+                lines.push(e);
+                return Some(CommandResult::Lines(lines));
             }
 
             Some(CommandResult::SocketOp {
@@ -192,10 +361,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "info" => {
             let id = args.first().copied().unwrap_or("");
             if id.is_empty() {
-                return Some(CommandResult::Lines(vec![
-                    "> /info".to_string(),
-                    "usage: /info <id>".to_string(),
-                ]));
+                return Some(usage_error("info"));
             }
             Some(CommandResult::StoreQuery(StoreQuery::Info {
                 id: id.to_string(),
@@ -204,20 +370,13 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "artifact" => {
             let id = args.first().copied().unwrap_or("");
             if id.is_empty() {
-                return Some(CommandResult::Lines(vec![
-                    "> /artifact".to_string(),
-                    "usage: /artifact <id> --list".to_string(),
-                    "usage: /artifact <id> <artifact://uri> [--json-path <path>]".to_string(),
-                ]));
+                return Some(usage_error("artifact"));
             }
 
             let rest = &args[1..];
             if rest.first().copied() == Some("--list") {
                 if rest.len() > 1 {
-                    return Some(CommandResult::Lines(vec![
-                        "> /artifact".to_string(),
-                        "usage: /artifact <id> --list".to_string(),
-                    ]));
+                    return Some(usage_error("artifact"));
                 }
                 return Some(CommandResult::SocketOp {
                     op: "artifact".to_string(),
@@ -226,11 +385,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
             }
 
             let Some(artifact) = rest.first().copied() else {
-                return Some(CommandResult::Lines(vec![
-                    "> /artifact".to_string(),
-                    "usage: /artifact <id> --list".to_string(),
-                    "usage: /artifact <id> <artifact://uri> [--json-path <path>]".to_string(),
-                ]));
+                return Some(usage_error("artifact"));
             };
 
             // Parse an optional --json-path <path> tail.
@@ -240,21 +395,13 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                 match *flag {
                     "--json-path" => {
                         let Some(value) = rest_after.first() else {
-                            return Some(CommandResult::Lines(vec![
-                                "> /artifact".to_string(),
-                                "usage: /artifact <id> <artifact://uri> [--json-path <path>]"
-                                    .to_string(),
-                            ]));
+                            return Some(usage_error("artifact"));
                         };
                         json_path = Some((*value).to_string());
                         tail = &rest_after[1..];
                     }
                     _ => {
-                        return Some(CommandResult::Lines(vec![
-                            "> /artifact".to_string(),
-                            "usage: /artifact <id> <artifact://uri> [--json-path <path>]"
-                                .to_string(),
-                        ]));
+                        return Some(usage_error("artifact"));
                     }
                 }
             }
@@ -271,10 +418,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "stop" => {
             let id = args.first().copied().unwrap_or("");
             if id.is_empty() {
-                return Some(CommandResult::Lines(vec![
-                    "> /stop".to_string(),
-                    "usage: /stop <id>".to_string(),
-                ]));
+                return Some(usage_error("stop"));
             }
             Some(CommandResult::SocketOp {
                 op: "stop".to_string(),
@@ -284,10 +428,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "resume" => {
             let id = args.first().copied().unwrap_or("");
             if id.is_empty() {
-                return Some(CommandResult::Lines(vec![
-                    "> /resume".to_string(),
-                    "usage: /resume <id>".to_string(),
-                ]));
+                return Some(usage_error("resume"));
             }
             Some(CommandResult::SocketOp {
                 op: "resume".to_string(),
@@ -297,10 +438,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "log" => {
             let id = args.first().copied().unwrap_or("");
             if id.is_empty() {
-                return Some(CommandResult::Lines(vec![
-                    "> /log".to_string(),
-                    "usage: /log <id>".to_string(),
-                ]));
+                return Some(usage_error("log"));
             }
             Some(CommandResult::FollowLog { id: id.to_owned() })
         }
@@ -308,9 +446,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
             if args.is_empty() {
                 Some(CommandResult::ShowRuns)
             } else {
-                Some(CommandResult::Lines(vec![
-                    "usage: /watch — Up/Down move; Enter selects its chat (the only selection path); Ctrl+W or Ctrl+O toggles its live log".to_string(),
-                ]))
+                Some(usage_error("watch"))
             }
         }
         "config" => Some(CommandResult::SocketOp {
@@ -377,45 +513,35 @@ fn validate_launch_args(raw: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn append_command_help(lines: &mut Vec<String>, applicability: Applicability) {
+    for command in COMMAND_DESCRIPTIONS {
+        for form in command.forms {
+            if form.applicability == applicability {
+                lines.push(format!(
+                    "  {} — {}",
+                    invocation_text(command.name, form),
+                    form.summary
+                ));
+            }
+        }
+    }
+}
+
 fn help_text() -> Vec<String> {
-    vec![
-        "available commands:".to_string(),
-        "  /ls              — list gremlins".to_string(),
-        "  /launch <definition> — start a gremlin".to_string(),
-        "  /info <id>       — show gremlin info".to_string(),
-        "  /artifact <id> --list          — list a gremlin's artifact keys".to_string(),
-        "  /artifact <id> <uri> [--json-path <path>] — show artifact content".to_string(),
-        "  /stop <id>       — stop a gremlin".to_string(),
-        "  /resume <id>     — resume a gremlin".to_string(),
-        "  /log <id>        — tail and follow unfiltered until the run ends (CLI: gremlins log ID --corr PREFIX)".to_string(),
-        "  /watch           — one row per run; ↑/↓ move, Enter opens aggregate, Ctrl+W/Ctrl+O toggles tree/log"
-            .to_string(),
-        "  /model           — show, set (/model <spec>), or clear (/model clear) the TUI chat model"
-            .to_string(),
-        "  /config          — show this project's effective settings and the files read".to_string(),
-        "  /skills          — list available operator skills".to_string(),
-        "  /skill <name> [arguments] — queue skill instructions and raw arguments for the next message".to_string(),
+    let mut lines = vec!["available commands:".to_string()];
+    append_command_help(&mut lines, Applicability::Always);
+    append_command_help(&mut lines, Applicability::OutsideSelectedExecution);
+    lines.extend([
         "  /<skill> [arguments] — send a message and run a skill right away; builtins always win".to_string(),
-        "  /compact         — compact conversation history to reduce context usage".to_string(),
-        "  /chat            — chat is always active (type directly)".to_string(),
-        "  /bg              — list this session's background commands".to_string(),
-        "  /bg <id>         — show captured output (full ID or unique prefix)".to_string(),
-        "  /bg stop <id>    — stop a background command".to_string(),
         "selected conversation:".to_string(),
         "  Watch Enter is the only selection path: overview opens a run aggregate; tree selects exact invocations without pausing.".to_string(),
         "  Bus selection does not pause or open input; an exact agent invocation enables the composer.".to_string(),
         "  Native input binds lazily on submission; receipts report delivery separately from bus output.".to_string(),
         "  Ordinary text corrects the exact agent execution; exec stages are read-only.".to_string(),
-        "  /pause           — pause the selected execution.".to_string(),
-        "  /step, /continue — single-step the selected execution (one turn).".to_string(),
-        "  /resume-execution — resume the selected execution autonomously (bare command only).".to_string(),
-        "  /quit            — resume the selected execution autonomously.".to_string(),
-        "  /quit <reason>   — bail the selected execution with a reason.".to_string(),
-        "  /bail <reason>   — alias for /quit <reason>.".to_string(),
+    ]);
+    append_command_help(&mut lines, Applicability::SelectedExecution);
+    lines.extend([
         "  Explicit run controls: /stop <id>, /resume <id> (watch: s/r).".to_string(),
-        "  /clear, /new     — restart only the selected session chat".to_string(),
-        "  /help            — show this help".to_string(),
-        "  /quit            — outside a selected execution, exit the TUI".to_string(),
         "".to_string(),
         "compaction.chat-threshold-tokens controls chat and all its subagents (default: 150000).".to_string(),
         "  compaction.threshold-tokens controls pipelines (default: 150000); the two keys are independent.".to_string(),
@@ -445,15 +571,14 @@ fn help_text() -> Vec<String> {
         "  Tab              — complete command and skill names or filepaths (Shift+Tab cycles back)".to_string(),
         "".to_string(),
         "scrolling: use terminal scrollback / tmux copy mode".to_string(),
-    ]
+    ]);
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Drift check with the chat system prompt's TUI self-knowledge section.
-    /// `/help` and the agent prompt must enumerate the same command names.
     #[test]
     fn log_starts_local_follow() {
         assert!(matches!(
@@ -518,39 +643,27 @@ mod tests {
     }
 
     #[test]
-    fn help_text_lists_all_tui_slash_commands() {
-        let commands: Vec<String> = help_text()
-            .into_iter()
-            .filter(|line| line.contains('/'))
-            .map(|line| line.trim_start().to_string())
-            .collect();
-
-        for &cmd in BUILTIN_COMMANDS {
-            assert!(
-                commands.iter().any(|l| l.contains(cmd)),
-                "/help must list {cmd}"
-            );
-        }
-    }
-
-    #[test]
-    fn help_text_distinguishes_selected_controls_from_session_chat_and_run_controls() {
+    fn help_places_quit_forms_in_their_applicable_sections() {
         let text = help_text().join("\n");
-        for expected in [
-            "/step, /continue — single-step the selected execution (one turn)",
-            "/pause           — pause the selected execution",
-            "/resume-execution — resume the selected execution autonomously (bare command only)",
-            "/quit            — resume the selected execution autonomously",
-            "/quit <reason>   — bail the selected execution with a reason",
-            "/bail <reason>   — alias for /quit <reason>",
-            "/quit            — outside a selected execution, exit the TUI",
-            "Explicit run controls: /stop <id>, /resume <id> (watch: s/r)",
-            "/clear, /new     — restart only the selected session chat",
-            "active session chat:",
-            "idle session chat turn",
-        ] {
-            assert!(text.contains(expected), "/help must explain {expected}");
-        }
+        let (general, selected) = text.split_once("selected conversation:").unwrap();
+        let quit_lines = |section: &str| -> Vec<String> {
+            section
+                .lines()
+                .filter(|line| line.trim_start().starts_with("/quit"))
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        assert_eq!(
+            quit_lines(general),
+            vec!["/quit — outside a selected execution, exit the TUI",]
+        );
+        assert_eq!(
+            quit_lines(selected),
+            vec![
+                "/quit — resume the selected execution autonomously.",
+                "/quit <reason> — bail the selected execution with a reason.",
+            ]
+        );
     }
 
     #[test]
@@ -668,8 +781,7 @@ mod tests {
             Some(CommandResult::Lines(lines)) => lines,
             _ => panic!("expected usage lines"),
         };
-        assert!(lines.iter().any(|l| l.contains("usage: /watch")));
-        assert!(lines.iter().any(|l| l.contains("Ctrl+O")));
+        assert_eq!(lines, vec!["> /watch", "usage: /watch"]);
     }
 
     #[test]
