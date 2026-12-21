@@ -209,13 +209,7 @@ async fn launch_initialized_with_outcome(
     log_level: Option<RunLogLevel>,
     outcome: Option<tokio::sync::oneshot::Sender<super::super::run_registry::LaunchOutcome>>,
 ) -> Value {
-    let mut patch = serde_json::json!({
-        "metadata": { "cli": { "launch_cmd": launch_cmd } }
-    });
-    if let Some(level) = log_level {
-        patch["log_level"] = Value::String(level.to_string());
-    }
-    if let Err(error) = gremlin.state.try_patch(&[], patch.as_object().unwrap()) {
+    if let Err(error) = gremlin.save_launch_options(&launch_cmd, log_level) {
         gremlin.clean(true).await;
         return error_response(&format!("failed to persist launch options: {error}"));
     }

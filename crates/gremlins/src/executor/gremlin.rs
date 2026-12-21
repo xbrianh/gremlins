@@ -41,6 +41,7 @@ mod script_tests;
 mod scripts;
 mod status;
 mod view;
+mod worker_mutations;
 mod workspace;
 pub use super::accounting::UsageLedger;
 pub use crate::usage::RunUsage;

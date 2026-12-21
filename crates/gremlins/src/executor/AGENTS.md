@@ -140,6 +140,29 @@ selection, the fallback order is:
 4. `default-model-by-stage` runtime config (exact → longest prefix).
 5. Definition `default_model`.
 
+### Worker launch options and model labels
+
+`Gremlin::save_launch_options` saves the already escaped command and optional
+typed log level together before registration. The handler owns parsing, escaping
+and awaited purge on failure; the registry reads persisted policy and activates it
+only after successful persistence. `Gremlin::save_model_label` receives the final
+resolved string (including empty) from runtime installation or admitted chat at
+the existing publication point. Model selection remains with those callers.
+
+Private `gremlin/worker_mutations.rs` owns these two edits only, on the worker's
+borrowed exact backing. It validates the string ID and retains original attempt,
+terminal fields and edit targets, including missing versus null. Launch merges
+objects without replacing siblings and rejects non-object containers; absent
+log-level input leaves persisted policy alone. Model publication edits only `model`.
+Complete candidates use checked replacement; only explicit conflicts retry, with
+fresh decoding and the original guards. Changed targets or lifecycle decisions
+fail without another write. No history replay or setup is repeated.
+
+Launch failure propagates after awaited cleanup, before registration or receipt.
+Model failures produce one external warning with operation, worker ID and cause;
+they remain nonfatal, without run-log writes, bus events or dispatch changes.
+Live policy and terminal publication retain their separate owners and policies.
+
 ### Active invocation ownership
 
 `StageInvocation` owns execution identity and boundary order, not checkpoint access.

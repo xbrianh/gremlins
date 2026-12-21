@@ -468,10 +468,7 @@ async fn run_turn(
         retained_content,
     );
     // Keep the state.json `model` field in sync.
-    let state_patch = serde_json::json!({ "model": chat_model.to_string() });
-    if let Some(fields) = state_patch.as_object() {
-        gremlin.state.patch(&[], fields);
-    }
+    gremlin.save_model_label(chat_model.to_string());
     // ── Drive the event loop ───────────────────────────────────────────
 
     if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {

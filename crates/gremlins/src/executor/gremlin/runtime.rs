@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{bootstrap_script, register_stage_inputs, resolve_env, Gremlin};
 use crate::definition::{GremlinDefinition, StaticDefinition};
@@ -191,10 +191,7 @@ impl Gremlin {
         // that the workspace is real.
         self.env = env;
 
-        // The model label is only knowable once the definition is loaded; the
-        // initial write left it blank and this is the patch that fills it in.
-        let mut fields = Map::new();
-        fields.insert("model".to_string(), Value::String(default_model));
-        self.state.patch(&[], &fields);
+        // The resolved label is only knowable once the definition is loaded.
+        self.save_model_label(default_model);
     }
 }

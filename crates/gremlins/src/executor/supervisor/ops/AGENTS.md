@@ -35,9 +35,17 @@ shared writer.
 2. Resolves filepath source values relative to the project root
    (`resolve_filepath_source_values`).
 3. Loads the pipeline definition.
-4. Initializes a `Gremlin` and awaits `RunRegistry::launch_run_with_outcome`.
-5. The registry wires up channels, registers the live run, spawns its task,
-   and emits a lifecycle event.
+4. Initializes a `Gremlin`, then calls its `save_launch_options` with the already
+   escaped command and optional validated `RunLogLevel`. Gremlin owns schema,
+   identity, guarded conflict merging and checked publication on exact backing;
+   the handler constructs no checkpoint maps.
+5. On persistence failure, awaits `clean(true)` and returns the existing
+   `failed to persist launch options` error. It never registers, sends a receipt
+   or activates policy on this path.
+6. On success, awaits `RunRegistry::launch_run_with_outcome`. The registry reads
+   and activates persisted policy, wires up channels, registers the live run,
+   spawns its task, and emits a lifecycle event. Launch and launch-wait share
+   this ordering.
 
 ### Resume flow
 
