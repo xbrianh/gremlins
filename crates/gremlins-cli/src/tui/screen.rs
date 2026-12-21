@@ -194,24 +194,32 @@ impl<B: Backend> LiveArea<B> {
         if width == 0 || region_rows == 0 || lines.is_empty() {
             return Ok(0);
         }
-        let mut page = Buffer::empty(Rect::new(0, 0, width, region_rows));
+        let heights: Vec<_> = lines
+            .iter()
+            .map(|line| line_wrapped_height(line, width))
+            .collect();
+        let total = heights.iter().copied().fold(0usize, usize::saturating_add);
+        let page_rows = total.min(usize::from(region_rows)) as u16;
+        if page_rows == 0 {
+            return Ok(0);
+        }
+        let mut page = Buffer::empty(Rect::new(0, 0, width, page_rows));
         let mut populated = 0;
         let mut committed = 0usize;
-        for line in lines {
-            let height = line_wrapped_height(line, width);
-            if populated > 0 && height > usize::from(region_rows - populated) {
+        for (line, height) in lines.iter().zip(heights) {
+            if populated > 0 && height > usize::from(page_rows - populated) {
                 self.commit_scrollback_page(&mut page, populated)?;
                 committed += usize::from(populated);
                 populated = 0;
             }
-            if height <= usize::from(region_rows) {
+            if height <= usize::from(page_rows) {
                 Paragraph::new(line.clone())
                     .wrap(Wrap { trim: false })
                     .render(Rect::new(0, populated, width, height as u16), &mut page);
                 populated += height as u16;
             } else {
                 for row in wrapped_line_rows(line, width) {
-                    if populated == region_rows {
+                    if populated == page_rows {
                         self.commit_scrollback_page(&mut page, populated)?;
                         committed += usize::from(populated);
                         populated = 0;
@@ -244,10 +252,10 @@ impl<B: Backend> LiveArea<B> {
         shift_buffer_up(&mut self.prev, region_rows, populated);
         for y in 0..populated {
             let row: String = (0..width).map(|x| page[(x, y)].symbol()).collect();
-            #[cfg(feature = "telemetry")]
-            log::info!("SCROLLBACK_COMMIT row={}", row.trim_end());
             self.scrollback_log.push(trim_trailing_whitespace(&row));
         }
+        #[cfg(feature = "telemetry")]
+        log::info!("SCROLLBACK_COMMIT rows={populated}");
         page.reset();
         Ok(())
     }
@@ -2984,6 +2992,18 @@ mod tests {
         assert_eq!(la_sb, be_sb);
         assert!(la_sb[0].contains("alpha"));
         assert!(la_sb[1].contains("beta"));
+
+        let mut live = new_live(5, 5); // 3 scrollable rows
+        let lines = vec![plain("aa b界 11111 aa b界 22222 aa b界 33333")];
+        let committed = live.commit_scrollback(&lines, 5).unwrap();
+        // Each over-width wrapped row needs an extra physical row for 界.
+        let expected = [
+            "aa b", "界", "11111", "aa b", "界", "22222", "aa b", "界", "33333",
+        ];
+        let be_sb = backend_scrollback(live.backend());
+        assert_eq!(be_sb, expected);
+        assert_eq!(live.scrollback(), be_sb);
+        assert_eq!(committed, expected.len());
     }
 
     #[test]
