@@ -388,12 +388,16 @@ async fn run_producer(
     model: &str,
     summaries: &[&str],
     calls: Arc<std::sync::atomic::AtomicUsize>,
-) -> (crate::executor::gremlin::Gremlin, Vec<CapturedHttpRequest>) {
+) -> (
+    crate::executor::gremlin::DirectRunResult,
+    PathBuf,
+    Vec<CapturedHttpRequest>,
+) {
     use crate::clients::client::{install_test_backend, Client};
     use crate::events::{subscribe_run, EventKind};
     use crate::executor::gremlin::{Gremlin, GremlinConfig};
 
-    let mut gremlin = Gremlin::init(
+    let gremlin = Gremlin::init(
         "gr-producer",
         fx.definition_path(),
         definition,
@@ -407,7 +411,8 @@ async fn run_producer(
     )
     .unwrap();
     // A same-named file outside the producer's artifact checkout must not satisfy Done.
-    fs::write(gremlin.cwd().join("report.txt"), "decoy").unwrap();
+    let expected_cwd = gremlin.cwd().to_path_buf();
+    fs::write(expected_cwd.join("report.txt"), "decoy").unwrap();
     let http = SequencedHttpClient::new(
         summaries
             .iter()
@@ -427,11 +432,10 @@ async fn run_producer(
             .unwrap();
     install_test_backend(&spec.to_string(), backend);
     let (_subscription, mut events) = subscribe_run(gremlin.id.as_str());
-    let exit = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
+    let result = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
         .await
-        .expect("producer timed out")
-        .unwrap();
-    assert_eq!(exit, 0);
+        .expect("producer timed out");
+    assert_eq!(*result.outcome().as_ref().unwrap(), 0);
     let mut completions = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let EventKind::Done { summary, .. } = event.kind() {
@@ -440,13 +444,10 @@ async fn run_producer(
     }
     assert_eq!(completions, [*summaries.last().unwrap()]);
     assert_eq!(http.requests().len(), summaries.len());
-    assert_eq!(
-        gremlin.state.content(REPORT, None).await.unwrap(),
-        "produced"
-    );
-    assert_eq!(gremlin.state.content(EMPTY, None).await.unwrap(), "");
-    assert!(!gremlin.state.is_registered(OPTIONAL).await);
-    (gremlin, http.requests())
+    assert_eq!(result.content(REPORT, None).await.unwrap(), "produced");
+    assert_eq!(result.content(EMPTY, None).await.unwrap(), "");
+    result.assert_artifact_registered(OPTIONAL, false).await;
+    (result, expected_cwd, http.requests())
 }
 
 #[tokio::test]
@@ -483,7 +484,7 @@ async fn nested_native_done_check_retries_same_conversation_through_public_run()
             }
         })
     });
-    let (gremlin, requests) = run_producer(
+    let (result, expected_cwd, requests) = run_producer(
         &fx,
         &definition,
         model,
@@ -494,20 +495,13 @@ async fn nested_native_done_check_retries_same_conversation_through_public_run()
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(result_text(&requests[2], "call_2").contains(DIAGNOSTIC));
     let missing = result_text(&requests[1], "call_1");
-    let committed_report = PathBuf::from(gremlin.state.data_uri(REPORT).await.unwrap());
-    let committed_empty = PathBuf::from(gremlin.state.data_uri(EMPTY).await.unwrap());
-    for ctx in observed.lock().unwrap().iter() {
-        assert_eq!(ctx.cwd, gremlin.cwd());
+    let contexts = std::mem::take(&mut *observed.lock().unwrap());
+    for ctx in &contexts {
+        assert_eq!(ctx.cwd, expected_cwd);
         for output in &ctx.outputs {
-            let committed = if output.uri == REPORT {
-                &committed_report
-            } else {
-                &committed_empty
-            };
-            assert_ne!(
-                &output.path, committed,
-                "assessor saw the main registry path"
-            );
+            result
+                .assert_checkout_differs(&output.uri, &output.path)
+                .await;
             assert!(output
                 .path
                 .ends_with(output.uri.trim_start_matches("artifact://")));
@@ -548,7 +542,7 @@ fn init_gremlin(
 /// Runs the gremlin against `transport`; returns the run result (stringified
 /// error) and the summaries of every emitted completion.
 async fn drive(
-    gremlin: &mut crate::executor::gremlin::Gremlin,
+    gremlin: crate::executor::gremlin::Gremlin,
     model: &str,
     transport: DynHttpClient,
 ) -> (Result<i32, String>, Vec<String>) {
@@ -564,6 +558,7 @@ async fn drive(
     let result = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
         .await
         .expect("run timed out")
+        .into_outcome()
         .map_err(|e| e.to_string());
     let mut completions = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -596,7 +591,7 @@ async fn no_outputs_and_no_command_complete_without_executables() {
         .env
         .insert("PATH".into(), empty.path().display().to_string());
     let http = SequencedHttpClient::new([proposed_done("finished", 1)]);
-    let (result, completions) = drive(&mut gremlin, model, DynHttpClient::new(http.clone())).await;
+    let (result, completions) = drive(gremlin, model, DynHttpClient::new(http.clone())).await;
     assert_eq!(result, Ok(0));
     assert_eq!(completions, ["finished"]);
     assert_eq!(http.requests().len(), 1);
@@ -608,7 +603,7 @@ async fn standalone_reloaded_dsl_agent_checks_checkout_files() {
     assert!(!fx.is_skipped(), "git sandbox setup must succeed");
     let model = "chatgpt/gpt-standalone-dsl";
     let definition = reload(&producer_definition(model, |agent| agent));
-    let (_, requests) = run_producer(
+    let (_result, _expected_cwd, requests) = run_producer(
         &fx,
         &definition,
         model,

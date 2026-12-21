@@ -67,8 +67,7 @@ async fn markdown_pre_tool_use_exit_two_blocks_bash_but_run_can_finish() {
     let result = tokio::time::timeout(Duration::from_secs(15), run.run(None))
         .await
         .expect("blocked tool must not stall the run");
-    drop(run);
-    assert_eq!(result.unwrap(), 0);
+    assert_eq!(result.into_outcome().unwrap(), 0);
     assert!(!side_effect.exists(), "rejected Bash must never execute");
     let requests = script.requests();
     assert_eq!(requests.len(), 2);
@@ -130,8 +129,8 @@ async fn markdown_broken_hook_in_task_fails_run_without_retry_and_cancels_siblin
     })
     .await
     .expect("fatal worker hook must cancel the unreleased sibling");
-    drop(run);
     let error = result
+        .into_outcome()
         .expect_err("a broken run hook must be terminal")
         .to_string();
     assert!(error.contains("broken worker guard"), "{error}");

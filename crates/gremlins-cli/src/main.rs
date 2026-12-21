@@ -2854,13 +2854,14 @@ mod tests {
             }
         }))
         .unwrap();
-        let mut gremlin = sandbox.gremlin_with_definition(&bytes);
+        let gremlin = sandbox.gremlin_with_definition(&bytes);
+        let id = gremlin.id.to_string();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(gremlin.run(None)).unwrap();
+        let run_result = runtime.block_on(gremlin.run(None));
+        run_result.outcome().as_ref().unwrap();
         let payload = b"binary\0payload\n";
         let text = "committed 'text' $(must-not-run)";
         // Preparation opens persisted state independently of the launched writer.
-        let id = gremlin.id.to_string();
         let preparation = LandPreparation::open(&id).unwrap();
         let definition = read_land_definition(&preparation, None).unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
@@ -2894,14 +2895,14 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .block_on(gremlin.content("artifact://payload.bin", None))
+                .block_on(run_result.content("artifact://payload.bin", None))
                 .unwrap()
                 .as_bytes(),
             payload
         );
         assert_eq!(
             runtime
-                .block_on(gremlin.content("artifact://message.txt", None))
+                .block_on(run_result.content("artifact://message.txt", None))
                 .unwrap(),
             text
         );
@@ -2936,10 +2937,11 @@ mod tests {
             }
         }))
         .unwrap();
-        let mut gremlin = sandbox.gremlin_with_definition(&bytes);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(gremlin.run(None)).unwrap();
+        let gremlin = sandbox.gremlin_with_definition(&bytes);
         let id = gremlin.id.to_string();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let run_result = runtime.block_on(gremlin.run(None));
+        run_result.outcome().as_ref().unwrap();
         let preparation = LandPreparation::open(&id).unwrap();
         let definition = read_land_definition(&preparation, None).unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
@@ -2970,12 +2972,12 @@ mod tests {
         assert!(!summary.exists());
         assert_eq!(
             runtime
-                .block_on(gremlin.content("artifact://report", None))
+                .block_on(run_result.content("artifact://report", None))
                 .unwrap(),
             "committed"
         );
         assert!(runtime
-            .block_on(gremlin.content("artifact://summary", None))
+            .block_on(run_result.content("artifact://summary", None))
             .is_err());
     }
 
@@ -2990,11 +2992,10 @@ mod tests {
             "land": {"clean_cmds": [format!("touch '{}'", marker.display())]}
         }))
         .unwrap();
-        let mut gremlin = sandbox.gremlin_with_definition(&bytes);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(gremlin.run(None)).unwrap();
+        let gremlin = sandbox.gremlin_with_definition(&bytes);
         let id = gremlin.id.to_string();
-        drop(gremlin);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(gremlin.run(None)).into_outcome().unwrap();
         runtime.block_on(land(&id)).unwrap();
         assert!(!marker.exists());
     }

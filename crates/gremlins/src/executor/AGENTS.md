@@ -17,7 +17,7 @@ semantics. Keep those seams intact.
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | Writable `Gremlin` worker, non-cloneable `RegisteredCompletion` terminal owner, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
 | `gremlin/resume.rs` | `ResumeModelInput` and `Gremlin::prepare_resume_claimed`: config, recovery, snapshot-based resume/model/cursor planning, and conditional publication or rewind fork. |
@@ -155,9 +155,15 @@ drain in-flight store writers, including writes whose callers were aborted.
 
 **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed, every stream the run started is flushed and closed, and its terminal fields are set. This ordering applies to success, failure, stop and kill, but does not promise infallible persistence. The run joins every writer it starts before terminal publication; stop and kill also wait for the run task and its log writer. Never detach store-writing tasks. Out-of-band writers are not covered.
 
-`Gremlin` owns terminal-field meaning, run-error recording, persistence ordering and marker-collision policy. After channel/log setup and before dispatch or parking, `transfer_registered_completion` transfers one non-cloneable `RegisteredCompletion` to registry membership. It retains the exact backing store, the shared lazy accounting `OnceLock` (including collectors initialized later), and the same run log. Abort may destroy the worker without destroying terminal authority; no returned worker is needed for cleanup. The registry's inspection store is not terminal authority.
+`Gremlin` owns terminal-field meaning, run-error recording, persistence ordering and marker-collision policy. After channel/log setup and before dispatch or parking, `transfer_registered_completion` transfers one non-cloneable `TerminalOwner` to registry membership. It retains the exact backing store, the shared lazy accounting `OnceLock` (including collectors initialized later), and the same run log. Abort may destroy the worker without destroying terminal authority; no returned worker is needed for cleanup. The registry's inspection store is not terminal authority.
 
-Normal workers establish the accounting barrier before registry completion. The owner consumes itself through `finish`: drain store writers, close/join the log, remove the run log-level override, then invoke Gremlin's private terminal publisher. Stop establishes an extra accounting cut only after worker/admitted-producer and background-command joins. The direct borrowed `Gremlin::run(&mut self, …)` API remains: no transfer, and `finish_direct` keeps the terminal tail worker-bound on its exact backing. Pre-transfer setup failures use `publish_setup_failure`, not a raw-store publisher. Gremlin records errors; the registry owns diagnostic terminal events.
+The private borrowed execution body prepares, executes, completes a successful root cursor, establishes the worker accounting cut, emits the finished event, reaps clients and emits final usage in that order. The cut returns its adjusted exit and accounting result; it never drains, closes or publishes. Lifecycle reaches this body only through `drive_registered`, guarded by transferred authority, retaining separate execution and cut results for panic and bail handling.
+
+The owner consumes itself through `finish`: drain writers on the exact backing, release its lazy accounting slot, close/join the log, apply its concrete close obligation, then invoke Gremlin's private checked publisher exactly once. Registered completion owns a mandatory log, logs close failure externally and removes the log-level override even on failure; close failure alone does not change its exit or publication. Direct completion owns an optional log and the worker accounting result. Direct close failure forces exit 1 and records a diagnostic only if accounting succeeded. The typed finish outcome keeps publication failure separate, preserving direct accounting/close/publication precedence and exact registry publication errors. Stop establishes an extra accounting cut only after worker/admitted-producer and background-command joins. Pre-transfer setup failures use `publish_setup_failure`, not normal execution finalization.
+
+Public `Gremlin::run(self, resume_from)` consumes the worker and rejects transferred authority as an internal invariant before any direct setup or writes. It returns a `DirectRunResult` for every normal return, including failures. Borrow `outcome()` to inspect the original typed result or consume `into_outcome()` to take it. Async `content()` reads the same exact backing at call time, not a frozen snapshot. The result retains only StateData, owned workdir, scratchpad and cached temporary scripts for its lifetime: no worker, definition, config, collector, log or registration. Dropping or consuming it releases temporary resources without explicit cleanup. It cannot write or become a worker again, and persisted exit fields never determine its outcome.
+
+Preparation or root-cursor completion errors bypass the common worker cut in both drivers. Direct cleanup drains and closes started resources and returns the original error, chaining any close failure, without publishing. Registered lifecycle records the error, maps it to exit 1, runs its final accounting barrier, and hands completion back for the registry winner to attempt terminal publication. Dropping a pending future never requests successful publication. Gremlin records errors; the registry owns diagnostic terminal events.
 
 The private publisher applies a checked terminal-field patch before `publish_blob_if_absent(FINISHED_MARKER, ...)`, and requires `true`. A patch error prevents marker publication; a publication error or `false` collision fails completion. The writes are not one transaction: terminal fields, even `exit_code = 0`, can remain committed without a marker after publication fails. `StateStore` provides backend primitives only, not lifecycle policy.
 
@@ -176,7 +182,7 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 
 The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
-interactive handle, inspection store, and exclusive `RegisteredCompletion` owner).
+interactive handle, inspection store, and exclusive `TerminalOwner`).
 `RunRegistry::claim_inactive_run(id)` on the owning `Arc` grants an exact-ID
 `InactiveRunClaim` after excluding live membership under the ID mutex. The registry
 alone constructs this non-cloneable token, retaining its issuing registry privately.
@@ -286,13 +292,17 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
   `record_stage_error`; terminal-state publication is attempted and its failures
   must surface too.
 - **Worker and terminal cuts are distinct.** Preparation failures and failures to
-  mark the root cursor complete return before worker `finish`. Otherwise,
-  `drive_run` passes the execution outcome’s exit code to `finish`, which handles
-  client reaping and publishes final usage if the accounting flush succeeds.
-  Registered runs leave the terminal tail to their transferred
-  owner; direct borrowed runs retain it on the worker. Stop joins producers
-  before its extra accounting cut. Terminal publication is checked and fallible;
-  propagate errors rather than treating cleanup as proof of persisted completion.
+  mark the root cursor complete bypass the common worker cut in both drivers.
+  Direct cleanup drains and closes started resources and returns the original
+  error, chaining any close failure, without publishing. Registered lifecycle
+  records the error, maps it to exit 1, runs its final accounting barrier, and
+  hands completion back for the registry winner to attempt terminal publication.
+  Otherwise the private execution body cuts accounting, emits the finished event,
+  reaps clients and emits final usage only if accounting succeeded. Registered
+  runs leave the terminal tail to their transferred owner; direct runs consume
+  the worker into the same owner and retain only read resources in their result.
+  Stop joins producers before its extra accounting cut. Terminal publication is
+  checked and fallible; cleanup alone is not proof of persisted completion.
 
 ## Where to look for…
 

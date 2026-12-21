@@ -126,23 +126,32 @@ Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle
 - A `watch::Sender<RunState>` for status broadcasts
-- One non-cloneable `RegisteredCompletion` owner for terminal completion
+- One non-cloneable `TerminalOwner` owner for terminal completion
 - An `InteractiveHandle` for observation and exact execution inbox lookup
 - The gremlin's `StateStore` for live inspection, not terminal publication
 - An optional shared `BackgroundCommands` table (session chat only)
 
 After `setup_gremlin_channels` installs interactive channels and the run log,
-`launch_common` asks Gremlin to transfer one `RegisteredCompletion`, before
+`launch_common` asks Gremlin to transfer one `TerminalOwner`, before
 worker dispatch or chat parking. Gremlin defines this non-cloneable owner and
 its persistence policy. It retains the exact backing store, the shared lazy
 accounting `OnceLock` (so a later-created collector is still covered), and the
 same run log. Membership retains it even when abort destroys the worker; no
-returned worker or child-result transport is required to finish. The direct
-borrowed `Gremlin::run(&mut self, …)` API does not transfer authority: its
-terminal tail remains worker-bound through `finish_direct`. Setup failure before
-transfer uses Gremlin's `publish_setup_failure`, not a raw-store publisher.
-Gremlin owns run-error recording and persistence; the registry owns diagnostic
-terminal events.
+returned worker or child-result transport is required to finish. Lifecycle uses
+only the internal `drive_registered` entry, which asserts that authority was
+transferred. Its borrowed execution body returns the execution and accounting-cut
+results separately, preserving lifecycle's panic handling, bail precedence and
+final accounting barrier. Registered tasks never call public `Gremlin::run`.
+
+The direct `Gremlin::run(self, …)` API consumes the worker and asserts that its
+authority has not transferred before setup or writes. After the worker cut it
+moves the accounting slot and optional log into the same `TerminalOwner`. Its
+`DirectRunResult` retains the exact read backing and temporary workspace owners,
+not the worker or terminal authority. Preparation and root-cursor errors drain
+and close started direct resources without publishing terminal state, preserving
+the primary error and chaining any close failure. Setup failure before transfer
+uses Gremlin's `publish_setup_failure`, not a raw-store publisher. Gremlin owns
+run-error recording and persistence; the registry owns diagnostic terminal events.
 
 Chat turns hold a shared admitted lifetime from setup through terminal cleanup,
 not just stage execution. Registry admission atomically checks live membership
@@ -157,12 +166,17 @@ lock: completion callbacks also acquire it. Stop then stops table-owned commands
 The table signals every process group before awaiting any pump; pumps reap,
 drain output, and close streams. Only after these joins does the retained owner
 establish an extra accounting cut through the shared lazy collector. Consuming
-`RegisteredCompletion::finish` drains store writers, closes/joins the run log,
-removes the run log-level override, and invokes Gremlin's private publisher:
+`TerminalOwner::finish` drains store writers, releases its accounting slot,
+closes/joins the run log, removes the registered run log-level override even if
+close fails, and invokes Gremlin's private publisher exactly once:
 fallibly patch terminal fields and clear active invocations, then publish the
 finished marker. Session teardown and chat replacement
 use this same stop path, so old commands cannot survive into a replacement chat.
-Publication failure never skips cleanup or restores live membership: watch receives
+Registered close failure is logged externally and alone does not alter the exit
+or fail publication. The typed finish result retains publication failure separately
+from direct accounting/close errors; the registry uses the exact publication
+result to resolve receipts. Publication failure never skips cleanup or restores
+live membership: watch receives
 `stopped`, and any first-launch receipt receives `Failure`, not `Stopped`.
 `stop_run` returns `None` only for an absent run; a removed live run returns
 `StoppedRun::Published` or `StoppedRun::PublicationFailed(diagnostic)`. Callers reap

@@ -80,7 +80,7 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
         })
         .build()
         .unwrap();
-    let (_sandbox, mut gremlin) = GremlinBuilder::new([sequence]).model(spec).build();
+    let (_sandbox, gremlin) = GremlinBuilder::new([sequence]).model(spec).build();
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let committed = Arc::new(Notify::new());
@@ -144,7 +144,7 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
     })
     .await
     .expect("native pipeline stalled");
-    result.unwrap();
+    result.into_outcome().unwrap();
     use crate::executor::state::{contracts::StateStore, FileSystemStateStore};
     let store = FileSystemStateStore::from_path(path.clone());
     let writer = store.append_stream("log").await.unwrap();

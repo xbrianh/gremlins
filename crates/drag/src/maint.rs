@@ -578,7 +578,7 @@ async fn run_maint_agent(
         ephemeral: true,
         extra_sandbox_roots: vec![cwd.clone()],
     };
-    let mut gremlin = Gremlin::init(
+    let gremlin = Gremlin::init(
         "drag-maint",
         &cwd,
         &def,
@@ -593,18 +593,19 @@ async fn run_maint_agent(
         eprintln!("  [{dir_name}] running maint agent (model={model_spec})...");
     }
 
-    let exit_code = gremlin
-        .run(None)
-        .await
+    let result = gremlin.run(None).await;
+    let exit_code = result
+        .outcome()
+        .as_ref()
         .map_err(|e| CompAgentError::Fatal(format!("gremlin run: {e}")))?;
 
-    if exit_code != 0 {
+    if *exit_code != 0 {
         return Err(CompAgentError::Fatal(format!(
             "maint agent exited {exit_code} (bail/missing artifact)"
         )));
     }
 
-    let content = gremlin
+    let content = result
         .content("artifact://maintainability", None)
         .await
         .map_err(|e| CompAgentError::Fatal(format!("artifact read: {e}")))?;

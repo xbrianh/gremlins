@@ -150,7 +150,7 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
         &gremlins::config::Config::default(),
     )
     .unwrap();
-    let mut run = Gremlin::init(
+    let run = Gremlin::init(
         &format!("agent-log-{phase}"),
         &definition_path,
         &definition,
@@ -168,7 +168,7 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // The run subscription retains all events.
-    let _ = runtime.block_on(async { run.run(None).await });
+    let _ = runtime.block_on(async { run.run(None).await.into_outcome() });
     peer.join().unwrap();
     let mut blob = String::new();
     while let Ok(event) = receiver.try_recv() {

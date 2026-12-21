@@ -18,8 +18,8 @@ use serde_json::{Map, Value};
 use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::gremlin::{
-    validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, RegisteredCompletion,
-    ResumeModelInput,
+    validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, ResumeModelInput,
+    TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
 use crate::executor::state;
@@ -102,7 +102,7 @@ pub(crate) struct RunHandle {
     /// TempDir (ephemeral runs) rather than under config::state_root().
     pub store: Arc<dyn state::contracts::StateStore + Send + Sync>,
     /// Exclusive authority for registered terminal completion.
-    owner: RegisteredCompletion,
+    owner: TerminalOwner,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -620,7 +620,7 @@ impl RunRegistry {
             commands.stop_all().await;
         }
         handle.owner.flush_accounting().await;
-        let publication = handle.owner.finish(1).await;
+        let publication = handle.owner.finish(1).await.publication;
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(if publication.is_ok() {
@@ -875,7 +875,7 @@ impl RunRegistry {
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
-        let publication = handle.owner.finish(result).await;
+        let publication = handle.owner.finish(result).await.publication;
         let outcome = if publication.is_ok() {
             LaunchOutcome::completed(completion)
         } else {
@@ -927,7 +927,7 @@ impl RunRegistry {
         aborted: Arc<AtomicBool>,
         interactive: InteractiveHandle,
         store: StoreHandle,
-        owner: RegisteredCompletion,
+        owner: TerminalOwner,
         background_commands: Option<crate::clients::tools::BackgroundCommands>,
         initial_state: RunState,
         outcome: Option<oneshot::Sender<LaunchOutcome>>,
@@ -957,7 +957,7 @@ struct LaunchCommon {
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     store: StoreHandle,
-    owner: RegisteredCompletion,
+    owner: TerminalOwner,
     background_commands: Option<crate::clients::tools::BackgroundCommands>,
 }
 
@@ -1083,7 +1083,7 @@ fn insert_run_entry_inner(
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     store: StoreHandle,
-    owner: RegisteredCompletion,
+    owner: TerminalOwner,
     background_commands: Option<crate::clients::tools::BackgroundCommands>,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {

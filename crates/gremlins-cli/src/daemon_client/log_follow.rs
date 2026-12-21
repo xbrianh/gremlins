@@ -884,7 +884,7 @@ mod tests {
             None,
             None,
         ).unwrap();
-        let mut gremlin = Gremlin::init(
+        let gremlin = Gremlin::init(
             "follow-test",
             &root.join("follow-test.json"),
             &definition,
@@ -923,8 +923,7 @@ mod tests {
         writeln!(writer, "{last}").unwrap();
         drop(writer);
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let result = runtime.block_on(gremlin.run(None));
-        drop(gremlin);
+        let result = runtime.block_on(gremlin.run(None)).into_outcome();
         assert!(result.is_err());
         let view = GremlinView::from(&id).unwrap();
         assert!(view.is_finished(), "run did not finish: {result:?}");

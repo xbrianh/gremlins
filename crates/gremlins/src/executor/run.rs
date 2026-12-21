@@ -561,6 +561,12 @@ impl RunCompletion {
     }
 }
 
+struct ExecutedRun {
+    outcome: Result<RunCompletion, RunError>,
+    exit_code: i32,
+    accounting: Result<(), RunError>,
+}
+
 impl Gremlin {
     /// Construct a fresh run-only correlation envelope for the current scope.
     fn run_corr_id(&self) -> CorrId {
@@ -605,18 +611,37 @@ impl Gremlin {
         result
     }
 
-    /// Drive every stage to the end, returning the exit code.
+    /// Consume this worker and retain its exact backing for read-only artifact access.
     /// `resume_from` names a stage to resume from (None = fresh start).
-    pub async fn run(&mut self, resume_from: Option<&str>) -> Result<i32, RunError> {
-        let (outcome, finish_result) = self.drive_run(resume_from).await?;
-        Self::complete_run(outcome, finish_result).map(RunCompletion::exit_code)
+    pub async fn run(mut self, resume_from: Option<&str>) -> super::gremlin::DirectRunResult {
+        assert!(
+            !self.is_daemon_run,
+            "terminal authority already transferred"
+        );
+        match self.drive_run(resume_from).await {
+            Ok(executed) => {
+                self.finish(executed.outcome, executed.exit_code, executed.accounting)
+                    .await
+            }
+            Err(error) => self.finish_early(error).await,
+        }
     }
 
-    /// Execute and finalize once, retaining both results for the caller's policy.
-    pub(crate) async fn drive_run(
+    /// Registered execution lends the worker, never its transferred terminal authority.
+    pub(in crate::executor) async fn drive_registered(
         &mut self,
         resume_from: Option<&str>,
     ) -> Result<(Result<RunCompletion, RunError>, Result<(), RunError>), RunError> {
+        assert!(
+            self.is_daemon_run,
+            "registered terminal authority not transferred"
+        );
+        let executed = self.drive_run(resume_from).await?;
+        Ok((executed.outcome, executed.accounting))
+    }
+
+    /// Common execution body; neither drains writers nor publishes terminal state.
+    async fn drive_run(&mut self, resume_from: Option<&str>) -> Result<ExecutedRun, RunError> {
         self.prepare_run(resume_from).await?;
         let outcome = self.execute_run(resume_from).await;
         if matches!(outcome, Ok(RunCompletion::Exit(0))) {
@@ -626,8 +651,12 @@ impl Gremlin {
             .as_ref()
             .map(|result| result.exit_code())
             .unwrap_or(1);
-        let finish_result = self.finish(exit_code).await;
-        Ok((outcome, finish_result))
+        let (exit_code, accounting) = self.worker_cut(exit_code).await;
+        Ok(ExecutedRun {
+            outcome,
+            exit_code,
+            accounting,
+        })
     }
 
     async fn prepare_run(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
@@ -740,8 +769,8 @@ impl Gremlin {
         outcome
     }
 
-    /// Reap clients, emit projected usage, and write terminal state.
-    async fn finish(&mut self, exit_code: i32) -> Result<(), RunError> {
+    /// Cut worker accounting, reap clients, and emit the final projected usage.
+    async fn worker_cut(&mut self, exit_code: i32) -> (i32, Result<(), RunError>) {
         let corr = self.run_corr_id();
         let accounting_result = self.flush_accounting().await;
         let exit_code = if let Err(error) = &accounting_result {
@@ -766,11 +795,7 @@ impl Gremlin {
             let usage = super::gremlin::RunUsage::from_tree(&self.state.state_tree());
             crate::events::emit_usage_committed(&corr, usage);
         }
-        if self.is_daemon_run {
-            accounting_result.map_err(RunError::from)
-        } else {
-            self.finish_direct(exit_code, accounting_result).await
-        }
+        (exit_code, accounting_result.map_err(RunError::from))
     }
 }
 
@@ -788,7 +813,7 @@ mod tests {
     };
     use crate::executor::gremlin::{GremlinView, RuntimeConfig};
     use crate::executor::run_agent::resolve_task_models;
-    use crate::executor::test_harness::{exec, usage_rows, GremlinBuilder};
+    use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::task_kind::TaskKind;
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
 
@@ -844,19 +869,20 @@ mod tests {
         assert!(futures::poll!(write.as_mut()).is_pending());
         started.await.unwrap();
         drop(write);
-        let mut finish = Box::pin(gremlin.finish(0));
+        let (exit, accounting) = gremlin.worker_cut(0).await;
+        let mut finish = Box::pin(gremlin.finish(Ok(RunCompletion::Exit(0)), exit, accounting));
         assert!(futures::poll!(finish.as_mut()).is_pending());
         assert!(!root.join("finished").exists());
         assert_eq!(std::fs::read(root.join("output.log")).unwrap(), b"partial");
         release.send(()).unwrap();
-        finish.await.unwrap();
+        finish.await.into_outcome().unwrap();
         assert!(root.join("finished").exists());
         assert_eq!(std::fs::read(root.join("output.log")).unwrap(), b"complete");
     }
 
     #[tokio::test]
     async fn run_clears_stale_active_invocations_before_accounting_failure() {
-        let (_sandbox, mut gremlin) = stage_fixture([]);
+        let (_sandbox, gremlin) = stage_fixture([]);
         let stale = serde_json::json!({"stage": "interrupted-stage", "stage_type": "exec"});
         gremlin.state.store_ref().patch_map_entry(
             ACTIVE_INVOCATIONS,
@@ -869,11 +895,12 @@ mod tests {
         );
         corrupt_accounting(&gremlin);
 
-        assert!(gremlin.run(None).await.is_err());
+        let directory = gremlin.state.state_dir();
+        assert!(gremlin.run(None).await.into_outcome().is_err());
 
-        let raw = read_state(&gremlin.state.state_dir());
+        let raw = read_state(&directory);
         assert!(raw.get(ACTIVE_INVOCATIONS).is_none());
-        assert!(!gremlin.state.state_dir().join("finished").exists());
+        assert!(!directory.join("finished").exists());
     }
 
     #[tokio::test]
@@ -895,16 +922,23 @@ mod tests {
         std::fs::remove_file(&checkpoint).unwrap();
         std::fs::create_dir(&checkpoint).unwrap();
         let mut subscription = Subscription::for_run(&gremlin);
-        assert!(gremlin.finish(0).await.is_err());
+        let id = gremlin.id.to_string();
+        let (exit, accounting) = gremlin.worker_cut(0).await;
+        assert!(gremlin
+            .finish(Ok(RunCompletion::Exit(0)), exit, accounting)
+            .await
+            .into_outcome()
+            .is_err());
         let events = subscription.drain();
         assert!(!events.iter().any(|event| matches!(
             event.kind(),
             EventKind::UsageCommitted { .. } | EventKind::TokenUsage { .. }
         )));
-        assert!(
-            !gremlin.state.read_str("stage_error").is_empty()
-                || gremlin.state.stage_error().is_some()
-        );
+        assert!(GremlinView::from(&id)
+            .unwrap()
+            .status_view()
+            .bail_info
+            .is_some());
     }
 
     #[tokio::test]
@@ -914,9 +948,16 @@ mod tests {
         gremlin.flush_accounting().await.unwrap();
         let mut subscription = Subscription::for_run(&gremlin);
 
-        gremlin.finish(0).await.unwrap();
+        let id = gremlin.id.to_string();
+        let corr = gremlin.run_corr_id();
+        let (exit, accounting) = gremlin.worker_cut(0).await;
+        gremlin
+            .finish(Ok(RunCompletion::Exit(0)), exit, accounting)
+            .await
+            .into_outcome()
+            .unwrap();
 
-        let projected = super::super::gremlin::RunUsage::from_tree(&gremlin.state.state_tree());
+        let projected = GremlinView::from(&id).unwrap().status_view().usage;
         assert_eq!(projected.revision, 0);
         let events = subscription.drain();
         assert!(!events
@@ -927,7 +968,7 @@ mod tests {
             .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
             .collect();
         assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].corr_id(), &gremlin.run_corr_id());
+        assert_eq!(commits[0].corr_id(), &corr);
         match commits[0].kind() {
             EventKind::UsageCommitted { revision, usage } => {
                 assert_eq!(*revision, projected.revision);
@@ -1083,9 +1124,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_logs_starting_with_stage_identity_only_in_corr_id() {
-        let (_sandbox, mut gremlin) = stage_fixture([exec("build", "true")]);
+        let (_sandbox, gremlin) = stage_fixture([exec("build", "true")]);
         let mut subscription = Subscription::for_run(&gremlin);
-        assert_eq!(gremlin.run(None).await.unwrap(), 0);
+        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 0);
         let events = subscription.drain();
         let execution = execution_events(&events, "build");
         let starting = execution
@@ -1103,17 +1144,17 @@ mod tests {
     #[tokio::test]
     async fn execution_filter_receives_live_shell_error_but_not_run_finish() {
         let stages = vec![exec("broken", "sleep 0.1; exit 7")];
-        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let (_sandbox, gremlin) = stage_fixture(stages);
         let mut events = Subscription::for_run(&gremlin);
         let run = gremlin.run(None);
         tokio::pin!(run);
         let boundary = tokio::select! {
-            result = &mut run => panic!("run ended before boundary: {result:?}"),
+            result = &mut run => panic!("run ended before boundary: {:?}", result.into_outcome()),
             events = events.until("stage boundary", |kind| matches!(kind, EventKind::StageBoundary { .. })) => events,
         };
         let owner = boundary.last().unwrap().corr_id().clone();
         let mut execution_events = Subscription::new(owner.clone());
-        assert!(run.await.is_err());
+        assert!(run.await.into_outcome().is_err());
         let execution = execution_events.drain();
         assert!(has_log(&execution, "error:"));
         assert!(execution.iter().all(|event| event.corr_id() == &owner));
@@ -1132,9 +1173,10 @@ mod tests {
                 .build()
                 .unwrap(),
         ];
-        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let (_sandbox, gremlin) = stage_fixture(stages);
+        let id = gremlin.id.clone();
         let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
-        assert_eq!(gremlin.run(None).await.unwrap(), 1);
+        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
         let events = drain_events(&mut rx);
         let boundaries: Vec<_> = events
             .iter()
@@ -1157,7 +1199,7 @@ mod tests {
             .filter(|event| matches!(event.kind(), EventKind::Bail { .. }))
             .collect();
         assert_eq!(bail.len(), 1);
-        assert_eq!(bail[0].corr_id().run(), Some(gremlin.id.as_str()));
+        assert_eq!(bail[0].corr_id().run(), Some(id.as_str()));
         assert_eq!(bail[0].corr_id().stage(), Some("poll"));
         assert!(bail[0].corr_id().stage_run_id().is_none());
     }
@@ -1170,13 +1212,13 @@ mod tests {
                 .build()
                 .unwrap(),
         ];
-        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let (_sandbox, gremlin) = stage_fixture(stages);
         let run_corr = CorrId::new().with_run(gremlin.id.as_str());
         let mut run_events = Subscription::new(run_corr.clone());
         let mut first_events = Subscription::new(run_corr.clone().with_stage("first"));
         let mut poll_events = Subscription::new(run_corr.clone().with_stage("poll"));
 
-        assert_eq!(gremlin.run(None).await.unwrap(), 1);
+        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
 
         let run = run_events.drain();
         let first = first_events.drain();
@@ -1184,7 +1226,7 @@ mod tests {
         for (events, stage) in [(&first, "first"), (&poll, "poll")] {
             assert!(!events.is_empty());
             assert!(events.iter().all(|event| {
-                event.corr_id().run() == Some(gremlin.id.as_str())
+                event.corr_id().run() == run_corr.run()
                     && event
                         .corr_id()
                         .stage()
@@ -1244,10 +1286,10 @@ mod tests {
                 .unwrap(),
                 sequence("failed", 2, [exec("bad", "exit 1")]),
             ];
-            let (_sandbox, mut gremlin) = stage_fixture(stages);
+            let (_sandbox, gremlin) = stage_fixture(stages);
             register(&gremlin, "artifact://done", "yes").await;
             let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
-            assert!(gremlin.run(None).await.is_err());
+            assert!(gremlin.run(None).await.into_outcome().is_err());
             let events = drain_events(&mut rx);
             assert!(has_log(
                 &execution_events(&events, "skip"),
@@ -1288,7 +1330,7 @@ mod tests {
             .output("result", output("artifact://test-{loop_iter}.txt"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let (_sandbox, gremlin) = stage_fixture(stages);
 
         // Write parent_id to state so is_fork is true.
         gremlin.state.patch(
@@ -1296,14 +1338,14 @@ mod tests {
             &Map::from_iter([("parent_id".into(), Value::from("parent-gr-1234"))]),
         );
 
-        gremlin.run(None).await.unwrap();
+        let result = gremlin.run(None).await;
+        assert_eq!(result.outcome().as_ref().unwrap(), &0);
 
         // The artifact must be registered with the inherited loop_iter ("1"),
         // not with the child's attempt suffix (e.g. "1~child-stage-xxxx").
-        assert!(
-            gremlin.state.is_registered("artifact://test-1.txt").await,
-            "forked child must resolve {{loop_iter}} to inherited scope"
-        );
+        result
+            .assert_artifact_registered("artifact://test-1.txt", true)
+            .await;
     }
 
     #[test]
@@ -1768,7 +1810,7 @@ mod tests {
         assert_eq!(gremlin.loop_iter, "1");
     }
 
-    async fn assert_feedback_artifacts(gremlin: &GremlinView) {
+    async fn assert_feedback_artifacts(gremlin: &super::super::gremlin::DirectRunResult) {
         for iteration in 1..=4 {
             let uri = format!("artifact://feedback/1~passes~{iteration}");
             assert_eq!(
@@ -1823,12 +1865,13 @@ mod tests {
             ));
         }
         source.push_str("printf '%s\\n' \"$n\" >> feedback.trace\n```\n");
-        let (sandbox, mut gremlin) = markdown_fixture(&source, &[]);
-        assert_eq!(gremlin.run(None).await.unwrap(), 0);
+        let (sandbox, gremlin) = markdown_fixture(&source, &[]);
+        let result = gremlin.run(None).await;
+        assert_eq!(result.outcome().as_ref().unwrap(), &0);
         for iteration in 1..=4 {
             let uri = format!("artifact://feedback/1~passes~{iteration}");
             assert_eq!(
-                gremlin.state.store_ref().content(&uri, None).await.unwrap(),
+                result.content(&uri, None).await.unwrap(),
                 iteration.to_string()
             );
         }
@@ -1919,22 +1962,17 @@ outputs.checked: artifact://drag/{loop_iter}/checked
 test "{result}" = "{seed}" && printf '%s' "{result}" > {checked}
 ```
 "#;
-        let (_sandbox, mut gremlin) =
+        let (_sandbox, gremlin) =
             markdown_fixture(caller, &[("forward", forward), ("worker", worker)]);
-        assert_eq!(gremlin.run(None).await.unwrap(), 0);
+        let id = gremlin.id.clone();
+        let result = gremlin.run(None).await;
+        assert_eq!(result.outcome().as_ref().unwrap(), &0);
         for pass in 1..=2 {
             let ns = format!("artifact://drag/1~caller~{pass}/");
-            let seed = gremlin
-                .state
-                .store_ref()
-                .content(&format!("{ns}seed"), None)
-                .await
-                .unwrap();
+            let seed = result.content(&format!("{ns}seed"), None).await.unwrap();
             for suffix in ["result", "checked"] {
                 assert_eq!(
-                    gremlin
-                        .state
-                        .store_ref()
+                    result
                         .content(&format!("{ns}{suffix}"), None)
                         .await
                         .unwrap(),
@@ -1944,15 +1982,11 @@ test "{result}" = "{seed}" && printf '%s' "{result}" > {checked}
             for inner in 1..=2 {
                 for suffix in ["note", "consumed"] {
                     let uri = format!("{ns}1~caller~{pass}~inner~{inner}/{suffix}");
-                    let path = gremlin.state.store_ref().data_uri(&uri).await.unwrap();
-                    assert!(std::path::Path::new(&path).is_file(), "{path}");
-                    assert_eq!(
-                        gremlin.state.store_ref().content(&uri, None).await.unwrap(),
-                        seed
-                    );
+                    result.assert_committed_file(&uri).await;
+                    assert_eq!(result.content(&uri, None).await.unwrap(), seed);
                 }
                 let ordinal = (pass - 1) * 2 + inner;
-                let child_id = format!("{}.fanout.{ordinal}.reader", gremlin.id);
+                let child_id = format!("{}.fanout.{ordinal}.reader", id);
                 let child = GremlinView::from(&child_id).unwrap();
                 let snapshot = child.definition_snapshot().unwrap();
                 let expanded = snapshot.to_expanded_json();
@@ -1985,7 +2019,7 @@ printf x >> {out}
 printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 ```
 "#;
-        let (sandbox, mut gremlin) = markdown_fixture(source, &[]);
+        let (sandbox, gremlin) = markdown_fixture(source, &[]);
         let id = gremlin.id.to_string();
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         gremlin
@@ -2004,8 +2038,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
                 ]),
             )
             .unwrap();
-        let result = gremlin.run(None).await;
-        drop(gremlin);
+        let result = gremlin.run(None).await.into_outcome();
         assert_stage_failed(result, "feedback");
 
         let claim = registry.claim_inactive_run(&id).await.unwrap();
@@ -2015,11 +2048,9 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_eq!(cursor["iteration"], 3);
         resumed.state.clear_finished().unwrap();
         let result = resumed.run(None).await;
-        drop(resumed);
         drop(claim);
-        assert_eq!(result.unwrap(), 0);
-        let view = GremlinView::from(&id).unwrap();
-        assert_feedback_artifacts(&view).await;
+        assert_eq!(result.outcome().as_ref().unwrap(), &0);
+        assert_feedback_artifacts(&result).await;
         // Completed iterations must not run again on resume.
         assert_eq!(
             std::fs::read_to_string(sandbox.path().join("feedback.trace")).unwrap(),
@@ -2088,10 +2119,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
     #[tokio::test]
     async fn run_walks_every_stage_and_writes_terminal_state() {
-        let (_sandbox, mut gremlin) = stage_fixture([exec("one", "true"), exec("two", "true")]);
+        let (_sandbox, gremlin) = stage_fixture([exec("one", "true"), exec("two", "true")]);
         let state_dir = gremlin.state.state_dir().to_path_buf();
 
-        let raw = run_and_read_state(&mut gremlin, 0).await;
+        let raw = run_and_read_state(gremlin, 0).await;
         assert!(state_dir.join("finished").is_file());
         assert_terminal(&raw, "done", 0);
     }
@@ -2116,22 +2147,28 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             .unwrap();
         gremlin.definition = Box::new(StaticDefinition::stub());
 
-        let error = gremlin.run(None).await.unwrap_err();
+        let directory = gremlin.state.state_dir();
+        let result = gremlin.run(None).await;
+        assert_contains(
+            result.outcome().as_ref().unwrap_err(),
+            "unknown provider 'unknown-run-default'",
+        );
+        let error = result.into_outcome().unwrap_err();
         assert!(sandbox.path().join("before.marker").is_file());
         assert!(!sandbox.path().join("after.marker").exists());
-        assert_contains(&error, "unknown provider 'unknown-run-default'");
         assert_stage_failed::<i32>(Err(error), "agent");
-        assert!(gremlin.state.state_dir().join("finished").is_file());
-        assert_terminal(&read_state(&gremlin.state.state_dir()), "stopped", 1);
+        assert!(directory.join("finished").is_file());
+        assert_terminal(&read_state(&directory), "stopped", 1);
     }
 
     fn broken_exec(name: &str) -> StageSpec {
         exec(name, "gremlins-nonexistent-cmd-xyz")
     }
 
-    async fn run_and_read_state(gremlin: &mut Gremlin, code: i32) -> Value {
-        assert_eq!(gremlin.run(None).await.unwrap(), code);
-        read_state(&gremlin.state.state_dir())
+    async fn run_and_read_state(gremlin: Gremlin, code: i32) -> Value {
+        let directory = gremlin.state.state_dir();
+        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), code);
+        read_state(&directory)
     }
 
     fn assert_terminal(state: &Value, status: &str, exit_code: i32) {
@@ -2160,9 +2197,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
     #[tokio::test]
     async fn run_records_a_bail_and_returns_one() {
-        let (_sandbox, mut gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
-        let raw = run_and_read_state(&mut gremlin, 1).await;
-        assert_eq!(read_bail(&gremlin.state.state_dir())["class"], "other");
+        let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
+        let directory = gremlin.state.state_dir();
+        let raw = run_and_read_state(gremlin, 1).await;
+        assert_eq!(read_bail(&directory)["class"], "other");
         assert_terminal(&raw, "stopped", 1);
     }
 
@@ -2170,19 +2208,21 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn run_bail_logs_artifact_key_in_child_log_and_parent_relay() {
         // A missing non-optional artifact causes a Bail. The artifact key
         // must appear in the child's own log and in the parent relay channel.
-        let (_sandbox, mut gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
+        let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
 
+        let id = gremlin.id.clone();
+        let state_dir = gremlin.state.state_dir();
         // Subscribe to the event bus before running so we see the Bail and log lines.
         let (_event_sub, mut event_rx) = crate::events::subscribe_all();
 
-        assert_eq!(gremlin.run(None).await.unwrap(), 1);
+        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
 
         // ── log via bus ──
         let events = drain_events(&mut event_rx);
         let mut got_bail = false;
         for event in &events {
             if let EventKind::Bail { reason } = event.kind() {
-                assert_eq!(event.corr_id().run(), Some(gremlin.id.as_ref()));
+                assert_eq!(event.corr_id().run(), Some(id.as_ref()));
                 assert_contains(reason, "out");
                 got_bail = true;
             }
@@ -2194,7 +2234,6 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_contains(bail_line, "out");
 
         // ── persisted bail file ──
-        let state_dir = gremlin.state.state_dir().to_path_buf();
         let bail = read_bail(&state_dir);
         assert_eq!(bail["class"], "other");
     }
@@ -2203,11 +2242,11 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn run_non_bail_failure_reaches_parent_log() {
         // A non-bail failure (StageFailed) must still reach the parent log
         // channel so operators can see it in the live log.
-        let (_sandbox, mut gremlin) = broken_fixture();
+        let (_sandbox, gremlin) = broken_fixture();
 
         let (_sub, mut event_rx) = crate::events::subscribe_all();
 
-        assert_stage_failed(gremlin.run(None).await, "broken");
+        assert_stage_failed(gremlin.run(None).await.into_outcome(), "broken");
 
         let lines = drain_log_lines(&mut event_rx);
         let error_line = log_line(&lines, "error:");
@@ -2222,9 +2261,9 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             exec("second", "touch second.marker"),
             exec("third", "touch third.marker"),
         ];
-        let (sandbox, mut gremlin) = stage_fixture(stages);
+        let (sandbox, gremlin) = stage_fixture(stages);
 
-        assert_eq!(gremlin.run(Some("second")).await.unwrap(), 0);
+        assert_eq!(gremlin.run(Some("second")).await.into_outcome().unwrap(), 0);
         assert!(!sandbox.path().join("first.marker").exists());
         assert!(sandbox.path().join("second.marker").exists());
         assert!(sandbox.path().join("third.marker").exists());
@@ -2232,7 +2271,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
     #[tokio::test]
     async fn run_exec_only_resume_reconciles_interrupted_native_accounting() {
-        let (sandbox, mut gremlin) = stage_fixture([exec("resume", "touch resumed.marker")]);
+        let (sandbox, gremlin) = stage_fixture([exec("resume", "touch resumed.marker")]);
         let state_dir = gremlin.state.state_dir();
         let state_path = state_dir.join("state.json");
         let rows_path = state_dir.join("token_usage.jsonl");
@@ -2278,15 +2317,14 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         std::fs::write(&state_path, original_state).unwrap();
         std::fs::remove_file(&rows_path).unwrap();
 
-        assert_eq!(gremlin.run(Some("resume")).await.unwrap(), 0);
+        assert_eq!(gremlin.run(Some("resume")).await.into_outcome().unwrap(), 0);
         assert!(sandbox.path().join("resumed.marker").exists());
-        assert!(gremlin.accounting.get().is_none());
         let state = read_json(&state_path);
         assert_eq!(
             state["token_usage"],
             serde_json::json!({"prompt_tokens": 17, "completion_tokens": 5, "turns": 1})
         );
-        let rows = usage_rows(&gremlin);
+        let rows = crate::executor::accounting_test_support::usage_rows(&state_dir);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage"], "pipeline.agent");
         assert_eq!(rows[0]["stage_run_id"], "interrupted-execution");
@@ -2300,7 +2338,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         // Completed branches are skipped and unfinished branches retain their
         // child identity on resume, independently of the stage attempt.
         let stages = [parallel([exec("good", "true"), exec("bad", "false")])];
-        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let (_sandbox, gremlin) = stage_fixture(stages);
         let state_dir = gremlin.state.state_dir().to_path_buf();
         let id = gremlin.id.to_string();
         let registry = gremlin.runtime_config.registry.clone().unwrap();
@@ -2322,8 +2360,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let (_sub, mut event_rx) = crate::events::subscribe_all();
 
         // First run: group fails because "bad" exits non-zero.
-        let result = gremlin.run(None).await;
-        drop(gremlin);
+        let result = gremlin.run(None).await.into_outcome();
         assert_stage_failed(result, "bad");
         let events = drain_events(&mut event_rx);
         let bad_id = format!("{}.group.1.bad", id);
@@ -2382,8 +2419,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             .unwrap();
 
         // Resume the same structural occurrence: only "bad" runs again.
-        let result = resumed.run(None).await;
-        drop(resumed);
+        let result = resumed.run(None).await.into_outcome();
         drop(retry_claim);
         assert_stage_failed(result, "bad");
         let events = drain_events(&mut event_rx);
@@ -2420,8 +2456,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             )
             .unwrap();
         resumed.state.clear_finished().unwrap();
-        let result = resumed.run(None).await;
-        drop(resumed);
+        let result = resumed.run(None).await.into_outcome();
         drop(fresh_attempt_claim);
         assert_stage_failed(result, "bad");
         let events = drain_events(&mut event_rx);
@@ -2441,10 +2476,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
     #[tokio::test]
     async fn run_propagates_a_non_bail_failure() {
-        let (_sandbox, mut gremlin) = broken_fixture();
+        let (_sandbox, gremlin) = broken_fixture();
         let state_dir = gremlin.state.state_dir().to_path_buf();
 
-        assert_stage_failed(gremlin.run(None).await, "broken");
+        assert_stage_failed(gremlin.run(None).await.into_outcome(), "broken");
         // The failure is on record even though it is not a bail.
         let raw: Value = read_state(&state_dir);
         let attempt = raw["attempt"].as_str().unwrap();
@@ -2459,12 +2494,11 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     /// `run` runs the bootstrap before the stage walk; failure is a bail.
     #[tokio::test]
     async fn run_fails_the_bootstrap_and_records_a_bail() {
-        let (sandbox, mut gremlin) =
-            bootstrap_fixture(exec("never", "touch never.marker"), "exit 5");
+        let (sandbox, gremlin) = bootstrap_fixture(exec("never", "touch never.marker"), "exit 5");
         let worktree = sandbox.path().join("worktree");
         let state_dir = gremlin.state.state_dir().to_path_buf();
 
-        let raw = run_and_read_state(&mut gremlin, 1).await;
+        let raw = run_and_read_state(gremlin, 1).await;
         assert!(!worktree.join("never.marker").exists());
         assert_terminal(&raw, "stopped", 1);
         let bail = read_json(state_dir.join("bail_test-0001.json"));
@@ -2477,7 +2511,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
     #[tokio::test]
     async fn run_runs_the_bootstrap_before_the_stages() {
-        let (sandbox, mut gremlin) = bootstrap_fixture(
+        let (sandbox, gremlin) = bootstrap_fixture(
             exec("reader", "cat marker.txt > read.txt"),
             "echo prepared > marker.txt",
         );
@@ -2485,18 +2519,19 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
         // The stage `cat`s a file only the bootstrap wrote: a non-zero exit
         // here would mean the ordering was wrong.
-        assert_eq!(gremlin.run(None).await.unwrap(), 0);
+        let result = gremlin.run(None).await;
+        assert_eq!(result.outcome().as_ref().unwrap(), &0);
         assert!(worktree.join("marker.txt").is_file());
         assert!(worktree.join("read.txt").is_file());
     }
 
     #[tokio::test]
     async fn run_skips_the_bootstrap_on_resume() {
-        let (sandbox, mut gremlin) =
-            bootstrap_fixture(exec("only", "true"), "touch bootstrap.marker");
+        let (sandbox, gremlin) = bootstrap_fixture(exec("only", "true"), "touch bootstrap.marker");
         let worktree = sandbox.path().join("worktree");
 
-        assert_eq!(gremlin.run(Some("only")).await.unwrap(), 0);
+        let result = gremlin.run(Some("only")).await;
+        assert_eq!(result.outcome().as_ref().unwrap(), &0);
         assert!(!worktree.join("bootstrap.marker").exists());
     }
 
@@ -2527,7 +2562,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             &crate::config::Config::default(),
         )
         .unwrap();
-        let mut gremlin = Gremlin::init(
+        let gremlin = Gremlin::init(
             "gr-e2e",
             fx.definition_path(),
             &definition,
@@ -2537,11 +2572,13 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let code = gremlin.run(None).await.unwrap();
-        // Read back through the handle's own state surface.
-        let raw = gremlin.state.state_tree();
+        let id = gremlin.id.clone();
+        let result = gremlin.run(None).await;
+        let code = result.into_outcome().unwrap();
+        let status = GremlinView::from(id.as_str()).unwrap().status_view();
         assert_eq!(code, 0);
-        assert_terminal(&Value::Object(raw), "done", 0);
+        assert_eq!(status.status, "done");
+        assert_eq!(status.exit_code(), Some(0));
     }
 
     fn read_json(path: impl AsRef<std::path::Path>) -> Value {

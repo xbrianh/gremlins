@@ -56,6 +56,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
+use super::run::RunCompletion;
 use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client;
@@ -91,8 +92,10 @@ fn definition_snapshot_from_store(
 #[derive(Debug, Clone, Default)]
 pub struct GremlinConfig {
     /// When `true`, state and workspace are both backed by
-    /// [`tempfile::TempDir`]s that vanish when the gremlin is dropped.
-    /// The runtime operates identically regardless of backing.
+    /// [`tempfile::TempDir`]s. Direct execution transfers their ownership to its
+    /// [`DirectRunResult`]; they vanish when that result is dropped or consumed.
+    /// An unexecuted worker releases them on drop. The runtime operates
+    /// identically regardless of backing.
     pub ephemeral: bool,
     /// Additional filesystem roots to expose to the agent's tools
     /// sandbox beyond the worktree and artifact directory.
@@ -398,15 +401,111 @@ pub struct Gremlin {
     pub(crate) run_log: Option<super::run_log::RunLog>,
 }
 
+/// Completed direct execution, retaining its exact backing and temporary resources.
+/// Artifact reads observe that backing at call time, not a frozen output snapshot.
+#[must_use]
+pub struct DirectRunResult {
+    state: StateData,
+    // Ownership keeps temporary resources alive; they are deliberately not exposed.
+    _workdir: Option<WorkDir>,
+    _scratchpad: WorkDir,
+    _scripts: Option<Arc<tempfile::TempDir>>,
+    outcome: Result<i32, RunError>,
+}
+
+impl DirectRunResult {
+    pub fn outcome(&self) -> &Result<i32, RunError> {
+        &self.outcome
+    }
+
+    pub fn into_outcome(self) -> Result<i32, RunError> {
+        self.outcome
+    }
+}
+
+#[cfg(test)]
+mod result_assertions {
+    use super::*;
+
+    impl DirectRunResult {
+        pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
+            assert_eq!(
+                self.state.is_registered(key).await,
+                expected,
+                "artifact: {key}"
+            );
+        }
+
+        pub(in crate::executor) async fn assert_committed_file(&self, key: &str) {
+            let committed = self.state.data_uri(key).await.unwrap();
+            assert!(
+                Path::new(&committed).is_file(),
+                "committed artifact is not a file"
+            );
+        }
+
+        pub(crate) async fn assert_checkout_differs(&self, key: &str, original: &Path) {
+            let committed = self.state.data_uri(key).await.unwrap();
+            assert_ne!(committed, original.to_string_lossy());
+        }
+    }
+}
+
+impl DirectRunResult {
+    /// Read the same live artifact backing retained from execution.
+    pub async fn content(
+        &self,
+        uri_str: &str,
+        json_path: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        self.state.content(uri_str, json_path).await
+    }
+}
+
+pub(in crate::executor) struct TerminalFinish {
+    pub(in crate::executor) publication: Result<(), StateError>,
+    direct: DirectFinish,
+}
+
+struct DirectFinish {
+    accounting: Result<(), RunError>,
+    close: Result<(), StateError>,
+}
+
+impl TerminalFinish {
+    fn into_direct(self) -> Result<(), RunError> {
+        let DirectFinish { accounting, close } = self.direct;
+        if let Err(error) = self.publication {
+            let mut error = RunError::TerminalPublication(Box::new(error.into()));
+            if let Err(close) = close {
+                error = RunError::from(close).with_finalization(error);
+            }
+            if let Err(accounting) = accounting {
+                error = accounting.with_finalization(error);
+            }
+            return Err(error);
+        }
+        accounting.and(close.map_err(RunError::from))
+    }
+}
+
+enum TerminalMode {
+    Registered(super::run_log::RunLog),
+    Direct {
+        run_log: Option<super::run_log::RunLog>,
+        accounting_result: Result<(), RunError>,
+    },
+}
+
 /// Terminal authority retained by membership even when abort destroys the worker.
-pub(in crate::executor) struct RegisteredCompletion {
+pub(in crate::executor) struct TerminalOwner {
     id: GremlinId,
     store: Arc<dyn StateStore + Send + Sync>,
     accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
-    run_log: super::run_log::RunLog,
+    mode: TerminalMode,
 }
 
-impl RegisteredCompletion {
+impl TerminalOwner {
     pub(in crate::executor) fn record_error(&self, detail: &str) {
         Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
     }
@@ -420,20 +519,58 @@ impl RegisteredCompletion {
         }
     }
 
-    /// Consume authority once; a log-close error alone does not change the outcome.
-    pub(in crate::executor) async fn finish(self, exit_code: i32) -> Result<(), StateError> {
+    /// Consume authority after all producers have stopped. Publication is the last write.
+    pub(in crate::executor) async fn finish(self, mut exit_code: i32) -> TerminalFinish {
         self.store.drain_writers().await;
-        if let Err(error) = self.run_log.close().await {
-            log::error!("failed to close run log for {}: {error}", self.id);
+        drop(self.accounting);
+        let run_log = match &self.mode {
+            TerminalMode::Registered(log) => Some(log),
+            TerminalMode::Direct { run_log, .. } => run_log.as_ref(),
+        };
+        let close_result = match run_log {
+            Some(log) => log.close().await,
+            None => Ok(()),
+        };
+        let direct = match self.mode {
+            TerminalMode::Registered(_) => {
+                if let Err(error) = close_result {
+                    log::error!("failed to close run log for {}: {error}", self.id);
+                }
+                crate::events::remove_run_log_level(self.id.as_str());
+                DirectFinish {
+                    accounting: Ok(()),
+                    close: Ok(()),
+                }
+            }
+            TerminalMode::Direct {
+                accounting_result, ..
+            } => {
+                if let Err(error) = &close_result {
+                    if accounting_result.is_ok() {
+                        state::record_stage_error(
+                            self.store.as_ref(),
+                            "other",
+                            &format!("run log close failed: {error}"),
+                        );
+                    }
+                    exit_code = 1;
+                }
+                DirectFinish {
+                    accounting: accounting_result,
+                    close: close_result,
+                }
+            }
+        };
+        TerminalFinish {
+            publication: Gremlin::publish_terminal_state(self.store.as_ref(), exit_code),
+            direct,
         }
-        crate::events::remove_run_log_level(self.id.as_str());
-        Gremlin::publish_terminal_state(self.store.as_ref(), exit_code)
     }
 }
 
 impl Gremlin {
     /// Transfer once, after channel setup and before dispatch or parking.
-    pub(in crate::executor) fn transfer_registered_completion(&mut self) -> RegisteredCompletion {
+    pub(in crate::executor) fn transfer_registered_completion(&mut self) -> TerminalOwner {
         assert!(
             !self.is_daemon_run,
             "registered completion already transferred"
@@ -448,11 +585,11 @@ impl Gremlin {
             .expect("registered run log not installed")
             .clone();
         self.is_daemon_run = true;
-        RegisteredCompletion {
+        TerminalOwner {
             id: self.id.clone(),
             store: self.state.store_handle(),
             accounting: Arc::clone(&self.accounting),
-            run_log,
+            mode: TerminalMode::Registered(run_log),
         }
     }
 
@@ -480,42 +617,57 @@ impl Gremlin {
         Self::publish_terminal_state(self.state.store_ref(), 1)
     }
 
-    /// Complete a borrowed direct worker on its own backing, after the worker cut.
-    pub(in crate::executor) async fn finish_direct(
-        &mut self,
-        mut exit_code: i32,
-        accounting_result: Result<(), StateError>,
-    ) -> Result<(), super::RunError> {
-        use super::RunError;
+    /// Consume a direct worker after the worker cut and retain only artifact backing.
+    pub(in crate::executor) async fn finish(
+        mut self,
+        outcome: Result<RunCompletion, RunError>,
+        exit_code: i32,
+        accounting_result: Result<(), RunError>,
+    ) -> DirectRunResult {
+        assert!(
+            !self.is_daemon_run,
+            "terminal authority already transferred"
+        );
+        let owner = TerminalOwner {
+            id: self.id.clone(),
+            store: self.state.store_handle(),
+            accounting: std::mem::take(&mut self.accounting),
+            mode: TerminalMode::Direct {
+                run_log: self.run_log.take(),
+                accounting_result,
+            },
+        };
+        let finish = owner.finish(exit_code).await.into_direct();
+        let outcome = Self::complete_run(outcome, finish);
+        self.into_direct_result(outcome)
+    }
+
+    /// Preparation failures close their resources without publishing a terminal marker.
+    pub(in crate::executor) async fn finish_early(mut self, error: RunError) -> DirectRunResult {
         assert!(
             !self.is_daemon_run,
             "terminal authority already transferred"
         );
         self.state.store_ref().drain_writers().await;
-        // A resumed run must not reuse the collector bound to this log.
-        self.accounting = Default::default();
-        let close_result = match self.run_log.take() {
-            Some(log) => log.close().await,
-            None => Ok(()),
+        drop(std::mem::take(&mut self.accounting));
+        let error = match self.run_log.take() {
+            Some(log) => match log.close().await {
+                Ok(()) => error,
+                Err(close) => error.with_finalization(close.into()),
+            },
+            None => error,
         };
-        if let Err(error) = &close_result {
-            if accounting_result.is_ok() {
-                self.state
-                    .record_stage_error("other", &format!("run log close failed: {error}"));
-            }
-            exit_code = 1;
+        self.into_direct_result(Err(error))
+    }
+
+    fn into_direct_result(self, outcome: Result<RunCompletion, RunError>) -> DirectRunResult {
+        DirectRunResult {
+            state: self.state,
+            _workdir: self.workdir,
+            _scratchpad: self.scratchpad,
+            _scripts: self.scripts,
+            outcome: outcome.map(RunCompletion::exit_code),
         }
-        if let Err(error) = Self::publish_terminal_state(self.state.store_ref(), exit_code) {
-            let mut error = RunError::TerminalPublication(Box::new(error.into()));
-            if let Err(close) = close_result {
-                error = RunError::from(close).with_finalization(error);
-            }
-            if let Err(accounting) = accounting_result {
-                error = RunError::from(accounting).with_finalization(error);
-            }
-            return Err(error);
-        }
-        accounting_result.and(close_result).map_err(RunError::from)
     }
 
     /// Call only after all run-owned writers have been drained and closed.
@@ -688,15 +840,6 @@ impl Gremlin {
     /// Parse the saved definition without initializing or advancing the runtime.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
         definition_snapshot_from_store(self.state.store_ref())
-    }
-
-    /// Read artifact content, optionally selecting a JSON path.
-    pub async fn content(
-        &self,
-        uri_str: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.state.content(uri_str, json_path).await
     }
 
     /// True once the finished marker exists. By the finished-marker guarantee,
@@ -1721,19 +1864,20 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         let claim = registry.claim_inactive_run(&id).await.unwrap();
-        let mut handle = Gremlin::open_claimed(&claim).unwrap();
+        let handle = Gremlin::open_claimed(&claim).unwrap();
         assert!(handle.definition.is_stub());
 
-        // The resume path: reconstruct cheaply, then drive the run. The
-        // definition must have been loaded by the time `run` returns.
-        assert_eq!(handle.run(None).await.unwrap(), 0);
-        assert_eq!(handle.definition.name(), "demo");
+        // Run consumes the lazy worker; inspect its retained snapshot privately.
+        let result = handle.run(None).await;
+        assert!(matches!(result.outcome(), Ok(0)));
+        let definition = definition_snapshot_from_store(result.state.store_ref()).unwrap();
+        assert_eq!(definition.name(), "demo");
         assert_eq!(
-            handle.state.read_field("definition_revision"),
+            result.state.read_field("definition_revision"),
             Some(revision)
         );
         assert_eq!(
-            handle
+            result
                 .state
                 .read_field("definition_history")
                 .unwrap()

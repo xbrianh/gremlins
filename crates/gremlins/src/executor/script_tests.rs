@@ -100,11 +100,10 @@ async fn saved_scripts_init_to_completion_uses_snapshot_and_makes_nonexec_runnab
         return;
     }
     scripts(&fixture, "original");
-    let mut run = init(&fixture);
+    let run = init(&fixture);
     let id = run.id.to_string();
     scripts(&fixture, "project-edited");
-    let result = run.run(None).await;
-    drop(run);
+    let result = run.run(None).await.into_outcome();
     assert_eq!(result.unwrap(), 0);
     assert!(GremlinView::from(&id).unwrap().is_finished());
     assert_output(fixture.repo_path().join("result"), "original");
@@ -117,10 +116,9 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
         return;
     }
     scripts(&fixture, "original");
-    let mut run = init(&fixture);
+    let run = init(&fixture);
     let id = run.id.to_string();
-    let result = run.run(None).await;
-    drop(run);
+    let result = run.run(None).await.into_outcome();
     assert!(result.is_err());
     assert!(GremlinView::from(&id).unwrap().is_finished());
     assert_output(fixture.repo_path().join("result"), "original");
@@ -165,8 +163,7 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
     let (registry, _shutdown) = registry();
     parent.runtime_config.registry = Some(registry.clone());
     scripts(&fixture, "project-edited");
-    let result = parent.run(None).await;
-    drop(parent);
+    let result = parent.run(None).await.into_outcome();
     assert!(result.is_err());
     let parent = AttemptPin::select(&id);
     let child_id = parent.recorded_root_branch_child_id();

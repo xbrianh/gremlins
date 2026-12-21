@@ -37,7 +37,7 @@ pub(crate) async fn run_gremlin_task(
     resume_from: Option<&str>,
 ) -> (RunCompletion, Gremlin) {
     // Catch unwinds while retaining the gremlin and its accounting collector.
-    let result = std::panic::AssertUnwindSafe(gremlin.drive_run(resume_from))
+    let result = std::panic::AssertUnwindSafe(gremlin.drive_registered(resume_from))
         .catch_unwind()
         .await;
     let result = match result {

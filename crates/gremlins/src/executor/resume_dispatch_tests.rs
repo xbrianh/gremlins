@@ -1,6 +1,6 @@
 //! Ordinary dispatch resumes durable structural positions, not whole composites.
 use super::{
-    gremlin::Gremlin,
+    gremlin::{Gremlin, GremlinView},
     run::{run_stage, validate_resume_cursor},
     state::progress::cursor_frame,
     test_harness::{exec, GremlinBuilder},
@@ -196,15 +196,20 @@ async fn reopening_between_top_stages_retains_completed_root_without_replaying_i
     assert_eq!(count(root, "first_child"), 1);
     assert_eq!(count(root, "second_root"), 0);
 
-    let mut resumed = reopen(&gremlin, stages, root);
+    let resumed = reopen(&gremlin, stages, root);
+    let directory = resumed.state.state_dir();
+    let id = resumed.id.to_string();
     assert_eq!(resumed.resume_cursor.as_ref(), Some(&completed));
-    assert_eq!(resumed.run(None).await.unwrap(), 0);
+    assert_eq!(resumed.run(None).await.into_outcome().unwrap(), 0);
     assert_eq!(count(root, "first_child"), 1);
     assert_eq!(count(root, "second_root"), 1);
-    let terminal = snapshot(&resumed.state.state_dir());
+    let terminal = snapshot(&directory);
     assert_eq!(terminal["cursor"]["name"], "second_root");
     assert_eq!(terminal["cursor"]["done"], true);
-    assert_eq!(resumed.status_view().stage, "second_root");
+    assert_eq!(
+        GremlinView::from(&id).unwrap().status_view().stage,
+        "second_root"
+    );
 }
 
 #[tokio::test]
