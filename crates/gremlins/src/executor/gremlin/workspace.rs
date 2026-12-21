@@ -6,7 +6,36 @@ use serde_json::{Map, Value};
 
 use super::{system_env, Gremlin, GremlinId, InactiveRunClaim, StateData, WorkDir};
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
+use crate::executor::state::contracts::StreamWriter;
 use crate::executor::{vars, RunError};
+
+enum CommandLog<'a> {
+    Exec(&'a str),
+    Bootstrap,
+    Fork(&'a str),
+    Join(&'a str),
+    Clean,
+}
+
+impl CommandLog<'_> {
+    async fn open(self, state: &StateData) -> Option<Box<dyn StreamWriter>> {
+        let name = match self {
+            Self::Exec(stage) => format!("command_logs/exec-{}.log", sanitize_log_filename(stage)),
+            Self::Bootstrap => "command_logs/bootstrap.log".to_string(),
+            Self::Fork(child_key) => {
+                format!("command_logs/fork-{}.log", sanitize_log_filename(child_key))
+            }
+            Self::Join(child_name) => {
+                format!(
+                    "command_logs/join-{}.log",
+                    sanitize_log_filename(child_name)
+                )
+            }
+            Self::Clean => "command_logs/clean.log".to_string(),
+        };
+        state.store_ref().append_stream(&name).await.ok()
+    }
+}
 
 /// Terminal child ownership, without execution or runtime capabilities.
 pub(in crate::executor) struct ChildResult {
@@ -104,6 +133,24 @@ fn child_failure_reason(
 }
 
 impl Gremlin {
+    pub(in crate::executor) async fn exec_log_writer(
+        &self,
+        stage: &str,
+    ) -> Option<Box<dyn StreamWriter>> {
+        CommandLog::Exec(stage).open(&self.state).await
+    }
+
+    pub(in crate::executor) async fn bootstrap_log_writer(&self) -> Option<Box<dyn StreamWriter>> {
+        CommandLog::Bootstrap.open(&self.state).await
+    }
+
+    pub(in crate::executor) async fn join_log_writer(
+        &self,
+        child_name: &str,
+    ) -> Option<Box<dyn StreamWriter>> {
+        CommandLog::Join(child_name).open(&self.state).await
+    }
+
     pub(in crate::executor) fn into_child_result(self) -> ChildResult {
         ChildResult {
             teardown: self.into_teardown(),
@@ -298,9 +345,7 @@ impl Gremlin {
             .collect();
 
         let log_name = format!("fork-{child_key}");
-        let safe_name = sanitize_log_filename(child_key);
-        let blob_name = format!("command_logs/fork-{safe_name}.log");
-        let log_writer = self.state.store_ref().append_stream(&blob_name).await.ok();
+        let log_writer = CommandLog::Fork(child_key).open(&self.state).await;
         let result = run_logged_commands(
             &log_name,
             &substituted_cmds,
@@ -500,12 +545,7 @@ impl WorkspaceTeardown {
         substitution_env: &HashMap<String, String>,
     ) {
         let log_name = "clean";
-        let log_writer = self
-            .state
-            .store_ref()
-            .append_stream("command_logs/clean.log")
-            .await
-            .ok();
+        let log_writer = CommandLog::Clean.open(&self.state).await;
         let result = run_logged_commands(
             log_name,
             substituted,
@@ -605,5 +645,308 @@ mod tests {
     fn child_failure_reason_falls_back_to_bare_exit_code() {
         let raw = stage_state("starting");
         assert_eq!(child_failure_reason(&raw, None, 2), "exited 2");
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::{CommandLog, StateData};
+    use crate::events::{emit_corr_event, CorrId};
+    use crate::executor::exec_runner::{run_shell, ExecError, ExecPrepared};
+    use std::{collections::HashMap, fs, path::Path};
+
+    // --- run_shell header/footer framing ---
+
+    fn make_prepared(name: &str, cmds: Vec<&str>, state_dir: &Path) -> ExecPrepared {
+        ExecPrepared {
+            name: name.to_string(),
+            interpolation_map: HashMap::new(),
+            output_paths: HashMap::new(),
+            output_uris: Vec::new(),
+            cmds: cmds.into_iter().map(|s| s.to_string()).collect(),
+            cwd: std::env::current_dir().unwrap(),
+            artifact_dir: state_dir.join("artifacts"),
+            timeout: Some(5.0),
+            env: HashMap::new(),
+            base_env: HashMap::new(),
+            substitution_env: HashMap::new(),
+            gremlin_id: None,
+            output_corr_id: CorrId::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_shell_drains_output_before_success_return() {
+        assert_output_drained(0).await;
+    }
+
+    #[tokio::test]
+    async fn run_shell_drains_output_before_nonzero_return() {
+        assert_output_drained(42).await;
+    }
+
+    async fn assert_output_drained(rc: i32) {
+        use crate::events::{subscribe_run, EventKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let id = format!("exec-drain-{}", tmp.path().display());
+        let (_subscription, mut rx) = subscribe_run(&id);
+        let command = format!(
+            "for ((i=0; i<4096; i++)); do printf 'out-%s\\n' \"$i\"; done; \
+             printf 'stderr-tail' >&2; exit {rc}"
+        );
+        let mut prepared = make_prepared("drain", vec![&command], tmp.path());
+        prepared.gremlin_id = Some(id.clone());
+        let route = CorrId::new()
+            .with_run(&id)
+            .with_stage("drain")
+            .with_stage_run_id("drain-execution");
+        prepared.output_corr_id = route.clone();
+        let state = StateData::with_state_dir(tmp.path());
+        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let result = run_shell(&prepared, writer).await;
+        if rc == 0 {
+            assert_eq!(result.unwrap().rc, 0);
+        } else {
+            assert!(matches!(result, Err(ExecError::NonZeroExit { rc: 42, .. })));
+        }
+
+        // Model the caller's immediate stage-close/terminal emissions without
+        // yielding to the bridge: all real process output must already be queued.
+        let run_corr_id = CorrId::new().with_run(&id);
+        emit_corr_event(
+            &run_corr_id,
+            EventKind::StageBoundary {
+                stage_run_id: "drain-execution".into(),
+                stage: prepared.name.clone(),
+                stage_type: "exec".into(),
+                active: false,
+            },
+        );
+        emit_corr_event(&run_corr_id, EventKind::RunCompleted { exit_code: rc });
+
+        assert!(!tmp
+            .path()
+            .join("command_logs/exec-drain.log.events")
+            .exists());
+        let raw = read_log(tmp.path(), "drain");
+        assert!(raw.contains("out-4095"));
+        assert!(raw.contains("stderr-tail"));
+        let mut stdout_lines = Vec::new();
+        let mut stderr_tail = false;
+        let mut closed = false;
+        let mut terminal = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event.kind(), EventKind::ExecOutput { .. }) {
+                assert_eq!(event.corr_id(), &route);
+            }
+            match event.into_kind() {
+                EventKind::ExecOutput {
+                    text, is_stderr, ..
+                } => {
+                    assert!(!closed && !terminal, "output arrived after stage close");
+                    if is_stderr {
+                        stderr_tail |= text == "stderr-tail";
+                    } else if text.starts_with("out-") {
+                        stdout_lines.push(text);
+                    }
+                }
+                EventKind::StageBoundary { active: false, .. } => {
+                    assert_eq!(stdout_lines.len(), 4096, "stdout not drained at close");
+                    assert!(stderr_tail, "unterminated stderr not drained at close");
+                    closed = true;
+                }
+                EventKind::RunCompleted { .. } => {
+                    assert!(closed);
+                    terminal = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(terminal);
+        for (i, line) in stdout_lines.iter().enumerate() {
+            assert_eq!(line, &format!("out-{i}"));
+        }
+    }
+
+    fn read_log(state_dir: &Path, name: &str) -> String {
+        let safe = crate::core::proc::sanitize_log_filename(name);
+        let path = state_dir
+            .join("command_logs")
+            .join(format!("exec-{safe}.log"));
+        fs::read_to_string(&path).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_run_shell_resolves_env_vars_in_command_line() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let mut substitution_env = HashMap::new();
+        substitution_env.insert("GREMLINS_INPUT".to_string(), "/tmp/input.md".to_string());
+        let prepared = ExecPrepared {
+            name: "resolved".to_string(),
+            cmds: vec!["echo \"${GREMLINS_INPUT}\"".to_string()],
+            substitution_env,
+            ..make_prepared("resolved", vec!["echo ok"], &state_dir)
+        };
+        let state = StateData::with_state_dir(&state_dir);
+        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let result = run_shell(&prepared, writer).await.unwrap();
+        assert!(result.output.contains("/tmp/input.md"));
+
+        let log = read_log(&state_dir, "resolved");
+        assert!(
+            log.contains("resolved: echo \"/tmp/input.md\""),
+            "log should contain resolved command, got: {log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_shell_writes_header_and_footer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let prepared = make_prepared("hello", vec!["echo UNIQUE_OUTPUT_MARKER"], &state_dir);
+        let state = StateData::with_state_dir(&state_dir);
+        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let result = run_shell(&prepared, writer).await.unwrap();
+        assert!(result.output.contains("UNIQUE_OUTPUT_MARKER"));
+        assert_eq!(result.rc, 0);
+
+        let log = read_log(&state_dir, "hello");
+        assert!(log.contains("=== exec-hello ==="), "missing header: {log}");
+        assert!(log.contains("cwd:"), "missing cwd: {log}");
+        assert!(log.contains("cmds: 1"), "missing cmds count: {log}");
+        assert!(
+            log.contains("--- cmd 1/1: echo UNIQUE_OUTPUT_MARKER ---"),
+            "missing cmd header: {log}"
+        );
+        assert!(
+            log.contains("UNIQUE_OUTPUT_MARKER"),
+            "missing command output: {log}"
+        );
+        assert!(
+            log.contains("--- cmd 1/1 exit: 0"),
+            "missing cmd footer: {log}"
+        );
+        assert!(log.contains("--- exit: 0"), "missing stage footer: {log}");
+        assert!(log.contains("duration:"), "missing duration: {log}");
+
+        // Verify ordering: header → cmd header → output → cmd footer → stage footer.
+        let header_pos = log.find("=== exec-hello ===").unwrap();
+        let cmd_header_pos = log
+            .find("--- cmd 1/1: echo UNIQUE_OUTPUT_MARKER ---")
+            .unwrap();
+        // The output marker also appears in the header's commands listing, so
+        // search from after the cmd header to find the actual run output.
+        let output_pos = log[cmd_header_pos..]
+            .find("UNIQUE_OUTPUT_MARKER\n")
+            .map(|off| cmd_header_pos + off)
+            .unwrap();
+        let cmd_footer_pos = log.find("--- cmd 1/1 exit: 0").unwrap();
+        let footer_pos = log.find("--- exit: 0").unwrap();
+        assert!(header_pos < cmd_header_pos);
+        assert!(cmd_header_pos < output_pos);
+        assert!(output_pos < cmd_footer_pos);
+        assert!(cmd_footer_pos < footer_pos);
+    }
+
+    #[tokio::test]
+    async fn test_run_shell_footer_shows_nonzero_exit_code() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let prepared = make_prepared("failing", vec!["exit 42"], &state_dir);
+        let state = StateData::with_state_dir(&state_dir);
+
+        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let err = run_shell(&prepared, writer).await.unwrap_err();
+        assert!(matches!(err, ExecError::NonZeroExit { rc: 42, .. }));
+
+        let log = read_log(&state_dir, "failing");
+        assert!(
+            log.contains("--- exit: 42"),
+            "footer missing exit 42: {log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_shell_repeated_invocations_append() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let prepared1 = make_prepared("repeat", vec!["echo RUN_ONE"], &state_dir);
+        let prepared2 = make_prepared("repeat", vec!["echo RUN_TWO"], &state_dir);
+        let state = StateData::with_state_dir(&state_dir);
+        let writer = CommandLog::Exec(&prepared1.name).open(&state).await;
+        run_shell(&prepared1, writer).await.unwrap();
+        let writer = CommandLog::Exec(&prepared2.name).open(&state).await;
+        run_shell(&prepared2, writer).await.unwrap();
+
+        let log = read_log(&state_dir, "repeat");
+        // Both runs appear.
+        let first_header = log.find("=== exec-repeat ===");
+        let second_header = log.rfind("=== exec-repeat ===");
+        assert!(first_header.is_some());
+        assert!(second_header.is_some());
+        assert!(first_header.unwrap() < second_header.unwrap());
+
+        let first_exit = log.find("--- exit: 0");
+        let second_exit = log.rfind("--- exit: 0");
+        assert!(first_exit.is_some());
+        assert!(second_exit.is_some());
+        assert!(first_exit.unwrap() < second_exit.unwrap());
+
+        assert!(log.contains("RUN_ONE"));
+        assert!(log.contains("RUN_TWO"));
+    }
+
+    #[tokio::test]
+    async fn test_run_shell_succeeds_when_log_dir_cannot_be_created() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Create a file where the log directory would be, so create_dir_all fails.
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let log_dir = state_dir.join("command_logs");
+        fs::write(&log_dir, "block").unwrap(); // file, not dir — create_dir_all will fail
+
+        let prepared = make_prepared("resilient", vec!["echo still-works"], &state_dir);
+        let state = StateData::with_state_dir(&state_dir);
+        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let result = run_shell(&prepared, writer).await.unwrap();
+        assert!(result.output.contains("still-works"));
+        assert_eq!(result.rc, 0);
+        // The log file was never created.
+        let safe = crate::core::proc::sanitize_log_filename("resilient");
+        let log_path = log_dir.join(format!("exec-{safe}.log"));
+        assert!(!log_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_run_shell_sanitizes_dangerous_stage_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let prepared = make_prepared("../../../etc/passwd", vec!["echo ok"], &state_dir);
+        let state = StateData::with_state_dir(&state_dir);
+        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let result = run_shell(&prepared, writer).await.unwrap();
+        assert!(result.output.contains("ok"));
+
+        // The log file must be inside command_logs, not escaped.
+        let log_dir = state_dir.join("command_logs");
+        let safe = crate::core::proc::sanitize_log_filename("../../../etc/passwd");
+        let log_path = log_dir.join(format!("exec-{safe}.log"));
+        assert!(log_path.exists());
+        // The path must not escape the log dir.
+        let canon_log_dir = log_dir.canonicalize().unwrap();
+        let canon_log = log_path.canonicalize().unwrap();
+        assert!(canon_log.starts_with(&canon_log_dir));
     }
 }

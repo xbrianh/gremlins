@@ -20,7 +20,7 @@ use std::sync::Arc;
 use futures::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 
-use crate::core::proc::{run_logged_commands, sanitize_log_filename};
+use crate::core::proc::run_logged_commands;
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed, TerminalCursorObservation};
@@ -692,14 +692,7 @@ async fn run_join_commands(
             let child_name = &outcome.child_name;
 
             let log_name = format!("join-{child_name}");
-            let safe_name = sanitize_log_filename(child_name);
-            let blob_name = format!("command_logs/join-{safe_name}.log");
-            let log_writer = gremlin
-                .state
-                .store_ref()
-                .append_stream(&blob_name)
-                .await
-                .ok();
+            let log_writer = gremlin.join_log_writer(child_name).await;
 
             let mut env: HashMap<String, String> = gremlin.env.clone();
             env.insert("GREMLIN_WORKDIR".to_string(), parent_workdir.clone());

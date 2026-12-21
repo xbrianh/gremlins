@@ -88,8 +88,9 @@ pub(crate) async fn run_exec(
             &invocation.corr_id(),
             EventKind::info(format!("exec: running {} command(s)", prepared.cmds.len())),
         );
+        let writer = gremlin.exec_log_writer(&prepared.name).await;
         // Shell failures stay errors; even produced outputs must remain private.
-        run_shell(&prepared, &gremlin.state)
+        run_shell(&prepared, writer)
             .await
             .map_err(|error| RunError::stage_failed(&prepared.name, error))?;
     }

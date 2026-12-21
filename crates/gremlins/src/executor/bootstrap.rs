@@ -274,23 +274,13 @@ pub async fn run_definition_bootstrap(
             .collect();
 
         if !shell_cmds.is_empty() {
-            let log_writer = gremlin
-                .state
-                .store_ref()
-                .append_stream("command_logs/bootstrap.log")
-                .await
-                .ok();
+            let log_writer = gremlin.bootstrap_log_writer().await;
             run_bootstrap(&shell_cmds, &cwd, &env, log_writer).await?;
         }
     }
 
     if !bootstrap.cmds.is_empty() {
-        let log_writer = gremlin
-            .state
-            .store_ref()
-            .append_stream("command_logs/bootstrap.log")
-            .await
-            .ok();
+        let log_writer = gremlin.bootstrap_log_writer().await;
         run_bootstrap(&bootstrap.cmds, &cwd, &env, log_writer).await?;
     }
 
