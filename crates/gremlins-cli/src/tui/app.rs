@@ -1190,7 +1190,7 @@ mod tests {
             argument_hint: None,
             description: "Roll dice".into(),
         });
-        app.replace_input("/ro".into());
+        app.replace_input("/ro");
         app.reset_cursor_to_end();
         app.refresh_tooltip(false);
         assert!(app.tooltip.is_some());
@@ -1214,7 +1214,7 @@ mod tests {
     #[test]
     fn tooltip_is_only_visible_in_chat_outside_history_search() {
         let mut app = super::App::new();
-        app.replace_input("/quit".into());
+        app.replace_input("/quit");
         app.reset_cursor_to_end();
         app.refresh_tooltip(false);
         assert!(app.tooltip.is_some());
@@ -1225,7 +1225,7 @@ mod tests {
 
         app.screen = super::Screen::Chat;
         app.enter_search();
-        app.replace_input("/quit".into());
+        app.replace_input("/quit");
         app.reset_cursor_to_end();
         app.refresh_tooltip(false);
         assert!(app.tooltip.is_none());
