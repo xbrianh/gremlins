@@ -320,9 +320,7 @@ async fn admitted_child_retries_bootstrap_in_original_workspace() {
         .build();
     let stage = parent.definition.next_stage().await.unwrap();
     parent
-        .state
-        .store_ref()
-        .cursor_enter(&[], crate::executor::state::progress::cursor_frame(&stage))
+        .enter_cursor(&[], crate::executor::state::progress::cursor_frame(&stage))
         .unwrap();
     assert!(run_parallel(&stage, &mut parent, "", &[], None, None)
         .await
@@ -394,9 +392,7 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
         .unwrap();
     let stage = parent.definition.next_stage().await.unwrap();
     parent
-        .state
-        .store_ref()
-        .cursor_enter(&[], crate::executor::state::progress::cursor_frame(&stage))
+        .enter_cursor(&[], crate::executor::state::progress::cursor_frame(&stage))
         .unwrap();
     assert!(run_parallel(&stage, &mut parent, "", &[], None, None)
         .await

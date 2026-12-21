@@ -165,9 +165,6 @@ impl MemoryStore {
 
 #[async_trait::async_trait]
 impl StateStore for MemoryStore {
-    fn cursor_enter(&self, _path: &[String], _frame: Value) -> Result<(), StateError> {
-        unreachable!("resume publication tests do not execute stages")
-    }
     async fn publish_stage_outputs(
         &self,
         _local: &dyn StateStore,

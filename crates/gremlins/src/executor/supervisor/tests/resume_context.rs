@@ -314,9 +314,7 @@ model-profiles:
     ] {
         let stage = flagged.definition.next_stage().await.unwrap();
         flagged
-            .state
-            .store_ref()
-            .cursor_enter(&[], state::progress::cursor_frame(&stage))
+            .enter_cursor(&[], state::progress::cursor_frame(&stage))
             .unwrap();
         assert_eq!(
             flagged.resolve_client(&stage, None).unwrap().to_string(),
@@ -345,9 +343,7 @@ model-profiles:
     ] {
         let stage = worker.definition.next_stage().await.unwrap();
         worker
-            .state
-            .store_ref()
-            .cursor_enter(&[], state::progress::cursor_frame(&stage))
+            .enter_cursor(&[], state::progress::cursor_frame(&stage))
             .unwrap();
         assert_eq!(
             worker.resolve_client(&stage, None).unwrap().to_string(),

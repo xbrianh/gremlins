@@ -1377,8 +1377,8 @@ mod accounting_barrier_tests {
         let id = gremlin.id.to_string();
         let root = gremlin.state.state_dir();
         let store = gremlin.state.store_handle();
-        store
-            .cursor_enter(&[], serde_json::json!({"type":"branch","done":false}))
+        gremlin
+            .enter_cursor(&[], serde_json::json!({"type":"branch","done":false}))
             .unwrap();
         let lock = crate::executor::state::acquire_lock(&root.join("registry.json")).unwrap();
         let (shutdown, _) = watch::channel(false);

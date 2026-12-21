@@ -61,11 +61,12 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
     state::FileSystemStateStore::from_path(dir.clone())
         .initialize_definition(&bytes)
         .unwrap();
-    state::StateData::open(ID)
-        .unwrap()
-        .store_ref()
-        .cursor_enter(&[], super::resume_context::initial_cursor(&dir, "run"))
-        .unwrap();
+    state::progress::commit_entry(
+        state::StateData::open(ID).unwrap().store_ref(),
+        &[],
+        super::resume_context::initial_cursor(&dir, "run"),
+    )
+    .unwrap();
     fs::write(dir.join("finished"), "original").unwrap();
     dir
 }

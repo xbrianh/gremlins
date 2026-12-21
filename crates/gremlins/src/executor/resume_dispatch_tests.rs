@@ -236,11 +236,7 @@ async fn committed_last_child_boundary_finishes_parent_without_replaying_child()
     run_stage(&child_stage, &mut child_run).await.unwrap();
     let boundary =
         json!({"name":"parent", "type":"sequence", "done":false, "iteration":1, "child_index":1});
-    gremlin
-        .state
-        .store_ref()
-        .cursor_enter(&[], boundary.clone())
-        .unwrap();
+    gremlin.enter_cursor(&[], boundary.clone()).unwrap();
     validate_resume_cursor(&stages, &boundary).unwrap();
     let mut resumed = reopen(&gremlin, stages, root);
     let parent = next(&mut resumed).await;
@@ -278,11 +274,7 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
         .unwrap()];
     let mut entered = reopen(&gremlin, stages.clone(), root);
     let stage = next(&mut entered).await;
-    entered
-        .state
-        .store_ref()
-        .cursor_enter(&[], cursor_frame(&stage))
-        .unwrap();
+    entered.enter_cursor(&[], cursor_frame(&stage)).unwrap();
     let mut fresh = reopen(&entered, stages.clone(), root);
     let stage = next(&mut fresh).await;
     run_stage(&stage, &mut fresh).await.unwrap();
@@ -290,9 +282,7 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
     assert_eq!(snapshot(&fresh.state.state_dir())["cursor"]["done"], true);
 
     fresh
-        .state
-        .store_ref()
-        .cursor_enter(
+        .enter_cursor(
             &[],
             json!({
                 "name":"guarded", "type":"sequence", "done":false,
@@ -329,11 +319,7 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     let stage = next(&mut fresh).await;
     let frame = cursor_frame(&stage);
     // Stop after entry is durable, before the guard has been evaluated.
-    fresh
-        .state
-        .store_ref()
-        .cursor_enter(&[], frame.clone())
-        .unwrap();
+    fresh.enter_cursor(&[], frame.clone()).unwrap();
     let mut resumed = reopen(&fresh, stages.clone(), root);
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
@@ -344,11 +330,7 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     pending["admitted"] = true.into();
     pending["child"] = json!({"name":"child", "type":"exec", "done":false});
     validate_resume_cursor(&stages, &pending).unwrap();
-    resumed
-        .state
-        .store_ref()
-        .cursor_enter(&[], pending)
-        .unwrap();
+    resumed.enter_cursor(&[], pending).unwrap();
     let mut resumed = reopen(&resumed, stages, root);
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
@@ -472,10 +454,7 @@ async fn rewind_into_guarded_parallel_branch_reaches_target() {
     .await
     .unwrap();
     assert_eq!(rewind.cursor["admitted"], true);
-    seed.state
-        .store_ref()
-        .cursor_enter(&[], rewind.cursor)
-        .unwrap();
+    seed.enter_cursor(&[], rewind.cursor).unwrap();
     let mut resumed = reopen(&seed, stages, root);
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();

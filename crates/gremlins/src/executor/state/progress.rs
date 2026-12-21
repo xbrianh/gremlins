@@ -215,26 +215,46 @@ fn advance_frame(state: &mut Map<String, Value>, path: &[String]) {
     }
 }
 
-pub(super) fn enter(
-    store: &FileSystemStateStore,
+/// Plan an entry without performing I/O or materializing history.
+/// The history entry records the resulting cursor, including the entered frame.
+pub(in crate::executor) fn plan_entry(
+    state: &mut Map<String, Value>,
     path: &[String],
     frame: Value,
-) -> Result<(), StateError> {
-    let sf = store.state_file();
-    let _lock = acquire_lock(&sf)?;
-    let mut state = read_json_map(&sf)?;
-    let previous = stage_path(&state);
+) -> Result<CheckpointAppend, StateError> {
+    let previous = stage_path(state);
     if let Some((last, parent)) = path.split_last() {
-        let parent = frame_mut(&mut state, parent)
+        let parent = frame_mut(state, parent)
             .and_then(Value::as_object_mut)
             .ok_or_else(|| StateError::Other("cursor parent is missing".into()))?;
         parent.insert(last.clone(), frame);
     } else {
         state.insert("cursor".into(), frame);
     }
-    update_stage_timestamp(&mut state, previous);
-    record_progress(&sf, &mut state, Map::new())?;
-    durable_replace(&sf, &serde_json::to_vec(&state)?)
+    update_stage_timestamp(state, previous);
+    let entry = progress_entry(state, Map::new());
+    super::history::prepare(state, &entry)
+}
+
+/// Seed a fixture through the same checked entry publication used by workers.
+#[cfg(test)]
+pub(in crate::executor) fn commit_entry(
+    store: &dyn StateStore,
+    path: &[String],
+    frame: Value,
+) -> Result<(), StateError> {
+    let snapshot = store.read_checkpoint()?;
+    let mut state = snapshot.decode_object()?;
+    let append = plan_entry(&mut state, path, frame)?;
+    assert!(matches!(
+        store.replace_checkpoint_with_append(
+            snapshot.version(),
+            &serde_json::to_vec(&state)?,
+            &append,
+        )?,
+        super::contracts::CheckpointWrite::Applied
+    ));
+    Ok(())
 }
 
 /// Plan a completion without performing I/O or materializing history.
@@ -250,7 +270,7 @@ pub(in crate::executor) fn plan_completion(
 }
 
 /// A retry may merge unrelated state changes, but never a new cursor occurrence.
-pub(in crate::executor) fn same_completion_occurrence(
+pub(in crate::executor) fn same_cursor_occurrence_guard(
     first: &Map<String, Value>,
     current: &Map<String, Value>,
     path: &[String],
@@ -537,7 +557,7 @@ mod tests {
     fn cursor_stage_changes_persist_timestamps() {
         let temp = tempfile::tempdir().unwrap();
         let main = store(temp.path());
-        enter(
+        commit_entry(
             &main,
             &[],
             json!({"name":"pipeline","type":"sequence","done":false}),
@@ -553,7 +573,7 @@ mod tests {
         let mut snapshot = main.state_tree();
         snapshot.insert("stage_updated_at".into(), json!("previous"));
         main.write_state(&snapshot).unwrap();
-        enter(&main, &child_path, child.clone()).unwrap();
+        commit_entry(&main, &child_path, child.clone()).unwrap();
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         let timestamp = reopened.state_tree()["stage_updated_at"].clone();
         assert_ne!(timestamp, "previous");
@@ -562,7 +582,7 @@ mod tests {
         let mut snapshot = main.state_tree();
         snapshot.insert("stage_updated_at".into(), json!("unchanged"));
         main.write_state(&snapshot).unwrap();
-        enter(&main, &child_path, child).unwrap();
+        commit_entry(&main, &child_path, child).unwrap();
         assert_eq!(main.state_tree()["stage_updated_at"], "unchanged");
         commit_completion(&main, &child_path).unwrap();
         assert_ne!(reopened.state_tree()["stage_updated_at"], "unchanged");
@@ -586,12 +606,12 @@ mod tests {
             "child_index":0,"scope":"outer~3","child":{
                 "name":"inner","type":"sequence","iteration":7,
                 "child_index":2,"scope":"outer~3/inner~7","done":false}});
-        enter(&main, &[], root.clone()).unwrap();
+        commit_entry(&main, &[], root.clone()).unwrap();
         let mut updated = root["child"].clone();
         updated["iteration"] = json!(8);
         updated["scope"] = json!("outer~3/inner~8");
-        enter(&main, &["child".into()], updated.clone()).unwrap();
-        enter(&main, &["child".into()], updated).unwrap();
+        commit_entry(&main, &["child".into()], updated.clone()).unwrap();
+        commit_entry(&main, &["child".into()], updated).unwrap();
         let before_complete = main.state_tree()["cursor"].clone();
         commit_completion(&main, &["child".into()]).unwrap();
         commit_completion(&main, &[]).unwrap();
@@ -647,7 +667,8 @@ mod tests {
         let main = store(&temp.path().join("main"));
         let local = store(&temp.path().join("local"));
         let path = vec!["branches".into(), "child".into()];
-        main.cursor_enter(
+        commit_entry(
+            &main,
             &[],
             json!({"type":"parallel","branches":{
                 "child":{"type":"branch","done":false}
@@ -727,8 +748,7 @@ mod tests {
         ] {
             let temp = tempfile::tempdir().unwrap();
             let main = store(&temp.path().join("main"));
-            main.cursor_enter(&[], json!({"type":"branch","done":false}))
-                .unwrap();
+            commit_entry(&main, &[], json!({"type":"branch","done":false})).unwrap();
             let source = temp.path().join("source");
             std::fs::write(&source, "staged output").unwrap();
             let lock = acquire_lock(&main.registry_path()).unwrap();
@@ -768,8 +788,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if done {
-                main.cursor_enter(&[], json!({"type":"branch","done":true}))
-                    .unwrap();
+                commit_entry(&main, &[], json!({"type":"branch","done":true})).unwrap();
             } else {
                 let key = if namespace.is_some() {
                     "artifact://branch/key"
@@ -805,8 +824,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
         let local = store(&temp.path().join("local"));
-        main.cursor_enter(&[], json!({"type":"branch","done":false}))
-            .unwrap();
+        commit_entry(&main, &[], json!({"type":"branch","done":false})).unwrap();
         local
             .commit(
                 "artifact://missing",
@@ -843,8 +861,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let main = Arc::new(store(&temp.path().join("main")));
         let local = store(&temp.path().join("local"));
-        main.cursor_enter(&[], json!({"type":"exec","done":false}))
-            .unwrap();
+        commit_entry(main.as_ref(), &[], json!({"type":"exec","done":false})).unwrap();
         let before = main.state_tree();
         let lock = acquire_lock(&main.registry_path()).unwrap();
         let cancellation = crate::clients::CancelToken::new();
@@ -870,8 +887,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
         let local = store(&temp.path().join("local"));
-        main.cursor_enter(&[], json!({"type":"exec","done":false}))
-            .unwrap();
+        commit_entry(&main, &[], json!({"type":"exec","done":false})).unwrap();
         local
             .commit(
                 "artifact://missing",
@@ -893,8 +909,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
         let local = store(&temp.path().join("local"));
-        main.cursor_enter(&[], json!({"name":"leaf", "type":"exec", "done":false}))
-            .unwrap();
+        commit_entry(
+            &main,
+            &[],
+            json!({"name":"leaf", "type":"exec", "done":false}),
+        )
+        .unwrap();
         main.commit("artifact://duplicate", "https://old")
             .await
             .unwrap();
@@ -924,8 +944,12 @@ mod tests {
             .write_into_registry(&Uri::parse(input).unwrap(), "plan")
             .await
             .unwrap();
-        main.cursor_enter(&[], json!({"name":"read", "type":"exec", "done":false}))
-            .unwrap();
+        commit_entry(
+            &main,
+            &[],
+            json!({"name":"read", "type":"exec", "done":false}),
+        )
+        .unwrap();
         let checkout = main.checkout_registry(&[input.into()]).await.unwrap();
         assert_eq!(checkout.store.content(input, None).await.unwrap(), "plan");
         main.publish_stage_outputs(checkout.store.as_ref(), &[], &[])
@@ -941,8 +965,12 @@ mod tests {
     async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
-        main.cursor_enter(&[], json!({"name":"leaf", "type":"agent", "done":false}))
-            .unwrap();
+        commit_entry(
+            &main,
+            &[],
+            json!({"name":"leaf", "type":"agent", "done":false}),
+        )
+        .unwrap();
         let keys = vec!["artifact://produced".into(), "artifact://optional".into()];
         let checkout = main.checkout_registry(&keys).await.unwrap();
         checkout
@@ -963,7 +991,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
         let local = store(&temp.path().join("local"));
-        main.cursor_enter(
+        commit_entry(
+            &main,
             &[],
             json!({"name":"repeat", "type":"sequence", "iteration":2,
             "child_index":1,"child":{"name":"leaf","type":"agent","done":false}}),
@@ -1014,7 +1043,8 @@ mod tests {
     async fn independent_branches_complete_without_lost_updates() {
         let temp = tempfile::tempdir().unwrap();
         let main = Arc::new(store(&temp.path().join("main")));
-        main.cursor_enter(
+        commit_entry(
+            main.as_ref(),
             &[],
             json!({"name":"fanout","type":"parallel","branches":{
             "left":{"name":"left","type":"exec","done":false},

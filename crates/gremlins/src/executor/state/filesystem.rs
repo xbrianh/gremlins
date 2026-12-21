@@ -316,10 +316,6 @@ impl StateStore for FileSystemStateStore {
         progress::publish_branch(self, local, branch_path, namespace).await
     }
 
-    fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError> {
-        progress::enter(self, path, frame)
-    }
-
     async fn publish_stage_outputs(
         &self,
         local: &dyn StateStore,

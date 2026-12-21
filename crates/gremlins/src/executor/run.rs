@@ -145,10 +145,7 @@ fn set_sequence_position(
     frame["child_index"] = index.into();
     frame["iteration"] = iteration.into();
     frame["admitted"] = true.into();
-    gremlin
-        .state
-        .store_ref()
-        .cursor_enter(&sequence_cursor_path(depth), frame)?;
+    gremlin.enter_cursor(&sequence_cursor_path(depth), frame)?;
     Ok(())
 }
 
@@ -219,10 +216,7 @@ async fn run_stage_scoped(
     }
     let resuming = resume_frame(gremlin, sequences.len()).is_some();
     if !resuming {
-        gremlin
-            .state
-            .store_ref()
-            .cursor_enter(&cursor_path, cursor_frame(stage))?;
+        gremlin.enter_cursor(&cursor_path, cursor_frame(stage))?;
     }
     let stage_usage_path = sequences.join("/");
     let invocation_path = stage_path(sequences, stage.name());
@@ -284,10 +278,7 @@ async fn run_stage_scoped(
                 return Ok(());
             }
             frame["admitted"] = true.into();
-            gremlin
-                .state
-                .store_ref()
-                .cursor_enter(&cursor_path, frame)?;
+            gremlin.enter_cursor(&cursor_path, frame)?;
         }
     }
 
@@ -1553,9 +1544,7 @@ mod tests {
                 task_models: None,
             });
         gremlin
-            .state
-            .store_ref()
-            .cursor_enter(
+            .enter_cursor(
                 &[],
                 serde_json::json!({
                     "name": "pipeline", "type": "sequence", "done": false,

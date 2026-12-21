@@ -61,7 +61,7 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
                 }}}
         }
     }}}}});
-    parent.state.store_ref().cursor_enter(&[], frame).unwrap();
+    parent.enter_cursor(&[], frame).unwrap();
     run_parallel(&stage, &mut parent, "", &[], None, None)
         .await
         .unwrap();

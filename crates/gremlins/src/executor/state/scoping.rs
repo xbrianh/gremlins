@@ -127,7 +127,6 @@ impl StateStore for ScopedFileSystemStateStore {
 
     // --- state methods: delegate to inner ---
 
-    delegate!(inner, fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>);
     async fn publish_stage_outputs(
         &self,
         local: &dyn StateStore,

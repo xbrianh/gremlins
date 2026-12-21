@@ -155,11 +155,15 @@ through file sync, atomic rename and directory sync before returning. Scoped and
 test wrappers delegate both operations unchanged; storage does not interpret
 checkpoint fields or own lifecycle policy.
 
-`Gremlin::complete_cursor` owns completion meaning, checked snapshot decoding,
-planning and conditional publication on its exact retained backing. Storage never
-reopens by run ID or interprets cursor fields. `progress::plan_completion` is a pure
-planner: it records the pre-transition cursor and returns an opaque reserved-stream
-append while updating the candidate checkpoint boundary and completion projection.
+`Gremlin::enter_cursor` and `Gremlin::complete_cursor` own entry and completion
+meaning, checked snapshot decoding, planning and conditional publication on the
+worker's exact retained backing. Storage never reopens by run ID or interprets
+cursor fields. The pure `progress::plan_entry` records the resulting entered cursor;
+`progress::plan_completion` records the pre-transition cursor. Both prepare an opaque
+reserved-stream append and update the candidate checkpoint boundary and projection.
+Entry replaces only the target in its existing object parent, never inventing
+ancestors. Repeated entries remain in history; timestamps change only when the
+projected stage path changes.
 `replace_checkpoint_with_append` is required of every store and delegated unchanged
 by wrappers. History stream names and the checkpoint/history reservations are
 executor-owned; generic blob and stream writers must not bypass them.
@@ -168,16 +172,35 @@ Under one writer lock, the backend checks the exact checkpoint version before an
 append, preserves the committed history prefix, removes only an uncommitted suffix,
 syncs the new suffix, then durably replaces the checkpoint. A conflict writes nothing.
 Append or checkpoint durability failure propagates immediately, may leave an ignored
-suffix, and does not promise rollback. Completion retries only explicit version
-conflicts, without a retry limit, re-reading and re-planning against current state.
-It preserves unrelated changes but fails if run identity, attempt, enclosing cursor
-position or target occurrence changed. Read, decode, planning and write errors never
-retry. It never replays history or publishes a finished marker.
+suffix, and does not promise rollback. Entry and completion share the owner's
+checked publication loop and retry only explicit version conflicts, without a retry
+limit. Each retry uses a fresh version, boundary and newly planned suffix. The first
+decoded observation remains immutable: run identity, attempt, ancestor structural
+fields and the entire target must still match it (including absent versus null).
+Root operations require the entire cursor unchanged; independent sibling branches
+and unrelated checkpoint fields can merge. Read, decode, planning and write errors
+never retry, even after a possible rename. Neither operation replays history or
+publishes a finished marker.
 
 Completion calls stay at their existing ordering points: resumed-done and guarded
 skip advancement, successful nonleaf advancement, successful root completion before
 the worker accounting cut, and the parallel fixture's branch completion. Output
-publication, parallel finalization, cleanup and terminal-marker ordering are unchanged.
+publication, cleanup and terminal-marker ordering are unchanged. Entry stays at
+dispatch's existing fresh-frame, sequence-position and guarded-admission points;
+fresh entry does not imply admission or bypass a guard. Parallel dispatch enters
+only missing branches at exact branch coordinates, and records the claimed child
+ID only after fork commands, admission and rewind seeding succeed. Checkpoint
+retries never repeat scheduling, commands or cleanup.
+
+`Gremlin::resolve_parallel_try` validates and selects the group frame from the same
+checked candidate it publishes. Ordinal reuse preserves branches and unknown fields;
+allocation uses the maximum valid ordinal for the group across all usage scopes.
+The frame ordinal and exact scoped `parallel_tries` record commit atomically in one
+candidate. On conflict it recomputes allocation from fresh tries, rejecting a changed
+same-scope record. Both ordinal resolution and `finalize_parallel_group` guard the
+entire group occurrence, including branches. Finalization sets only `finalized` on
+the selected frame, after join, and child cleanup is consumed only after successful
+publication; failed groups are not finalized.
 
 For live log-level changes, `TerminalOwner` reads a fresh checkpoint, edits only
 `log_level`, and conditionally persists the replacement. It retries only a version

@@ -94,7 +94,7 @@ fn propagate_selection(
     Ok(())
 }
 
-use identity::{child_id, resolve_try};
+use identity::child_id;
 
 /// Run a parallel group: fork one child per stage, launch via supervisor,
 /// await completion, and apply the error policy.
@@ -157,12 +157,7 @@ pub(crate) async fn run_parallel(
     let Some((done, pending)) = group.read_frame(gremlin)? else {
         return Ok(());
     };
-    let ordinal = resolve_try(
-        gremlin.state.store_ref(),
-        &usage_scope,
-        cursor_path,
-        group_name,
-    )?;
+    let ordinal = gremlin.resolve_parallel_try(&usage_scope, cursor_path, group_name)?;
     gremlin.ensure_accounting()?;
     let limit = max_concurrent
         .filter(|n| *n > 0)
@@ -278,7 +273,7 @@ impl<'a> ParallelGroup<'a> {
                 None => None,
             };
             if previous.is_none() {
-                gremlin.state.store_ref().cursor_enter(
+                gremlin.initialize_parallel_branch(
                     &branch_cursor_path(cursor_path, name),
                     branch_cursor_frame(name, None),
                 )?;
@@ -575,7 +570,7 @@ impl<'a> ParallelGroup<'a> {
                 }
             };
         }
-        gremlin.state.store_ref().cursor_enter(
+        gremlin.enter_cursor(
             &branch_path,
             branch_cursor_frame(
                 child_name,
@@ -741,13 +736,7 @@ async fn finalize_group(
     child_results: Vec<ChildOutcome>,
 ) -> Result<(), RunError> {
     // Publication is not finalization: retained siblings still need join.
-    let cursor = gremlin.state.read_field("cursor").unwrap_or_default();
-    let mut frame = cursor_path
-        .iter()
-        .fold(&cursor, |frame, key| &frame[key])
-        .clone();
-    frame["finalized"] = true.into();
-    gremlin.state.store_ref().cursor_enter(cursor_path, frame)?;
+    gremlin.finalize_parallel_group(cursor_path)?;
     for outcome in child_results {
         if let Some(child) = outcome.gremlin {
             child.clean().await;
@@ -828,9 +817,7 @@ mod tests {
         let (sandbox, mut gremlin) = GremlinBuilder::new(stages).build();
         let stage = gremlin.definition.next_stage().await.unwrap();
         gremlin
-            .state
-            .store_ref()
-            .cursor_enter(&[], crate::executor::state::progress::cursor_frame(&stage))
+            .enter_cursor(&[], crate::executor::state::progress::cursor_frame(&stage))
             .unwrap();
         (sandbox, gremlin, stage)
     }
@@ -852,9 +839,7 @@ mod tests {
     fn set_branch_done(gremlin: &Gremlin, name: &str) {
         let path = branch_cursor_path(&[], name);
         gremlin
-            .state
-            .store_ref()
-            .cursor_enter(&path, branch_cursor_frame(name, None))
+            .enter_cursor(&path, branch_cursor_frame(name, None))
             .unwrap();
         gremlin.complete_cursor(&path).unwrap();
     }
@@ -885,9 +870,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserved");
         gremlin
-            .state
-            .store_ref()
-            .cursor_enter(&[], crate::executor::state::progress::cursor_frame(&stage))
+            .enter_cursor(&[], crate::executor::state::progress::cursor_frame(&stage))
             .unwrap();
         assert!(run_group(&stage, &mut gremlin).await.is_err());
         let second =
@@ -1099,11 +1082,7 @@ mod tests {
             let (_sandbox, mut gremlin, stage) = fixture(vec![group([exec("a", "exit 99")])]).await;
             let mut cursor = gremlin.state.read_field("cursor").unwrap();
             cursor["branches"]["a"] = frame;
-            gremlin
-                .state
-                .store_ref()
-                .cursor_enter(&[], cursor.clone())
-                .unwrap();
+            gremlin.enter_cursor(&[], cursor.clone()).unwrap();
             let error = run_group(&stage, &mut gremlin).await.unwrap_err();
             assert!(
                 error.to_string().contains("invalid branch frame"),
@@ -1151,7 +1130,7 @@ mod tests {
         std::fs::create_dir_all(workdir).unwrap();
         std::fs::write(workdir.join("payload"), "recovered\n").unwrap();
         cursor["finalized"] = false.into();
-        gremlin.state.store_ref().cursor_enter(&[], cursor).unwrap();
+        gremlin.enter_cursor(&[], cursor).unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(&joined).unwrap(),
@@ -1389,7 +1368,7 @@ mod tests {
         // Reconstruct the crash window after child completion but before fan-in.
         cursor["branches"]["writer"]["done"] = false.into();
         cursor["finalized"] = false.into();
-        gremlin.state.store_ref().cursor_enter(&[], cursor).unwrap();
+        gremlin.enter_cursor(&[], cursor).unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
         let mut recovered = gremlin.state.state_tree();

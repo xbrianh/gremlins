@@ -393,9 +393,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// Write `data` as `state.json` into the store's directory.
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
 
-    /// Replace one cursor frame without overwriting independent branches.
-    fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>;
-
     /// Publish a primitive's produced bindings and progress in one durable snapshot.
     async fn publish_stage_outputs(
         &self,
