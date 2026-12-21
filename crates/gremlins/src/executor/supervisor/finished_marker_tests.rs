@@ -13,8 +13,9 @@ use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
     executor::state::{
         contracts::{
-            CheckpointAppend, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
-            MissingArtifact, StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
+            CheckpointAppend, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
+            CheckpointWrite, MissingArtifact, StateError, StateStore, ACTIVE_INVOCATIONS,
+            FINISHED_MARKER,
         },
         StateData,
     },
@@ -206,15 +207,14 @@ impl StateStore for CountingStore {
     delegate!(inner, fn read_str(&self, field: &str) -> String);
     delegate!(inner, fn read_field(&self, field: &str) -> Option<Value>);
     delegate!(inner, fn get_field(&self, field: &str) -> Option<Value>);
-    async fn write_usage_projections(
+    async fn replace_checkpoint_with_replacements(
         &self,
-        checkpoint: Option<Vec<u8>>,
-        jsonl: Vec<u8>,
-        token_usage: Value,
-        revision: u64,
-    ) -> Result<crate::usage::RunUsage, StateError> {
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        replacements: Vec<CheckpointReplacement>,
+    ) -> Result<CheckpointWrite, StateError> {
         self.inner
-            .write_usage_projections(checkpoint, jsonl, token_usage, revision)
+            .replace_checkpoint_with_replacements(expected, replacement, replacements)
             .await
     }
     delegate!(inner, fn state_uri_display(&self) -> String);

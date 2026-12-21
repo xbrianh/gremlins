@@ -154,6 +154,61 @@ impl ReservedStream {
     pub const SLOT_0: Self = Self(0);
 }
 
+/// Opaque identity for an executor-reserved replacement blob, not a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservedBlob(u8);
+
+impl ReservedBlob {
+    pub const SLOT_0: Self = Self(0);
+    pub const SLOT_1: Self = Self(1);
+}
+
+/// Executor-prepared complete bytes for one reserved companion blob.
+#[derive(Debug, Clone)]
+pub struct CheckpointReplacement {
+    blob: ReservedBlob,
+    bytes: Arc<Vec<u8>>,
+}
+
+impl CheckpointReplacement {
+    pub(in crate::executor) fn new(blob: ReservedBlob, bytes: Vec<u8>) -> Self {
+        Self {
+            blob,
+            bytes: Arc::new(bytes),
+        }
+    }
+
+    pub fn blob(&self) -> ReservedBlob {
+        self.blob
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+pub(super) fn validate_replacements(
+    replacements: &[CheckpointReplacement],
+) -> Result<(), StateError> {
+    for (index, replacement) in replacements.iter().enumerate() {
+        if replacement.blob() != ReservedBlob::SLOT_0 && replacement.blob() != ReservedBlob::SLOT_1
+        {
+            return Err(StateError::Other(
+                "unknown reserved replacement blob".into(),
+            ));
+        }
+        if replacements[..index]
+            .iter()
+            .any(|prior| prior.blob() == replacement.blob())
+        {
+            return Err(StateError::Other(
+                "duplicate reserved replacement blob".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Prepared nonempty stream suffix published atomically with a checkpoint boundary.
 /// Construction is executor-owned; backends consume the accessors without decoding
 /// history entries or deriving storage paths from the opaque slot identity.
@@ -544,14 +599,30 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- writes ---
 
-    /// Serialize projection writes with state mutations, checkpoint first when supplied.
-    async fn write_usage_projections(
+    /// Conditionally publish complete companion blobs, then the complete checkpoint.
+    /// Under one state mutation lock, validate replacement/current object checkpoints
+    /// and reject duplicate or unknown blob identities before any cleanup or writes.
+    /// Compare the current exact bytes with the version from the caller's read;
+    /// never create a missing checkpoint, merge fields or interpret their meaning.
+    /// A stale version returns `Conflict` without cleanup or publication. Missing,
+    /// unreadable or malformed checkpoints and invalid requests are errors, not conflicts.
+    /// On a match, replace companions durably in vector order, then durably replace
+    /// the checkpoint. Omitted companions remain unchanged; empty vectors and empty
+    /// companion bytes are valid. Known slots are mapped by equality, not opaque values.
+    /// Persistent success includes file sync, atomic rename and directory sync for
+    /// each value. Memory stores provide visibility only for their own lifetime.
+    /// This is ordered publication, not a multi-file atomic transaction: readers can
+    /// observe intermediate values. Errors may leave any completed companions or a
+    /// complete new checkpoint visible with uncertain durability; no rollback is
+    /// promised, and errors must never be converted into conflicts or retried here.
+    /// Filesystem jobs are registered for drain, retain temporary backing ownership,
+    /// and check cancellation after acquiring the lock and before mutation.
+    async fn replace_checkpoint_with_replacements(
         &self,
-        checkpoint: Option<Vec<u8>>,
-        jsonl: Vec<u8>,
-        token_usage: Value,
-        revision: u64,
-    ) -> Result<crate::usage::RunUsage, StateError>;
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        replacements: Vec<CheckpointReplacement>,
+    ) -> Result<CheckpointWrite, StateError>;
 
     // --- artifact registry ---
 

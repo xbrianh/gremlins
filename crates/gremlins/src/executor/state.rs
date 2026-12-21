@@ -7,8 +7,10 @@
 //! owns definition/state recovery transactions. These transaction owners share
 //! the state lock rather than publishing separate artifacts and cursor snapshots.
 //! Reads are rename-atomic snapshots. Accounting owns usage journal reads and
-//! folding over generic blob and stream reads; storage retains the typed usage
-//! projection writer and its durability protocol.
+//! folding and publication planning over generic blob and stream reads. Storage
+//! conditionally publishes opaque reserved-blob replacements before a complete
+//! checkpoint under one writer lock, retaining cancellation leases and drain
+//! registration through every queued or running blocking write.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -2333,7 +2335,12 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "state/replacement_tests.rs"]
+mod replacement_tests;
+
+#[cfg(test)]
 mod native_storage_tests {
+    use super::contracts::{CheckpointReplacement, ReservedBlob};
     use super::*;
 
     #[test]
@@ -2345,9 +2352,14 @@ mod native_storage_tests {
             .unwrap();
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            let parent = FileSystemStateStore::from_path(dir.path().to_path_buf());
             let state_path = dir.path().join("state.json");
             std::fs::write(&state_path, b"{}").unwrap();
+            let checkout = parent.checkout_registry(&[]).await.unwrap();
+            checkout.store.write_state(&Map::new()).unwrap();
+            let checkout_path = checkout.artifact_dir.parent().unwrap().to_owned();
+            let parent_version = parent.read_checkpoint().unwrap().version().clone();
+            let checkout_version = checkout.store.read_checkpoint().unwrap().version().clone();
             let (entered, started) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
             let gate = tokio::task::spawn_blocking(move || {
@@ -2355,19 +2367,32 @@ mod native_storage_tests {
                 wait.recv().unwrap();
             });
             started.await.unwrap();
-            let mut write = Box::pin(store.write_usage_projections(
-                Some(b"checkpoint".to_vec()),
-                b"rows".to_vec(),
-                serde_json::json!({"input_tokens": 10}),
-                1,
+            let replacements = vec![
+                CheckpointReplacement::new(ReservedBlob::SLOT_0, b"checkpoint".to_vec()),
+                CheckpointReplacement::new(ReservedBlob::SLOT_1, b"rows".to_vec()),
+            ];
+            let mut parent_write = Box::pin(parent.replace_checkpoint_with_replacements(
+                parent_version,
+                br#"{"updated":true}"#.to_vec(),
+                replacements.clone(),
             ));
-            assert!(futures::poll!(write.as_mut()).is_pending());
-            drop(write);
-            let mut drain = Box::pin(store.drain_writers());
+            let mut checkout_write = Box::pin(checkout.store.replace_checkpoint_with_replacements(
+                checkout_version,
+                br#"{"updated":true}"#.to_vec(),
+                replacements,
+            ));
+            assert!(futures::poll!(parent_write.as_mut()).is_pending());
+            assert!(futures::poll!(checkout_write.as_mut()).is_pending());
+            drop(parent_write);
+            drop(checkout_write);
+            drop(checkout);
+            let mut drain = Box::pin(parent.drain_writers());
             assert!(futures::poll!(drain.as_mut()).is_pending());
+            assert!(checkout_path.join("state.json").is_file());
             release.send(()).unwrap();
             drain.await;
             gate.await.unwrap();
+            assert!(!checkout_path.exists());
             assert_eq!(std::fs::read(state_path).unwrap(), b"{}");
             assert!(!dir.path().join("usage_checkpoint.json").exists());
             assert!(!dir.path().join("token_usage.jsonl").exists());
@@ -2377,14 +2402,78 @@ mod native_storage_tests {
     #[tokio::test]
     async fn accounting_cleanup_only_removes_owned_random_temps() {
         let dir = tempfile::tempdir().unwrap();
-        let unrelated = dir.path().join("notes.0123456789abcdef01234567.tmp");
-        std::fs::write(&unrelated, "keep").unwrap();
-        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
-        FileSystemStateStore::from_path(dir.path().to_path_buf())
-            .write_usage_projections(None, Vec::new(), serde_json::json!({}), 0)
-            .await
-            .unwrap();
-        assert!(unrelated.exists());
+        let state = dir.path().join("state.json");
+        std::fs::write(&state, b"{}").unwrap();
+        std::fs::write(dir.path().join("usage_checkpoint.json"), b"checkpoint").unwrap();
+        std::fs::write(dir.path().join("token_usage.jsonl"), b"old rows").unwrap();
+        let orphans = ["state", "usage_checkpoint", "token_usage"].map(|stem| {
+            let path = dir
+                .path()
+                .join(format!("{stem}.0123456789abcdef01234567.tmp"));
+            std::fs::write(&path, b"orphan").unwrap();
+            path
+        });
+        let lookalikes = [
+            "state.manual.tmp",
+            "state.0123456789abcdef0123456g.tmp",
+            "state.extra.0123456789abcdef01234567.tmp",
+            "token_usage.0123456789abcdef0123456.tmp",
+            "notes.0123456789abcdef01234567.tmp",
+        ];
+        for name in lookalikes {
+            std::fs::write(dir.path().join(name), b"keep").unwrap();
+        }
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let stale = store.read_checkpoint().unwrap();
+        std::fs::write(&state, br#"{"new":true}"#).unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint_with_replacements(
+                    stale.version().clone(),
+                    b"{}".to_vec(),
+                    vec![CheckpointReplacement::new(
+                        ReservedBlob::SLOT_1,
+                        b"rows".to_vec()
+                    )],
+                )
+                .await
+                .unwrap(),
+            contracts::CheckpointWrite::Conflict
+        );
+        assert_eq!(std::fs::read(&state).unwrap(), br#"{"new":true}"#);
+        assert_eq!(
+            store.read_blob("usage_checkpoint.json").unwrap(),
+            b"checkpoint"
+        );
+        assert_eq!(store.read_blob("token_usage.jsonl").unwrap(), b"old rows");
+        for orphan in &orphans {
+            assert_eq!(std::fs::read(orphan).unwrap(), b"orphan");
+        }
+        let current = store.read_checkpoint().unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint_with_replacements(
+                    current.version().clone(),
+                    b"{}".to_vec(),
+                    vec![CheckpointReplacement::new(
+                        ReservedBlob::SLOT_1,
+                        b"rows".to_vec()
+                    )],
+                )
+                .await
+                .unwrap(),
+            contracts::CheckpointWrite::Applied
+        );
+        assert_eq!(std::fs::read(&state).unwrap(), b"{}");
+        assert_eq!(store.read_blob("token_usage.jsonl").unwrap(), b"rows");
+        assert_eq!(
+            store.read_blob("usage_checkpoint.json").unwrap(),
+            b"checkpoint"
+        );
+        assert!(orphans.iter().all(|path| !path.exists()));
+        for name in lookalikes {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
+        }
     }
 
     #[tokio::test]

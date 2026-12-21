@@ -5,7 +5,10 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::projection::{add, counters, projection_path};
-use crate::executor::state::contracts::{StateError, StateStore, RUN_LOG_BLOB};
+use crate::executor::state::contracts::{
+    CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, ReservedBlob, StateError,
+    StateStore, RUN_LOG_BLOB,
+};
 use crate::usage::RunUsage;
 use crate::usage_record::UsageRecord;
 
@@ -208,16 +211,60 @@ impl NativeJournal {
         .map_err(join_error)?;
         *self = journal;
         let prepared = result?;
-        let usage = store
-            .write_usage_projections(
-                prepared.checkpoint,
-                prepared.rows,
-                prepared.totals,
-                prepared.revision,
-            )
-            .await?;
+        let usage = Self::publish(&store, prepared).await?;
         self.checkpoint_exists = true;
         Ok(usage)
+    }
+
+    async fn publish(store: &Store, prepared: PreparedProjection) -> Result<RunUsage, StateError> {
+        let mut snapshot = Self::read_checkpoint(store).await?;
+        let mut candidate = snapshot.decode_object()?;
+        let fields = ["id", "attempt", "token_usage", "usage_revision"];
+        let guards = fields.map(|field| candidate.get(field).cloned());
+        let mut replacements = Vec::new();
+        if let Some(checkpoint) = prepared.checkpoint {
+            replacements.push(CheckpointReplacement::new(ReservedBlob::SLOT_0, checkpoint));
+        }
+        replacements.push(CheckpointReplacement::new(
+            ReservedBlob::SLOT_1,
+            prepared.rows,
+        ));
+        loop {
+            if fields
+                .iter()
+                .zip(&guards)
+                .any(|(field, original)| candidate.get(*field) != original.as_ref())
+            {
+                return Err(StateError::Other(
+                    "accounting publication guard changed".into(),
+                ));
+            }
+            candidate.insert("token_usage".into(), prepared.totals.clone());
+            candidate.insert("usage_revision".into(), Value::from(prepared.revision));
+            let bytes = serde_json::to_vec(&candidate)?;
+            let usage = RunUsage::from_tree(&candidate);
+            match store
+                .replace_checkpoint_with_replacements(
+                    snapshot.version().clone(),
+                    bytes,
+                    replacements.clone(),
+                )
+                .await?
+            {
+                CheckpointWrite::Applied => return Ok(usage),
+                CheckpointWrite::Conflict => {
+                    snapshot = Self::read_checkpoint(store).await?;
+                    candidate = snapshot.decode_object()?;
+                }
+            }
+        }
+    }
+
+    async fn read_checkpoint(store: &Store) -> Result<CheckpointSnapshot, StateError> {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || store.read_checkpoint())
+            .await
+            .map_err(join_error)?
     }
 
     fn project_sync(&self, checkpoint: bool) -> Result<PreparedProjection, StateError> {

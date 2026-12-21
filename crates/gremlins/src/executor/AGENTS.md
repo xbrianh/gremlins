@@ -25,10 +25,10 @@ semantics. Keep those seams intact.
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). Retains the typed usage projection writer and its lock, lease, drain and checkpoint-first durability obligations. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
-| `accounting/` | `journal` owns checkpoint format/name, validation, deduplication, replay and projection preparation over generic storage reads; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
+| `accounting/` | `journal` owns checkpoint format and inclusion, validation, deduplication, replay, complete state encoding, RunUsage and guarded conflict retries over generic storage; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns announcement, dispatch and `loop_iter` bookkeeping. Gremlin owns stage attempt setup and bail retirement. `run_stage` dispatches by `ExecutorStage` variant. |
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `LaunchResult::wait`, applies `ErrorPolicy`, publishes child outputs through the parent, and consumes terminal results for workspace cleanup. |
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
@@ -442,7 +442,7 @@ committed totals. Flush drains queued usage and checkpoints the journal. Only
 collector accounting failures are sticky at later barriers; a failure discards
 the cached journal so later work reloads persisted state. Accounting's journal and
 projection modules own validation, request deduplication, complete-line replay,
-revision and counter/path rules. Immutable ledger reads and writable startup
+revision and counter/path rules. Accounting reads a fresh checkpoint on the blocking pool, preserves unrelated fields, edits only token usage and revision, and submits opaque checkpoint/rows companions in that order before state. Only explicit version conflicts retry with original raw id, attempt, token usage and revision guards and the same prepared projection. Errors never retry. Storage compares under its writer lock before any cleanup, then durably replaces each companion and state last; errors may leave a completed prefix without rollback. Omitted journal checkpoint companions retain their bytes while owned orphan temps are still cleaned after version acceptance. Immutable ledger reads and writable startup
 recovery share that journal implementation; only startup recovery repairs
 projections, after stale invocation cleanup and before runtime initialization.
 

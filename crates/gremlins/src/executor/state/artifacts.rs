@@ -435,12 +435,12 @@ impl FileSystemStateStore {
         &self,
         keys: &[String],
     ) -> Result<Checkout, Box<dyn std::error::Error>> {
-        let temp_dir = tempfile::TempDir::new()?;
+        let temp_dir = std::sync::Arc::new(tempfile::TempDir::new()?);
         let artifact_dir = temp_dir.path().join("artifacts");
         tokio::fs::create_dir_all(&artifact_dir).await?;
         let new_store = FileSystemStateStore {
             writers: self.writers.clone(),
-            root: StateRoot::Path(temp_dir.path().to_path_buf()),
+            root: StateRoot::Checkout(temp_dir),
         };
         let mut allowed = HashSet::new();
 
@@ -486,7 +486,6 @@ impl FileSystemStateStore {
         Ok(Checkout {
             store: Box::new(ScopedFileSystemStateStore {
                 inner: new_store,
-                _temp: temp_dir,
                 allowed_keys: allowed,
             }),
             artifact_dir,

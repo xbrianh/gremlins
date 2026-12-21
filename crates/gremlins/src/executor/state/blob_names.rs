@@ -1,5 +1,17 @@
-use super::contracts::StateError;
+use super::contracts::{ReservedBlob, StateError, TOKEN_USAGE_JSONL};
 use std::path::Path;
+
+pub(super) fn replacement_blob_name(blob: ReservedBlob) -> Result<&'static str, StateError> {
+    if blob == ReservedBlob::SLOT_0 {
+        Ok("usage_checkpoint.json")
+    } else if blob == ReservedBlob::SLOT_1 {
+        Ok(TOKEN_USAGE_JSONL)
+    } else {
+        Err(StateError::Other(
+            "unknown reserved replacement blob".into(),
+        ))
+    }
+}
 
 /// Reserved streams remain readable, but generic mutation must not bypass CAS.
 pub(super) fn validate_blob_write_name(name: &str) -> Result<(), StateError> {

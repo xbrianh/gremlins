@@ -1,8 +1,10 @@
 //! Directoryless state store shared by tests.
 
+use super::blob_names::replacement_blob_name;
 use super::contracts::{
-    CheckpointAppend, CheckpointSnapshot, CheckpointVersion, CheckpointWrite, MissingArtifact,
-    StateError, StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
+    validate_replacements, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
+    CheckpointVersion, CheckpointWrite, MissingArtifact, StateError, StateStore, StreamChunk,
+    StreamWriter, STREAM_PART_SIZE,
 };
 use super::*;
 use std::sync::Mutex;
@@ -359,23 +361,24 @@ impl StateStore for MemoryStore {
         self.0.lock().unwrap().blobs.remove(name);
         Ok(())
     }
-    async fn write_usage_projections(
+    async fn replace_checkpoint_with_replacements(
         &self,
-        checkpoint: Option<Vec<u8>>,
-        jsonl: Vec<u8>,
-        token_usage: Value,
-        revision: u64,
-    ) -> Result<crate::usage::RunUsage, StateError> {
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        replacements: Vec<CheckpointReplacement>,
+    ) -> Result<CheckpointWrite, StateError> {
         let mut data = self.0.lock().unwrap();
-        if let Some(bytes) = checkpoint {
-            data.blobs.insert("usage_checkpoint.json".into(), bytes);
+        validate_replacements(&replacements)?;
+        let next: Map<String, Value> = serde_json::from_slice(&replacement)?;
+        if !expected.matches(read_map_checkpoint(&data.state)?.bytes()) {
+            return Ok(CheckpointWrite::Conflict);
         }
-        data.blobs
-            .insert(super::contracts::TOKEN_USAGE_JSONL.into(), jsonl);
-        data.state.insert("token_usage".into(), token_usage);
-        data.state
-            .insert("usage_revision".into(), Value::from(revision));
-        Ok(crate::usage::RunUsage::from_tree(&data.state))
+        for companion in replacements {
+            let name = replacement_blob_name(companion.blob())?;
+            data.blobs.insert(name.into(), companion.bytes().to_vec());
+        }
+        data.state = next;
+        Ok(CheckpointWrite::Applied)
     }
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         Err(MissingArtifact { key: key.into() })

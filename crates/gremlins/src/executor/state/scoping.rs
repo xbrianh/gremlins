@@ -1,7 +1,8 @@
 //! Key-restricted filesystem checkout wrapper.
 use super::contracts::{
-    CancellationToken, Checkout, CheckpointAppend, CheckpointSnapshot, CheckpointVersion,
-    CheckpointWrite, MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
+    CancellationToken, Checkout, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
+    CheckpointVersion, CheckpointWrite, MissingArtifact, StateError, StateStore, StreamChunk,
+    StreamWriter,
 };
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
@@ -79,11 +80,9 @@ pub(super) use delegate;
 // ---------------------------------------------------------------------------
 
 /// A [`FileSystemStateStore`] that only allows access to a
-/// pre-approved set of keys. Owns a [`tempfile::TempDir`] so the checkout directory
-/// is cleaned up when the store is dropped.
+/// pre-approved set of keys. The inner store owns the checkout's temporary backing.
 pub(super) struct ScopedFileSystemStateStore {
     pub(super) inner: FileSystemStateStore,
-    pub(super) _temp: tempfile::TempDir,
     pub(super) allowed_keys: HashSet<String>,
 }
 
@@ -177,15 +176,14 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn read_str(&self, field: &str) -> String);
     delegate!(inner, fn read_field(&self, field: &str) -> Option<Value>);
     delegate!(inner, fn get_field(&self, field: &str) -> Option<Value>);
-    async fn write_usage_projections(
+    async fn replace_checkpoint_with_replacements(
         &self,
-        checkpoint: Option<Vec<u8>>,
-        jsonl: Vec<u8>,
-        token_usage: Value,
-        revision: u64,
-    ) -> Result<crate::usage::RunUsage, StateError> {
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        replacements: Vec<CheckpointReplacement>,
+    ) -> Result<CheckpointWrite, StateError> {
         self.inner
-            .write_usage_projections(checkpoint, jsonl, token_usage, revision)
+            .replace_checkpoint_with_replacements(expected, replacement, replacements)
             .await
     }
 

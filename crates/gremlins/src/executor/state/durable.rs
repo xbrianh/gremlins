@@ -18,6 +18,8 @@ impl Drop for RemoveOnDrop {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReplaceFault {
+    Start,
+    AfterDirectorySync,
     DuringAppend,
     AfterAppendDirectorySync,
     BeforeRename,
@@ -27,6 +29,30 @@ pub(super) enum ReplaceFault {
 #[cfg(test)]
 thread_local! {
     static REPLACE_FAULT: std::cell::Cell<Option<ReplaceFault>> = const { std::cell::Cell::new(None) };
+    static REPLACE_PROBE: std::cell::RefCell<Option<ReplaceProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type ReplaceProbe = Box<dyn FnMut(&Path, ReplaceFault) -> Result<(), StateError>>;
+
+#[cfg(test)]
+pub(super) fn with_replace_probe<T>(probe: ReplaceProbe, operation: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ReplaceProbe>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPLACE_PROBE.with(|probe| *probe.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(REPLACE_PROBE.with(|slot| slot.replace(Some(probe))));
+    operation()
+}
+
+#[cfg(test)]
+fn replacement_probe(path: &Path, point: ReplaceFault) -> Result<(), StateError> {
+    REPLACE_PROBE.with(|probe| match probe.borrow_mut().as_mut() {
+        Some(probe) => probe(path, point),
+        None => Ok(()),
+    })
 }
 
 /// Scope injection to this thread and restore even when the operation unwinds.
@@ -178,6 +204,8 @@ pub(super) fn durable_append(
 
 pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
     use std::io::Write;
+    #[cfg(test)]
+    replacement_probe(path, ReplaceFault::Start)?;
     let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));
     let _cleanup = RemoveOnDrop(tmp.clone());
     let mut file = std::fs::OpenOptions::new()
@@ -187,11 +215,19 @@ pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateErro
     file.write_all(bytes)?;
     crate::core::durable::sync(&file)?;
     #[cfg(test)]
-    replace_fault(ReplaceFault::BeforeRename)?;
+    {
+        replacement_probe(path, ReplaceFault::BeforeRename)?;
+        replace_fault(ReplaceFault::BeforeRename)?;
+    }
     std::fs::rename(&tmp, path)?;
     #[cfg(test)]
-    replace_fault(ReplaceFault::BeforeDirectorySync)?;
+    {
+        replacement_probe(path, ReplaceFault::BeforeDirectorySync)?;
+        replace_fault(ReplaceFault::BeforeDirectorySync)?;
+    }
     crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
+    #[cfg(test)]
+    replacement_probe(path, ReplaceFault::AfterDirectorySync)?;
     Ok(())
 }
 
@@ -398,11 +434,41 @@ fn lock_path(sf: &Path) -> PathBuf {
     sf.with_file_name(format!("{name}.lock"))
 }
 
+#[cfg(test)]
+static LOCK_ATTEMPTS: std::sync::Mutex<Vec<(PathBuf, tokio::sync::oneshot::Sender<()>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn signal_lock_attempt(path: &Path) -> tokio::sync::oneshot::Receiver<()> {
+    let (signal, observed) = tokio::sync::oneshot::channel();
+    LOCK_ATTEMPTS
+        .lock()
+        .unwrap()
+        .push((path.to_owned(), signal));
+    observed
+}
+
+#[cfg(test)]
+fn notify_lock_attempt(path: &Path) {
+    let signal = {
+        let mut attempts = LOCK_ATTEMPTS.lock().unwrap();
+        attempts
+            .iter()
+            .position(|(expected, _)| expected == path)
+            .map(|index| attempts.swap_remove(index).1)
+    };
+    if let Some(signal) = signal {
+        let _ = signal.send(());
+    }
+}
+
 pub fn acquire_lock(sf: &Path) -> Result<File, StateError> {
     let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(lock_path(sf))?;
+    #[cfg(test)]
+    notify_lock_attempt(sf);
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {
         return Err(StateError::Io(std::io::Error::last_os_error()));

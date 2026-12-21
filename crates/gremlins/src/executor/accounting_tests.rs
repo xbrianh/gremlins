@@ -9,6 +9,9 @@ use crate::executor::test_harness::GremlinBuilder;
 use serde_json::{json, Value};
 use std::path::Path;
 
+#[path = "accounting_publication_tests.rs"]
+mod publication;
+
 fn seed(initial: Value) -> (tempfile::TempDir, Arc<FileSystemStateStore>) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("state.json"), initial.to_string()).unwrap();
@@ -1462,7 +1465,9 @@ async fn corrupt_journal_failure_is_visible_at_barrier() {
 #[tokio::test]
 async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     let initial = json!({"cmd": ["sh", "-c", "echo hello"], "stage": "cmd", "attempt": 3});
-    let (dir, store) = seed(initial.clone());
+    let (dir, inner) = seed(initial.clone());
+    let store = publication::PublicationStore::new(inner, publication::Fault::Sibling);
+    let (_subscriber, mut commits) = crate::events::subscribe_run("accounting-interleaving");
     let collector = AccountingCollector::start(
         "accounting-interleaving",
         store.clone(),
@@ -1507,8 +1512,23 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         json!({"prompt_tokens": 21, "turns": 4})
     );
     for key in ["cmd", "stage", "attempt"] {
-        assert_eq!(summary[key], initial[key]);
+        let expected = if key == "cmd" {
+            json!(["sh", "-c", "echo concurrent"])
+        } else {
+            initial[key].clone()
+        };
+        assert_eq!(summary[key], expected);
     }
+    assert_eq!(summary["usage_revision"], 4);
+    // The stale sibling snapshot retries publication, not the durable append or
+    // request acceptance. Exactly four requests produce four notifications.
+    let notifications = std::iter::from_fn(|| commits.try_recv().ok())
+        .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
+        .count();
+    assert_eq!(notifications, 4);
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert_eq!(log.lines().count(), 4);
+    assert!(store.calls.load(std::sync::atomic::Ordering::SeqCst) >= 5);
     let journal = read_json(dir.path(), "usage_checkpoint.json");
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 4);
@@ -1644,36 +1664,91 @@ fn store_snapshot(dir: &Path) -> super::super::gremlin::RunUsage {
 
 #[test]
 fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twice() {
-    let (dir, store) = seed(json!({}));
-    let first = record("revision-recovery", "execution", "first", 9);
-    store.account_event(&first).unwrap();
-    store.recover_usage().unwrap();
-    let second = record("revision-recovery", "execution", "second", 3);
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(dir.path().join("log"))
-        .unwrap()
-        .write_all(&log_line(&second))
-        .unwrap();
-    drop(store);
+    for checkpoint in [false, true] {
+        let (dir, store) = seed(json!({}));
+        let first = record("revision-recovery", "execution", "first", 9);
+        store.account_event(&first).unwrap();
+        store.recover_usage().unwrap();
+        let second = record("revision-recovery", "execution", "second", 3);
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("log"))
+            .unwrap()
+            .write_all(&log_line(&second))
+            .unwrap();
+        drop(store);
 
-    // Neither summary nor stage projection survived, but the checkpoint and log did.
-    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
-    std::fs::remove_file(dir.path().join("token_usage.jsonl")).unwrap();
-    let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
-    reopened.recover_usage().unwrap();
-    let recovered = store_snapshot(dir.path());
-    assert_eq!(recovered.revision, 2);
-    assert_eq!(recovered.prompt_tokens, Some(12));
-    assert_eq!(recovered.turns, Some(2));
-    assert_eq!(rows(dir.path())[0]["prompt_tokens"], 12);
+        // Neither summary nor stage projection survived, but the checkpoint and log did.
+        std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+        std::fs::remove_file(dir.path().join("token_usage.jsonl")).unwrap();
+        // Interrupt publication after its optional checkpoint, before rows and state.
+        std::fs::create_dir(dir.path().join("token_usage.jsonl")).unwrap();
+        let orphans = ["state", "usage_checkpoint", "token_usage"].map(|stem| {
+            let path = dir
+                .path()
+                .join(format!("{stem}.0123456789abcdef01234567.tmp"));
+            std::fs::write(&path, b"orphan").unwrap();
+            path
+        });
+        let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let log_before = std::fs::read(dir.path().join("log")).unwrap();
+        let checkpoint_before = std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap();
+        fixture_block_on(async {
+            assert!(NativeJournal::load(reopened.clone())
+                .await
+                .unwrap()
+                .project(reopened.clone(), checkpoint, None)
+                .await
+                .is_err());
+        });
+        assert_eq!(read_json(dir.path(), "state.json"), json!({}));
+        assert!(dir.path().join("token_usage.jsonl").is_dir());
+        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log_before);
+        if checkpoint {
+            let published = read_json(dir.path(), "usage_checkpoint.json");
+            assert_eq!(published["records"], json!([first.clone(), second.clone()]));
+            assert_ne!(
+                std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
+                checkpoint_before
+            );
+        } else {
+            // Omitted replacement must not reformat or advance the checkpoint blob.
+            assert_eq!(
+                std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
+                checkpoint_before
+            );
+        }
+        for orphan in &orphans {
+            assert!(!orphan.exists(), "orphan not cleaned: {orphan:?}");
+        }
 
-    reopened.recover_usage().unwrap();
-    assert_eq!(reopened.account_event(&first).unwrap(), recovered);
-    assert_eq!(reopened.account_event(&second).unwrap(), recovered);
-    let third = record("revision-recovery", "execution", "third", 1);
-    assert_eq!(reopened.account_event(&third).unwrap().revision, 3);
+        std::fs::remove_dir(dir.path().join("token_usage.jsonl")).unwrap();
+        reopened.recover_usage().unwrap();
+        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log_before);
+        for name in ledger_files(dir.path()).keys() {
+            assert!(
+                !name.contains(".tmp"),
+                "temporary publication file leaked: {name}"
+            );
+        }
+        let recovered = store_snapshot(dir.path());
+        assert_eq!(recovered.revision, 2);
+        assert_eq!(recovered.prompt_tokens, Some(12));
+        assert_eq!(recovered.turns, Some(2));
+        let projected = rows(dir.path());
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["prompt_tokens"], 12);
+        assert_eq!(projected[0]["turns"], 2);
+
+        let recovered_files = ledger_files(dir.path());
+        reopened.recover_usage().unwrap();
+        assert_eq!(reopened.account_event(&first).unwrap(), recovered);
+        assert_eq!(reopened.account_event(&second).unwrap(), recovered);
+        assert_eq!(ledger_files(dir.path()), recovered_files);
+        let third = record("revision-recovery", "execution", "third", 1);
+        assert_eq!(reopened.account_event(&third).unwrap().revision, 3);
+    }
 }
 
 fn assert_committed_snapshot(event: &EventKind, dir: &Path) {

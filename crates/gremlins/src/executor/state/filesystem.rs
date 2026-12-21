@@ -1,15 +1,15 @@
 //! Filesystem-backed state storage and attempt lifecycle.
-use super::blob_names::{validate_blob_name, validate_blob_write_name};
+use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{
-    CancellationToken, Checkout, CheckpointAppend, CheckpointSnapshot, CheckpointVersion,
-    CheckpointWrite, Collision, MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
+    validate_replacements, CancellationToken, Checkout, CheckpointAppend, CheckpointReplacement,
+    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision, MissingArtifact, StateError,
+    StateStore, StreamChunk, StreamWriter,
 };
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, existing_attempt_dir,
-    latest_attempt_dir, read_json_map, read_state_json, strip_attempt_suffix, write_state,
-    RemoveOnDrop,
+    latest_attempt_dir, read_state_json, strip_attempt_suffix, write_state, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -23,24 +23,63 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-fn cleanup_accounting_temps(root: &Path) -> Result<(), StateError> {
+fn cleanup_replacement_temps(root: &Path) -> Result<(), StateError> {
+    let destinations = [
+        "state.json",
+        replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)?,
+        replacement_blob_name(super::contracts::ReservedBlob::SLOT_1)?,
+    ];
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let owned = ["state.", "usage_checkpoint.", "token_usage."]
-            .iter()
-            .any(|prefix| name.starts_with(prefix));
-        let random = name.rsplit('.').nth(1).unwrap_or_default();
-        if owned
-            && name.ends_with(".tmp")
-            && random.len() == 24
-            && random.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        let Some(name) = name.to_str() else { continue };
+        let random = destinations.iter().find_map(|destination| {
+            let stem = Path::new(destination).file_stem()?.to_str()?;
+            name.strip_prefix(stem)?
+                .strip_prefix('.')?
+                .strip_suffix(".tmp")
+        });
+        if random.is_some_and(|random| {
+            random.len() == 24 && random.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
             std::fs::remove_file(entry.path())?;
         }
     }
     Ok(())
+}
+
+fn checkpoint_matches(
+    path: &Path,
+    expected: &CheckpointVersion,
+    replacement: &[u8],
+) -> Result<bool, StateError> {
+    let _: Map<String, Value> = serde_json::from_slice(replacement)?;
+    let current = std::fs::read(path)?;
+    let _: Map<String, Value> = serde_json::from_slice(&current)?;
+    Ok(expected.matches(&current))
+}
+
+fn replace_checkpoint_locked(
+    root: &StateRoot,
+    lease: &WriterLease,
+    expected: &CheckpointVersion,
+    replacement: &[u8],
+    replacements: &[CheckpointReplacement],
+) -> Result<CheckpointWrite, StateError> {
+    let sf = root.path().join("state.json");
+    let _lock = acquire_lock(&sf)?;
+    check_writer(lease)?;
+    validate_replacements(replacements)?;
+    if !checkpoint_matches(&sf, expected, replacement)? {
+        return Ok(CheckpointWrite::Conflict);
+    }
+    cleanup_replacement_temps(root.path())?;
+    for companion in replacements {
+        let name = replacement_blob_name(companion.blob())?;
+        durable_replace(&root.path().join(name), companion.bytes())?;
+    }
+    durable_replace(&sf, replacement)?;
+    Ok(CheckpointWrite::Applied)
 }
 
 pub fn resolve_state_file(gremlin_id: Option<&str>) -> Option<PathBuf> {
@@ -82,19 +121,22 @@ pub(crate) fn validate_gremlin_id_format(id: &str) -> Result<(), StateError> {
 }
 
 // ---------------------------------------------------------------------------
-// StateRoot — private enum for persistent vs temp-backed storage
+// StateRoot — backing ownership and lifecycle
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub(super) enum StateRoot {
     Path(PathBuf),
-    Temp(tempfile::TempDir),
+    Temp(Arc<tempfile::TempDir>),
+    // Checkout backing is temporary, but fork, rewind and clean retain path semantics.
+    Checkout(Arc<tempfile::TempDir>),
 }
 
 impl StateRoot {
     pub(super) fn path(&self) -> &Path {
         match self {
             StateRoot::Path(p) => p.as_path(),
-            StateRoot::Temp(t) => t.path(),
+            StateRoot::Temp(t) | StateRoot::Checkout(t) => t.path(),
         }
     }
 
@@ -108,6 +150,7 @@ impl std::fmt::Debug for StateRoot {
         match self {
             StateRoot::Path(p) => f.debug_tuple("Path").field(p).finish(),
             StateRoot::Temp(t) => f.debug_tuple("Temp").field(&t.path()).finish(),
+            StateRoot::Checkout(t) => f.debug_tuple("Checkout").field(&t.path()).finish(),
         }
     }
 }
@@ -117,7 +160,9 @@ impl std::fmt::Debug for StateRoot {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct BlockingWriters(Arc<tokio::sync::RwLock<()>>);
+pub(super) struct BlockingWriters {
+    registrations: Arc<tokio::sync::RwLock<()>>,
+}
 
 pub(super) type WriterLease = tokio::sync::oneshot::Sender<()>;
 
@@ -134,7 +179,7 @@ impl BlockingWriters {
         write: impl FnOnce(&WriterLease) -> Result<R, StateError> + Send + 'static,
     ) -> Result<R, StateError> {
         // Register before spawning, including jobs still queued on the blocking pool.
-        let permit = self.0.clone().read_owned().await;
+        let permit = self.registrations.clone().read_owned().await;
         let (lease, owner) = tokio::sync::oneshot::channel();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -157,18 +202,6 @@ pub struct FileSystemStateStore {
 impl FileSystemStateStore {
     pub(super) fn state_file(&self) -> PathBuf {
         self.root.path().join("state.json")
-    }
-
-    // Caller holds the checkpoint lock through comparison and publication.
-    fn checkpoint_matches(
-        &self,
-        expected: &CheckpointVersion,
-        replacement: &[u8],
-    ) -> Result<bool, StateError> {
-        let _: Map<String, Value> = serde_json::from_slice(replacement)?;
-        let current = self.read_checkpoint()?;
-        current.decode_object()?;
-        Ok(expected.matches(current.bytes()))
     }
 
     pub(super) fn registry_path(&self) -> PathBuf {
@@ -196,7 +229,7 @@ impl FileSystemStateStore {
             write_state(&state_dir, &initial)?;
             Ok(FileSystemStateStore {
                 writers: Default::default(),
-                root: StateRoot::Temp(temp),
+                root: StateRoot::Temp(Arc::new(temp)),
             })
         } else {
             let state_dir = attempt_dir_path(gremlin_id, 1);
@@ -303,7 +336,7 @@ impl StateStore for FileSystemStateStore {
     }
 
     async fn drain_writers(&self) {
-        drop(self.writers.0.write().await);
+        drop(self.writers.registrations.write().await);
     }
 
     async fn publish_branch_outputs(
@@ -348,7 +381,7 @@ impl StateStore for FileSystemStateStore {
     ) -> Result<CheckpointWrite, StateError> {
         let path = self.state_file();
         let _lock = acquire_lock(&path)?;
-        if !self.checkpoint_matches(expected, replacement)? {
+        if !checkpoint_matches(&path, expected, replacement)? {
             return Ok(CheckpointWrite::Conflict);
         }
         durable_replace(&path, replacement)?;
@@ -365,7 +398,7 @@ impl StateStore for FileSystemStateStore {
         let name = history::journal_name(append.stream())?;
         let path = self.state_file();
         let _lock = acquire_lock(&path)?;
-        if !self.checkpoint_matches(expected, replacement)? {
+        if !checkpoint_matches(&path, expected, replacement)? {
             return Ok(CheckpointWrite::Conflict);
         }
         super::durable::durable_append(&path.with_file_name(name), append)?;
@@ -571,29 +604,16 @@ impl StateStore for FileSystemStateStore {
         }
     }
 
-    async fn write_usage_projections(
+    async fn replace_checkpoint_with_replacements(
         &self,
-        checkpoint: Option<Vec<u8>>,
-        jsonl: Vec<u8>,
-        token_usage: Value,
-        revision: u64,
-    ) -> Result<crate::usage::RunUsage, StateError> {
-        let sf = self.state_file();
-        let root = self.root.path().to_path_buf();
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        replacements: Vec<CheckpointReplacement>,
+    ) -> Result<CheckpointWrite, StateError> {
+        let root = self.root.clone();
         self.writers
             .run(move |lease| {
-                let _lock = acquire_lock(&sf)?;
-                check_writer(lease)?;
-                let mut state = read_json_map(&sf)?;
-                cleanup_accounting_temps(&root)?;
-                if let Some(bytes) = checkpoint {
-                    durable_replace(&root.join("usage_checkpoint.json"), &bytes)?;
-                }
-                durable_replace(&root.join(TOKEN_USAGE_JSONL), &jsonl)?;
-                state.insert("token_usage".into(), token_usage);
-                state.insert("usage_revision".into(), Value::from(revision));
-                durable_replace(&sf, &serde_json::to_vec(&state)?)?;
-                Ok(crate::usage::RunUsage::from_tree(&state))
+                replace_checkpoint_locked(&root, lease, &expected, &replacement, &replacements)
             })
             .await
     }
@@ -677,7 +697,7 @@ impl StateStore for FileSystemStateStore {
             }
             let mut child_store = FileSystemStateStore {
                 writers: self.writers.clone(),
-                root: StateRoot::Temp(child_temp),
+                root: StateRoot::Temp(Arc::new(child_temp)),
             };
             self.seed_fork_registry(&child_store, &child_ad, &parent_ad, false)
                 .await?;
@@ -1083,4 +1103,221 @@ fn collect_blob_names(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod replacement_durability_tests {
+    use super::super::contracts::ReservedBlob;
+    use super::super::durable::{with_replace_probe, ReplaceFault};
+    use super::*;
+    use std::sync::Mutex;
+
+    const OLD: &[u8] = br#"{"generation":0}"#;
+    const NEW: &[u8] = br#"{"generation":1}"#;
+    fn companions(reverse: bool) -> Vec<CheckpointReplacement> {
+        let mut items = vec![
+            CheckpointReplacement::new(ReservedBlob::SLOT_0, b"checkpoint-new".to_vec()),
+            CheckpointReplacement::new(ReservedBlob::SLOT_1, b"rows-new".to_vec()),
+        ];
+        if reverse {
+            items.reverse();
+        }
+        items
+    }
+
+    fn names(reverse: bool) -> [&'static str; 3] {
+        if reverse {
+            ["token_usage.jsonl", "usage_checkpoint.json", "state.json"]
+        } else {
+            ["usage_checkpoint.json", "token_usage.jsonl", "state.json"]
+        }
+    }
+
+    struct ProbeCase {
+        store: FileSystemStateStore,
+        expected: CheckpointVersion,
+        events: Vec<(&'static str, ReplaceFault)>,
+        result: Result<CheckpointWrite, StateError>,
+    }
+
+    impl ProbeCase {
+        fn assert_contents(&self, checkpoint: &[u8], rows: &[u8], state: &[u8]) {
+            for (name, bytes) in [
+                ("usage_checkpoint.json", checkpoint),
+                ("token_usage.jsonl", rows),
+                ("state.json", state),
+            ] {
+                assert_eq!(
+                    std::fs::read(self.store.root.path().join(name)).unwrap(),
+                    bytes
+                );
+            }
+        }
+    }
+
+    async fn probe_case(reverse: bool, failure: Option<(&'static str, ReplaceFault)>) -> ProbeCase {
+        tokio::task::spawn_blocking(move || {
+            let store =
+                FileSystemStateStore::create("durability-probe", &Map::new(), true).unwrap();
+            std::fs::write(store.state_file(), OLD).unwrap();
+            let ordered = names(reverse);
+            for name in &ordered[..2] {
+                std::fs::write(store.root.path().join(name), b"old-companion").unwrap();
+            }
+            let expected = store.read_checkpoint().unwrap().version().clone();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let observed = events.clone();
+            let root = store.root.path().to_owned();
+            let (lease, _owner) = tokio::sync::oneshot::channel();
+            let result = with_replace_probe(
+                Box::new(move |path, point| {
+                    assert_eq!(path.parent().unwrap(), root);
+                    let name = ordered
+                        .iter()
+                        .copied()
+                        .find(|name| path.file_name().unwrap() == *name)
+                        .unwrap();
+                    if matches!(
+                        point,
+                        ReplaceFault::Start | ReplaceFault::AfterDirectorySync
+                    ) {
+                        observed.lock().unwrap().push((name, point));
+                    }
+                    if failure == Some((name, point)) {
+                        return Err(StateError::Io(std::io::Error::other(
+                            "injected ordered barrier failure",
+                        )));
+                    }
+                    Ok(())
+                }),
+                || {
+                    replace_checkpoint_locked(
+                        &store.root,
+                        &lease,
+                        &expected,
+                        NEW,
+                        &companions(reverse),
+                    )
+                },
+            );
+            let events = events.lock().unwrap().clone();
+            ProbeCase {
+                store,
+                expected,
+                events,
+                result,
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_lock_wait_is_drained_without_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        std::fs::write(&state, OLD).unwrap();
+        let orphan = dir.path().join("state.0123456789abcdef01234567.tmp");
+        std::fs::write(&orphan, b"retain").unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_owned());
+        let lock = acquire_lock(&state).unwrap();
+        let expected = store.read_checkpoint().unwrap().version().clone();
+        let started = super::super::durable::signal_lock_attempt(&state);
+        let mut write = Box::pin(store.replace_checkpoint_with_replacements(
+            expected,
+            NEW.to_vec(),
+            companions(false),
+        ));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        started.await.unwrap();
+        drop(write);
+        let mut drain = Box::pin(store.drain_writers());
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        drop(lock);
+        drain.await;
+        assert_eq!(std::fs::read(state).unwrap(), OLD);
+        for name in &names(false)[..2] {
+            assert!(!dir.path().join(name).exists());
+        }
+        assert_eq!(std::fs::read(orphan).unwrap(), b"retain");
+    }
+
+    #[tokio::test]
+    async fn ordered_file_and_directory_barriers_in_both_orders() {
+        for reverse in [false, true] {
+            let case = probe_case(reverse, None).await;
+            assert!(matches!(case.result, Ok(CheckpointWrite::Applied)));
+            let expected: Vec<_> = names(reverse)
+                .into_iter()
+                .flat_map(|name| {
+                    [
+                        (name, ReplaceFault::Start),
+                        (name, ReplaceFault::AfterDirectorySync),
+                    ]
+                })
+                .collect();
+            assert_eq!(case.events, expected);
+            case.assert_contents(b"checkpoint-new", b"rows-new", NEW);
+        }
+    }
+
+    #[tokio::test]
+    async fn either_companion_barrier_failure_stops_the_suffix() {
+        let first = probe_case(
+            false,
+            Some(("usage_checkpoint.json", ReplaceFault::BeforeDirectorySync)),
+        )
+        .await;
+        assert!(first.result.is_err());
+        assert_eq!(
+            first.events,
+            [("usage_checkpoint.json", ReplaceFault::Start)]
+        );
+        first.assert_contents(b"checkpoint-new", b"old-companion", OLD);
+
+        let second = probe_case(
+            false,
+            Some(("token_usage.jsonl", ReplaceFault::BeforeDirectorySync)),
+        )
+        .await;
+        assert!(second.result.is_err());
+        assert_eq!(
+            second.events,
+            [
+                ("usage_checkpoint.json", ReplaceFault::Start),
+                ("usage_checkpoint.json", ReplaceFault::AfterDirectorySync),
+                ("token_usage.jsonl", ReplaceFault::Start),
+            ]
+        );
+        second.assert_contents(b"checkpoint-new", b"rows-new", OLD);
+    }
+
+    #[tokio::test]
+    async fn failure_before_state_rename_leaves_recoverable_companion_prefix() {
+        let case = probe_case(false, Some(("state.json", ReplaceFault::BeforeRename))).await;
+        assert!(case.result.is_err());
+        assert_eq!(
+            case.events,
+            [
+                ("usage_checkpoint.json", ReplaceFault::Start),
+                ("usage_checkpoint.json", ReplaceFault::AfterDirectorySync),
+                ("token_usage.jsonl", ReplaceFault::Start),
+                ("token_usage.jsonl", ReplaceFault::AfterDirectorySync),
+                ("state.json", ReplaceFault::Start),
+            ]
+        );
+        case.assert_contents(b"checkpoint-new", b"rows-new", OLD);
+        assert_eq!(
+            case.store
+                .replace_checkpoint_with_replacements(
+                    case.expected.clone(),
+                    NEW.to_vec(),
+                    companions(false),
+                )
+                .await
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+        case.assert_contents(b"checkpoint-new", b"rows-new", NEW);
+    }
 }
