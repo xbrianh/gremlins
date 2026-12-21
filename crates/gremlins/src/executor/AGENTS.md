@@ -26,7 +26,7 @@ semantics. Keep those seams intact.
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/progress.rs` | Worker-owned cursor transitions and primitive output publication. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (target association and cursor/output transactions), private `staging` (payload preparation, cleanup and retention through checkpoint installation), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (target association, branch completion decisions and cursor/output planning), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
 | `accounting/` | `journal` owns checkpoint format and inclusion, validation, deduplication, replay, complete state encoding, RunUsage and guarded conflict retries over generic storage; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
@@ -375,10 +375,11 @@ for every key. After resolution, Gremlin assigns each primary as
 and preserves the original key as its alias, submitting ordered triples even for
 empty batches. The destination receives exact targets, not naming policy or source
 store authority: its registered writer owns staging, locks, lease checks and commit.
-Under registry then checkpoint locks, `state/progress.rs` reads the checked base
-registry and calls the pure `state/bindings.rs` publication planner before history
-append. The planner owns checkpoint override merging and collision policy: alias-bearing
-items skip occupied primaries and bind each accepted primary and distinct free alias
+Through `state/staging.rs`'s locked installation owner, `state/progress.rs` reads
+the raw checkpoint, decides whether the branch is already done, then requests the
+lease/token-checked base registry and calls the pure `state/bindings.rs` publication
+planner before history append. The planner owns checkpoint override merging and
+collision policy: alias-bearing items skip occupied primaries and bind each accepted primary and distinct free alias
 to one staged destination, considering earlier accepted keys. Primitive items reject
 primaries in the pre-batch effective map; repeated fresh keys keep the last destination.
 Only accepted bindings reach completion history. The batch distinction remains with
@@ -406,20 +407,23 @@ executor-owned; generic blob and stream writers must not bypass them.
 
 For conditional entry and completion publication, the backend validates the append
 before locking and checks the exact checkpoint version under the writer lock before
-any mutation. A conflict writes nothing. Output publication instead already holds
-registry then checkpoint locks through append and replacement; it serializes the
-planned candidate before append I/O and uses the state-private locked append
+any mutation. A conflict writes nothing. Output publication instead uses staging's
+installation owner, which holds registry then checkpoint locks through append,
+replacement and payload retention.
+Progress serializes the planned candidate before passing the prepared append and
+bytes to the owner's consuming install; staging uses the state-private locked append
 operation without acquiring another lock. Both paths use that same filesystem
 operation to select the reserved sibling file, preserve the committed history prefix,
 remove only an uncommitted suffix and sync the new suffix before checkpoint
-replacement. Output publication rechecks its writer lease and cancellation immediately
+replacement. Staging rechecks its original writer lease and cancellation immediately
 before replacement, after append success. Private `state/staging.rs` prepares ordered
-payload destinations before either lock, using only borrowed source URIs, the exact
-destination, writer lease and cancellation token. Progress pairs those destinations
-positionally with its original targets and sources. The non-cloneable staging owner
-stays in the same registered blocking job through its consuming checkpoint installation;
-it sees no bindings or cursor information and never reacquires locks. For both output
-kinds, it retains payloads once checkpoint rename succeeds, even if a later probe,
+payload destinations before either lock, then acquires registry followed by checkpoint
+and retains both actual guards. Its non-cloneable owner borrows the exact destination,
+writer lease and token option for its lifetime; no paths or guards escape. Progress
+pairs the returned destinations positionally with its original targets and sources.
+The owner stays in the same registered blocking job through its consuming checkpoint
+installation; it sees no bindings or cursor information and never reacquires locks.
+For both output kinds, it retains payloads once checkpoint rename succeeds, even if a later probe,
 directory open or sync fails and even if the checkpoint cannot be reread. The private
 durable replacement reports actual rename success; staging owns retention without
 read-back or visibility inference from I/O errors. Skipped publication and failures

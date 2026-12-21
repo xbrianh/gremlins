@@ -1,14 +1,12 @@
 //! Durable execution progress and output publication share one state snapshot.
-use super::artifacts::read_base_registry;
 use super::bindings;
 #[cfg(test)]
 use super::contracts::StateStore;
 use super::contracts::{CancellationToken, CheckpointAppend, StateError};
-use super::durable::{acquire_lock, read_json_map};
 use super::fields::now_stamp;
 use super::filesystem::{FileSystemStateStore, WriterLease};
 use super::projection;
-use super::staging::{check_cancel, StagedPublication};
+use super::staging::StagedPublication;
 use crate::definition::ExecutorStage;
 use serde_json::{Map, Value};
 
@@ -333,18 +331,7 @@ fn publish_sync(
         .map(|((primary, alias, source), destination)| (primary, alias, source, destination))
         .collect();
 
-    // Prepare even potentially colliding outputs before locking. This may report
-    // a source error before discovering a collision, but preparation must not
-    // block unrelated registry/state writers.
-    // All registry writers take locks in this order, entirely off the runtime.
-    let rp = store.registry_path();
-    if let Some(parent) = rp.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let _registry_lock = acquire_lock(&rp)?;
-    let sf = store.state_file();
-    let _state_lock = acquire_lock(&sf)?;
-    let mut state = read_json_map(&sf)?;
+    let mut state = staging.read_checkpoint()?;
     if branch
         && frame_mut(&mut state, cursor_path)
             .and_then(|frame| frame.get("done"))
@@ -353,19 +340,17 @@ fn publish_sync(
     {
         return Ok(());
     }
-    check_cancel(lease, &cancellation)?;
-    let registry = read_base_registry(&rp)?;
+    let registry = staging.read_base_registry()?;
     let history_outputs = bindings::plan_publication(&mut state, registry, staged)?;
     let append = plan_completion(&mut state, cursor_path, history_outputs)?;
     let bytes = serde_json::to_vec(&state)?;
-    store.append_checkpoint_locked(&append)?;
-    check_cancel(lease, &cancellation)?;
-    staging.install(&sf, &bytes)
+    staging.install(&append, &bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::bindings::OUTPUTS;
+    use super::super::durable::acquire_lock;
     use super::*;
     use crate::artifacts::uri::Uri;
     use serde_json::json;

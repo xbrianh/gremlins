@@ -4,10 +4,11 @@
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives, `artifacts` registry operations, and `scoping` access
 //! restrictions. Private `bindings` owns pure effective-read, reconciliation and
-//! publication rules over in-memory maps. `progress` owns target association and
-//! atomic cursor/output publication under registry then state locks held through
-//! commit. Private `staging` owns payload preparation, cleanup and retention through
-//! checkpoint installation; `resume` owns definition/state recovery transactions.
+//! publication rules over in-memory maps. `progress` owns target association,
+//! locked branch completion decisions and cursor/output publication planning.
+//! Private `staging` owns payload preparation, locked physical reads, append and
+//! checkpoint installation, retaining registry then checkpoint guards through
+//! payload retention; `resume` owns definition/state recovery transactions.
 //! Reads are rename-atomic snapshots. Accounting owns usage journal reads and
 //! folding and publication planning over generic blob and stream reads. Storage
 //! conditionally publishes opaque reserved-blob replacements before a complete
