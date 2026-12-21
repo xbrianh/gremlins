@@ -219,7 +219,7 @@ async fn regression(nested: bool) {
     let completed_revision = committed_revision(&completed_id);
     propagate_selection(&mut resumed, &selection).unwrap();
     resumed.init_runtime(None).await.unwrap();
-    resumed.state.clear_finished().unwrap();
+    resumed.admit_relaunch_claimed(&claim).unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
     resumed.runtime_config.registry = Some(registry.clone());
     let launched = registry.launch_claimed_child(claim, resumed).await.unwrap();

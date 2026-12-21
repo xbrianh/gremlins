@@ -1034,6 +1034,24 @@ impl Gremlin {
             })
     }
 
+    /// Admit relaunch on this retained backing under exact inactive-run authority.
+    pub(in crate::executor) fn admit_relaunch_claimed(
+        &mut self,
+        claim: &InactiveRunClaim,
+    ) -> Result<(), RunError> {
+        if claim.id() != self.id.as_str() {
+            return Err(RunError::Message(format!(
+                "relaunch claim identity mismatch: worker {}, claim {}",
+                self.id,
+                claim.id()
+            )));
+        }
+        self.state
+            .store_ref()
+            .delete_blob(FINISHED_MARKER)
+            .map_err(RunError::State)
+    }
+
     /// Reopen the exact inactive run authorized by a borrowed registry claim.
     /// The caller retains the claim through preparation and publication or registration.
     /// Reconstruct a writable handle for executor operations
@@ -1445,7 +1463,7 @@ mod tests {
         let _sandbox = Sandbox::new();
         let state_dir = config::state_root().join("gr-log-reader-0001");
         std::fs::create_dir_all(&state_dir).unwrap();
-        let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
+        let mut gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
             state_dir,
             None,
             config::project_root(),
@@ -1486,7 +1504,27 @@ mod tests {
             .unwrap();
         assert!(view.is_finished());
         assert_eq!(view.exit_code(), Some(17));
-        gremlin.state.store_handle().clear_finished().unwrap();
+        let other = GremlinBuilder::new([]).stub().id("gr-other-reader").at(
+            config::state_root().join("gr-other-reader-0001"),
+            None,
+            config::project_root(),
+        );
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let other_claim = registry
+            .claim_inactive_run(other.id.as_str())
+            .await
+            .unwrap();
+        assert!(gremlin.admit_relaunch_claimed(&other_claim).is_err());
+        assert!(
+            view.is_finished(),
+            "a different run's claim must preserve completion"
+        );
+        let claim = registry
+            .claim_inactive_run(gremlin.id.as_str())
+            .await
+            .unwrap();
+        gremlin.admit_relaunch_claimed(&claim).unwrap();
         assert!(!view.is_finished(), "finished checks must not be cached");
     }
 
@@ -1608,7 +1646,7 @@ mod tests {
                     assert_eq!(committed["history_boundary"], winner["history_boundary"]);
                     assert_eq!(committed["status"], "done");
                     assert!(store.try_exists(FINISHED_MARKER).unwrap());
-                    store.clear_finished().unwrap();
+                    store.delete_blob(FINISHED_MARKER).unwrap();
                 }
             }
         }

@@ -295,7 +295,6 @@ impl StateData {
     delegate!(pub store, fn publish_resume_conditional(&self, expected: &Map<String, Value>, fields: &Map<String, Value>, definition: Option<&[u8]>, metadata: &Map<String, Value>) -> Result<(), String>);
     delegate!(pub store, fn initialize_definition(&self, definition: &[u8]) -> Result<(), String>);
     delegate!(pub store, fn read_definition_revision(&self, id: &str) -> Result<Vec<u8>, String>);
-    delegate!(pub store, fn clear_finished(&self) -> Result<(), String>);
 
     // --- locality ---
 

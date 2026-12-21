@@ -116,6 +116,15 @@ The same private transition owns child seeding; no worker can swap backing.
 Only the registry receives the prepared writable Gremlin; handlers receive a stage or
 owned error, never a claim, store or writable handle.
 
+Parallel child recovery keeps the same inactive-run claim through preparation and
+registration. Completed and terminal children return without relaunch admission.
+Only after successful runtime initialization does parallel ask the retained worker
+for `Gremlin::admit_relaunch_claimed`. Gremlin checks the claim against its actual
+identity before storage access, then durably deletes the finished marker on its
+exact retained backing. Any deletion failure, including sync failure after visible
+removal, blocks launch immediately: no probe, retry, rollback or reopen. This
+admission is separate from journaled resume publication and marker invalidation.
+
 ### Stage dispatch
 
 `run.rs::run_stage_scoped` is the dispatcher: `Agent` → `run_agent`,

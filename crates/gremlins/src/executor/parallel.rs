@@ -497,7 +497,7 @@ impl<'a> ParallelGroup<'a> {
         }
         child.scripts = gremlin.scripts.clone();
         child.init_runtime(None).await?;
-        child.state.clear_finished().map_err(RunError::Message)?;
+        child.admit_relaunch_claimed(claim)?;
         Ok(PreparedChild::Launch(Box::new(child)))
     }
     async fn fork_child(

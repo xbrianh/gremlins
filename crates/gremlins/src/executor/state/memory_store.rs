@@ -343,10 +343,6 @@ impl StateStore for MemoryStore {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default()
     }
-    fn clear_finished(&self) -> Result<(), String> {
-        self.0.lock().unwrap().blobs.remove("finished");
-        Ok(())
-    }
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
         blob_names::validate_blob_write_name(name)?;
         let mut data = self.0.lock().unwrap();

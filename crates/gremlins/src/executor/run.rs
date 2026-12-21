@@ -2037,7 +2037,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         resumed.runtime_config.registry = Some(registry.clone());
         let cursor = resumed.state.read_field("cursor").unwrap();
         assert_eq!(cursor["iteration"], 3);
-        resumed.state.clear_finished().unwrap();
+        resumed.admit_relaunch_claimed(&claim).unwrap();
         let result = resumed.run(None).await;
         drop(claim);
         assert_eq!(result.outcome().as_ref().unwrap(), &0);
@@ -2403,7 +2403,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let retry_claim = registry.claim_inactive_run(&id).await.unwrap();
         let mut resumed = Gremlin::open_claimed(&retry_claim).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
-        resumed.state.clear_finished().unwrap();
+        resumed.admit_relaunch_claimed(&retry_claim).unwrap();
         let store = resumed.state.store_ref();
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
@@ -2456,7 +2456,9 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
                 .expect("replace fixture checkpoint"),
             CheckpointWrite::Applied,
         );
-        resumed.state.clear_finished().unwrap();
+        resumed
+            .admit_relaunch_claimed(&fresh_attempt_claim)
+            .unwrap();
         let result = resumed.run(None).await.into_outcome();
         drop(fresh_attempt_claim);
         assert_stage_failed(result, "bad");

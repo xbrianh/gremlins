@@ -55,7 +55,11 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     assert_eq!(fs::read(dir.join("definition.json")).unwrap(), bytes);
     assert_eq!(fs::read(dir.join("finished")).unwrap(), terminal_marker);
     // Simulated completion must publish a fresh marker, not reuse the sentinel.
-    gremlin.state.clear_finished().unwrap();
+    gremlin
+        .state
+        .store_ref()
+        .delete_blob(crate::executor::state::contracts::FINISHED_MARKER)
+        .unwrap();
     registry
         .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
         .await;

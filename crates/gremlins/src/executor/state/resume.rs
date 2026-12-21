@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_initial_revision_and_backend_cleanup() {
+    fn launch_initial_revision_and_invalid_revision_id() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("state.json"), "{}").unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
@@ -680,10 +680,6 @@ mod tests {
                 .len(),
             1
         );
-        fs::write(dir.path().join("finished"), "").unwrap();
-        store.clear_finished().unwrap();
-        store.clear_finished().unwrap();
-        assert!(!store.exists("finished"));
         assert!(store.read_definition_revision("../bad").is_err());
     }
 

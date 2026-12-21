@@ -534,11 +534,6 @@ pub trait StateStore: Send + Sync + Debug {
             .map_err(|e| e.to_string())
     }
 
-    /// Remove the terminal marker through the selected backend.
-    fn clear_finished(&self) -> Result<(), String> {
-        Err("terminal marker cleanup is unsupported by this state store".into())
-    }
-
     /// Restore an interrupted resume. Returns whether a recovery journal existed.
     fn recover_resume(&self) -> Result<bool, String> {
         Err("resume recovery is unsupported by this state store".into())

@@ -456,14 +456,6 @@ impl StateStore for FileSystemStateStore {
         resume::initialize(self.root.path(), definition)
     }
 
-    fn clear_finished(&self) -> Result<(), String> {
-        match std::fs::remove_file(self.root.path().join(FINISHED_MARKER)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
     fn recover_resume(&self) -> Result<bool, String> {
         resume::recover(self.root.path())
     }
@@ -730,7 +722,7 @@ impl StateStore for FileSystemStateStore {
                 writers: self.writers.clone(),
                 root: StateRoot::Path(child_dir),
             };
-            child_store.clear_finished().map_err(StateError::Other)?;
+            child_store.delete_blob(FINISHED_MARKER)?;
             tokio::fs::create_dir_all(&child_ad).await?;
             if parent_ad.is_dir() {
                 copy_dir_sync(&parent_ad, &child_ad)?;
