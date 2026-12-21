@@ -1,8 +1,8 @@
 //! Key-restricted filesystem checkout wrapper.
 use super::contracts::{
-    CancellationToken, Checkout, CheckpointAppend, CheckpointRecovery, CheckpointReplacement,
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
-    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
+    Checkout, CheckpointAppend, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
+    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact, StateError,
+    StateStore, StreamChunk, StreamWriter,
 };
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
@@ -123,28 +123,14 @@ impl StateStore for ScopedFileSystemStateStore {
     async fn drain_writers(&self) {
         self.inner.drain_writers().await;
     }
+    async fn reserve_checkpoint_writer(
+        &self,
+    ) -> Result<crate::executor::state::contracts::RegisteredCheckpointWriter, StateError> {
+        self.inner.reserve_checkpoint_writer().await
+    }
 
     // --- state methods: delegate to inner ---
 
-    async fn publish_branch_outputs(
-        &self,
-        outputs: Vec<(String, String, String)>,
-        branch_path: &[String],
-    ) -> Result<(), StateError> {
-        self.inner
-            .publish_branch_outputs(outputs, branch_path)
-            .await
-    }
-    async fn publish_stage_outputs_cancellable(
-        &self,
-        outputs: Vec<(String, String)>,
-        cursor_path: &[String],
-        cancellation: Option<CancellationToken>,
-    ) -> Result<(), StateError> {
-        self.inner
-            .publish_stage_outputs_cancellable(outputs, cursor_path, cancellation)
-            .await
-    }
     delegate!(inner, fn replace_checkpoint_durable(&self, replacement: &DurableCheckpointReplacement) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
     delegate!(inner, fn replace_checkpoint(&self, expected: &CheckpointVersion, bytes: &[u8]) -> Result<CheckpointWrite, StateError>);

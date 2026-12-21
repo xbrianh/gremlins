@@ -3,13 +3,14 @@
 use super::bindings;
 use super::blob_names::{replacement_blob_name, REGISTRY};
 use super::contracts::{
-    validate_replacements, CheckpointAppend, CheckpointRecovery, CheckpointReplacement,
+    check_writer, is_file_artifact, validate_replacements, BlockingWriters, CancellationToken,
+    CheckpointAppend, CheckpointDestination, CheckpointRecovery, CheckpointReplacement,
     CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
-    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
+    LockedCheckpoint, MissingArtifact, RegisteredCheckpointWriter, StateError, StateStore,
+    StreamChunk, StreamWriter, WriterLease, STREAM_PART_SIZE,
 };
-use super::writers::{check_writer, BlockingWriters};
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 pub(super) fn read_map_checkpoint(
     state: &Map<String, Value>,
@@ -45,6 +46,33 @@ fn read_base_registry(data: &MemoryData) -> Result<HashMap<String, String>, Stat
         Some(bytes) => Ok(serde_json::from_slice(bytes)?),
         None => Ok(HashMap::new()),
     }
+}
+
+fn append_checkpoint_locked(
+    data: &mut MemoryData,
+    name: &str,
+    append: &CheckpointAppend,
+) -> Result<(), StateError> {
+    let committed = usize::try_from(append.committed_bytes())
+        .map_err(|_| StateError::Other("reserved stream boundary overflow".into()))?;
+    if data.blobs.get(name).map_or(0, Vec::len) < committed {
+        return Err(StateError::Other("truncated reserved stream".into()));
+    }
+    let bytes = data.blobs.entry(name.into()).or_default();
+    bytes.truncate(committed);
+    bytes.extend_from_slice(append.suffix());
+    Ok(())
+}
+
+fn binary_data_uri(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut uri = String::from("data:application/octet-stream,");
+    for byte in bytes {
+        uri.push('%');
+        uri.push(HEX[usize::from(byte >> 4)] as char);
+        uri.push(HEX[usize::from(byte & 15)] as char);
+    }
+    uri
 }
 
 fn effective_registry(data: &MemoryData) -> HashMap<String, String> {
@@ -93,6 +121,67 @@ fn validate_predecessor(data: &MemoryData) -> Result<(), StateError> {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemoryStore(Arc<Mutex<MemoryData>>, BlockingWriters);
+
+struct MemoryCheckpoint<'a> {
+    data: MutexGuard<'a, MemoryData>,
+    lease: &'a WriterLease,
+    cancellation: &'a Option<CancellationToken>,
+}
+
+impl CheckpointDestination for MemoryStore {
+    fn prepare<'a>(
+        &'a self,
+        sources: &[String],
+        lease: &'a WriterLease,
+        cancellation: &'a Option<CancellationToken>,
+    ) -> Result<(Vec<String>, Box<dyn LockedCheckpoint + 'a>), StateError> {
+        lease.check(cancellation)?;
+        let mut destinations = Vec::with_capacity(sources.len());
+        for source in sources {
+            lease.check(cancellation)?;
+            destinations.push(if is_file_artifact(source) {
+                binary_data_uri(&std::fs::read(source)?)
+            } else {
+                source.clone()
+            });
+        }
+        lease.check(cancellation)?;
+        let data = self.0.lock().unwrap();
+        Ok((
+            destinations,
+            Box::new(MemoryCheckpoint {
+                data,
+                lease,
+                cancellation,
+            }),
+        ))
+    }
+}
+
+impl LockedCheckpoint for MemoryCheckpoint<'_> {
+    fn read_checkpoint(&self) -> Result<Map<String, Value>, StateError> {
+        Ok(self.data.state.clone())
+    }
+
+    fn read_base_registry(&self) -> Result<HashMap<String, String>, StateError> {
+        self.lease.check(self.cancellation)?;
+        read_base_registry(&self.data)
+    }
+
+    fn install(
+        mut self: Box<Self>,
+        append: &CheckpointAppend,
+        bytes: &[u8],
+    ) -> Result<(), StateError> {
+        let next: Map<String, Value> = serde_json::from_slice(bytes)?;
+        append.checked_end()?;
+        let name = history::journal_name(append.stream())?;
+        append_checkpoint_locked(&mut self.data, name, append)?;
+        self.lease.check(self.cancellation)?;
+        self.data.state = next;
+        Ok(())
+    }
+}
 
 struct MemoryStreamWriter {
     store: Arc<Mutex<MemoryData>>,
@@ -177,20 +266,8 @@ impl StateStore for MemoryStore {
         self.1.drain().await;
     }
 
-    async fn publish_stage_outputs_cancellable(
-        &self,
-        _outputs: Vec<(String, String)>,
-        _cursor_path: &[String],
-        _cancellation: Option<super::contracts::CancellationToken>,
-    ) -> Result<(), StateError> {
-        unreachable!("resume publication tests do not execute stages")
-    }
-    async fn publish_branch_outputs(
-        &self,
-        _outputs: Vec<(String, String, String)>,
-        _branch_path: &[String],
-    ) -> Result<(), StateError> {
-        unreachable!("resume publication tests do not execute stages")
+    async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError> {
+        Ok(self.1.reserve(Box::new(self.clone())).await)
     }
     fn state_tree(&self) -> Map<String, Value> {
         let data = self.0.lock().unwrap();
@@ -223,14 +300,7 @@ impl StateStore for MemoryStore {
         if !expected.matches(read_map_checkpoint(&data.state)?.bytes()) {
             return Ok(CheckpointWrite::Conflict);
         }
-        let committed = usize::try_from(append.committed_bytes())
-            .map_err(|_| StateError::Other("reserved stream boundary overflow".into()))?;
-        if data.blobs.get(name).map_or(0, Vec::len) < committed {
-            return Err(StateError::Other("truncated reserved stream".into()));
-        }
-        let bytes = data.blobs.entry(name.into()).or_default();
-        bytes.truncate(committed);
-        bytes.extend_from_slice(append.suffix());
+        append_checkpoint_locked(&mut data, name, append)?;
         data.state = next;
         Ok(CheckpointWrite::Applied)
     }

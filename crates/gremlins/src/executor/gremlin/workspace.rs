@@ -186,19 +186,9 @@ impl Gremlin {
         name: &str,
     ) -> Result<(), RunError> {
         self.flush_accounting().await?;
-        {
-            let tree = self.state.state_tree();
-            let frame = branch_path.iter().fold(tree.get("cursor"), |frame, key| {
-                frame.and_then(|frame| frame.get(key))
-            });
-            // A stale false can still stage redundantly; the writer rechecks under locks.
-            if frame
-                .and_then(|frame| frame.get("done"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                return Ok(());
-            }
+        // The registered job repeats this exact-path check under its physical locks.
+        if super::progress::cursor_done(&self.state.state_tree(), branch_path) {
+            return Ok(());
         }
         let source = child.teardown.state.store_ref();
         let keys = source.keys().await;
@@ -210,10 +200,13 @@ impl Gremlin {
                 (format!("artifact://{name}/{bare}"), key, source)
             })
             .collect();
-        self.state
-            .store_ref()
-            .publish_branch_outputs(outputs, branch_path)
-            .await?;
+        super::progress::publish_outputs(
+            self.state.store_ref(),
+            super::progress::PublicationBatch::Branch(outputs),
+            branch_path,
+            None,
+        )
+        .await?;
         Ok(())
     }
 

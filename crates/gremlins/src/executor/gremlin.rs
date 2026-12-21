@@ -32,6 +32,8 @@ mod fork;
 mod land;
 mod launch;
 mod progress;
+#[cfg(test)]
+pub(in crate::executor) use progress::{publish_outputs, publish_sync, PublicationBatch};
 #[cfg(not(test))]
 mod publication;
 #[cfg(test)]

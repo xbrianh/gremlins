@@ -1397,17 +1397,18 @@ mod accounting_barrier_tests {
         let task = {
             let store = store.clone();
             tokio::spawn(async move {
-                store
-                    .publish_branch_outputs(
-                        vec![(
-                            "artifact://branch/out".into(),
-                            "artifact://out".into(),
-                            "https://output".into(),
-                        )],
-                        &[],
-                    )
-                    .await
-                    .unwrap();
+                crate::executor::gremlin::publish_outputs(
+                    store.as_ref(),
+                    crate::executor::gremlin::PublicationBatch::Branch(vec![(
+                        "artifact://branch/out".into(),
+                        "artifact://out".into(),
+                        "https://output".into(),
+                    )]),
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap();
             })
         };
         registry.runs.write().await.get_mut(&id).unwrap().task = Some(task);

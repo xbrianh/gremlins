@@ -1,11 +1,11 @@
 //! Filesystem-backed state storage and attempt lifecycle.
 use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
 use super::contracts::FINISHED_MARKER;
+use super::contracts::{check_writer, BlockingWriters, WriterLease};
 use super::contracts::{
-    validate_replacements, CancellationToken, Checkout, CheckpointAppend, CheckpointReplacement,
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision,
-    DurableCheckpointReplacement, MissingArtifact, StateError, StateStore, StreamChunk,
-    StreamWriter,
+    validate_replacements, Checkout, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
+    CheckpointVersion, CheckpointWrite, Collision, DurableCheckpointReplacement, MissingArtifact,
+    RegisteredCheckpointWriter, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::contracts::{RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{
@@ -18,8 +18,7 @@ use super::durable::{acquire_lock_async, resume_write_failure};
 use super::durable::{blob_fault, BlobFault, BlobOperation};
 use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
 use super::fields::default_for;
-use super::writers::{check_writer, BlockingWriters, WriterLease};
-use super::{history, progress, projection, resume};
+use super::{history, projection, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
 use serde_json::{Map, Value};
@@ -90,14 +89,6 @@ pub fn resolve_state_file(gremlin_id: Option<&str>) -> Option<PathBuf> {
     FileSystemStateStore::open(id)
         .ok()
         .map(|store| store.state_file())
-}
-
-/// Whether `data_uri` points to a filesystem path that can be copied.
-///
-/// Returns `true` for absolute paths (`/…`).
-/// Returns `false` for non-file URIs (`http://`, `s3://`, `data:`, etc.).
-pub(super) fn is_file_artifact(data_uri: &str) -> bool {
-    data_uri.starts_with('/')
 }
 
 /// Validate that a gremlin id conforms to the format rules.
@@ -317,33 +308,12 @@ impl StateStore for FileSystemStateStore {
         self.writers.drain().await;
     }
 
-    async fn publish_branch_outputs(
-        &self,
-        outputs: Vec<(String, String, String)>,
-        branch_path: &[String],
-    ) -> Result<(), StateError> {
-        progress::publish_outputs(
-            self,
-            progress::PublicationBatch::Branch(outputs),
-            branch_path,
-            None,
-        )
-        .await
-    }
-
-    async fn publish_stage_outputs_cancellable(
-        &self,
-        outputs: Vec<(String, String)>,
-        cursor_path: &[String],
-        cancellation: Option<CancellationToken>,
-    ) -> Result<(), StateError> {
-        progress::publish_outputs(
-            self,
-            progress::PublicationBatch::Primitive(outputs),
-            cursor_path,
-            cancellation,
-        )
-        .await
+    async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError> {
+        let destination = Self {
+            root: self.root.clone(),
+            writers: self.writers.clone(),
+        };
+        Ok(self.writers.reserve(Box::new(destination)).await)
     }
 
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
@@ -1092,7 +1062,7 @@ mod replacement_durability_tests {
             let events = Arc::new(Mutex::new(Vec::new()));
             let observed = events.clone();
             let root = store.root.path().to_owned();
-            let (lease, _owner) = tokio::sync::oneshot::channel();
+            let (lease, _owner) = super::super::contracts::live_test_lease();
             let result = with_replace_probe(
                 Box::new(move |path, point| {
                     assert_eq!(path.parent().unwrap(), root);

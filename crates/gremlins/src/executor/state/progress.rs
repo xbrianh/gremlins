@@ -2,12 +2,9 @@
 use super::bindings;
 #[cfg(test)]
 use super::contracts::StateStore;
-use super::contracts::{CancellationToken, CheckpointAppend, StateError};
+use super::contracts::{CheckpointAppend, StateError};
 use super::fields::now_stamp;
-use super::filesystem::FileSystemStateStore;
 use super::projection;
-use super::staging::StagedPublication;
-use super::writers::WriterLease;
 use crate::definition::ExecutorStage;
 use serde_json::{Map, Value};
 
@@ -280,80 +277,27 @@ fn same_cursor_occurrence(first: Option<&Value>, current: Option<&Value>, path: 
     }
 }
 
-pub(super) enum PublicationBatch {
-    Primitive(Vec<(String, String)>),
-    Branch(Vec<(String, String, String)>),
-}
-
-pub(super) async fn publish_outputs(
-    store: &FileSystemStateStore,
-    outputs: PublicationBatch,
-    cursor_path: &[String],
-    cancellation: Option<CancellationToken>,
-) -> Result<(), StateError> {
-    let destination = FileSystemStateStore {
-        root: store.root.clone(),
-        writers: store.writers.clone(),
-    };
-    let cursor_path = cursor_path.to_vec();
-    store
-        .writers
-        .run(move |lease| publish_sync(lease, &destination, outputs, &cursor_path, cancellation))
-        .await
-}
-
-fn publish_sync(
-    lease: &WriterLease,
-    store: &FileSystemStateStore,
-    outputs: PublicationBatch,
-    cursor_path: &[String],
-    cancellation: Option<CancellationToken>,
-) -> Result<(), StateError> {
-    let branch = matches!(&outputs, PublicationBatch::Branch(_));
-    let outputs: Vec<_> = match outputs {
-        PublicationBatch::Primitive(outputs) => outputs
-            .into_iter()
-            .map(|(key, source)| (key, None, source))
-            .collect(),
-        PublicationBatch::Branch(outputs) => outputs
-            .into_iter()
-            .map(|(primary, alias, source)| (primary, Some(alias), source))
-            .collect(),
-    };
-    let (staging, destinations) = StagedPublication::prepare(
-        store,
-        outputs.iter().map(|(_, _, source)| source.as_str()),
-        lease,
-        &cancellation,
-    )?;
-    let staged = outputs
-        .into_iter()
-        .zip(destinations)
-        .map(|((primary, alias, source), destination)| (primary, alias, source, destination))
-        .collect();
-
-    let mut state = staging.read_checkpoint()?;
-    if branch
-        && frame_mut(&mut state, cursor_path)
-            .and_then(|frame| frame.get("done"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    {
-        return Ok(());
-    }
-    let registry = staging.read_base_registry()?;
-    let history_outputs = bindings::plan_publication(&mut state, registry, staged)?;
-    let append = plan_completion(&mut state, cursor_path, history_outputs)?;
-    let bytes = serde_json::to_vec(&state)?;
-    staging.install(&append, &bytes)
+/// Combine accepted bindings and completion into one encoded checkpoint candidate.
+pub(in crate::executor) fn plan_publication(
+    mut state: Map<String, Value>,
+    registry: std::collections::HashMap<String, String>,
+    targets: Vec<(String, Option<String>, String, String)>,
+    path: &[String],
+) -> Result<(CheckpointAppend, Vec<u8>), StateError> {
+    let outputs = bindings::plan_publication(&mut state, registry, targets)?;
+    let append = plan_completion(&mut state, path, outputs)?;
+    Ok((append, serde_json::to_vec(&state)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::bindings::OUTPUTS;
+    use super::super::contracts::live_test_lease;
     use super::super::durable::acquire_lock;
+    use super::super::filesystem::FileSystemStateStore;
     use super::*;
     use crate::artifacts::uri::Uri;
+    use crate::executor::gremlin::{publish_outputs, publish_sync, PublicationBatch};
     use serde_json::json;
     use std::path::Path;
     use std::sync::Arc;
@@ -524,7 +468,9 @@ mod tests {
             };
             outputs.push((primary.to_owned(), key, source));
         }
-        main.publish_branch_outputs(outputs, &path).await.unwrap();
+        publish_outputs(&main, PublicationBatch::Branch(outputs), &path, None)
+            .await
+            .unwrap();
         let snapshot = main.state_tree();
         assert_eq!(snapshot["cursor"]["branches"]["child"]["done"], true);
         assert_eq!(snapshot[OUTPUTS].as_object().unwrap().len(), 3);
@@ -562,7 +508,9 @@ mod tests {
             "https://old-primary"
         );
         std::fs::remove_dir_all(local.root_dir()).unwrap();
-        main.publish_branch_outputs(vec![], &path).await.unwrap();
+        publish_outputs(&main, PublicationBatch::Branch(vec![]), &path, None)
+            .await
+            .unwrap();
         assert_eq!(main.state_tree(), snapshot);
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         assert_eq!(
@@ -585,7 +533,7 @@ mod tests {
             let lock = acquire_lock(&main.registry_path()).unwrap();
             let root = main.root_dir().to_owned();
             let worker = std::thread::spawn(move || {
-                let (lease, _owner) = tokio::sync::oneshot::channel();
+                let (lease, _owner) = live_test_lease();
                 let source = source.to_string_lossy().into_owned();
                 let outputs = if branch {
                     PublicationBatch::Branch(vec![(
@@ -662,17 +610,18 @@ mod tests {
         let main = store(&temp.path().join("main"));
         commit_entry(&main, &[], json!({"type":"branch","done":false})).unwrap();
         let before = main.state_tree();
-        assert!(main
-            .publish_branch_outputs(
-                vec![(
-                    "artifact://branch/missing".into(),
-                    "artifact://missing".into(),
-                    temp.path().join("absent").to_str().unwrap().to_owned(),
-                )],
-                &[],
-            )
-            .await
-            .is_err());
+        assert!(publish_outputs(
+            &main,
+            PublicationBatch::Branch(vec![(
+                "artifact://branch/missing".into(),
+                "artifact://missing".into(),
+                temp.path().join("absent").to_str().unwrap().to_owned(),
+            )]),
+            &[],
+            None
+        )
+        .await
+        .is_err());
         assert_eq!(main.state_tree(), before);
         assert!(main.keys().await.is_empty());
     }
@@ -704,8 +653,13 @@ mod tests {
             let main = main.clone();
             let cancellation = cancellation.clone();
             tokio::spawn(async move {
-                main.publish_stage_outputs_cancellable(vec![], &[], Some(cancellation))
-                    .await
+                publish_outputs(
+                    main.as_ref(),
+                    PublicationBatch::Primitive(vec![]),
+                    &[],
+                    Some(cancellation),
+                )
+                .await
             })
         };
         // The single runtime thread must remain free while publication waits.
@@ -728,7 +682,7 @@ mod tests {
         std::fs::write(&source, "published bytes").unwrap();
         let checkpoint = main.state_file();
         let moved = temp.path().join("renamed-checkpoint");
-        let (lease, _owner) = tokio::sync::oneshot::channel();
+        let (lease, _owner) = live_test_lease();
         let result = with_replace_probe(
             Box::new({
                 let checkpoint = checkpoint.clone();
@@ -770,48 +724,54 @@ mod tests {
         let main = store(&temp.path().join("main"));
         commit_entry(&main, &[], json!({"type":"exec","done":false})).unwrap();
         let before = main.state_tree();
-        assert!(main
-            .publish_stage_outputs_cancellable(
-                vec![(
-                    "artifact://missing".into(),
-                    temp.path().join("absent").to_str().unwrap().to_owned(),
-                )],
-                &[],
-                None,
-            )
-            .await
-            .is_err());
+        assert!(publish_outputs(
+            &main,
+            PublicationBatch::Primitive(vec![(
+                "artifact://missing".into(),
+                temp.path().join("absent").to_str().unwrap().to_owned(),
+            )]),
+            &[],
+            None
+        )
+        .await
+        .is_err());
         assert_eq!(main.state_tree(), before);
         assert_eq!(std::fs::read_dir(main.artifact_dir()).unwrap().count(), 0);
     }
 
     #[tokio::test]
     async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
-        let temp = tempfile::tempdir().unwrap();
-        let main = store(&temp.path().join("main"));
-        commit_entry(
-            &main,
-            &[],
-            json!({"name":"leaf", "type":"exec", "done":false}),
-        )
-        .unwrap();
-        main.commit("artifact://duplicate", "https://old")
-            .await
+        for memory in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let main: Box<dyn StateStore> = if memory {
+                Box::new(super::super::memory_store::MemoryStore::default())
+            } else {
+                Box::new(store(&temp.path().join("main")))
+            };
+            commit_entry(
+                main.as_ref(),
+                &[],
+                json!({"name":"leaf", "type":"exec", "done":false}),
+            )
             .unwrap();
-        let before = main.state_tree();
-        assert!(main
-            .publish_stage_outputs_cancellable(
-                vec![
+            main.commit("artifact://duplicate", "https://old")
+                .await
+                .unwrap();
+            let before = main.state_tree();
+            assert!(publish_outputs(
+                main.as_ref(),
+                PublicationBatch::Primitive(vec![
                     ("artifact://fresh".into(), "https://fresh".into()),
                     ("artifact://duplicate".into(), "https://new".into()),
-                ],
+                ]),
                 &[],
-                None,
+                None
             )
             .await
             .is_err());
-        assert!(!main.is_registered("artifact://fresh").await);
-        assert_eq!(main.state_tree(), before);
+            assert!(!main.is_registered("artifact://fresh").await);
+            assert_eq!(main.state_tree(), before);
+        }
     }
 
     #[tokio::test]
@@ -831,7 +791,7 @@ mod tests {
         .unwrap();
         let checkout = main.checkout_registry(&[input.into()]).await.unwrap();
         assert_eq!(checkout.store.content(input, None).await.unwrap(), "plan");
-        main.publish_stage_outputs_cancellable(vec![], &[], None)
+        publish_outputs(&main, PublicationBatch::Primitive(vec![]), &[], None)
             .await
             .unwrap();
         let snapshot = main.state_tree();
@@ -859,11 +819,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checkout.store.keys().await, keys[..1]);
-        main.publish_stage_outputs_cancellable(
-            vec![(
+        publish_outputs(
+            &main,
+            PublicationBatch::Primitive(vec![(
                 keys[0].clone(),
                 checkout.store.data_uri(&keys[0]).await.unwrap(),
-            )],
+            )]),
             &[],
             None,
         )
@@ -895,9 +856,14 @@ mod tests {
             outputs.push((key.to_owned(), local.data_uri(key).await.unwrap()));
         }
         let publishing_cursor = main.state_tree()["cursor"].clone();
-        main.publish_stage_outputs_cancellable(outputs, &["child".into()], None)
-            .await
-            .unwrap();
+        publish_outputs(
+            &main,
+            PublicationBatch::Primitive(outputs),
+            &["child".into()],
+            None,
+        )
+        .await
+        .unwrap();
         let snapshot = main.state_tree();
         assert_eq!(snapshot["cursor"]["child_index"], 2);
         assert_eq!(snapshot["cursor"]["iteration"], 2);
@@ -918,7 +884,7 @@ mod tests {
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         assert_eq!(reopened.keys().await.len(), 2);
         assert_eq!(reopened.state_tree(), snapshot);
-        main.publish_stage_outputs_cancellable(vec![], &[], None)
+        publish_outputs(&main, PublicationBatch::Primitive(vec![]), &[], None)
             .await
             .unwrap();
         let completed = main.state_tree();
@@ -932,35 +898,96 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn independent_branches_complete_without_lost_updates() {
-        let temp = tempfile::tempdir().unwrap();
-        let main = Arc::new(store(&temp.path().join("main")));
-        commit_entry(
-            main.as_ref(),
-            &[],
-            json!({"name":"fanout","type":"parallel","branches":{
+        for memory in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let main: Arc<dyn StateStore> = if memory {
+                Arc::new(super::super::memory_store::MemoryStore::default())
+            } else {
+                Arc::new(store(&temp.path().join("main")))
+            };
+            commit_entry(
+                main.as_ref(),
+                &[],
+                json!({"name":"fanout","type":"parallel","branches":{
             "left":{"name":"left","type":"exec","done":false},
             "right":{"name":"right","type":"agent","done":false}}}),
+            )
+            .unwrap();
+            let mut tasks = Vec::new();
+            for name in ["left", "right"] {
+                let main = main.clone();
+                tasks.push(tokio::spawn(async move {
+                    publish_outputs(
+                        main.as_ref(),
+                        PublicationBatch::Primitive(vec![(
+                            format!("artifact://{name}"),
+                            format!("https://{name}"),
+                        )]),
+                        &["branches".into(), name.into()],
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+            let snapshot = main.state_tree();
+            assert_eq!(snapshot["cursor"]["branches"]["left"]["done"], true);
+            assert_eq!(snapshot["cursor"]["branches"]["right"]["done"], true);
+            assert_eq!(main.keys().await.len(), 2);
+
+            let history = snapshot["progress_history"].as_array().unwrap();
+            for name in ["left", "right"] {
+                assert!(history
+                    .iter()
+                    .any(|entry| entry["outputs"].get(format!("artifact://{name}")).is_some()));
+            }
+        }
+    }
+    #[tokio::test]
+    async fn memory_branch_retains_binary_payload_and_empty_retry_is_unchanged() {
+        let main = super::super::memory_store::MemoryStore::default();
+        commit_entry(
+            &main,
+            &[],
+            json!({"name":"binary","type":"branch","done":false}),
         )
         .unwrap();
-        let mut tasks = Vec::new();
-        for name in ["left", "right"] {
-            let main = main.clone();
-            tasks.push(tokio::spawn(async move {
-                main.publish_stage_outputs_cancellable(
-                    vec![(format!("artifact://{name}"), format!("https://{name}"))],
-                    &["branches".into(), name.into()],
-                    None,
-                )
-                .await
-                .unwrap();
-            }));
-        }
-        for task in tasks {
-            task.await.unwrap();
-        }
-        let snapshot = main.state_tree();
-        assert_eq!(snapshot["cursor"]["branches"]["left"]["done"], true);
-        assert_eq!(snapshot["cursor"]["branches"]["right"]["done"], true);
-        assert_eq!(main.keys().await.len(), 2);
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("binary");
+        std::fs::write(&source, [0x00, 0xFF, 0x41, 0x25]).unwrap();
+        publish_outputs(
+            &main,
+            PublicationBatch::Branch(vec![(
+                "artifact://binary/result".into(),
+                "artifact://result".into(),
+                source.to_string_lossy().into_owned(),
+            )]),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(source).unwrap();
+        let expected = "data:application/octet-stream,%00%FF%41%25";
+        assert_eq!(
+            main.data_uri("artifact://binary/result").await.unwrap(),
+            expected
+        );
+        assert_eq!(main.data_uri("artifact://result").await.unwrap(), expected);
+        let before = main.read_checkpoint().unwrap();
+        publish_outputs(&main, PublicationBatch::Branch(vec![]), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(main.read_checkpoint().unwrap().bytes(), before.bytes());
+        assert_eq!(
+            main.state_tree()["progress_history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

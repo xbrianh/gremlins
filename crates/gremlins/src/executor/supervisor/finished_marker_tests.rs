@@ -145,6 +145,11 @@ impl StateStore for CountingStore {
         }
         self.inner.drain_writers().await;
     }
+    async fn reserve_checkpoint_writer(
+        &self,
+    ) -> Result<crate::executor::state::contracts::RegisteredCheckpointWriter, StateError> {
+        self.inner.reserve_checkpoint_writer().await
+    }
 
     delegate!(inner, fn recover_checkpoint(&self) -> Result<CheckpointRecovery, StateError>);
     delegate!(inner, fn replace_checkpoint_durable(&self, replacement: &DurableCheckpointReplacement) -> Result<CheckpointWrite, StateError>);
@@ -173,25 +178,6 @@ impl StateStore for CountingStore {
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
 
-    async fn publish_stage_outputs_cancellable(
-        &self,
-        outputs: Vec<(String, String)>,
-        path: &[String],
-        cancellation: Option<crate::executor::state::contracts::CancellationToken>,
-    ) -> Result<(), StateError> {
-        self.inner
-            .publish_stage_outputs_cancellable(outputs, path, cancellation)
-            .await
-    }
-    async fn publish_branch_outputs(
-        &self,
-        outputs: Vec<(String, String, String)>,
-        branch_path: &[String],
-    ) -> Result<(), StateError> {
-        self.inner
-            .publish_branch_outputs(outputs, branch_path)
-            .await
-    }
     delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
     delegate!(inner, fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>);
     delegate!(inner, fn try_exists(&self, name: &str) -> Result<bool, StateError>);

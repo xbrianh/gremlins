@@ -1,5 +1,79 @@
 use super::*;
-use crate::executor::state::contracts::CheckpointSnapshot;
+use crate::executor::state::contracts::{
+    CancellationToken, CheckpointDestination, CheckpointSnapshot, WriterLease,
+};
+
+pub(in crate::executor) enum PublicationBatch {
+    Primitive(Vec<(String, String)>),
+    Branch(Vec<(String, String, String)>),
+}
+
+pub(in crate::executor) async fn publish_outputs(
+    store: &dyn StateStore,
+    outputs: PublicationBatch,
+    cursor_path: &[String],
+    cancellation: Option<CancellationToken>,
+) -> Result<(), StateError> {
+    let writer = store.reserve_checkpoint_writer().await?;
+    let path = cursor_path.to_vec();
+    writer
+        .submit(move |destination, lease| {
+            publish_sync(lease, destination, outputs, &path, cancellation)
+        })
+        .await
+}
+
+pub(super) fn cursor_done(state: &Map<String, Value>, path: &[String]) -> bool {
+    path.iter()
+        .fold(state.get("cursor"), |frame, key| {
+            frame.and_then(|frame| frame.get(key))
+        })
+        .and_then(|frame| frame.get("done"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub(in crate::executor) fn publish_sync(
+    lease: &WriterLease,
+    destination: &dyn CheckpointDestination,
+    outputs: PublicationBatch,
+    cursor_path: &[String],
+    cancellation: Option<CancellationToken>,
+) -> Result<(), StateError> {
+    let branch = matches!(&outputs, PublicationBatch::Branch(_));
+    let outputs: Vec<_> = match outputs {
+        PublicationBatch::Primitive(outputs) => outputs
+            .into_iter()
+            .map(|(key, source)| (key, None, source))
+            .collect(),
+        PublicationBatch::Branch(outputs) => outputs
+            .into_iter()
+            .map(|(primary, alias, source)| (primary, Some(alias), source))
+            .collect(),
+    };
+    let sources: Vec<_> = outputs
+        .iter()
+        .map(|(_, _, source)| source.clone())
+        .collect();
+    let (destinations, locked) = destination.prepare(&sources, lease, &cancellation)?;
+    if destinations.len() != outputs.len() {
+        return Err(StateError::Other(
+            "checkpoint destination count mismatch".into(),
+        ));
+    }
+    let targets = outputs
+        .into_iter()
+        .zip(destinations)
+        .map(|((primary, alias, source), destination)| (primary, alias, source, destination))
+        .collect();
+    let state = locked.read_checkpoint()?;
+    if branch && cursor_done(&state, cursor_path) {
+        return Ok(());
+    }
+    let registry = locked.read_base_registry()?;
+    let (append, bytes) = state::progress::plan_publication(state, registry, targets, cursor_path)?;
+    locked.install(&append, &bytes)
+}
 
 impl Gremlin {
     pub(in crate::executor) async fn publish_primitive_outputs(
@@ -28,9 +102,13 @@ impl Gremlin {
         }
         async {
             let outputs = Self::resolve_publication_sources(local, produced_keys).await?;
-            store
-                .publish_stage_outputs_cancellable(outputs, &path, self.cancel_token.clone())
-                .await
+            publish_outputs(
+                store,
+                PublicationBatch::Primitive(outputs),
+                &path,
+                self.cancel_token.clone(),
+            )
+            .await
         }
         .await
         .map_err(publication_error)

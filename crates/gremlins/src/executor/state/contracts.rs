@@ -1,5 +1,12 @@
 //! Storage contracts shared by executor state backends.
 
+mod writers;
+pub(in crate::executor::state) use writers::check_writer;
+#[cfg(test)]
+pub(in crate::executor::state) use writers::live_test_lease;
+pub use writers::{BlockingWriters, RegisteredCheckpointWriter, WriterLease};
+
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -335,6 +342,48 @@ pub enum CheckpointWrite {
     Conflict,
 }
 
+/// Physical preparation on one exact backing, with no executor publication policy.
+/// Stage immutable owned payloads before acquiring physical locks, including for an
+/// empty source list. Return exactly one destination for each source in the same
+/// order, preserving duplicates. Source strings are borrowed only for this call.
+/// The returned owner retains every lock and payload through consuming installation;
+/// abandoning it removes uninstalled payloads without changing the checkpoint.
+/// Check the lease and optional token before staging, for each source and after
+/// staging; the locked base read checks them again. No async wait may occur while
+/// these physical locks are held.
+pub trait CheckpointDestination: Send + 'static {
+    fn prepare<'a>(
+        &'a self,
+        sources: &[String],
+        lease: &'a WriterLease,
+        cancellation: &'a Option<CancellationToken>,
+    ) -> Result<(Vec<String>, Box<dyn LockedCheckpoint + 'a>), StateError>;
+}
+
+/// Synchronous physical capability retaining one locked snapshot through install.
+/// Raw checkpoint reads are mandatory and fallible; base reads are separately
+/// checked, never a lossy registry projection. Installation validates an object
+/// before appending, preserves the committed prefix, discards only uncommitted
+/// suffix bytes and appends durably before a final lease/token admission check.
+/// Persistent installation syncs and atomically replaces the complete checkpoint,
+/// retaining immutable payloads after rename even if later durability fails.
+/// Errors may leave an uncommitted suffix or visible checkpoint; no rollback is
+/// promised. Memory backends promise atomic visibility only for their lifetime.
+/// The owner need not be Send and is consumed without reacquiring its locks.
+pub trait LockedCheckpoint {
+    fn read_checkpoint(&self) -> Result<Map<String, Value>, StateError>;
+    fn read_base_registry(&self) -> Result<HashMap<String, String>, StateError>;
+    fn install(self: Box<Self>, append: &CheckpointAppend, bytes: &[u8]) -> Result<(), StateError>;
+}
+
+/// Whether `data_uri` points to a filesystem path that can be copied.
+///
+/// Returns `true` for absolute paths (`/…`).
+/// Returns `false` for non-file URIs (`http://`, `s3://`, `data:`, etc.).
+pub(in crate::executor::state) fn is_file_artifact(data_uri: &str) -> bool {
+    data_uri.starts_with('/')
+}
+
 // ---------------------------------------------------------------------------
 // Stream readers and writers
 // ---------------------------------------------------------------------------
@@ -542,25 +591,9 @@ pub trait StateStore: Send + Sync + Debug {
     /// Write `data` as `state.json` into the store's directory.
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
 
-    /// Publish caller-selected, resolved key/source-URI pairs and primitive progress
-    /// in one durable snapshot. Pairs are owned and ordered; no source store is needed.
-    async fn publish_stage_outputs_cancellable(
-        &self,
-        outputs: Vec<(String, String)>,
-        cursor_path: &[String],
-        cancellation: Option<CancellationToken>,
-    ) -> Result<(), StateError>;
-
-    /// Publish a branch's exact targets and completion in one durable snapshot.
-    /// Accept resolved (primary key, alias key, source URI) triples in input order,
-    /// including an empty list. Skip items with occupied primaries; otherwise bind
-    /// the primary and any distinct free alias to the same staged destination.
-    /// Completion is rechecked under the publication locks after staging.
-    async fn publish_branch_outputs(
-        &self,
-        outputs: Vec<(String, String, String)>,
-        branch_path: &[String],
-    ) -> Result<(), StateError>;
+    /// Reserve a single-use writer on this exact backing and its drain group.
+    /// Wrappers forward unchanged; reservation carries no path or publication policy.
+    async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError>;
 
     /// Conditionally publish a complete checkpoint and its assigned immutable payload.
     /// Under one writer lock, refuse pending recovery, validate the selected attempt,

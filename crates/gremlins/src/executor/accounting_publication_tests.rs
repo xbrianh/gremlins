@@ -126,23 +126,12 @@ impl StateStore for PublicationStore {
     async fn drain_writers(&self) {
         self.inner.drain_writers().await;
     }
-    async fn publish_stage_outputs_cancellable(
+    async fn reserve_checkpoint_writer(
         &self,
-        outputs: Vec<(String, String)>,
-        path: &[String],
-        cancellation: Option<crate::executor::state::contracts::CancellationToken>,
-    ) -> Result<(), StateError> {
-        self.inner
-            .publish_stage_outputs_cancellable(outputs, path, cancellation)
-            .await
+    ) -> Result<crate::executor::state::contracts::RegisteredCheckpointWriter, StateError> {
+        self.inner.reserve_checkpoint_writer().await
     }
-    async fn publish_branch_outputs(
-        &self,
-        outputs: Vec<(String, String, String)>,
-        path: &[String],
-    ) -> Result<(), StateError> {
-        self.inner.publish_branch_outputs(outputs, path).await
-    }
+
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         self.inner.data_uri(key).await
     }

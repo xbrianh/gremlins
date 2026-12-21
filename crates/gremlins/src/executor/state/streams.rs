@@ -1,5 +1,5 @@
+use super::contracts::{check_writer, BlockingWriters};
 use super::contracts::{StateError, StreamChunk, StreamWriter, STREAM_PART_SIZE};
-use super::writers::{check_writer, BlockingWriters};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;

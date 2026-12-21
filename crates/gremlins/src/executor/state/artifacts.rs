@@ -1,13 +1,14 @@
 //! Filesystem artifact registry, localization, and fork seeding.
 use super::bindings;
+use super::contracts::check_writer;
+use super::contracts::is_file_artifact;
 use super::contracts::join_state_via_content;
 use super::contracts::{
     Checkout, Collision, DuplicateArtifact, MissingArtifact, StateError, StateStore,
 };
 use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
-use super::filesystem::{is_file_artifact, FileSystemStateStore, StateRoot};
+use super::filesystem::{FileSystemStateStore, StateRoot};
 use super::scoping::ScopedFileSystemStateStore;
-use super::writers::check_writer;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};

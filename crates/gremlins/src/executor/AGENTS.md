@@ -24,9 +24,9 @@ semantics. Keep those seams intact.
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, and conditional publication or rewind fork. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
-| `gremlin/progress.rs` | Worker-owned cursor transitions and primitive output publication. |
+| `gremlin/progress.rs` | Worker-owned cursor transitions, primitive/branch publication orchestration and exact-path completion predicate. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (target association, branch completion decisions and cursor/output planning), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (pure cursor/output planning), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
 | `accounting/` | `journal` owns checkpoint format and inclusion, validation, deduplication, replay, complete state encoding, RunUsage and guarded conflict retries over generic storage; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
@@ -392,18 +392,22 @@ Otherwise Gremlin lists that child's exact backing once and uses the same resolv
 for every key. After resolution, Gremlin assigns each primary as
 `artifact://{child name}/{key with exactly one leading artifact:// removed}`
 and preserves the original key as its alias, submitting ordered triples even for
-empty batches. The destination receives exact targets, not naming policy or source
-store authority: its registered writer owns staging, locks, lease checks and commit.
-Through `state/staging.rs`'s locked installation owner, `state/progress.rs` reads
-the raw checkpoint, decides whether the branch is already done, then requests the
-lease/token-checked base registry and calls the pure `state/bindings.rs` publication
-planner before history append. The planner owns checkpoint override merging and
+empty batches. Gremlin's common publisher reserves one registered writer on the exact
+backing and submits one owned job. Storage receives only ordered source strings,
+not keys, cursor paths or publication policy. Its destination capability prepares
+payloads before locking and returns ordered destinations and a consuming locked
+checkpoint capability. Gremlin pairs destinations positionally, rejecting a wrong
+count, reads the mandatory raw checkpoint and applies the shared exact-path done
+predicate before requesting the lease/token-checked base registry. The pure
+`state/progress.rs` planner calls `state/bindings.rs` before completion planning
+and encoding; Gremlin passes the resulting append and bytes to consuming install.
+The binding planner owns checkpoint override merging and
 collision policy: alias-bearing items skip occupied primaries and bind each accepted primary and distinct free alias
 to one staged destination, considering earlier accepted keys. Primitive items reject
 primaries in the pre-batch effective map; repeated fresh keys keep the last destination.
 Only accepted bindings reach completion history. The batch distinction remains with
-the writer for the locked done recheck, including empty branch batches.
-The unlocked parent retry check avoids touching removed child sources; the writer's
+Gremlin's job for the locked done recheck, including empty branch batches.
+The unlocked parent retry check avoids touching removed child sources; Gremlin's
 authoritative locked done recheck prevents duplicate commits. A stale false may
 still cause redundant staging or a source error before that locked recheck.
 
@@ -429,8 +433,8 @@ before locking and checks the exact checkpoint version under the writer lock bef
 any mutation. A conflict writes nothing. Output publication instead uses staging's
 installation owner, which holds registry then checkpoint locks through append,
 replacement and payload retention.
-Progress serializes the planned candidate before passing the prepared append and
-bytes to the owner's consuming install; staging uses the state-private locked append
+Gremlin passes the pure progress planner's encoded candidate and prepared append
+to the owner's consuming install; staging uses the state-private locked append
 operation without acquiring another lock. Both paths use that same filesystem
 operation to select the reserved sibling file, preserve the committed history prefix,
 remove only an uncommitted suffix and sync the new suffix before checkpoint
@@ -438,7 +442,7 @@ replacement. Staging rechecks its original writer lease and cancellation immedia
 before replacement, after append success. Private `state/staging.rs` prepares ordered
 payload destinations before either lock, then acquires registry followed by checkpoint
 and retains both actual guards. Its non-cloneable owner borrows the exact destination,
-writer lease and token option for its lifetime; no paths or guards escape. Progress
+writer lease and token option for its lifetime; no paths or guards escape. Gremlin
 pairs the returned destinations positionally with its original targets and sources.
 The owner stays in the same registered blocking job through its consuming checkpoint
 installation; it sees no bindings or cursor information and never reacquires locks.
@@ -447,6 +451,11 @@ directory open or sync fails and even if the checkpoint cannot be reread. The pr
 durable replacement reports actual rename success; staging owns retention without
 read-back or visibility inference from I/O errors. Skipped publication and failures
 before rename clean staging automatically; post-rename errors propagate unchanged.
+Memory publication stages absolute file sources as self-contained binary data URIs,
+percent-escaping every byte with uppercase hex; non-file strings pass through
+unchanged. One borrowed data guard spans raw and checked base reads, append and
+final lease/token admission before installing the decoded checkpoint. It shares
+the conditional append helper and never acquires filesystem destination locks.
 Append or checkpoint durability failure propagates immediately, may leave an ignored
 suffix, and does not promise rollback. Entry and completion share the owner's
 checked publication loop and retry only explicit version conflicts, without a retry
@@ -524,7 +533,7 @@ releases ownership after any in-progress flush ends.
 Repeated invocations append without truncating. Before terminal completion,
 drain in-flight store writers, including writes whose callers were aborted.
 `StateStore::drain_writers` is required and wrappers forward it unchanged to the
-same backing. Both filesystem and memory backends use private `state/writers.rs`:
+same backing. Both filesystem and memory backends use private `state/contracts/writers.rs`:
 register before spawning, including queued blocking jobs; clones and stream writers
 share the backing's registrations. Dropping a calling future cancels queued and
 post-lock mutation admission, not an already admitted publication. Release every
