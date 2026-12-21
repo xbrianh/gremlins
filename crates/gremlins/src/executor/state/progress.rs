@@ -4,7 +4,7 @@ use super::bindings;
 #[cfg(test)]
 use super::contracts::StateStore;
 use super::contracts::{CancellationToken, CheckpointAppend, StateError};
-use super::durable::{acquire_lock, durable_replace, read_json_map};
+use super::durable::{acquire_lock, durable_replace_phased, read_json_map, ReplaceError};
 use super::fields::now_stamp;
 use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, WriterLease};
 use super::projection;
@@ -337,8 +337,8 @@ fn publish_sync(
     };
     check_cancel(lease, &cancellation)?;
     std::fs::create_dir_all(store.artifact_dir())?;
-    // Private, uniquely named files are never overwritten. Ordinary failures remove
-    // this directory. Abrupt process termination can leave unreachable publication
+    // Private, uniquely named files are never overwritten. Failures before rename
+    // remove this directory. Abrupt process termination can leave unreachable publication
     // directories; they are harmless orphans, not registry bindings.
     let staging = tempfile::Builder::new()
         .prefix("publication-")
@@ -387,13 +387,17 @@ fn publish_sync(
     let bytes = serde_json::to_vec(&state)?;
     store.append_checkpoint_locked(&append)?;
     check_cancel(lease, &cancellation)?;
-    let result = durable_replace(&sf, &bytes);
-    // A directory fsync can fail after the snapshot rename. Retain any files
-    // already reachable from that snapshot, even when reporting the error.
-    if result.is_ok() || std::fs::read(&sf).is_ok_and(|current| current == bytes) {
-        let _ = staging.keep();
+    match durable_replace_phased(&sf, &bytes) {
+        Ok(()) => {
+            let _ = staging.keep();
+            Ok(())
+        }
+        Err(ReplaceError::AfterRename(error)) => {
+            let _ = staging.keep();
+            Err(error)
+        }
+        Err(ReplaceError::BeforeRename(error)) => Err(error),
     }
-    result
 }
 
 #[cfg(test)]
@@ -762,6 +766,53 @@ mod tests {
         assert!(task.await.unwrap().is_err());
         assert_eq!(main.state_tree(), before);
         assert_eq!(std::fs::read_dir(main.artifact_dir()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn renamed_checkpoint_retains_payload_when_checkpoint_cannot_be_read() {
+        use super::super::durable::{with_replace_probe, ReplaceFault};
+
+        let temp = tempfile::tempdir().unwrap();
+        let main = store(&temp.path().join("main"));
+        commit_entry(&main, &[], json!({"type":"exec","done":false})).unwrap();
+        let source = temp.path().join("source");
+        std::fs::write(&source, "published bytes").unwrap();
+        let checkpoint = main.state_file();
+        let moved = temp.path().join("renamed-checkpoint");
+        let (lease, _owner) = tokio::sync::oneshot::channel();
+        let result = with_replace_probe(
+            Box::new({
+                let checkpoint = checkpoint.clone();
+                let moved = moved.clone();
+                move |path, point| {
+                    if path == checkpoint && point == ReplaceFault::BeforeDirectorySync {
+                        std::fs::rename(path, &moved)?;
+                        return Err(StateError::Other(
+                            "checkpoint unavailable after rename".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+            }),
+            || {
+                publish_sync(
+                    &lease,
+                    &main,
+                    PublicationBatch::Primitive(vec![(
+                        "artifact://result".into(),
+                        source.to_string_lossy().into_owned(),
+                    )]),
+                    &[],
+                    None,
+                )
+            },
+        );
+        assert!(result.is_err());
+        std::fs::rename(moved, checkpoint).unwrap();
+        assert_eq!(
+            main.content("artifact://result", None).await.unwrap(),
+            "published bytes"
+        );
     }
 
     #[tokio::test]

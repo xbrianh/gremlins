@@ -413,8 +413,12 @@ operation without acquiring another lock. Both paths use that same filesystem
 operation to select the reserved sibling file, preserve the committed history prefix,
 remove only an uncommitted suffix and sync the new suffix before checkpoint
 replacement. Output publication rechecks its writer lease and cancellation immediately
-before replacement, after append success, and retains staged payloads on successful
-or potentially visible rename; other failures clean staging.
+before replacement, after append success. For both output kinds, it retains staged
+payloads once checkpoint rename succeeds, even if a later probe, directory open or
+sync fails and even if the checkpoint cannot be reread. The private durable replacement
+reports actual rename success; the output writer owns retention without read-back or
+visibility inference from I/O errors. Skipped publication and failures before rename
+clean staging automatically; post-rename errors still propagate unchanged.
 Append or checkpoint durability failure propagates immediately, may leave an ignored
 suffix, and does not promise rollback. Entry and completion share the owner's
 checked publication loop and retry only explicit version conflicts, without a retry

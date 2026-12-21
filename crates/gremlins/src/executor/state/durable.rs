@@ -217,42 +217,67 @@ pub(super) fn sync_dir(dir: &Path) -> Result<(), String> {
 }
 
 pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    durable_replace_with_mode(path, bytes, 0o666)
+    durable_replace_phased(path, bytes).map_err(ReplaceError::into_state_error)
 }
 
 pub(super) fn durable_replace_private(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    durable_replace_with_mode(path, bytes, 0o600)
+    durable_replace_with_mode(path, bytes, 0o600).map_err(ReplaceError::into_state_error)
 }
 
-fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StateError> {
+#[derive(Debug)]
+pub(super) enum ReplaceError {
+    BeforeRename(StateError),
+    AfterRename(StateError),
+}
+
+impl ReplaceError {
+    fn into_state_error(self) -> StateError {
+        match self {
+            Self::BeforeRename(error) | Self::AfterRename(error) => error,
+        }
+    }
+}
+
+pub(super) fn durable_replace_phased(path: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
+    durable_replace_with_mode(path, bytes, 0o666)
+}
+
+fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ReplaceError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(test)]
-    replacement_probe(path, ReplaceFault::Start)?;
-    let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));
-    let _cleanup = RemoveOnDrop(tmp.clone());
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(mode)
-        .open(&tmp)?;
-    file.write_all(bytes)?;
-    crate::core::durable::sync(&file)?;
-    #[cfg(test)]
-    {
-        replacement_probe(path, ReplaceFault::BeforeRename)?;
-        replace_fault(ReplaceFault::BeforeRename)?;
-    }
-    std::fs::rename(&tmp, path)?;
-    #[cfg(test)]
-    {
-        replacement_probe(path, ReplaceFault::BeforeDirectorySync)?;
-        replace_fault(ReplaceFault::BeforeDirectorySync)?;
-    }
-    crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
-    #[cfg(test)]
-    replacement_probe(path, ReplaceFault::AfterDirectorySync)?;
-    Ok(())
+    let (_cleanup, _file) = (|| -> Result<_, StateError> {
+        #[cfg(test)]
+        replacement_probe(path, ReplaceFault::Start)?;
+        let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));
+        let cleanup = RemoveOnDrop(tmp.clone());
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        crate::core::durable::sync(&file)?;
+        #[cfg(test)]
+        {
+            replacement_probe(path, ReplaceFault::BeforeRename)?;
+            replace_fault(ReplaceFault::BeforeRename)?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok((cleanup, file))
+    })()
+    .map_err(ReplaceError::BeforeRename)?;
+    (|| -> Result<(), StateError> {
+        #[cfg(test)]
+        {
+            replacement_probe(path, ReplaceFault::BeforeDirectorySync)?;
+            replace_fault(ReplaceFault::BeforeDirectorySync)?;
+        }
+        crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
+        #[cfg(test)]
+        replacement_probe(path, ReplaceFault::AfterDirectorySync)?;
+        Ok(())
+    })()
+    .map_err(ReplaceError::AfterRename)
 }
 
 /// The first attempt directory for `gremlin_id` under the state root.
