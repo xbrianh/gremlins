@@ -400,6 +400,7 @@ pub(crate) async fn run_agent_with_client(
         output_corr_id: corr_id.clone(),
         usage_history,
         prompt: prepared.user_prompt(guidance.as_ref()),
+        compaction_task_prompt: guidance.as_ref().map(|_| prepared.user_prompt(None)),
         label: prepared.name.clone(),
         model: Some(client.model().to_string()),
         on_timeout_prompt: None,

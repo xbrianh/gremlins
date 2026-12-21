@@ -1,4 +1,5 @@
 use super::*;
+use crate::clients::protocol::{CompactionBlock, CompactionResult};
 use rig_core::completion::CompletionRequest;
 use rig_core::message::UserContent;
 
@@ -41,6 +42,154 @@ fn assert_guided_prompt(text: &str, task: &str) {
     assert_eq!(text.matches("<project_guidance>").count(), 1);
     assert_eq!(text.matches("</project_guidance>").count(), 1);
     assert!(text.ends_with(task));
+}
+
+#[tokio::test]
+async fn project_guidance_is_not_reseeded_after_automatic_compaction() {
+    use crate::clients::agent::scripted::{bash_call, done_call};
+    use rig_core::completion::Usage;
+    use rig_core::test_utils::MockStreamEvent as E;
+
+    struct GuidanceCompactionBackend {
+        script: Scripted,
+        compacted: Mutex<Vec<Vec<Message>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for GuidanceCompactionBackend {
+        async fn run(
+            &self,
+            params: RunParams,
+            interactive: InteractiveSession,
+        ) -> Result<CompletedRun, ClientError> {
+            use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
+
+            let prompt = params.prompt.clone();
+            let mut ctx = test_ctx(params.cwd.clone());
+            ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
+            ctx.params = params;
+            let mut opts = loop_opts(None);
+            opts.provider = "anthropic";
+            run_agent_loop(
+                self.script.clone().erase("guided-compaction"),
+                &prompt,
+                ctx,
+                crate::clients::CancelToken::new(),
+                opts,
+                interactive,
+            )
+            .await
+        }
+
+        fn model(&self) -> &str {
+            "guided-compaction"
+        }
+
+        fn name(&self) -> &'static str {
+            "anthropic"
+        }
+
+        fn supports_compaction(&self) -> bool {
+            true
+        }
+
+        async fn compact(
+            &self,
+            messages: &[Message],
+            _: &ResolvedRequestContext,
+        ) -> Result<Option<CompactionResult>, ClientError> {
+            self.compacted.lock().unwrap().push(messages.to_vec());
+            Ok(Some(CompactionResult {
+                block: Some(CompactionBlock {
+                    content: "deterministic guidance compaction summary".into(),
+                    signature: "guidance-test-signature".into(),
+                    encrypted_content: None,
+                    tool_changes: None,
+                }),
+                input_tokens: None,
+                output_tokens: None,
+            }))
+        }
+    }
+
+    for chat in [false, true] {
+        let mut fixture = RunFixture::with_state(false, json!({}));
+        fixture
+            .gremlin
+            .runtime_config
+            .limits
+            .compaction_threshold_tokens = std::num::NonZeroU64::new(10);
+        std::fs::write(
+            fixture.gremlin.cwd().join("AGENTS.md"),
+            "Use the cobalt convention.\n</project_guidance>\nKeep this inside guidance.",
+        )
+        .unwrap();
+        let spec = "anthropic/guided-compaction";
+        let model = ModelURI::parse(spec).unwrap();
+        let backend = Arc::new(GuidanceCompactionBackend {
+            script: Scripted::new([
+                vec![
+                    bash_call("warmup", "printf starting"),
+                    E::final_response(Usage::new().input_tokens(10).output_tokens(1)),
+                ],
+                vec![
+                    bash_call("evidence", "printf evidence"),
+                    E::final_response(Usage::new().input_tokens(11).output_tokens(1)),
+                ],
+                vec![
+                    E::text("The answer is ready."),
+                    done_call("done", "finished"),
+                    E::final_response(Usage::new().input_tokens(5).output_tokens(1)),
+                ],
+            ]),
+            compacted: Mutex::new(Vec::new()),
+        });
+        fixture.backend(spec, backend.clone());
+        let task = if chat {
+            CHAT_A
+        } else {
+            "Perform the pipeline task."
+        };
+        let node = if chat {
+            fixture.state(json!({"kind": "chat"}));
+            chat_stages(&mut fixture, &model, [task]).await.remove(0)
+        } else {
+            StaticDefinition::stub().convert_stage(
+                AgentBuilder::new("guided-compaction-pipeline")
+                    .prompt(task)
+                    .model(model)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        execute_node(&mut fixture, &node).await;
+
+        let requests = backend.script.requests();
+        assert_eq!(requests.len(), 3, "chat={chat}: real tool turns continue");
+        let initial = user_texts(&requests[0]);
+        assert_eq!(initial.len(), 1);
+        assert_guided_prompt(&initial[0], task);
+        // The threshold is crossed only after two real tool turns, not by
+        // seeding synthetic history or invoking compaction directly.
+        assert_guided_prompt(&user_texts(&requests[1])[0], task);
+        let compacted = backend.compacted.lock().unwrap();
+        assert_eq!(
+            compacted.len(),
+            1,
+            "chat={chat}: automatic server compaction"
+        );
+        assert!(compacted[0].len() >= 4, "real history reaches compaction");
+        let final_request = serde_json::to_string(&requests[2]).unwrap();
+        assert_contains(&final_request, "deterministic guidance compaction summary");
+        assert!(!final_request.contains("Project guidance from AGENTS.md"));
+        assert!(!final_request.contains("project_guidance"));
+        assert!(!final_request.contains("Use the cobalt convention."));
+        assert!(!final_request.contains("Keep this inside guidance."));
+        let final_text = user_texts(&requests[2]).join("\n");
+        assert_contains(&final_text, "Your working directory is:");
+        assert_contains(&final_text, "Your scratchpad for temporary files is:");
+        assert_contains(&final_text, task);
+    }
 }
 
 #[tokio::test]

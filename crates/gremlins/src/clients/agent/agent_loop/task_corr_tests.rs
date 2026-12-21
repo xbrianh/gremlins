@@ -303,6 +303,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
             &model,
             "delegate",
             None,
+            None,
             &runtime,
             &tools::tool_definitions(
                 &crate::clients::tools::runtime::ToolPolicy {
