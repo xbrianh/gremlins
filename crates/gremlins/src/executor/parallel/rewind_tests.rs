@@ -92,6 +92,7 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
     std::fs::write(source.path(), bytes).unwrap();
     child
         .state
+        .store_ref()
         .copy_into_registry(
             &crate::artifacts::uri::Uri::parse(keep).unwrap(),
             source.path(),
@@ -100,9 +101,10 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
         .unwrap();
     child
         .state
-        .write_into_registry(
+        .store_ref()
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse(drop).unwrap(),
-            "unselected",
+            b"unselected",
         )
         .await
         .unwrap();
@@ -160,7 +162,8 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     for key in [keep, drop] {
         source
             .state
-            .write_into_registry(&crate::artifacts::uri::Uri::parse(key).unwrap(), "source")
+            .store_ref()
+            .write_bound_bytes(&crate::artifacts::uri::Uri::parse(key).unwrap(), b"source")
             .await
             .unwrap();
     }
@@ -256,7 +259,11 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     child
         .state
-        .write_into_registry(&crate::artifacts::uri::Uri::parse(keep).unwrap(), "changed")
+        .store_ref()
+        .write_bound_bytes(
+            &crate::artifacts::uri::Uri::parse(keep).unwrap(),
+            b"changed",
+        )
         .await
         .unwrap();
     let selected = GremlinView::from(&child_id).unwrap();

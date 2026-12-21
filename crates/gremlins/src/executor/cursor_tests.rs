@@ -313,7 +313,8 @@ async fn duplicate_publication(agent: bool) {
     std::fs::write(&release, "").unwrap();
     gremlin
         .state
-        .write_into_registry(&Uri::parse("artifact://two.txt").unwrap(), "original")
+        .store_ref()
+        .write_bound_bytes(&Uri::parse("artifact://two.txt").unwrap(), b"original")
         .await
         .unwrap();
     let mut definition = crate::definition::StaticDefinition::from_builder(

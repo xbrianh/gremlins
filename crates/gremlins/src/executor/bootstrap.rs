@@ -133,51 +133,6 @@ fn failure_detail(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
-/// Resolve a bootstrap source value and bind it as the artifact at `uri_str`.
-///
-/// A value that is an already-existing absolute path — or, when relative,
-/// one that exists under `project_root` — is copied into the registry;
-/// anything else is inline text and written. Relative values are deliberately
-/// never checked against the process cwd: a daemon might have a same-named
-/// file in its own working directory, and that must not steal a mixed
-/// `filepath`/`string` inline value. An absent or empty source is an optional
-/// source with nothing to bind, so it is a no-op rather than an error.
-async fn bind_argument(
-    source_key: &str,
-    uri_str: &str,
-    gremlin: &mut Gremlin,
-) -> Result<(), RunError> {
-    let value = match gremlin.stage_inputs.get(source_key) {
-        Some(value) if !value.is_empty() => value.clone(),
-        _ => return Ok(()),
-    };
-
-    let uri = Uri::parse(uri_str).map_err(|error| RunError::BootstrapFailed {
-        exit_code: 1,
-        stderr: error.to_string(),
-    })?;
-
-    let direct = Path::new(&value);
-    let from_project = (!gremlin.project_root.as_os_str().is_empty())
-        .then(|| gremlin.project_root.join(&value))
-        .filter(|path| path.is_file());
-
-    let bound = if direct.is_absolute() && direct.is_file() {
-        gremlin.state.copy_into_registry(&uri, direct).await
-    } else if let Some(path) = from_project {
-        gremlin.state.copy_into_registry(&uri, &path).await
-    } else {
-        gremlin.state.write_into_registry(&uri, &value).await
-    };
-
-    bound
-        .map_err(|error| RunError::BootstrapFailed {
-            exit_code: 1,
-            stderr: error.to_string(),
-        })
-        .map(|_| ())
-}
-
 // ---------------------------------------------------------------------------
 // Definition bootstrap
 // ---------------------------------------------------------------------------
@@ -191,8 +146,7 @@ pub async fn run_definition_bootstrap(
     gremlin: &mut Gremlin,
     skip_launch: bool,
 ) -> Result<(), RunError> {
-    // Snapshot the bootstrap block: binding borrows `gremlin` mutably for
-    // its registry, so the commands cannot stay borrowed from the definition.
+    // Snapshot the bootstrap block before installing effective stage inputs.
     let bootstrap = gremlin.definition.bootstrap().clone();
     let cwd = gremlin.cwd();
     let env = gremlin.env.clone();
@@ -240,7 +194,7 @@ pub async fn run_definition_bootstrap(
         gremlin.stage_inputs = values.clone();
 
         for (source_key, uri) in &bootstrap.bind {
-            bind_argument(source_key, uri, gremlin).await?;
+            gremlin.bind_argument(source_key, uri).await?;
         }
 
         // Output paths are launch-only bindings, not argument values. Prepare

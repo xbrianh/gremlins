@@ -102,7 +102,8 @@ It transfers the shared checked `InactiveRunClaim` directly to
 `Gremlin::put_claimed_artifact`. Only the registry can construct this authority;
 Gremlin borrows its identity to open persisted backing without runtime setup or
 recovery, checks `done`/`stopped`, validates the URI, and publishes through
-`StateData::write_into_registry` while retaining the claim across the await.
+the same backing's borrowed `StateStore::write_bound_bytes` with
+`content.as_bytes()`, retaining the exact claim across the await.
 Handlers receive only the path or an owned error string, never storage authority.
 
 Snapshot refresh uses `RunRegistry::snapshot_run`, rejecting registered runs with

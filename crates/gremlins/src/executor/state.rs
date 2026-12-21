@@ -307,14 +307,6 @@ impl StateData {
     }
     delegate!(pub store, async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>);
-    pub async fn write_into_registry(
-        &self,
-        uri: &Uri,
-        content: &str,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.store.write_bound_bytes(uri, content.as_bytes()).await
-    }
-    delegate!(pub store, async fn copy_into_registry(&self, uri: &Uri, source: &Path) -> Result<String, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn keys(&self) -> Vec<String>);
     delegate!(pub store, async fn fork(&self, child_gremlin_id: &str) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn checkout_registry(&self, keys: &[String]) -> Result<Checkout, Box<dyn std::error::Error>>);

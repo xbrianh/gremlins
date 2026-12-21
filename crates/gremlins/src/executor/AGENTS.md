@@ -329,6 +329,13 @@ transaction.
 
 ### State and artifacts
 
+`Gremlin::bind_argument` owns bootstrap source interpretation: absent or empty
+values do nothing; existing absolute files or relative files under `project_root`
+are copied; other values are inline UTF-8 bytes. It never resolves relative values
+against the daemon cwd. `bootstrap::run_definition_bootstrap` owns launch-only
+binding timing before launch commands and source-default merging, with supplied
+stage inputs taking precedence. Storage only places bytes or copies files.
+
 Every `state.json` mutation goes through `write_state` or `locked_update`
 under an advisory flock; reads are lock-free snapshot reads because every
 mutation is rename-atomic. `StateStore` merges state I/O and the artifact
@@ -345,8 +352,11 @@ JSON object-key selection. Interpolation, run queries and content helpers use th
 reader; storage does not select JSON or decode text for these queries.
 
 `StateStore::write_bound_bytes` places exact bytes, including empty or non-UTF-8
-payloads, and returns the resulting opaque binding. Text callers own encoding;
-`StateData::write_into_registry` is their UTF-8 adapter on the same backing.
+payloads, and returns the resulting opaque binding. Text callers own encoding
+and borrow the existing worker's `StateStore` through `state.store_ref()`; no
+StateData text or copy adapter mediates placement. `run_agent.rs` owns conversation
+serialization and passes `json.as_bytes()` to `write_bound_bytes` on that same
+backing, preserving fresh-slot timing, error mapping and history behavior.
 Filesystem placement validates the canonical path, writes it with `tokio::fs::write`,
 then commits and returns that path. Replacement retains this write-before-commit
 behavior; it adds no atomicity or durability guarantee. Memory encodes bytes in its
@@ -355,7 +365,7 @@ other bindings still use the shared conflict rules. Explicit `commit` remains
 identical-only even for inline bindings. Memory decides replacement inside the same
 registered, guarded map edit as commit, without a separate payload map or pre-read.
 
-`copy_into_registry` defaults to reading exact bytes from the source and awaiting
+`StateStore::copy_into_registry` defaults to reading exact bytes from the source and awaiting
 `write_bound_bytes`. Filesystem stores instead use `tokio::fs::copy` directly,
 preserving permissions. Scoped stores check the destination key before any write
 or copy source I/O, then delegate the exact operation to their inner store;
@@ -678,7 +688,9 @@ Nonhistorical child seeding retains a private scoped checkout across promotion.
 Gremlin iterates its registered keys and asks `Checkout::localized_file` for each
 actual local binding before any edits; the path carries no workspace ownership.
 It refuses an already-bound successor key before writing that key, then awaits
-`StateData::copy_into_registry` with the localized file unchanged. The checkout
+`StateStore::copy_into_registry` borrowed from the same successor's
+`state.store_ref()`, with the localized file unchanged. Gremlin's resume owner
+owns both retained-input and historical-seed copies. The checkout
 stays alive through the last copy, preserving binary bytes and permissions without
 store-to-store access, aliases or prefixes. Import stops at the first error with
 no rollback or retry. Historical seeds continue copying their pinned bindings.
@@ -787,7 +799,7 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
 | Add or change agent stage execution / conversation I/O | `run_agent.rs` + `agent_runner.rs` |
 | Add or change exec stage execution | `run_exec.rs` + `exec_runner.rs` |
 | Change the daemon socket/lock protocol | `executor::socket::GremlinsDaemonLock`, `bind_socket`, `connect_socket` |
-| Change bootstrap behavior / bindings | `bootstrap.rs::run_definition_bootstrap`, `bind_argument` |
+| Change bootstrap behavior / bindings | `bootstrap.rs::run_definition_bootstrap` (timing/defaults), `Gremlin::bind_argument` (source interpretation) |
 | Change exec/agent leaf execution | `exec_runner.rs` / `agent_runner.rs` (`prepare_*` + `commit_*`) |
 | Change agent system prompt | `agent_runner.rs` (`prepare_agent`'s `system_prompt`) and `clients/system_prompts.rs` |
 | Change the `Landscape` tool | `gremlins-landscape/src/lib.rs` (`format_landscape_block_tool`) and `clients/tools/handlers/landscape.rs` |

@@ -546,7 +546,8 @@ mod tests {
         ]) {
             gremlin
                 .state
-                .write_into_registry(&Uri::parse(key).unwrap(), "bytes")
+                .store_ref()
+                .write_bound_bytes(&Uri::parse(key).unwrap(), b"bytes")
                 .await
                 .unwrap();
         }
@@ -593,7 +594,8 @@ mod tests {
         for uri in [&target, &other] {
             gremlin
                 .state
-                .write_into_registry(&Uri::parse(uri).unwrap(), &checkpoint)
+                .store_ref()
+                .write_bound_bytes(&Uri::parse(uri).unwrap(), checkpoint.as_bytes())
                 .await
                 .unwrap();
         }

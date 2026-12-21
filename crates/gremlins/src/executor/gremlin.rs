@@ -858,6 +858,41 @@ impl Gremlin {
         Ok(result)
     }
 
+    /// Bind an input as a project file or verbatim text, never resolving it from process cwd.
+    pub(in crate::executor) async fn bind_argument(
+        &self,
+        source_key: &str,
+        uri_str: &str,
+    ) -> Result<(), RunError> {
+        let value = match self.stage_inputs.get(source_key) {
+            Some(value) if !value.is_empty() => value,
+            _ => return Ok(()),
+        };
+        let uri = Uri::parse(uri_str).map_err(|error| RunError::BootstrapFailed {
+            exit_code: 1,
+            stderr: error.to_string(),
+        })?;
+
+        let direct = Path::new(value);
+        let from_project = (!self.project_root.as_os_str().is_empty())
+            .then(|| self.project_root.join(value))
+            .filter(|path| path.is_file());
+        let store = self.state.store_ref();
+        let bound = if direct.is_absolute() && direct.is_file() {
+            store.copy_into_registry(&uri, direct).await
+        } else if let Some(path) = from_project {
+            store.copy_into_registry(&uri, &path).await
+        } else {
+            store.write_bound_bytes(&uri, value.as_bytes()).await
+        };
+        bound
+            .map_err(|error| RunError::BootstrapFailed {
+                exit_code: 1,
+                stderr: error.to_string(),
+            })
+            .map(|_| ())
+    }
+
     /// Publish to persisted terminal backing while retaining registry authority.
     pub(in crate::executor) async fn put_claimed_artifact(
         claim: InactiveRunClaim,
@@ -878,7 +913,8 @@ impl Gremlin {
         let uri =
             Uri::parse(artifact).map_err(|e| format!("invalid artifact URI {artifact:?}: {e}"))?;
         let result = state
-            .write_into_registry(&uri, content)
+            .store_ref()
+            .write_bound_bytes(&uri, content.as_bytes())
             .await
             .map_err(|e| format!("failed to write artifact {artifact:?}: {e}"));
         drop(claim);
@@ -1086,7 +1122,7 @@ impl Gremlin {
             .then(|| PathBuf::from(&recorded_path))
             .map(|path| path.canonicalize().unwrap_or(path));
 
-        // `stage_inputs` is what bootstrap's `bind_argument` resolves against;
+        // `stage_inputs` is what this worker's `bind_argument` resolves against;
         // an absent or null field is an empty map, exactly as the Python
         // `state_json.get("stage_inputs") or {}` read it.
         let stage_inputs: HashMap<String, String> = state_data
@@ -2169,7 +2205,8 @@ mod tests {
         let parent_note = Uri::parse("artifact://note.txt").unwrap();
         parent
             .state
-            .write_into_registry(&parent_note, "hello")
+            .store_ref()
+            .write_bound_bytes(&parent_note, b"hello")
             .await
             .unwrap();
 

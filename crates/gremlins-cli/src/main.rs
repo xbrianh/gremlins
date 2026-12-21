@@ -1692,10 +1692,9 @@ async fn prepare_launch(
         StaticDefinition::from_source_file(&definition_path, model_override.as_deref(), &settings)
             .map_err(|e| InvalidInvocation(format!("invalid definition: {e}")))?;
 
-    // Resolve `filepath`-typed bootstrap sources to absolute paths so the
-    // daemon can bind them regardless of its own working directory. The
-    // precedence mirrors `gremlins::executor::bootstrap::bind_argument`: the
-    // invoking cwd wins, then `project_root`.
+    // The CLI resolves `filepath` inputs before dispatch because
+    // `Gremlin::bind_argument` never searches the daemon's cwd for relative
+    // values. CLI policy tries the invoking cwd before `project_root`.
     let resolved_args = match &gremlin_def.bootstrap.source {
         Some(source) => {
             let cwd = std::env::current_dir()
@@ -1835,12 +1834,10 @@ async fn validate(
 /// Rewrite `--key value` args so that `filepath`-typed bootstrap sources carry
 /// absolute paths. Other args pass through verbatim, in order.
 ///
-/// Resolution precedence mirrors `gremlins::executor::bootstrap::bind_argument`:
-/// an already-absolute path is kept as-is; otherwise the value is rooted at
-/// `cwd` when that names an existing file, then at `project_root` when that
-/// names an existing file. Values that resolve to no existing file are left
-/// untouched so validation still reports the original `expected an existing
-/// file` error.
+/// CLI resolution policy keeps an already-absolute path as-is; otherwise it
+/// tries relative files under the invoking `cwd`, then under `project_root`.
+/// Values that resolve to no existing file are left untouched so validation
+/// still reports the original `expected an existing file` error.
 fn resolve_filepath_args(
     args: &[String],
     source: &bootstrap::InputSources,
@@ -1869,11 +1866,11 @@ fn resolve_filepath_args(
     resolved
 }
 
-/// Resolve one `filepath` source value to an absolute path, mirroring
-/// `bind_argument`'s cwd-first, then `project_root` precedence. A relative
-/// `project_root` is anchored to `cwd` before joining so the resulting path is
-/// absolute even when `GREMLINS_PROJECT_ROOT` (or an equivalent override) is
-/// relative.
+/// Resolve one `filepath` source value using CLI policy: keep absolute values,
+/// try relative files under the invoking `cwd` then `project_root`, and leave
+/// unmatched values unchanged for validation. A relative `project_root` is
+/// anchored to `cwd` before joining so the resulting path is absolute even
+/// when `GREMLINS_PROJECT_ROOT` (or an equivalent override) is relative.
 fn resolve_filepath_value(value: &str, project_root: &Path, cwd: &Path) -> String {
     let path = Path::new(value);
     if path.is_absolute() {

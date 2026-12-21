@@ -206,9 +206,12 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
     if stale {
         gremlin
             .state
-            .write_into_registry(
+            .store_ref()
+            .write_bound_bytes(
                 &Uri::parse(&uri).unwrap(),
-                &conversation_to_json(&[Message::user("obsolete checkpoint")], None).unwrap(),
+                conversation_to_json(&[Message::user("obsolete checkpoint")], None)
+                    .unwrap()
+                    .as_bytes(),
             )
             .await
             .unwrap();
@@ -237,9 +240,12 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         // Legacy unscoped checkpoints must not leak into an unscoped resume.
         gremlin
             .state
-            .write_into_registry(
+            .store_ref()
+            .write_bound_bytes(
                 &Uri::parse(&uri).unwrap(),
-                &conversation_to_json(&[Message::user("obsolete checkpoint")], None).unwrap(),
+                conversation_to_json(&[Message::user("obsolete checkpoint")], None)
+                    .unwrap()
+                    .as_bytes(),
             )
             .await
             .unwrap();

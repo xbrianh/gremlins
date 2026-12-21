@@ -259,9 +259,10 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
     let root = sandbox.path();
     gremlin
         .state
-        .write_into_registry(
+        .store_ref()
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
-            "present",
+            b"present",
         )
         .await
         .unwrap();
@@ -301,9 +302,10 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     let (sandbox, seed) = GremlinBuilder::new([]).build();
     let root = sandbox.path();
     seed.state
-        .write_into_registry(
+        .store_ref()
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
-            "present",
+            b"present",
         )
         .await
         .unwrap();
@@ -356,9 +358,10 @@ async fn admitted_exec_retry_runs_even_after_guard_is_registered() {
     assert_eq!(count(root, "runs"), 1);
     first
         .state
-        .write_into_registry(
+        .store_ref()
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
-            "present",
+            b"present",
         )
         .await
         .unwrap();
@@ -426,9 +429,10 @@ async fn rewind_into_guarded_parallel_branch_reaches_target() {
         .build()
         .unwrap()];
     seed.state
-        .write_into_registry(
+        .store_ref()
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
-            "present",
+            b"present",
         )
         .await
         .unwrap();
@@ -509,9 +513,10 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
         .is_err());
     still_missing
         .state
-        .write_into_registry(
+        .store_ref()
+        .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse("artifact://required.txt").unwrap(),
-            "provided",
+            b"provided",
         )
         .await
         .unwrap();

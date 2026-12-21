@@ -378,6 +378,7 @@ impl Gremlin {
                         .map_err(|error| RunError::Message(error.to_string()))?;
                     successor
                         .state
+                        .store_ref()
                         .copy_into_registry(&uri, std::path::Path::new(&binding))
                         .await
                         .map_err(|error| RunError::Message(error.to_string()))?;
@@ -414,6 +415,7 @@ impl Gremlin {
             let uri = crate::artifacts::uri::Uri::parse(&key)
                 .map_err(|error| RunError::Message(error.to_string()))?;
             self.state
+                .store_ref()
                 .copy_into_registry(&uri, &file)
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;

@@ -980,7 +980,8 @@ mod tests {
     async fn register(gremlin: &Gremlin, uri: &str, content: &str) {
         gremlin
             .state
-            .write_into_registry(&Uri::parse(uri).unwrap(), content)
+            .store_ref()
+            .write_bound_bytes(&Uri::parse(uri).unwrap(), content.as_bytes())
             .await
             .unwrap();
     }

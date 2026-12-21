@@ -129,7 +129,8 @@ pub(crate) async fn run_agent_with_client(
                 .map_err(|error| stage_failed(&agent.name, error))?;
             gremlin
                 .state
-                .write_into_registry(&uri, &json)
+                .store_ref()
+                .write_bound_bytes(&uri, json.as_bytes())
                 .await
                 .map_err(|error| stage_failed(&agent.name, error))?;
         }
@@ -533,7 +534,8 @@ pub(crate) async fn run_agent_with_client(
                     .map_err(|error| stage_failed(&prepared.name, error))?;
                 gremlin
                     .state
-                    .write_into_registry(&uri, &json)
+                    .store_ref()
+                    .write_bound_bytes(&uri, json.as_bytes())
                     .await
                     .map_err(|error| stage_failed(&prepared.name, error))?;
             }
