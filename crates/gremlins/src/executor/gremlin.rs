@@ -855,10 +855,10 @@ fn usage_ledger(state: &StateData) -> Result<UsageLedger, StateError> {
 impl Gremlin {
     /// Read metadata without loading the definition or initializing the runtime.
     pub fn status_view(&self) -> GremlinStatus {
-        let mut view = GremlinStatus::from_tree(
+        let mut view = GremlinStatus::persisted(
             self.id.as_str(),
             &self.state.state_tree(),
-            self.state.state_dir(),
+            self.state.store_ref(),
         );
         view.project_root = self.project_root.clone();
         view.workdir = self

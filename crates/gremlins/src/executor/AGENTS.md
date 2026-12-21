@@ -69,7 +69,14 @@ The view retains validated backing without runtime setup or recovery; `status_vi
 is an open-time snapshot, while log, marker, exit, tries, definition,
 active invocation and usage ledger reads are live. `active_invocations()` returns typed,
 sorted entries using the shared persisted running/orphan/terminal status policy, not
-cached open-time status. `usage_ledger()` snapshots `NativeJournal` without recovery,
+cached open-time status. Only recorded running status probes `try_exists(FINISHED_MARKER)`
+on that exact backing; only confirmed absence permits a dead-process check. Presence
+or a probe error retains running. Registered observations force running from their
+checkpoint without marker or process checks. State, artifact and named log locations
+are independent presentation-only values rendered by the selected backing; never
+infer one from another or probe a displayed path. Listings retain the locations and
+confirmed-absence fact captured by their single discovery selection.
+`usage_ledger()` snapshots `NativeJournal` without recovery,
 projection writes or runtime setup; it shares a private helper with the executor's
 `Gremlin::usage_ledger()`. Keep `GremlinView` backing private; observers use typed
 view methods, while raw store assertions belong to writer-side fixtures. Operational log
@@ -144,7 +151,11 @@ Named blobs are whole values, never file-like handles. `read_blob(name)` blocks
 and returns all bytes; a missing blob is a NotFound I/O error.
 `publish_blob_if_absent(name, bytes)` atomically publishes a complete blob and
 returns false when the name already exists. `delete_blob` removes a blob and
-`exists` checks presence. `StateData::read_definition` returns the committed
+`try_exists` validates the name and checks presence without reading contents,
+preserving lookup errors; `exists` is the shared lossy false-on-error convenience.
+`state_uri_display`, `artifact_uri_display` and `blob_uri_display` describe the
+backing's independent locations for presentation only, including directoryless stores.
+`StateData::read_definition` returns the committed
 immutable definition revision, not the editable `definition.json` file.
 
 Command logs are append-only streams.

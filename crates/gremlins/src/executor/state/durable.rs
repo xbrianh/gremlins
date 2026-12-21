@@ -115,7 +115,12 @@ struct AttemptCandidate {
 }
 
 /// Select the latest attempt per identity before omitting closed or unreadable winners.
-pub(in crate::executor) fn discover_open_attempts() -> Vec<super::DiscoveredAttempt> {
+/// Capture presentation-only locations, including the caller-selected blob, from
+/// that same directory without opening the blob. Marker absence is confirmed
+/// only by a successful lookup; lookup errors do not imply absence.
+pub(in crate::executor) fn discover_open_attempts(
+    blob_name: &str,
+) -> Vec<super::DiscoveredAttempt> {
     let root = config::state_root();
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
@@ -170,6 +175,7 @@ pub(in crate::executor) fn discover_open_attempts() -> Vec<super::DiscoveredAtte
                 id,
                 snapshot,
                 display_artifact_dir: dir.join("artifacts"),
+                display_blob: dir.join(blob_name),
                 finished_marker_absent: super::finished_marker_absent(&dir),
                 display_state_dir: dir,
             })

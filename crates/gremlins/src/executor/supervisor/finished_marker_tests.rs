@@ -170,7 +170,7 @@ impl StateStore for CountingStore {
     }
     delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
     delegate!(inner, fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>);
-    delegate!(inner, fn exists(&self, name: &str) -> bool);
+    delegate!(inner, fn try_exists(&self, name: &str) -> Result<bool, StateError>);
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
         if name == FINISHED_MARKER {
             self.terminal_writes.fetch_add(1, Ordering::SeqCst);
@@ -199,6 +199,9 @@ impl StateStore for CountingStore {
             .write_usage_projections(checkpoint, jsonl, token_usage, revision)
             .await
     }
+    delegate!(inner, fn state_uri_display(&self) -> String);
+    delegate!(inner, fn artifact_uri_display(&self) -> String);
+    delegate!(inner, fn blob_uri_display(&self, name: &str) -> String);
     delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
 
     fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError> {

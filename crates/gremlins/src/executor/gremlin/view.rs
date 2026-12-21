@@ -56,6 +56,7 @@ impl RegisteredObservation {
                 &tree,
                 state.store_ref().state_uri_display().into(),
                 state.store_ref().artifact_uri_display().into(),
+                state.store_ref().blob_uri_display(RUN_LOG_BLOB).into(),
                 state.stage_error(),
             ))
         };
@@ -145,9 +146,10 @@ impl<S> GremlinView<S> {
         super::definition_snapshot_from_store(self.state.store_ref())
     }
 
-    /// Read current typed invocations using persisted running/orphan/terminal status policy.
+    /// Read a fresh tree and checked marker presence from the selected backing.
+    /// Only confirmed absence permits orphan classification; probe errors retain running.
     pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
-        super::status::active_invocations(&self.state.state_tree(), &self.state.state_dir())
+        super::status::active_invocations(&self.state.state_tree(), self.state.store_ref())
     }
 
     /// Read current native accounting without recovery, writes, or runtime initialization.
@@ -155,7 +157,8 @@ impl<S> GremlinView<S> {
         super::usage_ledger(&self.state)
     }
 
-    /// Return the status snapshot taken at open, including paths and current-attempt bail details.
+    /// Return the status snapshot taken at open, including display-only locations
+    /// and current-attempt bail details.
     pub fn status_view(self) -> S {
         self.status
     }
@@ -166,7 +169,7 @@ pub(super) fn persisted_status(
     state: &StateData,
     tree: &Map<String, Value>,
 ) -> GremlinStatus {
-    let mut status = GremlinStatus::from_tree(id, tree, state.state_dir());
+    let mut status = GremlinStatus::persisted(id, tree, state.store_ref());
     status.project_root = project_root_from_tree(tree);
     status.bail_info = state.stage_error();
     status

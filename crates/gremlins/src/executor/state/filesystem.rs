@@ -410,11 +410,9 @@ impl StateStore for FileSystemStateStore {
         Ok(names)
     }
 
-    fn exists(&self, name: &str) -> bool {
-        if validate_blob_name(name).is_err() {
-            return false;
-        }
-        self.root.path().join(name).exists()
+    fn try_exists(&self, name: &str) -> Result<bool, StateError> {
+        validate_blob_name(name)?;
+        Ok(self.root.path().join(name).try_exists()?)
     }
 
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
@@ -1021,6 +1019,10 @@ impl StateStore for FileSystemStateStore {
 
     fn artifact_uri_display(&self) -> String {
         self.artifact_dir().display().to_string()
+    }
+
+    fn blob_uri_display(&self, name: &str) -> String {
+        self.root.path().join(name).display().to_string()
     }
 }
 

@@ -375,8 +375,14 @@ pub trait StateStore: Send + Sync + Debug {
     /// empty list when nothing matches. An empty prefix lists all blobs.
     fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>;
 
-    /// Check whether a named blob exists without creating it.
-    fn exists(&self, name: &str) -> bool;
+    /// Check presence of a named entry without opening or reading it.
+    /// `Ok(false)` confirms absence; lookup and name-validation errors remain errors.
+    fn try_exists(&self, name: &str) -> Result<bool, StateError>;
+
+    /// Lossy presence check: lookup errors are treated as absence.
+    fn exists(&self, name: &str) -> bool {
+        self.try_exists(name).unwrap_or(false)
+    }
 
     /// Publish a complete blob without replacing an existing winner.
     /// Returns true if created, false if the name already exists.
@@ -587,15 +593,15 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Opaque, human-readable description of the store's state location.
     /// Not a path — callers must not parse this into a path and perform I/O.
-    fn state_uri_display(&self) -> String {
-        String::new()
-    }
+    fn state_uri_display(&self) -> String;
 
     /// Opaque, human-readable description of the store's artifact location.
     /// Not a path — callers must not parse this into a path and perform I/O.
-    fn artifact_uri_display(&self) -> String {
-        String::new()
-    }
+    fn artifact_uri_display(&self) -> String;
+
+    /// Presentation-only description of a named blob on this backing.
+    /// Rendering does not probe presence; callers must not use it for I/O.
+    fn blob_uri_display(&self, name: &str) -> String;
 }
 
 // ---------------------------------------------------------------------------

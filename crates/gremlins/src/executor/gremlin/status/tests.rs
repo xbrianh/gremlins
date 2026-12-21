@@ -133,6 +133,62 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         );
         assert_eq!(store.state_tree(), before);
     }
+
+    const ID: &str = "gr-active-directoryless";
+    const RESOLVER: &str = "active_invocations_directoryless";
+    struct ResolverGuard;
+    impl Drop for ResolverGuard {
+        fn drop(&mut self) {
+            state::StateData::unregister_backend_resolver(RESOLVER);
+        }
+    }
+    let store = state::directoryless_store();
+    store
+        .write_state(
+            json!({
+                "id": ID, "status": "running", "pid": dead_pid,
+                "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+    let backing = store.clone();
+    let _resolver = ResolverGuard;
+    state::StateData::register_backend_resolver(RESOLVER, move |id| {
+        (id == ID).then(|| Ok(Box::new(backing.clone()) as Box<dyn StateStore + Send + Sync>))
+    });
+    let view = GremlinView::from(ID).unwrap();
+    assert!(view.active_invocations().is_empty());
+    assert!(store.publish_blob_if_absent(FINISHED_MARKER, b"").unwrap());
+    assert_eq!(
+        view.active_invocations(),
+        vec![ActiveInvocation {
+            stage_run_id: "run".into(),
+            stage: "test".into(),
+            stage_type: "exec".into(),
+        }]
+    );
+    assert_eq!(view.status_view().status, "orphan");
+    let fresh = GremlinView::from(ID).unwrap().status_view();
+    assert_eq!(fresh.status, "running");
+    let displays = [
+        store.state_uri_display(),
+        store.artifact_uri_display(),
+        store.blob_uri_display(RUN_LOG_BLOB),
+    ];
+    assert!(displays.iter().all(|display| !display.is_empty()));
+    assert_ne!(displays[0], displays[1]);
+    assert_ne!(displays[0], displays[2]);
+    assert_ne!(displays[1], displays[2]);
+    assert_eq!(fresh.state_dir, PathBuf::from(&displays[0]));
+    assert_eq!(fresh.artifact_dir(), PathBuf::from(&displays[1]));
+    assert_eq!(fresh.log_file(), PathBuf::from(&displays[2]));
+    for output in [fresh.common_json(), fresh.info_json()] {
+        assert_eq!(output["state_dir"], displays[0]);
+        assert_eq!(output["artifact_dir"], displays[1]);
+    }
+    assert_eq!(fresh.info_json()["log_file"], displays[2]);
 }
 
 #[test]
@@ -154,8 +210,22 @@ fn usage_reads_all_six_counts_for_persisted_and_live_status() {
         turns: Some(6),
     };
     for view in [
-        GremlinStatus::from_tree("usage", tree, PathBuf::new()),
-        GremlinStatus::live("usage", tree, PathBuf::new(), PathBuf::new(), None),
+        GremlinStatus::project(
+            "usage",
+            tree,
+            "state:fixture".into(),
+            "artifacts:fixture".into(),
+            "blob:fixture-log".into(),
+            "done".into(),
+        ),
+        GremlinStatus::live(
+            "usage",
+            tree,
+            "state:live".into(),
+            "artifacts:live".into(),
+            "blob:live-log".into(),
+            None,
+        ),
     ] {
         assert_eq!(view.usage, expected);
     }
@@ -164,7 +234,14 @@ fn usage_reads_all_six_counts_for_persisted_and_live_status() {
 #[test]
 fn usage_leaves_missing_reasoning_unknown() {
     let tree = json!({"token_usage": {"prompt_tokens": 0, "completion_tokens": 12}});
-    let view = GremlinStatus::from_tree("usage", tree.as_object().unwrap(), PathBuf::new());
+    let view = GremlinStatus::project(
+        "usage",
+        tree.as_object().unwrap(),
+        "state:fixture".into(),
+        "artifacts:fixture".into(),
+        "blob:fixture-log".into(),
+        "done".into(),
+    );
     assert_eq!(
         view.usage,
         RunUsage {
@@ -187,12 +264,27 @@ fn usage_rejects_invalid_counts() {
         }),
     ] {
         let tree = json!({"token_usage": raw});
-        let view = GremlinStatus::from_tree("usage", tree.as_object().unwrap(), PathBuf::new());
+        let view = GremlinStatus::project(
+            "usage",
+            tree.as_object().unwrap(),
+            "state:fixture".into(),
+            "artifacts:fixture".into(),
+            "blob:fixture-log".into(),
+            "done".into(),
+        );
         assert_eq!(view.usage, RunUsage::default());
     }
     let tree = Map::new();
     assert_eq!(
-        GremlinStatus::from_tree("usage", &tree, PathBuf::new()).usage,
+        GremlinStatus::project(
+            "usage",
+            &tree,
+            "state:fixture".into(),
+            "artifacts:fixture".into(),
+            "blob:fixture-log".into(),
+            "done".into()
+        )
+        .usage,
         RunUsage::default()
     );
 }
@@ -526,8 +618,14 @@ fn invalid_optional_fields_preserve_recorded_json() {
         json!({"pid": "123", "exit_code": i64::MIN, "ended_at": {"raw": "end"}}),
         json!({"pid": 1.5, "exit_code": 2.5, "ended_at": ["end"]}),
     ] {
-        let view =
-            GremlinStatus::from_tree("gr-test", recorded.as_object().unwrap(), PathBuf::new());
+        let view = GremlinStatus::project(
+            "gr-test",
+            recorded.as_object().unwrap(),
+            "state:fixture".into(),
+            "artifacts:fixture".into(),
+            "blob:fixture-log".into(),
+            "done".into(),
+        );
         assert_eq!(view.pid(), None);
         assert_eq!(view.exit_code(), None);
         assert_eq!(view.ended_at(), None);
@@ -545,8 +643,14 @@ fn missing_and_null_optional_fields_serialize_as_null() {
         json!({}),
         json!({"pid": null, "exit_code": null, "ended_at": null}),
     ] {
-        let view =
-            GremlinStatus::from_tree("gr-test", recorded.as_object().unwrap(), PathBuf::new());
+        let view = GremlinStatus::project(
+            "gr-test",
+            recorded.as_object().unwrap(),
+            "state:fixture".into(),
+            "artifacts:fixture".into(),
+            "blob:fixture-log".into(),
+            "done".into(),
+        );
         assert_eq!(view.pid(), None);
         assert_eq!(view.exit_code(), None);
         assert_eq!(view.ended_at(), None);
@@ -567,8 +671,14 @@ fn optional_display_preserves_recorded_values() {
         (json!(false), "false"),
     ] {
         let tree = json!({"pid": value, "exit_code": value, "ended_at": value});
-        let view =
-            GremlinStatus::from_tree("gr-display", tree.as_object().unwrap(), PathBuf::new());
+        let view = GremlinStatus::project(
+            "gr-display",
+            tree.as_object().unwrap(),
+            "state:fixture".into(),
+            "artifacts:fixture".into(),
+            "blob:fixture-log".into(),
+            "done".into(),
+        );
         assert_eq!(view.pid_display(), expected);
         assert_eq!(view.exit_code_display(), expected);
         assert_eq!(view.ended_at_display(), expected);
@@ -603,6 +713,7 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
         tree,
         PathBuf::from("/state"),
         PathBuf::from("/independent-artifacts"),
+        PathBuf::from("/independent-log"),
         Some(bail.clone()),
     );
     assert_eq!(view.status, "running");
@@ -617,15 +728,21 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
     assert_eq!(view.ended_at(), Some("end"));
     assert_eq!(view.common_json()["status"], "running");
     assert_eq!(view.common_json()["artifact_dir"], "/independent-artifacts");
+    assert_eq!(view.info_json()["log_file"], "/independent-log");
     assert_eq!(view.recorded.len(), 3);
     for key in ["ended_at", "exit_code", "pid"] {
         assert_eq!(view.recorded[key], tree[key]);
     }
-    assert!(
-        GremlinStatus::live("gr-live", tree, PathBuf::new(), PathBuf::new(), None)
-            .bail_info
-            .is_none()
-    );
+    assert!(GremlinStatus::live(
+        "gr-live",
+        tree,
+        "state:live".into(),
+        "artifacts:live".into(),
+        "blob:live-log".into(),
+        None
+    )
+    .bail_info
+    .is_none());
 }
 
 #[test]
@@ -633,8 +750,14 @@ fn typed_accessors_accept_numeric_boundaries_without_coercion() {
     for code in [i32::MIN, 0, i32::MAX] {
         for pid in [0, u32::MAX] {
             let tree = json!({"exit_code": code, "pid": pid, "ended_at": ""});
-            let view =
-                GremlinStatus::from_tree("gr-bounds", tree.as_object().unwrap(), PathBuf::new());
+            let view = GremlinStatus::project(
+                "gr-bounds",
+                tree.as_object().unwrap(),
+                "state:fixture".into(),
+                "artifacts:fixture".into(),
+                "blob:fixture-log".into(),
+                "done".into(),
+            );
             assert_eq!(view.exit_code(), Some(code));
             assert_eq!(view.pid(), Some(pid));
             assert_eq!(view.ended_at(), Some(""));
@@ -647,15 +770,19 @@ fn typed_accessors_accept_numeric_boundaries_without_coercion() {
 fn non_utf8_paths_serialize_lossily() {
     use std::os::unix::ffi::OsStringExt;
     let state_dir = std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()).into();
-    let view = GremlinStatus::from_tree("gr-test", &Map::new(), state_dir);
-    assert_eq!(view.artifact_dir(), view.state_dir.join("artifacts"));
-    assert_eq!(view.log_file(), view.state_dir.join("log"));
-    assert_eq!(
-        view.common_json()["artifact_dir"],
-        view.artifact_dir().to_string_lossy().as_ref()
+    let artifact_dir: PathBuf = std::ffi::OsString::from_vec(b"/artifacts/\xfe".to_vec()).into();
+    let log_file: PathBuf = std::ffi::OsString::from_vec(b"/logs/\xfd".to_vec()).into();
+    let view = GremlinStatus::project(
+        "gr-test",
+        &Map::new(),
+        state_dir,
+        artifact_dir.clone(),
+        log_file.clone(),
+        "done".into(),
     );
-    assert_eq!(
-        view.info_json()["log_file"],
-        view.log_file().to_string_lossy().as_ref()
-    );
+    assert_eq!(view.artifact_dir(), artifact_dir);
+    assert_eq!(view.log_file(), log_file);
+    assert_eq!(view.common_json()["state_dir"], "/tmp/\u{fffd}");
+    assert_eq!(view.common_json()["artifact_dir"], "/artifacts/\u{fffd}");
+    assert_eq!(view.info_json()["log_file"], "/logs/\u{fffd}");
 }

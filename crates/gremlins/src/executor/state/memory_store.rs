@@ -245,8 +245,21 @@ impl StateStore for MemoryStore {
         Ok(StreamChunk { len, bytes })
     }
 
-    fn exists(&self, name: &str) -> bool {
-        self.0.lock().unwrap().blobs.contains_key(name)
+    fn try_exists(&self, name: &str) -> Result<bool, StateError> {
+        super::blob_names::validate_blob_name(name)?;
+        Ok(self.0.lock().unwrap().blobs.contains_key(name))
+    }
+
+    fn state_uri_display(&self) -> String {
+        format!("memory-state:{:p}", Arc::as_ptr(&self.0))
+    }
+
+    fn artifact_uri_display(&self) -> String {
+        format!("memory-artifacts:{:p}", Arc::as_ptr(&self.0))
+    }
+
+    fn blob_uri_display(&self, name: &str) -> String {
+        format!("memory-blob:{:p}/{name}", Arc::as_ptr(&self.0))
     }
     fn read_field(&self, field: &str) -> Option<Value> {
         self.state_tree()

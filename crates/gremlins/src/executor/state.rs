@@ -73,7 +73,7 @@ mod revision;
 pub(crate) mod usage_journal;
 pub(super) mod usage_projection;
 
-pub(super) fn finished_marker_absent(state_dir: &Path) -> bool {
+fn finished_marker_absent(state_dir: &Path) -> bool {
     matches!(
         state_dir.join(contracts::FINISHED_MARKER).try_exists(),
         Ok(false)
@@ -95,12 +95,19 @@ pub(super) fn assert_finished_marker_mtime_is_last(data: &StateData) {
     );
 }
 
+/// Directoryless backing for executor tests, without exposing its concrete type.
+#[cfg(test)]
+pub(in crate::executor) fn directoryless_store() -> impl StateStore + Clone + 'static {
+    memory_store::MemoryStore::default()
+}
+
 /// A selected attempt snapshot and display-only locations, without a storage handle.
 pub(super) struct DiscoveredAttempt {
     pub(super) id: String,
     pub(super) snapshot: Map<String, Value>,
     pub(super) display_state_dir: PathBuf,
     pub(super) display_artifact_dir: PathBuf,
+    pub(super) display_blob: PathBuf,
     pub(super) finished_marker_absent: bool,
 }
 
@@ -1768,7 +1775,7 @@ mod tests {
             staged_store.write_state(&initial).unwrap();
             // The staging name sorts after the parent's directory name.
             assert!(staging.path().file_name() > store.root_dir().file_name());
-            let selected = discover_open_attempts();
+            let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
             assert_eq!(selected.len(), 1);
             assert_eq!(selected[0].id, id);
             assert_eq!(selected[0].snapshot, store.state_tree());
@@ -1813,7 +1820,7 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("fork-definition"));
                 assert!(!attempt_dir_path(id, 2).exists());
                 assert_eq!(entries(), before);
-                let selected = discover_open_attempts();
+                let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
                 assert_eq!(selected.len(), 1);
                 assert_eq!(selected[0].id, id);
                 assert_eq!(selected[0].snapshot, initial);
@@ -2013,8 +2020,19 @@ mod tests {
                 names.sort();
                 Ok(names)
             }
-            fn exists(&self, name: &str) -> bool {
-                name == "state.json" || self.1.lock().unwrap().contains_key(name)
+            fn try_exists(&self, name: &str) -> Result<bool, StateError> {
+                validate_blob_name(name)?;
+                let blobs = self.1.lock().unwrap();
+                Ok(name == "state.json" || blobs.contains_key(name))
+            }
+            fn state_uri_display(&self) -> String {
+                "stub-state:checkout".into()
+            }
+            fn artifact_uri_display(&self) -> String {
+                "stub-artifacts:checkout".into()
+            }
+            fn blob_uri_display(&self, name: &str) -> String {
+                format!("stub-blob:checkout/{name}")
             }
             fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
                 validate_blob_name(name)?;

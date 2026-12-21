@@ -170,7 +170,7 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn recover_resume(&self) -> Result<bool, String>);
     delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
     delegate!(inner, fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>);
-    delegate!(inner, fn exists(&self, name: &str) -> bool);
+    delegate!(inner, fn try_exists(&self, name: &str) -> Result<bool, StateError>);
     delegate!(inner, fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>);
     delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);
     delegate!(inner, fn read_str(&self, field: &str) -> String);
@@ -284,4 +284,5 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn clean(&self));
     delegate!(inner, fn state_uri_display(&self) -> String);
     delegate!(inner, fn artifact_uri_display(&self) -> String);
+    delegate!(inner, fn blob_uri_display(&self, name: &str) -> String);
 }
