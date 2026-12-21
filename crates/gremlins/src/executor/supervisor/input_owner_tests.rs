@@ -2,7 +2,9 @@ use super::*;
 use crate::clients::execution_input::{
     ExecutionIdentity, InputCommand, InputReceiver, InputRegistry, InputRevoker,
 };
-use crate::executor::supervisor::{chat, session_task::spawn_session_task, CancelToken};
+use crate::executor::supervisor::{
+    chat, run_registry::LiveInput, session_task::spawn_session_task, CancelToken,
+};
 use crate::model_uri::ModelURI;
 use serde_json::json;
 
@@ -15,6 +17,10 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_saved_kind("pipeline").await
+    }
+
+    async fn with_saved_kind(kind: &str) -> Self {
         let sandbox = crate::test_support::Sandbox::new();
         let run_id = format!("owner-{}", uuid::Uuid::new_v4());
         let gremlin = chat::create_chat_gremlin(
@@ -26,21 +32,23 @@ impl Fixture {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        gremlin
-            .state
-            .patch(&[], json!({"kind":"pipeline"}).as_object().unwrap());
+        if kind != "chat" {
+            gremlin
+                .state
+                .patch(&[], json!({"kind":kind}).as_object().unwrap());
+        }
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let gremlin = registry
             .register_chat_gremlin(run_id.clone(), gremlin, CancelToken::new())
             .await;
         let inputs = InputRegistry::default();
-        registry
-            .get_run_interactive(&run_id)
-            .await
-            .unwrap()
-            .0
-            .set_input_registry(inputs.clone());
+        let interactive = match (kind, registry.get_live_input(&run_id).await.unwrap()) {
+            ("chat", LiveInput::Chat(interactive)) => interactive,
+            ("pipeline", LiveInput::NonChat(interactive)) => interactive,
+            _ => panic!("live input must reflect the saved kind"),
+        };
+        interactive.set_input_registry(inputs.clone());
         Self {
             run_id,
             registry,
@@ -103,15 +111,22 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
         fixture.stop().await;
     }
 
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::with_saved_kind("chat").await;
     let (mut inbox, _revoker) = fixture.inbox();
+    let request = fixture.request();
+    let error = bind_global(&request, &fixture.registry)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error["message"], "chat input requires its owning session");
+    assert_eq!(error["req_id"], "bind");
     let session = spawn_session_task(
         fixture.sandbox.path().to_path_buf(),
         "sess-owner".into(),
         fixture.registry.clone(),
         None,
     );
-    let request = fixture.request();
+    assert!(session.add_chat_id(&fixture.run_id).await);
     let bound = session.bind_input(&request).await.unwrap();
     let reader = BufReader::new(&b"{\"cmd\":\"bail\",\"req_id\":\"buffered\"}\n"[..]);
     let (started, mut ack_started) = mpsc::unbounded_channel();

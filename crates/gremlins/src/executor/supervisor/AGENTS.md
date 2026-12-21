@@ -331,8 +331,17 @@ Retired-run events and stale replies must be ignored.
 - **Display is not input authority.** Bus display/lifecycle frames carry identity
   and descriptive `stage_type`, never a writable capability. Agent type does not
   guarantee backend input support or continued liveness.
-- **Control is exclusive per exact execution.** `session_task::bind_global` and
-  `SessionTaskHandle::bind_input` resolve the live inbox and claim canonical `(run_id, stage_run_id)` in `RunRegistry`; competing
+- **Control is exclusive per exact execution.** `RunRegistry::get_live_input`
+  captures the interactive handle and its exact registered backing in one map
+  lookup under one read lock. After releasing the lock, it consumes the local
+  `GremlinView::registered` status projection to classify only kind `chat` as
+  chat; empty checkpoints, missing kinds and non-string kinds remain non-chat.
+  Only a classified interactive handle escapes, never a store, view or run watch.
+  The registry owns kind classification, not session authorization: `SessionState`
+  owns the trusted chat IDs. The binder checks chat ownership before resolving
+  any inbox or claiming control; global callers have no trusted chat set.
+  `session_task::bind_global` and `SessionTaskHandle::bind_input` resolve that
+  same registration's live inbox and claim canonical `(run_id, stage_run_id)` in `RunRegistry`; competing
   global/session input and targeted chat receive `controller_busy`. The claim's
   release/drop only releases ownership; session closure also releases its claims.
   A bound `detach` releases the claim immediately: `detached` acknowledges release,

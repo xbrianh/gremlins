@@ -97,12 +97,18 @@ pub(crate) struct RunHandle {
     #[allow(dead_code)]
     pub state_tx: watch::Sender<RunState>,
     /// Interactive handle (supervisor → agent loop).
-    pub interactive: InteractiveHandle,
+    interactive: InteractiveHandle,
     /// State store handle for live state inspection, including runs in a
     /// TempDir (ephemeral runs) rather than under config::state_root().
-    pub store: Arc<dyn state::contracts::StateStore + Send + Sync>,
+    store: Arc<dyn state::contracts::StateStore + Send + Sync>,
     /// Exclusive authority for registered terminal completion.
     owner: TerminalOwner,
+}
+
+/// Live input capability classified from its own registered backing.
+pub(super) enum LiveInput {
+    Chat(InteractiveHandle),
+    NonChat(InteractiveHandle),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -385,16 +391,17 @@ impl RunRegistry {
             .and_then(|run| run.background_commands.clone())
     }
 
-    pub(crate) async fn get_run_interactive(
-        &self,
-        id: &str,
-    ) -> Option<(InteractiveHandle, StoreHandle, watch::Receiver<RunState>)> {
-        self.runs.read().await.get(id).map(|run| {
-            (
-                run.interactive.clone(),
-                run.store.clone(),
-                run.state_tx.subscribe(),
-            )
+    pub(super) async fn get_live_input(&self, id: &str) -> Option<LiveInput> {
+        let (interactive, store) = {
+            let runs = self.runs.read().await;
+            runs.get(id)
+                .map(|run| (run.interactive.clone(), run.store.clone()))
+        }?;
+        let status = GremlinView::registered(id, store).status_view();
+        Some(if status.is_ok_and(|status| status.kind == "chat") {
+            LiveInput::Chat(interactive)
+        } else {
+            LiveInput::NonChat(interactive)
         })
     }
 

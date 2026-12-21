@@ -34,7 +34,7 @@ use crate::executor::socket;
 
 use super::chat::CurrentTurn;
 use super::chat_handle::ChatGremlinHandle;
-use super::run_registry::{ControllerClaim, RunRegistry, StoppedRun};
+use super::run_registry::{ControllerClaim, LiveInput, RunRegistry, StoppedRun};
 use super::SessionRegistry;
 use super::{input_rules, lifecycle};
 use crate::clients::execution_input::InputSender;
@@ -99,18 +99,21 @@ async fn resolve_input(
     let run_id = descriptor.run_id();
     let stage_run_id = descriptor.stage_run_id();
     let stage = descriptor.stage();
-    let (interactive, store, _) = registry
-        .get_run_interactive(run_id)
+    let live_input = registry
+        .get_live_input(run_id)
         .await
         .ok_or_else(|| error("run is not live"))?;
-    if store.read_str("kind") == "chat" && !chat_ids.is_some_and(|ids| ids.contains(run_id)) {
-        let message = if request.get("op").and_then(Value::as_str) == Some("chat") {
-            format!("target {run_id}: not owned by this session")
-        } else {
-            "chat input requires its owning session".into()
-        };
-        return Err(error(&message));
-    }
+    let interactive = match live_input {
+        LiveInput::Chat(_) if !chat_ids.is_some_and(|ids| ids.contains(run_id)) => {
+            let message = if request.get("op").and_then(Value::as_str) == Some("chat") {
+                format!("target {run_id}: not owned by this session")
+            } else {
+                "chat input requires its owning session".into()
+            };
+            return Err(error(&message));
+        }
+        LiveInput::Chat(interactive) | LiveInput::NonChat(interactive) => interactive,
+    };
     let (identity, sender) = interactive
         .resolve_input(run_id, stage_run_id, stage)
         .ok_or_else(|| {
