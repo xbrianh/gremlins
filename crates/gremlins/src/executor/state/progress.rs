@@ -433,7 +433,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_publication_matches_join_collisions_and_is_idempotent() {
+    async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempotent() {
         let temp = tempfile::tempdir().unwrap();
         let main = store(&temp.path().join("main"));
         let local = store(&temp.path().join("local"));

@@ -631,6 +631,14 @@ the successor afterward (including import failures). Parallel publishes exit 1
 on that worker and awaits cleanup before returning the combined diagnostics;
 it records parent branch admission only after successful seeding. The child claim
 remains held through preparation and registration, including successor handoff.
+Nonhistorical child seeding retains a private scoped checkout across promotion.
+Gremlin iterates its registered keys and asks `Checkout::localized_file` for each
+actual local binding before any edits; the path carries no workspace ownership.
+It refuses an already-bound successor key before writing that key, then awaits
+`StateData::copy_into_registry` with the localized file unchanged. The checkout
+stays alive through the last copy, preserving binary bytes and permissions without
+store-to-store access, aliases or prefixes. Import stops at the first error with
+no rollback or retry. Historical seeds continue copying their pinned bindings.
 Join commands include failed children with workspaces; cleanup follows the
 durable group-finalized cursor commit, never a failed group.
 

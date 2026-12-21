@@ -4,7 +4,7 @@ use super::contracts::FINISHED_MARKER;
 use super::contracts::{check_writer, BlockingWriters, WriterLease};
 use super::contracts::{
     validate_replacements, Checkout, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, Collision, DurableCheckpointReplacement, MissingArtifact,
+    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact,
     RegisteredCheckpointWriter, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::contracts::{RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
@@ -572,15 +572,6 @@ impl StateStore for FileSystemStateStore {
         uris: &[String],
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         self.missing_artifacts(uris).await
-    }
-
-    async fn join(
-        &self,
-        other: &(dyn StateStore + Sync),
-        collision: Collision,
-        key_prefix: Option<&str>,
-    ) -> Result<usize, Box<dyn std::error::Error>> {
-        self.join(other, collision, key_prefix).await
     }
 
     async fn fork(

@@ -29,7 +29,7 @@ mod backend;
 mod blob_names;
 pub(super) use blob_names::{definition_alias_present, read_definition_archive};
 pub mod contracts;
-use contracts::{Checkout, Collision, MissingArtifact, StateError, StateStore};
+use contracts::{Checkout, MissingArtifact, StateError, StateStore};
 
 mod artifacts;
 mod bindings;
@@ -310,7 +310,6 @@ impl StateData {
     delegate!(pub store, async fn write_into_registry(&self, uri: &Uri, content: &str) -> Result<String, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn copy_into_registry(&self, uri: &Uri, source: &Path) -> Result<String, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn keys(&self) -> Vec<String>);
-    delegate!(pub store, async fn join(&self, other: &(dyn StateStore + Sync), collision: Collision, key_prefix: Option<&str>) -> Result<usize, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn fork(&self, child_gremlin_id: &str) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn checkout_registry(&self, keys: &[String]) -> Result<Checkout, Box<dyn std::error::Error>>);
 
@@ -485,9 +484,7 @@ pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::contracts::{
-        CheckpointWrite, Collision, StateError, StateStore, ACTIVE_INVOCATIONS,
-    };
+    use super::contracts::{CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS};
     use super::fields::as_i64;
     use super::*;
     use crate::test_support::with_sandbox;
@@ -1474,115 +1471,6 @@ mod tests {
         let mut keys = store.keys().await;
         keys.sort();
         assert_eq!(keys, vec!["artifact://a", "artifact://b"]);
-    }
-
-    #[tokio::test]
-    async fn test_join_registry_cases() {
-        let cases = [
-            ("identity", "k1", "v", None),
-            ("with_prefix", "child", "v", Some("parent")),
-            ("with_file_copy", "note.txt", "hello", None),
-        ];
-        for (name, key, value, prefix) in cases {
-            let (_tmp, artifact_dir) = setup_registry();
-            let (_other_tmp, other_dir) = setup_registry();
-            let other = FileSystemStateStore::from_path(other_dir.parent().unwrap().to_path_buf());
-            let src_file = write_file(&other, key, value).await;
-            assert!(Path::new(&src_file).exists(), "{name}: source file");
-            let store =
-                FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
-            let count = store.join(&other, Collision::Error, prefix).await.unwrap();
-            if let Some(prefix) = prefix {
-                assert!(count >= 1, "{name}: count");
-                assert!(
-                    store
-                        .data_uri(&format!("artifact://{prefix}/{key}"))
-                        .await
-                        .is_ok(),
-                    "{name}: prefixed key"
-                );
-            } else {
-                assert_eq!(count, 1, "{name}: count");
-            }
-            let uri = format!("artifact://{key}");
-            assert!(store.data_uri(&uri).await.is_ok(), "{name}: original key");
-            assert_eq!(
-                contracts::ArtifactRead::content(&store, &uri, None)
-                    .await
-                    .unwrap(),
-                value,
-                "{name}: content"
-            );
-            let p = PathBuf::from(store.data_uri(&uri).await.unwrap());
-            assert!(p.exists(), "{name}: destination file");
-            assert_eq!(
-                std::fs::read_to_string(&p).unwrap(),
-                value,
-                "{name}: copied content"
-            );
-        }
-    }
-
-    // --- join: dangling-reference regression test ---
-
-    #[tokio::test]
-    async fn test_join_survives_source_deletion() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (tmp2, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "data.txt", "survive-me").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        store.join(&other, Collision::Error, None).await.unwrap();
-
-        // Delete the source registry's artifact directory.
-        drop(other);
-        drop(tmp2);
-
-        // The destination registry should still be able to read the content.
-        let content = contracts::ArtifactRead::content(&store, "artifact://data.txt", None)
-            .await
-            .unwrap();
-        assert_eq!(content, "survive-me");
-    }
-
-    // --- join: collision mode tests ---
-
-    #[tokio::test]
-    async fn test_join_collision_cases() {
-        let cases = [("error", Collision::Error), ("ignore", Collision::Ignore)];
-        for (name, collision) in cases {
-            let (_tmp, artifact_dir) = setup_registry();
-            let (_other_tmp, other_dir) = setup_registry();
-            let other = FileSystemStateStore::from_path(other_dir.parent().unwrap().to_path_buf());
-            write_file(&other, "dup", "from-other").await;
-            let store =
-                FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
-            write_file(&store, "dup", "existing").await;
-            let result = store.join(&other, collision, None).await;
-            match collision {
-                Collision::Error => assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("duplicate artifact"),
-                    "{name}: duplicate error"
-                ),
-                Collision::Ignore => {
-                    assert_eq!(result.unwrap(), 0, "{name}: duplicate skipped");
-                    assert_eq!(
-                        contracts::ArtifactRead::content(&store, "artifact://dup", None)
-                            .await
-                            .unwrap(),
-                        "existing",
-                        "{name}: existing content"
-                    );
-                }
-            }
-        }
     }
 
     // --- checkout tests ---

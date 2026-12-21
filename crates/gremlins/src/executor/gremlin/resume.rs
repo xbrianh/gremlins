@@ -370,15 +370,7 @@ impl Gremlin {
             .map_err(|(child, error)| (child, RunError::Message(error)))?;
         let imported: Result<(), RunError> = async {
             if let Some(retained) = &retained {
-                successor
-                    .state
-                    .join(
-                        retained.store.as_ref(),
-                        state::contracts::Collision::Error,
-                        None,
-                    )
-                    .await
-                    .map_err(|error| RunError::Message(error.to_string()))?;
+                successor.import_retained_inputs(retained).await?;
             }
             if let Some(source) = seed.source_snapshot {
                 for (key, binding) in source.bindings {
@@ -398,6 +390,35 @@ impl Gremlin {
             Ok(()) => Ok(successor),
             Err(error) => Err((Box::new(successor), error)),
         }
+    }
+
+    async fn import_retained_inputs(
+        &self,
+        retained: &state::contracts::Checkout,
+    ) -> Result<(), RunError> {
+        for key in retained.store.keys().await {
+            let file = retained
+                .localized_file(&key)
+                .await
+                .map_err(|error| RunError::Message(error.to_string()))?;
+            if let Ok(existing) = self.state.data_uri(&key).await {
+                return Err(RunError::Message(
+                    state::contracts::DuplicateArtifact {
+                        key,
+                        existing,
+                        incoming: file.display().to_string(),
+                    }
+                    .to_string(),
+                ));
+            }
+            let uri = crate::artifacts::uri::Uri::parse(&key)
+                .map_err(|error| RunError::Message(error.to_string()))?;
+            self.state
+                .copy_into_registry(&uri, &file)
+                .await
+                .map_err(|error| RunError::Message(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Prepare and publish a resume without releasing the caller's claim.

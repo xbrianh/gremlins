@@ -68,6 +68,79 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
 }
 
 #[tokio::test]
+async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
+    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
+    let child_id = format!("{}.new", parent.id);
+    let registry = parent.runtime_config.registry.as_ref().unwrap();
+    let claim = registry.claim_inactive_run(&child_id).await.unwrap();
+    let mut child = parent
+        .fork(
+            &child_id,
+            parent.id.as_str(),
+            "group",
+            "target",
+            None,
+            parent.definition.clone_box(),
+            None,
+        )
+        .await
+        .unwrap();
+    let keep = "artifact://keep.bin";
+    let drop = "artifact://drop.txt";
+    let bytes = [0x00, 0xff, 0x80, 0x41, 0x0a];
+    let source = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(source.path(), bytes).unwrap();
+    child
+        .state
+        .copy_into_registry(
+            &crate::artifacts::uri::Uri::parse(keep).unwrap(),
+            source.path(),
+        )
+        .await
+        .unwrap();
+    child
+        .state
+        .write_into_registry(
+            &crate::artifacts::uri::Uri::parse(drop).unwrap(),
+            "unselected",
+        )
+        .await
+        .unwrap();
+    std::mem::drop(source);
+    let mut definition = child.definition.clone_box();
+    let stage = definition.next_stage().await.unwrap();
+    let seeded_cursor = cursor_frame(&stage);
+    let frame = json!({
+        "name": "target", "type": "branch", "done": false,
+        "rewind_seed": {
+            "cursor": seeded_cursor,
+            "keys": [keep],
+        },
+    });
+    let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
+    child
+        .admit_fresh_child_claimed(&claim, "outer/group", Some(&seed))
+        .unwrap();
+    let child = child
+        .prepare_rewind_child(seed, &claim)
+        .await
+        .unwrap_or_else(|(_, error)| panic!("{error}"));
+    // The retained checkout has been dropped when preparation returns.
+    assert_eq!(child.state.keys().await, vec![keep.to_owned()]);
+    assert_eq!(
+        child
+            .state
+            .store_ref()
+            .read_bound_bytes(keep)
+            .await
+            .unwrap(),
+        bytes
+    );
+    assert_eq!(child.state.read_field("cursor"), Some(seeded_cursor));
+    std::mem::drop(claim);
+}
+
+#[tokio::test]
 async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
     let source = parent

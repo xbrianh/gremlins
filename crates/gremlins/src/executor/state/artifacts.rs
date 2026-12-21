@@ -2,10 +2,7 @@
 use super::bindings;
 use super::contracts::check_writer;
 use super::contracts::is_file_artifact;
-use super::contracts::join_state_via_content;
-use super::contracts::{
-    ArtifactRead, Checkout, Collision, DuplicateArtifact, MissingArtifact, StateError, StateStore,
-};
+use super::contracts::{ArtifactRead, Checkout, MissingArtifact, StateError, StateStore};
 use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
 use super::filesystem::{FileSystemStateStore, StateRoot};
 use super::scoping::ScopedFileSystemStateStore;
@@ -282,117 +279,6 @@ impl FileSystemStateStore {
             }
         }
         Ok(missing)
-    }
-
-    /// Merge that prefers a direct file copy when `other` is also a
-    /// [`FileSystemStateStore`], falling back to the content-based
-    /// path otherwise.
-    pub async fn join(
-        &self,
-        other: &(dyn StateStore + Sync),
-        collision: Collision,
-        key_prefix: Option<&str>,
-    ) -> Result<usize, Box<dyn std::error::Error>> {
-        // Fast path: both sides are filesystem-backed — copy files directly.
-        // Also try to unwrap a ScopedFileSystemStateStore (the checkout
-        // wrapper) so that merging from a scoped store hits the fast path.
-        let fs: Option<&FileSystemStateStore> = other.as_any().and_then(|a| {
-            a.downcast_ref::<FileSystemStateStore>().or_else(|| {
-                a.downcast_ref::<ScopedFileSystemStateStore>()
-                    .map(|s| &s.inner)
-            })
-        });
-        if let Some(other_fs) = fs {
-            let mut merged = 0usize;
-            for key in other_fs.keys().await {
-                let data_uri = other_fs.data_uri(&key).await.unwrap_or_default();
-                if data_uri.is_empty() {
-                    continue;
-                }
-
-                let bare = key.strip_prefix("artifact://").unwrap_or(&key);
-                let dest_key = if let Some(prefix) = key_prefix {
-                    format!("artifact://{}/{}", prefix, bare)
-                } else {
-                    key.clone()
-                };
-
-                // Collision check on primary destination key.
-                if self.data_uri(&dest_key).await.is_ok() {
-                    match collision {
-                        Collision::Error => {
-                            let existing = self.data_uri(&dest_key).await.unwrap_or_default();
-                            return Err(Box::new(DuplicateArtifact {
-                                key: dest_key,
-                                existing,
-                                incoming: data_uri.clone(),
-                            }));
-                        }
-                        Collision::Ignore => continue,
-                    }
-                }
-
-                // Collision check on original key when prefix is in use.
-                if key_prefix.is_some() && key != dest_key && self.data_uri(&key).await.is_ok() {
-                    match collision {
-                        Collision::Error => {
-                            let existing = self.data_uri(&key).await.unwrap_or_default();
-                            return Err(Box::new(DuplicateArtifact {
-                                key,
-                                existing,
-                                incoming: data_uri.clone(),
-                            }));
-                        }
-                        Collision::Ignore => {
-                            // Fall through — skip the alias below.
-                        }
-                    }
-                }
-
-                // Resolve source path for file artifacts;
-                // register non-file URIs directly.
-                if is_file_artifact(&data_uri) {
-                    let src_path = PathBuf::from(&data_uri);
-
-                    let dest_uri = Uri::parse(&dest_key).map_err(|e| {
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("invalid destination URI {dest_key:?}: {e}"),
-                        ))
-                    })?;
-                    let dest_path_str = self.path_for_uri(&dest_uri).await?;
-                    let dest_path = Path::new(&dest_path_str);
-                    if let Some(parent) = dest_path.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                    tokio::fs::copy(&src_path, dest_path).await?;
-                    self.commit(&dest_key, &dest_path_str).await?;
-                    merged += 1;
-
-                    // Alias under original key.
-                    if key_prefix.is_some() && key != dest_key && self.data_uri(&key).await.is_err()
-                    {
-                        self.commit(&key, &dest_path_str).await?;
-                        merged += 1;
-                    }
-                } else {
-                    // Non-file artifact (e.g. http://, s3://): register the URI
-                    // string directly without a file copy.
-                    self.commit(&dest_key, &data_uri).await?;
-                    merged += 1;
-
-                    if key_prefix.is_some() && key != dest_key && self.data_uri(&key).await.is_err()
-                    {
-                        self.commit(&key, &data_uri).await?;
-                        merged += 1;
-                    }
-                }
-            }
-            return Ok(merged);
-        }
-
-        // Fallback: content-based merge.
-        join_state_via_content(self, other, collision, key_prefix).await
     }
 
     /// Produce a localized store containing only the given keys.

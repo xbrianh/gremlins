@@ -159,10 +159,6 @@ impl StateStore for ScopedFileSystemStateStore {
 
     // --- artifact methods: check key, then delegate ---
 
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
-    }
-
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         self.check_key(key).map_err(|e| MissingArtifact {
             key: format!("{key}: {e}"),

@@ -114,15 +114,6 @@ pub(crate) async fn optional_content(
     }
 }
 
-/// Controls behaviour when a key being merged is already registered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Collision {
-    /// Return a [`DuplicateArtifact`] error.
-    Error,
-    /// Skip the key silently.
-    Ignore,
-}
-
 /// An immutable read of the exact checkpoint bytes, without history replay.
 #[derive(Debug, Clone)]
 pub struct CheckpointSnapshot {
@@ -538,6 +529,18 @@ pub struct Checkout {
     pub artifact_dir: PathBuf,
 }
 
+impl Checkout {
+    /// Return the path for a file localized by `checkout_registry` before any edits.
+    /// The returned path borrows no workspace ownership; keep this checkout alive
+    /// while using it.
+    pub(in crate::executor) async fn localized_file(
+        &self,
+        key: &str,
+    ) -> Result<PathBuf, MissingArtifact> {
+        Ok(PathBuf::from(self.store.data_uri(key).await?))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // StateStore trait — the unified storage backend seam
 // ---------------------------------------------------------------------------
@@ -765,21 +768,6 @@ pub trait StateStore: Send + Sync + Debug {
         Err("artifact existence queries are unsupported by this store".into())
     }
 
-    /// Merge every artifact from `other` into `self`.
-    ///
-    /// When `key_prefix` is set, each key from `other` is registered under
-    /// both `artifact://{prefix}/{bare}` and its original key (if different).
-    /// `collision` controls what happens when a destination key is already
-    /// registered. Returns the number of keys merged.
-    async fn join(
-        &self,
-        other: &(dyn StateStore + Sync),
-        collision: Collision,
-        key_prefix: Option<&str>,
-    ) -> Result<usize, Box<dyn std::error::Error>> {
-        join_state_via_content(self, other, collision, key_prefix).await
-    }
-
     /// Fork this store for a child gremlin.
     ///
     /// Creates the child's state directory, copies parent artifacts,
@@ -852,96 +840,4 @@ pub trait StateStore: Send + Sync + Debug {
     /// Presentation-only description of a named blob on this backing.
     /// Rendering does not probe presence; callers must not use it for I/O.
     fn blob_uri_display(&self, name: &str) -> String;
-}
-
-// ---------------------------------------------------------------------------
-// join_state_via_content — content-based merge fallback
-// ---------------------------------------------------------------------------
-
-/// Content-based merge implementation used by the default
-/// [`StateStore::join`] and as a fallback by backends that
-/// cannot do a direct file-copy optimisation.
-pub(super) async fn join_state_via_content<D: StateStore + Sync + ?Sized>(
-    dest: &D,
-    src: &(dyn StateStore + Sync),
-    collision: Collision,
-    key_prefix: Option<&str>,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    let mut merged = 0usize;
-    for key in src.keys().await {
-        let data_uri = src.data_uri(&key).await.unwrap_or_default();
-        if data_uri.is_empty() {
-            continue;
-        }
-
-        // Snapshot content from the source before we compute destination
-        // keys or check collisions.
-        let content = ArtifactRead::content(src, &key, None)
-            .await
-            .unwrap_or_default();
-
-        let bare = key.strip_prefix("artifact://").unwrap_or(&key);
-        let dest_key = if let Some(prefix) = key_prefix {
-            format!("artifact://{}/{}", prefix, bare)
-        } else {
-            key.clone()
-        };
-
-        // Check for collisions on the primary destination key.
-        if dest.data_uri(&dest_key).await.is_ok() {
-            match collision {
-                Collision::Error => {
-                    let existing = dest.data_uri(&dest_key).await.unwrap_or_default();
-                    return Err(Box::new(DuplicateArtifact {
-                        key: dest_key,
-                        existing,
-                        incoming: data_uri,
-                    }));
-                }
-                Collision::Ignore => continue,
-            }
-        }
-
-        // When a prefix is in use, also check collisions on the
-        // original (un-prefixed) key before committing anything.
-        if key_prefix.is_some() && key != dest_key && dest.data_uri(&key).await.is_ok() {
-            match collision {
-                Collision::Error => {
-                    let existing = dest.data_uri(&key).await.unwrap_or_default();
-                    return Err(Box::new(DuplicateArtifact {
-                        key,
-                        existing,
-                        incoming: data_uri,
-                    }));
-                }
-                Collision::Ignore => {
-                    // Fall through — skip the alias below.
-                }
-            }
-        }
-
-        let dest_uri = Uri::parse(&dest_key).map_err(|e| {
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid destination URI {dest_key:?}: {e}"),
-            ))
-        })?;
-        let _new_path = dest.write_into_registry(&dest_uri, &content).await?;
-        merged += 1;
-
-        // Also register under the original (un-prefixed) key so
-        // downstream stages can reference child artifacts by their
-        // bound URI.
-        if key_prefix.is_some() && key != dest_key && dest.data_uri(&key).await.is_err() {
-            let alias_uri = Uri::parse(&key).map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid alias URI {key:?}: {e}"),
-                ))
-            })?;
-            dest.write_into_registry(&alias_uri, &content).await?;
-            merged += 1;
-        }
-    }
-    Ok(merged)
 }

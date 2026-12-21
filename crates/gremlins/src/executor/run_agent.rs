@@ -567,7 +567,7 @@ pub(crate) async fn run_agent_with_client(
         }
 
         // Completion (including attachment output) must follow durable
-        // accounting, artifact commit, and registry merge, not just the model loop.
+        // accounting and artifact publication, not just the model loop.
         emit_corr_event(
             &corr_id,
             EventKind::Done {
