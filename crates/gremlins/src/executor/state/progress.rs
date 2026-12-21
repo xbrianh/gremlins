@@ -4,13 +4,13 @@ use super::bindings;
 #[cfg(test)]
 use super::contracts::StateStore;
 use super::contracts::{CancellationToken, CheckpointAppend, StateError};
-use super::durable::{acquire_lock, durable_replace_phased, read_json_map, ReplaceError};
+use super::durable::{acquire_lock, read_json_map};
 use super::fields::now_stamp;
-use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, WriterLease};
+use super::filesystem::{FileSystemStateStore, WriterLease};
 use super::projection;
+use super::staging::{check_cancel, StagedPublication};
 use crate::definition::ExecutorStage;
 use serde_json::{Map, Value};
-use std::fs::File;
 
 /// Durable structural frame used to reconstruct ordinary resume dispatch.
 pub(crate) fn cursor_frame(stage: &ExecutorStage) -> Value {
@@ -303,20 +303,6 @@ pub(super) async fn publish_outputs(
         .await
 }
 
-fn check_cancel(
-    lease: &WriterLease,
-    cancellation: &Option<CancellationToken>,
-) -> Result<(), StateError> {
-    check_writer(lease)?;
-    if cancellation
-        .as_ref()
-        .is_some_and(|token| token.is_cancelled())
-    {
-        return Err(StateError::Other("stage publication cancelled".into()));
-    }
-    Ok(())
-}
-
 fn publish_sync(
     lease: &WriterLease,
     store: &FileSystemStateStore,
@@ -335,34 +321,21 @@ fn publish_sync(
             .map(|(primary, alias, source)| (primary, Some(alias), source))
             .collect(),
     };
-    check_cancel(lease, &cancellation)?;
-    std::fs::create_dir_all(store.artifact_dir())?;
-    // Private, uniquely named files are never overwritten. Failures before rename
-    // remove this directory. Abrupt process termination can leave unreachable publication
-    // directories; they are harmless orphans, not registry bindings.
-    let staging = tempfile::Builder::new()
-        .prefix("publication-")
-        .tempdir_in(store.artifact_dir())?;
-    let mut staged = Vec::new();
-    for (index, (primary, alias, source)) in outputs.into_iter().enumerate() {
-        check_cancel(lease, &cancellation)?;
-        let destination = if is_file_artifact(&source) {
-            let path = staging.path().join(index.to_string());
-            std::fs::copy(&source, &path)?;
-            crate::core::durable::sync(&File::open(&path)?)?;
-            path.to_string_lossy().into_owned()
-        } else {
-            source.clone()
-        };
-        staged.push((primary, alias, source, destination));
-    }
-    crate::core::durable::sync(&File::open(staging.path())?)?;
-    crate::core::durable::sync(&File::open(store.artifact_dir())?)?;
-    check_cancel(lease, &cancellation)?;
+    let (staging, destinations) = StagedPublication::prepare(
+        store,
+        outputs.iter().map(|(_, _, source)| source.as_str()),
+        lease,
+        &cancellation,
+    )?;
+    let staged = outputs
+        .into_iter()
+        .zip(destinations)
+        .map(|((primary, alias, source), destination)| (primary, alias, source, destination))
+        .collect();
 
-    // Copy and sync even potentially colliding outputs before locking. This may
-    // waste staging I/O (or report a source error before discovering a collision),
-    // but large artifacts must not block unrelated registry/state writers.
+    // Prepare even potentially colliding outputs before locking. This may report
+    // a source error before discovering a collision, but preparation must not
+    // block unrelated registry/state writers.
     // All registry writers take locks in this order, entirely off the runtime.
     let rp = store.registry_path();
     if let Some(parent) = rp.parent() {
@@ -387,17 +360,7 @@ fn publish_sync(
     let bytes = serde_json::to_vec(&state)?;
     store.append_checkpoint_locked(&append)?;
     check_cancel(lease, &cancellation)?;
-    match durable_replace_phased(&sf, &bytes) {
-        Ok(()) => {
-            let _ = staging.keep();
-            Ok(())
-        }
-        Err(ReplaceError::AfterRename(error)) => {
-            let _ = staging.keep();
-            Err(error)
-        }
-        Err(ReplaceError::BeforeRename(error)) => Err(error),
-    }
+    staging.install(&sf, &bytes)
 }
 
 #[cfg(test)]

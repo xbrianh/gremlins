@@ -4,9 +4,10 @@
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives, `artifacts` registry operations, and `scoping` access
 //! restrictions. Private `bindings` owns pure effective-read, reconciliation and
-//! publication rules over in-memory maps. `progress` owns staging and atomic
-//! cursor/output publication, planning bindings under registry then state locks
-//! held through commit; `resume` owns definition/state recovery transactions.
+//! publication rules over in-memory maps. `progress` owns target association and
+//! atomic cursor/output publication under registry then state locks held through
+//! commit. Private `staging` owns payload preparation, cleanup and retention through
+//! checkpoint installation; `resume` owns definition/state recovery transactions.
 //! Reads are rename-atomic snapshots. Accounting owns usage journal reads and
 //! folding and publication planning over generic blob and stream reads. Storage
 //! conditionally publishes opaque reserved-blob replacements before a complete
@@ -36,6 +37,7 @@ mod durable;
 pub(in crate::executor) use durable::log_policy_fixture;
 mod fields;
 mod filesystem;
+mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]
 pub(crate) mod watch_fixture;
