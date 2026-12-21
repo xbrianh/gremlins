@@ -790,7 +790,7 @@ mod tests {
         chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
         persist_chat_conversation_turn, read_chat_conversation,
     };
-    use crate::executor::gremlin::RuntimeConfig;
+    use crate::executor::gremlin::{GremlinView, RuntimeConfig};
     use crate::executor::run_agent::resolve_task_models;
     use crate::executor::test_harness::{exec, usage_rows, GremlinBuilder};
     use crate::task_kind::TaskKind;
@@ -1958,7 +1958,7 @@ test "{result}" = "{seed}" && printf '%s' "{result}" > {checked}
                 }
                 let ordinal = (pass - 1) * 2 + inner;
                 let child_id = format!("{}.fanout.{ordinal}.reader", gremlin.id);
-                let child = Gremlin::from(&child_id).unwrap();
+                let child = GremlinView::from(&child_id).unwrap();
                 let snapshot = child.definition_snapshot().unwrap();
                 let expanded = snapshot.to_expanded_json();
                 let inputs = &expanded["stages"][0]["interpolation"]["inputs"];

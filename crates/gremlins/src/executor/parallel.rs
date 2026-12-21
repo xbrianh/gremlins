@@ -957,6 +957,7 @@ mod tests {
     use crate::builders::artifacts::output;
     use crate::builders::composite::ParallelBuilder;
     use crate::builders::exec::ExecBuilder;
+    use crate::executor::gremlin::{list_runs, GremlinView};
     use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::test_support::within;
 
@@ -1012,8 +1013,9 @@ mod tests {
         assert!(run_group(&stage, &mut gremlin).await.is_err());
         let first =
             gremlin.state.read_field("cursor").unwrap()["branches"]["bad"]["cursor_run_id"].clone();
-        let child = Gremlin::from(first.as_str().unwrap()).unwrap();
-        let workdir = child.workdir.as_ref().unwrap().path().to_path_buf();
+        let child = GremlinView::from(first.as_str().unwrap()).unwrap();
+        let workdir = &child.status_view().workdir;
+        assert!(!workdir.as_os_str().is_empty());
         assert!(workdir.exists(), "failed child workspace must survive");
         let sentinel = workdir.join("resume-sentinel");
         std::fs::write(&sentinel, "preserved").unwrap();
@@ -1279,18 +1281,16 @@ mod tests {
         );
         // Reconstruct interruption after publication, before group join/finalization.
         let mut cursor = gremlin.state.read_field("cursor").unwrap();
-        let child = Gremlin::from(
+        let child = GremlinView::from(
             cursor["branches"]["good"]["cursor_run_id"]
                 .as_str()
                 .unwrap(),
         )
         .unwrap();
-        std::fs::create_dir_all(child.workdir.as_ref().unwrap().path()).unwrap();
-        std::fs::write(
-            child.workdir.as_ref().unwrap().path().join("payload"),
-            "recovered\n",
-        )
-        .unwrap();
+        let workdir = &child.status_view().workdir;
+        assert!(!workdir.as_os_str().is_empty());
+        std::fs::create_dir_all(workdir).unwrap();
+        std::fs::write(workdir.join("payload"), "recovered\n").unwrap();
         cursor["finalized"] = false.into();
         gremlin.state.store_ref().cursor_enter(&[], cursor).unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
@@ -1324,7 +1324,7 @@ mod tests {
         assert!(run_group(&stage, &mut gremlin).await.is_err());
         let cursor = gremlin.state.read_field("cursor").unwrap();
         assert!(cursor["branches"]["a"].get("cursor_run_id").is_none());
-        let failed_child = Gremlin::from(&id).unwrap();
+        let failed_child = GremlinView::from(&id).unwrap();
         assert!(failed_child.is_finished());
         assert_eq!(failed_child.exit_code(), Some(1));
 
@@ -1353,10 +1353,11 @@ mod tests {
 
     fn assert_child_workspace(gremlin: &Gremlin, name: &str, retained: bool) {
         let id = child_id(gremlin.id.as_str(), "group", 1, name);
-        let child = Gremlin::from(&id).unwrap();
-        assert!(child.state.state_dir().exists());
-        assert_eq!(child.workdir.as_ref().unwrap().path().exists(), retained);
-        assert_eq!(child.state.exists("closed"), !retained);
+        let child = GremlinView::from(&id).unwrap();
+        let workdir = &child.status_view().workdir;
+        assert!(!workdir.as_os_str().is_empty());
+        assert_eq!(workdir.exists(), retained);
+        assert_eq!(list_runs().iter().any(|run| run.view.id == id), retained);
     }
 
     // --- ErrorPolicy::Any ---
@@ -1576,7 +1577,7 @@ mod tests {
             tokio::pin!(dispatch);
             assert!(futures::poll!(&mut dispatch).is_pending());
             assert!(
-                Gremlin::from(&id).is_err(),
+                GremlinView::from(&id).is_err(),
                 "preparation must wait for authority"
             );
             drop(claim);

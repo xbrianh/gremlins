@@ -1,5 +1,6 @@
 use super::*;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
+use crate::executor::gremlin::GremlinView;
 use crate::executor::state::progress::cursor_frame;
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::json;
@@ -130,10 +131,8 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     assert_eq!(child.state.read_field("cursor"), Some(seeded_cursor));
     assert_eq!(source.state.state_tree(), before);
     assert_eq!(source.state.state_dir(), source_dir);
-    assert_ne!(
-        Gremlin::from(source.id.as_str()).unwrap().state.state_dir(),
-        source_dir
-    );
+    let latest = GremlinView::from(source.id.as_str()).unwrap();
+    assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     child
         .state
         .write_into_registry(&crate::artifacts::uri::Uri::parse(keep).unwrap(), "changed")
