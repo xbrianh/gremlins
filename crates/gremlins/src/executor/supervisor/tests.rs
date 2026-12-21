@@ -1057,7 +1057,7 @@ fn create_chat_gremlin_seeds_environment() {
 
 #[tokio::test]
 async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
-    use crate::executor::gremlin::Gremlin;
+    use crate::executor::gremlin::GremlinView;
 
     let sandbox = Sandbox::new();
     let gremlin = create_chat_gremlin(
@@ -1087,8 +1087,8 @@ async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
     std::fs::write(dir.join("artifacts/turn.json"), b"conversation").unwrap();
     drop(gremlin);
 
-    let reopened = Gremlin::from("chat-persist").unwrap();
-    assert_eq!(reopened.state.read_str("kind"), "chat");
+    let reopened = GremlinView::from("chat-persist").unwrap();
+    assert_eq!(reopened.status_view().kind, "chat");
     assert_eq!(std::fs::read(dir.join("log")).unwrap(), b"persisted log\n");
     assert_eq!(
         std::fs::read(dir.join("artifacts/turn.json")).unwrap(),

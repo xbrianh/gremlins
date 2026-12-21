@@ -2,7 +2,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::{spawn_test_actor, TestRegistry};
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{list_runs, GremlinView};
 use crate::executor::state;
 use crate::executor::state::contracts::StateStore as _;
 use crate::executor::supervisor::{handle_resume, test_provider::pending_request};
@@ -315,10 +315,10 @@ async fn resume_parallel_children_actually_dispatch_with_replacement_selection()
     assert_eq!(right["model"], selected, "{right}");
     // Inspect snapshots while both workers are held.
     for branch in ["left", "right"] {
-        let child = Gremlin::from(&format!("{ID}.enclosing.1.{branch}")).unwrap();
+        let child = GremlinView::from(&format!("{ID}.enclosing.1.{branch}")).unwrap();
+        let snapshot: Value = serde_json::from_slice(&child.definition_bytes().unwrap()).unwrap();
         assert_eq!(
-            read_json(child.state.state_dir().join("definition.json"))["resolved_model_selection"]
-                ["task_models"],
+            snapshot["resolved_model_selection"]["task_models"],
             json!({"Scout": format!("openai/{scout_model}")})
         );
     }
@@ -343,9 +343,9 @@ async fn resume_parallel_children_actually_dispatch_with_replacement_selection()
         let child_id = format!("{ID}.enclosing.1.{branch}");
         assert!(!registry.contains_run(&child_id).await);
         // Cleanup preserves child state for forensics, marking it closed.
-        let child = Gremlin::from(&child_id).unwrap();
+        let child = GremlinView::from(&child_id).unwrap();
         assert!(child.is_finished());
         assert_eq!(child.exit_code(), Some(0));
-        assert!(child.state.state_dir().join("closed").exists());
+        assert!(!list_runs().iter().any(|run| run.view.id == child_id));
     }
 }
