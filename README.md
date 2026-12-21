@@ -475,7 +475,7 @@ choose other models.
 
 The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
 `default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
-`max-prompt-bytes`, `compaction`, `landscape`, `backoff`, `hooks`, and `scratchpad`.
+`max-prompt-bytes`, `compaction`, `done-nudge`, `landscape`, `backoff`, `hooks`, and `scratchpad`.
 Unknown keys are errors. `paths` configures the daemon and is an error in a project file, with
 any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
 
@@ -505,6 +505,15 @@ then built-in default, with these merge rules:
   override. Chat resolves this variable separately from each submission's
   environment, as described below. For either scope, a valid environment value
   of `0` disables automatic compaction.
+
+`done-nudge.pipeline` defaults to `true`; `done-nudge.chat` defaults to `false`.
+When a stage declares outputs and every output is required, a text-only answer
+finishes through the same required-output, custom-check and stop-hook checks as
+`Done`. With any optional output or no declared outputs, a text-only answer
+instead gets a nudge to call `Done` when the run's setting is `true`; with `false`,
+it finishes through those same checks. Task and Fork children follow their run's
+value. The two boolean keys merge independently: a project value wins, and an
+omitted project key inherits the user value.
 
 Settings are read once at launch, again at resume, and on every chat turn.
 Runs read the file from the overlay their definition comes from, never from

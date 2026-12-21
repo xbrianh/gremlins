@@ -940,6 +940,11 @@ pub(crate) async fn run_agent_loop(
     // backend event metadata may contain just a bare request-model ID.
     let mut task_ctx = tool_ctx.clone();
     task_ctx.route.context.model = ctx.params.event_model.clone();
+    let done = ctx
+        .params
+        .done
+        .clone()
+        .or_else(|| DoneAssessment::from_paths(&ctx.expected_artifact_paths));
     let runner = super::task::make_task_runner(
         model.clone(),
         ctx.prepopulated_conversation
@@ -956,16 +961,12 @@ pub(crate) async fn run_agent_loop(
         opts.max_tokens,
         opts.extra.clone(),
         opts.preserve_reasoning_in_history,
+        done.as_ref().map(DoneAssessment::child),
     );
     tool_ctx.task_fn = Some(runner);
 
     // Live output is routed by run id, independently of operator commands.
     let wants_events = !event_payload_id.is_empty();
-    let done = ctx
-        .params
-        .done
-        .clone()
-        .or_else(|| DoneAssessment::from_paths(&ctx.expected_artifact_paths));
     let result = run_agent_loop_core(
         ctx.params.defer_done,
         std::mem::take(&mut ctx.params.usage_history),
@@ -1012,6 +1013,7 @@ pub(crate) async fn run_agent_loop_nested(
     extra: Option<serde_json::Value>,
     preserve_reasoning_in_history: bool,
     prepopulated_conversation: Box<dyn Conversation>,
+    done: Option<DoneAssessment>,
 ) -> Result<CompletedRun, ClientError> {
     struct TaskTerminal<'a> {
         route: Option<crate::events::EventRoute>,
@@ -1079,7 +1081,7 @@ pub(crate) async fn run_agent_loop_nested(
         max_turns,
         idle_timeout,
         true,
-        None,
+        done.as_ref(),
         0,
         completion_nudge_budget,
         InteractiveSession::unattached(),
@@ -2966,7 +2968,7 @@ mod tests {
 
     // ── native Done assessment edge cases ────────────────────────────
 
-    use crate::stage_spec::done_check::{DoneCheck, DoneOutput, DoneVerdict};
+    use crate::stage_spec::done_check::{DoneCheck, DoneVerdict};
     use std::sync::atomic::AtomicUsize;
 
     impl LoopFixture {
@@ -3243,11 +3245,7 @@ mod tests {
     // ── native done assessment ────────────────────────────────────────────
 
     fn assessment(check: Option<DoneCheck>) -> DoneAssessment {
-        DoneAssessment {
-            outputs: vec![],
-            check,
-            artifact: None,
-        }
+        DoneAssessment::new([], check, None, true)
     }
 
     fn counting_check(
@@ -3265,16 +3263,24 @@ mod tests {
             );
             async move { verdict }
         });
-        let mut assessment = assessment(Some(check));
-        assessment.outputs = paths
-            .into_iter()
-            .map(|path| DoneOutput {
-                key: "k".into(),
-                uri: "artifact://k".into(),
-                path,
-            })
-            .collect();
-        (assessment, calls)
+        (
+            DoneAssessment::new(
+                paths.into_iter().map(|path| {
+                    (
+                        crate::stage_spec::done_check::DoneOutput {
+                            key: path.display().to_string(),
+                            uri: String::new(),
+                            path,
+                        },
+                        false,
+                    )
+                }),
+                Some(check),
+                None,
+                true,
+            ),
+            calls,
+        )
     }
 
     async fn assessed_run(budget: usize, diagnostic: &str) -> LoopFixture {
@@ -3315,23 +3321,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_only_reminds_for_required_only_and_never_calls_check() {
-        let mut fixture = LoopFixture::new();
-        for required in [true, false] {
-            let paths = required
-                .then(|| fixture.path.join("required.md"))
-                .into_iter()
-                .collect();
-            let texts = if required { vec!["a", "b"] } else { vec!["a"] };
-            let requests = Some(texts.len());
-            fixture
-                .check_stage_calls(
-                    (1, paths, vec![]),
-                    texts.into_iter().map(text_turn),
-                    requests,
-                    "remind for required outputs only; never assess text",
-                )
-                .await;
+    async fn text_only_finish_policy() {
+        use super::super::scripted::{Scripted, Step};
+        for (name, required, optional, nudge, missing, custom, nudged) in [
+            ("required present", true, false, true, false, false, false),
+            ("required missing", true, false, true, true, false, false),
+            ("custom check", true, false, true, false, true, false),
+            ("optional output", true, true, true, false, false, true),
+            ("no outputs nudge", false, false, true, false, false, true),
+            (
+                "no outputs finish",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let mut fixture = LoopFixture::new();
+            let path = fixture.path.join("required.md");
+            if required && !missing {
+                std::fs::write(&path, "output").unwrap();
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let expected_path = path.clone();
+            let check = custom.then(|| {
+                DoneCheck::new(move |ctx| {
+                    assert!(ctx.summary.is_empty());
+                    assert_eq!(ctx.outputs.len(), 1);
+                    assert_eq!(ctx.outputs[0].key, "required");
+                    assert_eq!(ctx.outputs[0].uri, "artifact:///required.md");
+                    assert_eq!(ctx.outputs[0].path, expected_path);
+                    let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if attempt == 0 {
+                            DoneVerdict::Retry("review the answer".into())
+                        } else {
+                            DoneVerdict::Accept
+                        }
+                    }
+                })
+            });
+            let mut outputs = Vec::new();
+            if required {
+                outputs.push((path.clone(), false));
+            }
+            if optional {
+                outputs.push((fixture.path.join("optional.md"), true));
+            }
+            fixture.assess(
+                2,
+                DoneAssessment::new(
+                    outputs.into_iter().map(|(path, optional)| {
+                        (
+                            crate::stage_spec::done_check::DoneOutput {
+                                key: path.file_stem().unwrap().to_str().unwrap().to_owned(),
+                                uri: format!(
+                                    "artifact:///{}",
+                                    path.file_name().unwrap().to_str().unwrap()
+                                ),
+                                path,
+                            },
+                            optional,
+                        )
+                    }),
+                    check,
+                    None,
+                    nudge,
+                ),
+            );
+            fixture.nudge_budget(1);
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut turns = vec![vec![Step::Events(text_turn("first answer"))]];
+            if missing || custom || nudged {
+                let mut next = Vec::new();
+                if missing {
+                    next.push(Step::WaitBeforeOpen {
+                        started: started.clone(),
+                        release: release.clone(),
+                    });
+                }
+                next.push(Step::Events(if nudged {
+                    reply_turn("", "confirmed")
+                } else {
+                    text_turn("final answer")
+                }));
+                turns.push(next);
+            }
+            let transport = Scripted::steps(turns);
+            let run = fixture.spawn_cancellable(
+                transport.clone().erase("text-policy"),
+                "go",
+                CancelToken::new(),
+            );
+            if missing {
+                started.notified().await;
+                std::fs::write(&path, "output").unwrap();
+                release.notify_one();
+            }
+            let run = run.await.unwrap().unwrap();
+            assert_text(
+                &run,
+                if missing || custom {
+                    "final answer"
+                } else {
+                    "first answer"
+                },
+            );
+            assert_summary(&run, if nudged { "confirmed" } else { "" });
+            let requests = transport.requests();
+            assert_eq!(
+                requests.len(),
+                if missing || custom || nudged { 2 } else { 1 },
+                "{name}"
+            );
+            if requests.len() == 2 {
+                let prompt = format!("{:?}", requests[1]);
+                if nudged {
+                    assert!(
+                        prompt.contains("Your previous answer is saved"),
+                        "{name}: {prompt}"
+                    );
+                } else {
+                    assert!(prompt.contains("not finished"), "{name}: {prompt}");
+                    assert!(!prompt.contains("Done rejected"), "{name}: {prompt}");
+                    assert!(!prompt.contains("then call Done"), "{name}: {prompt}");
+                }
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if custom { 2 } else { 0 },
+                "{name}"
+            );
         }
     }
 
@@ -3665,21 +3789,6 @@ mod tests {
             .is_err());
         assert_no_done_event(&mut rx);
         fixture.assert_request_count(1, "cancellation stops the run");
-    }
-
-    #[tokio::test]
-    async fn text_only_turn_never_calls_done_check() {
-        let mut fixture = LoopFixture::new();
-        let required = fixture.path.join("required.md");
-        let (check, calls) = counting_check(vec![required.clone()], vec![DoneVerdict::Accept]);
-        fixture.assess(1, check);
-        let run = fixture
-            .run("go", ["no tools", "still no tools"].map(text_turn))
-            .await;
-        assert_text(&run, "still no tools");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        fixture.assert_request_text(1, "required.md");
-        assert!(!required.exists());
     }
 }
 

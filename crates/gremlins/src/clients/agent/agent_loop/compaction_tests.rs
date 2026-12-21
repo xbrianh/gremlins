@@ -187,8 +187,9 @@ async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduct
     let probe = completion_probe.clone();
     fixture.assess(
         1,
-        DoneAssessment {
-            check: Some(DoneCheck::new(move |_| {
+        DoneAssessment::new(
+            [],
+            Some(DoneCheck::new(move |_| {
                 let attempt = observed_checks.fetch_add(1, Ordering::SeqCst);
                 let probe = probe.lock().unwrap().take();
                 async move {
@@ -206,8 +207,9 @@ async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduct
                     }
                 }
             })),
-            ..Default::default()
-        },
+            None,
+            true,
+        ),
     );
     static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
     ATTEMPTS.store(0, Ordering::SeqCst);
@@ -290,13 +292,15 @@ async fn mid_run_compaction_absorbs_pending_result_once_and_preserves_fork_promi
         let captured = assessments.clone();
         fixture.assess(
             0,
-            DoneAssessment {
-                check: Some(DoneCheck::new(move |ctx| {
+            DoneAssessment::new(
+                [],
+                Some(DoneCheck::new(move |ctx| {
                     captured.lock().unwrap().push(ctx);
                     async { DoneVerdict::Accept }
                 })),
-                ..Default::default()
-            },
+                None,
+                true,
+            ),
         );
         let backend = Arc::new(LocalBackend);
         let mut conversation = StandardConversation::new(

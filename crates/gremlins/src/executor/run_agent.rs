@@ -38,6 +38,7 @@ use crate::executor::state::contracts::Checkout;
 use crate::executor::{stage_failed, RunError};
 #[cfg(test)]
 use crate::model_uri::ModelURI;
+use crate::stage_spec::done_check::DoneOutput;
 use crate::task_kind::TaskKind;
 use indexmap::IndexMap;
 use rig_core::completion::Message;
@@ -373,12 +374,26 @@ pub(crate) async fn run_agent_with_client(
             ));
         }
     }
-    let done_assessment =
-        (!required_outputs.is_empty() || done_check.is_some()).then(|| DoneAssessment {
-            outputs: required_outputs,
-            check: done_check,
-            artifact: artifact_check,
-        });
+    let done_assessment = Some(DoneAssessment::new(
+        prepared
+            .output_uris
+            .iter()
+            .filter_map(|(key, uri, optional)| {
+                prepared.output_paths.get(key).map(|path| {
+                    (
+                        DoneOutput {
+                            key: key.clone(),
+                            uri: uri.clone(),
+                            path: PathBuf::from(path),
+                        },
+                        *optional,
+                    )
+                })
+            }),
+        done_check,
+        artifact_check,
+        gremlin.runtime_config.limits.done_nudge,
+    ));
 
     let usage_history = if is_chat {
         gremlin

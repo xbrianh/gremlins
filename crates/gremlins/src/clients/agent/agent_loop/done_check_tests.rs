@@ -14,10 +14,7 @@ use std::sync::{
 };
 
 fn assessment(check: DoneCheck) -> DoneAssessment {
-    DoneAssessment {
-        check: Some(check),
-        ..Default::default()
-    }
+    DoneAssessment::new([], Some(check), None, true)
 }
 
 #[tokio::test]
@@ -264,7 +261,15 @@ async fn generated_chat_stage_recovers_saved_answer_with_textless_done() {
     let ExecutorStage::Agent { stage, .. } = definition.next_stage().await.unwrap() else {
         panic!("expected generated chat agent");
     };
-    fixture.assess(1, assessment(stage.done_check.expect("chat answer check")));
+    fixture.assess(
+        1,
+        DoneAssessment::new(
+            [],
+            Some(stage.done_check.expect("chat answer check")),
+            None,
+            true,
+        ),
+    );
     fixture.nudge_budget(1);
     let answer = "The original complete answer";
     let summary = "Saved answer delivered";

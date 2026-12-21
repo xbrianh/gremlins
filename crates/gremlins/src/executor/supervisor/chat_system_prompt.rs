@@ -69,7 +69,7 @@ mod tests {
     fn chat_system_prompt_requires_an_answer_before_done() {
         let prompt = chat_system_prompt();
         for sentence in [
-            "End each turn with a tool call. Text alone does not finish the turn.",
+            "End each turn with a tool call.",
             "If work remains, call the next work tool.",
             "When the assignment is complete, give the answer as ordinary assistant text and immediately call `Done` once as the sole tool in that turn.",
             "The operator sees only ordinary assistant text as the answer.",

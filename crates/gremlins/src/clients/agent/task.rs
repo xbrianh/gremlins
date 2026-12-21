@@ -9,6 +9,7 @@ use crate::task_kind::TaskKind;
 use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 
+use super::done_assess::DoneAssessment;
 use super::task_id::child_task_id;
 pub(crate) use super::task_models::*;
 
@@ -67,6 +68,7 @@ pub(crate) fn make_task_runner(
     max_tokens: Option<u64>,
     extra: Option<serde_json::Value>,
     preserve_reasoning_in_history: bool,
+    child_assessment: Option<DoneAssessment>,
 ) -> tools::TaskFn {
     make_task_runner_at_depth(
         model,
@@ -83,6 +85,7 @@ pub(crate) fn make_task_runner(
         max_tokens,
         extra,
         preserve_reasoning_in_history,
+        child_assessment,
     )
 }
 
@@ -102,6 +105,7 @@ fn make_task_runner_at_depth(
     max_tokens: Option<u64>,
     extra: Option<serde_json::Value>,
     preserve_reasoning_in_history: bool,
+    child_assessment: Option<DoneAssessment>,
 ) -> tools::TaskFn {
     Arc::new(
         move |launch: tools::TaskLaunch,
@@ -120,6 +124,7 @@ fn make_task_runner_at_depth(
             let child_ctx = ctx.clone();
             let parent_task_id = parent_task_id.clone();
             let extra = extra.clone();
+            let child_assessment = child_assessment.clone();
 
             let task_cwd = ctx.command_context.cwd.clone();
 
@@ -217,6 +222,7 @@ fn make_task_runner_at_depth(
                     selected_max_tokens,
                     selected_extra.clone(),
                     child_preserve_reasoning,
+                    child_assessment.clone(),
                 ));
 
                 let work_root = crate::core::paths::worktree_root(task_cwd.as_deref());
@@ -247,6 +253,7 @@ fn make_task_runner_at_depth(
                     selected_extra.clone(),
                     child_preserve_reasoning,
                     prepopulated_conversation,
+                    child_assessment,
                 )
                 .await;
 
@@ -318,6 +325,28 @@ mod tests {
             extra: None,
             preserve_reasoning: None,
         }
+    }
+
+    #[tokio::test]
+    async fn task_inherits_text_only_finish_without_nudge() {
+        use crate::clients::agent::scripted::{
+            named_mock, scripted_turn, task_selector, LoopFixture,
+        };
+        use rig_core::test_utils::MockStreamEvent;
+
+        let assessment = DoneAssessment::new([], None, None, false);
+        let mut parent = LoopFixture::assessed(2, assessment);
+        let child = named_mock(
+            "scout",
+            [scripted_turn([MockStreamEvent::text("child answer")])],
+        );
+        parent.ctx.params.task_models = task_selector(TaskKind::Scout, &child, None, None);
+        parent.script_task("Report the answer.");
+
+        parent.finish("go").await;
+
+        assert_eq!(child.requests().len(), 1);
+        parent.assert_request_text(1, "child answer");
     }
 
     #[test]
@@ -924,6 +953,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         // First invocation: depth 0 < 3, should succeed.
@@ -1147,6 +1177,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let output = runner(
@@ -1217,6 +1248,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let parent_history = vec![Message::user("earlier parent turn")];
@@ -1333,6 +1365,7 @@ mod tests {
             None,
             Some(parent_extra.clone()),
             false,
+            None,
         );
 
         let output = runner(
@@ -1473,6 +1506,7 @@ mod tests {
             Some(2048),
             Some(stage_extra.clone()),
             false,
+            None,
         );
         let output = runner(
             tools::TaskLaunch {
@@ -1657,6 +1691,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let output = runner(
@@ -1707,6 +1742,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let blocked = runner(
@@ -1758,6 +1794,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let handle = tokio::spawn(runner(
@@ -1805,6 +1842,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let handle = tokio::spawn(runner(
@@ -1867,6 +1905,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         // Ten concurrent siblings at depth 0 — none should be rejected as
@@ -1971,6 +2010,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             );
             (runner, subscription, log_rx)
         }
@@ -2153,6 +2193,7 @@ mod tests {
                 None,
                 false,
                 Box::new(ConversationStub::new("")),
+                None,
             )
             .await;
             result.expect("nested loop must succeed");

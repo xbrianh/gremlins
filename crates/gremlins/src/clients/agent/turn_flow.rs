@@ -168,11 +168,13 @@ async fn stop_reminder(
     Ok(Some(reason))
 }
 
-/// Inspect the assistant's tool calls for a Done signal and act on it.
-pub(super) async fn handle_done_decision(
+async fn accept_finish(
     state: &mut LoopState,
     turn: &CompletedTurn,
     context: &RunResolution<'_>,
+    done_tc: Option<&ToolCall>,
+    done_summary: &str,
+    saved_answer: Option<&str>,
 ) -> Result<DoneDecision, ClientError> {
     let RunResolution {
         tool_ctx,
@@ -185,6 +187,133 @@ pub(super) async fn handle_done_decision(
     let CompletedTurn {
         text,
         reasoning_items,
+        ..
+    } = turn;
+    let answer = saved_answer.unwrap_or(text);
+    let reminder = if let (false, Some(done)) = (nested, done) {
+        let transcript = assessment_transcript(state, turn, saved_answer);
+        match assess(
+            done,
+            tool_ctx.command_context.cwd.as_deref(),
+            done_summary,
+            &transcript,
+            cancel,
+        )
+        .await?
+        {
+            Assessment::Accept => None,
+            Assessment::Retry(reminder) if state.reminder_budget > 0 => {
+                state.reminder_budget -= 1;
+                Some(reminder)
+            }
+            Assessment::Retry(diagnostic) => {
+                state.hook_warn(&format!(
+                    "Done check was not satisfied; reminder budget is exhausted; Done was accepted: {}",
+                    trunc(&diagnostic, 1000),
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let reminder = match reminder {
+        Some(reminder) => Some(reminder),
+        None => stop_reminder(state, context).await?,
+    };
+
+    if let Some(reminder) = reminder {
+        if let Some(done_tc) = done_tc {
+            let rejected_ledger = format!(
+                "[turn {}]: Done {} (rejected)\n\n{}",
+                state.turn_num, done_summary, reminder
+            );
+            state.conv.done_rejected(
+                text,
+                reasoning_items,
+                std::slice::from_ref(done_tc),
+                vec![],
+                done_user_message(
+                    &rejected_ledger,
+                    done_tc.id.clone(),
+                    done_tc.function.name.clone(),
+                    &reminder,
+                ),
+            );
+        } else {
+            state.conv.record_turn(
+                text,
+                reasoning_items,
+                &[],
+                turn.turn_usage
+                    .as_ref()
+                    .and_then(|usage| usage.input_tokens),
+                None,
+            );
+            state.conv.set_next_prompt(&reminder);
+        }
+        return Ok(DoneDecision::RetryNeeded);
+    }
+
+    let result_text = if answer.trim().is_empty() && !done_summary.is_empty() {
+        done_summary.to_owned()
+    } else {
+        answer.to_string()
+    };
+    let usage = state.usage.local();
+    if !nested {
+        state.emit_final(prefix, state.turns, "");
+        state.emit_summary(
+            prefix,
+            state.turn_num,
+            loop_start,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cached_input_tokens,
+            usage.cache_creation_input_tokens,
+            usage.reasoning_tokens,
+        );
+    }
+    if !nested && !state.defer_done {
+        log::debug!("agent_loop: broadcasting Done (turn={})", state.turn_num);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(cancelled_error());
+            }
+            _ = state.route.emit_async(EventKind::Done {
+                text: result_text.clone(),
+                summary: done_summary.to_owned(),
+            }) => {}
+        }
+    }
+    let artifact = state
+        .conv
+        .finalize(state.turn_num, text, reasoning_items, done_tc);
+    Ok(DoneDecision::Accepted(Box::new(completed_run(
+        Some(if saved_answer.is_some() {
+            result_text
+        } else {
+            artifact.final_text
+        }),
+        Some(done_summary.to_owned()),
+        usage,
+        Some(state.conv.clone_box()),
+        state.evidence.clone(),
+        turn.finish_reason.clone(),
+    ))))
+}
+
+/// Inspect the assistant's tool calls for a Done signal and act on it.
+pub(super) async fn handle_done_decision(
+    state: &mut LoopState,
+    turn: &CompletedTurn,
+    context: &RunResolution<'_>,
+) -> Result<DoneDecision, ClientError> {
+    let prefix = context.prefix;
+    let CompletedTurn {
+        text,
+        reasoning_items,
         tool_calls,
         ..
     } = turn;
@@ -193,7 +322,6 @@ pub(super) async fn handle_done_decision(
         .find(|tc| tools::is_completion(tc.function.name.as_str()));
 
     let saved_answer = state.take_confirmable_answer(text, tool_calls);
-    let answer = saved_answer.as_deref().unwrap_or(text);
 
     match done_call {
         Some(_) if tool_calls.len() != 1 => {
@@ -241,106 +369,15 @@ pub(super) async fn handle_done_decision(
                 );
                 state.hook_log(&format!("{prefix}tool: {call}"));
             }
-            let reminder = if let (false, Some(done)) = (nested, done) {
-                let transcript = assessment_transcript(state, turn, saved_answer.as_deref());
-                match assess(
-                    done,
-                    tool_ctx.command_context.cwd.as_deref(),
-                    &done_summary,
-                    &transcript,
-                    cancel,
-                )
-                .await?
-                {
-                    Assessment::Accept => None,
-                    Assessment::Retry(reminder) if state.reminder_budget > 0 => {
-                        state.reminder_budget -= 1;
-                        Some(reminder)
-                    }
-                    Assessment::Retry(diagnostic) => {
-                        state.hook_warn(&format!(
-                            "Done check was not satisfied; reminder budget is exhausted; Done was accepted: {}",
-                            trunc(&diagnostic, 1000),
-                        ));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let reminder = match reminder {
-                Some(reminder) => Some(reminder),
-                None => stop_reminder(state, context).await?,
-            };
-
-            if let Some(reminder) = reminder {
-                let rejected_ledger = format!(
-                    "[turn {}]: Done {} (rejected)\n\n{}",
-                    state.turn_num, done_summary, reminder
-                );
-                state.conv.done_rejected(
-                    text,
-                    reasoning_items,
-                    std::slice::from_ref(done_tc),
-                    vec![],
-                    done_user_message(
-                        &rejected_ledger,
-                        done_tc.id.clone(),
-                        done_tc.function.name.clone(),
-                        &reminder,
-                    ),
-                );
-                return Ok(DoneDecision::RetryNeeded);
-            }
-
-            let result_text = if answer.trim().is_empty() && !done_summary.is_empty() {
-                done_summary.clone()
-            } else {
-                answer.to_string()
-            };
-            let usage = state.usage.local();
-            if !nested {
-                state.emit_final(prefix, state.turns, "");
-                state.emit_summary(
-                    prefix,
-                    state.turn_num,
-                    loop_start,
-                    usage.prompt_tokens,
-                    usage.completion_tokens,
-                    usage.cached_input_tokens,
-                    usage.cache_creation_input_tokens,
-                    usage.reasoning_tokens,
-                );
-            }
-            if !nested && !state.defer_done {
-                log::debug!("agent_loop: broadcasting Done (turn={})", state.turn_num);
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        return Err(cancelled_error());
-                    }
-                    _ = state.route.emit_async(EventKind::Done {
-                        text: result_text.clone(),
-                        summary: done_summary.clone(),
-                    }) => {}
-                }
-            }
-            let artifact =
-                state
-                    .conv
-                    .finalize(state.turn_num, text, reasoning_items, Some(done_tc));
-            return Ok(DoneDecision::Accepted(Box::new(completed_run(
-                Some(if saved_answer.is_some() {
-                    result_text
-                } else {
-                    artifact.final_text
-                }),
-                Some(done_summary),
-                usage,
-                Some(state.conv.clone_box()),
-                state.evidence.clone(),
-                turn.finish_reason.clone(),
-            ))));
+            return accept_finish(
+                state,
+                turn,
+                context,
+                Some(done_tc),
+                &done_summary,
+                saved_answer.as_deref(),
+            )
+            .await;
         }
         None => {}
     }
@@ -405,6 +442,14 @@ pub(super) async fn handle_empty_turn(
             state.completion_nudge_budget,
         ));
         return Ok(EmptyTurnAction::ContinueLoop);
+    }
+
+    if !text.trim().is_empty() && done.is_some_and(DoneAssessment::assess_text_turn) {
+        return match accept_finish(state, turn, context, None, "", None).await? {
+            DoneDecision::Accepted(run) => Ok(EmptyTurnAction::ReturnRun(run)),
+            DoneDecision::RetryNeeded => Ok(EmptyTurnAction::ContinueLoop),
+            DoneDecision::NotDone => unreachable!("a proposed finish is accepted or retried"),
+        };
     }
 
     if !nested && state.reminder_budget > 0 && !text.is_empty() {
