@@ -173,9 +173,9 @@ mod tests {
         assert!(!result.is_empty());
     }
 
-    /// A zero token budget returns only an omission notice.
+    /// Token budget of zero returns `Error: budget exceeded`.
     #[test]
-    fn token_budget_zero_returns_notice() {
+    fn token_budget_zero_exceeds() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result = landscape_sync(
@@ -184,11 +184,8 @@ mod tests {
             r#"{"file_path":".","token_budget":0}"#,
             None,
         )
-        .unwrap();
-        assert_eq!(
-            result,
-            "1 entries omitted. Call Landscape on a subdirectory or file to see them.\n"
-        );
+        .unwrap_err();
+        assert!(result.contains("Error: budget exceeded"), "{result}");
     }
 
     /// With no explicit `token_budget`, the supplied default applies.
@@ -198,10 +195,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result =
-            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap();
-        assert_eq!(
-            result,
-            "1 entries omitted. Call Landscape on a subdirectory or file to see them.\n"
-        );
+            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap_err();
+        assert!(result.contains("Error: budget exceeded"), "{result}");
     }
 }
