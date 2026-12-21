@@ -2460,6 +2460,17 @@ mod native_storage_tests {
             let checkout = parent.checkout_registry(&[]).await.unwrap();
             checkout.store.write_state(&Map::new()).unwrap();
             let checkout_path = checkout.artifact_dir.parent().unwrap().to_owned();
+            let registry_checkout = parent
+                .checkout_registry(&["artifact://key".into()])
+                .await
+                .unwrap();
+            let publication_checkout = parent.checkout_registry(&[]).await.unwrap();
+            let registry_path = registry_checkout.artifact_dir.parent().unwrap().to_owned();
+            let publication_path = publication_checkout
+                .artifact_dir
+                .parent()
+                .unwrap()
+                .to_owned();
             let parent_version = parent.read_checkpoint().unwrap().version().clone();
             let checkout_version = checkout.store.read_checkpoint().unwrap().version().clone();
             let (entered, started) = tokio::sync::oneshot::channel();
@@ -2485,16 +2496,36 @@ mod native_storage_tests {
             ));
             assert!(futures::poll!(parent_write.as_mut()).is_pending());
             assert!(futures::poll!(checkout_write.as_mut()).is_pending());
+            let mut registry_write = Box::pin(
+                registry_checkout
+                    .store
+                    .commit("artifact://key", "https://output"),
+            );
+            let mut publication_write = Box::pin(
+                publication_checkout
+                    .store
+                    .publish_stage_outputs_cancellable(vec![], &[], None),
+            );
+            assert!(futures::poll!(registry_write.as_mut()).is_pending());
+            assert!(futures::poll!(publication_write.as_mut()).is_pending());
+            drop(registry_write);
+            drop(publication_write);
+            drop(registry_checkout);
+            drop(publication_checkout);
             drop(parent_write);
             drop(checkout_write);
             drop(checkout);
             let mut drain = Box::pin(parent.drain_writers());
             assert!(futures::poll!(drain.as_mut()).is_pending());
             assert!(checkout_path.join("state.json").is_file());
+            assert!(registry_path.is_dir());
+            assert!(publication_path.is_dir());
             release.send(()).unwrap();
             drain.await;
             gate.await.unwrap();
             assert!(!checkout_path.exists());
+            assert!(!registry_path.exists());
+            assert!(!publication_path.exists());
             assert_eq!(std::fs::read(state_path).unwrap(), b"{}");
             assert!(!dir.path().join("usage_checkpoint.json").exists());
             assert!(!dir.path().join("token_usage.jsonl").exists());

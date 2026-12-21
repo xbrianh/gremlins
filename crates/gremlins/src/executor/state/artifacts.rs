@@ -69,9 +69,11 @@ impl FileSystemStateStore {
     {
         let rp = self.registry_path();
         let state_file = self.state_file();
+        let root = self.root.clone();
         Ok(self
             .writers
             .run(move |lease| -> Result<R, StateError> {
+                let _root = root;
                 if let Some(parent) = rp.parent() {
                     std::fs::create_dir_all(parent)?;
                 }

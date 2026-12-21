@@ -301,14 +301,17 @@ pub(super) async fn publish_outputs(
     cancellation: Option<CancellationToken>,
     namespace: Option<String>,
 ) -> Result<(), StateError> {
-    let root = store.root_dir().to_owned();
+    let destination = FileSystemStateStore {
+        root: store.root.clone(),
+        writers: store.writers.clone(),
+    };
     let cursor_path = cursor_path.to_vec();
     store
         .writers
         .run(move |lease| {
             publish_sync(
                 lease,
-                &FileSystemStateStore::from_path(root),
+                &destination,
                 outputs,
                 &cursor_path,
                 cancellation,
