@@ -126,6 +126,7 @@ pub(crate) struct RunLimits {
     pub(crate) done_nudge: bool,
     pub(crate) compaction_threshold_tokens: Option<NonZeroU64>,
     pub(crate) max_landscape_tool_tokens: Option<u64>,
+    pub(crate) max_read_tokens: NonZeroU64,
     pub(crate) turn_retry_backoff: Vec<f64>,
     pub(crate) timeout_retry_backoff: Vec<f64>,
 }
@@ -138,6 +139,7 @@ impl Default for RunLimits {
             done_nudge: true,
             compaction_threshold_tokens: NonZeroU64::new(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
             max_landscape_tool_tokens: None,
+            max_read_tokens: DEFAULT_MAX_READ_TOKENS,
             turn_retry_backoff: DEFAULT_TURN_RETRY_BACKOFF.to_vec(),
             timeout_retry_backoff: DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec(),
         }
@@ -484,6 +486,7 @@ settings_schemas! {
         hooks: Hooks,
         backoff: Option<BackoffSection>,
         landscape: Option<LandscapeSection>,
+        read: Option<ReadSection>,
     }
     daemon {
         paths: Option<PathsSection>,
@@ -554,6 +557,12 @@ impl ProjectConfigFile {
             }
             self.compaction = Some(section);
         }
+        if let Some(mut section) = project.read {
+            if let Some(base) = self.read.take() {
+                section.max_tokens = section.max_tokens.or(base.max_tokens);
+            }
+            self.read = Some(section);
+        }
         if let Some(mut section) = project.landscape {
             if let Some(base) = self.landscape.take() {
                 section.max_tool_tokens = section.max_tool_tokens.or(base.max_tool_tokens);
@@ -571,6 +580,13 @@ struct BackoffSection {
     turn_retry: Option<Vec<f64>>,
     #[serde(rename = "timeout-retry", default)]
     timeout_retry: Option<Vec<f64>>,
+}
+
+/// The `read` section of settings.yaml.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct ReadSection {
+    max_tokens: Option<NonZeroU64>,
 }
 
 /// The `landscape` section of settings.yaml.
@@ -911,6 +927,10 @@ impl Config {
                 compaction_threshold_tokens,
                 max_prompt_bytes,
                 max_landscape_tool_tokens,
+                max_read_tokens: cfg_file
+                    .read
+                    .and_then(|section| section.max_tokens)
+                    .unwrap_or(DEFAULT_MAX_READ_TOKENS),
                 turn_retry_backoff: backoff.turn_retry,
                 timeout_retry_backoff: backoff.timeout_retry,
             },
@@ -1569,6 +1589,9 @@ pub(crate) fn completion_nudge_budget() -> usize {
         .unwrap_or(11)
 }
 
+/// Default token cap for a Read result: 25 000 tokens.
+const DEFAULT_MAX_READ_TOKENS: NonZeroU64 = NonZeroU64::new(25_000).unwrap();
+
 /// Default cap for tool output: 300 000 bytes.
 pub(crate) const DEFAULT_MAX_TOOL_OUTPUT_BYTES: u64 = 300_000;
 
@@ -1744,6 +1767,8 @@ compaction:
   chat-threshold-tokens: 100000
 landscape:
   max-tool-tokens: 222
+read:
+  max-tokens: 5000
 model-profiles:
   shared:
     model: user:model
@@ -1800,6 +1825,8 @@ compaction:
   threshold-tokens: 90000
 landscape:
   max-tool-tokens: 444
+read:
+  max-tokens: 2000
 model-profiles:
   shared:
     model: project:model
@@ -1825,6 +1852,7 @@ hooks:
         let config = Config::load_for_overlay(overlay.path()).unwrap();
         assert_eq!(config.default_model(), Some("profile/shared"));
         assert_eq!(config.tui_model(), Some("user:tui"));
+        assert_eq!(config.limits().max_read_tokens.get(), 2000);
         assert!(!config.clear_scratchpad_after_chat_turn());
         assert!(!config.clear_scratchpad_after_pipeline_stage());
         assert_eq!(config.model_profiles["shared"].model, "project:model");
@@ -1944,6 +1972,7 @@ hooks:
             "unknown-key: true",
             "default-model: [",
             "backoff: {turn-retry: []}",
+            "read: {max-tokens: 0}",
             "hooks: {pre-tool-use: [{command: echo, tool: null}]}",
         ] {
             fs::write(&path, content).unwrap();

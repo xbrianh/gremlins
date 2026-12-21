@@ -85,6 +85,7 @@ async fn session_background_lifecycle() {
         // During a turn the driver owns the gremlin, outside the parked map.
         let gremlin = session.take_gremlin(&id).await.unwrap();
         let runtime = AgentLoopRuntime {
+            max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
             max_landscape_tool_tokens: None,
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
             command_context: crate::clients::tools::CommandContext {

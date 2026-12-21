@@ -890,6 +890,7 @@ pub(crate) async fn run_agent_loop(
     // Payload identity also enables live output; routing uses the event route.
     let event_payload_id = ctx.params.gremlin_id.clone().unwrap_or_default();
     let mut tool_ctx = AgentLoopRuntime {
+        max_read_tokens: ctx.prepopulated_conversation.limits().max_read_tokens,
         max_landscape_tool_tokens: ctx
             .prepopulated_conversation
             .limits()
@@ -1484,6 +1485,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     use crate::executor::state::memory_store::MemoryStore;
 
     crate::clients::tools::AgentLoopRuntime {
+        max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: crate::config::RunLimits::default().max_landscape_tool_tokens,
         command_context: tools::CommandContext {
             cwd: None,

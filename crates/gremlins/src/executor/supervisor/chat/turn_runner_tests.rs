@@ -172,6 +172,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
     .unwrap();
     let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
     let runtime = AgentLoopRuntime {
+        max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
         route: EventRoute::new(
             CorrId::new().with_run(gremlin.id.to_string()),
@@ -328,6 +329,7 @@ async fn background_notices_follow_wake_delivery() {
     .unwrap();
     let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
     let runtime = AgentLoopRuntime {
+        max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
         route: EventRoute::new(
             CorrId::new().with_run(gremlin.id.to_string()),
@@ -720,7 +722,7 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
         // Only the request handler may reload configuration; keep the same live task.
         std::fs::write(sandbox.join("config/settings.yaml"), settings(cap)).unwrap();
         handle_chat(
-            &json!({"text": "read probe.txt", "turn": format!("limit-{index}"), "project_root": sandbox.path()}),
+            &json!({"text": "Read probe.txt with Read", "turn": format!("limit-{index}"), "project_root": sandbox.path()}),
             &writer, &registry, &session,
         ).await;
         let reply: serde_json::Value =
@@ -739,19 +741,15 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     let requests = script.requests();
     assert_eq!(requests.len(), 4);
     let small = request_tool_results(&requests[1])
-        .into_iter()
-        .find(|result| result.contains("cap-probe-"))
+        .pop()
         .expect("first turn must receive the Read result");
     let large = request_tool_results(&requests[3])
-        .into_iter()
-        .rfind(|result| result.contains("cap-probe-"))
+        .pop()
         .expect("second turn must receive the Read result");
-    assert!(small.len() <= 256, "{small}");
-    assert!(!small.contains(&payload), "first turn must truncate");
-    assert!(
-        large.contains(&payload),
-        "next turn must use the reloaded cap"
-    );
+    assert!(small.contains("and 256 bytes"), "{small}");
+    assert!(small.contains("Nothing was read."), "{small}");
+    assert!(!small.contains("cap-probe-"), "{small}");
+    assert_eq!(large, format!("1|{payload}"));
     session.teardown(true).await;
 }
 
