@@ -121,9 +121,6 @@ fn landscape_sync(
             } else {
                 block.block
             }),
-            Err(crate::landscape::LandscapeError::BudgetExceeded) => {
-                Err("Error: budget exceeded".into())
-            }
             Err(e) => Err(format!("Error: {e}")),
         }
     } else {
@@ -137,9 +134,6 @@ fn landscape_sync(
                 Err(format!("Error: file is not valid UTF-8: {e}"))
             }
             Err(crate::landscape::LandscapeError::Read(e)) => Err(format!("Error: {e}")),
-            Err(crate::landscape::LandscapeError::BudgetExceeded) => {
-                Err("Error: budget exceeded".into())
-            }
             Err(crate::landscape::LandscapeError::Tokenizer(e)) => {
                 Err(format!("Error: tokenizer init failed: {e}"))
             }
@@ -151,7 +145,7 @@ fn landscape_sync(
 mod tests {
     use super::*;
 
-    /// No default and no explicit `token_budget` → unlimited (no cap error).
+    /// No default and no explicit `token_budget` → unlimited.
     #[test]
     fn token_budget_no_config_no_explicit_is_unlimited() {
         let dir = tempfile::tempdir().unwrap();
@@ -179,29 +173,24 @@ mod tests {
         assert!(!result.is_empty());
     }
 
-    /// Token budget of zero returns `Error: budget exceeded`.
-    #[test]
-    fn token_budget_zero_exceeds() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        let result = landscape_sync(
-            Some(dir.path()),
-            None,
-            r#"{"file_path":".","token_budget":0}"#,
-            None,
-        )
-        .unwrap_err();
-        assert!(result.contains("Error: budget exceeded"), "{result}");
-    }
-
     /// With no explicit `token_budget`, the supplied default applies.
-    /// A zero default caps everything, proving the fallback is consulted.
+    /// A zero default matches an explicit zero budget and differs from unlimited.
     #[test]
     fn token_budget_falls_back_to_config_default() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
-        let result =
-            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap_err();
-        assert!(result.contains("Error: budget exceeded"), "{result}");
+        let default_zero =
+            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap();
+        let explicit_zero = landscape_sync(
+            Some(dir.path()),
+            None,
+            r#"{"file_path":".","token_budget":0}"#,
+            Some(999999),
+        )
+        .unwrap();
+        let unlimited =
+            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, None).unwrap();
+        assert_eq!(default_zero, explicit_zero);
+        assert_ne!(default_zero, unlimited);
     }
 }

@@ -313,7 +313,7 @@ Nested Task agents cannot start session-owned background commands.
 
 ## Guidelines
 
-- Use `Landscape` as your first tool when exploring any directory or file — it gives you a structural map in far fewer tokens than reading files.
+- Landscape outlines a directory or file (definitions with line numbers) without reading it, which helps find where things are before reading.
 - Be concise and direct.
 - When reading files, use offset/limit for large files.
 - When editing, make targeted replacements with enough context for uniqueness.

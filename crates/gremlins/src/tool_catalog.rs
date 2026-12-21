@@ -43,11 +43,11 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Landscape",
-        description: "This is your primary discovery tool — use it FIRST whenever you need to understand project layout, locate a section or definition, or explore an unfamiliar directory. Show the structural outline of a file or directory. For a file, returns space-separated `line|kind|name` items on a single line. Kinds depend on the file format. Unknown file extensions yield the file path. For a directory, returns a tree-formatted outline using the same `line|kind|name` item format: directory headers end with `/` and file headers end with `:` followed by space-separated items. The `depth` argument limits how many nested directory levels to descend (default: all levels). The optional `token_budget` argument applies skeletonization and depth back-off when the tree is too large; when omitted, the configured default budget applies (if any). Paths outside the sandbox are rejected.",
+        description: "Show the structural outline of a file or directory. For a file, returns space-separated `line|kind|name` items on a single line. Kinds depend on the file format. Unknown file extensions yield the file path. For a directory, returns a tree-formatted outline using the same `line|kind|name` item format: directory headers end with `/` and file headers end with `:` followed by space-separated items. The `depth` argument limits how many nested directory levels to descend (default: all levels). The optional `token_budget` argument trims the outline to fit the budget; when omitted, the configured default budget applies (if any). Paths outside the sandbox are rejected.",
         fields: &[
             FieldSpec { name: "file_path", description: "Path to the file or directory to outline (relative or absolute)", ty: "string", required: true, validated: true },
             FieldSpec { name: "depth", description: "For directories, how many nested directory levels to descend (default: all levels)", ty: "integer", required: false, validated: true },
-            FieldSpec { name: "token_budget", description: "Optional token budget for directory outlines. When set, the tree is trimmed with skeletonization and depth back-off to fit the budget.", ty: "integer", required: false, validated: true },
+            FieldSpec { name: "token_budget", description: "Optional token budget for directory outlines. When set, the outline is trimmed to fit the budget.", ty: "integer", required: false, validated: true },
         ],
         chat_only: false,
     },

@@ -600,7 +600,21 @@ fn format_at_depth(
         has_outline_tool,
         notice,
         false,
+        None,
     )
+}
+
+/// Entry boundaries captured during rendering, excluding framing.
+#[derive(Default)]
+struct RenderIndex {
+    prefix_end: usize,
+    entries_end: usize,
+    entries: Vec<EntryBoundary>,
+}
+
+struct EntryBoundary {
+    end: usize,
+    item_count: usize,
 }
 
 /// Shared formatter behind both the system-prompt block and the `Landscape`
@@ -615,6 +629,7 @@ fn format_at_depth_inner(
     has_outline_tool: bool,
     notice: Option<&str>,
     bare: bool,
+    mut index: Option<&mut RenderIndex>,
 ) -> LandscapeBlock {
     let mut block = String::new();
     if !bare {
@@ -647,6 +662,10 @@ fn format_at_depth_inner(
         block.push('\n');
     } else if !bare {
         block.push('\n');
+    }
+
+    if let Some(index) = index.as_deref_mut() {
+        index.prefix_end = block.len();
     }
 
     // Collect display entries: (render_key_parts, index into renderable).
@@ -701,8 +720,17 @@ fn format_at_depth_inner(
             block.push_str(&rendered_items);
         }
         block.push('\n');
+        if let Some(index) = index.as_deref_mut() {
+            index.entries.push(EntryBoundary {
+                end: block.len(),
+                item_count,
+            });
+        }
     }
 
+    if let Some(index) = index {
+        index.entries_end = block.len();
+    }
     if !bare {
         block.push_str("<!-- END LANDSCAPE BLOCK -->\n");
     }
@@ -724,8 +752,9 @@ fn format_at_depth_inner(
 /// When the formatted block exceeds `max_tokens`, skeletonization is applied:
 /// spine directories (exactly one subdirectory, zero files) are compressed
 /// out of the depth count, and the rendered tree depth is reduced via binary
-/// search until the block fits. If even depth 0 exceeds the budget, the
-/// function returns [`LandscapeError::BudgetExceeded`].
+/// search until the block fits. If even depth 0 exceeds the budget, whole
+/// entries are trimmed and an omission notice is appended. The notice alone
+/// is returned when the budget is too small to retain any entries.
 ///
 /// Token counts are estimated with the `o200k_base` tiktoken encoding.
 ///
@@ -831,6 +860,7 @@ fn format_landscape_block_with_mode(
                 has_outline_tool,
                 None,
                 bare,
+                None,
             );
             append_failures_to_block(&mut block, failures, root);
             return Ok(block);
@@ -847,6 +877,7 @@ fn format_landscape_block_with_mode(
         has_outline_tool,
         None,
         bare,
+        None,
     );
     append_failures_to_block(&mut full_block, failures, root);
     if count_tokens(&full_block.block)? <= max_tokens {
@@ -870,12 +901,20 @@ fn format_landscape_block_with_mode(
         has_outline_tool,
         Some(depth_notice),
         bare,
+        None,
     );
     append_failures_to_block(&mut best, failures, root);
 
     if count_tokens(&best.block)? > max_tokens {
-        // Even depth 0 with skeletonization doesn't fit the token budget.
-        return Err(LandscapeError::BudgetExceeded);
+        return trim_at_depth_zero(
+            &renderable,
+            &spine_map,
+            root,
+            failures,
+            max_tokens,
+            bare,
+            has_outline_tool,
+        );
     }
 
     while lo < hi {
@@ -888,6 +927,7 @@ fn format_landscape_block_with_mode(
             has_outline_tool,
             Some(depth_notice),
             bare,
+            None,
         );
         append_failures_to_block(&mut candidate, failures, root);
         if count_tokens(&candidate.block)? <= max_tokens {
@@ -900,12 +940,93 @@ fn format_landscape_block_with_mode(
     Ok(best)
 }
 
+/// Retain a leading sequence of whole entries, reserving room for the notice.
+/// The notice is the minimum response, even when it exceeds the budget.
+fn trim_at_depth_zero(
+    renderable: &[&FileOutline],
+    spine_map: &SpineMap,
+    root: &Path,
+    failures: &[(PathBuf, LandscapeError)],
+    max_tokens: usize,
+    bare: bool,
+    has_outline_tool: bool,
+) -> Result<LandscapeBlock, LandscapeError> {
+    let mut index = RenderIndex::default();
+    let mut shallow = format_at_depth_inner(
+        renderable,
+        spine_map,
+        root,
+        0,
+        has_outline_tool,
+        None,
+        bare,
+        Some(&mut index),
+    );
+    let suffix = shallow.block.split_off(index.entries_end);
+    append_failures(
+        &mut shallow.block,
+        failures,
+        root,
+        Some((&mut index, shallow.item_count)),
+    );
+    let total = renderable.len() + failures.len();
+    let notice = |omitted| {
+        if has_outline_tool {
+            format!(
+                "{omitted} entries omitted. Call Landscape on a subdirectory or file to see them.\n"
+            )
+        } else {
+            format!("{omitted} entries omitted.\n")
+        }
+    };
+    let candidate = |retained: usize| {
+        let end = index.entries[retained - 1].end;
+        format!(
+            "{}{}{}{}",
+            &shallow.block[..index.prefix_end],
+            &shallow.block[index.prefix_end..end],
+            notice(total - retained),
+            suffix,
+        )
+    };
+
+    // Zero is a notice-only fallback, not a budget probe. Search whole,
+    // framed prefixes using the boundaries recorded during emission.
+    let mut lo = 0;
+    let mut hi = index.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if count_tokens(&candidate(mid))? <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        return Ok(LandscapeBlock {
+            block: notice(total),
+            file_count: 0,
+            item_count: 0,
+        });
+    }
+    Ok(LandscapeBlock {
+        block: candidate(lo),
+        file_count: lo,
+        item_count: index.entries[lo - 1].item_count,
+    })
+}
+
 /// Append parse-failure entries to a formatted landscape block.
 ///
 /// Each failure becomes a line like `sub/broken.rs (unreadable)` (relative
 /// to `root`, falling back to the absolute path when outside it) so the
 /// agent knows which files were discovered but couldn't be outlined.
-fn append_failures(block: &mut String, failures: &[(PathBuf, LandscapeError)], root: &Path) {
+fn append_failures(
+    block: &mut String,
+    failures: &[(PathBuf, LandscapeError)],
+    root: &Path,
+    mut index: Option<(&mut RenderIndex, usize)>,
+) {
     for (path, _err) in failures {
         let display = path
             .strip_prefix(root)
@@ -916,6 +1037,12 @@ fn append_failures(block: &mut String, failures: &[(PathBuf, LandscapeError)], r
             "{} (unreadable)\n",
             escape_landscape_delimiters(&display)
         ));
+        if let Some((index, item_count)) = index.as_mut() {
+            index.entries.push(EntryBoundary {
+                end: block.len(),
+                item_count: *item_count,
+            });
+        }
     }
 }
 
@@ -926,7 +1053,7 @@ fn append_failures_to_block(
     failures: &[(PathBuf, LandscapeError)],
     root: &Path,
 ) {
-    append_failures(&mut block.block, failures, root);
+    append_failures(&mut block.block, failures, root, None);
     block.file_count += failures.len();
 }
 
@@ -1695,41 +1822,58 @@ mod tests {
     }
 
     #[test]
-    fn format_landscape_block_impossible_budget_returns_err() {
+    fn directory_outlines_retain_leading_entries_with_an_omission_notice() {
         let root = Path::new("/repo");
-        let outline = FileOutline {
+        let notice = |n| {
+            format!("{n} entries omitted. Call Landscape on a subdirectory or file to see them.\n")
+        };
+        let outlines = ["c.rs", "a.rs", "b.rs"].map(|name| FileOutline {
             skipped: false,
-            path: root.join("lib.rs"),
+            path: root.join(name),
             items: vec![
-                OutlineItem::new(FN, "long_name_one", 1),
-                OutlineItem::new(STRUCT, "long_name_two", 2),
-                OutlineItem::new(IMPL, "long_name_three", 3),
+                OutlineItem::new(FN, "日本語", 1),
+                OutlineItem::new(STRUCT, "Config", 2),
+                OutlineItem::new(IMPL, "Config", 3),
             ],
-        };
-        let result = format_landscape_block(std::slice::from_ref(&outline), root, 50, true);
-        let error = match result {
-            Err(error) => error,
-            Ok(_) => panic!("token budget too small to fit even depth 0"),
-        };
-        assert!(matches!(error, LandscapeError::BudgetExceeded));
-        assert!(error.to_string().contains("token budget"));
-    }
-
-    #[test]
-    fn format_landscape_block_tool_counts_failure_annotations_against_budget() {
-        let root = Path::new("/repo");
-        let build = DirectoryBuild {
-            outlines: Vec::new(),
-            failures: vec![(
-                root.join("broken.rs"),
-                LandscapeError::Read(std::io::Error::other("unreadable")),
-            )],
-        };
-
-        // A budget of zero can never fit the annotation; the result must be
-        // an error rather than a block that overruns the requested budget.
-        let result = format_landscape_block_tool(&build, root, Some(0));
-        assert!(matches!(result, Err(LandscapeError::BudgetExceeded)));
+        });
+        let leading = "a.rs: 1|fn|日本語 2|struct|Config 3|impl|Config\n";
+        let second = "b.rs: 1|fn|日本語 2|struct|Config 3|impl|Config\n";
+        let one_entry_budget = count_tokens(&format!("{leading}{}", notice(3))).unwrap();
+        let two_entry_budget = count_tokens(&format!("{leading}{second}{}", notice(1))).unwrap();
+        for (budget, retained, with_failures) in [
+            (0, 0, false),
+            (one_entry_budget, 1, false),
+            (one_entry_budget, 1, true),
+            (two_entry_budget, 2, false),
+            (0, 0, true),
+        ] {
+            let build = DirectoryBuild {
+                outlines: outlines.to_vec(),
+                failures: if with_failures {
+                    vec![(
+                        root.join("broken.rs"),
+                        LandscapeError::Read(std::io::Error::other("unreadable")),
+                    )]
+                } else {
+                    Vec::new()
+                },
+            };
+            let full = format_landscape_block_tool(&build, root, None).unwrap();
+            assert!(count_tokens(&full.block).unwrap() > budget);
+            let result = format_landscape_block_tool(&build, root, Some(budget)).unwrap();
+            let omitted = build.outlines.len() + build.failures.len() - retained;
+            let prefix = [leading, second]
+                .into_iter()
+                .take(retained)
+                .collect::<String>();
+            let expected = format!("{prefix}{}", notice(omitted));
+            assert_eq!(result.block, expected, "budget={budget}");
+            // The notice is the minimum response for budgets too small for it.
+            assert!(
+                count_tokens(&result.block).unwrap()
+                    <= budget.max(count_tokens(&notice(omitted)).unwrap())
+            );
+        }
     }
 
     #[test]
@@ -1747,26 +1891,5 @@ mod tests {
         assert_eq!(kinds, vec![MOD, FN]);
         assert_eq!(items[0].name, "tests");
         assert_eq!(items[1].name, "real");
-    }
-
-    // ── token budget fallback for format_landscape_block_tool ──────────
-
-    #[test]
-    fn tool_token_budget_direct_zero_caps_output() {
-        // Passing Some(0) as token_budget directly → BudgetExceeded.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("a.rs"),
-            "fn main() {}\nstruct S;\nimpl S {}",
-        )
-        .unwrap();
-        let build = LandscapeExplorer
-            .build_with_failures(dir.path(), usize::MAX)
-            .unwrap();
-        let result = format_landscape_block_tool(&build, dir.path(), Some(0));
-        assert!(
-            matches!(result, Err(LandscapeError::BudgetExceeded)),
-            "expected BudgetExceeded"
-        );
     }
 }
