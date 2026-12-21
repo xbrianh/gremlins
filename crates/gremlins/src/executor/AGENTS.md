@@ -371,8 +371,12 @@ still cause redundant staging or a source error before that locked recheck.
 meaning, checked snapshot decoding, planning and conditional publication on the
 worker's exact retained backing. Storage never reopens by run ID or interprets
 cursor fields. The pure `progress::plan_entry` records the resulting entered cursor;
-`progress::plan_completion` records the pre-transition cursor. Both prepare an opaque
-reserved-stream append and update the candidate checkpoint boundary and projection.
+`progress::plan_completion` records the pre-transition cursor with the supplied
+history outputs, then advances the frame once. Ordinary completion supplies an empty
+map without creating or validating published bindings; output publication supplies
+only its newly published bindings while retaining the full merged checkpoint map.
+Both planners prepare an opaque reserved-stream append and update the candidate
+checkpoint boundary and projection.
 Entry replaces only the target in its existing object parent, never inventing
 ancestors. Repeated entries remain in history; timestamps change only when the
 projected stage path changes.
@@ -380,9 +384,17 @@ projected stage path changes.
 by wrappers. History stream names and the checkpoint/history reservations are
 executor-owned; generic blob and stream writers must not bypass them.
 
-Under one writer lock, the backend checks the exact checkpoint version before any
-append, preserves the committed history prefix, removes only an uncommitted suffix,
-syncs the new suffix, then durably replaces the checkpoint. A conflict writes nothing.
+For conditional entry and completion publication, the backend validates the append
+before locking and checks the exact checkpoint version under the writer lock before
+any mutation. A conflict writes nothing. Output publication instead already holds
+registry then checkpoint locks through append and replacement; it serializes the
+planned candidate before append I/O and uses the state-private locked append
+operation without acquiring another lock. Both paths use that same filesystem
+operation to select the reserved sibling file, preserve the committed history prefix,
+remove only an uncommitted suffix and sync the new suffix before checkpoint
+replacement. Output publication rechecks its writer lease and cancellation immediately
+before replacement, after append success, and retains staged payloads on successful
+or potentially visible rename; other failures clean staging.
 Append or checkpoint durability failure propagates immediately, may leave an ignored
 suffix, and does not promise rollback. Entry and completion share the owner's
 checked publication loop and retry only explicit version conflicts, without a retry

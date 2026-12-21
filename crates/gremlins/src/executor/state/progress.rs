@@ -124,15 +124,6 @@ fn occurrence_key(cursor: &Value) -> Vec<(String, Option<u64>)> {
     key
 }
 
-fn record_progress(
-    state_file: &std::path::Path,
-    state: &mut Map<String, Value>,
-    outputs: Map<String, Value>,
-) -> Result<(), StateError> {
-    let entry = progress_entry(state, outputs);
-    super::history::append(state_file, state, &entry)
-}
-
 fn progress_entry(state: &Map<String, Value>, outputs: Map<String, Value>) -> Value {
     let cursor = compact_cursor(state.get("cursor").unwrap_or(&Value::Null));
     serde_json::json!({"cursor": cursor, "outputs": outputs})
@@ -251,8 +242,9 @@ pub(in crate::executor) fn commit_entry(
 pub(in crate::executor) fn plan_completion(
     state: &mut Map<String, Value>,
     path: &[String],
+    outputs: Map<String, Value>,
 ) -> Result<CheckpointAppend, StateError> {
-    let entry = progress_entry(state, Map::new());
+    let entry = progress_entry(state, outputs);
     let append = super::history::prepare(state, &entry)?;
     complete_frame(state, path);
     Ok(append)
@@ -445,9 +437,9 @@ fn publish_sync(
         history_outputs.insert(key.clone(), Value::String(destination.clone()));
         published.insert(key, Value::String(destination));
     }
-    record_progress(&sf, &mut state, history_outputs)?;
-    complete_frame(&mut state, cursor_path);
+    let append = plan_completion(&mut state, cursor_path, history_outputs)?;
     let bytes = serde_json::to_vec(&state)?;
+    store.append_checkpoint_locked(&append)?;
     check_cancel(lease, &cancellation)?;
     let result = durable_replace(&sf, &bytes);
     // A directory fsync can fail after the snapshot rename. Retain any files
@@ -476,7 +468,7 @@ mod tests {
     fn commit_completion(store: &dyn StateStore, path: &[String]) -> Result<(), StateError> {
         let snapshot = store.read_checkpoint()?;
         let mut state = snapshot.decode_object()?;
-        let append = plan_completion(&mut state, path)?;
+        let append = plan_completion(&mut state, path, Map::new())?;
         assert!(matches!(
             store.replace_checkpoint_with_append(
                 snapshot.version(),

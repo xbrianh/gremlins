@@ -75,7 +75,12 @@ impl Gremlin {
             snapshot,
             first,
             "cursor completion occurrence changed",
-            |current| Ok(((), state::progress::plan_completion(current, path)?)),
+            |current| {
+                Ok((
+                    (),
+                    state::progress::plan_completion(current, path, Map::new())?,
+                ))
+            },
             |_, _| true,
         )
     }
@@ -510,8 +515,12 @@ mod tests {
         let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
         assert_eq!(first["id"], gremlin.id.as_str());
         let mut competing = first.clone();
-        let append =
-            plan_completion(&mut competing, &["branches".into(), "sibling".into()]).unwrap();
+        let append = plan_completion(
+            &mut competing,
+            &["branches".into(), "sibling".into()],
+            Map::new(),
+        )
+        .unwrap();
         assert!(matches!(
             store
                 .replace_checkpoint_with_append(
@@ -526,7 +535,7 @@ mod tests {
         assert_eq!(before["cursor"]["branches"]["target"]["done"], false);
         assert_eq!(before["cursor"]["branches"]["sibling"]["done"], true);
         let mut expected = before.clone();
-        plan_completion(&mut expected, &path).unwrap();
+        plan_completion(&mut expected, &path, Map::new()).unwrap();
 
         gremlin
             .commit_cursor_completion(&path, snapshot, first)
@@ -557,8 +566,12 @@ mod tests {
         let frame = serde_json::json!({"name": "child", "type": "exec", "done": false});
         let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
         let mut competing = first.clone();
-        let append =
-            plan_completion(&mut competing, &["branches".into(), "sibling".into()]).unwrap();
+        let append = plan_completion(
+            &mut competing,
+            &["branches".into(), "sibling".into()],
+            Map::new(),
+        )
+        .unwrap();
         assert_eq!(
             store
                 .replace_checkpoint_with_append(
@@ -611,7 +624,7 @@ mod tests {
         let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
         assert_eq!(first["id"], gremlin.id.as_str());
         let mut competing = first.clone();
-        let append = plan_completion(&mut competing, &path).unwrap();
+        let append = plan_completion(&mut competing, &path, Map::new()).unwrap();
         assert!(matches!(
             store
                 .replace_checkpoint_with_append(
@@ -643,7 +656,7 @@ mod tests {
         );
         let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
         let mut competing = first.clone();
-        let append = plan_completion(&mut competing, &path).unwrap();
+        let append = plan_completion(&mut competing, &path, Map::new()).unwrap();
         assert_eq!(
             store
                 .replace_checkpoint_with_append(

@@ -206,6 +206,15 @@ impl FileSystemStateStore {
         self.root.path().join("state.json")
     }
 
+    /// Apply a prepared append while the caller holds this backing's checkpoint writer lock.
+    pub(super) fn append_checkpoint_locked(
+        &self,
+        append: &CheckpointAppend,
+    ) -> Result<(), StateError> {
+        let name = history::journal_name(append.stream())?;
+        super::durable::durable_append(&self.state_file().with_file_name(name), append)
+    }
+
     pub(super) fn registry_path(&self) -> PathBuf {
         self.root.path().join("registry.json")
     }
@@ -387,13 +396,13 @@ impl StateStore for FileSystemStateStore {
         append: &CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError> {
         append.checked_end()?;
-        let name = history::journal_name(append.stream())?;
+        history::journal_name(append.stream())?;
         let path = self.state_file();
         let _lock = acquire_lock(&path)?;
         if !checkpoint_matches(&path, expected, replacement)? {
             return Ok(CheckpointWrite::Conflict);
         }
-        super::durable::durable_append(&path.with_file_name(name), append)?;
+        self.append_checkpoint_locked(append)?;
         durable_replace(&path, replacement)?;
         Ok(CheckpointWrite::Applied)
     }

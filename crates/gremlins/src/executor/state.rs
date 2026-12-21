@@ -1062,8 +1062,19 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        history::append(&store.state_file(), &mut state, &entry).unwrap();
-        store.write_state(&state).unwrap();
+        store.write_state(&Map::new()).unwrap();
+        let snapshot = store.read_checkpoint().unwrap();
+        let append = history::prepare(&mut state, &entry).unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint_with_append(
+                    snapshot.version(),
+                    &serde_json::to_vec(&state).unwrap(),
+                    &append,
+                )
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
 
         let before = history::REPLAYS.get();
         assert_eq!(

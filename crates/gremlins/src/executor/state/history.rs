@@ -40,19 +40,6 @@ pub(super) fn prepare(
     Ok(append)
 }
 
-// Legacy filesystem publication callers also hold the checkpoint writer lock.
-pub(super) fn append(
-    state_file: &Path,
-    state: &mut Map<String, Value>,
-    entry: &Value,
-) -> Result<(), StateError> {
-    let append = prepare(state, entry)?;
-    super::durable::durable_append(
-        &state_file.with_file_name(journal_name(append.stream())?),
-        &append,
-    )
-}
-
 #[cfg(test)]
 std::thread_local! {
     pub(super) static REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -261,9 +248,23 @@ mod tests {
     fn publication_history_does_not_grow_state_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
+        let store =
+            super::super::filesystem::FileSystemStateStore::from_path(dir.path().to_path_buf());
         let mut state = Map::new();
+        store.write_state(&state).unwrap();
         for iteration in 0..1000 {
-            append(&path, &mut state, &json!({"cursor":{"name":"loop","iteration":iteration},"outputs":{format!("artifact://{iteration}"):"binding"}})).unwrap();
+            let snapshot = store.read_checkpoint().unwrap();
+            let append = prepare(&mut state, &json!({"cursor":{"name":"loop","iteration":iteration},"outputs":{format!("artifact://{iteration}"):"binding"}})).unwrap();
+            assert_eq!(
+                store
+                    .replace_checkpoint_with_append(
+                        snapshot.version(),
+                        &serde_json::to_vec(&state).unwrap(),
+                        &append,
+                    )
+                    .unwrap(),
+                super::super::contracts::CheckpointWrite::Applied
+            );
         }
         assert!(serde_json::to_vec(&state).unwrap().len() < 100);
         materialize(&path, &mut state).unwrap();
