@@ -1,62 +1,53 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::*;
-use crate::clients::cancel::CancelToken;
-use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::run::RunCompletion;
-use crate::executor::state::contracts::StateStore;
-use crate::test_support::Sandbox;
 use serde_json::json;
 use std::fs;
 
 #[tokio::test]
 async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_state() {
+    use crate::clients::cancel::CancelToken;
+    use crate::definition::{GremlinDefinition, StaticDefinition};
+    use crate::executor::run::RunCompletion;
+    use crate::test_support::Sandbox;
+
     let sandbox = Sandbox::with_config(None);
-    let source = sandbox.join("pipeline.json");
-    let original = r#"{"default_model": "openai/true", "stages": [{"name": "old", "type": "exec", "options": {"cmds": ["true"]}}]}"#;
-    fs::write(&source, original).unwrap();
-    let bytes =
-        StaticDefinition::from_source_file(&source, None, &crate::config::Config::default())
-            .unwrap()
-            .serialize()
-            .unwrap();
-    let dir = sandbox.join("state/gr-snapshot-0001");
-    fs::create_dir_all(&dir).unwrap();
-    let store = FileSystemStateStore::from_path(dir.clone());
-    store
-        .write_state(
+    let (gremlin, source, original) = launch_fixture(&sandbox);
+    let id = gremlin.id.to_string();
+    gremlin
+        .state
+        .try_patch(
+            &[],
             json!({
-                "id": "gr-snapshot", "status": "done", "attempt": 1,
-                "definition_path": source, "project_root": sandbox.path(),
+                "status": "done", "attempt": 1,
                 "stage": "old", "metadata": {"keep": true}
             })
             .as_object()
             .unwrap(),
         )
         .unwrap();
-    store.initialize_definition(&bytes).unwrap();
+    let dir = gremlin.state.state_dir();
+    let bytes = GremlinView::from(&id).unwrap().definition_bytes().unwrap();
+    let committed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(committed["stages"][0]["name"], "old");
     fs::write(dir.join("finished"), "terminal").unwrap();
     let (tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(tx));
-    let _gremlin = registry
-        .register_chat_gremlin(
-            "gr-snapshot".to_owned(),
-            Gremlin::from("gr-snapshot").unwrap(),
-            CancelToken::new(),
-        )
+    let gremlin = registry
+        .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
         .await;
     fs::write(&source, original.replace("old", "new")).unwrap();
-    let before = store.state_tree();
-    let response = handle_snapshot(&json!({"id": "gr-snapshot"}), &registry).await;
+    let before = gremlin.state.state_tree();
+    let response = handle_snapshot(&json!({"id": id}), &registry).await;
     assert_eq!(response["type"], "error", "{response}");
     assert_eq!(
         response["message"],
-        "gremlin gr-snapshot is running — use `gremlins stop gr-snapshot` first"
+        format!("gremlin {id} is running — use `gremlins stop {id}` first")
     );
-    assert_eq!(store.state_tree(), before);
+    assert_eq!(gremlin.state.state_tree(), before);
     assert_eq!(fs::read(dir.join("definition.json")).unwrap(), bytes);
     registry
-        .handle_run_finished("gr-snapshot".to_owned(), RunCompletion::Exit(0), false)
+        .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
         .await;
     fs::write(dir.join("finished"), "terminal").unwrap();
     for (index, name) in ["new", "newer"].iter().enumerate() {
@@ -66,27 +57,31 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
                 .unwrap()
                 .serialize()
                 .unwrap();
-        let response = handle_snapshot(&json!({"id": "gr-snapshot"}), &registry).await;
+        let response = handle_snapshot(&json!({"id": id}), &registry).await;
         assert_eq!(response["type"], "ok", "{response}");
-        assert_eq!(response["id"], "gr-snapshot");
+        assert_eq!(response["id"], id);
         assert_eq!(
             response["definition_path"],
             source.canonicalize().unwrap().display().to_string()
         );
         assert_eq!(response["bytes"], expected_bytes.len());
-        let tree = store.state_tree();
+        let tree = gremlin.state.state_tree();
         let history = tree["definition_history"].as_array().unwrap();
         assert_eq!(history.len(), index + 2);
         assert_eq!(tree["definition_revision"], history.last().unwrap()["id"]);
-        assert_eq!(history.last().unwrap()["predecessor"], history[index]["id"]);
+        for revisions in history.windows(2) {
+            assert_eq!(revisions[1]["predecessor"], revisions[0]["id"]);
+        }
         assert_eq!(
-            store
+            gremlin
+                .state
                 .read_definition_revision(history[0]["id"].as_str().unwrap())
                 .unwrap(),
             bytes
         );
         assert_eq!(
-            store
+            gremlin
+                .state
                 .read_definition_revision(tree["definition_revision"].as_str().unwrap())
                 .unwrap(),
             expected_bytes
@@ -107,6 +102,9 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
 
 #[test]
 fn snapshot_rejects_stale_state_without_replacing_active_revision() {
+    use crate::executor::state::contracts::StateStore;
+    use crate::executor::state::FileSystemStateStore;
+
     let dir = tempfile::tempdir().unwrap();
     let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
     store

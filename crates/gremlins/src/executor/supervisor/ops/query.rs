@@ -5,13 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::config;
-#[cfg(test)]
-use crate::executor::gremlin::Gremlin;
 use crate::executor::gremlin::{GremlinStatus, GremlinView};
-#[cfg(test)]
-use crate::executor::state;
-#[cfg(test)]
-use crate::executor::state::FileSystemStateStore;
 
 use super::super::run_registry::RunRegistry;
 use super::super::store::resolve_view_for_id;
@@ -39,6 +33,35 @@ async fn state_view_for_id(id: &str, registry: &Arc<RunRegistry>) -> Result<Grem
 }
 
 #[cfg(test)]
+fn launch_fixture(
+    sandbox: &crate::test_support::Sandbox,
+) -> (
+    crate::executor::gremlin::Gremlin,
+    std::path::PathBuf,
+    &'static str,
+) {
+    use crate::definition::StaticDefinition;
+    use crate::executor::gremlin::{Gremlin, GremlinConfig};
+
+    let source = sandbox.join("pipeline.json");
+    let original = r#"{"default_model": "openai/true", "stages": [{"name": "old", "type": "exec", "options": {"cmds": ["true"]}}]}"#;
+    std::fs::write(&source, original).unwrap();
+    let settings = Arc::new(config::Config::default());
+    let definition = StaticDefinition::from_source_file(&source, None, &settings).unwrap();
+    let writer = Gremlin::init(
+        "pipeline",
+        &source,
+        &definition,
+        &std::collections::HashMap::new(),
+        None,
+        &GremlinConfig::default(),
+        settings,
+    )
+    .unwrap();
+    (writer, source, original)
+}
+
+#[cfg(test)]
 mod query_tests {
     use super::*;
     use crate::test_support::Sandbox;
@@ -46,26 +69,34 @@ mod query_tests {
 
     #[tokio::test]
     async fn registry_view_keeps_running_even_when_persisted_status_is_terminal() {
-        let _sandbox = Sandbox::new();
-        let id = "gr-live-view";
-        let initial = json!({"id": id, "status": "succeeded", "exit_code": 0});
-        let store = FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
-        let state_dir = store.root_dir().to_path_buf();
+        let sandbox = Sandbox::new();
+        let (gremlin, _, _) = launch_fixture(&sandbox);
+        let id = gremlin.id.to_string();
+        gremlin
+            .state
+            .try_patch(
+                &[],
+                json!({"status": "succeeded", "exit_code": 0})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        let state_location = gremlin.state.state_uri_display();
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let _gremlin = registry
             .register_chat_gremlin(
                 id.to_owned(),
-                Gremlin::from(id).unwrap(),
+                gremlin,
                 crate::clients::cancel::CancelToken::new(),
             )
             .await;
-        let view = state_view_for_id(id, &registry).await.unwrap();
+        let view = state_view_for_id(&id, &registry).await.unwrap();
         assert_eq!(view.status, "running");
         assert_eq!(view.exit_code(), Some(0));
         assert_eq!(view.common_json()["exit_code"], 0);
-        assert_eq!(view.state_dir, state_dir);
-        let persisted = GremlinView::from(id).unwrap().status_view();
+        assert_eq!(view.state_dir.display().to_string(), state_location);
+        let persisted = GremlinView::from(&id).unwrap().status_view();
         assert_eq!(persisted.status, "succeeded");
         assert_eq!(persisted.exit_code(), Some(0));
         registry
@@ -75,40 +106,45 @@ mod query_tests {
                 false,
             )
             .await;
-        let resolved = state_view_for_id(id, &registry).await.unwrap();
+        let resolved = state_view_for_id(&id, &registry).await.unwrap();
         assert_eq!(resolved.status, "done");
     }
 
     #[tokio::test]
     async fn status_reports_dead_persisted_process_as_orphan_unless_tracked() {
-        let _sandbox = Sandbox::new();
+        let sandbox = Sandbox::new();
+        let (gremlin, _, _) = launch_fixture(&sandbox);
+        let id = gremlin.id.to_string();
         let mut child = std::process::Command::new("sh")
             .args(["-c", "exit 0"])
             .spawn()
             .unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        let id = "gr-dead-view";
-        let initial = json!({"id": id, "status": "running", "pid": pid});
-        let store = FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+        gremlin
+            .state
+            .try_patch(
+                &[],
+                json!({"status": "running", "pid": pid})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let request = json!({"id": id});
         let response = handle_status(&request, &registry).await;
         assert_eq!(response["status"], "orphan");
-        let _gremlin = registry
+        let gremlin = registry
             .register_chat_gremlin(
                 id.to_owned(),
-                Gremlin::from(id).unwrap(),
+                gremlin,
                 crate::clients::cancel::CancelToken::new(),
             )
             .await;
         let response = handle_status(&request, &registry).await;
         assert_eq!(response["status"], "running");
-        assert_eq!(
-            state::contracts::StateStore::state_tree(&store)["status"],
-            "running"
-        );
+        assert_eq!(gremlin.state.read_str("status"), "running");
         registry
             .handle_run_finished(
                 id.to_owned(),
