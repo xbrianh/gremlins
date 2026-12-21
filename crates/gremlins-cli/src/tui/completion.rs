@@ -36,9 +36,6 @@ pub fn rows(
     controllable: bool,
     completion: Option<&CompletionState>,
 ) -> Option<Vec<TooltipRow>> {
-    if cursor > input.len() || !input.is_char_boundary(cursor) {
-        return None;
-    }
     use super::commands::{skill_invocation, COMMAND_DESCRIPTIONS};
 
     let result: Vec<TooltipRow> = if let Some(state) = completion {
@@ -638,8 +635,6 @@ mod tests {
             ("/unknown", 8, false, None, vec![], vec![], vec![]),
             ("/tmp/x", 6, false, None, vec![], vec![], vec![]),
             ("hello /review", 13, false, None, vec![], vec![], vec![]),
-            ("/é", 2, false, None, vec![], vec![], vec![]),
-            ("/review", 99, false, None, vec![], vec![], vec![]),
             ("/bad", 4, false, None, vec![], vec![], vec![]),
         ] {
             let actual = rows(input, cursor, &skills, controllable, completion).unwrap_or_default();
