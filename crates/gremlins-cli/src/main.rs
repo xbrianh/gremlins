@@ -2526,24 +2526,12 @@ mod tests {
 
     #[test]
     fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
-        use gremlins::executor::state::contracts::StateStore;
-        use gremlins::executor::state::FileSystemStateStore;
+        use gremlins::store_test_support::{
+            assert_info_active_entries_saved, persist_info_active_done, persist_info_active_running,
+        };
 
         let _sandbox = LandSandbox::new();
-        let store = FileSystemStateStore::create(
-            "gr-info-active",
-            json!({
-                "id": "gr-info-active", "status": "running", "kind": "test",
-                "active_invocations": {
-                    "z-exec": {"stage": "build", "stage_type": "exec"},
-                    "a-agent": {"stage": "implement", "stage_type": "agent"}
-                }
-            })
-            .as_object()
-            .unwrap(),
-            false,
-        )
-        .unwrap();
+        persist_info_active_running();
         let view = GremlinView::from("gr-info-active").unwrap();
         assert_eq!(
             info_response(view)["active_invocations"],
@@ -2552,12 +2540,12 @@ mod tests {
                 {"stage_run_id": "z-exec", "stage": "build", "stage_type": "exec"}
             ])
         );
-        store.patch(&[], json!({"status": "done"}).as_object().unwrap());
+        persist_info_active_done();
         assert_eq!(
             info_response(GremlinView::from("gr-info-active").unwrap())["active_invocations"],
             json!([])
         );
-        assert!(store.read_field("active_invocations").unwrap().is_object());
+        assert_info_active_entries_saved();
     }
 
     fn watch_help() -> String {

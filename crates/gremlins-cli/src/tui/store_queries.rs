@@ -942,17 +942,12 @@ mod tests {
             .iter()
             .map(|entry| {
                 let mut view = if let Some(ended_at) = entry["ended_at"].as_str() {
-                    // Read the private recorded fields through the persisted-state API.
-                    let sandbox = Sandbox::new();
-                    sandbox.run("fixture-ended", "done", "2026-01-01", RunUsage::default());
-                    let initial = serde_json::json!({
-                        "status": entry["status"],
-                        "started_at": entry["started_at"],
-                        "ended_at": ended_at,
-                    });
-                    let state =
-                        gremlins::executor::state::StateData::open("fixture-ended").unwrap();
-                    state.patch(&[], initial.as_object().unwrap());
+                    let _sandbox = Sandbox::new();
+                    gremlins::store_test_support::persist_ended_listing(
+                        entry["status"].as_str().unwrap(),
+                        entry["started_at"].as_str().unwrap(),
+                        ended_at,
+                    );
                     gremlins::executor::gremlin::GremlinView::from("fixture-ended")
                         .unwrap()
                         .status_view()

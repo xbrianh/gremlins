@@ -1,11 +1,23 @@
 //! Persisted fixtures for cross-crate query tests. Serialization details stay here.
 use crate::executor::gremlin::RunUsage;
+use crate::executor::state::{attempt_dir_path, read_json_map, resolve_state_file, write_state};
+use serde_json::{json, Map, Value};
 
 /// Persist a fixture in the configured sandbox, with a dead process for orphan tests.
 pub fn persist_run(id: &str, status: &str, date: &str, usage: RunUsage) {
-    let dir = crate::config::state_root().join(format!("{id}-0001"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let state = serde_json::json!({
+    let state = listing_record(id, status, date, usage);
+    write_listing(id, status, &state);
+}
+
+/// Persist the recorded end used by listing duration observations.
+pub fn persist_ended_listing(status: &str, started_at: &str, ended_at: &str) {
+    let mut state = listing_record("fixture-ended", status, started_at, RunUsage::default());
+    state.insert("ended_at".into(), json!(ended_at));
+    write_listing("fixture-ended", status, &state);
+}
+
+fn listing_record(id: &str, status: &str, date: &str, usage: RunUsage) -> Map<String, Value> {
+    json!({
         "id": id, "status": status, "started_at": date,
         "cursor": {"name": "finish", "type": "exec", "done": status == "done"},
         "pid": 2147483647u64, "project_root": "/tmp/项目", "attempt": "0001",
@@ -19,9 +31,56 @@ pub fn persist_run(id: &str, status: &str, date: &str, usage: RunUsage) {
             "turns": usage.turns,
         },
         "metadata": {"cli": {"launch_cmd": "gremlins launch a-very-long-definition.json --model test"}}
-    });
-    std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .as_object()
+    .unwrap()
+    .clone()
+}
+
+fn write_listing(id: &str, status: &str, state: &Map<String, Value>) {
+    write_record(id, state);
     if status == "done" {
-        std::fs::write(dir.join("finished"), b"").unwrap();
+        std::fs::write(attempt_dir_path(id, 1).join("finished"), b"").unwrap();
     }
+}
+
+fn write_record(id: &str, state: &Map<String, Value>) {
+    let dir = attempt_dir_path(id, 1);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_state(&dir, state).expect("write complete fixture record");
+}
+
+fn info_active_entries() -> Value {
+    json!({
+        "z-exec": {"stage": "build", "stage_type": "exec"},
+        "a-agent": {"stage": "implement", "stage_type": "agent"}
+    })
+}
+
+fn persist_info_active(status: &str) {
+    let state = json!({
+        "id": "gr-info-active", "status": status, "kind": "test",
+        "active_invocations": info_active_entries()
+    });
+    write_record("gr-info-active", state.as_object().unwrap());
+}
+
+/// Seed the running observation without orphan classification or a finished marker.
+pub fn persist_info_active_running() {
+    persist_info_active("running");
+}
+
+/// Seed the done observation, retaining the same invocation entries and attempt.
+pub fn persist_info_active_done() {
+    persist_info_active("done");
+}
+
+/// Verify that querying the done run left both saved invocations unchanged.
+pub fn assert_info_active_entries_saved() {
+    let file = resolve_state_file(Some("gr-info-active")).expect("select info fixture record");
+    let state = read_json_map(&file).expect("read info fixture record strictly");
+    assert_eq!(
+        state.get("active_invocations"),
+        Some(&info_active_entries())
+    );
 }
