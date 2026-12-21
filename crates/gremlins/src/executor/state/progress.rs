@@ -351,11 +351,6 @@ async fn publish_outputs(
     // operation returns; its files are private and cannot change concurrently.
     let mut outputs = Vec::new();
     for key in keys {
-        // A scoped checkout enumerates permitted keys, including optional
-        // outputs that were never produced. Only bindings are publishable.
-        if namespace.is_some() && !local.is_registered(key).await {
-            continue;
-        }
         let source = local
             .data_uri(key)
             .await
@@ -962,11 +957,13 @@ mod tests {
         .unwrap();
         let keys = vec!["artifact://produced".into(), "artifact://optional".into()];
         let checkout = main.checkout_registry(&keys).await.unwrap();
+        assert!(checkout.store.keys().await.is_empty());
         checkout
             .store
             .write_into_registry(&Uri::parse(&keys[0]).unwrap(), "output")
             .await
             .unwrap();
+        assert_eq!(checkout.store.keys().await, keys[..1]);
         main.publish_stage_outputs_cancellable(checkout.store.as_ref(), &keys[..1], &[], None)
             .await
             .unwrap();

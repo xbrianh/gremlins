@@ -218,7 +218,9 @@ impl StateStore for ScopedFileSystemStateStore {
     }
 
     async fn keys(&self) -> Vec<String> {
-        self.allowed_keys.iter().cloned().collect()
+        let mut keys = self.inner.keys().await;
+        keys.retain(|key| self.allowed_keys.contains(key));
+        keys
     }
 
     async fn missing_artifacts(
