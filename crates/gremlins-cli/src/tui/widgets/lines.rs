@@ -206,6 +206,19 @@ pub(super) fn split_wrapped_line(
     (prefix, suffix, consumed)
 }
 
+/// Physical rows of drained history, with Paragraph's untrimmed wrapping.
+/// Unlike live-tail splitting, every row is committed, including blank rows.
+pub(crate) fn wrapped_line_rows(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let symbols = rendered_symbols(line);
+    wrapped_symbol_rows(&symbols, width)
+        .iter()
+        .map(|row| symbols_to_line(line, &symbols, row.iter().copied()))
+        .collect()
+}
+
 struct RenderedSymbol<'a> {
     text: &'a str,
     span: usize,

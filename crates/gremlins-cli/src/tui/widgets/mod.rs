@@ -30,7 +30,7 @@ pub(crate) use command_tooltip::render_command_tooltip;
 pub use info_bar::InfoBarWidget;
 pub use input_bar::InputBarWidget;
 pub(crate) use layout::layout_widgets;
-pub(crate) use lines::{completed_tool_line, render_wrapped_tail};
+pub(crate) use lines::{completed_tool_line, render_wrapped_tail, wrapped_line_rows};
 pub use streaming::StreamingWidget;
 pub use transcript::TranscriptWidget;
 

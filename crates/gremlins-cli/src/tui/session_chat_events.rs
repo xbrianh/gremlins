@@ -141,7 +141,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
     turn: Option<String>,
     execution: Option<crate::daemon_client::Execution>,
     context: Option<crate::daemon_client::ChatContext>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let session_chat = app.session_chat_target();
     if context
         .as_ref()
@@ -165,7 +165,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         .as_deref()
         .is_some_and(|turn| !turn.is_empty() && Some(turn) == expected)
     {
-        return Ok(());
+        return Ok(false);
     }
 
     // Execution identity must be installed before any rendering, not just on TurnStarted.
@@ -184,7 +184,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             super::route_task_event(transcript, context, &event)
         })
     }) {
-        return Ok(());
+        return Ok(false);
     }
 
     match event {
@@ -301,6 +301,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
             });
             finish_session_chat_request(app, live_area);
+            return Ok(true);
         }
         gremlins::events::EventKind::Ended { reason, .. } => {
             // Transcript absence is not owner absence: a submitted turn can end
@@ -327,6 +328,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             } else {
                 interrupt.ended_turn = None;
             }
+            return Ok(true);
         }
         gremlins::events::EventKind::Error { message: msg, .. } => {
             // submission can fail before execution creates a transcript turn.
@@ -342,6 +344,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(full);
             });
+            return Ok(true);
         }
         gremlins::events::EventKind::LogLine { level, line } => {
             let label = match level {
@@ -357,7 +360,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         }
         gremlins::events::EventKind::SystemWarning { message: msg, .. } => {
             if !live_area.target_has_current_turn(&session_chat) {
-                return Ok(());
+                return Ok(false);
             }
             let full = format!("⚠ {msg}");
             live_area.with_target_transcript(&session_chat, |transcript, _| {
@@ -366,7 +369,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         }
         _ => {}
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

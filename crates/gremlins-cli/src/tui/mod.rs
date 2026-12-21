@@ -174,9 +174,9 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
     turn: Option<String>,
     execution: Option<crate::daemon_client::Execution>,
     context: Option<crate::daemon_client::ChatContext>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if background::event(app, live_area, &event, context.as_ref()) {
-        return Ok(());
+        return Ok(false);
     }
     apply_session_chat_event(app, live_area, interrupt, event, turn, execution, context)
 }
@@ -191,18 +191,14 @@ fn apply_chat_batch<B: ratatui::backend::Backend>(
     events: &mut mpsc::Receiver<crate::daemon_client::SessionEvent>,
 ) -> io::Result<Option<crate::daemon_client::SessionEvent>> {
     use crate::daemon_client::SessionEvent;
-    use gremlins::events::EventKind;
 
     let mut next = first;
     for index in 0..64 {
         let SessionEvent::Chat((event, turn, execution, context)) = next else {
             return Ok(Some(next));
         };
-        let ends_turn = matches!(
-            event,
-            EventKind::Done { .. } | EventKind::Ended { .. } | EventKind::Error { .. }
-        );
-        apply_routed_chat_event(app, live_area, interrupt, event, turn, execution, context)?;
+        let ends_turn =
+            apply_routed_chat_event(app, live_area, interrupt, event, turn, execution, context)?;
         if ends_turn || index == 63 {
             break;
         }
@@ -1599,15 +1595,15 @@ fn send_chat_submission<B: ratatui::backend::Backend>(
         reasoning.set_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
     });
 
-    // Force an immediate frame so the pinned prompt appears without waiting
-    // for the first daemon event.
-    screen_app::compose(live_area, app, None)?;
-
     if app.is_session_chat(&app.selected_target) {
         app.active_request = true;
     }
     live_area.set_target_active_request(&target, true);
     app.set_conversation_status(target.clone(), ConversationStatus::Running);
+
+    // Force an immediate frame so the pinned prompt appears without waiting
+    // for the first daemon event.
+    screen_app::compose(live_area, app, None)?;
     // Ownership is established before asynchronous context enrichment.
     let session = Arc::clone(session);
     let project_root = gremlins::config::project_root()

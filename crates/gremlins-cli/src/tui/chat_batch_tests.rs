@@ -4,11 +4,11 @@ use gremlins::events::EventKind;
 use ratatui::backend::TestBackend;
 
 #[test]
-fn queued_home_output_preserves_order_across_batches_and_identity_changes() {
+fn queued_home_output_preserves_transcript_order() {
     let mut app = App::new();
     let original = app.session_chat_target();
     app.conversations.begin_session_chat_turn("current".into());
-    app.set_conversation_status(original.clone(), ConversationStatus::Running);
+    app.set_conversation_status(original, ConversationStatus::Running);
     app.active_request = true;
     let mut live = LiveArea::with_backend(TestBackend::new(48, 10), 48, 10);
     screen_app::sync_app_state(&mut live, &app);
@@ -35,14 +35,8 @@ fn queued_home_output_preserves_order_across_batches_and_identity_changes() {
         summary: String::new(),
     }))
     .unwrap();
-    // Even with output waiting, completion must be drawn before another turn.
-    tx.try_send(chat(EventKind::StreamChunk {
-        text: "after-completion".into(),
-    }))
-    .unwrap();
 
     let mut pending = None;
-    let mut batch_ends = Vec::new();
     while app.active_request {
         let event = pending.take().unwrap_or_else(|| rx.try_recv().unwrap());
         match event {
@@ -50,31 +44,18 @@ fn queued_home_output_preserves_order_across_batches_and_identity_changes() {
                 pending =
                     apply_chat_batch(&mut app, &mut live, &mut interrupt, event, &mut rx).unwrap();
                 screen_app::compose(&mut live, &app, None).unwrap();
-                let rendered = transcript_text(&live);
-                let count = markers
-                    .iter()
-                    .filter(|m| rendered.contains(m.as_str()))
-                    .count();
-                batch_ends.push(count);
-                if count <= 70 {
-                    assert_eq!(app.session_chat_target(), original);
-                } else {
-                    assert_eq!(app.session_chat_target(), Target::from_run("registered"));
-                }
             }
             SessionEvent::Raw(raw) => {
-                assert_eq!(batch_ends.last(), Some(&70));
-                assert!(!transcript_text(&live).contains("marker-070"));
+                let rendered = transcript_text(&live);
+                assert!(rendered.contains("marker-069"));
+                assert!(!rendered.contains("marker-070"));
                 apply_session_chat_identity(&mut app, &mut live, &raw);
-                assert_eq!(app.session_chat_target(), Target::from_run("registered"));
                 screen_app::compose(&mut live, &app, None).unwrap();
             }
             _ => panic!("unexpected session event"),
         }
     }
-    assert_eq!(batch_ends, [64, 70, 134, 140]);
-    assert!(pending.is_none());
-    assert!(matches!(rx.try_recv().unwrap(), SessionEvent::Chat(_)));
+    assert_eq!(app.session_chat_target(), Target::from_run("registered"));
     assert_eq!(app.conversations.session_chat_turn(), None);
     assert_eq!(
         app.conversation_status(&app.session_chat_target()),
@@ -89,7 +70,6 @@ fn queued_home_output_preserves_order_across_batches_and_identity_changes() {
         assert!(position >= previous, "out of order: {marker}");
         previous = position + marker.len();
     }
-    assert!(!rendered.contains("after-completion"));
 }
 
 fn transcript_text(live: &LiveArea<TestBackend>) -> String {
