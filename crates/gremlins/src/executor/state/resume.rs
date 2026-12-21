@@ -258,28 +258,36 @@ pub(super) fn recover(dir: &Path) -> Result<bool, String> {
     recover_unlocked(dir)
 }
 
-fn journal_is_committed(dir: &Path, journal: &Journal) -> bool {
+fn journal_is_committed(dir: &Path, journal: &Journal) -> Result<bool, String> {
     if journal.committed {
-        return true;
+        return Ok(true);
     }
-    let Ok(current) = fs::read(dir.join("state.json")) else {
-        return false;
-    };
-    let target = journal.committed_state.as_bytes();
-    if current == target {
-        return true;
+    let indeterminate =
+        |evidence: &str, cause: &str| format!("resume recovery indeterminate: {evidence}: {cause}");
+    let current = fs::read(dir.join("state.json"))
+        .map_err(|error| indeterminate("failed to read current checkpoint", &error.to_string()))?;
+    let current: Map<String, Value> = serde_json::from_slice(&current)
+        .map_err(|error| indeterminate("invalid current checkpoint object", &error.to_string()))?;
+    let target: Map<String, Value> = serde_json::from_str(&journal.committed_state)
+        .map_err(|error| indeterminate("invalid journal target object", &error.to_string()))?;
+    let target_id = target
+        .get(PUBLICATION_ID)
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            indeterminate(
+                "invalid journal target publication ID",
+                "expected a nonempty string",
+            )
+        })?;
+    match current.get(PUBLICATION_ID) {
+        None => Ok(false),
+        Some(Value::String(id)) if !id.is_empty() => Ok(id == target_id),
+        Some(_) => Err(indeterminate(
+            "invalid current checkpoint publication ID",
+            "expected a nonempty string",
+        )),
     }
-    let publication_id = |bytes: &[u8]| {
-        serde_json::from_slice::<Map<String, Value>>(bytes)
-            .ok()?
-            .get(PUBLICATION_ID)?
-            .as_str()
-            .map(str::to_owned)
-    };
-    if let Some(id) = publication_id(target) {
-        return publication_id(&current).as_ref() == Some(&id);
-    }
-    false
 }
 
 fn restore_committed_alias(dir: &Path, journal: &Journal) -> Result<(), String> {
@@ -322,7 +330,7 @@ pub(super) fn recover_unlocked(dir: &Path) -> Result<bool, String> {
         Err(e) => return Err(e.to_string()),
     };
     let journal: Journal = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if journal_is_committed(dir, &journal) {
+    if journal_is_committed(dir, &journal)? {
         if journal.invalidate_finished {
             invalidate_finished(dir).map_err(|error| {
                 format!("resume publication committed; terminal marker invalidation failed: {error}; recover before retrying")
@@ -517,9 +525,63 @@ mod tests {
             );
             set_resume_write_failure(None);
             assert!(result.unwrap_err().contains("indeterminate"));
-            assert!(store.exists("finished"));
-            assert!(store.recover_resume().unwrap());
-            assert_eq!(store.exists("finished"), !conditional);
+            let checkpoint = dir.path().join("state.json");
+            let successor = fs::read(&checkpoint).unwrap();
+            let journal = fs::read(dir.path().join(JOURNAL)).unwrap();
+            assert!(
+                !serde_json::from_slice::<Journal>(&journal)
+                    .unwrap()
+                    .committed
+            );
+            let marker = fs::read(dir.path().join("finished")).unwrap();
+            let alias = fs::read(dir.path().join("definition.json")).unwrap();
+            let saved_checkpoint = dir.path().join("saved-state.json");
+            fs::rename(&checkpoint, &saved_checkpoint).unwrap();
+            for fault in [
+                None,
+                Some(b"".as_slice()),
+                Some(b"{malformed".as_slice()),
+                Some(br#"{"resume_publication_id":42}"#.as_slice()),
+            ] {
+                match fault {
+                    None => (),
+                    Some(b"") => fs::create_dir(&checkpoint).unwrap(),
+                    Some(bytes) => fs::write(&checkpoint, bytes).unwrap(),
+                }
+                let error = store.recover_resume().unwrap_err();
+                assert!(error.contains("resume recovery indeterminate"), "{error}");
+                assert_eq!(fs::read(dir.path().join(JOURNAL)).unwrap(), journal);
+                assert_eq!(fs::read(dir.path().join("finished")).unwrap(), marker);
+                assert_eq!(fs::read(dir.path().join("definition.json")).unwrap(), alias);
+                assert_eq!(fs::read(&saved_checkpoint).unwrap(), successor);
+                match fault {
+                    None => assert!(!checkpoint.exists()),
+                    Some(b"") => {
+                        assert!(checkpoint.is_dir());
+                        assert_eq!(fs::read_dir(&checkpoint).unwrap().count(), 0);
+                        fs::remove_dir(&checkpoint).unwrap();
+                    }
+                    Some(bytes) => {
+                        assert_eq!(fs::read(&checkpoint).unwrap(), bytes);
+                        fs::remove_file(&checkpoint).unwrap();
+                    }
+                }
+            }
+            fs::rename(&saved_checkpoint, &checkpoint).unwrap();
+            drop(store);
+            let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            assert!(reopened.recover_resume().unwrap());
+            assert_eq!(fs::read(&checkpoint).unwrap(), successor);
+            assert_eq!(
+                fs::read(dir.path().join("definition.json")).unwrap(),
+                b"successor"
+            );
+            assert_eq!(reopened.exists("finished"), !conditional);
+            if !conditional {
+                assert_eq!(fs::read(dir.path().join("finished")).unwrap(), marker);
+            }
+            assert!(!dir.path().join(JOURNAL).exists());
+            assert!(!reopened.recover_resume().unwrap());
         }
     }
 
