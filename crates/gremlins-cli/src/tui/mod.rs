@@ -1986,7 +1986,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     // ── Event loop ────────────────────────────────────────────────
     loop {
         let starts_with_slash = app.input.text().trim_start().starts_with('/');
-        if starts_with_slash && !slash_input && skill_read == SkillRead::Idle {
+        if !starts_with_slash {
+            slash_input = false;
+        } else if !slash_input && skill_read == SkillRead::Idle {
+            slash_input = true;
             skill_read = SkillRead::Pending;
             let skills_tx = skills_tx.clone();
             tokio::task::spawn_blocking(move || {
@@ -1994,7 +1997,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 let _ = skills_tx.send(skill_entries(&skills));
             });
         }
-        slash_input = starts_with_slash;
         watch_seeds.reconcile(watch_seed_owners(&attachment, &watch_follow));
         if let Some((tag, request)) = background::take_refresh_request(&mut app) {
             client.request_async(tag, request);
