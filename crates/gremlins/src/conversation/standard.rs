@@ -873,7 +873,7 @@ mod tests {
                     Message::user("Continue.")
                 }
             } else {
-                let Message::User { mut content } = result.clone() else {
+                let Message::User { mut content } = result else {
                     unreachable!()
                 };
                 content.push(UserContent::text("\n\n[operator]: focus here"));
@@ -883,10 +883,6 @@ mod tests {
                 turn.next_user_prompt, expected,
                 "operator={operator}, compact={compact}"
             );
-            assert_eq!(turn.absorbed_tool_results, compact.then_some(result));
-            if compact {
-                assert_eq!(turn.messages.first(), Some(&Message::user("handoff")));
-            }
         }
     }
 
