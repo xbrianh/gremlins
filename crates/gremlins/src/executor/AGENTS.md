@@ -361,8 +361,13 @@ Branch publication in `gremlin/workspace.rs` flushes accounting first, then chec
 exactly the branch path from the parent's current cursor, including an empty path.
 Only boolean `done: true` skips publication without touching the retained child.
 Otherwise Gremlin lists that child's exact backing once and uses the same resolver
-for every key, submitting even empty pairs. The destination receives no source
+for every key. After resolution, Gremlin assigns each primary as
+`artifact://{child name}/{key with exactly one leading artifact:// removed}`
+and preserves the original key as its alias, submitting ordered triples even for
+empty batches. The destination receives exact targets, not naming policy or source
 store authority: its registered writer owns staging, locks, lease checks and commit.
+Under both locks it skips occupied primaries and binds each accepted primary and
+any distinct free alias to one staged destination, considering earlier accepted keys.
 The unlocked parent retry check avoids touching removed child sources; the writer's
 authoritative locked done recheck prevents duplicate commits. A stale false may
 still cause redundant staging or a source error before that locked recheck.

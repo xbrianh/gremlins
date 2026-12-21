@@ -138,13 +138,10 @@ impl StateStore for PublicationStore {
     }
     async fn publish_branch_outputs(
         &self,
-        outputs: Vec<(String, String)>,
+        outputs: Vec<(String, String, String)>,
         path: &[String],
-        namespace: &str,
     ) -> Result<(), StateError> {
-        self.inner
-            .publish_branch_outputs(outputs, path, namespace)
-            .await
+        self.inner.publish_branch_outputs(outputs, path).await
     }
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         self.inner.data_uri(key).await

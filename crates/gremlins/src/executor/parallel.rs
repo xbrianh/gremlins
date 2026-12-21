@@ -1355,7 +1355,7 @@ mod tests {
         let stages = vec![ParallelBuilder::new("group")
             .stage(
                 ExecBuilder::new("writer")
-                    .output("output", output("artifact://out.txt"))
+                    .output("output", output("artifact://nested/out"))
                     .cmds(vec!["echo hello > {output}".to_string()])
                     .build()
                     .unwrap(),
@@ -1379,12 +1379,20 @@ mod tests {
             assert!(result.is_ok(), "expected Ok, got {result:?}");
         }
 
-        let merged_key = "writer/out.txt";
+        let merged_key = "writer/nested/out";
         let registered = gremlin
             .state
             .is_registered(&format!("artifact://{merged_key}"))
             .await;
         assert!(registered, "parent registry should contain {merged_key}");
+        assert_eq!(
+            gremlin
+                .state
+                .content("artifact://nested/out", None)
+                .await
+                .unwrap(),
+            "hello\n"
+        );
     }
 
     /// A parallel group's explicit `model:` is an enclosing model for its

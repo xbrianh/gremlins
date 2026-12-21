@@ -128,12 +128,11 @@ impl StateStore for ScopedFileSystemStateStore {
 
     async fn publish_branch_outputs(
         &self,
-        outputs: Vec<(String, String)>,
+        outputs: Vec<(String, String, String)>,
         branch_path: &[String],
-        namespace: &str,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_branch_outputs(outputs, branch_path, namespace)
+            .publish_branch_outputs(outputs, branch_path)
             .await
     }
     async fn publish_stage_outputs_cancellable(

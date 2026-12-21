@@ -1399,9 +1399,12 @@ mod accounting_barrier_tests {
             tokio::spawn(async move {
                 store
                     .publish_branch_outputs(
-                        vec![("artifact://out".into(), "https://output".into())],
+                        vec![(
+                            "artifact://branch/out".into(),
+                            "artifact://out".into(),
+                            "https://output".into(),
+                        )],
                         &[],
-                        "branch",
                     )
                     .await
                     .unwrap();

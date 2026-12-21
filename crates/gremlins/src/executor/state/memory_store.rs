@@ -163,9 +163,8 @@ impl StateStore for MemoryStore {
     }
     async fn publish_branch_outputs(
         &self,
-        _outputs: Vec<(String, String)>,
+        _outputs: Vec<(String, String, String)>,
         _branch_path: &[String],
-        _namespace: &str,
     ) -> Result<(), StateError> {
         unreachable!("resume publication tests do not execute stages")
     }

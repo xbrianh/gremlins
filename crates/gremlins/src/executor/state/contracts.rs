@@ -538,15 +538,15 @@ pub trait StateStore: Send + Sync + Debug {
         cancellation: Option<CancellationToken>,
     ) -> Result<(), StateError>;
 
-    /// Publish a branch's namespaced outputs and completion in one durable snapshot.
-    /// Accept caller-selected, resolved key/source-URI pairs, including an empty list.
-    /// Existing bindings are preserved, including unprefixed join aliases.
+    /// Publish a branch's exact targets and completion in one durable snapshot.
+    /// Accept resolved (primary key, alias key, source URI) triples in input order,
+    /// including an empty list. Skip items with occupied primaries; otherwise bind
+    /// the primary and any distinct free alias to the same staged destination.
     /// Completion is rechecked under the publication locks after staging.
     async fn publish_branch_outputs(
         &self,
-        outputs: Vec<(String, String)>,
+        outputs: Vec<(String, String, String)>,
         branch_path: &[String],
-        namespace: &str,
     ) -> Result<(), StateError>;
 
     /// Conditionally publish a complete checkpoint and its assigned immutable payload.

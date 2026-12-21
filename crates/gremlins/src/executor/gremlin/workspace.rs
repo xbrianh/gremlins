@@ -203,9 +203,16 @@ impl Gremlin {
         let source = child.teardown.state.store_ref();
         let keys = source.keys().await;
         let outputs = Self::resolve_publication_sources(source, &keys).await?;
+        let outputs = outputs
+            .into_iter()
+            .map(|(key, source)| {
+                let bare = key.strip_prefix("artifact://").unwrap_or(&key);
+                (format!("artifact://{name}/{bare}"), key, source)
+            })
+            .collect();
         self.state
             .store_ref()
-            .publish_branch_outputs(outputs, branch_path, name)
+            .publish_branch_outputs(outputs, branch_path)
             .await?;
         Ok(())
     }

@@ -295,12 +295,16 @@ fn same_cursor_occurrence(first: Option<&Value>, current: Option<&Value>, path: 
     }
 }
 
+pub(super) enum PublicationBatch {
+    Primitive(Vec<(String, String)>),
+    Branch(Vec<(String, String, String)>),
+}
+
 pub(super) async fn publish_outputs(
     store: &FileSystemStateStore,
-    outputs: Vec<(String, String)>,
+    outputs: PublicationBatch,
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
-    namespace: Option<String>,
 ) -> Result<(), StateError> {
     let destination = FileSystemStateStore {
         root: store.root.clone(),
@@ -309,16 +313,7 @@ pub(super) async fn publish_outputs(
     let cursor_path = cursor_path.to_vec();
     store
         .writers
-        .run(move |lease| {
-            publish_sync(
-                lease,
-                &destination,
-                outputs,
-                &cursor_path,
-                cancellation,
-                namespace,
-            )
-        })
+        .run(move |lease| publish_sync(lease, &destination, outputs, &cursor_path, cancellation))
         .await
 }
 
@@ -339,11 +334,21 @@ fn check_cancel(
 fn publish_sync(
     lease: &WriterLease,
     store: &FileSystemStateStore,
-    outputs: Vec<(String, String)>,
+    outputs: PublicationBatch,
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
-    namespace: Option<String>,
 ) -> Result<(), StateError> {
+    let branch = matches!(&outputs, PublicationBatch::Branch(_));
+    let outputs: Vec<_> = match outputs {
+        PublicationBatch::Primitive(outputs) => outputs
+            .into_iter()
+            .map(|(key, source)| (key, None, source))
+            .collect(),
+        PublicationBatch::Branch(outputs) => outputs
+            .into_iter()
+            .map(|(primary, alias, source)| (primary, Some(alias), source))
+            .collect(),
+    };
     check_cancel(lease, &cancellation)?;
     std::fs::create_dir_all(store.artifact_dir())?;
     // Private, uniquely named files are never overwritten. Ordinary failures remove
@@ -353,7 +358,7 @@ fn publish_sync(
         .prefix("publication-")
         .tempdir_in(store.artifact_dir())?;
     let mut staged = Vec::new();
-    for (index, (key, source)) in outputs.into_iter().enumerate() {
+    for (index, (primary, alias, source)) in outputs.into_iter().enumerate() {
         check_cancel(lease, &cancellation)?;
         let destination = if is_file_artifact(&source) {
             let path = staging.path().join(index.to_string());
@@ -363,7 +368,7 @@ fn publish_sync(
         } else {
             source.clone()
         };
-        staged.push((key, source, destination));
+        staged.push((primary, alias, source, destination));
     }
     crate::core::durable::sync(&File::open(staging.path())?)?;
     crate::core::durable::sync(&File::open(store.artifact_dir())?)?;
@@ -381,7 +386,7 @@ fn publish_sync(
     let sf = store.state_file();
     let _state_lock = acquire_lock(&sf)?;
     let mut state = read_json_map(&sf)?;
-    if namespace.is_some()
+    if branch
         && frame_mut(&mut state, cursor_path)
             .and_then(|frame| frame.get("done"))
             .and_then(Value::as_bool)
@@ -393,30 +398,23 @@ fn publish_sync(
     let mut registry = read_base_registry(&rp)?;
     merge_outputs(&state, &mut registry);
     let mut bindings = Vec::new();
-    for (key, source, destination) in staged {
-        let destination_key = match &namespace {
-            Some(prefix) => {
-                let bare = key.strip_prefix("artifact://").unwrap_or(&key);
-                format!("artifact://{prefix}/{bare}")
-            }
-            None => key.clone(),
-        };
-        if namespace.is_some() && registry.contains_key(&destination_key) {
+    for (primary, alias, source, destination) in staged {
+        if branch && registry.contains_key(&primary) {
             continue;
         }
-        if namespace.is_some() {
-            registry.insert(destination_key.clone(), destination.clone());
-            bindings.push((destination_key.clone(), source.clone(), destination.clone()));
-            if key != destination_key && !registry.contains_key(&key) {
-                registry.insert(key.clone(), destination.clone());
-                bindings.push((key, source, destination));
+        if let Some(alias) = alias {
+            registry.insert(primary.clone(), destination.clone());
+            bindings.push((primary.clone(), source.clone(), destination.clone()));
+            if alias != primary && !registry.contains_key(&alias) {
+                registry.insert(alias.clone(), destination.clone());
+                bindings.push((alias, source, destination));
             }
         } else {
-            bindings.push((key, source, destination));
+            bindings.push((primary, source, destination));
         }
     }
     for (key, source, _) in &bindings {
-        if let Some(existing) = registry.get(key).filter(|_| namespace.is_none()) {
+        if let Some(existing) = registry.get(key).filter(|_| !branch) {
             return Err(StateError::Other(
                 DuplicateArtifact {
                     key: key.clone(),
@@ -616,11 +614,15 @@ mod tests {
                 .unwrap();
             let key = format!("artifact://{key}");
             let source = local.data_uri(&key).await.unwrap();
-            outputs.push((key, source));
+            let primary = match key.as_str() {
+                "artifact://fresh" => "artifact://selected/result",
+                "artifact://existing" => "artifact://child/existing",
+                "artifact://skipped" => "artifact://child/skipped",
+                _ => unreachable!(),
+            };
+            outputs.push((primary.to_owned(), key, source));
         }
-        main.publish_branch_outputs(outputs, &path, "child")
-            .await
-            .unwrap();
+        main.publish_branch_outputs(outputs, &path).await.unwrap();
         let snapshot = main.state_tree();
         assert_eq!(snapshot["cursor"]["branches"]["child"]["done"], true);
         assert_eq!(snapshot[OUTPUTS].as_object().unwrap().len(), 3);
@@ -637,7 +639,9 @@ mod tests {
             "fresh"
         );
         assert_eq!(
-            main.content("artifact://child/fresh", None).await.unwrap(),
+            main.content("artifact://selected/result", None)
+                .await
+                .unwrap(),
             "fresh"
         );
         assert_eq!(
@@ -656,14 +660,12 @@ mod tests {
             "https://old-primary"
         );
         std::fs::remove_dir_all(local.root_dir()).unwrap();
-        main.publish_branch_outputs(vec![], &path, "child")
-            .await
-            .unwrap();
+        main.publish_branch_outputs(vec![], &path).await.unwrap();
         assert_eq!(main.state_tree(), snapshot);
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         assert_eq!(
             reopened
-                .content("artifact://child/fresh", None)
+                .content("artifact://selected/result", None)
                 .await
                 .unwrap(),
             "fresh"
@@ -672,11 +674,7 @@ mod tests {
 
     #[test]
     fn staging_precedes_locks_and_commit_rechecks_collisions_and_done() {
-        for (namespace, done) in [
-            (None, false),
-            (Some("branch"), false),
-            (Some("branch"), true),
-        ] {
+        for (branch, done) in [(false, false), (true, false), (true, true)] {
             let temp = tempfile::tempdir().unwrap();
             let main = store(&temp.path().join("main"));
             commit_entry(&main, &[], json!({"type":"branch","done":false})).unwrap();
@@ -686,16 +684,22 @@ mod tests {
             let root = main.root_dir().to_owned();
             let worker = std::thread::spawn(move || {
                 let (lease, _owner) = tokio::sync::oneshot::channel();
+                let source = source.to_string_lossy().into_owned();
+                let outputs = if branch {
+                    PublicationBatch::Branch(vec![(
+                        "artifact://branch/key".into(),
+                        "artifact://key".into(),
+                        source,
+                    )])
+                } else {
+                    PublicationBatch::Primitive(vec![("artifact://key".into(), source)])
+                };
                 publish_sync(
                     &lease,
                     &FileSystemStateStore::from_path(root),
-                    vec![(
-                        "artifact://key".into(),
-                        source.to_string_lossy().into_owned(),
-                    )],
+                    outputs,
                     &[],
                     None,
-                    namespace.map(str::to_owned),
                 )
             });
             // Holding the registry lock must not prevent artifact staging.
@@ -721,7 +725,7 @@ mod tests {
             if done {
                 commit_entry(&main, &[], json!({"type":"branch","done":true})).unwrap();
             } else {
-                let key = if namespace.is_some() {
+                let key = if branch {
                     "artifact://branch/key"
                 } else {
                     "artifact://key"
@@ -736,7 +740,7 @@ mod tests {
             let before = main.state_tree();
             drop(lock);
             let result = worker.join().unwrap();
-            if namespace.is_none() {
+            if !branch {
                 assert!(result.is_err());
                 assert_eq!(main.state_tree(), before);
             } else {
@@ -759,11 +763,11 @@ mod tests {
         assert!(main
             .publish_branch_outputs(
                 vec![(
+                    "artifact://branch/missing".into(),
                     "artifact://missing".into(),
                     temp.path().join("absent").to_str().unwrap().to_owned(),
                 )],
                 &[],
-                "branch",
             )
             .await
             .is_err());

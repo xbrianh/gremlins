@@ -185,12 +185,11 @@ impl StateStore for CountingStore {
     }
     async fn publish_branch_outputs(
         &self,
-        outputs: Vec<(String, String)>,
+        outputs: Vec<(String, String, String)>,
         branch_path: &[String],
-        namespace: &str,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_branch_outputs(outputs, branch_path, namespace)
+            .publish_branch_outputs(outputs, branch_path)
             .await
     }
     delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
