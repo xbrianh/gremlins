@@ -121,9 +121,6 @@ fn landscape_sync(
             } else {
                 block.block
             }),
-            Err(crate::landscape::LandscapeError::BudgetExceeded) => {
-                Err("Error: budget exceeded".into())
-            }
             Err(e) => Err(format!("Error: {e}")),
         }
     } else {
@@ -137,9 +134,6 @@ fn landscape_sync(
                 Err(format!("Error: file is not valid UTF-8: {e}"))
             }
             Err(crate::landscape::LandscapeError::Read(e)) => Err(format!("Error: {e}")),
-            Err(crate::landscape::LandscapeError::BudgetExceeded) => {
-                Err("Error: budget exceeded".into())
-            }
             Err(crate::landscape::LandscapeError::Tokenizer(e)) => {
                 Err(format!("Error: tokenizer init failed: {e}"))
             }
@@ -179,9 +173,9 @@ mod tests {
         assert!(!result.is_empty());
     }
 
-    /// Token budget of zero returns `Error: budget exceeded`.
+    /// A zero token budget returns only an omission notice.
     #[test]
-    fn token_budget_zero_exceeds() {
+    fn token_budget_zero_returns_notice() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result = landscape_sync(
@@ -190,8 +184,11 @@ mod tests {
             r#"{"file_path":".","token_budget":0}"#,
             None,
         )
-        .unwrap_err();
-        assert!(result.contains("Error: budget exceeded"), "{result}");
+        .unwrap();
+        assert_eq!(
+            result,
+            "1 entries omitted. Call Landscape on a subdirectory or file to see them.\n"
+        );
     }
 
     /// With no explicit `token_budget`, the supplied default applies.
@@ -201,7 +198,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "fn main() {}").unwrap();
         let result =
-            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap_err();
-        assert!(result.contains("Error: budget exceeded"), "{result}");
+            landscape_sync(Some(dir.path()), None, r#"{"file_path":"."}"#, Some(0)).unwrap();
+        assert_eq!(
+            result,
+            "1 entries omitted. Call Landscape on a subdirectory or file to see them.\n"
+        );
     }
 }

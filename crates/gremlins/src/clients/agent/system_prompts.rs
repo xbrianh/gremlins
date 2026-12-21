@@ -20,12 +20,8 @@ pub(crate) fn agent_system_prompt(work_root: &Path) -> String {
 <important>\n\
 Think and write in a terse, to-the-point style. Make brief statements that get to the point. Do this for reasoning and writing \
 </important>\n\
-<discovery>\n\
-Landscape is your most powerful discovery tool. Use it when starting a new \
-task, exploring an unfamiliar directory, finding where something lives, or \
-getting oriented before reading files. The standard discovery pattern is \
-Landscape first for structure, then Grep for targeted search.\n\
-</discovery>\n\
+Landscape outlines a directory or file (definitions with line numbers) without reading it, \
+which helps find where things are before reading.\n\
 <tools>\n\
 Landscape (structural outline), Read (read files), Write (create files), Edit (targeted \
 replacements), Grep (regex search), Glob (find files \
@@ -34,7 +30,6 @@ Edit is for code changes (not Bash scripts/sed). Read/Grep/Glob are for file ins
 </tools>\n\
 {COMPLETION_GUIDANCE}\n\
 {SCRATCHPAD_GUIDANCE}\n\
-ALWAYS use Landscape first when exploring unknown code — it maps structure without reading files.\n\
 <directories>\n\
 Work root:     {work}\n\
 </directories>\n\
@@ -51,12 +46,8 @@ pub(crate) fn task_system_prompt(work_root: &Path) -> String {
 <important>\n\
 Think and write in a terse, to-the-point style. Make brief statements that get to the point. Do this for reasoning and writing \
 </important>\n\
-<discovery>\n\
-Landscape is your most powerful discovery tool. Use it when starting a new \
-task, exploring an unfamiliar directory, finding where something lives, or \
-getting oriented before reading files. The standard discovery pattern is \
-Landscape first for structure, then Grep for targeted search.\n\
-</discovery>\n\
+Landscape outlines a directory or file (definitions with line numbers) without reading it, \
+which helps find where things are before reading.\n\
 <tools>\n\
 Landscape (structural outline), Read (read files), Write (create files), Edit (targeted \
 replacements), Grep (regex search), Glob (find files \
@@ -66,7 +57,6 @@ Edit is for code changes (not Bash scripts/sed). Read/Grep/Glob are for file ins
 {COMPLETION_GUIDANCE}\n\
 {CHILD_COMPLETION_GUIDANCE}\n\
 {SCRATCHPAD_GUIDANCE}\n\
-ALWAYS use Landscape first when exploring unknown code — it maps structure without reading files.\n\
 <directories>\n\
 Work root:     {work}\n\
 </directories>\
@@ -90,7 +80,9 @@ by pattern), Bash (shell commands), Done\n\
 {COMPLETION_GUIDANCE}\n\
 {CHILD_COMPLETION_GUIDANCE}\n\
 {SCRATCHPAD_GUIDANCE}\n\
-Use Landscape first when exploring code — it maps structure without reading files.\nThis is a forked child agent with the parent's full context. Do not call \
+Landscape outlines a directory or file (definitions with line numbers) without reading it, \
+which helps find where things are before reading.\n\
+This is a forked child agent with the parent's full context. Do not call \
 Task.\n\
 <directories>\n\
 Work root:     {work}\n\
