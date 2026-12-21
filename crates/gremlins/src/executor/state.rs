@@ -182,13 +182,6 @@ impl StateData {
         }
     }
 
-    /// Replace the inner [`StateStore`] handle in place, keeping the gremlin
-    /// identity (and any existing handle clones) pointed at the same
-    /// [`StateData`].
-    pub(crate) fn swap_store(&mut self, store: Box<dyn StateStore + Send + Sync>) {
-        self.store = Arc::from(store);
-    }
-
     /// The filesystem directory backing this store, when the concrete store
     /// is filesystem-backed. Falls back to `state_root/<gremlin_id>` for
     /// backends that do not expose a directory.
@@ -308,7 +301,6 @@ impl StateData {
     delegate!(pub store, async fn join(&self, other: &(dyn StateStore + Sync), collision: Collision, key_prefix: Option<&str>) -> Result<usize, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn fork(&self, child_gremlin_id: &str) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn fork_to_stage(&self, keys: &[String], rewind_state: &Map<String, Value>) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
-    delegate!(pub store, async fn fork_to_stage_conditional(&self, expected: &Map<String, Value>, keys: &[String], rewind_state: &Map<String, Value>, definition: Option<&[u8]>) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn checkout_registry(&self, keys: &[String]) -> Result<Checkout, Box<dyn std::error::Error>>);
 
     // --- methods with guards that stay on StateData ---

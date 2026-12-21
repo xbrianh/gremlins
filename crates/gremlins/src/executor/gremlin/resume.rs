@@ -8,6 +8,57 @@ use super::{Gremlin, InactiveRunClaim};
 use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::state;
+use crate::executor::RunError;
+
+/// A validated branch seed. Only the resume owner interprets its payload.
+pub(in crate::executor) struct RewindSeed(SeedPayload);
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedPayload {
+    cursor: Value,
+    keys: Vec<String>,
+    source_snapshot: Option<RewindSource>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RewindSource {
+    attempt: std::path::PathBuf,
+    bindings: std::collections::BTreeMap<String, String>,
+    history: Value,
+}
+
+impl RewindSeed {
+    pub(in crate::executor) fn parse(
+        frame: Option<&Value>,
+        name: &str,
+    ) -> Result<Option<Self>, RunError> {
+        let Some(value) = frame.and_then(|frame| frame.get("rewind_seed")) else {
+            return Ok(None);
+        };
+        let invalid = || RunError::Message(format!("invalid rewind_seed for branch {name}"));
+        let seed: SeedPayload = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        if frame.is_some_and(|frame| {
+            frame.get("done").and_then(Value::as_bool) != Some(false)
+                || frame.get("cursor_run_id").is_some()
+        }) || !seed.cursor.is_object()
+            || seed.cursor.get("name").and_then(Value::as_str) != Some(name)
+            || seed.cursor.get("type").and_then(Value::as_str).is_none()
+            || seed.cursor.get("done").and_then(Value::as_bool) != Some(false)
+            || seed.source_snapshot.as_ref().is_some_and(|source| {
+                let selected: std::collections::BTreeSet<&String> = seed.keys.iter().collect();
+                !source.attempt.is_absolute()
+                    || !source.history.is_array()
+                    || selected.len() != seed.keys.len()
+                    || !selected.into_iter().eq(source.bindings.keys())
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(Some(Self(seed)))
+    }
+}
 
 /// Transport-independent model input. Invalid input is rejected only after
 /// persisted resume eligibility has been checked.
@@ -18,6 +69,182 @@ pub(in crate::executor) enum ResumeModelInput {
 }
 
 impl Gremlin {
+    /// Consume an unstarted predecessor only after atomic publication selects
+    /// its successor. Failure leaves the exact predecessor with its owner.
+    async fn rewind_claimed(
+        self,
+        claim: &InactiveRunClaim,
+        expected: &serde_json::Map<String, Value>,
+        planned: &serde_json::Map<String, Value>,
+        keys: &[String],
+        replacement: Option<&[u8]>,
+    ) -> Result<Self, (Box<Self>, String)> {
+        assert_eq!(
+            self.id.as_str(),
+            claim.id(),
+            "rewind claim identity mismatch"
+        );
+        assert!(
+            !self.is_daemon_run,
+            "rewind after terminal authority transfer"
+        );
+        assert!(self.run_log.is_none(), "rewind after log installation");
+        assert!(
+            self.accounting.get().is_none(),
+            "rewind after accounting initialization"
+        );
+        let backing = match self
+            .state
+            .store_ref()
+            .fork_to_stage_conditional(expected, keys, planned, replacement)
+            .await
+        {
+            Ok(backing) => backing,
+            Err(error) => return Err((Box::new(self), error.to_string())),
+        };
+        let Self {
+            id,
+            definition_path,
+            model_override,
+            definition,
+            workdir,
+            scratchpad,
+            project_root,
+            state: predecessor,
+            env,
+            scripts,
+            loop_iter,
+            stage_inputs,
+            runtime_config,
+            resume_cursor: _,
+            cancel_token,
+            background_commands,
+            interactive_sessions,
+            is_daemon_run: _,
+            execution_inputs,
+            clean_cmds,
+            enclosing_task_models,
+            enclosing_model,
+            session_access,
+            extra_sandbox_roots,
+            native_definition,
+            accounting: _,
+            run_log: _,
+        } = self;
+        drop(predecessor);
+        Ok(Self {
+            id,
+            definition_path,
+            model_override,
+            definition,
+            workdir,
+            scratchpad,
+            project_root,
+            state: state::StateData::from_store(Some(claim.id().into()), backing),
+            env,
+            scripts,
+            loop_iter,
+            stage_inputs,
+            runtime_config,
+            resume_cursor: None,
+            cancel_token,
+            background_commands,
+            interactive_sessions,
+            is_daemon_run: false,
+            execution_inputs,
+            clean_cmds,
+            enclosing_task_models,
+            enclosing_model,
+            session_access,
+            extra_sandbox_roots,
+            native_definition,
+            accounting: Arc::new(std::sync::OnceLock::new()),
+            run_log: None,
+        })
+    }
+
+    /// Seed a fresh child's exact attempt, retaining the worker that owns any
+    /// failure on either side of the conditional publication boundary.
+    pub(in crate::executor) async fn prepare_rewind_child(
+        self,
+        seed: RewindSeed,
+        claim: &InactiveRunClaim,
+    ) -> Result<Self, (Box<Self>, RunError)> {
+        assert_eq!(
+            self.id.as_str(),
+            claim.id(),
+            "rewind child claim identity mismatch"
+        );
+        let RewindSeed(seed) = seed;
+        // Keep a nonhistorical checkout alive until import has completed.
+        let retained = if seed.source_snapshot.is_none() {
+            let registered = self.state.keys().await;
+            let keys = if seed.keys.is_empty() {
+                registered
+            } else {
+                if let Some(key) = seed.keys.iter().find(|key| !registered.contains(key)) {
+                    let error =
+                        RunError::Message(format!("rewind seed artifact is not registered: {key}"));
+                    return Err((Box::new(self), error));
+                }
+                seed.keys.clone()
+            };
+            match self.state.store_ref().checkout_registry(&keys).await {
+                Ok(checkout) => Some(checkout),
+                Err(error) => return Err((Box::new(self), RunError::Message(error.to_string()))),
+            }
+        } else {
+            None
+        };
+        let expected = self.state.state_tree();
+        let mut fields = expected.clone();
+        fields.insert("cursor".into(), seed.cursor);
+        fields.remove("parallel_attempts");
+        fields.remove("published_outputs");
+        fields.insert(
+            "progress_history".into(),
+            seed.source_snapshot
+                .as_ref()
+                .map_or_else(|| serde_json::json!([]), |source| source.history.clone()),
+        );
+        fields.insert("progress_history_complete".into(), true.into());
+        // Fork the new child's backing, never the historical source's.
+        let successor = self
+            .rewind_claimed(claim, &expected, &fields, &[], None)
+            .await
+            .map_err(|(child, error)| (child, RunError::Message(error)))?;
+        let imported: Result<(), RunError> = async {
+            if let Some(retained) = &retained {
+                successor
+                    .state
+                    .join(
+                        retained.store.as_ref(),
+                        state::contracts::Collision::Error,
+                        None,
+                    )
+                    .await
+                    .map_err(|error| RunError::Message(error.to_string()))?;
+            }
+            if let Some(source) = seed.source_snapshot {
+                for (key, binding) in source.bindings {
+                    let uri = crate::artifacts::uri::Uri::parse(&key)
+                        .map_err(|error| RunError::Message(error.to_string()))?;
+                    successor
+                        .state
+                        .copy_into_registry(&uri, std::path::Path::new(&binding))
+                        .await
+                        .map_err(|error| RunError::Message(error.to_string()))?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match imported {
+            Ok(()) => Ok(successor),
+            Err(error) => Err((Box::new(successor), error)),
+        }
+    }
+
     /// Prepare and publish a resume without releasing the caller's claim.
     /// The caller retains authority through worker launch.
     pub(in crate::executor) async fn prepare_resume_claimed(
@@ -128,18 +355,16 @@ impl Gremlin {
             // Old-timeline publications are no longer reachable. Historical
             // positions and provenance remain available for subsequent rewinds.
             rewind_state.remove("published_outputs");
-            let forked = gremlin
-                .state
-                .store_ref()
-                .fork_to_stage_conditional(
+            gremlin = gremlin
+                .rewind_claimed(
+                    claim,
                     &expected_state,
-                    &keys,
                     &rewind_state,
+                    &keys,
                     replacement.as_ref().map(|(_, bytes)| bytes.as_slice()),
                 )
                 .await
-                .map_err(|e| format!("gremlin {id}: failed to fork state: {e}"))?;
-            gremlin.state.swap_store(forked);
+                .map_err(|(_, error)| format!("gremlin {id}: failed to fork state: {error}"))?;
             root_stage
         } else {
             let stage = expected_state["cursor"]["name"]

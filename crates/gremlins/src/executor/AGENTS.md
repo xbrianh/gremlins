@@ -97,8 +97,14 @@ eligibility; valid selections resolve against overlay config and replace the
 committed definition's model selection. Validate the saved cursor even for rewinds.
 Ordinary resume uses `publish_resume_conditional`; explicit-stage rewind plans
 cursor/history/artifact retention and uses awaited `fork_to_stage_conditional`.
-Both compare the whole expected state; conflicts fail without retry. Only the
-registry receives the prepared writable Gremlin; handlers receive a stage or
+Both compare the whole expected state; conflicts fail without retry. Ordinary
+resume retains its worker and backing. Explicit rewind consumes an unstarted
+worker under the borrowed exact-ID claim and constructs a distinct worker only
+around the backing returned by successful conditional publication. It moves
+runtime resources without reopening by ID, releases predecessor state, and starts
+with empty accounting, no log, no transferred completion and no cached cursor.
+The same private transition owns child seeding; no worker can swap backing.
+Only the registry receives the prepared writable Gremlin; handlers receive a stage or
 owned error, never a claim, store or writable handle.
 
 ### Stage dispatch
@@ -219,6 +225,15 @@ alone does not establish supervisor success. Recovered workers convert with
 `into_child_result()` only when they will not launch. Terminal cursor observation
 is shared by workers and results without exposing backing state. Parent-owned
 `Gremlin::publish_child_outputs` keeps publication behind the worker boundary.
+Gremlin's resume owner parses opaque validated rewind seeds before scheduling;
+parallel carries them without interpreting source bindings or history. Child
+seeding checks the borrowed child claim before any backing access and forks the
+new child's attempt, never the pinned historical source. Setup failure returns
+exactly one worker: the predecessor before successful conditional publication,
+the successor afterward (including import failures). Parallel publishes exit 1
+on that worker and awaits cleanup before returning the combined diagnostics;
+it records parent branch admission only after successful seeding. The child claim
+remains held through preparation and registration, including successor handoff.
 Join commands include failed children with workspaces; cleanup follows the
 durable group-finalized cursor commit, never a failed group.
 

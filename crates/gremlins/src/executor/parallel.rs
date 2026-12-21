@@ -23,7 +23,7 @@ use indexmap::IndexMap;
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
-use crate::executor::gremlin::{ChildResult, Gremlin, TerminalCursorObservation};
+use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed, TerminalCursorObservation};
 use crate::executor::stage_boundary::stage_key;
 use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::supervisor::run_registry::InactiveRunClaim;
@@ -44,125 +44,6 @@ mod resume_tests;
 #[cfg(test)]
 #[path = "parallel/rewind_tests.rs"]
 mod rewind_tests;
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RewindSeed {
-    cursor: serde_json::Value,
-    keys: Vec<String>,
-    source_snapshot: Option<RewindSource>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RewindSource {
-    attempt: std::path::PathBuf,
-    bindings: std::collections::BTreeMap<String, String>,
-    history: serde_json::Value,
-}
-
-fn rewind_seed(
-    frame: Option<&serde_json::Value>,
-    name: &str,
-) -> Result<Option<RewindSeed>, RunError> {
-    let Some(value) = frame.and_then(|frame| frame.get("rewind_seed")) else {
-        return Ok(None);
-    };
-    let invalid = || RunError::Message(format!("invalid rewind_seed for branch {name}"));
-    let seed: RewindSeed = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-    if frame.is_some_and(|frame| {
-        frame.get("done").and_then(|v| v.as_bool()) != Some(false)
-            || frame.get("cursor_run_id").is_some()
-    }) || !seed.cursor.is_object()
-        || seed.cursor.get("name").and_then(|v| v.as_str()) != Some(name)
-        || seed.cursor.get("type").and_then(|v| v.as_str()).is_none()
-        || seed.cursor.get("done").and_then(|v| v.as_bool()) != Some(false)
-        || seed.source_snapshot.as_ref().is_some_and(|source| {
-            !source.attempt.is_absolute()
-                || !source.history.is_array()
-                || seed
-                    .keys
-                    .iter()
-                    .any(|key| !source.bindings.contains_key(key))
-                || source.bindings.len() != seed.keys.len()
-        })
-    {
-        return Err(invalid());
-    }
-    Ok(Some(seed))
-}
-
-async fn seed_rewind_child(child: &mut Gremlin, seed: RewindSeed) -> Result<(), RunError> {
-    // Historical seeds carry exact immutable publication bindings, not a run ID
-    // whose latest attempt can change between planning and dispatch.
-    let retained = if seed.source_snapshot.is_none() {
-        let registered = child.state.keys().await;
-        let keys = if seed.keys.is_empty() {
-            registered
-        } else {
-            if let Some(key) = seed.keys.iter().find(|key| !registered.contains(key)) {
-                return Err(RunError::Message(format!(
-                    "rewind seed artifact is not registered: {key}"
-                )));
-            }
-            seed.keys.clone()
-        };
-        Some(
-            child
-                .state
-                .store_ref()
-                .checkout_registry(&keys)
-                .await
-                .map_err(|error| RunError::Message(error.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let expected = child.state.state_tree();
-    let mut fields = expected.clone();
-    fields.insert("cursor".into(), seed.cursor);
-    fields.remove("parallel_attempts");
-    fields.remove("published_outputs");
-    fields.insert(
-        "progress_history".into(),
-        seed.source_snapshot
-            .as_ref()
-            .map_or_else(|| serde_json::json!([]), |source| source.history.clone()),
-    );
-    fields.insert("progress_history_complete".into(), true.into());
-    // Fork the NEW child's attempt, never the historical source child's.
-    // This retains fresh identity/model/definition provenance and drops all
-    // inherited registry bindings before importing the selected source keys.
-    let forked = child
-        .state
-        .fork_to_stage_conditional(&expected, &[], &fields, None)
-        .await
-        .map_err(|error| RunError::Message(error.to_string()))?;
-    child.state.swap_store(forked);
-    if let Some(retained) = retained {
-        child
-            .state
-            .join(
-                retained.store.as_ref(),
-                crate::executor::state::contracts::Collision::Error,
-                None,
-            )
-            .await
-            .map_err(|error| RunError::Message(error.to_string()))?;
-    }
-    if let Some(source) = seed.source_snapshot {
-        for (key, binding) in source.bindings {
-            let uri = crate::artifacts::uri::Uri::parse(&key)
-                .map_err(|error| RunError::Message(error.to_string()))?;
-            child
-                .state
-                .copy_into_registry(&uri, std::path::Path::new(&binding))
-                .await
-                .map_err(|error| RunError::Message(error.to_string()))?;
-        }
-    }
-    Ok(())
-}
 
 // Before a fresh child's first stage, bootstrap is still pending. A stage
 // cursor here would incorrectly skip bootstrap on both launch and recovery.
@@ -344,7 +225,6 @@ impl<'a> ParallelGroup<'a> {
         RunError,
     > {
         let cursor_path = self.cursor_path;
-        let parent_store = gremlin.state.store_handle();
         let cursor = gremlin.state.read_field("cursor");
         let group_frame = cursor_path.iter().fold(cursor.as_ref(), |frame, key| {
             frame.and_then(|frame| frame.get(key))
@@ -383,7 +263,7 @@ impl<'a> ParallelGroup<'a> {
                 .and_then(|f| f.get("done"))
                 .and_then(|v| v.as_bool())
                 == Some(true);
-            let seed = rewind_seed(previous, name)?;
+            let seed = RewindSeed::parse(previous, name)?;
             let recorded = previous.and_then(|f| f.get("cursor_run_id"));
             let recorded = match recorded {
                 Some(value) => Some(
@@ -398,7 +278,7 @@ impl<'a> ParallelGroup<'a> {
                 None => None,
             };
             if previous.is_none() {
-                parent_store.cursor_enter(
+                gremlin.state.store_ref().cursor_enter(
                     &branch_cursor_path(cursor_path, name),
                     branch_cursor_frame(name, None),
                 )?;
@@ -637,7 +517,6 @@ impl<'a> ParallelGroup<'a> {
         let group_name = self.name;
         let usage_scope = self.usage_scope;
         let fork = self.fork;
-        let parent_store = gremlin.state.store_handle();
         let branch_path = branch_cursor_path(self.cursor_path, child_name);
         let mut child = gremlin
             .fork_with_context(
@@ -682,18 +561,21 @@ impl<'a> ParallelGroup<'a> {
             .publish_resume(admission.as_object().unwrap(), None)
             .map_err(RunError::Message)?;
         if let Some(seed) = seed {
-            if let Err(error) = seed_rewind_child(&mut child, seed).await {
-                let publication = child.publish_setup_failure();
-                child.clean(false).await;
-                return Err(match publication {
-                    Ok(()) => error,
-                    Err(secondary) => error.with_finalization(RunError::Message(format!(
-                        "child {child_id} ({child_name}) terminal publication failed after setup failure: {secondary}"
-                    ))),
-                });
-            }
+            child = match child.prepare_rewind_child(seed, claim).await {
+                Ok(successor) => successor,
+                Err((failed_child, error)) => {
+                    let publication = failed_child.publish_setup_failure();
+                    failed_child.clean(false).await;
+                    return Err(match publication {
+                        Ok(()) => error,
+                        Err(secondary) => error.with_finalization(RunError::Message(format!(
+                            "child {child_id} ({child_name}) terminal publication failed after setup failure: {secondary}"
+                        ))),
+                    });
+                }
+            };
         }
-        parent_store.cursor_enter(
+        gremlin.state.store_ref().cursor_enter(
             &branch_path,
             branch_cursor_frame(
                 child_name,
@@ -865,7 +747,6 @@ async fn finalize_group(
     cursor_path: &[String],
     child_results: Vec<ChildOutcome>,
 ) -> Result<(), RunError> {
-    let parent_store = gremlin.state.store_handle();
     // Publication is not finalization: retained siblings still need join.
     let cursor = gremlin.state.read_field("cursor").unwrap_or_default();
     let mut frame = cursor_path
@@ -873,7 +754,7 @@ async fn finalize_group(
         .fold(&cursor, |frame, key| &frame[key])
         .clone();
     frame["finalized"] = true.into();
-    parent_store.cursor_enter(cursor_path, frame)?;
+    gremlin.state.store_ref().cursor_enter(cursor_path, frame)?;
     for outcome in child_results {
         if let Some(child) = outcome.gremlin {
             child.clean().await;

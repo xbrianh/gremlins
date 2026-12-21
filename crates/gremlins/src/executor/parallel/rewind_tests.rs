@@ -2,6 +2,7 @@ use super::*;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::executor::gremlin::GremlinView;
 use crate::executor::state::progress::cursor_frame;
+use crate::executor::state::AttemptPin;
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::json;
 
@@ -9,7 +10,7 @@ use serde_json::json;
 fn rejects_ambiguous_or_malformed_seeds() {
     let valid = json!({"name":"branch", "type":"branch", "done":false,
         "rewind_seed":{"cursor":{"name":"branch", "type":"sequence", "done":false}, "keys":[]}});
-    assert!(rewind_seed(Some(&valid), "branch").unwrap().is_some());
+    assert!(RewindSeed::parse(Some(&valid), "branch").unwrap().is_some());
     for field in ["cursor_run_id", "done", "rewind_seed"] {
         let mut invalid = valid.clone();
         invalid[field] = match field {
@@ -17,8 +18,16 @@ fn rejects_ambiguous_or_malformed_seeds() {
             "done" => json!(true),
             _ => json!({"cursor":null, "keys":[]}),
         };
-        assert!(rewind_seed(Some(&invalid), "branch").is_err());
+        assert!(RewindSeed::parse(Some(&invalid), "branch").is_err());
     }
+    let mut invalid = valid;
+    invalid["rewind_seed"]["keys"] = json!(["a", "a"]);
+    invalid["rewind_seed"]["source_snapshot"] = json!({
+        "attempt": "/source/attempts/1",
+        "history": [],
+        "bindings": {"a": "/source/a", "b": "/source/b"},
+    });
+    assert!(RewindSeed::parse(Some(&invalid), "branch").is_err());
 }
 
 #[tokio::test]
@@ -84,9 +93,12 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     }
     let before = source.state.state_tree();
     let source_dir = source.state.state_dir().to_owned();
-    let mut child = parent
+    let child_id = format!("{}.new", parent.id);
+    let registry = parent.runtime_config.registry.as_ref().unwrap();
+    let claim = registry.claim_inactive_run(&child_id).await.unwrap();
+    let child = parent
         .fork(
-            &format!("{}.new", parent.id),
+            &child_id,
             parent.id.as_str(),
             "group",
             "target",
@@ -96,19 +108,23 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         )
         .await
         .unwrap();
-    let child_id = child.id.to_string();
+    let child_attempt = AttemptPin::select(&child_id);
     let mut definition = child.definition.clone_box();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
-    let seed = RewindSeed {
-        cursor: seeded_cursor.clone(),
-        keys: vec![keep.into()],
-        source_snapshot: Some(RewindSource {
-            attempt: source.state.state_dir(),
-            bindings: [(keep.to_owned(), source.state.data_uri(keep).await.unwrap())].into(),
-            history: json!([]),
-        }),
-    };
+    let frame = json!({
+        "name": "target", "type": "branch", "done": false,
+        "rewind_seed": {
+            "cursor": seeded_cursor,
+            "keys": [keep],
+            "source_snapshot": {
+                "attempt": source.state.state_dir(),
+                "bindings": {keep: source.state.data_uri(keep).await.unwrap()},
+                "history": [],
+            },
+        },
+    });
+    let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
     // An independent rewind publishes a newer attempt under the same ID after
     // planning. Dispatch must still use the original pinned bindings.
     let newer = source
@@ -124,7 +140,11 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         )
         .await
         .unwrap();
-    seed_rewind_child(&mut child, seed).await.unwrap();
+    let child = child
+        .prepare_rewind_child(seed, &claim)
+        .await
+        .unwrap_or_else(|(_, error)| panic!("{error}"));
+    assert_ne!(AttemptPin::select(&child_id), child_attempt);
     assert_eq!(child.state.keys().await, vec![keep.to_owned()]);
     assert_eq!(child.state.content(keep, None).await.unwrap(), "source");
     assert_eq!(child.state.read_str("id"), child_id);
@@ -138,5 +158,10 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .write_into_registry(&crate::artifacts::uri::Uri::parse(keep).unwrap(), "changed")
         .await
         .unwrap();
+    let selected = GremlinView::from(&child_id).unwrap();
+    assert_eq!(selected.content(keep, None).await.unwrap(), "changed");
     assert_eq!(source.state.content(keep, None).await.unwrap(), "source");
+    assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
+    assert_eq!(source.state.state_tree(), before);
+    std::mem::drop(claim);
 }
