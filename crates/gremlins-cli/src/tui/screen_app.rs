@@ -115,7 +115,7 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
         watch_tree: app.watch_tree.as_ref(),
         watch_follow_error: app.watch_follow_error.as_deref(),
         completion_preview: app.completion_preview_suffix(),
-        tooltip: app.tooltip.as_deref(),
+        tooltip: app.tooltip(),
         history_search: app
             .history_search
             .as_ref()

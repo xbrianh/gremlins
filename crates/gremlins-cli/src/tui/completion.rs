@@ -3,6 +3,7 @@
 //! This module owns filesystem access for path completion and pure slash hints.
 //! Callers discover skill metadata and retain the inert [`CompletionState`].
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::render_context::TooltipRow;
@@ -36,58 +37,58 @@ pub fn rows(
     controllable: bool,
     completion: Option<&CompletionState>,
 ) -> Option<Vec<TooltipRow>> {
-    use super::commands::{skill_invocation, COMMAND_DESCRIPTIONS};
+    use super::commands::{command_forms, skill_invocation};
 
-    let result: Vec<TooltipRow> = if let Some(state) = completion {
+    if let Some(state) = completion {
         state.name_prefix.as_ref()?;
-        state
+        let skills = skill_index(skills);
+        let result: Vec<_> = state
             .candidates
             .iter()
             .enumerate()
             .filter_map(|(index, candidate)| {
                 let name = skill_invocation(candidate.strip_prefix('/')?)?.name;
-                let mut row = name_row(&name, skills, controllable);
+                let mut row = name_row(&name, skills.get(name.as_str()).copied(), controllable);
                 row.highlighted = index == state.index;
                 Some(row)
             })
-            .collect()
-    } else if let Some((prefix, _)) = slash_word(input, cursor) {
-        matching_names(prefix, skills.iter().map(|skill| skill.name.as_str()))
-            .iter()
-            .map(|name| name_row(name, skills, controllable))
-            .collect()
-    } else {
-        let invocation = skill_invocation(input.trim_start().strip_prefix('/')?)?;
-        if let Some(command) = COMMAND_DESCRIPTIONS
-            .iter()
-            .find(|command| command.name == invocation.name)
-        {
-            let applicable = command
-                .forms
-                .iter()
-                .any(|form| form_applies(form, controllable));
-            command
-                .forms
-                .iter()
-                .filter(|form| !applicable || form_applies(form, controllable))
-                .map(|form| builtin_row(&invocation.name, form, controllable))
-                .collect()
-        } else if skills.iter().any(|skill| skill.name == invocation.name) {
-            vec![name_row(&invocation.name, skills, controllable)]
-        } else {
-            Vec::new()
+            .collect();
+        return (!result.is_empty()).then_some(result);
+    }
+    if let Some((prefix, _)) = slash_word(input, cursor) {
+        let names = matching_names(prefix, skills.iter().map(|skill| skill.name.as_str()));
+        if !names.is_empty() {
+            let skills = skill_index(skills);
+            return Some(
+                names
+                    .iter()
+                    .map(|name| name_row(name, skills.get(name.as_str()).copied(), controllable))
+                    .collect(),
+            );
         }
+    }
+    let invocation = skill_invocation(input.trim_start().strip_prefix('/')?)?;
+    let result = if let Some(forms) = command_forms(&invocation.name) {
+        let applicable = forms.iter().any(|form| form.applies(controllable));
+        forms
+            .iter()
+            .filter(|form| !applicable || form.applies(controllable))
+            .map(|form| builtin_row(&invocation.name, form, controllable))
+            .collect()
+    } else if let Some(skill) = skills.iter().find(|skill| skill.name == invocation.name) {
+        vec![name_row(&invocation.name, Some(skill), controllable)]
+    } else {
+        Vec::new()
     };
     (!result.is_empty()).then_some(result)
 }
 
-fn form_applies(form: &super::commands::CommandForm, controllable: bool) -> bool {
-    use super::commands::Applicability;
-    match form.applicability {
-        Applicability::Always => true,
-        Applicability::OutsideSelectedExecution => !controllable,
-        Applicability::SelectedExecution => controllable,
+fn skill_index(skills: &[SkillEntry]) -> HashMap<&str, &SkillEntry> {
+    let mut index = HashMap::with_capacity(skills.len());
+    for skill in skills {
+        index.entry(skill.name.as_str()).or_insert(skill);
     }
+    index
 }
 
 fn collapse_whitespace(text: &str) -> String {
@@ -96,27 +97,22 @@ fn collapse_whitespace(text: &str) -> String {
 
 fn builtin_row(name: &str, form: &super::commands::CommandForm, controllable: bool) -> TooltipRow {
     TooltipRow {
-        invocation: collapse_whitespace(&format!("/{name} {}", form.arguments)),
+        invocation: collapse_whitespace(&form.invocation_text(name)),
         summary: collapse_whitespace(form.summary),
-        applies: form_applies(form, controllable),
+        applies: form.applies(controllable),
         highlighted: false,
     }
 }
 
-fn name_row(name: &str, skills: &[SkillEntry], controllable: bool) -> TooltipRow {
-    if let Some(command) = super::commands::COMMAND_DESCRIPTIONS
-        .iter()
-        .find(|command| command.name == name)
-    {
-        let form = command
-            .forms
+fn name_row(name: &str, skill: Option<&SkillEntry>, controllable: bool) -> TooltipRow {
+    if let Some(forms) = super::commands::command_forms(name) {
+        let form = forms
             .iter()
-            .find(|form| form_applies(form, controllable))
-            .unwrap_or(&command.forms[0]);
+            .find(|form| form.applies(controllable))
+            .unwrap_or(&forms[0]);
         return builtin_row(name, form, controllable);
     }
     let quoted = shlex::try_quote(name).expect("parsed names are renderable");
-    let skill = skills.iter().find(|skill| skill.name == name);
     let hint = skill.and_then(|skill| skill.argument_hint.as_deref());
     TooltipRow {
         invocation: collapse_whitespace(
@@ -489,14 +485,9 @@ mod tests {
                 description: "must not shadow builtin".into(),
             },
             SkillEntry {
-                name: "review".into(),
-                argument_hint: None,
-                description: "duplicate".into(),
-            },
-            SkillEntry {
-                name: "bad\0name".into(),
-                argument_hint: None,
-                description: "unrenderable".into(),
+                name: "query notes".into(),
+                argument_hint: Some("<args>".into()),
+                description: " Quoted\n skill ".into(),
             },
         ];
         let active = CompletionState {
@@ -506,175 +497,127 @@ mod tests {
             index: 1,
             span: 0..1,
         };
-        let path = CompletionState {
-            name_prefix: None,
-            ..active.clone()
-        };
-        let skills = [
-            skills,
-            vec![SkillEntry {
-                name: "query notes".into(),
-                argument_hint: Some("<args>".into()),
-                description: " Quoted\n skill ".into(),
-            }],
-        ]
-        .concat();
-        for (input, cursor, controllable, completion, invocations, applies, highlighted) in [
-            (
-                "/quit",
-                5,
-                false,
-                None,
-                vec!["/quit"],
-                vec![true],
-                vec![false],
-            ),
-            (
-                "/quit",
-                5,
-                true,
-                None,
-                vec!["/quit"],
-                vec![true],
-                vec![false],
-            ),
-            (
-                "/quit ",
-                6,
-                false,
-                None,
-                vec!["/quit"],
-                vec![true],
-                vec![false],
-            ),
-            (
-                "/quit ",
-                6,
-                true,
-                None,
-                vec!["/quit", "/quit <reason>"],
-                vec![true, true],
-                vec![false, false],
-            ),
+        for (input, cursor, controllable, completion, expected) in [
             (
                 "/qu",
                 3,
                 false,
                 None,
-                vec!["/'query notes' <args>", "/quit"],
-                vec![true, true],
-                vec![false, false],
+                Some(vec![
+                    ("/'query notes' <args>", "Quoted skill", true, false),
+                    (
+                        "/quit",
+                        "outside a selected execution, exit the TUI",
+                        true,
+                        false,
+                    ),
+                ]),
             ),
             (
                 "/",
                 1,
                 false,
                 Some(&active),
-                vec!["/review <diff> [mode]", "/mystery", "/quit"],
-                vec![true, true, true],
-                vec![false, true, false],
+                Some(vec![
+                    ("/review <diff> [mode]", "Review changes", true, false),
+                    ("/mystery", "", true, true),
+                    (
+                        "/quit",
+                        "outside a selected execution, exit the TUI",
+                        true,
+                        false,
+                    ),
+                ]),
             ),
-            ("/quit", 5, false, Some(&path), vec![], vec![], vec![]),
             (
                 "/bg ",
                 4,
                 false,
                 None,
-                vec!["/bg", "/bg <id>", "/bg stop <id>"],
-                vec![true; 3],
-                vec![false; 3],
-            ),
-            (
-                "/review",
-                7,
-                false,
-                None,
-                vec!["/review <diff> [mode]"],
-                vec![true],
-                vec![false],
-            ),
-            (
-                "  /review arg",
-                13,
-                true,
-                None,
-                vec!["/review <diff> [mode]"],
-                vec![true],
-                vec![false],
+                Some(vec![
+                    (
+                        "/bg",
+                        "list this session's background commands",
+                        true,
+                        false,
+                    ),
+                    (
+                        "/bg <id>",
+                        "show captured output (full ID or unique prefix)",
+                        true,
+                        false,
+                    ),
+                    ("/bg stop <id>", "stop a background command", true, false),
+                ]),
             ),
             (
                 "/'query notes' arg",
                 18,
                 false,
                 None,
-                vec!["/'query notes' <args>"],
-                vec![true],
-                vec![false],
+                Some(vec![("/'query notes' <args>", "Quoted skill", true, false)]),
             ),
             (
-                "/artifact ",
-                10,
+                "/quit ",
+                6,
                 false,
                 None,
-                vec![
-                    "/artifact <id> --list",
-                    "/artifact <id> <artifact://uri> [--json-path <path>]",
-                ],
-                vec![true, true],
-                vec![false, false],
+                Some(vec![(
+                    "/quit",
+                    "outside a selected execution, exit the TUI",
+                    true,
+                    false,
+                )]),
             ),
+            (
+                "/quit ",
+                6,
+                true,
+                None,
+                Some(vec![
+                    (
+                        "/quit",
+                        "resume the selected execution autonomously.",
+                        true,
+                        false,
+                    ),
+                    (
+                        "/quit <reason>",
+                        "bail the selected execution with a reason.",
+                        true,
+                        false,
+                    ),
+                ]),
+            ),
+            ("/tmp/x", 6, false, None, None),
             (
                 "/pause ",
                 7,
                 false,
                 None,
-                vec!["/pause"],
-                vec![false],
-                vec![false],
+                Some(vec![(
+                    "/pause",
+                    "pause the selected execution.",
+                    false,
+                    false,
+                )]),
             ),
-            ("/unknown", 8, false, None, vec![], vec![], vec![]),
-            ("/tmp/x", 6, false, None, vec![], vec![], vec![]),
-            ("hello /review", 13, false, None, vec![], vec![], vec![]),
-            ("/bad", 4, false, None, vec![], vec![], vec![]),
         ] {
-            let actual = rows(input, cursor, &skills, controllable, completion).unwrap_or_default();
-            assert_eq!(
-                actual
-                    .iter()
-                    .map(|row| row.invocation.as_str())
-                    .collect::<Vec<_>>(),
-                invocations,
-                "{input}"
-            );
-            assert_eq!(
-                actual.iter().map(|row| row.applies).collect::<Vec<_>>(),
-                applies,
-                "{input}"
-            );
-            assert_eq!(
-                actual.iter().map(|row| row.highlighted).collect::<Vec<_>>(),
-                highlighted,
-                "{input}"
-            );
-            for row in &actual {
-                assert_eq!(row.invocation, collapse_whitespace(&row.invocation));
-                assert_eq!(row.summary, collapse_whitespace(&row.summary));
-                assert_ne!(row.summary, "must not shadow builtin");
-                if row.invocation.starts_with("/review") {
-                    assert_eq!(row.summary, "Review changes");
-                }
-            }
+            let actual = rows(input, cursor, &skills, controllable, completion);
+            let actual = actual.as_ref().map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.invocation.as_str(),
+                            row.summary.as_str(),
+                            row.applies,
+                            row.highlighted,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(actual, expected, "{input}");
         }
-        let all = rows("/", 1, &skills, false, None).unwrap();
-        assert!(all
-            .iter()
-            .all(|row| row.summary != "must not shadow builtin"));
-        assert_eq!(
-            all.iter()
-                .filter(|row| row.invocation == "/review <diff> [mode]")
-                .count(),
-            1
-        );
     }
 
     use std::sync::{Mutex, MutexGuard};

@@ -1,21 +1,21 @@
 use gremlins::skills::SkillInvocation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Applicability {
+enum Applicability {
     Always,
     OutsideSelectedExecution,
     SelectedExecution,
 }
 
 pub(super) struct CommandForm {
-    pub(super) arguments: &'static str,
+    arguments: &'static str,
     pub(super) summary: &'static str,
-    pub(super) applicability: Applicability,
+    applicability: Applicability,
 }
 
-pub(super) struct CommandDescription {
-    pub(super) name: &'static str,
-    pub(super) forms: &'static [CommandForm],
+struct CommandDescription {
+    name: &'static str,
+    forms: &'static [CommandForm],
 }
 
 // Metadata only: parsing and operations remain in dispatch and the event loop.
@@ -32,7 +32,7 @@ macro_rules! command {
     };
 }
 
-pub(super) static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
+static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
     command!("ls", ("", "list gremlins", Always)),
     command!(
         "launch",
@@ -177,26 +177,37 @@ pub(super) fn builtin_names<'a>() -> impl Iterator<Item = &'a str> {
     COMMAND_DESCRIPTIONS.iter().map(|command| command.name)
 }
 
-fn invocation_text(name: &str, form: &CommandForm) -> String {
-    if form.arguments.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("/{name} {}", form.arguments)
+impl CommandForm {
+    pub(super) fn applies(&self, controllable: bool) -> bool {
+        match self.applicability {
+            Applicability::Always => true,
+            Applicability::OutsideSelectedExecution => !controllable,
+            Applicability::SelectedExecution => controllable,
+        }
     }
+
+    pub(super) fn invocation_text(&self, name: &str) -> String {
+        if self.arguments.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {}", self.arguments)
+        }
+    }
+}
+
+pub(super) fn command_forms(name: &str) -> Option<&'static [CommandForm]> {
+    COMMAND_DESCRIPTIONS
+        .iter()
+        .find(|command| command.name == name)
+        .map(|command| command.forms)
 }
 
 /// All documented forms, without an input echo (including context-specific forms).
 pub(super) fn usage_lines(name: &str) -> Vec<String> {
-    COMMAND_DESCRIPTIONS
-        .iter()
-        .find(|command| command.name == name)
+    command_forms(name)
         .into_iter()
-        .flat_map(|command| {
-            command
-                .forms
-                .iter()
-                .map(move |form| format!("usage: {}", invocation_text(command.name, form)))
-        })
+        .flatten()
+        .map(|form| format!("usage: {}", form.invocation_text(name)))
         .collect()
 }
 
@@ -519,7 +530,7 @@ fn append_command_help(lines: &mut Vec<String>, applicability: Applicability) {
             if form.applicability == applicability {
                 lines.push(format!(
                     "  {} — {}",
-                    invocation_text(command.name, form),
+                    form.invocation_text(command.name),
                     form.summary
                 ));
             }

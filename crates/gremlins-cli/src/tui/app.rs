@@ -125,7 +125,7 @@ pub struct App {
     /// Caller-supplied skill metadata used by slash-command tooltips.
     pub skills: Vec<SkillEntry>,
     /// Current slash-command tooltip rows, absent when hidden or inapplicable.
-    pub tooltip: Option<Vec<TooltipRow>>,
+    tooltip: Option<Vec<TooltipRow>>,
     /// A dismissed tooltip stays hidden until the first whitespace-delimited word changes.
     tooltip_hidden_word: Option<String>,
     /// Skill invocations waiting for the next operator message. Populated by `/skill`;
@@ -845,15 +845,23 @@ impl App {
         };
     }
 
-    /// Dismiss the tooltip for this command word without changing the draft.
-    pub fn hide_tooltip(&mut self) {
+    /// Current derived tooltip rows for rendering and read-only inspection.
+    pub(super) fn tooltip(&self) -> Option<&[TooltipRow]> {
+        self.tooltip.as_deref()
+    }
+
+    /// Dismiss a visible tooltip without changing the draft.
+    pub fn hide_tooltip(&mut self) -> bool {
+        if self.tooltip.take().is_none() {
+            return false;
+        }
         self.tooltip_hidden_word = self
             .input
             .text()
             .split_whitespace()
             .next()
             .map(str::to_owned);
-        self.tooltip = None;
+        true
     }
 
     // ── Completion helpers ──────────────────────────────────────
@@ -1193,19 +1201,19 @@ mod tests {
         app.replace_input("/ro");
         app.reset_cursor_to_end();
         app.refresh_tooltip(false);
-        assert!(app.tooltip.is_some());
+        assert!(app.tooltip().is_some());
 
-        app.hide_tooltip();
+        assert!(app.hide_tooltip());
+        assert!(!app.hide_tooltip());
         assert_eq!(app.input.text(), "/ro");
         app.refresh_tooltip(false);
-        assert!(app.tooltip.is_none());
+        assert!(app.tooltip().is_none());
 
         app.insert_char('l');
         app.refresh_tooltip(false);
         assert_eq!(app.input.text(), "/rol");
         assert!(app
-            .tooltip
-            .as_ref()
+            .tooltip()
             .unwrap()
             .iter()
             .any(|row| row.invocation == "/roll" && row.summary == "Roll dice"));
@@ -1216,19 +1224,20 @@ mod tests {
         let mut app = super::App::new();
         app.replace_input("/quit");
         app.reset_cursor_to_end();
+        assert!(!app.hide_tooltip());
         app.refresh_tooltip(false);
-        assert!(app.tooltip.is_some());
+        assert!(app.tooltip().is_some());
 
         app.screen = super::Screen::Runs;
         app.refresh_tooltip(false);
-        assert!(app.tooltip.is_none());
+        assert!(app.tooltip().is_none());
 
         app.screen = super::Screen::Chat;
         app.enter_search();
         app.replace_input("/quit");
         app.reset_cursor_to_end();
         app.refresh_tooltip(false);
-        assert!(app.tooltip.is_none());
+        assert!(app.tooltip().is_none());
     }
 
     #[test]

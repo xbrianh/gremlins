@@ -1974,14 +1974,20 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     let mut interrupt = SessionChatInterrupt::default();
 
     let (skills_tx, mut skills_rx) = mpsc::unbounded_channel();
-    let mut skills_loading = false;
+    #[derive(PartialEq, Eq)]
+    enum SkillRead {
+        Idle,
+        Pending,
+        Superseded,
+    }
+    let mut skill_read = SkillRead::Idle;
     let mut slash_input = false;
 
     // ── Event loop ────────────────────────────────────────────────
     loop {
         let starts_with_slash = app.input.text().trim_start().starts_with('/');
-        if starts_with_slash && !slash_input && !skills_loading {
-            skills_loading = true;
+        if starts_with_slash && !slash_input && skill_read == SkillRead::Idle {
+            skill_read = SkillRead::Pending;
             let skills_tx = skills_tx.clone();
             tokio::task::spawn_blocking(move || {
                 let skills = discover_current_project_skills().unwrap_or_default();
@@ -2012,8 +2018,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
         tokio::select! {
             Some(skills) = skills_rx.recv() => {
-                app.skills = skills;
-                skills_loading = false;
+                if skill_read == SkillRead::Pending {
+                    app.skills = skills;
+                }
+                skill_read = SkillRead::Idle;
             }
             Some(event) = watch_log_rx.recv() => {
                 watch_log.apply(event, live_area);
@@ -2294,8 +2302,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 );
                                 continue;
                             }
-                            if app.tooltip.is_some() {
-                                app.hide_tooltip();
+                            if app.hide_tooltip() {
                                 continue;
                             }
 
@@ -2394,6 +2401,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 let names: Vec<String> = if completion::slash_word(app.input.text(), cursor).is_some() {
                                     let skills = discover_current_project_skills().unwrap_or_default();
                                     app.skills = skill_entries(&skills);
+                                    if skill_read == SkillRead::Pending {
+                                        skill_read = SkillRead::Superseded;
+                                    }
                                     app.skills.iter().map(|skill| skill.name.clone()).collect()
                                 } else {
                                     Vec::new()
