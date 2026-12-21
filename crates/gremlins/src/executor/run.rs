@@ -799,7 +799,6 @@ mod tests {
     use crate::builders::exec::ExecBuilder;
 
     use crate::definition::{GremlinDefinition, StageSpec, StaticDefinition};
-    use crate::executor::state::StateData;
     use crate::schemas::bootstrap::Bootstrap;
     use crate::test_support::{GitSandbox, Sandbox};
 
@@ -1769,11 +1768,11 @@ mod tests {
         assert_eq!(gremlin.loop_iter, "1");
     }
 
-    async fn assert_feedback_artifacts(gremlin: &Gremlin) {
+    async fn assert_feedback_artifacts(gremlin: &GremlinView) {
         for iteration in 1..=4 {
             let uri = format!("artifact://feedback/1~passes~{iteration}");
             assert_eq!(
-                gremlin.state.store_ref().content(&uri, None).await.unwrap(),
+                gremlin.content(&uri, None).await.unwrap(),
                 "x".repeat(iteration),
             );
         }
@@ -1987,22 +1986,40 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 ```
 "#;
         let (sandbox, mut gremlin) = markdown_fixture(source, &[]);
-        assert_stage_failed(gremlin.run(None).await, "feedback");
-        let cursor = gremlin.state.read_field("cursor").unwrap();
-        assert_eq!(cursor["iteration"], 3);
-        let registry = gremlin.runtime_config.registry.clone().unwrap();
         let id = gremlin.id.to_string();
-        let definition_path = gremlin.state.state_dir().join("definition.json");
-        let workdir = gremlin.workdir.take();
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        gremlin
+            .state
+            .try_patch(
+                &[],
+                &Map::from_iter([
+                    (
+                        "project_root".into(),
+                        serde_json::json!(gremlin.project_root),
+                    ),
+                    (
+                        "definition_path".into(),
+                        serde_json::json!(gremlin.definition_path),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let result = gremlin.run(None).await;
         drop(gremlin);
+        assert_stage_failed(result, "feedback");
 
         let claim = registry.claim_inactive_run(&id).await.unwrap();
         let mut resumed = Gremlin::open_claimed(&claim).unwrap();
-        resumed.definition_path = Some(definition_path);
-        resumed.workdir = workdir;
+        resumed.runtime_config.registry = Some(registry.clone());
+        let cursor = resumed.state.read_field("cursor").unwrap();
+        assert_eq!(cursor["iteration"], 3);
         resumed.state.clear_finished().unwrap();
-        assert_eq!(resumed.run(None).await.unwrap(), 0);
-        assert_feedback_artifacts(&resumed).await;
+        let result = resumed.run(None).await;
+        drop(resumed);
+        drop(claim);
+        assert_eq!(result.unwrap(), 0);
+        let view = GremlinView::from(&id).unwrap();
+        assert_feedback_artifacts(&view).await;
         // Completed iterations must not run again on resume.
         assert_eq!(
             std::fs::read_to_string(sandbox.path().join("feedback.trace")).unwrap(),
@@ -2285,23 +2302,42 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let stages = [parallel([exec("good", "true"), exec("bad", "false")])];
         let (_sandbox, mut gremlin) = stage_fixture(stages);
         let state_dir = gremlin.state.state_dir().to_path_buf();
+        let id = gremlin.id.to_string();
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        gremlin
+            .state
+            .try_patch(
+                &[],
+                &Map::from_iter([(
+                    "project_root".into(),
+                    serde_json::json!(gremlin.project_root),
+                )]),
+            )
+            .unwrap();
+        gremlin
+            .state
+            .initialize_definition(&gremlin.definition.serialize().unwrap())
+            .unwrap();
 
         let (_sub, mut event_rx) = crate::events::subscribe_all();
 
         // First run: group fails because "bad" exits non-zero.
-        assert_stage_failed(gremlin.run(None).await, "bad");
+        let result = gremlin.run(None).await;
+        drop(gremlin);
+        assert_stage_failed(result, "bad");
         let events = drain_events(&mut event_rx);
-        let bad_id = format!("{}.group.1.bad", gremlin.id);
+        let bad_id = format!("{}.group.1.bad", id);
         assert_eq!(
-            parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
+            parallel_child_starts(&events, id.as_str(), "bad"),
             vec![bad_id.clone()]
         );
         assert_eq!(
-            parallel_child_starts(&events, gremlin.id.as_str(), "good"),
-            vec![format!("{}.group.1.good", gremlin.id)]
+            parallel_child_starts(&events, id.as_str(), "good"),
+            vec![format!("{}.group.1.good", id)]
         );
-        let bad_state_dir = StateData::open(&bad_id).unwrap().state_dir();
-        assert_eq!(read_state(&bad_state_dir)["exit_code"], 1);
+        let bad = GremlinView::from(&bad_id).unwrap();
+        assert_eq!(bad.exit_code(), Some(1));
+        let bad_state_dir = bad.status_view().state_dir;
         let state_after: Value = read_state(&state_dir);
         let first_attempt = state_after["attempt"].as_str().unwrap().to_string();
         assert!(
@@ -2320,7 +2356,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_eq!(branches["good"]["done"], true);
         assert_eq!(
             branches["good"]["cursor_run_id"],
-            format!("{}.group.1.good", gremlin.id)
+            format!("{}.group.1.good", id)
         );
         assert_eq!(branches["bad"]["done"], false);
         assert_eq!(branches["bad"]["cursor_run_id"], bad_id);
@@ -2331,31 +2367,34 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             }})
         );
 
-        // Reset terminal state for resume.
-        let finished = state_dir.join("finished");
-        if finished.exists() {
-            std::fs::remove_file(&finished).unwrap();
-        }
-        let bail_path = state_dir.join(format!("bail_{first_attempt}.json"));
-        if bail_path.exists() {
-            std::fs::remove_file(&bail_path).unwrap();
-        }
-        gremlin.state.patch(
-            &["exit_code".into()],
-            &Map::from_iter([("status".into(), Value::from("running"))]),
-        );
+        // Reset terminal state only on the newly claimed parent.
+        let retry_claim = registry.claim_inactive_run(&id).await.unwrap();
+        let mut resumed = Gremlin::open_claimed(&retry_claim).unwrap();
+        resumed.runtime_config.registry = Some(registry.clone());
+        resumed.state.clear_finished().unwrap();
+        resumed.state.clear_stage_error(&first_attempt);
+        resumed
+            .state
+            .try_patch(
+                &["exit_code".into()],
+                &Map::from_iter([("status".into(), Value::from("running"))]),
+            )
+            .unwrap();
 
         // Resume the same structural occurrence: only "bad" runs again.
-        assert_stage_failed(gremlin.run(None).await, "bad");
+        let result = resumed.run(None).await;
+        drop(resumed);
+        drop(retry_claim);
+        assert_stage_failed(result, "bad");
         let events = drain_events(&mut event_rx);
         assert_eq!(
-            parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
+            parallel_child_starts(&events, id.as_str(), "bad"),
             vec![bad_id.clone()]
         );
-        assert!(parallel_child_starts(&events, gremlin.id.as_str(), "good").is_empty());
-        let resumed_bad_state_dir = StateData::open(&bad_id).unwrap().state_dir();
-        assert_eq!(resumed_bad_state_dir, bad_state_dir);
-        assert_eq!(read_state(&resumed_bad_state_dir)["exit_code"], 1);
+        assert!(parallel_child_starts(&events, id.as_str(), "good").is_empty());
+        let bad = GremlinView::from(&bad_id).unwrap();
+        assert_eq!(bad.exit_code(), Some(1));
+        assert_eq!(bad.status_view().state_dir, bad_state_dir);
 
         let state_final: Value = read_state(&state_dir);
         assert_eq!(state_final["parallel_tries"], state_after["parallel_tries"]);
@@ -2368,33 +2407,36 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_eq!(state_final["cursor"], state_after["cursor"]);
 
         // A fresh attempt still resumes the same structural occurrence.
-        gremlin.state.patch(
-            &[],
-            &[("attempt".into(), serde_json::json!(""))]
-                .into_iter()
-                .collect(),
-        );
-        gremlin.state.clear_finished().unwrap();
-        assert_stage_failed(gremlin.run(None).await, "bad");
+        let fresh_attempt_claim = registry.claim_inactive_run(&id).await.unwrap();
+        let mut resumed = Gremlin::open_claimed(&fresh_attempt_claim).unwrap();
+        resumed.runtime_config.registry = Some(registry.clone());
+        resumed
+            .state
+            .try_patch(
+                &[],
+                &[("attempt".into(), serde_json::json!(""))]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+        resumed.state.clear_finished().unwrap();
+        let result = resumed.run(None).await;
+        drop(resumed);
+        drop(fresh_attempt_claim);
+        assert_stage_failed(result, "bad");
         let events = drain_events(&mut event_rx);
         let fresh_bad_id = bad_id;
         assert_eq!(
-            parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
+            parallel_child_starts(&events, id.as_str(), "bad"),
             vec![fresh_bad_id.clone()]
         );
-        assert!(parallel_child_starts(&events, gremlin.id.as_str(), "good").is_empty());
-        assert_eq!(
-            StateData::open(&fresh_bad_id).unwrap().state_dir(),
-            bad_state_dir
-        );
-        assert_eq!(
-            gremlin.state.read_field("cursor").unwrap(),
-            state_after["cursor"]
-        );
-        assert_eq!(
-            gremlin.state.read_field("parallel_tries").unwrap(),
-            state_after["parallel_tries"]
-        );
+        assert!(parallel_child_starts(&events, id.as_str(), "good").is_empty());
+        let bad = GremlinView::from(&fresh_bad_id).unwrap();
+        assert_eq!(bad.exit_code(), Some(1));
+        assert_eq!(bad.status_view().state_dir, bad_state_dir);
+        let state_final = read_state(&state_dir);
+        assert_eq!(state_final["cursor"], state_after["cursor"]);
+        assert_eq!(state_final["parallel_tries"], state_after["parallel_tries"]);
     }
 
     #[tokio::test]
