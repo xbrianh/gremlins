@@ -781,7 +781,6 @@ mod tests {
             Some(CommandResult::Lines(lines)) => lines,
             _ => panic!("expected usage lines"),
         };
-        assert!(lines.iter().any(|l| l.contains("usage: /watch")));
         assert_eq!(lines, vec!["> /watch", "usage: /watch"]);
     }
 
