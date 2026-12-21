@@ -1017,6 +1017,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::executor::supervisor::run_registry::RunRegistry;
     use crate::executor::test_harness::GremlinBuilder;
 
     use crate::executor::state::FileSystemStateStore;
@@ -1077,29 +1078,32 @@ mod tests {
     }
 
     #[test]
-    fn from_reports_invalid_state_details() {
+    fn view_from_reports_invalid_state_details() {
         let _sandbox = Sandbox::new();
         let state_dir = config::state_root().join("gr-invalid-state-0001");
         std::fs::create_dir_all(&state_dir).unwrap();
 
         // Attempt discovery requires valid JSON with a matching id; bypass it
-        // so malformed blobs reach Gremlin::from's state validation.
+        // so malformed blobs reach GremlinView::from's state validation.
         struct ResolverGuard;
         impl Drop for ResolverGuard {
             fn drop(&mut self) {
-                StateData::unregister_backend_resolver("from_reports_invalid_state_details");
+                StateData::unregister_backend_resolver("view_from_reports_invalid_state_details");
             }
         }
         let _resolver = ResolverGuard;
         let backend_dir = state_dir.clone();
-        StateData::register_backend_resolver("from_reports_invalid_state_details", move |id| {
-            (id == "gr-invalid-state").then(|| {
-                Ok(
-                    Box::new(FileSystemStateStore::from_path(backend_dir.clone()))
-                        as Box<dyn state::contracts::StateStore + Send + Sync>,
-                )
-            })
-        });
+        StateData::register_backend_resolver(
+            "view_from_reports_invalid_state_details",
+            move |id| {
+                (id == "gr-invalid-state").then(|| {
+                    Ok(
+                        Box::new(FileSystemStateStore::from_path(backend_dir.clone()))
+                            as Box<dyn state::contracts::StateStore + Send + Sync>,
+                    )
+                })
+            },
+        );
 
         for (contents, expected) in [
             ("{broken", "invalid run state JSON"),
@@ -1107,7 +1111,7 @@ mod tests {
             ("{}", "run state must be a non-empty JSON object"),
         ] {
             std::fs::write(state_dir.join("state.json"), contents).unwrap();
-            let error = match Gremlin::from("gr-invalid-state") {
+            let error = match GremlinView::from("gr-invalid-state") {
                 Ok(_) => panic!("invalid state was accepted"),
                 Err(error) => error.to_string(),
             };
@@ -1452,67 +1456,46 @@ mod tests {
     async fn create_then_from_roundtrips() {
         let (_fx, mut launched) = git_fixture!(false);
         let id = launched.id.to_string();
-        let mut opened = Gremlin::from(&id).unwrap();
-
-        assert_eq!(opened.id, launched.id);
-        assert_eq!(opened.scratchpad.path(), launched.scratchpad.path());
-        assert_eq!(
-            opened.state.state_uri_display(),
-            launched.state.state_uri_display()
-        );
-        assert_eq!(opened.project_root, launched.project_root);
-        assert_eq!(
-            opened.workdir.as_ref().map(|w| w.path()),
-            launched.workdir.as_ref().map(|w| w.path())
-        );
-        assert_eq!(opened.definition_path, launched.definition_path);
-
+        let scratchpad = launched.scratchpad.path().to_path_buf();
+        let state_display = launched.state.state_uri_display().to_string();
+        let project_root = launched.project_root.clone();
+        let workdir = workspace_path(&launched);
+        let definition_path = launched.definition_path.clone();
         launched.init_runtime(None).await.unwrap();
+        let definition_name = launched.definition.name().to_string();
+        drop(launched);
+
+        let mut opened = Gremlin::from(&id).unwrap();
+        assert_eq!(opened.id.as_str(), id);
+        assert_eq!(opened.scratchpad.path(), scratchpad);
+        assert_eq!(opened.state.state_uri_display(), state_display);
+        assert_eq!(opened.project_root, project_root);
+        assert_eq!(workspace_path(&opened), workdir);
+        assert_eq!(opened.definition_path, definition_path);
+
         opened.init_runtime(None).await.unwrap();
-        assert_eq!(opened.definition.name(), launched.definition.name());
+        assert_eq!(opened.definition.name(), definition_name);
         assert_eq!(opened.env["GREMLINS_GREMLIN_ID"], id);
     }
 
     #[tokio::test]
-    async fn from_then_clean_needs_no_run() {
-        let (fx, created) = git_fixture!(false);
-        let id = created.id.to_string();
-        let workdir = workspace_path(&created);
-        let scratchpad = created.ensure_scratchpad().unwrap();
-        drop(created);
-
-        // A handle reconstructed purely for cleanup: no `run`, so the
-        // definition was never loaded, and `clean` must not need it.
-        let handle = Gremlin::from(&id).unwrap();
-        assert!(handle.definition.is_stub());
-        handle.clean(true).await;
-
-        assert!(!fx.join("state").join(&id).exists());
-        assert!(!workdir.exists(), "workspace should be gone");
-        assert!(!scratchpad.exists(), "scratchpad should be gone");
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn clean_preserves_state_dir_with_closed_marker() {
+    async fn claimed_removal_purges_without_running() {
         let (_fx, created) = git_fixture!(false);
         let id = created.id.to_string();
         let workdir = workspace_path(&created);
+        let scratchpad = created.ensure_scratchpad().unwrap();
         let state_dir = created.state.state_dir();
+        assert!(created.definition.is_stub());
         drop(created);
 
-        // clean(false) preserves the state directory with a closed marker.
-        let handle = Gremlin::from(&id).unwrap();
-        handle.clean(false).await;
+        // Claim the inactive run and purge it without initializing a worker.
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = RunRegistry::new(shutdown_tx);
+        registry.remove_run(&id, true).await.unwrap();
 
-        // State dir still exists with a closed marker.
-        assert!(state_dir.is_dir(), "state directory should be preserved");
-        assert!(
-            state_dir.join("closed").is_file(),
-            "closed marker should exist"
-        );
-        // Workspace is removed.
-        assert!(!workdir.exists(), "workspace should be removed");
+        assert!(!state_dir.exists(), "state directory should be gone");
+        assert!(!workdir.exists(), "workspace should be gone");
+        assert!(!scratchpad.exists(), "scratchpad should be gone");
     }
 
     #[tokio::test]
@@ -1550,7 +1533,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reopened_child_keeps_cleanup_without_parent_land_actions() {
+    async fn claimed_child_removal_keeps_cleanup_without_parent_land_actions() {
         let fx = GitSandbox::with_definition(
             r#"{
                 "default_model": "openai/true",
@@ -1572,11 +1555,12 @@ mod tests {
         let snapshot = definition_snapshot(&child);
         assert!(snapshot["land"].get("land_cmds").is_none());
         assert_eq!(snapshot["land"]["clean_cmds"].as_array().unwrap().len(), 1);
+        let id = child.id.to_string();
         drop(child);
 
-        let mut reopened = Gremlin::from("gr-clean-child").unwrap();
-        reopened.attach_clean_cmds().unwrap();
-        reopened.clean(true).await;
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = RunRegistry::new(shutdown_tx);
+        registry.remove_run(&id, true).await.unwrap();
         assert!(fx.repo_path().join("child-clean-ran").exists());
         assert!(!fx.repo_path().join("parent-land-ran").exists());
     }
@@ -1796,10 +1780,6 @@ mod tests {
             }
         }
 
-        fn open(&self) -> Gremlin {
-            Gremlin::from(&self.id).unwrap()
-        }
-
         fn write_state(&self, source: &Path, finished: bool) {
             let state = serde_json::json!({
                 "id": self.id, "kind": "demo", "project_root": self.project_root,
@@ -1837,7 +1817,7 @@ mod tests {
         let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
         assert!(fx.state_dir.join("definition.json").is_file());
 
-        let mut gremlin = fx.open();
+        let mut gremlin = Gremlin::from(&fx.id).unwrap();
         assert_eq!(gremlin.project_root, fx.project_root);
         init_stub(&mut gremlin).await;
 
@@ -1867,7 +1847,7 @@ mod tests {
 
         fx.write_state(&definition_path, true);
 
-        let mut gremlin = fx.open();
+        let mut gremlin = Gremlin::from(&fx.id).unwrap();
         init_stub(&mut gremlin).await;
         assert!(!gremlin.definition.is_stub());
         assert_eq!(gremlin.definition.clean_cmds().len(), 1);
@@ -1941,7 +1921,7 @@ mod tests {
             };
             fx.write_state(recorded_source, true);
 
-            let mut gremlin = fx.open();
+            let mut gremlin = Gremlin::from(&fx.id).unwrap();
             assert!(
                 gremlin.definition.is_stub(),
                 "{name}: initial definition should be a stub"
@@ -2014,6 +1994,9 @@ mod tests {
                 "no {label} under config root"
             );
         }
+
+        // A live temporary run is not discoverable through persisted state.
+        assert!(GremlinView::from(gremlin.id.as_str()).is_err());
 
         // Drop the gremlin — TempDirs clean up.
         drop(gremlin);
@@ -2144,14 +2127,6 @@ mod tests {
         assert!(!child_workdir.exists(), "child workdir cleaned on drop");
         assert!(!child_scratchpad.exists());
         assert!(!parent_scratchpad.exists());
-    }
-
-    #[test]
-    fn ephemeral_from_is_rejected() {
-        // An ephemeral gremlin leaves nothing under config::state_root(),
-        // so Gremlin::from() naturally returns an error.
-        let result = Gremlin::from("ephemeral-nonexistent");
-        assert!(result.is_err(), "from() should fail for ephemeral gremlin");
     }
 
     #[tokio::test]
