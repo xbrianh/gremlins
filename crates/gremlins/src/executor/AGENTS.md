@@ -348,8 +348,11 @@ Private `state/bindings.rs` owns backend-independent effective binding reads,
 explicit single-key edits, existing-override reconciliation and publication planning
 over in-memory maps only. Explicit edits insert opaque strings, accept identical
 rebinding and reject different values with `DuplicateArtifact`; this is separate
-from output-batch collision policy. Both backends merge raw checkpoint overrides
-without history replay and reconcile even identical commits.
+from output-batch collision policy. Its synchronous edit planner consumes checked
+base and raw checkpoint maps, merges overrides once without history replay, applies
+one map-only edit, then reconciles even identical commits. It returns the registry
+encoded through a JSON object map and an optional owned checkpoint; an existing
+override object always yields a checkpoint, even when empty or unchanged.
 `state/memory_store.rs` owns one shared mutex over raw checkpoint and blobs, with
 no second registry: its base is the blob named by `state/blob_names.rs`'s registry
 constant, also used by filesystem registry paths. Reads log malformed bases and
@@ -366,11 +369,16 @@ case-insensitive equality; descendants are reserved, unrelated nested basenames
 and similar prefixes are not. Both backends use the shared write validator;
 generic reads and dedicated, guarded registry operations remain available.
 `state/artifacts.rs` owns filesystem registry I/O. Explicit filesystem
-registry edits hold registry then checkpoint locks, replace the registry first, and
-replace the checkpoint only when reconciliation finds an object override map (even
-empty or unchanged). Reconciliation updates only existing override keys to strings
-or null tombstones; ordinary new registry keys do not create overrides. `bindings`
-has no storage, staging or cursor dependencies; callers do not interpret overrides.
+registry edits retain the root and hold registry then checkpoint locks throughout
+checked reads, preparation and installation in one registered job. After initial
+lease admission, the shared planner prepares both results and the backend encodes
+the optional checkpoint before final lease admission. Read, planning, encoding or
+admission failures install neither value. Installation durably replaces the registry
+then the optional checkpoint with no intervening cancellation point. Disk failures
+propagate and can leave partial persistence; there is no rollback or retry.
+Reconciliation updates only existing override keys to strings or null tombstones;
+ordinary new registry keys do not create overrides. `bindings` has no storage,
+staging or cursor dependencies; callers do not interpret overrides.
 
 `read_checkpoint()` returns a fallible snapshot with an exact-content version;
 `replace_checkpoint(&version, bytes)` conditionally replaces that checkpoint only

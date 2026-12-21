@@ -98,21 +98,16 @@ impl FileSystemStateStore {
 
     /// Acquire the flock on `registry_path`, read the current map, apply
     /// `f`, and atomically write the result back.
-    pub(super) async fn locked_write<R>(
+    pub(super) async fn locked_write(
         &self,
-        apply: impl FnOnce(&mut HashMap<String, String>) -> Result<R, Box<dyn std::error::Error>>
-            + Send
-            + 'static,
-    ) -> Result<R, Box<dyn std::error::Error>>
-    where
-        R: Send + 'static,
-    {
+        apply: impl FnOnce(&mut HashMap<String, String>) -> Result<(), StateError> + Send + 'static,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let rp = self.registry_path();
         let state_file = self.state_file();
         let root = self.root.clone();
         Ok(self
             .writers
-            .run(move |lease| -> Result<R, StateError> {
+            .run(move |lease| -> Result<(), StateError> {
                 let _root = root;
                 if let Some(parent) = rp.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -121,25 +116,21 @@ impl FileSystemStateStore {
                 let _lock = acquire_lock(&rp)?;
                 let _state_lock = acquire_lock(&state_file)?;
                 check_writer(lease)?;
-                let mut data = read_base_registry(&rp)?;
-                let mut state: Map<String, Value> = match read_optional_bytes(&state_file)? {
+                let data = read_base_registry(&rp)?;
+                let state: Map<String, Value> = match read_optional_bytes(&state_file)? {
                     Some(bytes) => serde_json::from_slice(&bytes)?,
                     None => Map::new(),
                 };
-                bindings::merge_outputs(&state, &mut data);
-                // Non-Send errors must not escape the blocking worker.
-                let result =
-                    apply(&mut data).map_err(|error| StateError::Other(error.to_string()))?;
-                let data_map: Map<String, Value> = data
-                    .iter()
-                    .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-                    .collect();
+                let (registry, checkpoint) = bindings::plan_edit(data, state, apply)?;
+                let checkpoint = checkpoint
+                    .map(|state| serde_json::to_vec(&state))
+                    .transpose()?;
                 check_writer(lease)?;
-                durable_replace(&rp, &serde_json::to_vec(&data_map)?)?;
-                if bindings::reconcile_outputs(&mut state, &data) {
-                    durable_replace(&state_file, &serde_json::to_vec(&state)?)?;
+                durable_replace(&rp, &registry)?;
+                if let Some(checkpoint) = checkpoint {
+                    durable_replace(&state_file, &checkpoint)?;
                 }
-                Ok(result)
+                Ok(())
             })
             .await?)
     }

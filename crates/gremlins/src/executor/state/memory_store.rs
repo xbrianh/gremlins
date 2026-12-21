@@ -535,16 +535,14 @@ impl StateStore for MemoryStore {
             .run(move |lease| {
                 let mut data = shared.lock().unwrap();
                 check_writer(lease)?;
-                let mut registry = read_base_registry(&data)?;
-                bindings::merge_outputs(&data.state, &mut registry);
-                bindings::bind(&mut registry, &key, &path)
-                    .map_err(|error| StateError::Other(error.to_string()))?;
-                let encoded = serde_json::to_vec(&registry)?;
-                let mut checkpoint = data.state.clone();
-                let reconciled = bindings::reconcile_outputs(&mut checkpoint, &registry);
+                let (registry, checkpoint) = bindings::plan_edit(
+                    read_base_registry(&data)?,
+                    data.state.clone(),
+                    |registry| bindings::bind(registry, &key, &path).map(|_| ()),
+                )?;
                 check_writer(lease)?;
-                data.blobs.insert(REGISTRY.into(), encoded);
-                if reconciled {
+                data.blobs.insert(REGISTRY.into(), registry);
+                if let Some(checkpoint) = checkpoint {
                     data.state = checkpoint;
                 }
                 Ok(())
