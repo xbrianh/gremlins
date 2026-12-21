@@ -2,8 +2,8 @@
 use super::blob_names::validate_blob_name;
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{
-    CancellationToken, Checkout, Collision, MissingArtifact, StateError, StateStore, StreamChunk,
-    StreamWriter,
+    CancellationToken, Checkout, CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision,
+    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::rand_hex;
@@ -330,8 +330,27 @@ impl StateStore for FileSystemStateStore {
         progress::publish(self, local, produced_keys, cursor_path, cancellation).await
     }
 
-    fn checkpoint_tree(&self) -> Map<String, Value> {
-        read_state_json(Some(&self.state_file()))
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        Ok(CheckpointSnapshot::from_bytes(std::fs::read(
+            self.state_file(),
+        )?))
+    }
+
+    fn replace_checkpoint(
+        &self,
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+    ) -> Result<CheckpointWrite, StateError> {
+        let _: Map<String, Value> = serde_json::from_slice(replacement)?;
+        let path = self.state_file();
+        let _lock = acquire_lock(&path)?;
+        let current = self.read_checkpoint()?;
+        current.decode_object()?;
+        if !expected.matches(current.bytes()) {
+            return Ok(CheckpointWrite::Conflict);
+        }
+        durable_replace(&path, replacement)?;
+        Ok(CheckpointWrite::Applied)
     }
 
     fn state_tree(&self) -> Map<String, Value> {

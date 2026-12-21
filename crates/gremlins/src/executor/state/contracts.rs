@@ -101,6 +101,52 @@ pub enum Collision {
     Ignore,
 }
 
+/// An immutable read of the exact checkpoint bytes, without history replay.
+#[derive(Debug, Clone)]
+pub struct CheckpointSnapshot {
+    version: CheckpointVersion,
+}
+
+impl CheckpointSnapshot {
+    /// Build a coherent snapshot from bytes observed by a backend.
+    /// The matching precondition is derived internally from the same immutable bytes.
+    pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            version: CheckpointVersion(bytes.into()),
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.version.0
+    }
+
+    pub fn version(&self) -> &CheckpointVersion {
+        &self.version
+    }
+
+    pub(in crate::executor) fn decode_object(&self) -> Result<Map<String, Value>, StateError> {
+        Ok(serde_json::from_slice(self.bytes())?)
+    }
+}
+
+/// Opaque exact-content precondition, not authority or a backing locator.
+/// Equal bytes compare equal even after an intervening change and change back.
+/// Backends compare the bytes they yield, not caller formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointVersion(Arc<[u8]>);
+
+impl CheckpointVersion {
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        self.0.as_ref() == bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointWrite {
+    Applied,
+    Conflict,
+}
+
 // ---------------------------------------------------------------------------
 // Stream readers and writers
 // ---------------------------------------------------------------------------
@@ -260,10 +306,21 @@ pub trait StateStore: Send + Sync + Debug {
     /// Lock-free snapshot of the full state tree.
     fn state_tree(&self) -> Map<String, Value>;
 
-    /// Snapshot for current-state reads, without replaying journaled provenance.
-    fn checkpoint_tree(&self) -> Map<String, Value> {
-        self.state_tree()
-    }
+    /// Read owned, unprojected checkpoint bytes and their version in one observation.
+    /// Does not load history, select another attempt or interpret run semantics.
+    /// Missing or unreadable checkpoints are errors.
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
+
+    /// Validate and replace an object checkpoint under the state mutation lock.
+    /// A stale version returns Conflict without writing; errors are not conflicts.
+    /// Never creates a missing checkpoint or merges fields. A successful replacement
+    /// is durable; an error after replacement may leave the complete new value visible.
+    /// Callers must use the version from their read, not from proposed bytes.
+    fn replace_checkpoint(
+        &self,
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+    ) -> Result<CheckpointWrite, StateError>;
 
     /// Write `data` as `state.json` into the store's directory.
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;

@@ -1,11 +1,32 @@
 //! Directoryless state store shared by tests.
 
 use super::contracts::{
-    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
+    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, MissingArtifact, StateError,
+    StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
 };
 use super::fields::patch_map;
 use super::*;
 use std::sync::Mutex;
+
+pub(super) fn read_map_checkpoint(
+    state: &Map<String, Value>,
+) -> Result<CheckpointSnapshot, StateError> {
+    Ok(CheckpointSnapshot::from_bytes(serde_json::to_vec(state)?))
+}
+
+pub(super) fn replace_map_checkpoint(
+    state: &mut Map<String, Value>,
+    expected: &CheckpointVersion,
+    replacement: &[u8],
+) -> Result<CheckpointWrite, StateError> {
+    let next: Map<String, Value> = serde_json::from_slice(replacement)?;
+    let current = read_map_checkpoint(state)?;
+    if !expected.matches(current.bytes()) {
+        return Ok(CheckpointWrite::Conflict);
+    }
+    *state = next;
+    Ok(CheckpointWrite::Applied)
+}
 
 #[derive(Debug, Default)]
 struct MemoryData {
@@ -158,6 +179,16 @@ impl StateStore for MemoryStore {
     }
     fn state_tree(&self) -> Map<String, Value> {
         self.0.lock().unwrap().state.clone()
+    }
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        read_map_checkpoint(&self.0.lock().unwrap().state)
+    }
+    fn replace_checkpoint(
+        &self,
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+    ) -> Result<CheckpointWrite, StateError> {
+        replace_map_checkpoint(&mut self.0.lock().unwrap().state, expected, replacement)
     }
     fn write_state(&self, state: &Map<String, Value>) -> Result<(), StateError> {
         self.0.lock().unwrap().state = state.clone();

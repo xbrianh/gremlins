@@ -222,7 +222,14 @@ impl StateData {
 
     pub fn get_field(&self, name: &str) -> Option<Value> {
         if projection::is_projected(name) {
-            projection::field(self.store.checkpoint_tree(), name).or_else(|| default_for(name))
+            projection::field(
+                self.store
+                    .read_checkpoint()
+                    .and_then(|s| s.decode_object())
+                    .unwrap_or_default(),
+                name,
+            )
+            .or_else(|| default_for(name))
         } else {
             self.store.get_field(name)
         }
@@ -230,7 +237,13 @@ impl StateData {
 
     pub fn read_field(&self, field: &str) -> Option<Value> {
         if projection::is_projected(field) {
-            projection::field(self.store.checkpoint_tree(), field)
+            projection::field(
+                self.store
+                    .read_checkpoint()
+                    .and_then(|s| s.decode_object())
+                    .unwrap_or_default(),
+                field,
+            )
         } else {
             self.store.read_field(field)
         }
@@ -427,7 +440,12 @@ pub(crate) fn record_stage_error(store: &dyn StateStore, class: &str, detail: &s
     if class.is_empty() || !store.exists("state.json") {
         return;
     }
-    let attempt = attempt_of(&store.checkpoint_tree());
+    let attempt = attempt_of(
+        &store
+            .read_checkpoint()
+            .and_then(|s| s.decode_object())
+            .unwrap_or_default(),
+    );
     if attempt.is_empty() {
         return;
     }
@@ -442,7 +460,12 @@ pub(crate) fn stage_error(store: &dyn StateStore) -> Option<Map<String, Value>> 
     if !store.exists("state.json") {
         return None;
     }
-    let attempt = attempt_of(&store.checkpoint_tree());
+    let attempt = attempt_of(
+        &store
+            .read_checkpoint()
+            .and_then(|s| s.decode_object())
+            .unwrap_or_default(),
+    );
     if attempt.is_empty() {
         return None;
     }
@@ -472,8 +495,8 @@ pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) {
 #[cfg(test)]
 mod tests {
     use super::contracts::{
-        Checkout, Collision, MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
-        ACTIVE_INVOCATIONS,
+        Checkout, CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision,
+        MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter, ACTIVE_INVOCATIONS,
     };
     use super::fields::{as_i64, patch_map};
     use super::*;
@@ -1942,6 +1965,126 @@ mod tests {
         });
     }
 
+    // Exercise the same object-safe checkpoint contract for every backing,
+    // including a fresh minimal stub independent of its other operation tests.
+    fn checkpoint_replace_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {
+        let seed = serde_json::json!({"nested": {"left": 1, "right": 2}, "sibling": true});
+        store.try_patch(&[], seed.as_object().unwrap()).unwrap();
+        let first = store.read_checkpoint().unwrap();
+        let stale = store.read_checkpoint().unwrap();
+        assert_eq!(first.bytes(), stale.bytes());
+        assert!(store.replace_checkpoint(first.version(), b"[]").is_err());
+        assert_eq!(store.read_checkpoint().unwrap().bytes(), first.bytes());
+        let mut changed = first.decode_object().unwrap();
+        changed.get_mut("nested").unwrap()["left"] = Value::from(3);
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        assert_eq!(
+            sibling.replace_checkpoint(first.version(), &bytes).unwrap(),
+            CheckpointWrite::Applied
+        );
+        assert_eq!(
+            store
+                .replace_checkpoint(stale.version(), stale.bytes())
+                .unwrap(),
+            CheckpointWrite::Conflict
+        );
+        assert_eq!(store.read_checkpoint().unwrap().bytes(), bytes);
+
+        let fresh = store.read_checkpoint().unwrap();
+        let mut merged = fresh.decode_object().unwrap();
+        merged.get_mut("nested").unwrap()["third"] = Value::from(4);
+        assert_eq!(
+            store
+                .replace_checkpoint(fresh.version(), &serde_json::to_vec(&merged).unwrap())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+        let saved = store.read_checkpoint().unwrap().decode_object().unwrap();
+        assert_eq!(
+            saved["nested"],
+            serde_json::json!({"left": 3, "right": 2, "third": 4})
+        );
+        assert_eq!(saved["sibling"], Value::Bool(true));
+
+        let before_patch = store.read_checkpoint().unwrap();
+        sibling
+            .try_patch(
+                &[],
+                &Map::from_iter([("interleaved".into(), Value::from(5))]),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint(before_patch.version(), before_patch.bytes())
+                .unwrap(),
+            CheckpointWrite::Conflict
+        );
+        assert_eq!(
+            store.read_checkpoint().unwrap().decode_object().unwrap()["interleaved"],
+            5
+        );
+
+        // Byte identity intentionally permits ABA when exactly the same bytes return.
+        let current = store.read_checkpoint().unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint(current.version(), before_patch.bytes())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+        assert_eq!(
+            store
+                .replace_checkpoint(before_patch.version(), before_patch.bytes())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+    }
+
+    #[test]
+    fn checkpoint_replace_contract_filesystem_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let sibling = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        checkpoint_replace_scenario(&store, &sibling);
+        let memory = memory_store::MemoryStore::default();
+        checkpoint_replace_scenario(&memory, &memory.clone());
+    }
+
+    #[test]
+    fn checkpoint_replace_filesystem_fault_table() {
+        use super::durable::{with_replace_fault, ReplaceFault};
+        for (fault, published) in [
+            (ReplaceFault::BeforeRename, false),
+            (ReplaceFault::BeforeDirectorySync, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.json");
+            std::fs::write(&path, b"{\"old\":true}").unwrap();
+            let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            let old = store.read_checkpoint().unwrap();
+            let replacement = b"{\"new\":true}";
+            let result = with_replace_fault(fault, || {
+                store.replace_checkpoint(old.version(), replacement)
+            });
+            assert!(result.is_err(), "{fault:?}");
+            let expected: &[u8] = if published { replacement } else { old.bytes() };
+            let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            assert_eq!(
+                reopened.read_checkpoint().unwrap().bytes(),
+                expected,
+                "{fault:?}"
+            );
+            let visible = store.read_checkpoint().unwrap();
+            assert_eq!(
+                store
+                    .replace_checkpoint(visible.version(), replacement)
+                    .unwrap(),
+                CheckpointWrite::Applied
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_stub_store_operations() {
         // Use a minimal struct that only implements StateStore to
@@ -1993,11 +2136,15 @@ mod tests {
             fn state_tree(&self) -> Map<String, Value> {
                 panic!("bail helpers must not replay progress history")
             }
-            fn checkpoint_tree(&self) -> Map<String, Value> {
-                serde_json::json!({"attempt": "current"})
-                    .as_object()
-                    .unwrap()
-                    .clone()
+            fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+                memory_store::read_map_checkpoint(&self.0.lock().unwrap())
+            }
+            fn replace_checkpoint(
+                &self,
+                expected: &CheckpointVersion,
+                bytes: &[u8],
+            ) -> Result<CheckpointWrite, StateError> {
+                memory_store::replace_map_checkpoint(&mut self.0.lock().unwrap(), expected, bytes)
             }
             fn write_state(&self, _data: &Map<String, Value>) -> Result<(), StateError> {
                 unimplemented!()
@@ -2134,6 +2281,8 @@ mod tests {
             }
         }
 
+        let contract_store = StubStore::default();
+        checkpoint_replace_scenario(&contract_store, &contract_store);
         let store = StubStore::default();
         store.patch_map_entry("map", "missing", None);
         assert!(store.read_field("map").is_none());
@@ -2158,6 +2307,12 @@ mod tests {
             store.patch_map_entry("map", "b", None);
             assert_eq!(store.read_field("map"), Some(serde_json::json!({})));
         }
+        store
+            .try_patch(
+                &[],
+                &Map::from_iter([("attempt".into(), Value::from("current"))]),
+            )
+            .unwrap();
         record_stage_error(&store, "other", "structured bail");
         assert_eq!(stage_error(&store).unwrap()["detail"], "structured bail");
         assert_eq!(

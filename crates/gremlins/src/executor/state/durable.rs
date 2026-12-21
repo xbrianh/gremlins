@@ -15,6 +15,41 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplaceFault {
+    BeforeRename,
+    BeforeDirectorySync,
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPLACE_FAULT: std::cell::Cell<Option<ReplaceFault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scope injection to this thread and restore even when the operation unwinds.
+#[cfg(test)]
+pub(super) fn with_replace_fault<T>(point: ReplaceFault, operation: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ReplaceFault>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPLACE_FAULT.with(|fault| fault.set(self.0));
+        }
+    }
+    let _restore = Restore(REPLACE_FAULT.with(|fault| fault.replace(Some(point))));
+    operation()
+}
+
+#[cfg(test)]
+fn replace_fault(point: ReplaceFault) -> Result<(), StateError> {
+    if REPLACE_FAULT.with(|fault| fault.get() == Some(point)) {
+        return Err(StateError::Io(std::io::Error::other(format!(
+            "injected durable replacement failure: {point:?}"
+        ))));
+    }
+    Ok(())
+}
+
 pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
     use std::io::Write;
     let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));
@@ -25,7 +60,11 @@ pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateErro
         .open(&tmp)?;
     file.write_all(bytes)?;
     crate::core::durable::sync(&file)?;
+    #[cfg(test)]
+    replace_fault(ReplaceFault::BeforeRename)?;
     std::fs::rename(&tmp, path)?;
+    #[cfg(test)]
+    replace_fault(ReplaceFault::BeforeDirectorySync)?;
     crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
     Ok(())
 }

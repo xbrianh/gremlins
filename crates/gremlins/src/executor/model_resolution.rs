@@ -94,7 +94,10 @@ pub(crate) fn resolve_model_spec(
 ) -> Result<ModelURI, RunError> {
     if let Some(selection) = &runtime_config.resolved_model_selection {
         let path = super::state::projection::string(super::state::projection::field(
-            state.checkpoint_tree(),
+            state
+                .read_checkpoint()
+                .and_then(|snapshot| snapshot.decode_object())
+                .unwrap_or_default(),
             "model_stage_path",
         ));
         let path = if path.is_empty() { stage.name() } else { &path };

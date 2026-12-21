@@ -68,7 +68,7 @@ use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
 use crate::executor::state::contracts::{
-    StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
+    CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
 };
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
@@ -513,17 +513,29 @@ impl TerminalOwner {
 
     /// Read the recorded definition label without status projection or history replay.
     pub(in crate::executor) fn definition_name(&self) -> String {
-        status::definition_name(&self.store.checkpoint_tree())
+        status::definition_name(
+            &self
+                .store
+                .read_checkpoint()
+                .and_then(|snapshot| snapshot.decode_object())
+                .unwrap_or_default(),
+        )
     }
 
     pub(in crate::executor) fn persist_log_level(
         &self,
         level: crate::events::RunLogLevel,
     ) -> Result<(), StateError> {
-        self.store.try_patch(
-            &[],
-            &Map::from_iter([("log_level".into(), Value::String(level.to_string()))]),
-        )
+        loop {
+            let snapshot = self.store.read_checkpoint()?;
+            let mut tree = snapshot.decode_object()?;
+            tree.insert("log_level".into(), Value::String(level.to_string()));
+            let bytes = serde_json::to_vec(&tree)?;
+            match self.store.replace_checkpoint(snapshot.version(), &bytes)? {
+                CheckpointWrite::Applied => return Ok(()),
+                CheckpointWrite::Conflict => continue,
+            }
+        }
     }
 
     /// A registered chat may redrive only after its previous producers have exited.

@@ -147,6 +147,22 @@ mutation is rename-atomic. `StateStore` merges state I/O and the artifact
 registry into one backend seam, so tests can substitute an in-memory or
 scoped store.
 
+`read_checkpoint()` returns a fallible snapshot with an exact-content version;
+`replace_checkpoint(&version, bytes)` conditionally replaces that checkpoint only
+when its current contents still match. Comparison and replacement use the same
+existing writer lock as other state mutations. Successful replacement is durable
+through file sync, atomic rename and directory sync before returning. Scoped and
+test wrappers delegate both operations unchanged; storage does not interpret
+checkpoint fields or own lifecycle policy.
+
+For live log-level changes, `TerminalOwner` reads a fresh checkpoint, edits only
+`log_level`, and conditionally persists the replacement. It retries only a version
+conflict, re-reading and re-merging each time; read, write and durability errors
+propagate immediately. Resume and rewind do not gain automatic retries.
+The registry only serializes operations and activates the prepared result after
+persistence succeeds; it does not merge checkpoint fields or activate on failed
+persistence.
+
 Named blobs are whole values, never file-like handles. `read_blob(name)` blocks
 and returns all bytes; a missing blob is a NotFound I/O error.
 `publish_blob_if_absent(name, bytes)` atomically publishes a complete blob and

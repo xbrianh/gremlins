@@ -47,7 +47,11 @@ impl RegisteredObservation {
     pub(in crate::executor) fn project(self) -> GremlinView<Result<GremlinStatus, RunError>> {
         let Self { id, store } = self;
         let state = StateData::from_shared(Some(id.as_str().into()), store);
-        let tree = state.store_ref().checkpoint_tree();
+        let tree = state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .unwrap_or_default();
         let status = if tree.is_empty() {
             Err(RunError::Message("state is empty".into()))
         } else {
@@ -71,7 +75,11 @@ impl GremlinView<Result<GremlinStatus, RunError>> {
         let Some(state) = StateData::open_existing(id.as_str())? else {
             return Ok(None);
         };
-        let tree = state.store_ref().checkpoint_tree();
+        let tree = state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .unwrap_or_default();
         let status = validate_state_tree(id.as_str(), &state, &tree)
             .map(|()| persisted_status(id.as_str(), &state, &tree));
         Ok(Some(Self { id, state, status }))

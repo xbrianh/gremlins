@@ -46,7 +46,13 @@ impl FileSystemStateStore {
                 HashMap::new()
             }
         };
-        progress::merge_outputs(&self.checkpoint_tree(), &mut registry);
+        progress::merge_outputs(
+            &self
+                .read_checkpoint()
+                .and_then(|snapshot| snapshot.decode_object())
+                .unwrap_or_default(),
+            &mut registry,
+        );
         registry
     }
 
@@ -283,7 +289,13 @@ impl FileSystemStateStore {
             }
             Err(e) => Err(e),
         }?;
-        progress::merge_outputs(&self.checkpoint_tree(), &mut registry);
+        progress::merge_outputs(
+            &self
+                .read_checkpoint()
+                .and_then(|snapshot| snapshot.decode_object())
+                .unwrap_or_default(),
+            &mut registry,
+        );
         Ok(registry)
     }
 
