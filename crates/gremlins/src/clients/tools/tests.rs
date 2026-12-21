@@ -110,6 +110,18 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
     }
 }
 
+#[test]
+fn command_context_default_timeout_secs() {
+    for (background_commands, expected) in [
+        (Some(BackgroundCommands::for_run("timeout-test")), 120),
+        (None, 600),
+    ] {
+        let mut context = ctx(Path::new(".")).command_context;
+        context.background_commands = background_commands;
+        assert_eq!(context.default_timeout_secs(), expected);
+    }
+}
+
 #[tokio::test]
 async fn emit_output_prefixes_the_tool_call_id() {
     let dir = tmp();

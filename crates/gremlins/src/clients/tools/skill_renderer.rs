@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::runtime::{AgentLoopRuntime, ToolOutcome};
-use super::shell_command::{run_bound_shell_command, CommandResult, BASH_TIMEOUT_SECS};
+use super::shell_command::{run_bound_shell_command, CommandResult};
 use super::CommandContext;
 use crate::events::ToolStatus;
 use crate::skills::{command_allows_exit_one, LoadedSkill, SkillCommand};
@@ -68,7 +68,7 @@ async fn execute(ctx: &CommandContext, command: &SkillCommand) -> CommandResult 
         ctx,
         &command.source,
         None,
-        BASH_TIMEOUT_SECS,
+        ctx.default_timeout_secs(),
         false,
         &command.bindings,
     )

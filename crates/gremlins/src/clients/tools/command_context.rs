@@ -12,3 +12,14 @@ pub(crate) struct CommandContext {
     pub(crate) background_commands: Option<BackgroundCommands>,
     pub(crate) max_tool_output_bytes: u64,
 }
+
+impl CommandContext {
+    /// Commands that cannot continue in the background get more time to finish.
+    pub(crate) fn default_timeout_secs(&self) -> u64 {
+        if self.background_commands.is_some() {
+            120
+        } else {
+            600
+        }
+    }
+}

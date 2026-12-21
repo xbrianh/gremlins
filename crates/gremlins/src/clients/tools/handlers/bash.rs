@@ -5,7 +5,7 @@ use crate::clients::tools::command_streams::CommandStreams;
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::sandbox::bash_check;
-use crate::clients::tools::shell_command::{run_shell_command, BASH_TIMEOUT_SECS};
+use crate::clients::tools::shell_command::run_shell_command;
 use crate::clients::tools::util::{parse_args, req_str};
 #[cfg(test)]
 use crate::events::ToolStatus;
@@ -71,7 +71,7 @@ pub(crate) async fn bash_invoke(ctx: &AgentLoopRuntime, args_json: &str, id: &st
         let timeout = args
             .get("timeout")
             .and_then(|v| v.as_u64())
-            .unwrap_or(BASH_TIMEOUT_SECS)
+            .unwrap_or_else(|| ctx.command_context.default_timeout_secs())
             .clamp(1, 3600);
         Ok((args, command, timeout, explicit))
     })();
