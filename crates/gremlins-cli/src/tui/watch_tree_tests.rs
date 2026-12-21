@@ -375,16 +375,8 @@ async fn session() -> (Arc<DaemonSession>, tokio::task::JoinHandle<()>) {
 
 async fn store_results() {
     gremlins::config::init_global().unwrap();
-    let root = gremlins::config::state_root();
-    let dir = root.join("gr-tree-0001");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("state.json"), json!({"id":"gr-tree"}).to_string()).unwrap();
-    gremlins::executor::state::contracts::StateStore::initialize_definition(
-        &gremlins::executor::state::FileSystemStateStore::from_path(dir.clone()),
-        &definition_bytes(),
-    )
-    .unwrap();
-    // Verify the persisted fixture before following its real run ID.
+    let definition = StaticDefinition::deserialize_owned(&definition_bytes()).unwrap();
+    gremlins::store_test_support::persist_saved_watch_tree(&definition);
     GremlinView::from("gr-tree")
         .unwrap()
         .definition_snapshot()
@@ -518,14 +510,7 @@ async fn store_results() {
             }
         }
     }
-    let state: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
-    let revision = &state["definition_revision"];
-    fs::write(
-        dir.join("definition-revisions")
-            .join(format!("{}.json", revision.as_str().unwrap())),
-        b"corrupt definition",
-    )
-    .unwrap();
+    gremlins::store_test_support::corrupt_saved_watch_tree();
     let error = GremlinView::from("gr-tree")
         .unwrap()
         .definition_snapshot()

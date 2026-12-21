@@ -35,6 +35,8 @@ pub(in crate::executor) use durable::log_policy_fixture;
 mod fields;
 mod filesystem;
 mod streams;
+#[cfg(feature = "store-test-support")]
+pub(crate) mod watch_fixture;
 pub use fields::{default_for, field_names, now_stamp};
 mod scoping;
 pub(crate) use durable::attempt_dir_path;

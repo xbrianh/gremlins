@@ -1,7 +1,27 @@
 //! Persisted fixtures for cross-crate query tests. Serialization details stay here.
+use crate::definition::StaticDefinition;
 use crate::executor::gremlin::RunUsage;
 use crate::executor::state::{attempt_dir_path, read_json_map, resolve_state_file, write_state};
 use serde_json::{json, Map, Value};
+
+/// Persist saved Watch history for `watch-abcd` in the configured sandbox.
+pub fn persist_watch_history(definition: &StaticDefinition, lines: &[String]) {
+    let bytes = serde_json::to_vec(&definition.to_expanded_json())
+        .expect("encode Watch history definition");
+    crate::executor::state::watch_fixture::persist_watch_history(&bytes, lines);
+}
+
+/// Persist the saved Watch tree for `gr-tree` in the configured sandbox.
+pub fn persist_saved_watch_tree(definition: &StaticDefinition) {
+    let bytes = serde_json::to_vec(&definition.to_expanded_json())
+        .expect("encode saved Watch tree definition");
+    crate::executor::state::watch_fixture::persist_saved_watch_tree(&bytes);
+}
+
+/// Corrupt only the saved Watch tree's committed definition archive.
+pub fn corrupt_saved_watch_tree() {
+    crate::executor::state::watch_fixture::corrupt_saved_watch_tree();
+}
 
 /// Persist a fixture in the configured sandbox, with a dead process for orphan tests.
 pub fn persist_run(id: &str, status: &str, date: &str, usage: RunUsage) {

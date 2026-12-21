@@ -471,7 +471,7 @@ fn format_listings_with_width(runs: &[RunListing], width: Option<usize>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gremlins::executor::gremlin::{Gremlin, RunUsage};
+    use gremlins::executor::gremlin::RunUsage;
     use std::{collections::HashMap, ffi::OsString, sync::MutexGuard, time::Duration};
 
     #[tokio::test(flavor = "current_thread")]
@@ -480,38 +480,20 @@ mod tests {
         use gremlins::{
             definition::StaticDefinition,
             events::{EventKind, LogLevel, TaskOutcome},
-            executor::gremlin::GremlinConfig,
             log_record::LogRecord,
         };
         use gremlins_magic_bus::CorrId;
-        use serde_json::json;
 
-        let sandbox = Sandbox::new();
+        let _sandbox = Sandbox::new();
         gremlins::config::init_global().unwrap();
-        let path = sandbox._dir.path().join("history.json");
-        std::fs::write(
-            &path,
-            r#"{"default_model": "openai/true", "stages": [
+        let definition = StaticDefinition::from_expanded_bytes(
+            br#"{"default_model": "openai/true", "stages": [
                 {"name": "work", "type": "agent", "prompt": ["Work"]}]}"#,
-        )
-        .unwrap();
-        let definition =
-            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
-                .unwrap();
-        let fixture = Gremlin::init(
-            "watch-history",
-            &path,
-            &definition,
-            &HashMap::new(),
             None,
-            &GremlinConfig {
-                ephemeral: true,
-                ..Default::default()
-            },
-            std::sync::Arc::new(gremlins::config::Config::default()),
+            None,
         )
         .unwrap();
-        let id = fixture.id.to_string();
+        let id = "watch-abcd".to_owned();
         let record = |event, task: Option<&str>, kind: Option<&str>, model: Option<&str>| {
             let mut corr_id = CorrId::new()
                 .with_run(id.as_str())
@@ -581,15 +563,7 @@ mod tests {
         assert!(lines[0].contains("stage_boundary"));
         assert!(lines[1].contains("k:") && !lines[1].contains("stage_boundary"));
         assert!(lines[2].contains("k:") && !lines[2].contains("stage_boundary"));
-        let persisted = gremlins::config::state_root().join(format!("{id}-0001"));
-        std::fs::create_dir_all(&persisted).unwrap();
-        std::fs::write(persisted.join("state.json"), json!({"id": id}).to_string()).unwrap();
-        gremlins::executor::state::contracts::StateStore::initialize_definition(
-            &gremlins::executor::state::FileSystemStateStore::from_path(persisted.clone()),
-            &std::fs::read(fixture.status_view().state_dir.join("definition.json")).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(persisted.join("log"), format!("{}\n", lines.join("\n"))).unwrap();
+        gremlins::store_test_support::persist_watch_history(&definition, &lines);
 
         let view = GremlinView::from(&id).unwrap();
         let history = watch_history(&view, &view.definition_snapshot().unwrap());
