@@ -655,6 +655,7 @@ mod tests {
     use crate::definition::{GremlinDefinition, ResolvedModelSelection, StaticDefinition};
     use crate::events::CorrId;
     use crate::executor::stage_boundary::StageInvocation;
+    use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::state::StateData;
     use crate::executor::test_harness::{balance, usage_rows as recorded_rows, GremlinBuilder};
     use crate::test_support::{assert_contains, within, Sandbox, Subscription};
@@ -822,9 +823,12 @@ mod tests {
         let response = supervisor::handle_compact(&serde_json::Value::Null, &session).await;
         assert_eq!(response["type"], "ok", "{response}");
         assert_eq!(response["strategy"], "Local", "{response}");
-        let saved: serde_json::Value =
-            serde_json::from_str(&store.content(&conversation_uri(1), None).await.unwrap())
-                .unwrap();
+        let saved: serde_json::Value = serde_json::from_str(
+            &ArtifactRead::content(store.as_ref(), &conversation_uri(1), None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(saved["retained_content"], interrupted["retained_content"]);
         let (history, _, retained) =
             read_chat_conversation_with_context(store.as_ref(), None).await;

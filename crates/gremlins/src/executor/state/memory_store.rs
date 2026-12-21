@@ -64,15 +64,37 @@ fn append_checkpoint_locked(
     Ok(())
 }
 
+const BINARY_DATA_URI_PREFIX: &str = "data:application/octet-stream,";
+
 fn binary_data_uri(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut uri = String::from("data:application/octet-stream,");
+    let mut uri = String::from(BINARY_DATA_URI_PREFIX);
     for byte in bytes {
         uri.push('%');
         uri.push(HEX[usize::from(byte >> 4)] as char);
         uri.push(HEX[usize::from(byte & 15)] as char);
     }
     uri
+}
+
+fn decode_binary_data_uri(payload: &str) -> std::io::Result<Vec<u8>> {
+    let invalid =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid binary data URI");
+    let hex = |byte| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut bytes = Vec::with_capacity(payload.len() / 3);
+    for chunk in payload.as_bytes().chunks(3) {
+        if chunk.len() != 3 || chunk[0] != b'%' {
+            return Err(invalid());
+        }
+        let high = hex(chunk[1]).ok_or_else(invalid)?;
+        let low = hex(chunk[2]).ok_or_else(invalid)?;
+        bytes.push((high << 4) | low);
+    }
+    Ok(bytes)
 }
 
 fn effective_registry(data: &MemoryData) -> HashMap<String, String> {
@@ -495,12 +517,12 @@ impl StateStore for MemoryStore {
             .cloned()
             .ok_or_else(|| MissingArtifact { key: key.into() })
     }
-    async fn content(
-        &self,
-        _: &str,
-        _: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        Err("unsupported".into())
+    async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let binding = StateStore::data_uri(self, key).await?;
+        if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
+            return Ok(decode_binary_data_uri(payload)?);
+        }
+        super::artifacts::read_bound_path_bytes(key, &binding).await
     }
     async fn path_for_uri(&self, _: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         Err("unsupported".into())

@@ -212,12 +212,8 @@ impl StateStore for CountingStore {
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         self.inner.data_uri(key).await
     }
-    async fn content(
-        &self,
-        uri: &str,
-        path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.inner.content(uri, path).await
+    async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        self.inner.read_bound_bytes(key).await
     }
     async fn path_for_uri(
         &self,

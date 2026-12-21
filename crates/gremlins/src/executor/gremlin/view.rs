@@ -6,7 +6,9 @@ use super::{
 };
 use crate::config;
 use crate::definition::StaticDefinition;
-use crate::executor::state::contracts::{StateError, StateStore, StreamReader, RUN_LOG_BLOB};
+use crate::executor::state::contracts::{
+    ArtifactRead, StateError, StateStore, StreamReader, RUN_LOG_BLOB,
+};
 use crate::executor::state::StateData;
 use crate::executor::{str_field, RunError};
 use serde_json::{Map, Value};
@@ -133,7 +135,7 @@ impl<S> GremlinView<S> {
         uri: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        self.state.store_ref().content(uri, json_path).await
+        ArtifactRead::content(self.state.store_ref(), uri, json_path).await
     }
 
     /// Read missing URIs in request order, preserving operational errors.

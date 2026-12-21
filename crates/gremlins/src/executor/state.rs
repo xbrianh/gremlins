@@ -298,7 +298,13 @@ impl StateData {
     // --- artifact delegating methods ---
 
     delegate!(pub store, async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>);
-    delegate!(pub store, async fn content(&self, uri_str: &str, json_path: Option<&str>) -> Result<String, Box<dyn std::error::Error>>);
+    pub async fn content(
+        &self,
+        uri_str: &str,
+        json_path: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        contracts::ArtifactRead::content(self.store.as_ref(), uri_str, json_path).await
+    }
     delegate!(pub store, async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>);
     delegate!(pub store, async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>);
     delegate!(pub store, async fn write_into_registry(&self, uri: &Uri, content: &str) -> Result<String, Box<dyn std::error::Error>>);
@@ -1414,15 +1420,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_content_with_json_path() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "data.json", r#"{"a":{"b":"c"}}"#).await;
-        let content = store
-            .content("artifact://data.json", Some("a.b"))
-            .await
-            .unwrap();
-        assert_eq!(content, "c");
+        let (tmp, _) = setup_registry();
+        let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
+        let memory = memory_store::MemoryStore::default();
+        let source = tmp.path().join("source.json");
+        std::fs::write(&source, r#"{"a":{"b":"c"}}"#).unwrap();
+        for store in [&filesystem as &dyn StateStore, &memory] {
+            store
+                .commit("artifact://data.json", source.to_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                contracts::ArtifactRead::content(store, "artifact://data.json", Some("a.b"))
+                    .await
+                    .unwrap(),
+                "c"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1432,7 +1446,9 @@ mod tests {
         let store = FileSystemStateStore::from_path(state_dir);
         write_file(&store, "range", "git://range/abc..def").await;
         assert_eq!(
-            store.content("artifact://range", None).await.unwrap(),
+            contracts::ArtifactRead::content(&store, "artifact://range", None)
+                .await
+                .unwrap(),
             "git://range/abc..def",
         );
     }
@@ -1491,7 +1507,9 @@ mod tests {
             let uri = format!("artifact://{key}");
             assert!(store.data_uri(&uri).await.is_ok(), "{name}: original key");
             assert_eq!(
-                store.content(&uri, None).await.unwrap(),
+                contracts::ArtifactRead::content(&store, &uri, None)
+                    .await
+                    .unwrap(),
                 value,
                 "{name}: content"
             );
@@ -1525,7 +1543,9 @@ mod tests {
         drop(tmp2);
 
         // The destination registry should still be able to read the content.
-        let content = store.content("artifact://data.txt", None).await.unwrap();
+        let content = contracts::ArtifactRead::content(&store, "artifact://data.txt", None)
+            .await
+            .unwrap();
         assert_eq!(content, "survive-me");
     }
 
@@ -1554,7 +1574,9 @@ mod tests {
                 Collision::Ignore => {
                     assert_eq!(result.unwrap(), 0, "{name}: duplicate skipped");
                     assert_eq!(
-                        store.content("artifact://dup", None).await.unwrap(),
+                        contracts::ArtifactRead::content(&store, "artifact://dup", None)
+                            .await
+                            .unwrap(),
                         "existing",
                         "{name}: existing content"
                     );
@@ -1604,7 +1626,9 @@ mod tests {
                 );
                 if selected.contains(&key) {
                     assert_eq!(
-                        localized.content(&uri, None).await.unwrap(),
+                        contracts::ArtifactRead::content(localized.as_ref(), &uri, None)
+                            .await
+                            .unwrap(),
                         value,
                         "{name}: content {key}"
                     );
@@ -1675,14 +1699,18 @@ mod tests {
                     assert_eq!(store.read_blob(&name).unwrap(), bytes, "{name}");
                 }
                 assert_eq!(
-                    store.content("artifact://kept", None).await.unwrap(),
+                    contracts::ArtifactRead::content(store.as_ref(), "artifact://kept", None)
+                        .await
+                        .unwrap(),
                     "preserved"
                 );
                 let reopened: Box<dyn StateStore + Send + Sync> =
                     Box::new(FileSystemStateStore::open(id).unwrap());
                 assert_eq!(reopened.state_tree(), before);
                 assert_eq!(
-                    reopened.content("artifact://kept", None).await.unwrap(),
+                    contracts::ArtifactRead::content(reopened.as_ref(), "artifact://kept", None)
+                        .await
+                        .unwrap(),
                     "preserved"
                 );
             });
@@ -1797,7 +1825,9 @@ mod tests {
                         "{name}: keys"
                     );
                     assert_eq!(
-                        fs.content("artifact://a", None).await.unwrap(),
+                        contracts::ArtifactRead::content(fs, "artifact://a", None)
+                            .await
+                            .unwrap(),
                         "A",
                         "{name}: content"
                     );
@@ -1875,11 +1905,15 @@ mod tests {
                     original
                 );
                 assert_eq!(
-                    forked.content("artifact://kept", None).await.unwrap(),
+                    contracts::ArtifactRead::content(forked.as_ref(), "artifact://kept", None)
+                        .await
+                        .unwrap(),
                     "preserved"
                 );
                 assert_eq!(
-                    store.content("artifact://kept", None).await.unwrap(),
+                    contracts::ArtifactRead::content(&store, "artifact://kept", None)
+                        .await
+                        .unwrap(),
                     "preserved"
                 );
                 assert_eq!(read_state_json(Some(&store.state_file())), source);
@@ -2018,7 +2052,9 @@ mod tests {
                     );
                     assert_eq!(read_state_json(Some(&reopened.state_file())), source);
                     assert_eq!(
-                        reopened.content("artifact://kept", None).await.unwrap(),
+                        contracts::ArtifactRead::content(&reopened, "artifact://kept", None)
+                            .await
+                            .unwrap(),
                         "preserved"
                     );
                 }
@@ -2119,7 +2155,9 @@ mod tests {
                         "{name}"
                     );
                     assert_eq!(
-                        store.content("artifact://kept", None).await.unwrap(),
+                        contracts::ArtifactRead::content(&store, "artifact://kept", None)
+                            .await
+                            .unwrap(),
                         "preserved",
                         "{name}"
                     );

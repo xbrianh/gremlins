@@ -4,7 +4,7 @@ use super::contracts::check_writer;
 use super::contracts::is_file_artifact;
 use super::contracts::join_state_via_content;
 use super::contracts::{
-    Checkout, Collision, DuplicateArtifact, MissingArtifact, StateError, StateStore,
+    ArtifactRead, Checkout, Collision, DuplicateArtifact, MissingArtifact, StateError, StateStore,
 };
 use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
 use super::filesystem::{FileSystemStateStore, StateRoot};
@@ -20,6 +20,19 @@ pub(super) fn read_base_registry(path: &Path) -> Result<HashMap<String, String>,
         Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
         None => Ok(HashMap::new()),
     }
+}
+
+pub(super) async fn read_bound_path_bytes(
+    key: &str,
+    binding: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let path = PathBuf::from(binding);
+    if !path.exists() {
+        return Err(Box::new(MissingArtifact {
+            key: key.to_string(),
+        }));
+    }
+    Ok(tokio::fs::read(&path).await?)
 }
 
 impl FileSystemStateStore {
@@ -203,40 +216,12 @@ impl FileSystemStateStore {
         Ok(path)
     }
 
-    pub async fn content(
+    pub(super) async fn read_bound_bytes(
         &self,
-        uri_str: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let raw = self.data_uri(uri_str).await?;
-        let p = PathBuf::from(&raw);
-        if !p.exists() {
-            return Err(Box::new(MissingArtifact {
-                key: uri_str.to_string(),
-            }));
-        }
-        let text = tokio::fs::read_to_string(&p).await?;
-        log::debug!("content({:?}) read {} bytes", uri_str, text.len());
-        if let Some(jp) = json_path {
-            let mut data: serde_json::Value = serde_json::from_str(&text)?;
-            for segment in jp.split('.') {
-                data = data
-                    .get(segment)
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            format!("json path segment {segment:?} not found"),
-                        )
-                    })?
-                    .clone();
-            }
-            Ok(match data {
-                serde_json::Value::String(s) => s,
-                other => other.to_string(),
-            })
-        } else {
-            Ok(text)
-        }
+        key: &str,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let binding = self.data_uri(key).await?;
+        read_bound_path_bytes(key, &binding).await
     }
 
     pub async fn keys(&self) -> Vec<String> {
@@ -439,7 +424,7 @@ impl FileSystemStateStore {
                     new_store.copy_into_registry(&uri, &src_path).await?;
                 } else {
                     // Non-file artifact: read content as string and write.
-                    let content = self.content(key, None).await?;
+                    let content = ArtifactRead::content(self, key, None).await?;
                     new_store.write_into_registry(&uri, &content).await?;
                 }
             } else {

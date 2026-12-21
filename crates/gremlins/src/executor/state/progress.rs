@@ -483,13 +483,19 @@ mod tests {
             .get("artifact://child/skipped")
             .is_none());
         assert_eq!(
-            main.content("artifact://fresh", None).await.unwrap(),
+            super::super::contracts::ArtifactRead::content(&main, "artifact://fresh", None)
+                .await
+                .unwrap(),
             "fresh"
         );
         assert_eq!(
-            main.content("artifact://selected/result", None)
-                .await
-                .unwrap(),
+            super::super::contracts::ArtifactRead::content(
+                &main,
+                "artifact://selected/result",
+                None
+            )
+            .await
+            .unwrap(),
             "fresh"
         );
         assert_eq!(
@@ -497,9 +503,13 @@ mod tests {
             "https://old-alias"
         );
         assert_eq!(
-            main.content("artifact://child/existing", None)
-                .await
-                .unwrap(),
+            super::super::contracts::ArtifactRead::content(
+                &main,
+                "artifact://child/existing",
+                None
+            )
+            .await
+            .unwrap(),
             "existing"
         );
         assert!(main.data_uri("artifact://skipped").await.is_err());
@@ -514,10 +524,13 @@ mod tests {
         assert_eq!(main.state_tree(), snapshot);
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         assert_eq!(
-            reopened
-                .content("artifact://selected/result", None)
-                .await
-                .unwrap(),
+            super::super::contracts::ArtifactRead::content(
+                &reopened,
+                "artifact://selected/result",
+                None
+            )
+            .await
+            .unwrap(),
             "fresh"
         );
     }
@@ -713,7 +726,9 @@ mod tests {
         assert!(result.is_err());
         std::fs::rename(moved, checkpoint).unwrap();
         assert_eq!(
-            main.content("artifact://result", None).await.unwrap(),
+            super::super::contracts::ArtifactRead::content(&main, "artifact://result", None)
+                .await
+                .unwrap(),
             "published bytes"
         );
     }
@@ -790,7 +805,12 @@ mod tests {
         )
         .unwrap();
         let checkout = main.checkout_registry(&[input.into()]).await.unwrap();
-        assert_eq!(checkout.store.content(input, None).await.unwrap(), "plan");
+        assert_eq!(
+            super::super::contracts::ArtifactRead::content(checkout.store.as_ref(), input, None)
+                .await
+                .unwrap(),
+            "plan"
+        );
         publish_outputs(&main, PublicationBatch::Primitive(vec![]), &[], None)
             .await
             .unwrap();
@@ -830,7 +850,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(main.content(&keys[0], None).await.unwrap(), "output");
+        assert_eq!(
+            super::super::contracts::ArtifactRead::content(&main, &keys[0], None)
+                .await
+                .unwrap(),
+            "output"
+        );
         assert!(main.data_uri(&keys[1]).await.is_err());
         assert_eq!(main.state_tree()["cursor"]["done"], true);
     }
@@ -879,7 +904,12 @@ mod tests {
             assert_eq!(std::fs::read_to_string(destination).unwrap(), key);
         }
         for key in ["artifact://one", "artifact://two"] {
-            assert_eq!(main.content(key, None).await.unwrap(), key);
+            assert_eq!(
+                super::super::contracts::ArtifactRead::content(&main, key, None)
+                    .await
+                    .unwrap(),
+                key
+            );
         }
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         assert_eq!(reopened.keys().await.len(), 2);
@@ -977,6 +1007,17 @@ mod tests {
             expected
         );
         assert_eq!(main.data_uri("artifact://result").await.unwrap(), expected);
+        for key in ["artifact://binary/result", "artifact://result"] {
+            assert!(
+                super::super::contracts::ArtifactRead::content(&main, key, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                main.read_bound_bytes(key).await.unwrap(),
+                [0x00, 0xFF, 0x41, 0x25]
+            );
+        }
         let before = main.read_checkpoint().unwrap();
         publish_outputs(&main, PublicationBatch::Branch(vec![]), &[], None)
             .await

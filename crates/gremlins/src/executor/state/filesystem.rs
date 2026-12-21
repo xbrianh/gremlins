@@ -535,12 +535,8 @@ impl StateStore for FileSystemStateStore {
         self.data_uri(key).await
     }
 
-    async fn content(
-        &self,
-        uri_str: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.content(uri_str, json_path).await
+    async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        self.read_bound_bytes(key).await
     }
 
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {

@@ -335,6 +335,15 @@ mutation is rename-atomic. `StateStore` merges state I/O and the artifact
 registry into one backend seam, so tests can substitute an in-memory or
 scoped store.
 
+`StateStore::read_bound_bytes` owns binding lookup, scoped admission and exact
+payload bytes, without text interpretation or following payload contents as URIs.
+Both backends share the state-private local path reader in `state/artifacts.rs`;
+memory alone decodes its own percent-encoded binary payload format. Missing bindings
+or referenced files return `MissingArtifact` with the original key. The blanket
+`ArtifactRead::content` reads bytes once, decodes UTF-8 and applies optional dotted
+JSON object-key selection. Interpolation, run queries and content helpers use that
+reader; storage does not select JSON or decode text for these queries.
+
 Private `state/bindings.rs` owns backend-independent effective binding reads,
 explicit single-key edits, existing-override reconciliation and publication planning
 over in-memory maps only. Explicit edits insert opaque strings, accept identical

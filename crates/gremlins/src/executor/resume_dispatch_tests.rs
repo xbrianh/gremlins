@@ -158,12 +158,13 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     );
     for key in &keys {
         assert_eq!(
-            final_run
-                .state
-                .store_ref()
-                .content(key, None)
-                .await
-                .unwrap(),
+            crate::executor::state::contracts::ArtifactRead::content(
+                final_run.state.store_ref(),
+                key,
+                None,
+            )
+            .await
+            .unwrap(),
             "stable"
         );
     }

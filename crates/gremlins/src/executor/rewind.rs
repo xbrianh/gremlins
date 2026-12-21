@@ -332,6 +332,7 @@ async fn build_cursor(
 mod tests {
     use super::*;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
+    use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::test_harness::exec;
 
     fn sequence(name: &str, body: Vec<StageSpec>) -> StageSpec {
@@ -602,7 +603,10 @@ mod tests {
             .unwrap();
         assert!(!rewind.keys.contains(&target));
         assert!(rewind.keys.contains(&other));
-        assert_eq!(store.content(&target, None).await.unwrap(), checkpoint);
+        assert_eq!(
+            ArtifactRead::content(store, &target, None).await.unwrap(),
+            checkpoint
+        );
     }
 
     #[tokio::test]

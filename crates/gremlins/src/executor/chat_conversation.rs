@@ -315,6 +315,7 @@ pub(crate) async fn persist_compacted_conversation_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::state::contracts::ArtifactRead;
 
     #[tokio::test]
     async fn storage_round_trip_and_compaction_clear_sparse_turns() {
@@ -360,12 +361,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.content(&conversation_uri(1001), None).await.unwrap(),
+            ArtifactRead::content(&store, &conversation_uri(1001), None)
+                .await
+                .unwrap(),
             r#"{"messages":[]}"#
         );
         assert_eq!(
-            store
-                .content("artifact://conversation/notes.json", None)
+            ArtifactRead::content(&store, "artifact://conversation/notes.json", None)
                 .await
                 .unwrap(),
             "retain"
@@ -376,7 +378,9 @@ mod tests {
         );
         clear_chat_turn_artifact(&store, 1).await;
         assert_eq!(
-            store.content(&conversation_uri(1), None).await.unwrap(),
+            ArtifactRead::content(&store, &conversation_uri(1), None)
+                .await
+                .unwrap(),
             r#"{"messages":[]}"#
         );
     }
@@ -450,7 +454,9 @@ mod tests {
             .unwrap();
         finalize_chat_conversation_turn(&store, 2).await.unwrap();
         assert!(store.keys().await.contains(&conversation_uri(1)));
-        let cleared = store.content(&conversation_uri(1), None).await.unwrap();
+        let cleared = ArtifactRead::content(&store, &conversation_uri(1), None)
+            .await
+            .unwrap();
         assert_eq!(cleared, r#"{"messages":[]}"#);
         let artifact = decode_conversation_artifact(&cleared).unwrap();
         assert!(artifact.messages.is_empty());
@@ -469,10 +475,14 @@ mod tests {
         persist_chat_conversation_turn_with_context(&store, 3, &next, None, &retained)
             .await
             .unwrap();
-        let replacement = store.content(&conversation_uri(2), None).await.unwrap();
+        let replacement = ArtifactRead::content(&store, &conversation_uri(2), None)
+            .await
+            .unwrap();
         finalize_chat_conversation_turn(&store, 3).await.unwrap();
         assert_eq!(
-            store.content(&conversation_uri(2), None).await.unwrap(),
+            ArtifactRead::content(&store, &conversation_uri(2), None)
+                .await
+                .unwrap(),
             replacement
         );
         let prefix_len = resumed.len();

@@ -107,7 +107,7 @@ pub(crate) async fn optional_content(
     store: &dyn StateStore,
     uri: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    match store.content(uri, None).await {
+    match ArtifactRead::content(store, uri, None).await {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.is::<MissingArtifact>() => Ok(None),
         Err(error) => Err(error),
@@ -500,7 +500,30 @@ impl<T: StateStore + ?Sized> ArtifactRead for T {
         uri: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        StateStore::content(self, uri, json_path).await
+        let bytes = StateStore::read_bound_bytes(self, uri).await?;
+        let text = String::from_utf8(bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        log::debug!("content({:?}) read {} bytes", uri, text.len());
+        if let Some(jp) = json_path {
+            let mut data: serde_json::Value = serde_json::from_str(&text)?;
+            for segment in jp.split('.') {
+                data = data
+                    .get(segment)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("json path segment {segment:?} not found"),
+                        )
+                    })?
+                    .clone();
+            }
+            Ok(match data {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            })
+        } else {
+            Ok(text)
+        }
     }
 }
 
@@ -700,13 +723,11 @@ pub trait StateStore: Send + Sync + Debug {
     /// A binding succeeds regardless of its string value or referenced file availability.
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
 
-    /// Read the content of the artifact identified by `uri_str`,
-    /// optionally extracting a JSON path segment.
-    async fn content(
-        &self,
-        uri_str: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>>;
+    /// Read the exact bound payload for `key`, without text interpretation or
+    /// following its contents as another URI. An absent binding or missing
+    /// referenced file returns [`MissingArtifact`] with the original key;
+    /// other failures are propagated unchanged.
+    async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
 
     /// Compute the canonical filesystem path for `uri` without touching the registry.
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>;
@@ -855,7 +876,9 @@ pub(super) async fn join_state_via_content<D: StateStore + Sync + ?Sized>(
 
         // Snapshot content from the source before we compute destination
         // keys or check collisions.
-        let content = src.content(&key, None).await.unwrap_or_default();
+        let content = ArtifactRead::content(src, &key, None)
+            .await
+            .unwrap_or_default();
 
         let bare = key.strip_prefix("artifact://").unwrap_or(&key);
         let dest_key = if let Some(prefix) = key_prefix {
