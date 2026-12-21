@@ -192,7 +192,7 @@ impl TurnRunner {
         }
         if let Some(error) = accounting_error {
             let message = format!("accounting flush failed: {error}");
-            super::super::lifecycle::record_run_error(&self.id, &store, &message);
+            Gremlin::record_run_error(&self.id, &store, &message);
             end = TurnEnd::Failed(message);
         }
         if matches!(end, TurnEnd::Complete) {
@@ -311,11 +311,7 @@ impl TurnRunner {
             Ok(()) => message.to_string(),
             Err(error) => {
                 let detail = format!("{message}; accounting flush failed: {error}");
-                super::super::lifecycle::record_run_error(
-                    &self.id,
-                    &gremlin.state.store_handle(),
-                    &detail,
-                );
+                Gremlin::record_run_error(&self.id, &gremlin.state.store_handle(), &detail);
                 detail
             }
         };

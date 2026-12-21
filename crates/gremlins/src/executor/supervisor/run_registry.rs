@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::{oneshot, watch, RwLock};
 
@@ -17,12 +17,11 @@ use serde_json::{Map, Value};
 
 use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
-use crate::executor::accounting::AccountingCollector;
 use crate::executor::gremlin::{
-    validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, ResumeModelInput,
+    validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, RegisteredCompletion,
+    ResumeModelInput,
 };
 use crate::executor::run::RunCompletion;
-use crate::executor::run_log::RunLog;
 use crate::executor::state;
 use crate::executor::str_field;
 use crate::executor::RunError;
@@ -94,7 +93,6 @@ pub(crate) struct RunHandle {
     pub background_commands: Option<crate::clients::tools::BackgroundCommands>,
     pub task: Option<tokio::task::JoinHandle<()>>,
     pub aborted: Arc<AtomicBool>,
-    pub accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
     producer_done: Vec<oneshot::Receiver<()>>,
     #[allow(dead_code)]
     pub state_tx: watch::Sender<RunState>,
@@ -103,8 +101,8 @@ pub(crate) struct RunHandle {
     /// State store handle for live state inspection, including runs in a
     /// TempDir (ephemeral runs) rather than under config::state_root().
     pub store: Arc<dyn state::contracts::StateStore + Send + Sync>,
-    /// Owns the run log and subscriber so finish and stop paths can drain them.
-    pub run_log: Option<RunLog>,
+    /// Exclusive authority for registered terminal completion.
+    owner: RegisteredCompletion,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -609,7 +607,7 @@ impl RunRegistry {
             task.abort();
             if let Err(error) = task.await {
                 if !error.is_cancelled() {
-                    super::lifecycle::record_run_error(id, &handle.store, &error.to_string());
+                    handle.owner.record_error(&error.to_string());
                 }
             }
         }
@@ -621,18 +619,8 @@ impl RunRegistry {
         if let Some(commands) = &handle.background_commands {
             commands.stop_all().await;
         }
-        if let Some(collector) = handle.accounting.get() {
-            if let Err(error) = collector.flush().await {
-                super::lifecycle::record_run_error(
-                    id,
-                    &handle.store,
-                    &format!("accounting flush failed: {error}"),
-                );
-            }
-        }
-        handle.store.drain_writers().await;
-        close_run_log(&mut handle, id).await;
-        let publication = Gremlin::publish_terminal_state(handle.store.as_ref(), 1);
+        handle.owner.flush_accounting().await;
+        let publication = handle.owner.finish(1).await;
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(if publication.is_ok() {
@@ -722,8 +710,7 @@ impl RunRegistry {
             common.aborted,
             common.interactive,
             common.store,
-            common.accounting,
-            common.run_log,
+            common.owner,
             common.background_commands,
             initial,
             outcome,
@@ -787,8 +774,7 @@ impl RunRegistry {
                 common.aborted,
                 common.interactive,
                 common.store,
-                common.accounting,
-                common.run_log,
+                common.owner,
                 common.background_commands,
                 initial,
                 None,
@@ -834,6 +820,7 @@ impl RunRegistry {
         mut gremlin: Gremlin,
         cancel: Arc<CancelToken>,
     ) -> Gremlin {
+        assert_eq!(id, gremlin.id.as_str(), "chat registration id mismatch");
         let corr_id = CorrId::new().with_run(&id);
         {
             let mut runs = self.runs.write().await;
@@ -846,8 +833,7 @@ impl RunRegistry {
                 common.aborted,
                 common.interactive,
                 common.store,
-                common.accounting,
-                common.run_log,
+                common.owner,
                 common.background_commands,
                 RunState {
                     id: id.clone(),
@@ -871,8 +857,8 @@ impl RunRegistry {
 
     // ── Run completion (self-cleanup, called from spawned run tasks) ────
 
-    /// Drain logs and persist terminal state before removing the run, then
-    /// publish completion and check idle shutdown.
+    /// Remove the winning run and persist terminal state under the map lock,
+    /// then publish completion and check idle shutdown.
     pub(super) async fn handle_run_finished(
         self: &Arc<Self>,
         id: String,
@@ -882,16 +868,14 @@ impl RunRegistry {
         let result = completion.exit_code();
         let corr_id = CorrId::new().with_run(&id);
         let mut runs = self.runs.write().await;
-        let Some(handle) = runs.get_mut(&id) else {
+        let Some(mut handle) = runs.remove(&id) else {
             // A stop won the race; it already published the terminal state.
             return;
         };
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
-        handle.store.drain_writers().await;
-        close_run_log(handle, &id).await;
-        let publication = Gremlin::publish_terminal_state(handle.store.as_ref(), result);
+        let publication = handle.owner.finish(result).await;
         let outcome = if publication.is_ok() {
             LaunchOutcome::completed(completion)
         } else {
@@ -900,7 +884,6 @@ impl RunRegistry {
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(outcome);
         }
-        let handle = runs.remove(&id).expect("completed run remains registered");
         drop(runs);
         let _ = handle.state_tx.send(terminal_state(
             &id,
@@ -944,8 +927,7 @@ impl RunRegistry {
         aborted: Arc<AtomicBool>,
         interactive: InteractiveHandle,
         store: StoreHandle,
-        accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-        run_log: Option<RunLog>,
+        owner: RegisteredCompletion,
         background_commands: Option<crate::clients::tools::BackgroundCommands>,
         initial_state: RunState,
         outcome: Option<oneshot::Sender<LaunchOutcome>>,
@@ -959,8 +941,7 @@ impl RunRegistry {
             aborted,
             interactive,
             store,
-            accounting,
-            run_log,
+            owner,
             background_commands,
             initial_state,
         );
@@ -976,8 +957,7 @@ struct LaunchCommon {
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     store: StoreHandle,
-    accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-    run_log: Option<RunLog>,
+    owner: RegisteredCompletion,
     background_commands: Option<crate::clients::tools::BackgroundCommands>,
 }
 
@@ -1003,15 +983,6 @@ fn has_active_producers(handle: &mut RunHandle) -> bool {
     })
 }
 
-async fn close_run_log(handle: &mut RunHandle, id: &str) {
-    if let Some(run_log) = handle.run_log.take() {
-        if let Err(error) = run_log.close().await {
-            log::error!("failed to close run log for {id}: {error}");
-        }
-    }
-    crate::events::remove_run_log_level(id);
-}
-
 fn apply_persisted_log_level(gremlin: &Gremlin) {
     let value = gremlin.state.store_handle().read_field("log_level");
     let level = crate::events::RunLogLevel::from_json(value.as_ref())
@@ -1027,9 +998,9 @@ fn apply_persisted_log_level(gremlin: &Gremlin) {
 fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCommon {
     apply_persisted_log_level(gremlin);
     gremlin.runtime_config.registry = Some(Arc::clone(registry));
-    let (interactive, run_log) = setup_gremlin_channels(gremlin);
+    let (interactive, _) = setup_gremlin_channels(gremlin);
     let store = gremlin.state.store_handle();
-    let accounting = Arc::clone(&gremlin.accounting);
+    let owner = gremlin.transfer_registered_completion();
     let cancel = gremlin.cancel_token.clone();
     let aborted = Arc::new(AtomicBool::new(false));
     LaunchCommon {
@@ -1037,8 +1008,7 @@ fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCo
         aborted,
         interactive,
         store,
-        accounting,
-        run_log: Some(run_log),
+        owner,
         background_commands: gremlin.background_commands.clone(),
     }
 }
@@ -1113,8 +1083,7 @@ fn insert_run_entry_inner(
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     store: StoreHandle,
-    accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-    run_log: Option<RunLog>,
+    owner: RegisteredCompletion,
     background_commands: Option<crate::clients::tools::BackgroundCommands>,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {
@@ -1129,10 +1098,9 @@ fn insert_run_entry_inner(
             state_tx,
             interactive,
             store,
-            accounting,
+            owner,
             producer_done: Vec::new(),
             background_commands,
-            run_log,
         },
     );
     state_rx

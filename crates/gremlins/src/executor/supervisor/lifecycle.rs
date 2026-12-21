@@ -9,14 +9,13 @@ use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
 use crate::executor::state;
 
-use crate::events::{emit_corr_event, init_bus, CorrId, EventKind, SubscriberRegistration};
+use crate::events::{init_bus, CorrId, SubscriberRegistration};
 
 /// Set up interactive channels and the run-owned log.
 pub(crate) fn setup_gremlin_channels(gremlin: &mut Gremlin) -> (InteractiveHandle, RunLog) {
     let (sessions, interactive_handle) = InteractiveSessionFactory::new();
     interactive_handle.set_input_registry(gremlin.execution_inputs.clone());
     gremlin.interactive_sessions = Some(sessions);
-    gremlin.is_daemon_run = true;
 
     let store = gremlin.state.store_handle();
     let run_id = gremlin.id.to_string();
@@ -43,7 +42,7 @@ pub(crate) async fn run_gremlin_task(
         .await;
     let result = match result {
         Ok(Ok((Ok(RunCompletion::Bail), Err(error)))) => {
-            record_run_error(
+            Gremlin::record_run_error(
                 gremlin.id.as_str(),
                 &gremlin.state.store_handle(),
                 &error.to_string(),
@@ -57,7 +56,7 @@ pub(crate) async fn run_gremlin_task(
         )),
     };
     let mut completion = result.unwrap_or_else(|error| {
-        record_run_error(
+        Gremlin::record_run_error(
             gremlin.id.as_str(),
             &gremlin.state.store_handle(),
             &error.to_string(),
@@ -65,7 +64,7 @@ pub(crate) async fn run_gremlin_task(
         RunCompletion::Exit(1)
     });
     if let Err(error) = gremlin.flush_accounting().await {
-        record_run_error(
+        Gremlin::record_run_error(
             gremlin.id.as_str(),
             &gremlin.state.store_handle(),
             &format!("accounting flush failed: {error}"),
@@ -75,15 +74,6 @@ pub(crate) async fn run_gremlin_task(
         }
     }
     (completion, gremlin)
-}
-
-/// Persist and publish failures before the terminal state is exposed.
-pub(super) fn record_run_error(id: &str, store: &super::run_registry::StoreHandle, detail: &str) {
-    state::record_stage_error(store.as_ref(), "other", detail);
-    emit_corr_event(
-        &CorrId::new().with_run(id),
-        EventKind::log_line(crate::events::LogLevel::Error, format!("error: {detail}")),
-    );
 }
 
 // ── Terminal reap ──────────────────────────────────────────────────────

@@ -17,7 +17,7 @@ semantics. Keep those seams intact.
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | Writable `Gremlin` worker and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin.rs` | Writable `Gremlin` worker, non-cloneable `RegisteredCompletion` terminal owner, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
 | `gremlin/resume.rs` | `ResumeModelInput` and `Gremlin::prepare_resume_claimed`: config, recovery, snapshot-based resume/model/cursor planning, and conditional publication or rewind fork. |
@@ -155,7 +155,11 @@ drain in-flight store writers, including writes whose callers were aborted.
 
 **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed, every stream the run started is flushed and closed, and its terminal fields are set. This ordering applies to success, failure, stop and kill, but does not promise infallible persistence. The run joins every writer it starts before terminal publication; stop and kill also wait for the run task and its log writer. Never detach store-writing tasks. Out-of-band writers are not covered.
 
-`Gremlin` owns terminal-field meaning, publication order and marker-collision policy, using the exact borrowed store supplied by the caller. It applies a checked terminal-field patch before `publish_blob_if_absent(FINISHED_MARKER, ...)`, and requires `true`. A patch error prevents marker publication; a publication error or `false` collision fails completion. The writes are not one transaction: terminal fields, even `exit_code = 0`, can remain committed without a marker after publication fails. `StateStore` provides backend primitives only, not lifecycle policy.
+`Gremlin` owns terminal-field meaning, run-error recording, persistence ordering and marker-collision policy. After channel/log setup and before dispatch or parking, `transfer_registered_completion` transfers one non-cloneable `RegisteredCompletion` to registry membership. It retains the exact backing store, the shared lazy accounting `OnceLock` (including collectors initialized later), and the same run log. Abort may destroy the worker without destroying terminal authority; no returned worker is needed for cleanup. The registry's inspection store is not terminal authority.
+
+Normal workers establish the accounting barrier before registry completion. The owner consumes itself through `finish`: drain store writers, close/join the log, remove the run log-level override, then invoke Gremlin's private terminal publisher. Stop establishes an extra accounting cut only after worker/admitted-producer and background-command joins. The direct borrowed `Gremlin::run(&mut self, …)` API remains: no transfer, and `finish_direct` keeps the terminal tail worker-bound on its exact backing. Pre-transfer setup failures use `publish_setup_failure`, not a raw-store publisher. Gremlin records errors; the registry owns diagnostic terminal events.
+
+The private publisher applies a checked terminal-field patch before `publish_blob_if_absent(FINISHED_MARKER, ...)`, and requires `true`. A patch error prevents marker publication; a publication error or `false` collision fails completion. The writes are not one transaction: terminal fields, even `exit_code = 0`, can remain committed without a marker after publication fails. `StateStore` provides backend primitives only, not lifecycle policy.
 
 Direct callers receive publication errors. On terminal-publication failure, the registry produces a failed receipt, stopped watch state and a single failure event, not success or a guaranteed persisted failure rewrite. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. Incomplete data behind a marker is a writer-side ordering bug; add a case to `finished_marker_is_last_write`.
 
@@ -172,7 +176,7 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 
 The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
-interactive handle, state store, and shared `RunLog` handle).
+interactive handle, inspection store, and exclusive `RegisteredCompletion` owner).
 `RunRegistry::claim_inactive_run(id)` on the owning `Arc` grants an exact-ID
 `InactiveRunClaim` after excluding live membership under the ID mutex. The registry
 alone constructs this non-cloneable token, retaining its issuing registry privately.
@@ -190,11 +194,15 @@ parallel groups use the same registry for claiming and launching, including nest
 children. Registration transfers exclusion to live membership; release the claim
 before waiting for child completion.
 `RunRegistry::launch_claimed_child` registers a run and spawns its task;
-`handle_run_finished` closes the run log before terminal publication, removes
-the run, publishes the terminal `RunState`, and emits one terminal bus event.
+`handle_run_finished` acquires the map write lock and removes the winning entry,
+then retains that same continuous lock through owner finish and launch-receipt
+resolution. It releases the lock before publishing terminal `RunState` and the
+terminal bus event; observers cannot see an inactive gap before persistence.
 Terminal-publication failure yields a failed receipt, stopped watch state and
-one failure event. Stop paths perform their own terminal cleanup under the
-same publication policy.
+one failure event. Stop instead removes membership before joins and releases
+the map lock, then aborts/joins the worker, joins admitted producers and background
+commands, establishes the extra accounting cut, and consumes the retained owner.
+Never await producer joins under the map lock.
 
 `LaunchResult` keeps its watch and result transport private. `current_status()`
 returns a cloned live observation; consuming `wait()` joins terminal status and
@@ -277,10 +285,14 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
   `RunError::BootstrapFailed` / `RunError::StageFailed`, recorded via
   `record_stage_error`; terminal-state publication is attempted and its failures
   must surface too.
-- **`Gremlin::run` owns `finish`.** Every exit path — success, bail, or
-  error — must call `finish` for client reaping and final usage publication.
-  Terminal publication is checked and fallible; propagate its errors rather
-  than treating a cleanup attempt as proof of persisted completion.
+- **Worker and terminal cuts are distinct.** Preparation failures and failures to
+  mark the root cursor complete return before worker `finish`. Otherwise,
+  `drive_run` passes the execution outcome’s exit code to `finish`, which handles
+  client reaping and publishes final usage if the accounting flush succeeds.
+  Registered runs leave the terminal tail to their transferred
+  owner; direct borrowed runs retain it on the worker. Stop joins producers
+  before its extra accounting cut. Terminal publication is checked and fallible;
+  propagate errors rather than treating cleanup as proof of persisted completion.
 
 ## Where to look for…
 

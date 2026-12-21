@@ -1,19 +1,19 @@
 use super::*;
-use crate::events::Recv;
+use crate::events::{emit_corr_event, EventKind, Recv};
 use state::contracts::StateStore;
 use std::sync::Arc;
 
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
     let id = format!("run-error-{}", state::token_hex(8));
-    let store: super::super::run_registry::StoreHandle =
+    let store: Arc<dyn StateStore + Send + Sync> =
         Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
     let corr = CorrId::new().with_run(&id);
     let (_sub, mut rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(corr.clone()))
         .unwrap();
 
-    record_run_error(&id, &store, "run failed");
+    Gremlin::record_run_error(&id, &store, "run failed");
 
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await

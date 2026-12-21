@@ -663,7 +663,7 @@ impl<'a> ParallelGroup<'a> {
             )
             .await
         {
-            let publication = Gremlin::publish_terminal_state(child.state.store_ref(), 1);
+            let publication = child.publish_setup_failure();
             child.clean(false).await;
             return Err(match publication {
                 Ok(()) => error,
@@ -683,7 +683,7 @@ impl<'a> ParallelGroup<'a> {
             .map_err(RunError::Message)?;
         if let Some(seed) = seed {
             if let Err(error) = seed_rewind_child(&mut child, seed).await {
-                let publication = Gremlin::publish_terminal_state(child.state.store_ref(), 1);
+                let publication = child.publish_setup_failure();
                 child.clean(false).await;
                 return Err(match publication {
                     Ok(()) => error,

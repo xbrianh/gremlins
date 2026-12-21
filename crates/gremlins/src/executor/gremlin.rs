@@ -366,8 +366,8 @@ pub struct Gremlin {
     pub(crate) background_commands: Option<crate::clients::tools::BackgroundCommands>,
     /// Installed by the supervisor for this run only (never inherited by forks).
     pub(crate) interactive_sessions: Option<InteractiveSessionFactory>,
+    /// Terminal authority has been transferred to registered membership.
     pub(crate) is_daemon_run: bool,
-    /// True only when this execution encounters a typed bail, not a stage failure.
     /// Execution-scoped input endpoints shared with parallel children.
     pub(crate) execution_inputs: InputRegistry,
     /// Clean commands inherited from the pipeline definition. Forked children
@@ -393,17 +393,133 @@ pub struct Gremlin {
     /// A definition holding native (non-serializable) stage functions, kept
     /// alive in process until [`Gremlin::init_runtime`] installs it.
     pub(crate) native_definition: Option<StaticDefinition>,
-    /// Shared with the supervisor so abort cannot drop queued native usage.
+    /// Shared with registered completion so abort cannot drop queued native usage.
     pub(crate) accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
     pub(crate) run_log: Option<super::run_log::RunLog>,
 }
 
+/// Terminal authority retained by membership even when abort destroys the worker.
+pub(in crate::executor) struct RegisteredCompletion {
+    id: GremlinId,
+    store: Arc<dyn StateStore + Send + Sync>,
+    accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
+    run_log: super::run_log::RunLog,
+}
+
+impl RegisteredCompletion {
+    pub(in crate::executor) fn record_error(&self, detail: &str) {
+        Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
+    }
+
+    /// Stop calls this only after joining all admitted producers and commands.
+    pub(in crate::executor) async fn flush_accounting(&self) {
+        if let Some(collector) = self.accounting.get() {
+            if let Err(error) = collector.flush().await {
+                self.record_error(&format!("accounting flush failed: {error}"));
+            }
+        }
+    }
+
+    /// Consume authority once; a log-close error alone does not change the outcome.
+    pub(in crate::executor) async fn finish(self, exit_code: i32) -> Result<(), StateError> {
+        self.store.drain_writers().await;
+        if let Err(error) = self.run_log.close().await {
+            log::error!("failed to close run log for {}: {error}", self.id);
+        }
+        crate::events::remove_run_log_level(self.id.as_str());
+        Gremlin::publish_terminal_state(self.store.as_ref(), exit_code)
+    }
+}
+
 impl Gremlin {
+    /// Transfer once, after channel setup and before dispatch or parking.
+    pub(in crate::executor) fn transfer_registered_completion(&mut self) -> RegisteredCompletion {
+        assert!(
+            !self.is_daemon_run,
+            "registered completion already transferred"
+        );
+        assert!(
+            self.interactive_sessions.is_some(),
+            "registered channels not installed"
+        );
+        let run_log = self
+            .run_log
+            .as_ref()
+            .expect("registered run log not installed")
+            .clone();
+        self.is_daemon_run = true;
+        RegisteredCompletion {
+            id: self.id.clone(),
+            store: self.state.store_handle(),
+            accounting: Arc::clone(&self.accounting),
+            run_log,
+        }
+    }
+
+    /// Persist the first stage error and emit one correlated line per report.
+    pub(in crate::executor) fn record_run_error(
+        id: &str,
+        store: &Arc<dyn StateStore + Send + Sync>,
+        detail: &str,
+    ) {
+        state::record_stage_error(store.as_ref(), "other", detail);
+        crate::events::emit_corr_event(
+            &crate::events::CorrId::new().with_run(id),
+            crate::events::EventKind::log_line(
+                crate::events::LogLevel::Error,
+                format!("error: {detail}"),
+            ),
+        );
+    }
+
+    pub(in crate::executor) fn publish_setup_failure(&self) -> Result<(), StateError> {
+        assert!(
+            !self.is_daemon_run,
+            "terminal authority already transferred"
+        );
+        Self::publish_terminal_state(self.state.store_ref(), 1)
+    }
+
+    /// Complete a borrowed direct worker on its own backing, after the worker cut.
+    pub(in crate::executor) async fn finish_direct(
+        &mut self,
+        mut exit_code: i32,
+        accounting_result: Result<(), StateError>,
+    ) -> Result<(), super::RunError> {
+        use super::RunError;
+        assert!(
+            !self.is_daemon_run,
+            "terminal authority already transferred"
+        );
+        self.state.store_ref().drain_writers().await;
+        // A resumed run must not reuse the collector bound to this log.
+        self.accounting = Default::default();
+        let close_result = match self.run_log.take() {
+            Some(log) => log.close().await,
+            None => Ok(()),
+        };
+        if let Err(error) = &close_result {
+            if accounting_result.is_ok() {
+                self.state
+                    .record_stage_error("other", &format!("run log close failed: {error}"));
+            }
+            exit_code = 1;
+        }
+        if let Err(error) = Self::publish_terminal_state(self.state.store_ref(), exit_code) {
+            let mut error = RunError::TerminalPublication(Box::new(error.into()));
+            if let Err(close) = close_result {
+                error = RunError::from(close).with_finalization(error);
+            }
+            if let Err(accounting) = accounting_result {
+                error = RunError::from(accounting).with_finalization(error);
+            }
+            return Err(error);
+        }
+        accounting_result.and(close_result).map_err(RunError::from)
+    }
+
     /// Call only after all run-owned writers have been drained and closed.
-    pub(in crate::executor) fn publish_terminal_state(
-        store: &dyn StateStore,
-        exit_code: i32,
-    ) -> Result<(), StateError> {
+    fn publish_terminal_state(store: &dyn StateStore, exit_code: i32) -> Result<(), StateError> {
         if store.exists(FINISHED_MARKER) {
             return Err(StateError::Other(
                 "terminal publication preflight: finished marker already exists".into(),

@@ -126,10 +126,23 @@ Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle
 - A `watch::Sender<RunState>` for status broadcasts
-- A cloneable `RunLog` handle for persisted log completion
+- One non-cloneable `RegisteredCompletion` owner for terminal completion
 - An `InteractiveHandle` for observation and exact execution inbox lookup
-- The gremlin's `StateStore`
+- The gremlin's `StateStore` for live inspection, not terminal publication
 - An optional shared `BackgroundCommands` table (session chat only)
+
+After `setup_gremlin_channels` installs interactive channels and the run log,
+`launch_common` asks Gremlin to transfer one `RegisteredCompletion`, before
+worker dispatch or chat parking. Gremlin defines this non-cloneable owner and
+its persistence policy. It retains the exact backing store, the shared lazy
+accounting `OnceLock` (so a later-created collector is still covered), and the
+same run log. Membership retains it even when abort destroys the worker; no
+returned worker or child-result transport is required to finish. The direct
+borrowed `Gremlin::run(&mut self, …)` API does not transfer authority: its
+terminal tail remains worker-bound through `finish_direct`. Setup failure before
+transfer uses Gremlin's `publish_setup_failure`, not a raw-store publisher.
+Gremlin owns run-error recording and persistence; the registry owns diagnostic
+terminal events.
 
 Chat turns hold a shared admitted lifetime from setup through terminal cleanup,
 not just stage execution. Registry admission atomically checks live membership
@@ -137,12 +150,17 @@ and cancel-token identity and grants exclusion against stop; an ID alone is not
 authority. Stop cancels producers before waiting on the admitted-lifetime barrier,
 so blocked setup and execution can wake and release their lifetimes.
 
-Stop cleanup first cancels/joins the active run task and chat producers, then
-stops table-owned commands. The table signals every process group before
-awaiting any pump; pumps reap, drain output, and close streams. Only then flush
-accounting, drain store writers, close/join the run log, and call
-`Gremlin::publish_terminal_state`: fallibly patch terminal fields and clear active
-invocations, then publish the finished marker. Session teardown and chat replacement
+Stop removes membership and takes its completion owner under the map write
+lock, then releases the lock before cancelling/aborting and joining the active
+run task and joining admitted chat producers. Never join them under the map
+lock: completion callbacks also acquire it. Stop then stops table-owned commands.
+The table signals every process group before awaiting any pump; pumps reap,
+drain output, and close streams. Only after these joins does the retained owner
+establish an extra accounting cut through the shared lazy collector. Consuming
+`RegisteredCompletion::finish` drains store writers, closes/joins the run log,
+removes the run log-level override, and invokes Gremlin's private publisher:
+fallibly patch terminal fields and clear active invocations, then publish the
+finished marker. Session teardown and chat replacement
 use this same stop path, so old commands cannot survive into a replacement chat.
 Publication failure never skips cleanup or restores live membership: watch receives
 `stopped`, and any first-launch receipt receives `Failure`, not `Stopped`.
@@ -180,10 +198,14 @@ Before appending to an unterminated log, `RunLog` preserves the tail and writes
 valid but unterminated JSON. The seal shares the batch's flush or sync; it is
 not synced separately.
 
-`RunRegistry::handle_run_finished` retains the map lock while draining store
-writers, closing/joining the shared run log, and attempting terminal publication.
-It resolves the launch receipt and removes the entry even if publication fails,
-then releases the lock before publishing watch state and the terminal bus event.
+Normal workers establish the accounting barrier before
+`RunRegistry::handle_run_finished`; unlike stop, normal registry finish needs no
+extra collector cut. Completion acquires the map write lock and removes the
+winning entry first, retaining that same continuous lock through consuming owner
+finish (writer drain, log close/join, terminal publication) and resolving the
+launch receipt, even on publication failure. Only then does it release the lock
+before publishing watch state and the terminal bus event. No observer can acquire
+the map lock and treat the removed run as inactive while persistence is pending.
 Successful publication preserves the execution outcome (including bail); failed
 publication forces watch `stopped` and launch receipt `Failure`, even for success
 or bail. The registry owns the single diagnostic `RunFailed` event for publication

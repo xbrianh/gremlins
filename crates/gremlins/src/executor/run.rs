@@ -744,7 +744,7 @@ impl Gremlin {
     async fn finish(&mut self, exit_code: i32) -> Result<(), RunError> {
         let corr = self.run_corr_id();
         let accounting_result = self.flush_accounting().await;
-        let mut exit_code = if let Err(error) = &accounting_result {
+        let exit_code = if let Err(error) = &accounting_result {
             self.state
                 .record_stage_error("other", &format!("accounting flush failed: {error}"));
             1
@@ -766,37 +766,11 @@ impl Gremlin {
             let usage = super::gremlin::RunUsage::from_tree(&self.state.state_tree());
             crate::events::emit_usage_committed(&corr, usage);
         }
-        let close_result = if !self.is_daemon_run {
-            self.state.store_ref().drain_writers().await;
-            // A resumed run must not reuse the collector bound to this log.
-            self.accounting = Default::default();
-            match self.run_log.take() {
-                Some(log) => log.close().await,
-                None => Ok(()),
-            }
+        if self.is_daemon_run {
+            accounting_result.map_err(RunError::from)
         } else {
-            Ok(())
-        };
-        if let Err(error) = &close_result {
-            if accounting_result.is_ok() {
-                self.state
-                    .record_stage_error("other", &format!("run log close failed: {error}"));
-            }
-            exit_code = 1;
+            self.finish_direct(exit_code, accounting_result).await
         }
-        if !self.is_daemon_run {
-            if let Err(error) = Self::publish_terminal_state(self.state.store_ref(), exit_code) {
-                let mut error = RunError::TerminalPublication(Box::new(error.into()));
-                if let Err(close) = close_result {
-                    error = RunError::from(close).with_finalization(error);
-                }
-                if let Err(accounting) = accounting_result {
-                    error = RunError::from(accounting).with_finalization(error);
-                }
-                return Err(error);
-            }
-        }
-        accounting_result.and(close_result).map_err(RunError::from)
     }
 }
 
