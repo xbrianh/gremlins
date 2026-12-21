@@ -3,44 +3,54 @@
 //! Writers hold the state lock, sync an entry, then publish its byte boundary in
 //! state.json. A crash before the state rename leaves an ignored suffix, which
 //! the next writer truncates. Readers only consume the committed prefix.
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::contracts::StateError;
+use super::contracts::{CheckpointAppend, ReservedStream, StateError};
 
 const CHECKPOINT: &str = "progress_history_bytes";
 const JOURNAL: &str = "progress-history.jsonl";
 
+pub(super) const JOURNAL_SLOT: ReservedStream = ReservedStream::SLOT_0;
+
+pub(super) fn journal_name(slot: ReservedStream) -> Result<&'static str, StateError> {
+    if slot == JOURNAL_SLOT {
+        Ok(JOURNAL)
+    } else {
+        Err(StateError::Other("unknown reserved stream".into()))
+    }
+}
+
+pub(super) fn prepare(
+    state: &mut Map<String, Value>,
+    entry: &Value,
+) -> Result<CheckpointAppend, StateError> {
+    let committed = match state.get(CHECKPOINT) {
+        None => 0,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| StateError::Other("invalid progress history checkpoint".into()))?,
+    };
+    let mut bytes = serde_json::to_vec(entry)?;
+    bytes.push(b'\n');
+    let append = CheckpointAppend::new(JOURNAL_SLOT, committed, bytes);
+    state.insert(CHECKPOINT.into(), append.checked_end()?.into());
+    Ok(append)
+}
+
+// Legacy filesystem publication callers also hold the checkpoint writer lock.
 pub(super) fn append(
     state_file: &Path,
     state: &mut Map<String, Value>,
     entry: &Value,
 ) -> Result<(), StateError> {
-    let committed = state.get(CHECKPOINT).and_then(Value::as_u64).unwrap_or(0);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(state_file.with_file_name(JOURNAL))?;
-    if file.metadata()?.len() < committed {
-        return Err(StateError::Other(
-            "truncated progress history journal".into(),
-        ));
-    }
-    file.set_len(committed)?;
-    file.seek(SeekFrom::Start(committed))?;
-    let mut bytes = serde_json::to_vec(entry)?;
-    bytes.push(b'\n');
-    file.write_all(&bytes)?;
-    crate::core::durable::sync(&file)?;
-    // Persist the new directory entry before the checkpoint can reference it.
-    crate::core::durable::sync(&std::fs::File::open(state_file.parent().unwrap())?)?;
-    state.insert(CHECKPOINT.into(), (committed + bytes.len() as u64).into());
-    Ok(())
+    let append = prepare(state, entry)?;
+    super::durable::durable_append(
+        &state_file.with_file_name(journal_name(append.stream())?),
+        &append,
+    )
 }
 
 #[cfg(test)]
@@ -52,7 +62,7 @@ pub(super) fn materialize(
     state_file: &Path,
     state: &mut Map<String, Value>,
 ) -> Result<(), StateError> {
-    let Some(committed) = state.remove(CHECKPOINT) else {
+    let Some(committed) = state.get(CHECKPOINT) else {
         return Ok(());
     };
     #[cfg(test)]
@@ -61,21 +71,55 @@ pub(super) fn materialize(
         .as_u64()
         .ok_or_else(|| StateError::Other("invalid progress history checkpoint".into()))?;
     let mut bytes = Vec::new();
-    std::fs::File::open(state_file.with_file_name(JOURNAL))?
-        .take(committed)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != committed {
+    if committed > 0 {
+        std::fs::File::open(state_file.with_file_name(JOURNAL))?
+            .take(committed)
+            .read_to_end(&mut bytes)?;
+    }
+    materialize_bytes(state, &bytes)
+}
+
+pub(super) fn suppress_failed_replay(state: &mut Map<String, Value>) {
+    state.remove(CHECKPOINT);
+    state.remove("progress_history");
+    state.remove("progress_history_complete");
+}
+
+pub(super) fn materialize_bytes(
+    state: &mut Map<String, Value>,
+    bytes: &[u8],
+) -> Result<(), StateError> {
+    let Some(committed) = state.get(CHECKPOINT) else {
+        return Ok(());
+    };
+    let committed = committed
+        .as_u64()
+        .ok_or_else(|| StateError::Other("invalid progress history checkpoint".into()))?;
+    let length = usize::try_from(committed)
+        .map_err(|_| StateError::Other("progress history boundary overflow".into()))?;
+    if bytes.len() < length {
         return Err(StateError::Other(
             "truncated progress history journal".into(),
         ));
     }
-    for line in bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let entry = serde_json::from_slice(line)?;
-        super::progress::apply_history_entry(state, entry)?;
+    let bytes = &bytes[..length];
+    let mut candidate = state.clone();
+    candidate.remove(CHECKPOINT);
+    if !bytes.is_empty() {
+        let records = bytes
+            .strip_suffix(b"\n")
+            .ok_or_else(|| StateError::Other("incomplete progress history entry".into()))?;
+        for line in records.split(|byte| *byte == b'\n') {
+            let entry: Value = serde_json::from_slice(line)?;
+            if !entry.get("cursor").is_some_and(Value::is_object)
+                || !entry.get("outputs").is_some_and(Value::is_object)
+            {
+                return Err(StateError::Other("invalid progress history entry".into()));
+            }
+            super::progress::apply_history_entry(&mut candidate, entry)?;
+        }
     }
+    *state = candidate;
     Ok(())
 }
 
@@ -86,26 +130,103 @@ mod tests {
 
     #[test]
     fn ignores_and_replaces_uncommitted_suffix() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        let mut state = Map::new();
-        let first = json!({"cursor":{"name":"first"},"outputs":{"artifact://first":"binding"}});
-        append(&path, &mut state, &first).unwrap();
-        let checkpoint = state.clone();
-        append(
-            &path,
-            &mut state,
-            &json!({"cursor":{"name":"aborted"},"outputs":{}}),
-        )
-        .unwrap();
-        let mut visible = checkpoint.clone();
-        materialize(&path, &mut visible).unwrap();
-        assert_eq!(visible["progress_history"], json!([first]));
-        let mut recovered = checkpoint;
-        let next = json!({"cursor":{"name":"next"},"outputs":{}});
-        append(&path, &mut recovered, &next).unwrap();
-        materialize(&path, &mut recovered).unwrap();
-        assert_eq!(recovered["progress_history"], json!([first, next]));
+        use super::super::contracts::{CheckpointWrite, StateStore};
+        use super::super::durable::{with_replace_fault, ReplaceFault};
+        use super::super::filesystem::FileSystemStateStore;
+        for fault in [
+            ReplaceFault::DuringAppend,
+            ReplaceFault::AfterAppendDirectorySync,
+            ReplaceFault::BeforeRename,
+            ReplaceFault::BeforeDirectorySync,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.json");
+            std::fs::write(&path, b"{}").unwrap();
+            let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            let initial = store.read_checkpoint().unwrap();
+            let mut candidate = Map::new();
+            let first = json!({"cursor":{"name":"first"},"outputs":{}});
+            let predecessor = prepare(&mut candidate, &first).unwrap();
+            assert_eq!(
+                store
+                    .replace_checkpoint_with_append(
+                        initial.version(),
+                        &serde_json::to_vec(&candidate).unwrap(),
+                        &predecessor,
+                    )
+                    .unwrap(),
+                CheckpointWrite::Applied
+            );
+            let old = store.read_checkpoint().unwrap();
+            let prefix = std::fs::read(path.with_file_name(JOURNAL)).unwrap();
+            assert!(!prefix.is_empty());
+            let entry = json!({"cursor":{"name":"failed-successor"},"outputs":{}});
+            let append = prepare(&mut candidate, &entry).unwrap();
+            let replacement = serde_json::to_vec(&candidate).unwrap();
+            assert!(
+                with_replace_fault(fault, || store.replace_checkpoint_with_append(
+                    old.version(),
+                    &replacement,
+                    &append
+                ))
+                .is_err()
+            );
+            drop(store);
+            let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            let raw = store.read_blob(JOURNAL).unwrap();
+            assert!(raw.starts_with(&prefix));
+            let suffix = &raw[prefix.len()..];
+            if fault == ReplaceFault::DuringAppend {
+                assert!(!suffix.is_empty());
+                assert!(suffix.len() < append.suffix().len());
+                assert!(append.suffix().starts_with(suffix));
+            } else {
+                assert_eq!(suffix, append.suffix());
+            }
+            let visible = store.read_checkpoint().unwrap();
+            let mut replayed = visible.decode_object().unwrap();
+            materialize(&path, &mut replayed).unwrap();
+            if fault == ReplaceFault::BeforeDirectorySync {
+                assert_eq!(visible.bytes(), replacement);
+                let mut state = visible.decode_object().unwrap();
+                materialize(&path, &mut state).unwrap();
+                assert_eq!(state["progress_history"], json!([first, entry]));
+            } else {
+                assert_eq!(visible.bytes(), old.bytes());
+                assert_eq!(replayed["progress_history"], json!([first]));
+                // Retry with different bytes, so neither partial nor full failed
+                // suffix can accidentally satisfy the assertion.
+                candidate = old.decode_object().unwrap();
+                let retry = json!({"cursor":{"name":"retry"},"outputs":{}});
+                let retry_append = prepare(&mut candidate, &retry).unwrap();
+                let retry_replacement = serde_json::to_vec(&candidate).unwrap();
+                assert_eq!(
+                    store
+                        .replace_checkpoint_with_append(
+                            old.version(),
+                            &retry_replacement,
+                            &retry_append
+                        )
+                        .unwrap(),
+                    CheckpointWrite::Applied
+                );
+                assert_eq!(
+                    std::fs::read(path.with_file_name(JOURNAL)).unwrap(),
+                    [prefix.as_slice(), retry_append.suffix()].concat()
+                );
+                let mut recovered = store.read_checkpoint().unwrap().decode_object().unwrap();
+                materialize(&path, &mut recovered).unwrap();
+                assert_eq!(recovered["progress_history"], json!([first, retry]));
+            }
+            let before = std::fs::read(path.with_file_name(JOURNAL)).unwrap();
+            assert_eq!(
+                store
+                    .replace_checkpoint_with_append(old.version(), &replacement, &append)
+                    .unwrap(),
+                CheckpointWrite::Conflict
+            );
+            assert_eq!(std::fs::read(path.with_file_name(JOURNAL)).unwrap(), before);
+        }
     }
 
     #[test]

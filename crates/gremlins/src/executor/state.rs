@@ -9,8 +9,6 @@
 //! artifacts and cursor snapshots. Reads are rename-atomic snapshots.
 
 use std::collections::HashMap;
-#[cfg(test)]
-use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,8 +31,6 @@ mod filesystem;
 mod streams;
 pub use fields::{default_for, field_names, now_stamp};
 mod scoping;
-#[cfg(test)]
-use blob_names::validate_blob_name;
 pub(crate) use durable::attempt_dir_path;
 pub(super) use durable::discover_open_attempts;
 #[cfg(test)]
@@ -495,10 +491,9 @@ pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) {
 #[cfg(test)]
 mod tests {
     use super::contracts::{
-        Checkout, CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision,
-        MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter, ACTIVE_INVOCATIONS,
+        CheckpointWrite, Collision, StateError, StateStore, ACTIVE_INVOCATIONS,
     };
-    use super::fields::{as_i64, patch_map};
+    use super::fields::as_i64;
     use super::*;
     use crate::test_support::with_sandbox;
 
@@ -1220,6 +1215,7 @@ mod tests {
         let store = FileSystemStateStore::from_path(tmp.path().to_owned());
         let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":{}});
         let mut state = serde_json::json!({
+            "attempt":"current",
             "cursor":{"name":"current"},
             "published_outputs":{"artifact://out":"binding"}
         })
@@ -1242,6 +1238,8 @@ mod tests {
         assert_eq!(data.get_field("stage"), Some("current".into()));
         assert_eq!(data.read_field("stage"), Some("current".into()));
         assert_eq!(data.read_str("model_stage_path"), "current");
+        data.record_stage_error("other", "measured bail");
+        assert_eq!(data.stage_error().unwrap()["detail"], "measured bail");
         assert_eq!(history::REPLAYS.get(), before);
         assert_eq!(
             data.state_tree()["progress_history"],
@@ -2092,8 +2090,6 @@ mod tests {
         });
     }
 
-    // Exercise the same object-safe checkpoint contract for every backing,
-    // including a fresh minimal stub independent of its other operation tests.
     fn checkpoint_replace_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {
         let seed = serde_json::json!({"nested": {"left": 1, "right": 2}, "sibling": true});
         store.try_patch(&[], seed.as_object().unwrap()).unwrap();
@@ -2179,6 +2175,225 @@ mod tests {
     }
 
     #[test]
+    fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let memory = memory_store::MemoryStore::default();
+        for boundary in [serde_json::json!("invalid"), serde_json::json!(10)] {
+            let state = Map::from_iter([
+                ("progress_history_bytes".into(), boundary),
+                ("progress_history".into(), serde_json::json!([])),
+                ("progress_history_complete".into(), Value::Bool(true)),
+                ("unrelated".into(), serde_json::json!("preserved")),
+            ]);
+            for store in [&filesystem as &dyn StateStore, &memory] {
+                store.write_state(&state).unwrap();
+                let before = store.read_checkpoint().unwrap();
+                let tree = store.state_tree();
+                assert!(!tree.contains_key("progress_history_bytes"));
+                assert!(!tree.contains_key("progress_history"));
+                assert!(!tree.contains_key("progress_history_complete"));
+                assert_eq!(tree["unrelated"], serde_json::json!("preserved"));
+                assert!(store
+                    .publish_resume_conditional(
+                        &tree,
+                        &Map::from_iter([("edited".into(), Value::Bool(true))]),
+                        None,
+                        &Map::new(),
+                    )
+                    .is_err());
+                assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn zero_history_boundary_preserves_inline_history_and_conditional_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let memory = memory_store::MemoryStore::default();
+        let journal = history::journal_name(history::JOURNAL_SLOT).unwrap();
+        let inline = serde_json::json!([{"cursor":{"name":"inline"},"outputs":{}}]);
+        for complete in [false, true] {
+            for store in [&filesystem as &dyn StateStore, &memory] {
+                let state = Map::from_iter([
+                    ("progress_history_bytes".into(), Value::from(0)),
+                    ("progress_history".into(), inline.clone()),
+                    ("progress_history_complete".into(), Value::Bool(complete)),
+                    ("unrelated".into(), Value::from("preserved")),
+                ]);
+                store.write_state(&state).unwrap();
+                assert!(matches!(
+                    store.read_blob(journal),
+                    Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+                ));
+                let before = store.read_checkpoint().unwrap();
+                let expected = store.state_tree();
+                assert!(!expected.contains_key("progress_history_bytes"));
+                assert_eq!(expected["progress_history"], inline);
+                assert_eq!(expected["progress_history_complete"], complete);
+                assert_eq!(expected["unrelated"], "preserved");
+                assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+                store
+                    .publish_resume_conditional(
+                        &expected,
+                        &Map::from_iter([("edited".into(), Value::Bool(true))]),
+                        None,
+                        &Map::new(),
+                    )
+                    .unwrap();
+                let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
+                assert_eq!(raw["progress_history_bytes"], 0);
+                assert_eq!(raw["progress_history"], inline);
+                assert_eq!(raw["progress_history_complete"], complete);
+                assert_eq!(raw["edited"], true);
+                let tree = store.state_tree();
+                assert!(!tree.contains_key("progress_history_bytes"));
+                assert_eq!(tree["progress_history"], inline);
+                assert_eq!(tree["progress_history_complete"], complete);
+                assert_eq!(tree["unrelated"], "preserved");
+                assert_eq!(tree["edited"], true);
+                assert!(!store.try_exists(journal).unwrap());
+            }
+        }
+    }
+
+    async fn checkpoint_append_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {
+        let journal = history::journal_name(history::JOURNAL_SLOT).unwrap();
+        for name in [
+            "progress-history.jsonl",
+            "./progress-history.jsonl",
+            "PROGRESS-HISTORY.JSONL",
+            "././progress-history.jsonl",
+            ".//progress-history.jsonl",
+            "progress-history.jsonl/",
+            "progress-history.jsonl/part",
+        ] {
+            assert!(
+                store.publish_blob_if_absent(name, b"bypass").is_err(),
+                "{name}"
+            );
+            assert!(store.delete_blob(name).is_err(), "{name}");
+            assert!(store.append_stream(name).await.is_err(), "{name}");
+        }
+        assert!(!store.try_exists(journal).unwrap());
+        let first = store.read_checkpoint().unwrap();
+        let stale = sibling.read_checkpoint().unwrap();
+        assert_eq!(first.bytes(), stale.bytes());
+        let winner = serde_json::json!({"cursor":{"name":"winner"},"outputs":{}});
+        let loser = serde_json::json!({"cursor":{"name":"loser"},"outputs":{}});
+        let mut proposed = first.decode_object().unwrap();
+        let append = history::prepare(&mut proposed, &winner).unwrap();
+        let winner_bytes = serde_json::to_vec(&proposed).unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint_with_append(first.version(), &winner_bytes, &append)
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+        let journal_bytes = sibling.read_blob(journal).unwrap();
+        assert_eq!(journal_bytes, append.suffix());
+        let mut competing = stale.decode_object().unwrap();
+        let losing_append = history::prepare(&mut competing, &loser).unwrap();
+        assert_ne!(append.suffix(), losing_append.suffix());
+        assert_eq!(
+            sibling
+                .replace_checkpoint_with_append(
+                    stale.version(),
+                    &serde_json::to_vec(&competing).unwrap(),
+                    &losing_append
+                )
+                .unwrap(),
+            CheckpointWrite::Conflict
+        );
+        assert_eq!(store.read_checkpoint().unwrap().bytes(), winner_bytes);
+        assert_eq!(store.read_blob(journal).unwrap(), journal_bytes);
+
+        let fresh = sibling.read_checkpoint().unwrap();
+        let next = serde_json::json!({"cursor":{"name":"next"},"outputs":{}});
+        let mut proposed = fresh.decode_object().unwrap();
+        let append = history::prepare(&mut proposed, &next).unwrap();
+        assert_eq!(append.committed_bytes(), journal_bytes.len() as u64);
+        assert_eq!(
+            sibling
+                .replace_checkpoint_with_append(
+                    fresh.version(),
+                    &serde_json::to_vec(&proposed).unwrap(),
+                    &append
+                )
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+        let mut expected_journal = journal_bytes;
+        expected_journal.extend_from_slice(append.suffix());
+        assert_eq!(store.read_blob(journal).unwrap(), expected_journal);
+        let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
+        assert!(!raw.contains_key("progress_history"));
+        assert_eq!(raw["progress_history_bytes"], expected_journal.len() as u64);
+        let expected = store.state_tree();
+        assert_eq!(
+            expected["progress_history"],
+            serde_json::json!([winner, next])
+        );
+        sibling
+            .publish_resume_conditional(
+                &expected,
+                &Map::from_iter([("edited".into(), Value::Bool(true))]),
+                None,
+                &Map::new(),
+            )
+            .unwrap();
+        let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
+        assert_eq!(raw["edited"], true);
+        assert_eq!(raw["progress_history_bytes"], expected_journal.len() as u64);
+        assert!(!raw.contains_key("progress_history"));
+        let tree = store.state_tree();
+        assert_eq!(tree["edited"], true);
+        assert!(!tree.contains_key("progress_history_bytes"));
+        assert_eq!(tree["progress_history"], expected["progress_history"]);
+        assert_eq!(store.read_blob(journal).unwrap(), expected_journal);
+        let stream = store.read_stream(journal, 0..u64::MAX).unwrap();
+        assert_eq!(stream.bytes, expected_journal);
+        assert_eq!(stream.len, expected_journal.len() as u64);
+
+        let current = store.read_checkpoint().unwrap();
+        let mut short = current.decode_object().unwrap();
+        short.insert(
+            "progress_history_bytes".into(),
+            (expected_journal.len() as u64 + 1).into(),
+        );
+        assert_eq!(
+            store
+                .replace_checkpoint(current.version(), &serde_json::to_vec(&short).unwrap())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+        let before = sibling.read_checkpoint().unwrap();
+        let mut proposed = before.decode_object().unwrap();
+        let append = history::prepare(&mut proposed, &loser).unwrap();
+        assert!(sibling
+            .replace_checkpoint_with_append(
+                before.version(),
+                &serde_json::to_vec(&proposed).unwrap(),
+                &append
+            )
+            .is_err());
+        assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+        assert_eq!(store.read_blob(journal).unwrap(), expected_journal);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_append_contract_filesystem_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_owned());
+        let sibling = FileSystemStateStore::from_path(dir.path().to_owned());
+        checkpoint_append_scenario(&store, &sibling).await;
+        let memory = memory_store::MemoryStore::default();
+        checkpoint_append_scenario(&memory, &memory.clone()).await;
+    }
+
+    #[test]
     fn checkpoint_replace_filesystem_fault_table() {
         use super::durable::{with_replace_fault, ReplaceFault};
         for (fault, published) in [
@@ -2213,205 +2428,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stub_store_operations() {
-        // Use a minimal struct that only implements StateStore to
-        // verify the default checkout stub.
-        #[derive(Default)]
-        struct StubStore(
-            std::sync::Mutex<Map<String, Value>>,
-            std::sync::Mutex<HashMap<String, Vec<u8>>>,
-        );
-        impl Debug for StubStore {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("StubStore")
-            }
-        }
-        #[async_trait::async_trait]
-        impl StateStore for StubStore {
-            async fn append_stream(&self, _: &str) -> Result<Box<dyn StreamWriter>, StateError> {
-                Err(StateError::Other("unsupported".into()))
-            }
-            fn read_stream(
-                &self,
-                _: &str,
-                _: std::ops::Range<u64>,
-            ) -> Result<StreamChunk, StateError> {
-                Err(StateError::Other("unsupported".into()))
-            }
-            fn cursor_enter(&self, _path: &[String], _frame: Value) -> Result<(), StateError> {
-                unreachable!("checkout stub does not execute stages")
-            }
-            fn cursor_complete(&self, _path: &[String]) -> Result<(), StateError> {
-                unreachable!("checkout stub does not execute stages")
-            }
-            async fn publish_stage_outputs(
-                &self,
-                _local: &dyn StateStore,
-                _produced_keys: &[String],
-                _cursor_path: &[String],
-            ) -> Result<(), StateError> {
-                unreachable!("checkout stub does not execute stages")
-            }
-            async fn publish_branch_outputs(
-                &self,
-                _local: &dyn StateStore,
-                _branch_path: &[String],
-                _namespace: &str,
-            ) -> Result<(), StateError> {
-                unreachable!("checkout stub does not execute stages")
-            }
-            fn state_tree(&self) -> Map<String, Value> {
-                panic!("bail helpers must not replay progress history")
-            }
-            fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
-                memory_store::read_map_checkpoint(&self.0.lock().unwrap())
-            }
-            fn replace_checkpoint(
-                &self,
-                expected: &CheckpointVersion,
-                bytes: &[u8],
-            ) -> Result<CheckpointWrite, StateError> {
-                memory_store::replace_map_checkpoint(&mut self.0.lock().unwrap(), expected, bytes)
-            }
-            fn write_state(&self, _data: &Map<String, Value>) -> Result<(), StateError> {
-                unimplemented!()
-            }
-            fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
-                self.1.lock().unwrap().get(name).cloned().ok_or_else(|| {
-                    StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))
-                })
-            }
-            fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError> {
-                super::blob_names::validate_blob_name(prefix)?;
-                let mut names: Vec<_> = self
-                    .1
-                    .lock()
-                    .unwrap()
-                    .keys()
-                    .filter(|name| name.starts_with(prefix))
-                    .cloned()
-                    .collect();
-                names.sort();
-                Ok(names)
-            }
-            fn try_exists(&self, name: &str) -> Result<bool, StateError> {
-                validate_blob_name(name)?;
-                let blobs = self.1.lock().unwrap();
-                Ok(name == "state.json" || blobs.contains_key(name))
-            }
-            fn state_uri_display(&self) -> String {
-                "stub-state:checkout".into()
-            }
-            fn artifact_uri_display(&self) -> String {
-                "stub-artifacts:checkout".into()
-            }
-            fn blob_uri_display(&self, name: &str) -> String {
-                format!("stub-blob:checkout/{name}")
-            }
-            fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
-                validate_blob_name(name)?;
-                let mut blobs = self.1.lock().unwrap();
-                if blobs.contains_key(name) {
-                    return Ok(false);
-                }
-                blobs.insert(name.into(), bytes.to_vec());
-                Ok(true)
-            }
-            fn delete_blob(&self, name: &str) -> Result<(), StateError> {
-                validate_blob_name(name)?;
-                self.1.lock().unwrap().remove(name);
-                Ok(())
-            }
-            fn read_str(&self, _field: &str) -> String {
-                unimplemented!()
-            }
-            fn read_field(&self, field: &str) -> Option<Value> {
-                self.0.lock().unwrap().get(field).cloned()
-            }
-            fn get_field(&self, _field: &str) -> Option<Value> {
-                unimplemented!()
-            }
-            fn patch(&self, delete: &[String], fields: &Map<String, Value>) {
-                let mut data = self.0.lock().unwrap();
-                for key in delete {
-                    data.remove(key);
-                }
-                data.extend(fields.clone());
-            }
-            fn try_patch(
-                &self,
-                delete: &[String],
-                fields: &Map<String, Value>,
-            ) -> Result<(), StateError> {
-                self.patch(delete, fields);
-                Ok(())
-            }
-            fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
-                patch_map(&mut self.0.lock().unwrap(), key, entry_id, value);
-            }
-            fn accumulate_token_usage(&self, _usage: &HashMap<String, i64>) {
-                unimplemented!()
-            }
-            fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
-                unimplemented!()
-            }
-            async fn write_usage_projections(
-                &self,
-                _checkpoint: Option<Vec<u8>>,
-                _jsonl: Vec<u8>,
-                _token_usage: Value,
-                _revision: u64,
-            ) -> Result<crate::usage::RunUsage, StateError> {
-                unimplemented!()
-            }
-            async fn data_uri(&self, _key: &str) -> Result<String, MissingArtifact> {
-                unimplemented!()
-            }
-            async fn content(
-                &self,
-                _uri_str: &str,
-                _json_path: Option<&str>,
-            ) -> Result<String, Box<dyn std::error::Error>> {
-                unimplemented!()
-            }
-            async fn is_registered(&self, _key: &str) -> bool {
-                unimplemented!()
-            }
-            async fn path_for_uri(&self, _uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
-                unimplemented!()
-            }
-            async fn commit(
-                &self,
-                _key: &str,
-                _path: &str,
-            ) -> Result<(), Box<dyn std::error::Error>> {
-                unimplemented!()
-            }
-            async fn write_into_registry(
-                &self,
-                _uri: &Uri,
-                _content: &str,
-            ) -> Result<String, Box<dyn std::error::Error>> {
-                unimplemented!()
-            }
-            async fn keys(&self) -> Vec<String> {
-                unimplemented!()
-            }
-            async fn fork(
-                &self,
-                _child_gremlin_id: &str,
-            ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-                unimplemented!()
-            }
-            fn as_any(&self) -> Option<&dyn std::any::Any> {
-                None
-            }
-        }
-
-        let contract_store = StubStore::default();
-        checkpoint_replace_scenario(&contract_store, &contract_store);
-        blob_mutation_scenario(&StubStore::default());
-        let store = StubStore::default();
+    async fn memory_store_map_entries_bail_and_virtual_open() {
+        let store = memory_store::MemoryStore::default();
+        store.publish_blob_if_absent("state.json", b"{}").unwrap();
         store.patch_map_entry("map", "missing", None);
         assert!(store.read_field("map").is_none());
         for malformed in [
@@ -2422,10 +2441,21 @@ mod tests {
         ] {
             store.patch(&[], &Map::from_iter([("map".into(), malformed.clone())]));
             store.patch_map_entry("map", "missing", None);
-            assert_eq!(store.read_field("map"), Some(malformed));
+            assert_eq!(
+                store.read_checkpoint().unwrap().decode_object().unwrap()["map"],
+                malformed
+            );
+            assert_eq!(
+                store.read_field("map"),
+                (!malformed.is_null()).then_some(malformed)
+            );
             store.patch_map_entry("map", "a", Some(Value::from(1)));
             store.patch_map_entry("map", "b", Some(Value::Null));
             store.patch_map_entry("map", "a", Some(Value::from(2)));
+            assert_eq!(
+                store.read_checkpoint().unwrap().decode_object().unwrap()["map"]["b"],
+                Value::Null
+            );
             assert_eq!(
                 store.read_field("map"),
                 Some(serde_json::json!({"a": 2, "b": null}))
@@ -2464,21 +2494,12 @@ mod tests {
         assert!(stage_error_for_attempt(&store, "historical")
             .unwrap()
             .is_none());
-        assert!(store
-            .publish_resume_conditional(&Map::new(), &Map::new(), Some(b"snapshot"), &Map::new())
-            .unwrap_err()
-            .contains("unsupported"));
-        assert!(store.initialize_definition(b"snapshot").is_err());
-        assert!(store.clear_finished().is_err());
-        let opened =
-            StateData::open_with("virtual-only", |_| Ok(Box::new(StubStore::default()))).unwrap();
+        let opened = StateData::open_with("virtual-only", |_| {
+            Ok(Box::new(memory_store::MemoryStore::default()))
+        })
+        .unwrap();
         assert_eq!(opened.gremlin_id.as_deref(), Some("virtual-only"));
         assert!(opened.store_handle().as_any().is_none());
-        let result = store.checkout_registry(&["key".to_string()]).await;
-        match result {
-            Err(e) => assert!(e.to_string().contains("not supported")),
-            Ok(_checkout) => panic!("expected error"),
-        }
     }
 }
 

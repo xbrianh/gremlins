@@ -1,5 +1,7 @@
 //! Durable execution progress and output publication share one state snapshot.
-use super::contracts::{CancellationToken, DuplicateArtifact, StateError, StateStore};
+use super::contracts::{
+    CancellationToken, CheckpointAppend, DuplicateArtifact, StateError, StateStore,
+};
 use super::durable::{acquire_lock, durable_replace, read_json_map};
 use super::fields::now_stamp;
 use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, WriterLease};
@@ -138,12 +140,13 @@ fn record_progress(
     state: &mut Map<String, Value>,
     outputs: Map<String, Value>,
 ) -> Result<(), StateError> {
+    let entry = progress_entry(state, outputs);
+    super::history::append(state_file, state, &entry)
+}
+
+fn progress_entry(state: &Map<String, Value>, outputs: Map<String, Value>) -> Value {
     let cursor = compact_cursor(state.get("cursor").unwrap_or(&Value::Null));
-    super::history::append(
-        state_file,
-        state,
-        &serde_json::json!({"cursor": cursor, "outputs": outputs}),
-    )
+    serde_json::json!({"cursor": cursor, "outputs": outputs})
 }
 
 pub(super) fn apply_history_entry(
@@ -234,13 +237,60 @@ pub(super) fn enter(
     durable_replace(&sf, &serde_json::to_vec(&state)?)
 }
 
-pub(super) fn complete(store: &FileSystemStateStore, path: &[String]) -> Result<(), StateError> {
-    let sf = store.state_file();
-    let _lock = acquire_lock(&sf)?;
-    let mut state = read_json_map(&sf)?;
-    record_progress(&sf, &mut state, Map::new())?;
-    complete_frame(&mut state, path);
-    durable_replace(&sf, &serde_json::to_vec(&state)?)
+/// Plan a completion without performing I/O or materializing history.
+/// The history entry records the cursor before its completion transition.
+pub(in crate::executor) fn plan_completion(
+    state: &mut Map<String, Value>,
+    path: &[String],
+) -> Result<CheckpointAppend, StateError> {
+    let entry = progress_entry(state, Map::new());
+    let append = super::history::prepare(state, &entry)?;
+    complete_frame(state, path);
+    Ok(append)
+}
+
+/// A retry may merge unrelated state changes, but never a new cursor occurrence.
+pub(in crate::executor) fn same_completion_occurrence(
+    first: &Map<String, Value>,
+    current: &Map<String, Value>,
+    path: &[String],
+) -> bool {
+    if first.get("id") != current.get("id") || first.get("attempt") != current.get("attempt") {
+        return false;
+    }
+    same_cursor_occurrence(first.get("cursor"), current.get("cursor"), path)
+}
+
+fn same_cursor_occurrence(first: Option<&Value>, current: Option<&Value>, path: &[String]) -> bool {
+    let Some((key, rest)) = path.split_first() else {
+        // Option equality deliberately distinguishes an absent target from null.
+        return first == current;
+    };
+    let (Some(Value::Object(first)), Some(Value::Object(current))) = (first, current) else {
+        return first == current;
+    };
+    if first
+        .iter()
+        .filter(|(name, _)| *name != key && name.as_str() != "branches")
+        .ne(current
+            .iter()
+            .filter(|(name, _)| *name != key && name.as_str() != "branches"))
+    {
+        return false;
+    }
+    if key == "branches" {
+        let Some((branch, rest)) = rest.split_first() else {
+            return first.get(key) == current.get(key);
+        };
+        match (first.get(key), current.get(key)) {
+            (Some(Value::Object(first)), Some(Value::Object(current))) => {
+                same_cursor_occurrence(first.get(branch), current.get(branch), rest)
+            }
+            (first, current) => first == current,
+        }
+    } else {
+        same_cursor_occurrence(first.get(key), current.get(key), rest)
+    }
 }
 
 pub(super) async fn publish(
@@ -468,6 +518,21 @@ mod tests {
         store
     }
 
+    fn commit_completion(store: &dyn StateStore, path: &[String]) -> Result<(), StateError> {
+        let snapshot = store.read_checkpoint()?;
+        let mut state = snapshot.decode_object()?;
+        let append = plan_completion(&mut state, path)?;
+        assert!(matches!(
+            store.replace_checkpoint_with_append(
+                snapshot.version(),
+                &serde_json::to_vec(&state)?,
+                &append,
+            )?,
+            super::super::contracts::CheckpointWrite::Applied
+        ));
+        Ok(())
+    }
+
     #[test]
     fn cursor_stage_changes_persist_timestamps() {
         let temp = tempfile::tempdir().unwrap();
@@ -499,13 +564,13 @@ mod tests {
         main.write_state(&snapshot).unwrap();
         enter(&main, &child_path, child).unwrap();
         assert_eq!(main.state_tree()["stage_updated_at"], "unchanged");
-        complete(&main, &child_path).unwrap();
+        commit_completion(&main, &child_path).unwrap();
         assert_ne!(reopened.state_tree()["stage_updated_at"], "unchanged");
 
         let mut snapshot = main.state_tree();
         snapshot.insert("stage_updated_at".into(), json!("completed"));
         main.write_state(&snapshot).unwrap();
-        complete(&main, &[]).unwrap();
+        commit_completion(&main, &[]).unwrap();
         assert_eq!(reopened.state_tree()["stage_updated_at"], "completed");
     }
 
@@ -528,8 +593,8 @@ mod tests {
         enter(&main, &["child".into()], updated.clone()).unwrap();
         enter(&main, &["child".into()], updated).unwrap();
         let before_complete = main.state_tree()["cursor"].clone();
-        complete(&main, &["child".into()]).unwrap();
-        complete(&main, &[]).unwrap();
+        commit_completion(&main, &["child".into()]).unwrap();
+        commit_completion(&main, &[]).unwrap();
 
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         let snapshot = reopened.state_tree();
@@ -703,7 +768,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if done {
-                complete(&main, &[]).unwrap();
+                main.cursor_enter(&[], json!({"type":"branch","done":true}))
+                    .unwrap();
             } else {
                 let key = if namespace.is_some() {
                     "artifact://branch/key"

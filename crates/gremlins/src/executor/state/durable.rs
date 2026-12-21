@@ -18,6 +18,8 @@ impl Drop for RemoveOnDrop {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReplaceFault {
+    DuringAppend,
+    AfterAppendDirectorySync,
     BeforeRename,
     BeforeDirectorySync,
 }
@@ -123,6 +125,55 @@ pub(super) fn sync_open_blob_directory(
         Ok(())
     })?;
     crate::core::durable::sync(directory)
+}
+
+/// Caller holds the checkpoint writer lock. This never publishes a boundary.
+pub(super) fn durable_append(
+    path: &Path,
+    append: &super::contracts::CheckpointAppend,
+) -> Result<(), StateError> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    append.checked_end()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || metadata.nlink() != 1 => {
+            return Err(StateError::Other(
+                "unsafe reserved stream backing file".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .custom_flags(libc::O_NOFOLLOW)
+        .create(append.committed_bytes() == 0)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(StateError::Other(
+            "unsafe reserved stream backing file".into(),
+        ));
+    }
+    if metadata.len() < append.committed_bytes() {
+        return Err(StateError::Other("truncated reserved stream".into()));
+    }
+    file.set_len(append.committed_bytes())?;
+    file.seek(SeekFrom::Start(append.committed_bytes()))?;
+    #[cfg(test)]
+    if REPLACE_FAULT.with(|fault| fault.get() == Some(ReplaceFault::DuringAppend)) {
+        file.write_all(&append.suffix()[..append.suffix().len().div_ceil(2)])?;
+        replace_fault(ReplaceFault::DuringAppend)?;
+    }
+    file.write_all(append.suffix())?;
+    crate::core::durable::sync(&file)?;
+    crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
+    #[cfg(test)]
+    replace_fault(ReplaceFault::AfterAppendDirectorySync)?;
+    Ok(())
 }
 
 pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {

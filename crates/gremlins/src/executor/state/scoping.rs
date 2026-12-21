@@ -1,7 +1,7 @@
 //! Key-restricted filesystem checkout wrapper.
 use super::contracts::{
-    CancellationToken, Checkout, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
-    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
+    CancellationToken, Checkout, CheckpointAppend, CheckpointSnapshot, CheckpointVersion,
+    CheckpointWrite, MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
@@ -128,7 +128,6 @@ impl StateStore for ScopedFileSystemStateStore {
     // --- state methods: delegate to inner ---
 
     delegate!(inner, fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>);
-    delegate!(inner, fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>);
     async fn publish_stage_outputs(
         &self,
         local: &dyn StateStore,
@@ -162,6 +161,7 @@ impl StateStore for ScopedFileSystemStateStore {
     }
     delegate!(inner, fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
     delegate!(inner, fn replace_checkpoint(&self, expected: &CheckpointVersion, bytes: &[u8]) -> Result<CheckpointWrite, StateError>);
+    delegate!(inner, fn replace_checkpoint_with_append(&self, expected: &CheckpointVersion, bytes: &[u8], append: &CheckpointAppend) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
     delegate!(inner, fn publish_resume(&self, fields: &Map<String, Value>, definition: Option<&[u8]>) -> Result<(), String>);

@@ -856,7 +856,7 @@ mod tests {
             .store_ref()
             .cursor_enter(&path, branch_cursor_frame(name, None))
             .unwrap();
-        gremlin.state.store_ref().cursor_complete(&path).unwrap();
+        gremlin.complete_cursor(&path).unwrap();
     }
 
     #[tokio::test]

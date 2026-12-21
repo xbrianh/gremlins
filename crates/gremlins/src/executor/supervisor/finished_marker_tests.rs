@@ -14,8 +14,8 @@ use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
     executor::state::{
         contracts::{
-            CheckpointSnapshot, CheckpointVersion, CheckpointWrite, MissingArtifact, StateError,
-            StateStore, FINISHED_MARKER,
+            CheckpointAppend, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
+            MissingArtifact, StateError, StateStore, FINISHED_MARKER,
         },
         StateData,
     },
@@ -148,10 +148,10 @@ impl StateStore for CountingStore {
 
     delegate!(inner, fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
     delegate!(inner, fn replace_checkpoint(&self, expected: &CheckpointVersion, bytes: &[u8]) -> Result<CheckpointWrite, StateError>);
+    delegate!(inner, fn replace_checkpoint_with_append(&self, expected: &CheckpointVersion, bytes: &[u8], append: &CheckpointAppend) -> Result<CheckpointWrite, StateError>);
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
     delegate!(inner, fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>);
-    delegate!(inner, fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>);
 
     async fn publish_stage_outputs(
         &self,

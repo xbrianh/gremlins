@@ -68,7 +68,8 @@ use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
 use crate::executor::state::contracts::{
-    CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
+    CheckpointSnapshot, CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS,
+    FINISHED_MARKER,
 };
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
@@ -821,6 +822,47 @@ impl Gremlin {
         result
     }
 
+    pub(in crate::executor) fn complete_cursor(&self, path: &[String]) -> Result<(), StateError> {
+        let (snapshot, first) = self.observe_cursor_completion()?;
+        self.commit_cursor_completion(path, snapshot, first)
+    }
+
+    fn observe_cursor_completion(
+        &self,
+    ) -> Result<(CheckpointSnapshot, Map<String, Value>), StateError> {
+        let snapshot = self.state.store_ref().read_checkpoint()?;
+        let tree = snapshot.decode_object()?;
+        Ok((snapshot, tree))
+    }
+
+    fn commit_cursor_completion(
+        &self,
+        path: &[String],
+        mut snapshot: CheckpointSnapshot,
+        first: Map<String, Value>,
+    ) -> Result<(), StateError> {
+        use state::progress::{plan_completion, same_completion_occurrence};
+
+        let store = self.state.store_ref();
+        let mut current = first.clone();
+        loop {
+            let append = plan_completion(&mut current, path)?;
+            let bytes = serde_json::to_vec(&current)?;
+            match store.replace_checkpoint_with_append(snapshot.version(), &bytes, &append)? {
+                CheckpointWrite::Applied => return Ok(()),
+                CheckpointWrite::Conflict => {
+                    snapshot = store.read_checkpoint()?;
+                    current = snapshot.decode_object()?;
+                    if !same_completion_occurrence(&first, &current, path) {
+                        return Err(StateError::Other(
+                            "cursor completion occurrence changed".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn ensure_scratchpad(&self) -> std::io::Result<PathBuf> {
         scratchpad::ensure(&self.scratchpad)?;
         Ok(self.scratchpad.path().to_path_buf())
@@ -1379,6 +1421,115 @@ mod tests {
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
 
     // Sandbox guards may span awaits: these tests use current-thread runtimes.
+
+    #[test]
+    fn completion_retries_parallel_sibling_change_on_original_backing() {
+        use state::progress::plan_completion;
+
+        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+        let store = gremlin.state.store_ref();
+        let initial = store.read_checkpoint().unwrap();
+        let mut seeded = initial.decode_object().unwrap();
+        seeded.insert(
+            "cursor".into(),
+            serde_json::json!({
+                "name": "parallel", "type": "parallel", "branches": {
+                    "target": {"name": "target", "type": "exec", "done": false},
+                    "sibling": {"name": "sibling", "type": "exec", "done": false}
+                }
+            }),
+        );
+        assert_eq!(
+            store
+                .replace_checkpoint(initial.version(), &serde_json::to_vec(&seeded).unwrap())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+        let path = vec!["branches".into(), "target".into()];
+        let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
+        assert_eq!(first["id"], gremlin.id.as_str());
+        let mut competing = first.clone();
+        let append =
+            plan_completion(&mut competing, &["branches".into(), "sibling".into()]).unwrap();
+        assert!(matches!(
+            store
+                .replace_checkpoint_with_append(
+                    snapshot.version(),
+                    &serde_json::to_vec(&competing).unwrap(),
+                    &append,
+                )
+                .unwrap(),
+            CheckpointWrite::Applied
+        ));
+        let before = store.read_checkpoint().unwrap().decode_object().unwrap();
+        assert_eq!(before["cursor"]["branches"]["target"]["done"], false);
+        assert_eq!(before["cursor"]["branches"]["sibling"]["done"], true);
+        let mut expected = before.clone();
+        plan_completion(&mut expected, &path).unwrap();
+
+        gremlin
+            .commit_cursor_completion(&path, snapshot, first)
+            .unwrap();
+
+        let mut after = store.read_checkpoint().unwrap().decode_object().unwrap();
+        assert_eq!(after["id"], gremlin.id.as_str());
+        assert_eq!(after["cursor"]["branches"]["target"]["done"], true);
+        assert_eq!(
+            after["cursor"]["branches"]["sibling"],
+            before["cursor"]["branches"]["sibling"]
+        );
+        expected.remove("stage_updated_at");
+        after.remove("stage_updated_at");
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn completion_rejects_competing_sequence_advance_without_writing() {
+        use state::progress::plan_completion;
+
+        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+        let store = gremlin.state.store_ref();
+        let initial = store.read_checkpoint().unwrap();
+        let mut seeded = initial.decode_object().unwrap();
+        seeded.insert(
+            "cursor".into(),
+            serde_json::json!({
+                "name": "sequence", "type": "sequence", "child_index": 0,
+                "child": {"name": "target", "type": "exec", "done": false}
+            }),
+        );
+        assert_eq!(
+            store
+                .replace_checkpoint(initial.version(), &serde_json::to_vec(&seeded).unwrap())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+        let path = vec!["child".into()];
+        let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
+        assert_eq!(first["id"], gremlin.id.as_str());
+        let mut competing = first.clone();
+        let append = plan_completion(&mut competing, &path).unwrap();
+        assert!(matches!(
+            store
+                .replace_checkpoint_with_append(
+                    snapshot.version(),
+                    &serde_json::to_vec(&competing).unwrap(),
+                    &append,
+                )
+                .unwrap(),
+            CheckpointWrite::Applied
+        ));
+        let before = store.read_checkpoint().unwrap();
+        let advanced = before.decode_object().unwrap();
+        assert_eq!(advanced["id"], gremlin.id.as_str());
+        assert_eq!(advanced["cursor"]["child_index"], 1);
+        assert!(advanced["cursor"].get("child").is_none());
+
+        assert!(gremlin
+            .commit_cursor_completion(&path, snapshot, first)
+            .is_err());
+        assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+    }
 
     #[tokio::test]
     async fn open_log_and_finished_read_the_store() {

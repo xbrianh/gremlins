@@ -1,9 +1,9 @@
 //! Filesystem-backed state storage and attempt lifecycle.
-use super::blob_names::validate_blob_name;
+use super::blob_names::{validate_blob_name, validate_blob_write_name};
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{
-    CancellationToken, Checkout, CheckpointSnapshot, CheckpointVersion, CheckpointWrite, Collision,
-    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
+    CancellationToken, Checkout, CheckpointAppend, CheckpointSnapshot, CheckpointVersion,
+    CheckpointWrite, Collision, MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{
@@ -160,6 +160,18 @@ impl FileSystemStateStore {
         self.root.path().join("state.json")
     }
 
+    // Caller holds the checkpoint lock through comparison and publication.
+    fn checkpoint_matches(
+        &self,
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+    ) -> Result<bool, StateError> {
+        let _: Map<String, Value> = serde_json::from_slice(replacement)?;
+        let current = self.read_checkpoint()?;
+        current.decode_object()?;
+        Ok(expected.matches(current.bytes()))
+    }
+
     pub(super) fn registry_path(&self) -> PathBuf {
         self.root.path().join("registry.json")
     }
@@ -268,7 +280,7 @@ impl FileSystemStateStore {
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
-        validate_blob_name(name)?;
+        validate_blob_write_name(name)?;
         let root = self.root.path().to_path_buf();
         let path = root.join(name);
         let writers = self.writers.clone();
@@ -308,10 +320,6 @@ impl StateStore for FileSystemStateStore {
         progress::enter(self, path, frame)
     }
 
-    fn cursor_complete(&self, path: &[String]) -> Result<(), StateError> {
-        progress::complete(self, path)
-    }
-
     async fn publish_stage_outputs(
         &self,
         local: &dyn StateStore,
@@ -343,14 +351,29 @@ impl StateStore for FileSystemStateStore {
         expected: &CheckpointVersion,
         replacement: &[u8],
     ) -> Result<CheckpointWrite, StateError> {
-        let _: Map<String, Value> = serde_json::from_slice(replacement)?;
         let path = self.state_file();
         let _lock = acquire_lock(&path)?;
-        let current = self.read_checkpoint()?;
-        current.decode_object()?;
-        if !expected.matches(current.bytes()) {
+        if !self.checkpoint_matches(expected, replacement)? {
             return Ok(CheckpointWrite::Conflict);
         }
+        durable_replace(&path, replacement)?;
+        Ok(CheckpointWrite::Applied)
+    }
+
+    fn replace_checkpoint_with_append(
+        &self,
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+        append: &CheckpointAppend,
+    ) -> Result<CheckpointWrite, StateError> {
+        append.checked_end()?;
+        let name = history::journal_name(append.stream())?;
+        let path = self.state_file();
+        let _lock = acquire_lock(&path)?;
+        if !self.checkpoint_matches(expected, replacement)? {
+            return Ok(CheckpointWrite::Conflict);
+        }
+        super::durable::durable_append(&path.with_file_name(name), append)?;
         durable_replace(&path, replacement)?;
         Ok(CheckpointWrite::Applied)
     }
@@ -360,8 +383,7 @@ impl StateStore for FileSystemStateStore {
         let mut state = read_state_json(Some(&path));
         // Never expose an incomplete provenance array as complete to rewind.
         if history::materialize(&path, &mut state).is_err() {
-            state.remove("progress_history_complete");
-            state.remove("progress_history");
+            history::suppress_failed_replay(&mut state);
         }
         state
     }
@@ -438,7 +460,7 @@ impl StateStore for FileSystemStateStore {
 
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
         use std::io::Write;
-        validate_blob_name(name)?;
+        validate_blob_write_name(name)?;
         let path = self.root.path().join(name);
         let parent = path
             .parent()
@@ -492,7 +514,7 @@ impl StateStore for FileSystemStateStore {
     }
 
     fn delete_blob(&self, name: &str) -> Result<(), StateError> {
-        validate_blob_name(name)?;
+        validate_blob_write_name(name)?;
         let path = self.root.path().join(name);
         let parent = path
             .parent()

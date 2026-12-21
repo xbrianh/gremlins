@@ -141,6 +141,58 @@ impl CheckpointVersion {
     }
 }
 
+/// Opaque identity for an executor-reserved append stream, not a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservedStream(u8);
+
+impl ReservedStream {
+    /// Opaque allocated slot, identifiable by equality rather than its value.
+    pub const SLOT_0: Self = Self(0);
+}
+
+/// Prepared nonempty stream suffix published atomically with a checkpoint boundary.
+/// Construction is executor-owned; backends consume the accessors without decoding
+/// history entries or deriving storage paths from the opaque slot identity.
+#[derive(Debug, Clone)]
+pub struct CheckpointAppend {
+    stream: ReservedStream,
+    committed_bytes: u64,
+    suffix: Vec<u8>,
+}
+
+impl CheckpointAppend {
+    pub(super) fn new(stream: ReservedStream, committed_bytes: u64, suffix: Vec<u8>) -> Self {
+        assert!(
+            !suffix.is_empty(),
+            "checkpoint append suffix must be nonempty"
+        );
+        Self {
+            stream,
+            committed_bytes,
+            suffix,
+        }
+    }
+
+    pub fn stream(&self) -> ReservedStream {
+        self.stream
+    }
+    pub fn committed_bytes(&self) -> u64 {
+        self.committed_bytes
+    }
+    /// Nonempty bytes to append after the committed prefix.
+    pub fn suffix(&self) -> &[u8] {
+        &self.suffix
+    }
+
+    pub fn checked_end(&self) -> Result<u64, StateError> {
+        let length = u64::try_from(self.suffix.len())
+            .map_err(|_| StateError::Other("checkpoint append length overflow".into()))?;
+        self.committed_bytes
+            .checked_add(length)
+            .ok_or_else(|| StateError::Other("checkpoint append boundary overflow".into()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointWrite {
     Applied,
@@ -322,14 +374,27 @@ pub trait StateStore: Send + Sync + Debug {
         replacement: &[u8],
     ) -> Result<CheckpointWrite, StateError>;
 
+    /// Compare under the state writer lock before touching the reserved stream.
+    /// On a match, reject a short committed prefix, truncate any uncommitted suffix,
+    /// append and durably sync it, then durably replace the checkpoint.
+    /// Conflict changes neither value. Errors may leave a suffix or a visible new
+    /// checkpoint; they are never conflicts and do not promise rollback.
+    /// Generic blob/stream reads expose raw bytes, including uncommitted suffixes;
+    /// only checkpoint-aware history readers restrict visibility to the boundary.
+    /// Generic mutation of reserved streams must be rejected. Backends map known
+    /// [`ReservedStream`] constants by equality, not by inspecting opaque values.
+    fn replace_checkpoint_with_append(
+        &self,
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+        append: &CheckpointAppend,
+    ) -> Result<CheckpointWrite, StateError>;
+
     /// Write `data` as `state.json` into the store's directory.
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
 
     /// Replace one cursor frame without overwriting independent branches.
     fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>;
-
-    /// Complete a frame and advance its enclosing sequence position.
-    fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>;
 
     /// Publish a primitive's produced bindings and progress in one durable snapshot.
     async fn publish_stage_outputs(

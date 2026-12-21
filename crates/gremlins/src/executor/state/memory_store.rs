@@ -1,8 +1,8 @@
 //! Directoryless state store shared by tests.
 
 use super::contracts::{
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, MissingArtifact, StateError,
-    StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
+    CheckpointAppend, CheckpointSnapshot, CheckpointVersion, CheckpointWrite, MissingArtifact,
+    StateError, StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
 };
 use super::fields::patch_map;
 use super::*;
@@ -35,6 +35,14 @@ struct MemoryData {
     stream_writers: std::collections::HashSet<String>,
     partial_stream_failure: Option<usize>,
     stream_writes_blocked: bool,
+}
+
+fn materialize_memory(data: &MemoryData, state: &mut Map<String, Value>) -> Result<(), StateError> {
+    let name = history::journal_name(history::JOURNAL_SLOT)?;
+    history::materialize_bytes(
+        state,
+        data.blobs.get(name).map(Vec::as_slice).unwrap_or(&[]),
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,7 +133,9 @@ impl MemoryStore {
         invalidate_finished: bool,
     ) -> Result<(), String> {
         let mut data = self.0.lock().unwrap();
-        if &data.state != expected {
+        let mut current = data.state.clone();
+        materialize_memory(&data, &mut current).map_err(|error| error.to_string())?;
+        if &current != expected {
             return Err("resume conflict: state changed since planning".into());
         }
         let mut next = data.state.clone();
@@ -158,9 +168,6 @@ impl StateStore for MemoryStore {
     fn cursor_enter(&self, _path: &[String], _frame: Value) -> Result<(), StateError> {
         unreachable!("resume publication tests do not execute stages")
     }
-    fn cursor_complete(&self, _path: &[String]) -> Result<(), StateError> {
-        unreachable!("resume publication tests do not execute stages")
-    }
     async fn publish_stage_outputs(
         &self,
         _local: &dyn StateStore,
@@ -178,7 +185,12 @@ impl StateStore for MemoryStore {
         unreachable!("resume publication tests do not execute stages")
     }
     fn state_tree(&self) -> Map<String, Value> {
-        self.0.lock().unwrap().state.clone()
+        let data = self.0.lock().unwrap();
+        let mut state = data.state.clone();
+        if materialize_memory(&data, &mut state).is_err() {
+            history::suppress_failed_replay(&mut state);
+        }
+        state
     }
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
         read_map_checkpoint(&self.0.lock().unwrap().state)
@@ -189,6 +201,30 @@ impl StateStore for MemoryStore {
         replacement: &[u8],
     ) -> Result<CheckpointWrite, StateError> {
         replace_map_checkpoint(&mut self.0.lock().unwrap().state, expected, replacement)
+    }
+    fn replace_checkpoint_with_append(
+        &self,
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+        append: &CheckpointAppend,
+    ) -> Result<CheckpointWrite, StateError> {
+        let next: Map<String, Value> = serde_json::from_slice(replacement)?;
+        append.checked_end()?;
+        let name = history::journal_name(append.stream())?;
+        let mut data = self.0.lock().unwrap();
+        if !expected.matches(read_map_checkpoint(&data.state)?.bytes()) {
+            return Ok(CheckpointWrite::Conflict);
+        }
+        let committed = usize::try_from(append.committed_bytes())
+            .map_err(|_| StateError::Other("reserved stream boundary overflow".into()))?;
+        if data.blobs.get(name).map_or(0, Vec::len) < committed {
+            return Err(StateError::Other("truncated reserved stream".into()));
+        }
+        let bytes = data.blobs.entry(name.into()).or_default();
+        bytes.truncate(committed);
+        bytes.extend_from_slice(append.suffix());
+        data.state = next;
+        Ok(CheckpointWrite::Applied)
     }
     fn write_state(&self, state: &Map<String, Value>) -> Result<(), StateError> {
         self.0.lock().unwrap().state = state.clone();
@@ -239,7 +275,7 @@ impl StateStore for MemoryStore {
         Ok(names)
     }
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
-        super::blob_names::validate_blob_name(name)?;
+        super::blob_names::validate_blob_write_name(name)?;
         let mut data = self.0.lock().unwrap();
         if !data.stream_writers.insert(name.to_owned()) {
             return Err(StateError::Other("stream already has a live writer".into()));
@@ -293,7 +329,10 @@ impl StateStore for MemoryStore {
         format!("memory-blob:{:p}/{name}", Arc::as_ptr(&self.0))
     }
     fn read_field(&self, field: &str) -> Option<Value> {
-        self.state_tree()
+        self.0
+            .lock()
+            .unwrap()
+            .state
             .get(field)
             .filter(|v| !v.is_null())
             .cloned()
@@ -325,7 +364,7 @@ impl StateStore for MemoryStore {
         Ok(())
     }
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
-        blob_names::validate_blob_name(name)?;
+        blob_names::validate_blob_write_name(name)?;
         let mut data = self.0.lock().unwrap();
         if data.blobs.contains_key(name) {
             return Ok(false);
@@ -334,7 +373,7 @@ impl StateStore for MemoryStore {
         Ok(true)
     }
     fn delete_blob(&self, name: &str) -> Result<(), StateError> {
-        blob_names::validate_blob_name(name)?;
+        blob_names::validate_blob_write_name(name)?;
         self.0.lock().unwrap().blobs.remove(name);
         Ok(())
     }

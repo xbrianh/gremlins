@@ -213,7 +213,7 @@ async fn run_stage_scoped(
 ) -> Result<(), RunError> {
     let cursor_path = sequence_cursor_path(sequences.len());
     if resume_frame(gremlin, sequences.len()).is_some_and(|frame| frame["done"] == true) {
-        gremlin.state.store_ref().cursor_complete(&cursor_path)?;
+        gremlin.complete_cursor(&cursor_path)?;
         gremlin.resume_cursor = None;
         return Ok(());
     }
@@ -279,7 +279,7 @@ async fn run_stage_scoped(
                     &invocation.corr_id(),
                     EventKind::info("skipped (artifact exists)"),
                 );
-                gremlin.state.store_ref().cursor_complete(&cursor_path)?;
+                gremlin.complete_cursor(&cursor_path)?;
                 gremlin.resume_cursor = None;
                 return Ok(());
             }
@@ -355,7 +355,7 @@ async fn run_stage_scoped(
     }
     if result.is_ok() && !is_leaf {
         gremlin.resume_cursor = None;
-        gremlin.state.store_ref().cursor_complete(&cursor_path)?;
+        gremlin.complete_cursor(&cursor_path)?;
     }
     if top_level {
         let line = match &result {
@@ -645,7 +645,7 @@ impl Gremlin {
         self.prepare_run(resume_from).await?;
         let outcome = self.execute_run(resume_from).await;
         if matches!(outcome, Ok(RunCompletion::Exit(0))) {
-            self.state.store_ref().cursor_complete(&[])?;
+            self.complete_cursor(&[])?;
         }
         let exit_code = outcome
             .as_ref()
