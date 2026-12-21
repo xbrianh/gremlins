@@ -408,6 +408,22 @@ pub(in crate::executor) fn discover_open_attempts(
         .collect()
 }
 
+/// Read a direct child of a prepared destination while its writer lock is held.
+/// A failed read is absence only when the entry itself is confirmed missing.
+pub(super) fn read_optional_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+                Ok(_) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn read_state_json(sf: Option<&Path>) -> Map<String, Value> {
     let Some(p) = sf else {
         return Map::new();

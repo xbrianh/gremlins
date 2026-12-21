@@ -3,8 +3,7 @@ use super::contracts::join_state_via_content;
 use super::contracts::{
     Checkout, Collision, DuplicateArtifact, MissingArtifact, StateError, StateStore,
 };
-use super::durable::read_state_json;
-use super::durable::{acquire_lock, durable_replace};
+use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
 use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, StateRoot};
 use super::progress;
 use super::scoping::ScopedFileSystemStateStore;
@@ -12,6 +11,14 @@ use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// Decode the base bindings under the destination's registry writer lock.
+pub(super) fn read_base_registry(path: &Path) -> Result<HashMap<String, String>, StateError> {
+    match read_optional_bytes(path)? {
+        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        None => Ok(HashMap::new()),
+    }
+}
 
 impl FileSystemStateStore {
     // --- registry helpers ---
@@ -81,20 +88,11 @@ impl FileSystemStateStore {
                 let _lock = acquire_lock(&rp)?;
                 let _state_lock = acquire_lock(&state_file)?;
                 check_writer(lease)?;
-                let mut data = match std::fs::read_to_string(&rp) {
-                    Ok(content) => serde_json::from_str::<HashMap<String, String>>(&content)
-                        .unwrap_or_else(|error| {
-                            log::error!("failed to parse {}: {error}", rp.display());
-                            HashMap::new()
-                        }),
-                    Err(error) => {
-                        if error.kind() != std::io::ErrorKind::NotFound {
-                            log::error!("failed to read {}: {error}", rp.display());
-                        }
-                        HashMap::new()
-                    }
+                let mut data = read_base_registry(&rp)?;
+                let mut state: Map<String, Value> = match read_optional_bytes(&state_file)? {
+                    Some(bytes) => serde_json::from_slice(&bytes)?,
+                    None => Map::new(),
                 };
-                let mut state = read_state_json(Some(&state_file));
                 progress::merge_outputs(&state, &mut data);
                 // Non-Send errors must not escape the blocking worker.
                 let result =

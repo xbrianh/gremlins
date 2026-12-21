@@ -1,4 +1,5 @@
 //! Durable execution progress and output publication share one state snapshot.
+use super::artifacts::read_base_registry;
 #[cfg(test)]
 use super::contracts::StateStore;
 use super::contracts::{CancellationToken, CheckpointAppend, DuplicateArtifact, StateError};
@@ -389,11 +390,7 @@ fn publish_sync(
         return Ok(());
     }
     check_cancel(lease, &cancellation)?;
-    let mut registry: HashMap<String, String> = match std::fs::read(&rp) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let mut registry = read_base_registry(&rp)?;
     merge_outputs(&state, &mut registry);
     let mut bindings = Vec::new();
     for (key, source, destination) in staged {

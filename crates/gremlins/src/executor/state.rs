@@ -1215,6 +1215,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commit_rejects_unreadable_binding_snapshots() {
+        for case in [
+            "malformed registry",
+            "malformed checkpoint",
+            "dangling registry",
+        ] {
+            let (tmp, _) = setup_registry();
+            let store = FileSystemStateStore::from_path(tmp.path().to_owned());
+            let registry = store.registry_path();
+            let checkpoint = store.state_file();
+            std::fs::write(&registry, br#"{"artifact://existing":"https://base"}"#).unwrap();
+            std::fs::write(
+                &checkpoint,
+                br#"{"published_outputs":{"artifact://existing":"https://override"}}"#,
+            )
+            .unwrap();
+            match case {
+                "malformed registry" => std::fs::write(&registry, b"{").unwrap(),
+                "malformed checkpoint" => std::fs::write(&checkpoint, b"{").unwrap(),
+                "dangling registry" => {
+                    std::fs::remove_file(&registry).unwrap();
+                    std::os::unix::fs::symlink("missing-registry", &registry).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let registry_before = if case == "dangling registry" {
+                None
+            } else {
+                Some(std::fs::read(&registry).unwrap())
+            };
+            let link_before = std::fs::read_link(&registry).ok();
+            let checkpoint_before = std::fs::read(&checkpoint).unwrap();
+
+            assert!(
+                store.commit("artifact://new", "https://new").await.is_err(),
+                "{case}"
+            );
+
+            if let Some(bytes) = registry_before {
+                assert_eq!(std::fs::read(&registry).unwrap(), bytes, "{case}");
+            }
+            assert_eq!(std::fs::read_link(&registry).ok(), link_before, "{case}");
+            assert_eq!(
+                std::fs::read(&checkpoint).unwrap(),
+                checkpoint_before,
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_commit_with_missing_file_succeeds() {
         let (tmp, artifact_dir) = setup_registry();
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
