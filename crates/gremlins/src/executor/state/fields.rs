@@ -1,31 +1,6 @@
 //! Persisted field defaults, updates, and timestamps.
 use serde_json::{Map, Value};
 
-/// Apply an entry update in place; removals never create or repair a map.
-pub(super) fn patch_map(
-    data: &mut Map<String, Value>,
-    key: &str,
-    entry_id: &str,
-    value: Option<Value>,
-) {
-    match value {
-        Some(value) => {
-            let field = data.entry(key).or_insert_with(|| Value::Object(Map::new()));
-            if !field.is_object() {
-                *field = Value::Object(Map::new());
-            }
-            if let Some(entries) = field.as_object_mut() {
-                entries.insert(entry_id.into(), value);
-            }
-        }
-        None => {
-            if let Some(entries) = data.get_mut(key).and_then(Value::as_object_mut) {
-                entries.remove(entry_id);
-            }
-        }
-    }
-}
-
 fn now_utc() -> libc::tm {
     let mut t: libc::time_t = 0;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

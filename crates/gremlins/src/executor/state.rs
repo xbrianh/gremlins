@@ -290,7 +290,6 @@ impl StateData {
     pub fn clear_stage_error(&self, attempt: &str) {
         clear_stage_error(self.store.as_ref(), attempt);
     }
-    delegate!(pub store, fn patch_parallel_attempt(&self, child_key: &str, attempt: &str));
 
     delegate!(pub store, fn publish_snapshot_conditional(&self, expected: &Map<String, Value>, definition: &[u8]) -> Result<(), String>);
     delegate!(pub store, fn publish_resume_conditional(&self, expected: &Map<String, Value>, fields: &Map<String, Value>, definition: Option<&[u8]>, metadata: &Map<String, Value>) -> Result<(), String>);
@@ -496,9 +495,6 @@ mod tests {
     use super::fields::as_i64;
     use super::*;
     use crate::test_support::with_sandbox;
-
-    // Intentionally generic backend key.
-    const TEST_MAP: &str = "test_map";
 
     fn seeded_attempt(sandbox: &crate::test_support::Sandbox) -> (PathBuf, StateData) {
         let path = seed(sandbox, "gr-test");
@@ -978,129 +974,6 @@ mod tests {
     }
 
     #[test]
-    fn map_entries_without_state_are_noops() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        store.patch_map_entry(TEST_MAP, "id", Some(Value::from(1)));
-        store.patch_map_entry(TEST_MAP, "id", None);
-        assert!(!store.state_file().exists());
-    }
-
-    #[test]
-    fn map_entries_concurrent_updates() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
-            store.patch_map_entry(
-                TEST_MAP,
-                "parent",
-                Some(serde_json::json!({"stage": "pipeline", "stage_type": "sequence"})),
-            );
-            std::thread::scope(|scope| {
-                for i in 0..24 {
-                    let store = &store;
-                    scope.spawn(move || {
-                        store.patch_map_entry(
-                            TEST_MAP,
-                            &format!("child-{i}"),
-                            Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
-                        )
-                    });
-                }
-            });
-            assert_eq!(
-                store
-                    .read_field(TEST_MAP)
-                    .unwrap()
-                    .as_object()
-                    .unwrap()
-                    .len(),
-                25
-            );
-            std::thread::scope(|scope| {
-                for i in 0..24 {
-                    let store = &store;
-                    scope.spawn(move || {
-                        if i % 2 == 0 {
-                            store.patch_map_entry(TEST_MAP, &format!("child-{i}"), None);
-                        } else {
-                            store.patch_map_entry(
-                                TEST_MAP,
-                                &format!("nested-{i}"),
-                                Some(serde_json::json!({"stage": "test", "stage_type": "exec"})),
-                            );
-                        }
-                    });
-                }
-            });
-            let active = store.read_field(TEST_MAP).unwrap();
-            assert_eq!(active.as_object().unwrap().len(), 25);
-            for i in 0..24 {
-                assert_eq!(active.get(format!("child-{i}")).is_some(), i % 2 != 0);
-                assert_eq!(active.get(format!("nested-{i}")).is_some(), i % 2 != 0);
-            }
-            assert_eq!(
-                active["parent"],
-                serde_json::json!({"stage": "pipeline", "stage_type": "sequence"})
-            );
-            assert_eq!(store.read_str("stage"), "implement");
-            store.patch(&[TEST_MAP.into()], &Map::new());
-            assert!(store.read_field(TEST_MAP).is_none());
-        });
-    }
-
-    #[test]
-    fn map_entries_repair_malformed_maps() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
-            for malformed in [
-                Value::Null,
-                Value::Bool(true),
-                serde_json::json!([]),
-                Value::from("bad"),
-            ] {
-                store.patch(&[], &Map::from_iter([(TEST_MAP.into(), malformed.clone())]));
-                store.patch_map_entry(
-                    TEST_MAP,
-                    "id",
-                    Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
-                );
-                assert_eq!(
-                    store.read_field(TEST_MAP).unwrap(),
-                    serde_json::json!({
-                        "id": {"stage": "build", "stage_type": "agent"}
-                    })
-                );
-                store.patch(&[], &Map::from_iter([(TEST_MAP.into(), malformed.clone())]));
-                store.patch_map_entry(TEST_MAP, "missing", None);
-                assert_eq!(read_state_json(Some(&sf)).get(TEST_MAP), Some(&malformed));
-            }
-        });
-    }
-
-    #[test]
-    fn removing_missing_map_entry_preserves_map() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
-            store.patch_map_entry(TEST_MAP, "missing", None);
-            assert!(store.read_field(TEST_MAP).is_none());
-
-            store.patch_map_entry(
-                TEST_MAP,
-                "id",
-                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
-            );
-            let active = store.read_field(TEST_MAP);
-            store.patch_map_entry(TEST_MAP, "missing", None);
-            assert_eq!(store.read_field(TEST_MAP), active);
-            store.patch_map_entry(TEST_MAP, "id", None);
-            assert_eq!(store.read_field(TEST_MAP), Some(serde_json::json!({})));
-        });
-    }
-
-    #[test]
     fn state_data_new_creates_dir_and_writes_state() {
         with_sandbox(None, |sandbox| {
             let mut payload = Map::new();
@@ -1170,17 +1043,6 @@ mod tests {
             assert_eq!(read_state_json(Some(&sf)).get("counter").unwrap(), 1);
             let state_dir = sf.parent().unwrap();
             assert!(state_dir.join("state.json.lock").exists());
-        });
-    }
-
-    #[test]
-    fn parallel_attempt_patch() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            d.patch_parallel_attempt("bail-child", "attempt-bail");
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw["parallel_attempts"]["bail-child"], "attempt-bail");
         });
     }
 
@@ -1775,11 +1637,17 @@ mod tests {
                     let store = FileSystemStateStore::create(id, &initial, false).unwrap();
 
                     if name == "preserved_keys" {
-                        store.patch_map_entry(
-                            ACTIVE_INVOCATIONS,
-                            "parent",
-                            Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
-                        );
+                        store
+                            .try_patch(
+                                &[],
+                                &Map::from_iter([(
+                                    ACTIVE_INVOCATIONS.into(),
+                                    serde_json::json!({
+                                        "parent": {"stage": "build", "stage_type": "agent"}
+                                    }),
+                                )]),
+                            )
+                            .unwrap();
                         let ordinary = store.fork("gr-child").await.unwrap();
                         assert!(
                             ordinary.read_field(ACTIVE_INVOCATIONS).is_none(),
@@ -2428,43 +2296,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_store_map_entries_bail_and_virtual_open() {
+    async fn memory_store_bail_and_virtual_open() {
         let store = memory_store::MemoryStore::default();
         store.publish_blob_if_absent("state.json", b"{}").unwrap();
-        store.patch_map_entry("map", "missing", None);
-        assert!(store.read_field("map").is_none());
-        for malformed in [
-            Value::Null,
-            Value::Bool(true),
-            serde_json::json!([]),
-            Value::from("bad"),
-        ] {
-            store.patch(&[], &Map::from_iter([("map".into(), malformed.clone())]));
-            store.patch_map_entry("map", "missing", None);
-            assert_eq!(
-                store.read_checkpoint().unwrap().decode_object().unwrap()["map"],
-                malformed
-            );
-            assert_eq!(
-                store.read_field("map"),
-                (!malformed.is_null()).then_some(malformed)
-            );
-            store.patch_map_entry("map", "a", Some(Value::from(1)));
-            store.patch_map_entry("map", "b", Some(Value::Null));
-            store.patch_map_entry("map", "a", Some(Value::from(2)));
-            assert_eq!(
-                store.read_checkpoint().unwrap().decode_object().unwrap()["map"]["b"],
-                Value::Null
-            );
-            assert_eq!(
-                store.read_field("map"),
-                Some(serde_json::json!({"a": 2, "b": null}))
-            );
-            store.patch_map_entry("map", "missing", None);
-            store.patch_map_entry("map", "a", None);
-            store.patch_map_entry("map", "b", None);
-            assert_eq!(store.read_field("map"), Some(serde_json::json!({})));
-        }
         store
             .try_patch(
                 &[],

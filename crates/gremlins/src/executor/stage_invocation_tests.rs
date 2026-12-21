@@ -152,10 +152,9 @@ impl Fixture {
         let node = self.node.clone();
         self.cancel = CancelToken::new();
         let token = self.cancel.clone();
-        let (run, store) = (&self.trace.run, self.store.clone());
         let invocation = self
             .chat
-            .then(|| StageInvocation::new(run, TURN, "agent", Some("turn-0001"), store));
+            .then(|| StageInvocation::new(&g, TURN, "agent", Some("turn-0001")));
         if let Some(invocation) = &invocation {
             let id = &invocation.stage_run_id;
             let active = json!(active_invocations(&*self.store));

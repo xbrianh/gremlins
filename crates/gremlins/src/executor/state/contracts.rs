@@ -550,18 +550,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// Merge fields under the state lock, reporting read and write failures.
     fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>;
 
-    /// Atomically update one map entry, preserving sibling entries and empty objects.
-    /// Inserts replace missing or malformed maps; removals leave them untouched.
-    /// Backends must serialize the entire update with other state mutations.
-    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>);
-
-    /// Record a child attempt without replacing sibling attempts.
-    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str) {
-        if !attempt.is_empty() {
-            self.patch_map_entry("parallel_attempts", child_key, Some(Value::from(attempt)));
-        }
-    }
-
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
 
     /// Read the usage checkpoint, returning None only when it is absent.

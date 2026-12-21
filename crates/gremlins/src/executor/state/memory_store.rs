@@ -4,7 +4,6 @@ use super::contracts::{
     CheckpointAppend, CheckpointSnapshot, CheckpointVersion, CheckpointWrite, MissingArtifact,
     StateError, StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
 };
-use super::fields::patch_map;
 use super::*;
 use std::sync::Mutex;
 
@@ -352,9 +351,6 @@ impl StateStore for MemoryStore {
         }
         data.state.extend(fields.clone());
         Ok(())
-    }
-    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
-        patch_map(&mut self.0.lock().unwrap().state, key, entry_id, value);
     }
     fn clear_finished(&self) -> Result<(), String> {
         self.0.lock().unwrap().blobs.remove("finished");

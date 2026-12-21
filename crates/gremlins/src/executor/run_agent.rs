@@ -1326,11 +1326,10 @@ mod tests {
             .0;
         assert_eq!(prepared.model.as_deref(), Some("review-captured"));
         let invocation = StageInvocation::new_with_model(
-            fixture.gremlin.id.as_str(),
+            &fixture.gremlin,
             node.name(),
             &node,
             None,
-            fixture.gremlin.state.store_handle(),
             Some(resolved.client.to_string()),
         );
         let ExecutorStage::Agent { stage, .. } = &mut node else {
@@ -1373,11 +1372,10 @@ mod tests {
         let client = fixture.gremlin.resolve_agent_client(&node, None).await;
         let expected = client.as_ref().unwrap().client.to_string();
         let invocation = crate::executor::stage_boundary::StageInvocation::new_with_model(
-            fixture.gremlin.id.as_str(),
+            &fixture.gremlin,
             node.name(),
             &node,
             None,
-            fixture.gremlin.state.store_handle(),
             Some(expected.clone()),
         );
         // No backend exists for this new selection. Re-resolving at dispatch

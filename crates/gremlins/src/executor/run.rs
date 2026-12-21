@@ -26,7 +26,9 @@ use crate::model_uri::ModelURI;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
 use crate::executor::state;
-use crate::executor::state::contracts::{StateStore, ACTIVE_INVOCATIONS};
+use crate::executor::state::contracts::StateStore;
+#[cfg(test)]
+use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 use crate::executor::state::progress::{cursor_frame, sequence_cursor_path};
 use crate::executor::RunError;
 use indexmap::IndexMap;
@@ -241,14 +243,8 @@ async fn run_stage_scoped(
                 None
             };
             let model = super::model_resolution::stage_event_model(client.as_ref());
-            let invocation = StageInvocation::new_with_model(
-                gremlin.id.as_str(),
-                &invocation_path,
-                stage,
-                None,
-                gremlin.state.store_handle(),
-                model,
-            );
+            let invocation =
+                StageInvocation::new_with_model(gremlin, &invocation_path, stage, None, model);
             (invocation, client)
         }
     };
@@ -652,9 +648,7 @@ impl Gremlin {
 
     async fn prepare_run(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
         self.ensure_run_log();
-        self.state
-            .store_ref()
-            .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
+        self.clear_stale_active_invocations();
         // Replay an interrupted projection even when this run only uses exec
         // stages and never starts an accounting collector.
         state::usage_journal::recover(self.state.store_handle()).await?;
@@ -875,11 +869,17 @@ mod tests {
     async fn run_clears_stale_active_invocations_before_accounting_failure() {
         let (_sandbox, gremlin) = stage_fixture([]);
         let stale = serde_json::json!({"stage": "interrupted-stage", "stage_type": "exec"});
-        gremlin.state.store_ref().patch_map_entry(
-            ACTIVE_INVOCATIONS,
-            "stale-execution",
-            Some(stale.clone()),
-        );
+        gremlin
+            .state
+            .store_ref()
+            .try_patch(
+                &[],
+                &Map::from_iter([(
+                    ACTIVE_INVOCATIONS.into(),
+                    serde_json::json!({"stale-execution": stale.clone()}),
+                )]),
+            )
+            .unwrap();
         assert_eq!(
             gremlin.state.read_field(ACTIVE_INVOCATIONS).unwrap(),
             serde_json::json!({"stale-execution": stale})

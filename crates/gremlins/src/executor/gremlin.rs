@@ -26,6 +26,8 @@
 //! redirect the harness's own paths.
 
 mod definition_read;
+mod invocations;
+pub(in crate::executor) use invocations::InvocationRegistration;
 mod fork;
 mod land;
 mod launch;
@@ -538,11 +540,6 @@ impl TerminalOwner {
                 CheckpointWrite::Conflict => continue,
             }
         }
-    }
-
-    /// A registered chat may redrive only after its previous producers have exited.
-    pub(in crate::executor) fn clear_stale_active_invocations(&self) {
-        self.store.patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
     }
 
     /// Capture the recorded model after stop's producer and accounting barriers.
@@ -1512,11 +1509,15 @@ mod tests {
             status: &str,
         ) {
             seed_terminal_identity(store);
-            store.patch_map_entry(
-                ACTIVE_INVOCATIONS,
-                "running",
-                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
-            );
+            store
+                .try_patch(
+                    &[],
+                    &serde_json::from_value(serde_json::json!({
+                        ACTIVE_INVOCATIONS: {"running": {"stage": "build", "stage_type": "agent"}}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
             Gremlin::publish_terminal_state("gr-terminal-test", store, exit_code).unwrap();
             assert!(store.read_field(ACTIVE_INVOCATIONS).is_none());
             assert!(store.exists(FINISHED_MARKER));

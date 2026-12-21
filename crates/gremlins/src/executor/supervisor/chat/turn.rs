@@ -31,7 +31,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use super::super::rpc::ReplyWriter as SharedWriter;
@@ -42,6 +44,7 @@ use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
+#[cfg(test)]
 use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
@@ -84,10 +87,7 @@ async fn spawn_chat_gremlin_inner(
     redrive: bool,
 ) -> Option<ChatGremlinHandle> {
     if !redrive {
-        gremlin
-            .state
-            .store_ref()
-            .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
+        gremlin.clear_stale_active_invocations();
     }
 
     let id = gremlin.id.to_string();
@@ -507,11 +507,10 @@ async fn run_turn(
     };
     let model = crate::executor::model_resolution::stage_event_model(client.as_ref());
     let invocation = StageInvocation::new_with_model(
-        id,
+        &gremlin,
         &stage_path(&[], stage.name()),
         &stage,
         runner.turn.as_deref(),
-        gremlin.state.store_handle(),
         model,
     );
     runner.bind_corr(invocation.corr_id());
@@ -871,14 +870,18 @@ mod tests {
         )
         .unwrap();
         let store = gremlin.state.store_handle();
-        store.patch_map_entry(
-            ACTIVE_INVOCATIONS,
-            "stale-execution",
-            Some(serde_json::json!({
-                "stage": "chat-0001",
-                "stage_type": "agent",
-            })),
-        );
+        store
+            .try_patch(
+                &[],
+                &Map::from_iter([(
+                    ACTIVE_INVOCATIONS.into(),
+                    serde_json::json!({"stale-execution": {
+                        "stage": "chat-0001",
+                        "stage_type": "agent",
+                    }}),
+                )]),
+            )
+            .unwrap();
         assert_eq!(
             store.read_field(ACTIVE_INVOCATIONS),
             Some(serde_json::json!({

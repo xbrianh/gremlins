@@ -18,6 +18,7 @@ semantics. Keep those seams intact.
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
 | `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
 | `gremlin/resume.rs` | `ResumeModelInput` and `Gremlin::prepare_resume_claimed`: config, recovery, snapshot-based resume/model/cursor planning, and conditional publication or rewind fork. |
@@ -35,7 +36,7 @@ semantics. Keep those seams intact.
 | `chat_conversation.rs` | Chat turn serialization, persistence, history reads, and compaction storage through `StateStore`. |
 | `model_resolution.rs` | Stage model precedence and client resolution, using runtime configuration and state inputs. |
 | `run_exec.rs` | Exec stage runner: thin wrapper around `prepare_exec` + `run_shell` + `commit_exec` from `exec_runner`. |
-| `stage_boundary.rs` | `StageInvocation` guard: assigns exact invocation identity, emits a starting `StageBoundary` before content, and closes it on drop (including cancellation). `stage_type` is descriptive, not input authority. |
+| `stage_boundary.rs` | Worker-bound `StageInvocation` guard: assigns exact execution identity, attempts registration before the active boundary and synchronously consumes opaque retirement before the inactive boundary, including cancellation. It retains no writable storage. `stage_type` is descriptive, not input authority. |
 | `socket.rs` | Unix-domain socket + daemon lock helpers. Lives in `executor::socket`. The socket lives at `$state_root/executor.sock`. |
 | `exec_runner.rs` | Exec leaf execution: `prepare_exec`, `run_shell`, and `commit_exec`. Owns `ExecPrepared` and `ExecError`. |
 | `bootstrap.rs` | Worktree bootstrap: `bootstrap.bind` source bindings, `bootstrap.launch_cmds`, per-worktree `bootstrap.cmds`, and launch-only `bootstrap.outputs` registration. |
@@ -138,6 +139,46 @@ selection, the fallback order is:
 3. Selected default profile's `model-by-stage` (exact → longest prefix).
 4. `default-model-by-stage` runtime config (exact → longest prefix).
 5. Definition `default_model`.
+
+### Active invocation ownership
+
+`StageInvocation` owns execution identity and boundary order, not checkpoint access.
+Persistent construction takes the worker and retains only its opaque, non-cloneable
+registration, without borrowing the worker across dispatch. `Gremlin` owns the exact
+backing, recorded run ID, original checkpoint attempt (including absent versus null),
+execution ID and expected `{stage, stage_type}` payload. It never reselects by ID.
+
+Registration, retirement and stale reset share a private checked mutation loop:
+`read_checkpoint` and `decode_object` validate identity and attempt; each actual edit
+serializes a complete candidate and calls `replace_checkpoint` with that observation's
+version. Only explicit `Conflict` retries, without a retry cap, using a fresh candidate
+and version while preserving unrelated fields, journal boundary and sibling entries.
+Other failures, including uncertain publication, never retry the mutation.
+
+Insertion repairs absent or non-object maps but never overwrites an occupied execution
+ID or adopts its cleanup. Retirement removes only its exact matching payload, leaves
+missing or malformed maps untouched, and retains an empty object after the last removal.
+A replacement payload is a conflict, not removal authority. An uncertain insertion write
+retains cleanup responsibility only after observing a vacant key and attempting publication;
+retirement is a separate cleanup operation, not an insertion retry. Initial read failures,
+identity mismatches and occupied IDs grant no cleanup authority.
+
+Drop synchronously consumes retirement before publishing inactive, including abort,
+unwind and never-polled task destruction; it never spawns cleanup or waits on async
+locks. The existing chat producer must outlive guard destruction, and its single guard
+moves through the admitted producer barrier without registering again. Every failed
+mutation reports operation, run ID, execution ID when applicable and cause through
+external `log::warn!`. These display-only failures remain nonfatal: they do not write
+run logs, emit extra events, suppress boundaries or alter stage errors.
+
+Named `Gremlin::clear_stale_active_invocations` resets precede accounting recovery and
+fresh chat registration. Registered redrive uses `TerminalOwner`'s named reset under
+its existing membership/producer exclusion before token replacement. Reset removes
+the entire key, including malformed values; a missing key needs no replacement. On
+conflict it rejects a changed invocation map rather than erasing newly admitted work.
+Reset failures preserve startup, redrive and accounting outcomes. Terminal publication
+remains a separate decision and clears the key with the terminal fields in its guarded
+transaction.
 
 ### State and artifacts
 

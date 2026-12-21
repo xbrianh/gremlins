@@ -15,7 +15,7 @@ use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
 use super::durable::{blob_fault, BlobFault, BlobOperation};
 use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
-use super::fields::{as_i64, default_for, patch_map};
+use super::fields::{as_i64, default_for};
 use super::{history, progress, projection, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
@@ -587,16 +587,6 @@ impl StateStore for FileSystemStateStore {
             }
             data.extend(fields.clone());
         })
-    }
-
-    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
-        let sf = self.state_file();
-        if !sf.exists() {
-            return;
-        }
-        let _ = locked_update(&sf, |data| {
-            patch_map(data, key, entry_id, value);
-        });
     }
 
     fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
