@@ -35,6 +35,8 @@ pub(super) struct AppendWriter {
     directory_synced: bool,
     #[cfg(test)]
     hook: Option<WriteHook>,
+    #[cfg(test)]
+    close_observation: Option<super::resume_history_fixture::CloseObservation>,
 }
 
 impl AppendWriter {
@@ -61,6 +63,8 @@ impl AppendWriter {
             flushing: None,
             poisoned: false,
             directory: path.parent().unwrap().to_path_buf(),
+            #[cfg(test)]
+            close_observation: super::resume_history_fixture::command_close(&root, &path),
             root,
             directory_synced: false,
             #[cfg(test)]
@@ -172,7 +176,23 @@ impl StreamWriter for AppendWriter {
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), StateError> {
-        self.flush().await
+        #[cfg(not(test))]
+        {
+            self.flush().await
+        }
+        #[cfg(test)]
+        {
+            let observation = self.close_observation.take();
+            if let Some(observation) = &observation {
+                observation.entering().await;
+            }
+            self.flush().await?;
+            drop(self);
+            if let Some(observation) = observation {
+                observation.succeeded();
+            }
+            Ok(())
+        }
     }
 }
 

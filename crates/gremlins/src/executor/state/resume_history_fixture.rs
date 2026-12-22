@@ -4,10 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex, OnceLock,
+};
+
+use tokio::sync::Notify;
 
 use serde_json::{json, Map, Value};
 
-use super::{contracts::StateStore, durable, filesystem::FileSystemStateStore};
+use super::{
+    contracts::{StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER},
+    durable,
+    filesystem::FileSystemStateStore,
+};
 
 const ACCEPTANCE_HISTORY: &[u8] = b"historical bytes\n\0";
 
@@ -69,6 +79,97 @@ impl std::fmt::Debug for RecordSnapshot {
 }
 
 impl AttemptPin {
+    pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
+        self.register_terminal(TerminalFault::None, false)
+    }
+
+    pub(in crate::executor) fn arrange_terminal_patch_failure(&self) -> TerminalObservation {
+        self.register_terminal(TerminalFault::Patch, false)
+    }
+
+    pub(in crate::executor) fn arrange_terminal_marker_failure(&self) -> TerminalObservation {
+        self.register_terminal(TerminalFault::Marker, false)
+    }
+
+    pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
+        self.register_terminal(TerminalFault::None, true)
+    }
+
+    fn register_terminal(&self, fault: TerminalFault, gate: bool) -> TerminalObservation {
+        let state = Arc::new(TerminalState {
+            fault,
+            gate,
+            marker_attempts: AtomicUsize::new(0),
+            pid: AtomicUsize::new(0),
+            closing: Notify::new(),
+            release_close: Notify::new(),
+            closed: AtomicUsize::new(0),
+            drains: AtomicUsize::new(0),
+        });
+        let inserted = {
+            let mut table = observations().lock().unwrap();
+            match table.entry(self.directory.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(state.clone());
+                    true
+                }
+                std::collections::btree_map::Entry::Occupied(_) => false,
+            }
+        };
+        // Panic outside the lock: a duplicate must not poison the registry.
+        assert!(inserted, "attempt already has a terminal observation");
+        TerminalObservation {
+            directory: self.directory.clone(),
+            state,
+        }
+    }
+
+    pub(in crate::executor) fn publish_final(&self) {
+        let store = FileSystemStateStore::from_path(self.directory.clone());
+        assert!(store
+            .publish_blob_if_absent("final", b"complete")
+            .expect("publish final blob"));
+    }
+
+    pub(in crate::executor) fn assert_final(&self) {
+        let store = FileSystemStateStore::from_path(self.directory.clone());
+        assert_eq!(
+            store.read_blob("final").expect("read final blob"),
+            b"complete"
+        );
+    }
+
+    pub(in crate::executor) fn assert_terminal(&self, status: &str, exit: i64) {
+        let record = strict_record(&self.directory);
+        assert_eq!(record.get("status").and_then(Value::as_str), Some(status));
+        assert_eq!(record.get("exit_code").and_then(Value::as_i64), Some(exit));
+        assert!(!record.contains_key(ACTIVE_INVOCATIONS));
+    }
+
+    pub(in crate::executor) fn assert_terminal_end_time(&self) {
+        assert!(strict_record(&self.directory)
+            .get("ended_at")
+            .is_some_and(Value::is_string));
+    }
+
+    pub(in crate::executor) fn assert_nonterminal(&self) {
+        let record = strict_record(&self.directory);
+        assert!(record.get("exit_code").is_none_or(Value::is_null));
+        assert!(record.get("ended_at").is_none_or(Value::is_null));
+        assert_ne!(record.get("status").and_then(Value::as_str), Some("done"));
+        assert_ne!(
+            record.get("status").and_then(Value::as_str),
+            Some("stopped")
+        );
+    }
+
+    pub(in crate::executor) fn assert_no_finished_marker(&self) {
+        let store = FileSystemStateStore::from_path(self.directory.clone());
+        assert!(!store
+            .try_exists(FINISHED_MARKER)
+            .expect("check finished marker existence"));
+    }
+
     pub(in crate::executor) fn select(id: &str) -> Self {
         let directory = durable::latest_attempt_dir(id).expect("select latest attempt");
         let record = strict_record(&directory);
@@ -353,6 +454,194 @@ impl RejectionFixture {
 
     pub(in crate::executor) fn original_cursor(&self) {
         durable::write_state(&self.directory, &self.original).expect("restore original record");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalFault {
+    None,
+    Patch,
+    Marker,
+}
+
+struct TerminalState {
+    fault: TerminalFault,
+    gate: bool,
+    marker_attempts: AtomicUsize,
+    pid: AtomicUsize,
+    closing: Notify,
+    release_close: Notify,
+    closed: AtomicUsize,
+    drains: AtomicUsize,
+}
+
+/// Owns only fixture registration, never a store or a writer.
+pub(in crate::executor) struct TerminalObservation {
+    directory: PathBuf,
+    state: Arc<TerminalState>,
+}
+
+fn observations() -> &'static Mutex<BTreeMap<PathBuf, Arc<TerminalState>>> {
+    static TABLE: OnceLock<Mutex<BTreeMap<PathBuf, Arc<TerminalState>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn observation(root: &Path) -> Option<Arc<TerminalState>> {
+    observations().lock().unwrap().get(root).cloned()
+}
+
+impl Drop for TerminalObservation {
+    fn drop(&mut self) {
+        {
+            let mut table = observations().lock().unwrap();
+            if table
+                .get(&self.directory)
+                .is_some_and(|state| Arc::ptr_eq(state, &self.state))
+            {
+                table.remove(&self.directory);
+            }
+        }
+        // Also unblock a retained close observation when a test unwinds.
+        self.state.release_close.notify_one();
+    }
+}
+
+impl TerminalObservation {
+    pub(in crate::executor) fn marker_attempts(&self) -> usize {
+        self.state.marker_attempts.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::executor) fn record_command_pid(&self, pid: usize) {
+        assert!(
+            pid > 0 && libc::pid_t::try_from(pid).is_ok(),
+            "invalid command PID"
+        );
+        self.state.pid.store(pid, Ordering::SeqCst);
+    }
+
+    pub(in crate::executor) async fn wait_for_command_close(&self) {
+        self.state.closing.notified().await;
+    }
+
+    pub(in crate::executor) fn release_command_close(&self) {
+        self.state.release_close.notify_one();
+    }
+
+    pub(in crate::executor) fn assert_command_reaped(&self) {
+        self.state.assert_command_reaped();
+    }
+
+    pub(in crate::executor) fn successful_command_closes(&self) -> usize {
+        self.state.closed.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::executor) fn drains(&self) -> usize {
+        self.state.drains.load(Ordering::SeqCst)
+    }
+}
+
+impl TerminalState {
+    fn assert_command_reaped(&self) {
+        let pid = self.pid.load(Ordering::SeqCst);
+        assert!(pid > 0, "command PID was not recorded");
+        assert_eq!(
+            unsafe { libc::kill(pid as libc::pid_t, 0) },
+            -1,
+            "command still alive"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}
+
+fn injected_terminal_error(operation: &str) -> StateError {
+    StateError::Io(std::io::Error::other(format!(
+        "injected terminal {operation} failure"
+    )))
+}
+
+pub(super) fn observe_checkpoint(root: &Path, bytes: &[u8]) -> Result<(), StateError> {
+    let Some(state) = observation(root) else {
+        return Ok(());
+    };
+    if state.fault != TerminalFault::Patch {
+        return Ok(());
+    }
+    let candidate: Map<String, Value> = serde_json::from_slice(bytes)?;
+    let terminal = candidate
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|exit| {
+            candidate.get("status").and_then(Value::as_str)
+                == Some(if exit == 0 { "done" } else { "stopped" })
+        })
+        && candidate.get("ended_at").is_some_and(Value::is_string)
+        && !candidate.contains_key(ACTIVE_INVOCATIONS);
+    if terminal {
+        return Err(injected_terminal_error("patch"));
+    }
+    Ok(())
+}
+
+pub(super) fn observe_publication(root: &Path, name: &str) -> Result<(), StateError> {
+    let Some(state) = observation(root) else {
+        return Ok(());
+    };
+    if name == FINISHED_MARKER {
+        state.marker_attempts.fetch_add(1, Ordering::SeqCst);
+        if state.fault == TerminalFault::Marker {
+            return Err(injected_terminal_error("marker"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn observe_drain(root: &Path) {
+    let Some(state) = observation(root) else {
+        return;
+    };
+    if state.gate {
+        state.assert_command_reaped();
+        assert_eq!(
+            state.closed.load(Ordering::SeqCst),
+            1,
+            "pump not joined before drain"
+        );
+        state.drains.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub(super) struct CloseObservation {
+    state: Arc<TerminalState>,
+}
+
+pub(super) fn command_close(root: &Path, path: &Path) -> Option<CloseObservation> {
+    let state = observation(root)?;
+    if !state.gate {
+        return None;
+    }
+    let remainder = path
+        .strip_prefix(root)
+        .ok()?
+        .strip_prefix("command_logs")
+        .ok()?;
+    if remainder.as_os_str().is_empty() {
+        return None;
+    }
+    Some(CloseObservation { state })
+}
+
+impl CloseObservation {
+    pub(super) async fn entering(&self) {
+        self.state.closing.notify_one();
+        self.state.release_close.notified().await;
+    }
+
+    /// Called only after successful real close and release of the real writer.
+    pub(super) fn succeeded(&self) {
+        self.state.closed.fetch_add(1, Ordering::SeqCst);
     }
 }
 

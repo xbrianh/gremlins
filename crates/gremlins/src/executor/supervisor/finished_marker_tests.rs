@@ -1,4 +1,5 @@
 use std::{
+    io::Read,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -6,20 +7,10 @@ use std::{
     },
 };
 
-use serde_json::{Map, Value};
-
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
-    executor::gremlin::GremlinView,
-    executor::state::{
-        contracts::{
-            CheckpointAppend, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
-            CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, LockedNamespace,
-            MissingArtifact, StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
-        },
-        StateData,
-    },
+    executor::{gremlin::GremlinView, state::AttemptPin},
     model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
     test_support::Sandbox,
@@ -32,248 +23,18 @@ use super::{
     run_registry::{LaunchOutcome, RunRegistry},
 };
 
-#[derive(Debug)]
-struct CountingStore {
-    inner: Arc<dyn StateStore + Send + Sync>,
-    terminal_writes: Arc<AtomicUsize>,
-    fault: TerminalFault,
-    command_probe: Option<Arc<CommandProbe>>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalFault {
-    #[default]
-    None,
     Patch,
     Marker,
-}
-
-fn injected_error(operation: &str) -> StateError {
-    StateError::Io(std::io::Error::other(format!(
-        "injected terminal {operation} failure"
-    )))
-}
-
-#[derive(Debug, Default)]
-struct CommandProbe {
-    pid: AtomicUsize,
-    closing: tokio::sync::Notify,
-    release_close: tokio::sync::Notify,
-    closed: AtomicUsize,
-    drains: AtomicUsize,
-}
-
-impl CommandProbe {
-    fn assert_reaped(&self) {
-        let pid = self.pid.load(Ordering::SeqCst) as libc::pid_t;
-        assert!(pid > 0);
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "command still alive");
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
-}
-
-struct GatedCommandWriter {
-    inner: Box<dyn crate::executor::state::contracts::StreamWriter>,
-    probe: Arc<CommandProbe>,
-}
-
-#[async_trait::async_trait]
-impl crate::executor::state::contracts::StreamWriter for GatedCommandWriter {
-    async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError> {
-        self.inner.write(bytes).await
-    }
-    async fn flush(&mut self) -> Result<(), StateError> {
-        self.inner.flush().await
-    }
-    async fn sync(&mut self) -> Result<(), StateError> {
-        self.inner.sync().await
-    }
-    async fn close(self: Box<Self>) -> Result<(), StateError> {
-        self.probe.closing.notify_one();
-        self.probe.release_close.notified().await;
-        self.inner.close().await?;
-        self.probe.closed.store(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-// The state module's private delegation macro, limited to the sync form needed here.
-macro_rules! delegate {
-    ($field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)?) => {
-        fn $name(&self $(, $arg: $aty)*) $(-> $ret)? {
-            self.$field.$name($($arg),*)
-        }
-    };
-}
-
-#[async_trait::async_trait]
-impl StateStore for CountingStore {
-    async fn append_stream(
-        &self,
-        name: &str,
-    ) -> Result<Box<dyn crate::executor::state::contracts::StreamWriter>, StateError> {
-        let writer = self.inner.append_stream(name).await?;
-        if name.starts_with("command_logs/") {
-            if let Some(probe) = &self.command_probe {
-                return Ok(Box::new(GatedCommandWriter {
-                    inner: writer,
-                    probe: probe.clone(),
-                }));
-            }
-        }
-        Ok(writer)
-    }
-    fn read_stream(
-        &self,
-        name: &str,
-        range: std::ops::Range<u64>,
-    ) -> Result<crate::executor::state::contracts::StreamChunk, StateError> {
-        self.inner.read_stream(name, range)
-    }
-
-    async fn drain_writers(&self) {
-        if let Some(probe) = &self.command_probe {
-            probe.assert_reaped();
-            assert_eq!(
-                probe.closed.load(Ordering::SeqCst),
-                1,
-                "pump not joined before drain"
-            );
-            probe.drains.fetch_add(1, Ordering::SeqCst);
-        }
-        self.inner.drain_writers().await;
-    }
-    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
-        self.inner.lock_namespace().await
-    }
-
-    async fn reserve_checkpoint_writer(
-        &self,
-    ) -> Result<crate::executor::state::contracts::RegisteredCheckpointWriter, StateError> {
-        self.inner.reserve_checkpoint_writer().await
-    }
-
-    delegate!(inner, fn recover_checkpoint(&self) -> Result<CheckpointRecovery, StateError>);
-    delegate!(inner, fn replace_checkpoint_durable(&self, replacement: &DurableCheckpointReplacement) -> Result<CheckpointWrite, StateError>);
-    delegate!(inner, fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>);
-    fn replace_checkpoint(
-        &self,
-        expected: &CheckpointVersion,
-        bytes: &[u8],
-    ) -> Result<CheckpointWrite, StateError> {
-        let candidate: Map<String, Value> = serde_json::from_slice(bytes)?;
-        let terminal = candidate
-            .get("exit_code")
-            .and_then(Value::as_i64)
-            .is_some_and(|exit| {
-                candidate.get("status").and_then(Value::as_str)
-                    == Some(if exit == 0 { "done" } else { "stopped" })
-            })
-            && candidate.get("ended_at").is_some_and(Value::is_string)
-            && !candidate.contains_key(ACTIVE_INVOCATIONS);
-        if terminal && self.fault == TerminalFault::Patch {
-            return Err(injected_error("patch"));
-        }
-        self.inner.replace_checkpoint(expected, bytes)
-    }
-    delegate!(inner, fn replace_checkpoint_with_append(&self, expected: &CheckpointVersion, bytes: &[u8], append: &CheckpointAppend) -> Result<CheckpointWrite, StateError>);
-    delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
-    delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
-
-    delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
-    delegate!(inner, fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>);
-    delegate!(inner, fn try_exists(&self, name: &str) -> Result<bool, StateError>);
-    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
-        if name == FINISHED_MARKER {
-            self.terminal_writes.fetch_add(1, Ordering::SeqCst);
-            if self.fault == TerminalFault::Marker {
-                return Err(injected_error("marker"));
-            }
-        }
-        self.inner.publish_blob_if_absent(name, bytes)
-    }
-    delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);
-    delegate!(inner, fn read_str(&self, field: &str) -> String);
-    delegate!(inner, fn read_field(&self, field: &str) -> Option<Value>);
-    delegate!(inner, fn get_field(&self, field: &str) -> Option<Value>);
-    async fn replace_checkpoint_with_replacements(
-        &self,
-        expected: CheckpointVersion,
-        replacement: Vec<u8>,
-        replacements: Vec<CheckpointReplacement>,
-    ) -> Result<CheckpointWrite, StateError> {
-        self.inner
-            .replace_checkpoint_with_replacements(expected, replacement, replacements)
-            .await
-    }
-    delegate!(inner, fn state_uri_display(&self) -> String);
-    delegate!(inner, fn artifact_uri_display(&self) -> String);
-    delegate!(inner, fn blob_uri_display(&self, name: &str) -> String);
-
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        self.inner.data_uri(key).await
-    }
-    async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        self.inner.read_bound_bytes(key).await
-    }
-    async fn copy_bound_to(
-        &self,
-        key: &str,
-        destination: &Path,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        self.inner.copy_bound_to(key, destination).await
-    }
-    async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.inner.commit(key, path).await
-    }
-    async fn write_bound_bytes(
-        &self,
-        uri: &crate::artifacts::uri::Uri,
-        bytes: &[u8],
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.inner.write_bound_bytes(uri, bytes).await
-    }
-    async fn copy_into_registry(
-        &self,
-        uri: &crate::artifacts::uri::Uri,
-        source: &Path,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.inner.copy_into_registry(uri, source).await
-    }
-
-    async fn read_bindings(&self) -> Result<std::collections::HashMap<String, String>, StateError> {
-        self.inner.read_bindings().await
-    }
-
-    async fn keys(&self) -> Vec<String> {
-        self.inner.keys().await
-    }
-    async fn bound_regular_files(
-        &self,
-        keys: &[String],
-    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
-        self.inner.bound_regular_files(keys).await
-    }
-    async fn prepare_binding_namespace(
-        &self,
-        name: &str,
-        remove_blob: &str,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        self.inner
-            .prepare_binding_namespace(name, remove_blob)
-            .await
-    }
 }
 
 struct WritingDefinition {
     inner: Box<dyn GremlinDefinition>,
     id: String,
-    store: Arc<dyn StateStore + Send + Sync>,
+    pin: Arc<AttemptPin>,
     stop: bool,
-    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    accepted: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -303,7 +64,7 @@ impl GremlinDefinition for WritingDefinition {
         Box::new(Self {
             inner: self.inner.clone_box(),
             id: self.id.clone(),
-            store: self.store.clone(),
+            pin: self.pin.clone(),
             stop: self.stop,
             accepted: self.accepted.clone(),
         })
@@ -321,16 +82,13 @@ impl GremlinDefinition for WritingDefinition {
                     line: format!("accepted-{i}"),
                 },
             );
-            self.accepted
-                .store(i + 1, std::sync::atomic::Ordering::SeqCst);
+            self.accepted.store(i + 1, Ordering::SeqCst);
             if !self.stop && i == 31 {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        self.store
-            .publish_blob_if_absent("final", b"complete")
-            .unwrap();
+        self.pin.publish_final();
         Ok(ExecutorStage::Done)
     }
 }
@@ -344,26 +102,18 @@ async fn race(stop: bool) {
         "helpful",
         sandbox.path(),
         &Default::default(),
-        std::sync::Arc::new(crate::config::Config::default()),
+        Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let terminal_writes = Arc::new(AtomicUsize::new(0));
+    let pin = Arc::new(AttemptPin::select(&id));
+    pin.assert_worker_backing(&gremlin.state);
+    let observation = pin.observe_terminal();
     let view = GremlinView::from(&id).unwrap();
-    gremlin.state = StateData::from_store(
-        gremlin.state.gremlin_id.clone(),
-        Box::new(CountingStore {
-            inner: gremlin.state.store_handle(),
-            terminal_writes: terminal_writes.clone(),
-            fault: TerminalFault::None,
-            command_probe: None,
-        }),
-    );
-    let store = gremlin.state.store_handle();
-    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted = Arc::new(AtomicUsize::new(0));
     gremlin.definition = Box::new(WritingDefinition {
         inner: gremlin.definition,
         id: id.clone(),
-        store: store.clone(),
+        pin: pin.clone(),
         stop,
         accepted: accepted.clone(),
     });
@@ -372,7 +122,6 @@ async fn race(stop: bool) {
     registry
         .launch_run(gremlin, "starting".into(), None, "race".into(), false)
         .await;
-    let _store_lifetime = store.clone();
     let progress = accepted.clone();
     let (seen_tx, seen_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
@@ -380,9 +129,10 @@ async fn race(stop: bool) {
             tokio::task::yield_now().await;
         }
         let _ = seen_tx.send(());
-        let count = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        let count = accepted.load(Ordering::SeqCst);
         assert!(count >= 10);
-        let log = String::from_utf8(store.read_stream("log", 0..u64::MAX).unwrap().bytes).unwrap();
+        let mut log = String::new();
+        view.open_log().unwrap().read_to_string(&mut log).unwrap();
         let lines: Vec<_> = log
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
@@ -394,28 +144,27 @@ async fn race(stop: bool) {
         for i in 0..count {
             assert!(lines.contains(&format!("accepted-{i}")), "missing {i}");
         }
-        assert_eq!(store.state_tree()["exit_code"], if stop { 1 } else { 0 });
-        assert_eq!(
-            store.read_str("status"),
-            if stop { "stopped" } else { "done" }
+        pin.assert_terminal(
+            if stop { "stopped" } else { "done" },
+            if stop { 1 } else { 0 },
         );
         if !stop {
-            assert_eq!(store.read_blob("final").unwrap(), b"complete");
+            pin.assert_final();
             assert_eq!(count, 32);
         }
     });
     if stop {
         // The definition is actively producing when control-plane stop aborts it.
-        while progress.load(std::sync::atomic::Ordering::SeqCst) < 10 {
+        while progress.load(Ordering::SeqCst) < 10 {
             tokio::task::yield_now().await;
         }
         let response = handle_stop(&serde_json::json!({"id": id}), &registry).await;
         assert_eq!(response["type"], "ok");
-        assert_eq!(terminal_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(observation.marker_attempts(), 1);
     }
     seen_rx.await.unwrap();
     reader.await.unwrap();
-    assert_eq!(terminal_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(observation.marker_attempts(), 1);
 }
 
 async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
@@ -430,22 +179,17 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    gremlin.state = StateData::from_store(
-        gremlin.state.gremlin_id.clone(),
-        Box::new(CountingStore {
-            inner: gremlin.state.store_handle(),
-            terminal_writes: attempts.clone(),
-            fault,
-            command_probe: None,
-        }),
-    );
-    let store = gremlin.state.store_handle();
+    let pin = Arc::new(AttemptPin::select(&id));
+    pin.assert_worker_backing(&gremlin.state);
+    let observation = match fault {
+        TerminalFault::Patch => pin.arrange_terminal_patch_failure(),
+        TerminalFault::Marker => pin.arrange_terminal_marker_failure(),
+    };
     let accepted = Arc::new(AtomicUsize::new(0));
     gremlin.definition = Box::new(WritingDefinition {
         inner: gremlin.definition,
         id: id.clone(),
-        store: store.clone(),
+        pin: pin.clone(),
         stop,
         accepted: accepted.clone(),
     });
@@ -490,7 +234,6 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
                     let operation = match fault {
                         TerminalFault::Patch => "patch",
                         TerminalFault::Marker => "marker",
-                        TerminalFault::None => unreachable!(),
                     };
                     assert!(detail.contains(&format!("injected terminal {operation} failure")));
                 }
@@ -509,24 +252,22 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
     assert_eq!(completed, 0);
     assert_eq!(stopped, 0);
     assert_eq!(
-        attempts.load(Ordering::SeqCst),
+        observation.marker_attempts(),
         usize::from(fault != TerminalFault::Patch)
     );
-    assert!(!store.exists(FINISHED_MARKER));
-    let tree = store.state_tree();
+    pin.assert_no_finished_marker();
     if fault != TerminalFault::Patch {
-        assert_eq!(tree["status"], if stop { "stopped" } else { "done" });
-        assert_eq!(tree["exit_code"], if stop { 1 } else { 0 });
-        assert!(tree["ended_at"].is_string());
+        pin.assert_terminal(
+            if stop { "stopped" } else { "done" },
+            if stop { 1 } else { 0 },
+        );
+        pin.assert_terminal_end_time();
     } else {
-        assert!(tree.get("exit_code").is_none_or(Value::is_null));
-        assert!(tree.get("ended_at").is_none_or(Value::is_null));
-        assert_ne!(store.read_str("status"), "done");
-        assert_ne!(store.read_str("status"), "stopped");
+        pin.assert_nonterminal();
     }
     if !stop {
         assert_eq!(accepted.load(Ordering::SeqCst), 32);
-        assert_eq!(store.read_blob("final").unwrap(), b"complete");
+        pin.assert_final();
     }
 }
 
@@ -557,9 +298,7 @@ async fn stop_marker_race() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_joins_background_command_before_drain_and_finished_marker() {
-    use crate::clients::tools::{
-        command_streams::CommandStreams, handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode,
-    };
+    use crate::clients::tools::{handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
 
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -571,24 +310,15 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             "helpful",
             sandbox.path(),
             &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
+            Arc::new(crate::config::Config::default()),
         )
         .unwrap();
+        let pin = Arc::new(AttemptPin::select(&id));
+        pin.assert_worker_backing(&gremlin.state);
+        let observation = pin.gate_command_close();
         let commands = gremlin.background_commands.clone().unwrap();
-        let probe = Arc::new(CommandProbe::default());
-        let terminal_writes = Arc::new(AtomicUsize::new(0));
         let view = GremlinView::from(&id).unwrap();
-        gremlin.state = StateData::from_store(
-            gremlin.state.gremlin_id.clone(),
-            Box::new(CountingStore {
-                inner: gremlin.state.store_handle(),
-                terminal_writes: terminal_writes.clone(),
-                fault: TerminalFault::None,
-                command_probe: Some(probe.clone()),
-            }),
-        );
-        let store = gremlin.state.store_handle();
-        let streams = CommandStreams::new(store.clone());
+        let streams = gremlin.command_context(None).command_streams.unwrap();
         let runtime = AgentLoopRuntime {
             max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
             max_landscape_tool_tokens: None,
@@ -640,14 +370,14 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             .trim()
             .parse::<usize>()
             .unwrap();
-        probe.pid.store(pid, Ordering::SeqCst);
+        observation.record_command_pid(pid);
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
 
         let accepted = Arc::new(AtomicUsize::new(0));
         gremlin.definition = Box::new(WritingDefinition {
             inner: gremlin.definition,
             id: id.clone(),
-            store: store.clone(),
+            pin: pin.clone(),
             stop: true,
             accepted: accepted.clone(),
         });
@@ -666,20 +396,20 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
 
         // Hold the pump's final close after child.wait(). stop_run must join
         // this pump, not just signal it or rely on dropping the command table.
-        probe.closing.notified().await;
-        probe.assert_reaped();
+        observation.wait_for_command_close().await;
+        observation.assert_command_reaped();
         assert!(!stopping.is_finished());
         assert!(!view.is_finished());
-        assert_eq!(terminal_writes.load(Ordering::SeqCst), 0);
-        assert_eq!(probe.drains.load(Ordering::SeqCst), 0);
-        probe.release_close.notify_one();
+        assert_eq!(observation.marker_attempts(), 0);
+        assert_eq!(observation.drains(), 0);
+        observation.release_command_close();
 
         assert_eq!(stopping.await.unwrap()["type"], "ok");
         assert!(view.is_finished());
-        probe.assert_reaped();
-        assert_eq!(probe.closed.load(Ordering::SeqCst), 1);
-        assert!(probe.drains.load(Ordering::SeqCst) > 0);
-        assert_eq!(terminal_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(observation.marker_attempts(), 1);
+        observation.assert_command_reaped();
+        assert_eq!(observation.successful_command_closes(), 1);
+        assert!(observation.drains() > 0);
         assert_eq!(streams.read(stream_id, 0..u64::MAX).unwrap().bytes, output);
         assert!(commands.notices().0.contains("background finished: killed"));
     })
