@@ -556,7 +556,7 @@ async fn store_results() {
     apply(&mut app, &mut live, &mut follow, current);
     assert_eq!(app.watch_tree.as_ref().unwrap().rows.len(), 1);
     assert_eq!(app.watch_follow_error.as_deref(), Some(error.as_str()));
-    assert!(rendered(&app, &mut live).contains("stream error"));
+    assert!(rendered(&app, &mut live).contains("disconnected:"));
     session.close().await;
     server.abort();
 }

@@ -3319,7 +3319,7 @@ mod attachment_tests {
                 assert_eq!(app.watch_following.as_deref(), Some("run"));
                 let rendered = rendered_attachment(&mut live, &app);
                 assert!(rendered.contains(expected), "{frame}: {rendered}");
-                assert!(rendered.contains("stream error"), "{rendered}");
+                assert!(rendered.contains("disconnected"), "{rendered}");
                 for raw in [
                     "raw_marker",
                     "unrendered payload",

@@ -769,7 +769,7 @@ impl<B: Backend> LiveArea<B> {
 
     /// Measure the same Runs allocation and stream chrome used during painting.
     pub(super) fn watch_body_height(&self, ctx: &RenderContext) -> usize {
-        let Some(id) = ctx.watch_following else {
+        let Some(_) = ctx.watch_following else {
             return 0;
         };
         if !ctx.watch_screen {
@@ -784,11 +784,11 @@ impl<B: Backend> LiveArea<B> {
         let mut info = InfoBarWidget;
         let layout = layout_widgets(&mut [&mut view, &mut info], self.cols, self.rows, ctx);
         let area = Rect::new(0, 0, self.cols, layout.heights[0]);
-        let (area, _) = view.split_legend_layout(area, ctx, id);
+        let (area, _) = view.split_legend_layout(area, ctx);
         let Some((_, _, stream_area)) = watch_panes(area) else {
             return 0;
         };
-        view.stream_layout(stream_area, ctx, id).body.height as usize
+        view.stream_layout(stream_area, ctx).body.height as usize
     }
 
     /// Format a seed normally, retaining only its newest visible logical rows.
@@ -905,10 +905,6 @@ impl<B: Backend> Drop for LiveArea<B> {
         }
     }
 }
-
-/// Minimum rows kept for the inline stream body so the wrapped header cannot
-/// crowd the live tail out of a short or narrow terminal.
-const WATCH_STREAM_MIN_BODY_ROWS: u16 = 3;
 
 use super::app::WatchRow;
 
@@ -1308,23 +1304,18 @@ impl RunsView {
         )
     }
 
-    fn split_legend_layout(
-        &self,
-        area: Rect,
-        ctx: &RenderContext,
-        id: &str,
-    ) -> (Rect, Vec<Line<'static>>) {
+    fn split_legend_layout(&self, area: Rect, ctx: &RenderContext) -> (Rect, Vec<Line<'static>>) {
         if !self.legend_open {
             return (area, Vec::new());
         }
         let Some((_, _, stream)) = watch_panes(area) else {
             return (area, Vec::new());
         };
-        let layout = self.stream_layout(stream, ctx, id);
+        let layout = self.stream_layout(stream, ctx);
         let footer = wrapped_height(&layout.footer_lines, stream.width) as u16;
         self.duration_legend_layout(
             area,
-            2.max(footer.saturating_add(WATCH_STREAM_MIN_BODY_ROWS)),
+            2.max(footer),
             "root: whole run; stage: span incl. gaps; attempt: elapsed",
         )
     }
@@ -1385,12 +1376,12 @@ impl RunsView {
             &USAGE_HEADERS.map(str::to_string),
         );
 
-        let header_lines = vec![
+        let table_heading = vec![
             Line::from(Span::styled("  g r e m l i n s", header_style)),
             Line::from(Span::styled(col_header, subhead_style)),
             motif::streamline_rule_brass(area.width),
         ];
-        let header_wrapped = wrapped_height(&header_lines, area.width) as u16;
+        let header_wrapped = wrapped_height(&table_heading, area.width) as u16;
         let running = runs.iter().filter(|(_, r)| r.status == "running").count();
         let total = runs.len();
         let counts = format!("  {running} running · {total} total");
@@ -1427,7 +1418,7 @@ impl RunsView {
             .saturating_sub(header_rows)
             .saturating_sub(footer_rows);
 
-        Paragraph::new(header_lines)
+        Paragraph::new(table_heading)
             .wrap(Wrap { trim: false })
             .render(Rect::new(area.x, area.y, area.width, header_rows), buf);
 
@@ -1495,90 +1486,13 @@ impl RunsView {
         }
     }
 
-    fn stream_layout(&self, area: Rect, ctx: &RenderContext, id: &str) -> StreamLayout {
-        let kind = ctx
-            .watch_ids
-            .iter()
-            .find(|member| member.as_str() == id)
-            .map(|member| ctx.watch_run_kind(member));
-        let status = match kind {
-            Some(WatchRunKind::Listed(run)) => (run.status.as_str(), run.stage.as_str()),
-            Some(WatchRunKind::ReservedSession) => ("idle", ""),
-            Some(WatchRunKind::Temporary) => ("running", ""),
-            None => ("unknown", ""),
-        };
-        let finished = status.0 != "running";
-        let stream_error = ctx.watch_follow_error;
-
-        let header_label = if stream_error.is_some() {
-            "◆ stream error: "
-        } else if self.watch_pending {
-            "◆ connecting: "
-        } else {
-            "◆ following: "
-        };
-        let mut header_spans = vec![
-            Span::styled(
-                header_label,
-                Style::default()
-                    .fg(DEFAULT_THEME.heading_primary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                id.to_string(),
-                Style::default()
-                    .fg(DEFAULT_THEME.danger)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
-        let selected = ctx.watch_tree.and_then(|tree| tree.selected_label());
-        header_spans.push(Span::styled(
-            "  stage: ",
-            Style::default().fg(DEFAULT_THEME.subtle),
-        ));
-        header_spans.push(Span::styled(
-            selected.unwrap_or("(all)").to_string(),
-            Style::default().fg(DEFAULT_THEME.chrome),
-        ));
-        let current = ctx
-            .watch_tree
-            .and_then(|tree| tree.current_stage())
-            .or_else(|| (!status.1.is_empty()).then_some(status.1));
-        if let Some(current) = current.filter(|current| Some(*current) != selected) {
-            header_spans.push(Span::styled(
-                format!("  current: {current}"),
-                Style::default().fg(DEFAULT_THEME.subtle),
-            ));
-        }
-
-        let status_line = Line::from(vec![
-            Span::styled("  status: ", Style::default().fg(DEFAULT_THEME.subtle)),
-            Span::styled(
-                status.0.to_string(),
-                match status.0 {
-                    "running" => Style::default().fg(DEFAULT_THEME.success),
-                    "failed" => Style::default().fg(DEFAULT_THEME.danger),
-                    _ => Style::default().fg(DEFAULT_THEME.text),
-                },
-            ),
-        ]);
-
-        let header_lines = vec![Line::from(header_spans), status_line];
-        let header_wrapped = wrapped_height(&header_lines, area.width) as u16;
-
+    fn stream_layout(&self, area: Rect, ctx: &RenderContext) -> StreamLayout {
         let mut footer_lines: Vec<Line<'static>> = Vec::new();
-        if let Some(message) = stream_error {
+        if let Some(message) = ctx.watch_follow_error {
             footer_lines.push(Line::from(Span::styled(
                 format!("  ◆ disconnected: {message}"),
                 Style::default()
                     .fg(DEFAULT_THEME.danger)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        } else if finished && !self.watch_pending {
-            footer_lines.push(Line::from(Span::styled(
-                "  ◆ stream finished",
-                Style::default()
-                    .fg(DEFAULT_THEME.accent_secondary)
                     .add_modifier(Modifier::BOLD),
             )));
         }
@@ -1588,39 +1502,22 @@ impl RunsView {
             wrapped_height(&footer_lines, area.width) as u16
         };
 
-        // Reserve a minimum body band for the log tail, then pin the footer
-        // and let the wrapped header take whatever remains.
         let footer_rows = footer_wrapped.min(area.height);
-        let max_header_rows = area
-            .height
-            .saturating_sub(footer_rows)
-            .saturating_sub(WATCH_STREAM_MIN_BODY_ROWS);
-        let header_rows = header_wrapped.min(max_header_rows);
-        let body_rows = area
-            .height
-            .saturating_sub(header_rows)
-            .saturating_sub(footer_rows);
+        let body_rows = area.height.saturating_sub(footer_rows);
 
         StreamLayout {
-            header_lines,
             footer_lines,
-            header: Rect::new(area.x, area.y, area.width, header_rows),
-            body: Rect::new(
-                area.x,
-                area.y.saturating_add(header_rows),
-                area.width,
-                body_rows,
-            ),
+            body: Rect::new(area.x, area.y, area.width, body_rows),
             footer: Rect::new(
                 area.x,
-                area.y.saturating_add(header_rows).saturating_add(body_rows),
+                area.y.saturating_add(body_rows),
                 area.width,
                 footer_rows,
             ),
         }
     }
 
-    fn render_stream(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext, id: &str) {
+    fn render_stream(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
         for y in 0..area.height {
             for x in 0..area.width {
                 buf[(area.x + x, area.y + y)].reset();
@@ -1630,13 +1527,7 @@ impl RunsView {
             return;
         }
 
-        let layout = self.stream_layout(area, ctx, id);
-
-        if layout.header.height > 0 {
-            Paragraph::new(layout.header_lines)
-                .wrap(Wrap { trim: false })
-                .render(layout.header, buf);
-        }
+        let layout = self.stream_layout(area, ctx);
         let log_lines = self.stream_pane.log_lines();
 
         // Tail-anchored by wrapped terminal rows, so a long wrapping entry
@@ -1670,9 +1561,7 @@ fn watch_panes(area: Rect) -> Option<(Rect, Rect, Rect)> {
 }
 
 struct StreamLayout {
-    header_lines: Vec<Line<'static>>,
     footer_lines: Vec<Line<'static>>,
-    header: Rect,
     body: Rect,
     footer: Rect,
 }
@@ -1712,17 +1601,17 @@ impl LiveAreaWidget for RunsView {
             return;
         }
 
-        let area = if let Some(id) = ctx.watch_following {
-            let (content, legend) = self.split_legend_layout(area, ctx, id);
+        let area = if ctx.watch_following.is_some() {
+            let (content, legend) = self.split_legend_layout(area, ctx);
             self.render_legend(content, legend, buf);
             content
         } else {
             area
         };
         match (ctx.watch_following, watch_panes(area)) {
-            (Some(following), Some((tree_area, divider_area, stream_area))) => {
+            (Some(_), Some((tree_area, divider_area, stream_area))) => {
                 self.render_stage_tree(tree_area, buf, ctx);
-                self.render_stream(stream_area, buf, ctx, following);
+                self.render_stream(stream_area, buf, ctx);
                 for y in divider_area.y..divider_area.bottom() {
                     buf[(divider_area.x, y)]
                         .set_symbol(motif::glyph::COLUMN)
@@ -1992,93 +1881,6 @@ mod tests {
     }
 
     #[test]
-    fn stream_header_distinguishes_cursor_from_current_stage() {
-        use crate::tui::stage_tree::{RowKey, RowKind, StageKind, StageRow, StageTree, Status};
-
-        let app = App::new();
-        let mut tree = StageTree::new("run".into());
-        tree.rows.push(StageRow {
-            key: RowKey::Stage("inspect.plan".into()),
-            connectors: vec![],
-            path: "inspect.plan".into(),
-            name: "plan".into(),
-            kind: RowKind::Stage(StageKind::Exec),
-            depth: 2,
-            status: Status::Running,
-        });
-        let view = RunsView::new();
-        for (cursor, selected, show_current) in [
-            (RowKey::Stage("publish".into()), "publish", true),
-            (RowKey::Root, "(all)", true),
-            (RowKey::Stage("inspect.plan".into()), "inspect.plan", false),
-        ] {
-            tree.cursor = cursor;
-            let mut ctx = render_context(&app, "0");
-            ctx.watch_selection = Some("unrelated-run");
-            ctx.watch_tree = Some(&tree);
-            let area = Rect::new(0, 0, 120, 10);
-            let mut buf = Buffer::empty(area);
-            view.render_stream(area, &mut buf, &ctx, "run");
-            let text = dump_buffer(&buf);
-            assert!(text.contains(&format!("stage: {selected}")), "{text}");
-            assert_eq!(
-                text.contains("current: inspect.plan"),
-                show_current,
-                "{text}"
-            );
-            assert!(!text.contains("unrelated-run"), "{text}");
-        }
-    }
-
-    #[test]
-    fn watch_stream_status_tracks_overview_membership() {
-        let mut app = App::new();
-        app.set_chat_run_id("session".into());
-        for id in ["session", "temporary", "listed", "owner.child"] {
-            app.live_executions.insert(
-                id.into(),
-                LiveExecution {
-                    run_id: id.into(),
-                    stage: "live-stage".into(),
-                    stage_type: "agent".into(),
-                    stage_run_id: format!("{id}-turn"),
-                },
-            );
-        }
-        let mut listed = ActiveRun::new("stopped");
-        listed.stage = "recorded-stage".into();
-        app.active_runs.insert("listed".into(), listed);
-        app.active_runs
-            .insert("owner".into(), ActiveRun::new("running"));
-        let view = RunsView::new();
-        let area = Rect::new(0, 0, 240, 10);
-        for (id, status, stage) in [
-            ("session", "idle", None),
-            ("temporary", "running", None),
-            ("listed", "stopped", Some("recorded-stage")),
-            ("owner.child", "unknown", None),
-        ] {
-            let mut ctx = render_context(&app, "0");
-            ctx.watch_ids = app.watch_ids();
-            let mut buf = Buffer::empty(area);
-            view.render_stream(area, &mut buf, &ctx, id);
-            let text = dump_buffer(&buf);
-            assert!(text.contains(&format!("status: {status}")), "{text}");
-            assert_eq!(text.contains("current:"), stage.is_some(), "{text}");
-            if let Some(stage) = stage {
-                assert!(text.contains(stage), "{text}");
-            }
-        }
-        app.live_executions.remove("temporary");
-        let mut ctx = render_context(&app, "0");
-        ctx.watch_ids = app.watch_ids();
-        let mut buf = Buffer::empty(area);
-        view.render_stream(area, &mut buf, &ctx, "temporary");
-        let text = dump_buffer(&buf);
-        assert!(text.contains("status: unknown"), "{text}");
-    }
-
-    #[test]
     fn watch_snapshot_table_jumps_retain_run_window() {
         let mut app = App::new();
         for id in ["0", "a", "b", "c", "d", "e", "f"] {
@@ -2279,7 +2081,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let mut view = RunsView::new();
         view.legend_open = true;
-        let (content, legend) = view.split_legend_layout(area, &ctx, "root");
+        let (content, legend) = view.split_legend_layout(area, &ctx);
         assert!(!legend.is_empty());
         let (_, divider, _) = watch_panes(content).unwrap();
         view.render(area, &mut buf, &ctx);
@@ -3890,7 +3692,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_pane_shows_followed_stream_and_status() {
+    fn watch_pane_shows_followed_stream_and_restores_chat() {
         let (mut live, mut app) = setup_watch_test(80, 20, "running");
 
         live.push_transcript_line("chat seed line".to_string());
@@ -3898,22 +3700,16 @@ mod tests {
 
         live.push_watch_line("log one".to_string());
         live.push_watch_line("log two".to_string());
+        live.push_watch_line("log three".to_string());
 
         compose(&mut live, &app, None).unwrap();
 
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("following: g1"),
-            "Watch pane should render its header.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("running") && visible.contains("build"),
-            "Watch pane should render live status and stage.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("log two"),
-            "Watch pane should show the newest log line.\nBuffer:\n{visible}"
-        );
+        let buffer = live.backend().buffer();
+        for (y, expected) in ["log one", "log two", "log three"].into_iter().enumerate() {
+            let row: String = (41..80).map(|x| buffer[(x, y as u16)].symbol()).collect();
+            assert_eq!(row.trim_end(), expected);
+        }
+        let visible = dump_buffer(buffer);
         assert!(
             !visible.contains("chat seed line"),
             "Chat transcript must be occluded by the watch screen.\nBuffer:\n{visible}"
@@ -3928,10 +3724,44 @@ mod tests {
             visible.contains("chat seed line"),
             "Transcript should be restored after switching back to chat.\nBuffer:\n{visible}"
         );
-        assert!(
-            !visible.contains("following: g1"),
-            "Watch pane text must not survive the switch back to chat.\nBuffer:\n{visible}"
-        );
+        for text in ["log one", "log two", "log three"] {
+            assert!(
+                !visible.contains(text),
+                "Watch pane text must not survive the switch back to chat.\nBuffer:\n{visible}"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_stream_pins_disconnect_footer_and_finished_log_fills_pane() {
+        for error in [None, Some("connection lost")] {
+            let (mut live, mut app) = setup_watch_test(80, 6, "failed");
+            activate_watch_test(&mut live, &mut app);
+            app.watch_follow_error = error.map(str::to_string);
+            for index in 0..5 {
+                live.push_watch_line(format!("log {index}"));
+            }
+            compose(&mut live, &app, None).unwrap();
+            let buffer = live.backend().buffer();
+            let rows: Vec<String> = (0..live.scrollable_rows())
+                .map(|y| {
+                    let row: String = (41..80).map(|x| buffer[(x, y)].symbol()).collect();
+                    row.trim_end().to_string()
+                })
+                .collect();
+            let expected = if error.is_some() {
+                vec![
+                    "log 1",
+                    "log 2",
+                    "log 3",
+                    "log 4",
+                    "  ◆ disconnected: connection lost",
+                ]
+            } else {
+                vec!["log 0", "log 1", "log 2", "log 3", "log 4"]
+            };
+            assert_eq!(rows, expected, "error={error:?}");
+        }
     }
 
     #[test]
@@ -3940,20 +3770,9 @@ mod tests {
 
         let cases = [
             (
-                "keeps_tail_and_marks_finished_run",
-                80,
-                20,
-                "failed",
-                vec!["final terminal line".to_string()],
-                vec!["final terminal line", "stream finished"],
-                vec![],
-                None,
-            ),
-            (
                 "tail_accounts_for_wrapped_lines",
                 40,
                 10,
-                "running",
                 (0..4)
                     .map(|i| format!("prior {i} long line wraps!"))
                     .chain(["NEWEST_TAIL_END".to_string()])
@@ -3966,7 +3785,6 @@ mod tests {
                 "replays_native_tool_events",
                 90,
                 16,
-                "running",
                 [
                     EventKind::ToolOutputChunk {
                         id: "t1".into(),
@@ -3993,7 +3811,6 @@ mod tests {
                 "suppresses_whitespace_only_entries",
                 50,
                 12,
-                "running",
                 vec![
                     test_stream_record(
                         serde_json::json!({"type":"stream_chunk","text":"first visible\n"}),
@@ -4019,7 +3836,6 @@ mod tests {
                 "coalesces_space_fragment_with_adjacent_text",
                 50,
                 12,
-                "running",
                 ["hello", " ", "world"]
                     .iter()
                     .map(|text| {
@@ -4035,7 +3851,6 @@ mod tests {
                 "trailing_whitespace_only_does_not_scroll_visible_out",
                 40,
                 10,
-                "running",
                 (0..8)
                     .map(|i| {
                         test_stream_record(
@@ -4055,8 +3870,8 @@ mod tests {
             ),
         ];
 
-        for (name, cols, rows, status, input, present, absent, max_gap) in cases {
-            let (mut live, mut app) = setup_watch_test(cols, rows, status);
+        for (name, cols, rows, input, present, absent, max_gap) in cases {
+            let (mut live, mut app) = setup_watch_test(cols, rows, "running");
             activate_watch_test(&mut live, &mut app);
             for line in input {
                 live.push_watch_line(line);
