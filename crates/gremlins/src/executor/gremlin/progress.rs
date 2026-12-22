@@ -176,6 +176,25 @@ impl Gremlin {
     }
 
     #[cfg(test)]
+    pub(in crate::executor) fn saved_cursor(&self) -> Option<Value> {
+        let (_, mut state) = self
+            .observe_cursor_completion()
+            .expect("read and decode worker checkpoint");
+        state.remove("cursor").filter(|cursor| !cursor.is_null())
+    }
+
+    #[cfg(test)]
+    pub(in crate::executor) fn assert_saved_parallel_tries(&self, expected: Value) {
+        let (_, mut state) = self
+            .observe_cursor_completion()
+            .expect("read and decode worker checkpoint");
+        let tries = state
+            .remove("parallel_tries")
+            .expect("worker checkpoint must contain parallel tries");
+        assert_eq!(tries, expected);
+    }
+
+    #[cfg(test)]
     pub(in crate::executor) fn recorded_branch_child_id(&self, name: &str) -> String {
         let (_, state) = self
             .observe_cursor_completion()

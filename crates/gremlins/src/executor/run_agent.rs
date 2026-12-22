@@ -643,7 +643,9 @@ mod tests {
     use crate::clients::InteractiveSession;
     use crate::definition::{GremlinDefinition, ResolvedModelSelection, StaticDefinition};
     use crate::events::CorrId;
-    use crate::executor::accounting_test_support::bind_prompt_tokens_assertion;
+    use crate::executor::accounting_test_support::{
+        assert_no_chat_balances, bind_prompt_tokens_assertion,
+    };
     use crate::executor::stage_boundary::StageInvocation;
     use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::state::StateData;
@@ -980,16 +982,6 @@ mod tests {
     fn clear_model_selection(gremlin: &mut Gremlin) {
         gremlin.runtime_config.default_task_models = None;
         gremlin.runtime_config.resolved_model_selection = None;
-    }
-
-    fn assert_no_chat_balances(gremlin: &Gremlin) {
-        for component in ["starting", "cmd", "outer"] {
-            let field = ["session", "chat", component, "usage"].join("_");
-            assert!(
-                gremlin.state.read_field(&field).is_none(),
-                "unexpected {field}"
-            );
-        }
     }
 
     fn install_backend(spec: &str, backend: Arc<dyn Backend>) {

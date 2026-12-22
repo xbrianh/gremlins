@@ -361,7 +361,13 @@ impl StoppedParallelFrame {
     }
 
     pub(in crate::executor) fn assert_worker_cursor(&self, state: &StateData) {
-        assert_eq!(state.read_field("cursor").as_ref(), Some(&self.0));
+        let record = state
+            .store_ref()
+            .read_checkpoint()
+            .expect("read supplied worker checkpoint")
+            .decode_object()
+            .expect("decode supplied worker checkpoint");
+        assert_eq!(saved_cursor(&record), Some(&self.0));
     }
 }
 

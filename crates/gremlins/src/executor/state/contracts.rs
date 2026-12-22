@@ -783,9 +783,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// Lock-free snapshot read. Falsy values read as `""`.
     fn read_str(&self, field: &str) -> String;
 
-    /// Present, non-null value — `None` when absent or null.
-    fn read_field(&self, field: &str) -> Option<Value>;
-
     // --- writes ---
 
     /// Conditionally publish complete companion blobs, then the complete checkpoint.

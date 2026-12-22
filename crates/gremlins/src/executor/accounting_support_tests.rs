@@ -78,6 +78,26 @@ fn checkpoint_token_usage(store: &dyn StateStore) -> serde_json::Map<String, Val
     }
 }
 
+pub(super) fn assert_no_chat_balances(worker: &super::gremlin::Gremlin) {
+    let checkpoint = worker
+        .state
+        .store_ref()
+        .read_checkpoint()
+        .expect("read worker accounting checkpoint")
+        .decode_object()
+        .expect("decode worker accounting checkpoint");
+    for field in [
+        "session_chat_starting_usage",
+        "session_chat_cmd_usage",
+        "session_chat_outer_usage",
+    ] {
+        assert!(
+            checkpoint.get(field).is_none_or(Value::is_null),
+            "unexpected {field}"
+        );
+    }
+}
+
 pub(super) fn assert_persisted_tokens(
     worker: &super::gremlin::Gremlin,
     prompt_tokens: u64,

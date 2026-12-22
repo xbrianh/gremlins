@@ -235,23 +235,15 @@ impl StateData {
 
     // --- delegating reads ---
 
-    pub fn read_field(&self, field: &str) -> Option<Value> {
-        if projection::is_projected(field) {
-            projection::field(
-                self.store
-                    .read_checkpoint()
-                    .and_then(|s| s.decode_object())
-                    .unwrap_or_default(),
-                field,
-            )
-        } else {
-            self.store.read_field(field)
-        }
-    }
-
     pub fn read_str(&self, field: &str) -> String {
         if projection::is_projected(field) {
-            projection::string(self.read_field(field))
+            projection::string(projection::field(
+                self.store
+                    .read_checkpoint()
+                    .and_then(|snapshot| snapshot.decode_object())
+                    .unwrap_or_default(),
+                field,
+            ))
         } else {
             self.store.read_str(field)
         }
@@ -974,7 +966,7 @@ mod tests {
             "binding"
         );
         let data = StateData::from_store(None, Box::new(store));
-        assert_eq!(data.read_field("stage"), Some("current".into()));
+        assert_eq!(data.read_str("stage"), "current");
         assert_eq!(data.read_str("model_stage_path"), "current");
         stage_error_record(data.store_ref(), "other", "measured bail");
         assert_eq!(
@@ -1774,7 +1766,11 @@ mod tests {
                     if name == "preserved_keys" {
                         rewind.insert(
                             ACTIVE_INVOCATIONS.into(),
-                            store.read_field(ACTIVE_INVOCATIONS).unwrap(),
+                            source
+                                .get(ACTIVE_INVOCATIONS)
+                                .filter(|invocations| !invocations.is_null())
+                                .expect("source must contain preserved invocations")
+                                .clone(),
                         );
                     }
 
@@ -1852,17 +1848,32 @@ mod tests {
                         "{name}: next attempt"
                     );
                     assert_eq!(forked.read_str("stage"), target_stage, "{name}: stage");
-                    assert!(forked.read_field("status").is_none(), "{name}: status");
+                    let child = forked
+                        .read_checkpoint()
+                        .expect("read published child checkpoint")
+                        .decode_object()
+                        .expect("decode published child checkpoint");
+                    let parent = store
+                        .read_checkpoint()
+                        .expect("read original parent checkpoint")
+                        .decode_object()
+                        .expect("decode original parent checkpoint");
                     assert!(
-                        forked.read_field("parallel_attempts").is_none(),
+                        child.get("status").is_none_or(Value::is_null),
+                        "{name}: status"
+                    );
+                    assert!(
+                        child.get("parallel_attempts").is_none_or(Value::is_null),
                         "{name}: parallel attempts"
                     );
                     assert!(
-                        forked.read_field(ACTIVE_INVOCATIONS).is_none(),
+                        child.get(ACTIVE_INVOCATIONS).is_none_or(Value::is_null),
                         "{name}: child invocations"
                     );
                     assert_eq!(
-                        store.read_field(ACTIVE_INVOCATIONS).is_some(),
+                        parent
+                            .get(ACTIVE_INVOCATIONS)
+                            .is_some_and(|value| !value.is_null()),
                         name == "preserved_keys",
                         "{name}: parent invocations"
                     );

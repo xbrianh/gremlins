@@ -470,19 +470,6 @@ impl StateStore for FileSystemStateStore {
         Ok(())
     }
 
-    fn read_field(&self, field: &str) -> Option<Value> {
-        let sf = self.state_file();
-        if !sf.exists() {
-            return None;
-        }
-        let mut data = read_state_json(Some(&sf));
-        projection::project(&mut data);
-        match data.get(field) {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.clone()),
-        }
-    }
-
     fn read_str(&self, field: &str) -> String {
         let sf = self.state_file();
         if !sf.exists() {

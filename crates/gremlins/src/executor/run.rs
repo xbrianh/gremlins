@@ -2041,7 +2041,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let claim = registry.claim_inactive_run(&id).await.unwrap();
         let mut resumed = Gremlin::open_claimed(&claim).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
-        let cursor = resumed.state.read_field("cursor").unwrap();
+        let cursor = resumed.saved_cursor().unwrap();
         assert_eq!(cursor["iteration"], 3);
         resumed.admit_relaunch_claimed(&claim).unwrap();
         let result = resumed.run(None).await;
@@ -2080,18 +2080,15 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
                 .map(|ordinal| format!("{}.fanout.{ordinal}.tick", gremlin.id))
                 .collect::<Vec<_>>()
         );
-        let cursor = gremlin.state.read_field("cursor").unwrap();
+        let cursor = gremlin.saved_cursor().unwrap();
         assert_eq!(cursor["name"], "poll");
         assert_eq!(cursor["type"], "sequence");
         assert_eq!(cursor["iteration"], 2);
         assert_eq!(cursor["done"], true);
         assert!(cursor.get("child").is_none());
-        assert_eq!(
-            gremlin.state.read_field("parallel_tries").unwrap(),
-            serde_json::json!({"poll/fanout": {
-                "scope": "child", "ordinal": 2, "group": "fanout"
-            }})
-        );
+        gremlin.assert_saved_parallel_tries(serde_json::json!({"poll/fanout": {
+            "scope": "child", "ordinal": 2, "group": "fanout"
+        }}));
     }
 
     fn parallel_child_starts(

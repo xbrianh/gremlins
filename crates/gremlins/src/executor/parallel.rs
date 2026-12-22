@@ -840,8 +840,8 @@ mod tests {
                 assert_eq!(branch["name"], "slow");
                 assert_eq!(branch["type"], "branch");
                 assert_eq!(branch["done"], false);
-                let fork = StateData::open(branch["cursor_run_id"].as_str().unwrap()).unwrap();
-                let cursor = fork.read_field("cursor").unwrap();
+                let fork = GremlinView::from(branch["cursor_run_id"].as_str().unwrap()).unwrap();
+                let cursor = fork.saved_cursor();
                 assert_eq!(cursor["name"], "slow");
                 assert_eq!(cursor["child"]["name"], "nested");
                 let leaf = &cursor["child"]["child"];
@@ -865,11 +865,11 @@ mod tests {
         assert_eq!(branches["fast"]["done"], true);
         assert_eq!(branches["slow"]["done"], true);
         assert_eq!(branches["slow"]["type"], "branch");
-        let fork = StateData::open(branches["slow"]["cursor_run_id"].as_str().unwrap()).unwrap();
-        assert_eq!(fork.read_field("exit_code").unwrap(), 0);
+        let fork = GremlinView::from(branches["slow"]["cursor_run_id"].as_str().unwrap()).unwrap();
+        assert_eq!(fork.exit_code(), Some(0));
         let reference = branches["slow"]["cursor_run_id"].clone();
         run_group(&stage, &mut gremlin).await.unwrap();
-        let resumed = gremlin.state.read_field("cursor").unwrap();
+        let resumed = gremlin.saved_cursor().unwrap();
         assert_eq!(resumed["branches"]["slow"]["cursor_run_id"], reference);
         assert_eq!(resumed["branches"]["slow"]["done"], true);
     }
@@ -884,7 +884,7 @@ mod tests {
             serde_json::json!({"type":"branch", "name":"a"}),
         ] {
             let (_sandbox, mut gremlin, stage) = fixture(vec![group([exec("a", "exit 99")])]).await;
-            let mut cursor = gremlin.state.read_field("cursor").unwrap();
+            let mut cursor = gremlin.saved_cursor().unwrap();
             cursor["branches"]["a"] = frame;
             gremlin.enter_cursor(&[], cursor.clone()).unwrap();
             let error = run_group(&stage, &mut gremlin).await.unwrap_err();
@@ -892,7 +892,7 @@ mod tests {
                 error.to_string().contains("invalid branch frame"),
                 "{error}"
             );
-            assert_eq!(gremlin.state.read_field("cursor").unwrap(), cursor);
+            assert_eq!(gremlin.saved_cursor().unwrap(), cursor);
         }
     }
 
@@ -910,10 +910,7 @@ mod tests {
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
         assert!(run_group(&stage, &mut gremlin).await.is_err());
         assert_child_workspace(&gremlin, "good", true);
-        assert_ne!(
-            gremlin.state.read_field("cursor").unwrap()["finalized"],
-            true
-        );
+        assert_ne!(gremlin.saved_cursor().unwrap()["finalized"], true);
         std::fs::write(&release, "go").unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
@@ -922,7 +919,7 @@ mod tests {
             "retained\nretained\n"
         );
         // Reconstruct interruption after publication, before group join/finalization.
-        let mut cursor = gremlin.state.read_field("cursor").unwrap();
+        let mut cursor = gremlin.saved_cursor().unwrap();
         let child = GremlinView::from(
             cursor["branches"]["good"]["cursor_run_id"]
                 .as_str()
@@ -964,7 +961,7 @@ mod tests {
         let id = child_id(gremlin.id.as_str(), "group", 1, "a");
 
         assert!(run_group(&stage, &mut gremlin).await.is_err());
-        let cursor = gremlin.state.read_field("cursor").unwrap();
+        let cursor = gremlin.saved_cursor().unwrap();
         assert!(cursor["branches"]["a"].get("cursor_run_id").is_none());
         let failed_child = GremlinView::from(&id).unwrap();
         assert!(failed_child.is_finished());
@@ -975,7 +972,7 @@ mod tests {
         };
         *fork = None;
         run_group(&stage, &mut gremlin).await.unwrap();
-        let cursor = gremlin.state.read_field("cursor").unwrap();
+        let cursor = gremlin.saved_cursor().unwrap();
         assert_eq!(cursor["branches"]["a"]["cursor_run_id"], id);
         assert_eq!(cursor["branches"]["a"]["done"], true);
     }
@@ -1117,11 +1114,11 @@ mod tests {
         assert!(result.is_ok(), "expected Ok, got {result:?}");
 
         assert_eq!(
-            gremlin.state.read_field("cursor").unwrap()["branches"]["a"]["done"],
+            gremlin.saved_cursor().unwrap()["branches"]["a"]["done"],
             true
         );
         assert_eq!(
-            gremlin.state.read_field("cursor").unwrap()["branches"]["b"]["done"],
+            gremlin.saved_cursor().unwrap()["branches"]["b"]["done"],
             true
         );
     }
@@ -1162,7 +1159,7 @@ mod tests {
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
         run_group(&stage, &mut gremlin).await.unwrap();
         let published = gremlin.state.state_tree();
-        let mut cursor = gremlin.state.read_field("cursor").unwrap();
+        let mut cursor = gremlin.saved_cursor().unwrap();
         let id = cursor["branches"]["writer"]["cursor_run_id"].clone();
         let child = GremlinView::from(id.as_str().unwrap()).unwrap();
         // Use the real terminal snapshot, not a manufactured done cursor.
@@ -1185,7 +1182,7 @@ mod tests {
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(gremlin.state.state_tree(), stable);
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
-        let cursor = gremlin.state.read_field("cursor").unwrap();
+        let cursor = gremlin.saved_cursor().unwrap();
         assert_eq!(cursor["branches"]["writer"]["done"], true);
         assert_eq!(cursor["branches"]["writer"]["cursor_run_id"], id);
         gremlin

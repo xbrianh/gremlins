@@ -138,7 +138,7 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
             .unwrap(),
         bytes
     );
-    assert_eq!(child.state.read_field("cursor"), Some(seeded_cursor));
+    assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
     std::mem::drop(claim);
 }
 
@@ -280,7 +280,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     );
     child.assert_artifact_text(keep, "source").await;
     assert_eq!(child.state.read_str("id"), child_id);
-    assert_eq!(child.state.read_field("cursor"), Some(seeded_cursor));
+    assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
     assert_eq!(source.state.state_tree(), before);
     let latest = GremlinView::from(source.id.as_str()).unwrap();
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");

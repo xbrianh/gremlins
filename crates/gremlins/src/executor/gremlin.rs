@@ -1741,7 +1741,14 @@ mod tests {
                 );
             }
             Gremlin::publish_terminal_state("gr-terminal-test", store, exit_code).unwrap();
-            assert!(store.read_field(ACTIVE_INVOCATIONS).is_none());
+            let checkpoint = store
+                .read_checkpoint()
+                .expect("read terminal checkpoint")
+                .decode_object()
+                .expect("decode terminal checkpoint");
+            assert!(checkpoint
+                .get(ACTIVE_INVOCATIONS)
+                .is_none_or(Value::is_null));
             assert!(store.exists(FINISHED_MARKER));
             let raw = store.state_tree();
             assert_eq!(raw["status"], status);
