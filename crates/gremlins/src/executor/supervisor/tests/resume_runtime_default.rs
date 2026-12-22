@@ -108,7 +108,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
             .to_string(),
         CONFIGURED
     );
-    assert_eq!(original.state.read_str("model"), CONFIGURED);
+    assert_eq!(original.status_view().model, CONFIGURED);
     drop(original);
     drop(claim);
     let parent_state = fs::read(parent.join("state.json")).unwrap();

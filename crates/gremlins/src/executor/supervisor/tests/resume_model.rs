@@ -294,7 +294,7 @@ async fn reject_attempt(sandbox: &Sandbox, dir: &Path, request: Value, failure: 
         let selected = AttemptPin::select(ID);
         assert_eq!(selected, original.unwrap(), "original must remain latest");
         selected.assert_worker_backing(&worker.state);
-        assert_eq!(worker.state.read_str("status"), "stopped");
+        assert_eq!(worker.status_view().status, "stopped");
         assert_selection_resolves(&mut worker, "openai/true").await;
     }
 }
@@ -377,7 +377,7 @@ async fn resume_model_persists_and_normal_worker_load_ignores_changed_source() {
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     initialize_worker(&mut worker, REPLACEMENT).await;
-    assert_eq!(worker.state.read_str("status"), "done");
+    assert_eq!(worker.status_view().status, "done");
     assert_state_field(&dir, "metadata", json!({"acceptance": "keep"}));
     assert_eq!(entries(&sandbox).len(), 1, "ordinary resume must not fork");
     assert_selection_resolves(&mut worker, REPLACEMENT).await;
@@ -798,7 +798,7 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     let selected = AttemptPin::select(&child_id);
     assert_eq!(selected, original);
     selected.assert_worker_backing(&reopened.state);
-    assert_eq!(reopened.state.read_str("status"), "done");
+    assert_eq!(reopened.status_view().status, "done");
     reopened.init_runtime(None).await.unwrap();
     assert_default_model(&reopened, REPLACEMENT);
     assert_inherited_diff(&reopened).await;
