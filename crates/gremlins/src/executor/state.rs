@@ -25,6 +25,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 mod backend;
+pub(in crate::executor) use backend::{open, open_existing};
 mod blob_names;
 pub(super) use blob_names::{
     checkpoint_entry_present, definition_alias_present, delete_stage_error_bytes,
@@ -189,20 +190,6 @@ impl StateData {
             Some(gremlin_id.to_string()),
             opener(gremlin_id)?,
         ))
-    }
-
-    /// Capture an already selected backing without reopening its identity.
-    pub(crate) fn from_shared(
-        gremlin_id: Option<String>,
-        store: Arc<dyn StateStore + Send + Sync>,
-    ) -> Self {
-        Self { gremlin_id, store }
-    }
-
-    /// Open only an existing run through the selected backend.
-    pub(crate) fn open_existing(gremlin_id: &str) -> Result<Option<Self>, StateError> {
-        backend::open_existing(gremlin_id)
-            .map(|store| store.map(|store| Self::from_store(Some(gremlin_id.into()), store)))
     }
 
     pub fn from_store(

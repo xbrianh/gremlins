@@ -85,7 +85,7 @@ impl TerminalCursorObservation for ChildResult {
 
 impl ChildResult {
     pub(in crate::executor) fn assessment(&self) -> Result<(), String> {
-        let code = super::stored_exit_code(&self.teardown.state).unwrap_or(1);
+        let code = super::stored_exit_code(self.teardown.state.store_ref()).unwrap_or(1);
         if code == 0 {
             Ok(())
         } else {

@@ -425,7 +425,7 @@ pub(in crate::executor) enum AgentConversationScope {
 /// Artifact reads observe that backing at call time, not a frozen output snapshot.
 #[must_use]
 pub struct DirectRunResult {
-    state: StateData,
+    store: Arc<dyn StateStore + Send + Sync>,
     // Ownership keeps temporary resources alive; they are deliberately not exposed.
     _workdir: Option<WorkDir>,
     _scratchpad: WorkDir,
@@ -451,7 +451,7 @@ mod result_assertions {
     impl DirectRunResult {
         pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
             assert_eq!(
-                ArtifactRead::data_uri(self.state.store_ref(), key)
+                ArtifactRead::data_uri(self.store.as_ref(), key)
                     .await
                     .is_ok(),
                 expected,
@@ -460,7 +460,7 @@ mod result_assertions {
         }
 
         pub(in crate::executor) async fn assert_committed_file(&self, key: &str) {
-            let committed = ArtifactRead::data_uri(self.state.store_ref(), key)
+            let committed = ArtifactRead::data_uri(self.store.as_ref(), key)
                 .await
                 .unwrap();
             assert!(
@@ -470,7 +470,7 @@ mod result_assertions {
         }
 
         pub(crate) async fn assert_checkout_differs(&self, key: &str, original: &Path) {
-            let committed = ArtifactRead::data_uri(self.state.store_ref(), key)
+            let committed = ArtifactRead::data_uri(self.store.as_ref(), key)
                 .await
                 .unwrap();
             assert_ne!(committed, original.to_string_lossy());
@@ -566,7 +566,7 @@ impl DirectRunResult {
         uri_str: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        super::state::contracts::ArtifactRead::content(self.state.store_ref(), uri_str, json_path)
+        super::state::contracts::ArtifactRead::content(self.store.as_ref(), uri_str, json_path)
             .await
     }
 }
@@ -878,7 +878,7 @@ impl Gremlin {
 
     fn into_direct_result(self, outcome: Result<RunCompletion, RunError>) -> DirectRunResult {
         DirectRunResult {
-            state: self.state,
+            store: self.state.store_handle(),
             _workdir: self.workdir,
             _scratchpad: self.scratchpad,
             _scripts: self.scripts,
@@ -1102,25 +1102,24 @@ impl Gremlin {
     }
 }
 
-fn is_finished(state: &StateData) -> bool {
-    state.store_ref().exists(FINISHED_MARKER)
+fn is_finished(store: &dyn StateStore) -> bool {
+    store.exists(FINISHED_MARKER)
 }
 
-fn stored_exit_code(state: &StateData) -> Option<i64> {
-    let checkpoint = state
-        .store_ref()
+fn stored_exit_code(store: &dyn StateStore) -> Option<i64> {
+    let checkpoint = store
         .read_checkpoint()
         .and_then(|snapshot| snapshot.decode_object())
         .ok()?;
     checkpoint.get("exit_code").and_then(Value::as_i64)
 }
 
-fn exit_code(state: &StateData) -> Option<i32> {
-    stored_exit_code(state).and_then(|code| i32::try_from(code).ok())
+fn exit_code(store: &dyn StateStore) -> Option<i32> {
+    stored_exit_code(store).and_then(|code| i32::try_from(code).ok())
 }
 
-fn usage_ledger(state: &StateData) -> Result<UsageLedger, StateError> {
-    super::accounting::journal::NativeJournal::snapshot(state.store_ref())
+fn usage_ledger(store: &dyn StateStore) -> Result<UsageLedger, StateError> {
+    super::accounting::journal::NativeJournal::snapshot(store)
         .map(|journal| UsageLedger::new(journal.into_records()))
 }
 
@@ -1179,7 +1178,7 @@ impl Gremlin {
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
     pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
-        usage_ledger(&self.state)
+        usage_ledger(self.state.store_ref())
     }
 
     /// Parse the saved definition without initializing or advancing the runtime.
@@ -1191,12 +1190,12 @@ impl Gremlin {
     /// the log is complete and `exit_code()` is set when this returns true.
     /// Performs an uncached stat on every call.
     pub fn is_finished(&self) -> bool {
-        is_finished(&self.state)
+        is_finished(self.state.store_ref())
     }
 
     /// The run's recorded exit code, if any (the same field status/info read).
     pub fn exit_code(&self) -> Option<i32> {
-        exit_code(&self.state)
+        exit_code(self.state.store_ref())
     }
 
     /// Successful recovery requires publication, not merely terminal fields.
@@ -1314,7 +1313,8 @@ impl Gremlin {
     /// [`Gremlin::init_runtime`], where a missing or unloadable snapshot becomes
     /// a hard error.
     pub(in crate::executor) fn open_claimed(claim: &InactiveRunClaim) -> Result<Gremlin, RunError> {
-        let (gremlin_id, state_data, raw) = view::open_run_state(claim.id())?;
+        let (gremlin_id, store, raw) = view::open_run_state(claim.id())?;
+        let state_data = StateData::from_store(Some(gremlin_id.as_str().into()), store);
         let project_root = view::project_root_from_tree(&raw);
         let recorded_path = str_field(&raw, "definition_path");
         let workdir = str_field(&raw, "workdir");
@@ -2380,7 +2380,7 @@ mod tests {
         // Run consumes the lazy worker; inspect its retained snapshot privately.
         let result = handle.run(None).await;
         assert!(matches!(result.outcome(), Ok(0)));
-        let definition = definition_snapshot_from_store(result.state.store_ref()).unwrap();
+        let definition = definition_snapshot_from_store(result.store.as_ref()).unwrap();
         assert_eq!(definition.name(), "demo");
         assert_revision_retained(&result);
     }

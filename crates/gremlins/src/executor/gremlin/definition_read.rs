@@ -84,7 +84,7 @@ pub(super) fn assert_launch_revision_retained(
         .clone();
 
     move |result| {
-        let completed = definition_observation(result.state.store_ref()).unwrap();
+        let completed = definition_observation(result.store.as_ref()).unwrap();
         assert_eq!(completed.get("definition_revision"), Some(&revision));
         let history = completed
             .get("definition_history")

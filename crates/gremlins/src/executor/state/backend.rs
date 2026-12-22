@@ -36,7 +36,7 @@ fn open_registered(gremlin_id: &str) -> Option<Result<Store, StateError>> {
 
 /// Try registered backends in name order, then the default backend.
 /// An owned identity's error is returned without falling back.
-pub(super) fn open(gremlin_id: &str) -> Result<Store, StateError> {
+pub(in crate::executor) fn open(gremlin_id: &str) -> Result<Store, StateError> {
     if let Some(store) = open_registered(gremlin_id) {
         return store;
     }
@@ -44,7 +44,7 @@ pub(super) fn open(gremlin_id: &str) -> Result<Store, StateError> {
 }
 
 /// Resolve existence using the backend's own identity selection, without reopening.
-pub(super) fn open_existing(gremlin_id: &str) -> Result<Option<Store>, StateError> {
+pub(in crate::executor) fn open_existing(gremlin_id: &str) -> Result<Option<Store>, StateError> {
     if let Some(store) = open_registered(gremlin_id) {
         return store.map(Some);
     }

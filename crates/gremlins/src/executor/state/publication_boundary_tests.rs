@@ -607,15 +607,16 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 assert!(successor
                     .publish_blob_if_absent("successor-only", b"selected backing")
                     .unwrap());
-                for fresh in [
-                    StateData::open(&id).unwrap(),
-                    StateData::open_existing(&id).unwrap().unwrap(),
-                ] {
-                    assert_eq!(
-                        fresh.store_ref().read_blob("successor-only").unwrap(),
-                        b"selected backing"
-                    );
-                }
+                let fresh = StateData::open(&id).unwrap();
+                assert_eq!(
+                    fresh.store_ref().read_blob("successor-only").unwrap(),
+                    b"selected backing"
+                );
+                let fresh = super::open_existing(&id).unwrap().unwrap();
+                assert_eq!(
+                    fresh.read_blob("successor-only").unwrap(),
+                    b"selected backing"
+                );
                 assert!(!source.try_exists("successor-only").unwrap());
                 assert_eq!(
                     source.read_checkpoint().unwrap().bytes(),
@@ -694,10 +695,9 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     CheckpointWrite::Applied
                 );
                 assert_eq!(
-                    StateData::open_existing(&id)
+                    super::open_existing(&id)
                         .unwrap()
                         .unwrap()
-                        .store_ref()
                         .read_checkpoint()
                         .unwrap()
                         .decode_object()

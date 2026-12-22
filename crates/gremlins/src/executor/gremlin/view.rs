@@ -6,10 +6,10 @@ use super::{
 };
 use crate::config;
 use crate::definition::StaticDefinition;
+use crate::executor::state;
 use crate::executor::state::contracts::{
     ArtifactRead, StateError, StateStore, StreamReader, RUN_LOG_BLOB,
 };
-use crate::executor::state::StateData;
 use crate::executor::{str_field, RunError};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -20,16 +20,20 @@ use std::sync::Arc;
 /// reads of the same backing, not an atomic snapshot across calls.
 pub struct GremlinView<S = GremlinStatus> {
     id: GremlinId,
-    state: StateData,
+    store: Arc<dyn StateStore + Send + Sync>,
     status: S,
 }
 
 impl GremlinView {
     /// Open an existing run through the configured storage backend, without writes.
     pub fn from(id: &str) -> Result<Self, RunError> {
-        let (id, state, tree) = open_run_state(id)?;
-        let status = persisted_status(id.as_str(), &state, &tree);
-        Ok(Self { id, state, status })
+        let (id, store, tree) = open_run_state(id)?;
+        let status = persisted_status(id.as_str(), store.as_ref(), &tree);
+        Ok(Self {
+            id,
+            store: Arc::from(store),
+            status,
+        })
     }
 }
 
@@ -48,25 +52,20 @@ impl RegisteredObservation {
     /// Project only after releasing the registry membership guard.
     pub(in crate::executor) fn project(self) -> GremlinView<Result<GremlinStatus, RunError>> {
         let Self { id, store } = self;
-        let state = StateData::from_shared(Some(id.as_str().into()), store);
-        let tree = state
-            .store_ref()
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .unwrap_or_default();
+        let tree = super::raw_checkpoint(store.as_ref());
         let status = if tree.is_empty() {
             Err(RunError::Message("state is empty".into()))
         } else {
             Ok(GremlinStatus::live(
                 id.as_str(),
                 &tree,
-                state.store_ref().state_uri_display().into(),
-                state.store_ref().artifact_uri_display().into(),
-                state.store_ref().blob_uri_display(RUN_LOG_BLOB).into(),
-                super::stage_errors::current(state.store_ref()),
+                store.state_uri_display().into(),
+                store.artifact_uri_display().into(),
+                store.blob_uri_display(RUN_LOG_BLOB).into(),
+                super::stage_errors::current(store.as_ref()),
             ))
         };
-        GremlinView { id, state, status }
+        GremlinView { id, store, status }
     }
 }
 
@@ -74,17 +73,17 @@ impl GremlinView<Result<GremlinStatus, RunError>> {
     /// Resolve persisted existence independently of status validity.
     pub(crate) fn persisted(id: &str) -> Result<Option<Self>, RunError> {
         let id = validate_gremlin_id(id).map_err(RunError::Message)?;
-        let Some(state) = StateData::open_existing(id.as_str())? else {
+        let Some(store) = state::open_existing(id.as_str())? else {
             return Ok(None);
         };
-        let tree = state
-            .store_ref()
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .unwrap_or_default();
-        let status = validate_state_tree(id.as_str(), &state, &tree)
-            .map(|()| persisted_status(id.as_str(), &state, &tree));
-        Ok(Some(Self { id, state, status }))
+        let tree = super::raw_checkpoint(store.as_ref());
+        let status = validate_state_tree(id.as_str(), store.as_ref(), &tree)
+            .map(|()| persisted_status(id.as_str(), store.as_ref(), &tree));
+        Ok(Some(Self {
+            id,
+            store: Arc::from(store),
+            status,
+        }))
     }
 }
 
@@ -97,10 +96,10 @@ impl<S> GremlinView<S> {
     /// Open the live, seekable run log. A run that has not logged returns NotFound;
     /// a removed run returns a run-state error instead.
     pub fn open_log(&self) -> Result<StreamReader, StateError> {
-        match StreamReader::new(self.state.store_handle(), RUN_LOG_BLOB) {
+        match StreamReader::new(self.store.clone(), RUN_LOG_BLOB) {
             Err(StateError::Io(error))
                 if error.kind() == std::io::ErrorKind::NotFound
-                    && !self.state.store_ref().exists("state.json") =>
+                    && !self.store.as_ref().exists("state.json") =>
             {
                 Err(StateError::Other("run state no longer exists".into()))
             }
@@ -111,18 +110,17 @@ impl<S> GremlinView<S> {
     /// Read the finished marker live, never the open-time status.
     /// Once present, all run-owned streams are complete and the exit code is set.
     pub fn is_finished(&self) -> bool {
-        super::is_finished(&self.state)
+        super::is_finished(self.store.as_ref())
     }
 
     /// Read the current persisted exit code, not the open-time status.
     pub fn exit_code(&self) -> Option<i32> {
-        super::exit_code(&self.state)
+        super::exit_code(self.store.as_ref())
     }
 
     /// Read current persisted parallel-group tries keyed by structural path.
     pub fn parallel_tries(&self) -> Option<Value> {
-        self.state
-            .store_ref()
+        self.store
             .read_checkpoint()
             .and_then(|snapshot| snapshot.decode_object())
             .ok()?
@@ -132,8 +130,7 @@ impl<S> GremlinView<S> {
 
     #[cfg(test)]
     pub(in crate::executor) fn saved_cursor(&self) -> Value {
-        self.state
-            .store_ref()
+        self.store
             .read_checkpoint()
             .expect("fixture checkpoint must be readable")
             .decode_object()
@@ -145,7 +142,7 @@ impl<S> GremlinView<S> {
 
     /// Read currently registered produced artifact keys.
     pub(in crate::executor) async fn artifact_keys(&self) -> Vec<String> {
-        self.state.store_ref().keys().await
+        self.store.as_ref().keys().await
     }
 
     /// Read current artifact content with optional JSON selection.
@@ -154,7 +151,7 @@ impl<S> GremlinView<S> {
         uri: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        ArtifactRead::content(self.state.store_ref(), uri, json_path).await
+        ArtifactRead::content(self.store.as_ref(), uri, json_path).await
     }
 
     /// Read missing URIs in request order, preserving operational errors.
@@ -162,7 +159,7 @@ impl<S> GremlinView<S> {
         &self,
         uris: &[String],
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let present = self.state.store_ref().bound_regular_files(uris).await?;
+        let present = self.store.as_ref().bound_regular_files(uris).await?;
         Ok(uris
             .iter()
             .filter(|uri| !present.contains(*uri))
@@ -172,26 +169,26 @@ impl<S> GremlinView<S> {
 
     /// Read authoritative committed bytes independently of status validity.
     pub(in crate::executor) fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
-        super::definition_bytes_from_store(self.state.store_ref())
+        super::definition_bytes_from_store(self.store.as_ref())
     }
 
     /// Decode the current authoritative committed definition without runtime setup.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
-        super::definition_snapshot_from_store(self.state.store_ref())
+        super::definition_snapshot_from_store(self.store.as_ref())
     }
 
     /// Read a fresh tree and checked marker presence from the selected backing.
     /// Only confirmed absence permits orphan classification; probe errors retain running.
     pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
         super::status::active_invocations(
-            &super::raw_checkpoint(self.state.store_ref()),
-            self.state.store_ref(),
+            &super::raw_checkpoint(self.store.as_ref()),
+            self.store.as_ref(),
         )
     }
 
     /// Read current native accounting without recovery, writes, or runtime initialization.
     pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
-        super::usage_ledger(&self.state)
+        super::usage_ledger(self.store.as_ref())
     }
 
     /// Return the status snapshot taken at open, including display-only locations
@@ -203,12 +200,12 @@ impl<S> GremlinView<S> {
 
 pub(super) fn persisted_status(
     id: &str,
-    state: &StateData,
+    store: &dyn StateStore,
     tree: &Map<String, Value>,
 ) -> GremlinStatus {
-    let mut status = GremlinStatus::persisted(id, tree, state.store_ref());
+    let mut status = GremlinStatus::persisted(id, tree, store);
     status.project_root = project_root_from_tree(tree);
-    status.bail_info = super::stage_errors::current(state.store_ref());
+    status.bail_info = super::stage_errors::current(store);
     status
 }
 
@@ -221,23 +218,27 @@ pub(super) fn project_root_from_tree(tree: &Map<String, Value>) -> PathBuf {
     }
 }
 
-pub(super) fn open_run_state(
-    id: &str,
-) -> Result<(GremlinId, StateData, Map<String, Value>), RunError> {
+type OpenedRunState = (
+    GremlinId,
+    Box<dyn StateStore + Send + Sync>,
+    Map<String, Value>,
+);
+
+pub(super) fn open_run_state(id: &str) -> Result<OpenedRunState, RunError> {
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
-    let state = StateData::open(gremlin_id.as_str())?;
-    let tree = state.store_ref().state_tree();
-    validate_state_tree(id, &state, &tree)?;
-    Ok((gremlin_id, state, tree))
+    let store = state::open(gremlin_id.as_str())?;
+    let tree = store.state_tree();
+    validate_state_tree(gremlin_id.as_str(), store.as_ref(), &tree)?;
+    Ok((gremlin_id, store, tree))
 }
 
 fn validate_state_tree(
     id: &str,
-    state: &StateData,
+    store: &dyn StateStore,
     tree: &Map<String, Value>,
 ) -> Result<(), RunError> {
     if tree.is_empty() {
-        let blob = state.store_ref().read_blob("state.json").map_err(|error| {
+        let blob = store.read_blob("state.json").map_err(|error| {
             RunError::Message(format!("failed to read run state for {id:?}: {error}"))
         })?;
         let value: Value = serde_json::from_slice(&blob).map_err(|error| {
