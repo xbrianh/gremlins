@@ -639,17 +639,13 @@ mod tests {
 
     #[test]
     fn readers_see_matching_definition_at_publication_boundaries() {
-        use crate::executor::state::StateData;
-
         let dir = tempfile::tempdir().unwrap();
         let store = seed(dir.path());
         PUBLICATION_BOUNDARY.with(|hook| {
             *hook.borrow_mut() = Some(|dir, boundary| {
                 let store = FileSystemStateStore::from_path(dir.to_path_buf());
                 let state = store.state_tree();
-                let data = StateData::from_store(None, Box::new(store));
-                let bytes = crate::executor::gremlin::definition_bytes_from_store(data.store_ref())
-                    .unwrap();
+                let bytes = crate::executor::gremlin::definition_bytes_from_store(&store).unwrap();
                 // The alias is still old on both sides of the state commit.
                 assert_eq!(
                     fs::read(dir.join("definition.json")).unwrap(),

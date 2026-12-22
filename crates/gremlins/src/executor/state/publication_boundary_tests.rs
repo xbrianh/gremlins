@@ -39,10 +39,9 @@ fn registered_memory(source: &std::path::Path) -> (String, MemoryStore, Registra
             .unwrap(),
         )
         .unwrap();
-    register_memory(&id, &memory);
-    let registration = Registration(id.clone());
-    let state = StateData::open(&id).unwrap();
-    initialize_resume_definition(state.store_ref(), source);
+    let registration = register_memory(&id, &memory);
+    let state = open(&id).unwrap();
+    initialize_resume_definition(state.as_ref(), source);
     memory
         .publish_blob_if_absent("finished", b"original")
         .unwrap();
@@ -68,11 +67,11 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
             .block_on(async {
                 let (id, memory, _registration) =
                     registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
-                let state = StateData::open(&id).unwrap();
+                let state = open(&id).unwrap();
                 let probe = format!("backing-probe-{}", secure_token_hex(8).unwrap());
                 let payload = b"live directoryless backing\n";
                 assert!(memory.publish_blob_if_absent(&probe, payload).unwrap());
-                let read = state.store_ref().read_blob(&probe);
+                let read = state.as_ref().read_blob(&probe);
                 memory.delete_blob(&probe).unwrap();
                 assert_eq!(read.expect("read live memory backing probe"), payload);
 
@@ -95,8 +94,8 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                     }
                     Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
                 }
-                let original = state.store_ref().state_tree();
-                let definition = read_definition(&state);
+                let original = state.as_ref().state_tree();
+                let definition = read_definition(state.as_ref());
                 let revision = original["definition_revision"].as_str().unwrap();
                 let (shutdown, _receiver) = tokio::sync::watch::channel(false);
                 let registry = Arc::new(RunRegistry::new(shutdown));
@@ -131,12 +130,12 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                     );
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
-                    let reopened = StateData::open(&id).unwrap();
-                    assert_eq!(reopened.store_ref().state_tree(), original);
-                    assert_eq!(read_definition(&reopened), definition);
+                    let reopened = open(&id).unwrap();
+                    assert_eq!(reopened.as_ref().state_tree(), original);
+                    assert_eq!(read_definition(reopened.as_ref()), definition);
                     assert_eq!(
                         crate::executor::state::read_definition_archive(
-                            reopened.store_ref(),
+                            reopened.as_ref(),
                             revision
                         )
                         .unwrap(),
@@ -175,9 +174,9 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                         }
                         memory.write_state(&state).unwrap();
                     }
-                    let state = StateData::open(&id).unwrap();
-                    let original = state.store_ref().state_tree();
-                    let definition = read_definition(&state);
+                    let state = open(&id).unwrap();
+                    let original = state.as_ref().state_tree();
+                    let definition = read_definition(state.as_ref());
                     let revision = original["definition_revision"].as_str().unwrap();
                     let (shutdown, _receiver) = tokio::sync::watch::channel(false);
                     let registry = Arc::new(RunRegistry::new(shutdown));
@@ -191,12 +190,12 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     );
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
-                    let reopened = StateData::open(&id).unwrap();
-                    assert_eq!(reopened.store_ref().state_tree(), original);
-                    assert_eq!(read_definition(&reopened), definition);
+                    let reopened = open(&id).unwrap();
+                    assert_eq!(reopened.as_ref().state_tree(), original);
+                    assert_eq!(read_definition(reopened.as_ref()), definition);
                     assert_eq!(
                         crate::executor::state::read_definition_archive(
-                            reopened.store_ref(),
+                            reopened.as_ref(),
                             revision
                         )
                         .unwrap(),
@@ -265,13 +264,13 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
                     // Recovery preserves the selected revision without dispatching work.
-                    let reopened = StateData::open(&id).unwrap();
+                    let reopened = open(&id).unwrap();
                     assert_eq!(
-                        reopened.store_handle().recover_checkpoint().unwrap(),
+                        reopened.recover_checkpoint().unwrap(),
                         CheckpointRecovery::Recovered
                     );
                     let committed = reopened
-                        .store_ref()
+                        .as_ref()
                         .read_checkpoint()
                         .unwrap()
                         .decode_object()
@@ -282,15 +281,15 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     );
                     let revision = committed["definition_revision"].as_str().unwrap();
                     assert_eq!(
-                        read_definition(&reopened),
+                        read_definition(reopened.as_ref()),
                         crate::executor::state::read_definition_archive(
-                            reopened.store_ref(),
+                            reopened.as_ref(),
                             revision
                         )
                         .unwrap()
                     );
                     assert!(!reopened
-                        .store_ref()
+                        .as_ref()
                         .try_exists(FINISHED_MARKER)
                         .expect("look up finished marker"));
                     assert!(!registry.contains_run(&id).await);
@@ -304,15 +303,15 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     let sandbox = tempfile::tempdir().unwrap();
     let (id, memory, _registration) =
         registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
-    let state = StateData::open(&id).unwrap();
+    let state = open(&id).unwrap();
     let original = state
-        .store_ref()
+        .as_ref()
         .read_checkpoint()
         .unwrap()
         .decode_object()
         .unwrap();
     let predecessor = original["definition_revision"].as_str().unwrap().to_owned();
-    let original_bytes = read_definition(&state);
+    let original_bytes = read_definition(state.as_ref());
     let barrier = Arc::new(Barrier::new(2));
     let writer_barrier = barrier.clone();
     let writer = memory.clone();
@@ -341,14 +340,14 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     // mutable alias that can legitimately advance between two separate reads.
     for _ in 0..200 {
         let snapshot = state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .unwrap()
             .decode_object()
             .unwrap();
         let revision = snapshot["definition_revision"].as_str().unwrap();
         let bytes =
-            crate::executor::state::read_definition_archive(state.store_ref(), revision).unwrap();
+            crate::executor::state::read_definition_archive(state.as_ref(), revision).unwrap();
         match snapshot.get("snapshot_number") {
             Some(index) => assert_eq!(
                 bytes,
@@ -360,11 +359,11 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     }
     thread.join().unwrap();
     assert_eq!(
-        crate::executor::state::read_definition_archive(state.store_ref(), &predecessor).unwrap(),
+        crate::executor::state::read_definition_archive(state.as_ref(), &predecessor).unwrap(),
         original_bytes
     );
     assert_eq!(
-        state.store_ref().state_tree()["definition_history"]
+        state.as_ref().state_tree()["definition_history"]
             .as_array()
             .unwrap()
             .len(),
@@ -377,10 +376,10 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     let sandbox = tempfile::tempdir().unwrap();
     let (id, memory, _registration) =
         registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
-    let state = StateData::open(&id).unwrap();
-    let initial = state.store_ref().state_tree();
+    let state = open(&id).unwrap();
+    let initial = state.as_ref().state_tree();
     let initial_revision = initial["definition_revision"].as_str().unwrap().to_owned();
-    let initial_bytes = read_definition(&state);
+    let initial_bytes = read_definition(state.as_ref());
     let barrier = Arc::new(Barrier::new(3));
     let writers: Vec<_> = (0..2)
         .map(|index| {
@@ -409,11 +408,11 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
         .iter()
         .filter_map(|result| result.as_ref().err())
         .all(|error| error.contains("conflict")));
-    let committed = state.store_ref().state_tree();
+    let committed = state.as_ref().state_tree();
     let history = committed["definition_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(history[1]["predecessor"], initial_revision);
-    let winner = read_definition(&state);
+    let winner = read_definition(state.as_ref());
     set_resume_write_failure(Some("metadata"));
     let reset = ResetFailure;
     let failure = crate::executor::gremlin::publication::resume(
@@ -425,17 +424,17 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     );
     drop(reset);
     assert!(failure.is_err());
-    let reopened = StateData::open(&id).unwrap();
-    assert_eq!(reopened.store_ref().state_tree(), committed);
-    assert_eq!(read_definition(&reopened), winner);
+    let reopened = open(&id).unwrap();
+    assert_eq!(reopened.as_ref().state_tree(), committed);
+    assert_eq!(read_definition(reopened.as_ref()), winner);
     assert_eq!(
-        crate::executor::state::read_definition_archive(reopened.store_ref(), &initial_revision)
+        crate::executor::state::read_definition_archive(reopened.as_ref(), &initial_revision)
             .unwrap(),
         initial_bytes
     );
     assert_eq!(
         crate::executor::state::read_definition_archive(
-            reopened.store_ref(),
+            reopened.as_ref(),
             committed["definition_revision"].as_str().unwrap(),
         )
         .unwrap(),
@@ -459,8 +458,8 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
             .block_on(async {
                 let (id, memory, _registration) =
                     registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
-                let predecessor = StateData::open(&id).unwrap();
-                let source = predecessor.store_ref();
+                let predecessor = open(&id).unwrap();
+                let source = predecessor.as_ref();
                 let input = "artifact://input.bin";
                 let output = "artifact://work-output.bin";
                 let input_bytes = b"\0\xffretained\x80input";
@@ -507,7 +506,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 assert_eq!(expected["progress_history"], json!([entry]));
                 let original_checkpoint = source.read_checkpoint().unwrap();
                 let original_bindings = source.read_bindings().await.unwrap();
-                let original_definition = read_definition(&predecessor);
+                let original_definition = read_definition(predecessor.as_ref());
                 let original_revision = expected["definition_revision"].as_str().unwrap();
                 let reservation = source.reserve_checkpoint_writer().await.unwrap();
                 let (shutdown, _receiver) = tokio::sync::watch::channel(false);
@@ -529,9 +528,9 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 .unwrap_err();
                 assert!(conflict.to_string().contains("conflict"));
                 assert_eq!(
-                    StateData::open(&id)
+                    open(&id)
                         .unwrap()
-                        .store_ref()
+                        .as_ref()
                         .read_checkpoint()
                         .unwrap()
                         .bytes(),
@@ -553,18 +552,18 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 };
                 assert!(error.contains("failed to fork state"), "{error}");
                 assert!(error.contains("metadata"), "{error}");
-                let reopened = StateData::open(&id).unwrap();
+                let reopened = open(&id).unwrap();
                 assert_eq!(
-                    reopened.store_ref().read_checkpoint().unwrap().bytes(),
+                    reopened.as_ref().read_checkpoint().unwrap().bytes(),
                     original_checkpoint.bytes()
                 );
                 assert_eq!(
-                    reopened.store_ref().read_bindings().await.unwrap(),
+                    reopened.as_ref().read_bindings().await.unwrap(),
                     original_bindings
                 );
-                assert_eq!(read_definition(&reopened), original_definition);
+                assert_eq!(read_definition(reopened.as_ref()), original_definition);
                 assert_eq!(
-                    reopened.store_ref().read_blob("finished").unwrap(),
+                    reopened.as_ref().read_blob("finished").unwrap(),
                     b"original"
                 );
 
@@ -576,13 +575,15 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 .await
                 .unwrap();
                 assert_eq!(stage, "work");
-                let successor = worker.state.store_ref();
+                let selected_successor = open(&id).unwrap();
+                let successor = selected_successor.as_ref();
                 let selected = read_planning_state(successor).unwrap();
                 assert_eq!(selected["status"], "running");
                 assert_eq!(selected["stage"], "work");
                 let revision = selected["definition_revision"].as_str().unwrap();
                 assert_ne!(revision, original_revision);
-                let definition = read_definition(&worker.state);
+                let definition = read_definition(successor);
+                worker.assert_selected_successor(&definition);
                 assert_eq!(
                     read_definition_archive(successor, revision).unwrap(),
                     definition
@@ -604,12 +605,13 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 for absent in ["finished", journal, "unrelated"] {
                     assert!(!successor.try_exists(absent).unwrap(), "{absent}");
                 }
-                assert!(successor
-                    .publish_blob_if_absent("successor-only", b"selected backing")
-                    .unwrap());
-                let fresh = StateData::open(&id).unwrap();
                 assert_eq!(
-                    fresh.store_ref().read_blob("successor-only").unwrap(),
+                    successor.read_blob("successor-only").unwrap(),
+                    b"selected backing"
+                );
+                let fresh = open(&id).unwrap();
+                assert_eq!(
+                    fresh.as_ref().read_blob("successor-only").unwrap(),
                     b"selected backing"
                 );
                 let fresh = super::open_existing(&id).unwrap().unwrap();
@@ -623,7 +625,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     original_checkpoint.bytes()
                 );
                 assert_eq!(source.read_bindings().await.unwrap(), original_bindings);
-                assert_eq!(read_definition(&predecessor), original_definition);
+                assert_eq!(read_definition(predecessor.as_ref()), original_definition);
                 assert_eq!(source.read_blob("finished").unwrap(), b"original");
                 let mut old_drain = std::pin::pin!(source.drain_writers());
                 let mut new_drain = std::pin::pin!(successor.drain_writers());
@@ -650,9 +652,9 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 .unwrap_err();
                 assert!(conflict.to_string().contains("conflict"));
                 assert_eq!(
-                    StateData::open(&id)
+                    open(&id)
                         .unwrap()
-                        .store_ref()
+                        .as_ref()
                         .read_checkpoint()
                         .unwrap()
                         .bytes(),
@@ -673,11 +675,11 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 )
                 .await
                 .unwrap();
-                let fresh = StateData::open(&id).unwrap();
-                let exact = fresh.store_ref().read_checkpoint().unwrap();
+                let fresh = open(&id).unwrap();
+                let exact = fresh.as_ref().read_checkpoint().unwrap();
                 assert_eq!(exact.bytes(), padded);
                 assert_eq!(next.read_checkpoint().unwrap().bytes(), padded);
-                assert!(!fresh.store_ref().try_exists("successor-only").unwrap());
+                assert!(!fresh.as_ref().try_exists("successor-only").unwrap());
                 assert_eq!(
                     read_definition_archive(next.as_ref(), original_revision).unwrap(),
                     original_definition

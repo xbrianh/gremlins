@@ -154,8 +154,8 @@ impl Gremlin {
         path: &[&StageSpec],
     ) -> Result<(Value, Vec<String>, Value), String> {
         let id = validate_gremlin_id(id)?;
-        let source = state::StateData::open(id.as_str()).map_err(|e| e.to_string())?;
-        let backing = source.store_ref();
+        let source = state::open(id.as_str()).map_err(|e| e.to_string())?;
+        let backing = source.as_ref();
         let snapshot = state::read_planning_state(backing).map_err(|e| e.to_string())?;
         let bindings = backing.read_bindings().await.map_err(|e| e.to_string())?;
         crate::executor::rewind::recorded_child_seed(snapshot, bindings, path).await

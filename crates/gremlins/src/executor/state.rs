@@ -120,6 +120,94 @@ pub(in crate::executor) fn directoryless_store() -> impl StateStore + Clone + 's
     memory_store::MemoryStore::default()
 }
 
+#[cfg(test)]
+pub(in crate::executor) fn publish_successor_probe(store: &dyn StateStore) {
+    assert!(store
+        .publish_blob_if_absent("successor-only", b"selected backing")
+        .unwrap());
+}
+
+#[cfg(test)]
+pub(in crate::executor) use view_fixtures::{
+    directoryless_status_fixture, invalid_state_fixture, InvalidStateCase,
+};
+
+#[cfg(test)]
+mod view_fixtures {
+    use super::*;
+
+    pub(in crate::executor) enum InvalidStateCase {
+        BrokenJson,
+        Array,
+        EmptyObject,
+    }
+
+    pub(in crate::executor) fn invalid_state_fixture(case: InvalidStateCase) -> impl Drop {
+        let root = crate::config::state_root().join("gr-invalid-state-0001");
+        std::fs::create_dir_all(&root).unwrap();
+        let bytes = match case {
+            InvalidStateCase::BrokenJson => "{broken",
+            InvalidStateCase::Array => "[]",
+            InvalidStateCase::EmptyObject => "{}",
+        };
+        std::fs::write(root.join("state.json"), bytes).unwrap();
+        // Discovery cannot select malformed checkpoints; use the explicit private root.
+        backend::register("view-invalid-state", move |id| {
+            (id == "gr-invalid-state").then(|| {
+                Ok(Box::new(FileSystemStateStore::from_path(root.clone()))
+                    as Box<dyn StateStore + Send + Sync>)
+            })
+        })
+    }
+
+    pub(in crate::executor) struct DirectorylessStatusFixture {
+        _registration: backend::Registration,
+        memory: memory_store::MemoryStore,
+    }
+
+    pub(in crate::executor) fn directoryless_status_fixture(
+        dead_pid: u32,
+    ) -> DirectorylessStatusFixture {
+        const ID: &str = "gr-active-directoryless";
+        let memory = memory_store::MemoryStore::default();
+        memory
+            .write_state(
+                serde_json::json!({
+                    "id": ID, "status": "running", "pid": dead_pid,
+                    "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+        let pinned = memory.clone();
+        let registration = backend::register("active-invocations-directoryless", move |id| {
+            (id == ID).then(|| Ok(Box::new(pinned.clone()) as Box<dyn StateStore + Send + Sync>))
+        });
+        DirectorylessStatusFixture {
+            _registration: registration,
+            memory,
+        }
+    }
+
+    impl DirectorylessStatusFixture {
+        pub(in crate::executor) fn publish_finished(&self) {
+            assert!(self
+                .memory
+                .publish_blob_if_absent(contracts::FINISHED_MARKER, b"")
+                .unwrap());
+        }
+
+        pub(in crate::executor) fn displays(&self) -> [String; 3] {
+            [
+                self.memory.state_uri_display(),
+                self.memory.artifact_uri_display(),
+                self.memory.blob_uri_display(contracts::RUN_LOG_BLOB),
+            ]
+        }
+    }
+}
+
 /// A selected attempt snapshot and display-only locations, without a storage handle.
 pub(super) struct DiscoveredAttempt {
     pub(super) id: String,
@@ -155,33 +243,9 @@ impl StateData {
 
     /// Open an existing state directory. Does NOT write anything.
     pub fn open(gremlin_id: &str) -> Result<Self, StateError> {
-        Self::open_with(gremlin_id, backend::open)
-    }
-
-    /// Register a process-wide opener. Return None for identities owned by another
-    /// backend; an owned identity's error is propagated without filesystem fallback.
-    pub fn register_backend_resolver(
-        name: &str,
-        resolver: impl Fn(&str) -> Option<Result<Box<dyn StateStore + Send + Sync>, StateError>>
-            + Send
-            + Sync
-            + 'static,
-    ) {
-        backend::register(name, resolver);
-    }
-
-    pub fn unregister_backend_resolver(name: &str) {
-        backend::unregister(name);
-    }
-
-    /// Open through a backend resolver rather than assuming filesystem storage.
-    pub fn open_with(
-        gremlin_id: &str,
-        opener: impl FnOnce(&str) -> Result<Box<dyn StateStore + Send + Sync>, StateError>,
-    ) -> Result<Self, StateError> {
         Ok(Self::from_store(
             Some(gremlin_id.to_string()),
-            opener(gremlin_id)?,
+            backend::open(gremlin_id)?,
         ))
     }
 
@@ -2584,10 +2648,10 @@ mod tests {
         stage_error_clear(&store, "historical").unwrap();
         stage_error_clear(&store, "historical").unwrap();
         assert!(stage_error_read(&store, "historical").unwrap().is_none());
-        let opened = StateData::open_with("virtual-only", |_| Ok(Box::new(store))).unwrap();
-        assert_eq!(opened.gremlin_id.as_deref(), Some("virtual-only"));
+        let _registration = backend::register_memory("virtual-only", &store);
+        let opened = open("virtual-only").unwrap();
         assert_eq!(
-            stage_error_current(opened.store_ref()).unwrap()["detail"],
+            stage_error_current(opened.as_ref()).unwrap()["detail"],
             "structured bail"
         );
     }

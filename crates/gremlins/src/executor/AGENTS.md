@@ -799,7 +799,7 @@ alone does not establish supervisor success. Recovered workers convert with
 is shared by workers and results without exposing backing state. Parent-owned
 `Gremlin::publish_child_outputs` keeps publication behind the worker boundary.
 Gremlin's resume owner validates each recorded child ID and selects its backing
-once through `StateData::open`, with storage owning resolver ordering and errors.
+once through `state::open`, with storage owning selection and errors.
 It reads checked planning state and bindings once each from that backing, then
 passes only owned images to structural rewind for recursion and retention. Only
 the completed cursor, retained keys and source snapshot leave this operation;

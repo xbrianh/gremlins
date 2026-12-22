@@ -485,6 +485,18 @@ fn materialized_equality(baseline: Map<String, Value>) -> impl Fn(&Gremlin) + 's
 
 #[cfg(test)]
 impl Gremlin {
+    pub(in crate::executor) fn assert_selected_successor(&self, expected_definition: &[u8]) {
+        use futures::FutureExt;
+
+        let store = self.state.store_ref();
+        assert_eq!(
+            definition_bytes_from_store(store).unwrap(),
+            expected_definition
+        );
+        assert!(store.drain_writers().now_or_never().is_some());
+        state::publish_successor_probe(store);
+    }
+
     pub(in crate::executor) fn assert_materialized_unchanged(&self) -> impl Fn(&Self) + 'static {
         materialized_equality(self.state.store_ref().state_tree())
     }
@@ -1915,37 +1927,13 @@ mod tests {
     #[test]
     fn view_from_reports_invalid_state_details() {
         let _sandbox = Sandbox::new();
-        let state_dir = config::state_root().join("gr-invalid-state-0001");
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        // Attempt discovery requires valid JSON with a matching id; bypass it
-        // so malformed blobs reach GremlinView::from's state validation.
-        struct ResolverGuard;
-        impl Drop for ResolverGuard {
-            fn drop(&mut self) {
-                StateData::unregister_backend_resolver("view_from_reports_invalid_state_details");
-            }
-        }
-        let _resolver = ResolverGuard;
-        let backend_dir = state_dir.clone();
-        StateData::register_backend_resolver(
-            "view_from_reports_invalid_state_details",
-            move |id| {
-                (id == "gr-invalid-state").then(|| {
-                    Ok(
-                        Box::new(FileSystemStateStore::from_path(backend_dir.clone()))
-                            as Box<dyn state::contracts::StateStore + Send + Sync>,
-                    )
-                })
-            },
-        );
-
-        for (contents, expected) in [
-            ("{broken", "invalid run state JSON"),
-            ("[]", "run state must be a JSON object"),
-            ("{}", "run state must be a non-empty JSON object"),
+        use state::InvalidStateCase::{Array, BrokenJson, EmptyObject};
+        for (case, expected) in [
+            (BrokenJson, "invalid run state JSON"),
+            (Array, "run state must be a JSON object"),
+            (EmptyObject, "run state must be a non-empty JSON object"),
         ] {
-            std::fs::write(state_dir.join("state.json"), contents).unwrap();
+            let _fixture = state::invalid_state_fixture(case);
             let error = match GremlinView::from("gr-invalid-state") {
                 Ok(_) => panic!("invalid state was accepted"),
                 Err(error) => error.to_string(),

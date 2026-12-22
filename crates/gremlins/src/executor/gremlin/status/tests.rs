@@ -146,32 +146,10 @@ fn active_invocations_filter_terminal_and_orphan_status() {
     }
 
     const ID: &str = "gr-active-directoryless";
-    const RESOLVER: &str = "active_invocations_directoryless";
-    struct ResolverGuard;
-    impl Drop for ResolverGuard {
-        fn drop(&mut self) {
-            state::StateData::unregister_backend_resolver(RESOLVER);
-        }
-    }
-    let store = state::directoryless_store();
-    store
-        .write_state(
-            json!({
-                "id": ID, "status": "running", "pid": dead_pid,
-                "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
-            })
-            .as_object()
-            .unwrap(),
-        )
-        .unwrap();
-    let backing = store.clone();
-    let _resolver = ResolverGuard;
-    state::StateData::register_backend_resolver(RESOLVER, move |id| {
-        (id == ID).then(|| Ok(Box::new(backing.clone()) as Box<dyn StateStore + Send + Sync>))
-    });
+    let fixture = state::directoryless_status_fixture(dead_pid);
     let view = GremlinView::from(ID).unwrap();
     assert!(view.active_invocations().is_empty());
-    assert!(store.publish_blob_if_absent(FINISHED_MARKER, b"").unwrap());
+    fixture.publish_finished();
     assert_eq!(
         view.active_invocations(),
         vec![ActiveInvocation {
@@ -183,11 +161,7 @@ fn active_invocations_filter_terminal_and_orphan_status() {
     assert_eq!(view.status_view().status, "orphan");
     let fresh = GremlinView::from(ID).unwrap().status_view();
     assert_eq!(fresh.status, "running");
-    let displays = [
-        store.state_uri_display(),
-        store.artifact_uri_display(),
-        store.blob_uri_display(RUN_LOG_BLOB),
-    ];
+    let displays = fixture.displays();
     assert!(displays.iter().all(|display| !display.is_empty()));
     assert_ne!(displays[0], displays[1]);
     assert_ne!(displays[0], displays[2]);

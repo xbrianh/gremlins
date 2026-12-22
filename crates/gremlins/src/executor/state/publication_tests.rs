@@ -1,3 +1,4 @@
+use super::backend::{register_memory, Registration};
 use super::memory_store::MemoryStore;
 use super::*;
 use crate::executor::gremlin::{prepare_rewind_destination, publish_rewind};
@@ -9,24 +10,8 @@ mod boundary;
 mod stream_tests;
 use std::sync::Barrier;
 
-fn read_definition(state: &StateData) -> Vec<u8> {
-    crate::executor::gremlin::definition_bytes_from_store(state.store_ref()).unwrap()
-}
-
-fn register_memory(id: &str, memory: &MemoryStore) {
-    let open = memory.fresh_opener();
-    let resolver_id = id.to_owned();
-    StateData::register_backend_resolver(id, move |candidate| {
-        (candidate == resolver_id)
-            .then(|| Ok(Box::new(open()) as Box<dyn StateStore + Send + Sync>))
-    });
-}
-
-struct Registration(String);
-impl Drop for Registration {
-    fn drop(&mut self) {
-        StateData::unregister_backend_resolver(&self.0);
-    }
+fn read_definition(store: &dyn StateStore) -> Vec<u8> {
+    crate::executor::gremlin::definition_bytes_from_store(store).unwrap()
 }
 
 #[tokio::test]
@@ -55,8 +40,7 @@ async fn recorded_rewind_retains_directoryless_child_binding() {
         "progress_history_complete":true, "progress_history":history
     });
     child.write_state(snapshot.as_object().unwrap()).unwrap();
-    register_memory(&id, &child);
-    let _registration = Registration(id.clone());
+    let _registration = register_memory(&id, &child);
     let stages = vec![ParallelBuilder::new("group")
         .stage(
             SequenceBuilder::new("branch")
@@ -133,20 +117,19 @@ fn publication_contract_for_filesystem_and_memory() {
         let id = format!("publication-contract-{}", secure_token_hex(8).unwrap());
         let resolver_id = id.clone();
         let memory = MemoryStore::default();
-        if filesystem {
+        let _registration = if filesystem {
             std::fs::write(dir.path().join("state.json"), "{}").unwrap();
             let root = dir.path().to_path_buf();
-            StateData::register_backend_resolver(&id, move |candidate| {
+            backend::register(&id, move |candidate| {
                 (candidate == resolver_id).then(|| {
                     Ok(Box::new(FileSystemStateStore::from_path(root.clone()))
                         as Box<dyn StateStore + Send + Sync>)
                 })
-            });
+            })
         } else {
-            register_memory(&id, &memory);
-        }
-        let _registration = Registration(id.clone());
-        let state = StateData::open(&id).unwrap();
+            register_memory(&id, &memory)
+        };
+        let state: Arc<dyn StateStore + Send + Sync> = Arc::from(open(&id).unwrap());
         if filesystem {
             std::fs::write(dir.path().join("finished"), b"original").unwrap();
         } else {
@@ -154,35 +137,35 @@ fn publication_contract_for_filesystem_and_memory() {
                 .publish_blob_if_absent("finished", b"original")
                 .unwrap();
         }
-        crate::executor::gremlin::publication::initialize(state.store_ref(), b"initial snapshot")
+        crate::executor::gremlin::publication::initialize(state.as_ref(), b"initial snapshot")
             .unwrap();
         assert!(
             state
-                .store_ref()
+                .as_ref()
                 .try_exists(FINISHED_MARKER)
                 .expect("look up finished marker"),
             "initialization must retain marker"
         );
-        let before_refresh = state.store_ref().state_tree();
+        let before_refresh = state.as_ref().state_tree();
         crate::executor::gremlin::publication::refresh(
-            state.store_ref(),
+            state.as_ref(),
             &before_refresh,
             b"refreshed snapshot",
         )
         .unwrap();
         assert!(
             state
-                .store_ref()
+                .as_ref()
                 .try_exists(FINISHED_MARKER)
                 .expect("look up finished marker"),
             "refresh must retain marker"
         );
-        assert_eq!(read_definition(&state), b"refreshed snapshot");
-        let initial = state.store_ref().state_tree();
+        assert_eq!(read_definition(state.as_ref()), b"refreshed snapshot");
+        let initial = state.as_ref().state_tree();
         for fault in ["snapshot", "metadata"] {
             set_resume_write_failure(Some(fault));
             let result = crate::executor::gremlin::publication::resume(
-                state.store_ref(),
+                state.as_ref(),
                 &initial,
                 &Map::new(),
                 Some(b"failed snapshot"),
@@ -190,19 +173,18 @@ fn publication_contract_for_filesystem_and_memory() {
             );
             set_resume_write_failure(None);
             assert!(result.is_err(), "{filesystem}: {fault}");
-            drop(state.store_handle());
-            let restarted = StateData::open(&id).unwrap();
-            assert_eq!(restarted.store_ref().state_tree(), initial);
-            assert_eq!(read_definition(&restarted), b"refreshed snapshot");
+            let restarted = open(&id).unwrap();
+            assert_eq!(restarted.as_ref().state_tree(), initial);
+            assert_eq!(read_definition(restarted.as_ref()), b"refreshed snapshot");
             assert!(restarted
-                .store_ref()
+                .as_ref()
                 .try_exists(FINISHED_MARKER)
                 .expect("look up finished marker"));
         }
         let barrier = Arc::new(Barrier::new(3));
         let writers: Vec<_> = (0..2)
             .map(|index| {
-                let store = state.store_handle();
+                let store = Arc::clone(&state);
                 let expected = initial.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
@@ -228,15 +210,15 @@ fn publication_contract_for_filesystem_and_memory() {
         );
         assert!(
             !state
-                .store_ref()
+                .as_ref()
                 .try_exists(FINISHED_MARKER)
                 .expect("look up finished marker"),
             "successful resume retained marker"
         );
-        let committed = state.store_ref().state_tree();
+        let committed = state.as_ref().state_tree();
         let revision = committed["definition_revision"].as_str().unwrap();
         let bytes =
-            crate::executor::state::read_definition_archive(state.store_ref(), revision).unwrap();
+            crate::executor::state::read_definition_archive(state.as_ref(), revision).unwrap();
         // The mutable compatibility alias is deliberately stale on restart.
         if filesystem {
             std::fs::write(dir.path().join("definition.json"), b"stale alias").unwrap();
@@ -247,14 +229,14 @@ fn publication_contract_for_filesystem_and_memory() {
                 .unwrap();
         }
         drop(state);
-        let restarted = StateData::open(&id).unwrap();
-        assert_eq!(restarted.store_ref().state_tree(), committed);
-        assert_eq!(read_definition(&restarted), bytes);
+        let restarted = open(&id).unwrap();
+        assert_eq!(restarted.as_ref().state_tree(), committed);
+        assert_eq!(read_definition(restarted.as_ref()), bytes);
         assert_eq!(
-            restarted.store_handle().recover_checkpoint().unwrap(),
+            restarted.recover_checkpoint().unwrap(),
             CheckpointRecovery::Clean
         );
-        assert_eq!(restarted.store_ref().state_tree(), committed);
+        assert_eq!(restarted.as_ref().state_tree(), committed);
     }
 }
 
@@ -704,8 +686,7 @@ fn committed_history_publication_rejects_stale_observations() {
             );
             let memory = MemoryStore::default();
             memory.write_state(initial.as_object().unwrap()).unwrap();
-            register_memory(id, &memory);
-            let _registration = Registration(id.into());
+            let _registration = register_memory(id, &memory);
             let clean = initialize_readable_history(&memory).await;
             let fixture = CommittedHistory::setup(&memory, clean).await;
             let (_, companions) =
@@ -720,13 +701,13 @@ fn committed_history_publication_rejects_stale_observations() {
                 .unwrap_err();
             assert!(error.to_string().contains("conflict"));
             fixture.verify_changed(&memory).await;
-            let fresh = StateData::open(id).unwrap();
+            let fresh = open(id).unwrap();
             assert_eq!(
-                fresh.store_ref().read_checkpoint().unwrap().bytes(),
+                fresh.as_ref().read_checkpoint().unwrap().bytes(),
                 fixture.raw
             );
             assert_eq!(
-                read_planning_state(fresh.store_ref()).unwrap()["progress_history"][0],
+                read_planning_state(fresh.as_ref()).unwrap()["progress_history"][0],
                 fixture.changed_entry
             );
             fixture.reject_stale_plan(&memory).await;
