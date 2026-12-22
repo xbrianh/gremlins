@@ -2075,7 +2075,12 @@ mod tests {
         gremlin.init_runtime(None).await.unwrap();
         assert_eq!(gremlin.definition.name(), "demo");
         assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id.as_str());
-        assert!(gremlin.state.artifact_uri_display().ends_with("artifacts"));
+        assert!(gremlin
+            .status_view()
+            .artifact_dir()
+            .display()
+            .to_string()
+            .ends_with("artifacts"));
         let raw = gremlin.state.state_tree();
         assert_eq!(raw["model"], "model://openai/true");
 
@@ -2090,7 +2095,7 @@ mod tests {
         let (_fx, mut launched) = git_fixture!(false);
         let id = launched.id.to_string();
         let scratchpad = launched.scratchpad.path().to_path_buf();
-        let state_display = launched.state.state_uri_display().to_string();
+        let state_display = launched.status_view().state_dir.display().to_string();
         let project_root = launched.project_root.clone();
         let workdir = workspace_path(&launched);
         let definition_path = launched.definition_path.clone();
@@ -2104,7 +2109,10 @@ mod tests {
         let mut opened = Gremlin::open_claimed(&claim).unwrap();
         assert_eq!(opened.id.as_str(), id);
         assert_eq!(opened.scratchpad.path(), scratchpad);
-        assert_eq!(opened.state.state_uri_display(), state_display);
+        assert_eq!(
+            opened.status_view().state_dir.display().to_string(),
+            state_display
+        );
         assert_eq!(opened.project_root, project_root);
         assert_eq!(workspace_path(&opened), workdir);
         assert_eq!(opened.definition_path, definition_path);
@@ -2258,11 +2266,12 @@ mod tests {
         assert_eq!(child.enclosing_model.as_ref(), Some(&model));
         assert_eq!(child.enclosing_task_models.as_ref(), Some(&task_models));
 
+        let child_artifact_display = child.status_view().artifact_dir().display().to_string();
         assert_ne!(
-            child.state.artifact_uri_display(),
-            parent.state.artifact_uri_display()
+            child_artifact_display,
+            parent.status_view().artifact_dir().display().to_string()
         );
-        assert!(child.state.artifact_uri_display().ends_with("artifacts"));
+        assert!(child_artifact_display.ends_with("artifacts"));
         assert_eq!(
             child
                 .state
@@ -2779,7 +2788,7 @@ mod tests {
         let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
 
         // Child state dir is temp-backed (not under config::state_root).
-        let child_state_display = child.state.state_uri_display();
+        let child_state_display = child.status_view().state_dir.display().to_string();
         assert!(
             !child_state_display.starts_with(&config::state_root().to_string_lossy().into_owned()),
             "child state is temp-backed"

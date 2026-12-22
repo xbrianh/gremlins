@@ -88,7 +88,7 @@ mod query_tests {
                 crate::executor::state::contracts::CheckpointWrite::Applied
             );
         }
-        let state_location = gremlin.state.state_uri_display();
+        let state_location = gremlin.status_view().state_dir.display().to_string();
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let _gremlin = registry

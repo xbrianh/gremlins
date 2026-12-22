@@ -292,8 +292,6 @@ impl StateData {
 
     // --- locality ---
 
-    delegate!(pub store, fn state_uri_display(&self) -> String);
-    delegate!(pub store, fn artifact_uri_display(&self) -> String);
     delegate!(pub store, fn clean(&self));
 
     // --- artifact delegating methods ---
@@ -982,7 +980,10 @@ mod tests {
             .unwrap();
             let d = StateData::open("existing").unwrap();
             assert_eq!(d.read_str("stage"), "done");
-            assert_eq!(d.state_uri_display(), state_dir.display().to_string());
+            assert_eq!(
+                d.store_ref().state_uri_display(),
+                state_dir.display().to_string()
+            );
             let _ = sandbox;
         });
     }
