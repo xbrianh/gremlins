@@ -677,8 +677,12 @@ fn committed_history_publication_rejects_stale_observations() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let id = "publication-stale-fork";
             let initial = serde_json::json!({"id": id});
+            let filesystem_initial = serde_json::json!({
+                "id": id, "progress_history_complete": true, "progress_history": []
+            });
             let filesystem =
-                FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+                FileSystemStateStore::create(id, filesystem_initial.as_object().unwrap(), false)
+                    .unwrap();
             let clean = initialize_readable_history(&filesystem).await;
             assert_eq!(
                 FileSystemStateStore::open(id).unwrap().root_dir(),

@@ -558,7 +558,7 @@ pub(crate) fn create_chat_gremlin(
     let gremlin_id = validate_gremlin_id(id).map_err(|e| format!("invalid id: {e}"))?;
 
     // Build initial state and create StateData (which writes state.json).
-    let initial: Map<String, Value> = serde_json::json!({
+    let mut initial: Map<String, Value> = serde_json::json!({
         "id": gremlin_id.as_str(),
         "kind": "chat",
         "project_root": project_root.to_string_lossy(),
@@ -584,6 +584,7 @@ pub(crate) fn create_chat_gremlin(
     .unwrap()
     .clone();
 
+    Gremlin::initialize_progress(&mut initial);
     let state = StateData::new(gremlin_id.as_str(), &initial, /* ephemeral */ false)
         .map_err(|e| format!("failed to write state: {e}"))?;
 

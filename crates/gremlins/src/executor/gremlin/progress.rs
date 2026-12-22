@@ -90,6 +90,13 @@ pub(in crate::executor) fn publish_sync(
 }
 
 impl Gremlin {
+    pub(in crate::executor) fn initialize_progress(initial: &mut Map<String, Value>) {
+        initial.insert("progress_history_complete".into(), Value::Bool(true));
+        initial
+            .entry("progress_history")
+            .or_insert_with(|| Value::Array(Vec::new()));
+    }
+
     pub(in crate::executor) async fn publish_primitive_outputs(
         &self,
         checkout: Checkout,

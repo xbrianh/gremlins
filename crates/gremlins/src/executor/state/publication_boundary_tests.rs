@@ -228,7 +228,8 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                         "stage": "work", "attempt": 1, "stage_inputs": {},
                         "ended_at": "original-end", "exit_code": 17,
                         "model": "openai/true", "model_override": "openai/true",
-                        "model_selection_profile": ""
+                        "model_selection_profile": "",
+                        "progress_history_complete": true, "progress_history": []
                     });
                     let store =
                         FileSystemStateStore::create(&id, initial.as_object().unwrap(), false)

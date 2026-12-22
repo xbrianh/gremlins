@@ -334,8 +334,7 @@ impl Gremlin {
             "parallel_loop_iter".into(),
             Value::String(self.loop_iter.clone()),
         );
-        child.insert("progress_history_complete".into(), Value::Bool(true));
-        child.insert("progress_history".into(), Value::Array(Vec::new()));
+        Self::initialize_progress(&mut child);
         child.insert(
             "id".to_string(),
             Value::String(child_gremlin_id.to_string()),

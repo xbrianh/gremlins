@@ -245,6 +245,7 @@ fn create_launch_state(
     initial.insert("exit_code".to_string(), Value::Null);
     initial.insert("metadata".to_string(), Value::Object(Map::new()));
 
+    Gremlin::initialize_progress(&mut initial);
     let state = match StateData::new(gremlin_id.as_str(), &initial, config.ephemeral) {
         Ok(s) => s,
         Err(error) => {

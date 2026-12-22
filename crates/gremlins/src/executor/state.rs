@@ -151,7 +151,8 @@ pub struct StateData {
 }
 
 impl StateData {
-    /// Create a new state directory, write initial state.json, return a live handle.
+    /// Create a new state directory, write exactly the supplied map to state.json,
+    /// and return a live handle.
     pub fn new(
         gremlin_id: &str,
         initial: &Map<String, Value>,
@@ -843,10 +844,15 @@ mod tests {
             let mut payload = Map::new();
             payload.insert("id".into(), Value::String("child".into()));
             payload.insert("definition_path".into(), Value::String("/p.yaml".into()));
+            payload.insert("progress_history_complete".into(), Value::Bool(false));
             let d = StateData::new("child", &payload, false).unwrap();
-            let raw = d.state_tree();
-            assert_eq!(raw.get("id").unwrap(), "child");
-            assert_eq!(raw.get("definition_path").unwrap(), "/p.yaml");
+            let raw = d
+                .store_ref()
+                .read_checkpoint()
+                .unwrap()
+                .decode_object()
+                .unwrap();
+            assert_eq!(raw, payload);
             assert!(checkpoint_entry_present(d.store_ref()));
             assert!(d
                 .store_ref()
@@ -2021,7 +2027,10 @@ mod tests {
             let id = "-demo";
             let mut initial = Map::new();
             initial.insert("id".into(), Value::String(id.into()));
-            let store = FileSystemStateStore::create(id, &initial, false).unwrap();
+            let mut source = initial.clone();
+            source.insert("progress_history_complete".into(), Value::Bool(true));
+            source.insert("progress_history".into(), serde_json::json!([]));
+            let store = FileSystemStateStore::create(id, &source, false).unwrap();
             let staging = tempfile::Builder::new()
                 .prefix(".fork-to-stage-")
                 .tempdir_in(store.root_dir().parent().unwrap())

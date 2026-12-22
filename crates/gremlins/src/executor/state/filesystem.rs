@@ -172,25 +172,19 @@ impl FileSystemStateStore {
         self.root.path().join(super::blob_names::REGISTRY)
     }
 
-    /// Create a new state directory, write initial state.json, return a live store.
+    /// Create a new state directory, write exactly the supplied map to state.json,
+    /// and return a live store.
     pub fn create(
         gremlin_id: &str,
         initial: &Map<String, Value>,
         ephemeral: bool,
     ) -> Result<Self, StateError> {
         validate_gremlin_id_format(gremlin_id)?;
-        // Only creation can attest that tracking covers the entire attempt.
-        // Opening or resuming an older attempt must never add this seal.
-        let mut initial = initial.clone();
-        initial.insert("progress_history_complete".into(), Value::Bool(true));
-        initial
-            .entry("progress_history")
-            .or_insert_with(|| Value::Array(Vec::new()));
         if ephemeral {
             let temp = tempfile::TempDir::new().map_err(StateError::Io)?;
             let state_dir = temp.path().to_path_buf();
             std::fs::create_dir_all(state_dir.join("artifacts"))?;
-            write_state(&state_dir, &initial)?;
+            write_state(&state_dir, initial)?;
             Ok(FileSystemStateStore {
                 writers: Default::default(),
                 root: StateRoot::Temp(Arc::new(temp)),
@@ -199,7 +193,7 @@ impl FileSystemStateStore {
             let state_dir = attempt_dir_path(gremlin_id, 1);
             std::fs::create_dir_all(&state_dir)?;
             std::fs::create_dir_all(state_dir.join("artifacts"))?;
-            write_state(&state_dir, &initial)?;
+            write_state(&state_dir, initial)?;
             Ok(FileSystemStateStore {
                 writers: Default::default(),
                 root: StateRoot::Path(state_dir),
