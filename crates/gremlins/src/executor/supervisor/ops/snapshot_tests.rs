@@ -15,31 +15,13 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     let sandbox = Sandbox::with_config(None);
     let (gremlin, source, original) = launch_fixture(&sandbox);
     let id = gremlin.id.to_string();
-    {
-        let store = gremlin.state.store_ref();
-        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = checkpoint
-            .decode_object()
-            .expect("decode fixture checkpoint");
-        candidate.insert("status".into(), json!("done"));
-        candidate.insert("attempt".into(), json!(1));
-        candidate.insert("stage".into(), json!("old"));
-        candidate.insert("metadata".into(), json!({"keep": true}));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(checkpoint.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-    }
+    gremlin.arrange_terminal_snapshot();
     let pin = state::AttemptPin::select(&id);
-    pin.assert_worker_backing(&gremlin.state);
+    gremlin.assert_attempt_pin(&pin);
     let bytes = GremlinView::from(&id).unwrap().definition_bytes().unwrap();
     let committed: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(committed["stages"][0]["name"], "old");
-    let terminal_marker = b"terminal sentinel";
-    gremlin.state.install_finished_sentinel(terminal_marker);
+    gremlin.install_snapshot_terminal_sentinel();
     let (tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(tx));
     let gremlin = registry
@@ -55,13 +37,13 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     );
     assert_unchanged(&gremlin);
     assert_eq!(pin.definition_mirror(), bytes);
-    gremlin.state.assert_finished_sentinel(terminal_marker);
+    gremlin.assert_snapshot_terminal_sentinel();
     // Simulated completion must publish a fresh marker, not reuse the sentinel.
-    gremlin.state.remove_finished_sentinel();
+    gremlin.remove_snapshot_terminal_sentinel();
     registry
         .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
         .await;
-    gremlin.state.install_finished_sentinel(terminal_marker);
+    gremlin.install_snapshot_terminal_sentinel();
     for (index, name) in ["new", "newer"].iter().enumerate() {
         fs::write(&source, original.replace("old", name)).unwrap();
         let expected_bytes =
@@ -79,7 +61,7 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
         assert_eq!(response["bytes"], expected_bytes.len());
         gremlin.assert_refreshed_definition(index, &bytes, &expected_bytes);
         assert_eq!(pin.definition_mirror(), expected_bytes);
-        gremlin.state.assert_finished_sentinel(terminal_marker);
+        gremlin.assert_snapshot_terminal_sentinel();
     }
 }
 

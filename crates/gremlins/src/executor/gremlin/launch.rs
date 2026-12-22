@@ -60,6 +60,27 @@ impl Gremlin {
         let state = StateData::new(gremlin_id.as_str(), &initial, /* ephemeral */ false)
             .map_err(|e| format!("failed to write state: {e}"))?;
 
+        Self::assemble_chat(
+            gremlin_id,
+            default_model,
+            system_prompt,
+            project_root,
+            env,
+            cfg,
+            state,
+        )
+    }
+
+    fn assemble_chat(
+        gremlin_id: GremlinId,
+        default_model: &ModelURI,
+        system_prompt: &str,
+        project_root: PathBuf,
+        env: &HashMap<String, String>,
+        cfg: Arc<config::Config>,
+        state: StateData,
+    ) -> Result<Gremlin, String> {
+        let id = gremlin_id.as_str().to_owned();
         // Chat definitions are never serialized — skip the definition.json blob.
 
         let runtime_config = RuntimeConfig::snapshot(cfg, None);
@@ -89,7 +110,7 @@ impl Gremlin {
             stage_inputs: HashMap::new(),
             runtime_config,
             cancel_token: None,
-            background_commands: Some(crate::clients::tools::BackgroundCommands::for_run(id)),
+            background_commands: Some(crate::clients::tools::BackgroundCommands::for_run(&id)),
             interactive_sessions: None,
             is_daemon_run: false,
             execution_inputs: Default::default(),
@@ -374,6 +395,70 @@ fn write_launch_snapshot(
 
 #[cfg(test)]
 impl Gremlin {
+    pub(in crate::executor) async fn arrange_registered_artifact_chat(
+        project_root: &Path,
+    ) -> Gremlin {
+        let model = ModelURI::parse("openai/echo").unwrap();
+        let cfg = Arc::new(config::Config::default());
+        let env = HashMap::new();
+        let disk = Self::init_chat(
+            "chat-test",
+            &model,
+            "helpful",
+            project_root,
+            &env,
+            cfg.clone(),
+        )
+        .unwrap();
+        let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
+            {"name": "persisted-only", "type": "exec", "options": {"cmds": ["true"]}}
+        ]});
+        super::publication::initialize(
+            disk.state.store_ref(),
+            &serde_json::to_vec(&definition).unwrap(),
+        )
+        .unwrap();
+        disk.state
+            .store_ref()
+            .write_bound_bytes(
+                &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
+                b"persisted artifact",
+            )
+            .await
+            .unwrap();
+        drop(disk);
+
+        let initial =
+            serde_json::json!({"id": "chat-test", "status": "stopped", "model": "openai/echo"});
+        let state = StateData::new("chat-test", initial.as_object().unwrap(), true).unwrap();
+        let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
+            {"name": "registered-only", "type": "exec", "options": {"cmds": ["true"]}}
+        ]});
+        super::publication::initialize(
+            state.store_ref(),
+            &serde_json::to_vec(&definition).unwrap(),
+        )
+        .unwrap();
+        state
+            .store_ref()
+            .write_bound_bytes(
+                &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
+                br#"{"message":"live artifact"}"#,
+            )
+            .await
+            .unwrap();
+        Self::assemble_chat(
+            validate_gremlin_id("chat-test").unwrap(),
+            &model,
+            "helpful",
+            project_root.to_path_buf(),
+            &env,
+            cfg,
+            state,
+        )
+        .unwrap()
+    }
+
     pub(in crate::executor) fn assert_chat_project_root(&self, expected: &str) {
         let pin = state::AttemptPin::select(&self.id);
         pin.assert_worker_backing(&self.state);
@@ -383,7 +468,8 @@ impl Gremlin {
     pub(in crate::executor) async fn arrange_chat_launch_persistence(
         &self,
     ) -> impl FnOnce() + 'static {
-        let observation = state::AttemptPin::observe_attempt("chat-persist", &self.state);
+        let observation = state::AttemptPin::select("chat-persist");
+        self.assert_attempt_pin(&observation);
         observation.assert_first_attempt("chat-persist");
         let mut log = self
             .state

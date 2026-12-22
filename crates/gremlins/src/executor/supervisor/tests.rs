@@ -723,23 +723,8 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
     let workspace = sandbox.join("remove-workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let marker = sandbox.join("cleanup-observed-workspace");
-    let initial = serde_json::json!({
-        "id": id, "status": "stopped", "workdir": workspace,
-    });
-    let state =
-        crate::executor::state::StateData::new(id, initial.as_object().unwrap(), false).unwrap();
-    let observation = crate::executor::state::AttemptPin::observe_attempt(id, &state);
-    let definition = serde_json::json!({
-        "default_model": "unavailable/cleanup-needs-no-client",
-        "stages": [],
-        "land": {"clean_cmds": [observation.cleanup_command(&workspace, &marker)]}
-    });
-    crate::executor::gremlin::publication::initialize(
-        state.store_handle().as_ref(),
-        &serde_json::to_vec(&definition).unwrap(),
-    )
-    .unwrap();
-    drop(state);
+    let observation =
+        crate::executor::gremlin::Gremlin::arrange_serialized_removal(id, &workspace, &marker);
     let (subscription, mut events) = crate::events::subscribe_run(id);
     let claim = registry.acquire_id_lock(id).await;
     let request = serde_json::json!({"id": id, "purge": false});
@@ -770,7 +755,7 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
 
     let purged = super::handle_rm(&serde_json::json!({"id": id, "purge": true}), &registry).await;
     assert_eq!(purged["removed"], true);
-    observation.assert_purged();
+    observation.assert_removed();
 }
 
 #[tokio::test]
@@ -783,53 +768,10 @@ async fn handle_artifact_reads_live_run_map_store() {
     let project_root = tmp.path().join("proj");
     std::fs::create_dir_all(&project_root).unwrap();
 
-    let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        "chat-test",
-        &model("openai/echo"),
-        "helpful",
-        &project_root,
-        &HashMap::new(),
-        std::sync::Arc::new(crate::config::Config::default()),
-    )
-    .unwrap();
+    let gremlin =
+        crate::executor::gremlin::Gremlin::arrange_registered_artifact_chat(&project_root).await;
     let id = gremlin.id.to_string();
-    let persisted = gremlin.state.store_handle();
-    let disk_definition = serde_json::json!({"default_model": "openai/echo", "stages": [
-        {"name": "persisted-only", "type": "exec", "options": {"cmds": ["true"]}}
-    ]});
-    crate::executor::gremlin::publication::initialize(
-        persisted.as_ref(),
-        &serde_json::to_vec(&disk_definition).unwrap(),
-    )
-    .unwrap();
-    persisted
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
-            b"persisted artifact",
-        )
-        .await
-        .unwrap();
-    let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo"});
-    let live =
-        crate::executor::state::StateData::new(&id, initial.as_object().unwrap(), true).unwrap();
-    let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
-        {"name": "registered-only", "type": "exec", "options": {"cmds": ["true"]}}
-    ]});
-    crate::executor::gremlin::publication::initialize(
-        live.store_handle().as_ref(),
-        &serde_json::to_vec(&definition).unwrap(),
-    )
-    .unwrap();
-    gremlin.state = live;
-    let store = gremlin.state.store_handle();
-    let live_display = store.state_uri_display();
-    store
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
-            br#"{"message":"live artifact"}"#,
-        )
-        .await
-        .unwrap();
+    let live_display = gremlin.status_view().state_dir.display().to_string();
 
     // Register the gremlin so the actor installs a live run-map entry, then
     // park it in the session (the actor hands it back for that purpose).
@@ -1081,13 +1023,7 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
     let (registry, _) = spawn_test_actor().await;
     let first = registry.reserve_chat_id().await.unwrap();
     assert_eq!(first, "chat-0001");
-    let initial = serde_json::json!({"id": first, "kind": "chat"})
-        .as_object()
-        .unwrap()
-        .clone();
-    let state = crate::executor::state::StateData::new(&first, &initial, false).unwrap();
-    let pin = crate::executor::state::AttemptPin::select(&first);
-    pin.assert_worker_backing(&state);
+    let pin = crate::executor::gremlin::Gremlin::arrange_reserved_chat_id(&first);
     let bytes = pin.record_snapshot();
     drop(registry);
     let (registry, _) = spawn_test_actor().await;

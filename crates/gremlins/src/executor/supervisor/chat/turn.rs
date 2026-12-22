@@ -719,8 +719,7 @@ mod tests {
             .await
             .unwrap();
         let mut parked = session.take_gremlin(&first.id).await.unwrap();
-        let assert_prompt_tokens =
-            crate::executor::accounting_test_support::bind_prompt_tokens_assertion(&parked);
+        let assert_prompt_tokens = parked.bind_prompt_tokens_assertion();
         let view = registry
             .get_run_view(&first.id)
             .await

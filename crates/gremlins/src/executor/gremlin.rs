@@ -29,12 +29,20 @@ mod bootstrap_outputs;
 mod conversations;
 pub(in crate::executor) use conversations::pipeline_conversation_uri;
 #[cfg(test)]
+mod accounting_fixtures;
+#[cfg(test)]
 mod agent_fixtures;
+#[cfg(test)]
+mod chatgpt_fixture;
+#[cfg(test)]
+pub(crate) use chatgpt_fixture::ChatGptOutputObserver;
 mod compaction;
 mod definition_read;
 mod history;
 #[cfg(test)]
 mod parallel_run_fixtures;
+#[cfg(test)]
+mod pin_fixtures;
 mod primitives;
 #[cfg(test)]
 mod run_fixtures;
@@ -49,6 +57,8 @@ mod fork;
 mod land;
 mod launch;
 mod progress;
+#[cfg(test)]
+mod supervisor_fixtures;
 pub(in crate::executor) use progress::{
     branch_cursor_frame, branch_cursor_path, cursor_frame, sequence_cursor_path,
 };
@@ -380,7 +390,7 @@ pub struct Gremlin {
     pub workdir: Option<WorkDir>,
     pub(crate) scratchpad: WorkDir,
     pub project_root: PathBuf,
-    pub(crate) state: StateData,
+    pub(in crate::executor) state: StateData,
     pub env: HashMap<String, String>,
     pub(crate) scripts: Option<Arc<tempfile::TempDir>>,
     pub loop_iter: String,

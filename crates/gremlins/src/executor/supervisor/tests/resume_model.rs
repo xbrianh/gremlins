@@ -294,7 +294,7 @@ async fn reject_attempt(sandbox: &Sandbox, dir: &Path, request: Value, failure: 
         initialize_worker(&mut worker, "openai/true").await;
         let selected = AttemptPin::select(ID);
         assert_eq!(selected, original.unwrap(), "original must remain latest");
-        selected.assert_worker_backing(&worker.state);
+        worker.assert_attempt_pin(&selected);
         assert_eq!(worker.status_view().status, "stopped");
         assert_selection_resolves(&mut worker, "openai/true").await;
     }
@@ -428,7 +428,7 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     let resumed = AttemptPin::select(ID);
-    resumed.assert_worker_backing(&worker.state);
+    worker.assert_attempt_pin(&resumed);
     resumed.assert_model_selection(REPLACEMENT, REPLACEMENT, &json!({"acceptance": "keep"}));
     assert_eq!(
         serde_json::from_slice::<Value>(&resumed.definition_mirror()).unwrap(),
@@ -511,7 +511,7 @@ async fn resume_stage_model_changes_only_fork_and_preserves_parent_bytes() {
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     initialize_worker(&mut worker, "openai/fork").await;
     let resumed = AttemptPin::select(ID);
-    resumed.assert_worker_backing(&worker.state);
+    worker.assert_attempt_pin(&resumed);
     assert_ne!(resumed, parent_pin);
     let expected = selected_definition(definition(&parent), "openai/fork", "openai/fork");
     assert_eq!(
@@ -770,7 +770,7 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
     let mut child = Gremlin::open_claimed(&claim).unwrap();
     let original = AttemptPin::select(&child_id);
-    original.assert_worker_backing(&child.state);
+    child.assert_attempt_pin(&original);
     let snapshot: Value = serde_json::from_slice(&original.definition_mirror()).unwrap();
     assert_eq!(snapshot["stages"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["stages"][0]["name"], "branch");
@@ -795,7 +795,7 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     let mut reopened = Gremlin::open_claimed(&claim).unwrap();
     let selected = AttemptPin::select(&child_id);
     assert_eq!(selected, original);
-    selected.assert_worker_backing(&reopened.state);
+    reopened.assert_attempt_pin(&selected);
     assert_eq!(reopened.status_view().status, "done");
     reopened.init_runtime(None).await.unwrap();
     assert_default_model(&reopened, REPLACEMENT);

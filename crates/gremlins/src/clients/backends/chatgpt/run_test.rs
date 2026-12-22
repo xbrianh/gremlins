@@ -317,7 +317,7 @@ fn result_text(request: &CapturedHttpRequest, call_id: &str) -> String {
 // from the assessor (which must not have run yet) or the rejection message.
 struct WriteAfterReminder {
     http: SequencedHttpClient,
-    state: std::sync::Weak<dyn crate::executor::state::contracts::StateStore + Send + Sync>,
+    observer: crate::executor::gremlin::ChatGptOutputObserver,
     calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -330,10 +330,7 @@ impl HttpMiddleware for WriteAfterReminder {
     ) -> WasmBoxedFuture<'a, HttpResult<()>> {
         Box::pin(async move {
             let requests = self.http.requests();
-            let state = self.state.upgrade().expect("run still owns the state");
-            for uri in [REPORT, EMPTY, OPTIONAL] {
-                assert!(state.data_uri(uri).await.is_err(), "premature commit of {uri}");
-            }
+            let checkout = self.observer.assert_unpublished().await;
             if requests.len() != 2 {
                 return Ok(());
             }
@@ -362,7 +359,7 @@ impl HttpMiddleware for WriteAfterReminder {
                 assert!(
                     path.is_absolute() && path.ends_with(uri.trim_start_matches("artifact://"))
                 );
-                state.assert_output_outside_backing(path);
+                checkout.assert_output_outside_backing(path);
                 assert!(!path.exists(), "presence check created {path:?}");
                 assert_eq!(
                     reminder.contains(path.to_str().unwrap()) || reminder.contains(uri),
@@ -373,6 +370,7 @@ impl HttpMiddleware for WriteAfterReminder {
                     tokio::fs::write(path, text).await.unwrap();
                 }
             }
+            drop(checkout);
             Ok(())
         })
     }
@@ -418,7 +416,7 @@ async fn run_producer(
     seed_oauth();
     let transport = DynHttpClient::new(http.clone()).with_middleware(WriteAfterReminder {
         http: http.clone(),
-        state: Arc::downgrade(&gremlin.state.store_handle()),
+        observer: gremlin.bind_chatgpt_output_observer(REPORT, EMPTY, OPTIONAL),
         calls,
     });
     let spec = Client::parse(model).unwrap();

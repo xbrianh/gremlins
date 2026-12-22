@@ -507,9 +507,15 @@ bindings and uses that same decoder. Interpolation, run queries and content help
 use this narrow reader; checkout does not implement `StateStore`.
 
 `StateStore::write_bound_bytes` places exact bytes, including empty or non-UTF-8
-payloads, and returns the resulting opaque binding. Text callers own encoding
-and borrow the existing worker's `StateStore` through `state.store_ref()`; no
-StateData text or copy adapter mediates placement. `gremlin/conversations.rs`
+payloads, and returns the resulting opaque binding. Text owners encode bytes
+and borrow the selected backing within the executor; no StateData text or copy
+adapter mediates placement. `Gremlin.state` and StateData's store accessors are
+executor-only. Gremlin alone clones a worker's selected store, retaining it for
+its own deferred work and fixed test arrangements or assertions. Supervisor tests
+use those named Gremlin operations and independently proven `state::AttemptPin`
+physical checks, never a worker storage handle. The ChatGPT test observer retains
+only a weak backing reference between callbacks, with an opaque per-response
+isolation guard. `gremlin/conversations.rs`
 owns conversation scope, serialization calls and writes on that same backing;
 `run_agent.rs` only invokes the worker's begin/restore/persist/cancel operations.
 Pipeline history uses the loop scope and cursor-derived stage path, resets its slot
@@ -917,8 +923,8 @@ Nonhistorical child seeding retains an executor-private checkout across promotio
 Gremlin iterates its registered keys and asks `Checkout::localized_file` for each
 actual local binding before any edits; the path carries no workspace ownership.
 It refuses an already-bound successor key before writing that key, then awaits
-`StateStore::copy_into_registry` borrowed from the same successor's
-`state.store_ref()`, with the localized file unchanged. Gremlin's resume owner
+`StateStore::copy_into_registry` on the same successor's borrowed backing,
+with the localized file unchanged. Gremlin's resume owner
 owns retained-input copies and historical key publication order. The checkout
 stays alive through the last copy, preserving binary bytes and permissions without
 store-to-store access, aliases or prefixes. Import stops at the first error with

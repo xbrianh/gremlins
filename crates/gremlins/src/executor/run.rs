@@ -2185,22 +2185,9 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             },
         );
         let line = crate::log_record::encode_usage_line(&dispatch).unwrap();
-        let store = gremlin.state.store_handle();
-        let log =
-            crate::executor::run_log::RunLog::start(store.clone(), gremlin.id.to_string(), None);
-        let mut journal = crate::executor::accounting::journal::NativeJournal::load(store.clone())
-            .await
-            .unwrap();
-        assert!(journal
-            .prepare(store.clone(), &record, line.as_bytes())
-            .await
-            .unwrap());
-        log.durable_append(line.into_bytes()).await.unwrap();
-        journal
-            .project(store, false, Some(&record.usage.request_id))
-            .await
-            .unwrap();
-        log.close().await.unwrap();
+        gremlin
+            .arrange_durable_accounting_projection(&record, line)
+            .await;
         interrupt();
 
         assert_eq!(gremlin.run(Some("resume")).await.into_outcome().unwrap(), 0);

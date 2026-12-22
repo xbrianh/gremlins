@@ -105,7 +105,7 @@ async fn race(stop: bool) {
     )
     .unwrap();
     let pin = Arc::new(AttemptPin::select(&id));
-    pin.assert_worker_backing(&gremlin.state);
+    gremlin.assert_attempt_pin(&pin);
     let observation = pin.observe_terminal();
     let view = GremlinView::from(&id).unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -179,7 +179,7 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
     )
     .unwrap();
     let pin = Arc::new(AttemptPin::select(&id));
-    pin.assert_worker_backing(&gremlin.state);
+    gremlin.assert_attempt_pin(&pin);
     let observation = match fault {
         TerminalFault::Patch => pin.arrange_terminal_patch_failure(),
         TerminalFault::Marker => pin.arrange_terminal_marker_failure(),
@@ -313,7 +313,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         )
         .unwrap();
         let pin = Arc::new(AttemptPin::select(&id));
-        pin.assert_worker_backing(&gremlin.state);
+        gremlin.assert_attempt_pin(&pin);
         let observation = pin.gate_command_close();
         let commands = gremlin.background_commands.clone().unwrap();
         let view = GremlinView::from(&id).unwrap();

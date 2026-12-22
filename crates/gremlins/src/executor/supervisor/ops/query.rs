@@ -72,22 +72,7 @@ mod query_tests {
         let sandbox = Sandbox::new();
         let (gremlin, _, _) = launch_fixture(&sandbox);
         let id = gremlin.id.to_string();
-        {
-            let store = gremlin.state.store_ref();
-            let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = checkpoint
-                .decode_object()
-                .expect("decode fixture checkpoint");
-            candidate.insert("status".into(), json!("succeeded"));
-            candidate.insert("exit_code".into(), json!(0));
-            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(checkpoint.version(), &bytes)
-                    .expect("replace fixture checkpoint"),
-                crate::executor::state::contracts::CheckpointWrite::Applied
-            );
-        }
+        gremlin.arrange_succeeded_query();
         let state_location = gremlin.status_view().state_dir.display().to_string();
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
@@ -128,24 +113,9 @@ mod query_tests {
             .unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        {
-            let store = gremlin.state.store_ref();
-            let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = checkpoint
-                .decode_object()
-                .expect("decode fixture checkpoint");
-            candidate.insert("status".into(), json!("running"));
-            candidate.insert("pid".into(), json!(pid));
-            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(checkpoint.version(), &bytes)
-                    .expect("replace fixture checkpoint"),
-                crate::executor::state::contracts::CheckpointWrite::Applied
-            );
-        }
+        gremlin.arrange_reaped_query(pid);
         let pin = crate::executor::state::AttemptPin::select(&id);
-        pin.assert_worker_backing(&gremlin.state);
+        gremlin.assert_attempt_pin(&pin);
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let request = json!({"id": id});
@@ -160,7 +130,7 @@ mod query_tests {
             .await;
         let response = handle_status(&request, &registry).await;
         assert_eq!(response["status"], "running");
-        pin.assert_worker_backing(&gremlin.state);
+        gremlin.assert_attempt_pin(&pin);
         pin.assert_recorded_running();
         registry
             .handle_run_finished(

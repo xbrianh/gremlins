@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 use crate::executor::gremlin::materialize_history;
 
 use super::{
+    blob_names,
     contracts::{StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER},
     durable,
     filesystem::FileSystemStateStore,
@@ -77,6 +78,100 @@ impl std::fmt::Debug for EnclosingValues {
 impl std::fmt::Debug for RecordSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RecordSnapshot")
+    }
+}
+
+struct RegistryLock {
+    _file: fs::File,
+}
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {}
+}
+
+impl AttemptPin {
+    pub(in crate::executor) fn cleanup_command(
+        &self,
+        workspace: &std::path::Path,
+        marker: &std::path::Path,
+    ) -> String {
+        fn quote(path: &std::path::Path) -> String {
+            format!(
+                "'{}'",
+                path.to_str()
+                    .expect("UTF-8 shell path")
+                    .replace('\'', "'\\''")
+            )
+        }
+        format!(
+            "test -d {} && test -f {} && test -f {} && touch {}",
+            quote(workspace),
+            quote(&self.directory.join("state.json")),
+            quote(&self.directory.join("closed")),
+            quote(marker),
+        )
+    }
+
+    pub(in crate::executor) fn assert_closed_checkpoint(&self) {
+        for name in ["state.json", "closed"] {
+            assert!(std::fs::metadata(self.directory.join(name))
+                .expect("read retained attempt file metadata")
+                .is_file());
+        }
+    }
+
+    pub(in crate::executor) fn assert_first_attempt(&self, id: &str) {
+        assert_eq!(self.directory, durable::attempt_dir_path(id, 1));
+    }
+
+    pub(in crate::executor) fn write_conversation(&self, bytes: &[u8]) {
+        std::fs::write(self.directory.join("artifacts/turn.json"), bytes)
+            .expect("write unregistered conversation");
+    }
+
+    pub(in crate::executor) fn assert_chat_bytes(&self, log: &[u8], conversation: &[u8]) {
+        assert_eq!(
+            std::fs::read(self.directory.join(super::contracts::RUN_LOG_BLOB))
+                .expect("read persisted chat log"),
+            log
+        );
+        assert_eq!(
+            std::fs::read(self.directory.join("artifacts/turn.json"))
+                .expect("read persisted conversation"),
+            conversation
+        );
+    }
+
+    pub(in crate::executor) fn lock_registry(&self) -> impl Drop {
+        RegistryLock {
+            _file: durable::acquire_lock(&self.directory.join(blob_names::REGISTRY))
+                .expect("lock original attempt registry"),
+        }
+    }
+
+    pub(in crate::executor) fn has_publication_staging(&self) -> bool {
+        let mut present = false;
+        for entry in std::fs::read_dir(self.directory.join("artifacts"))
+            .expect("read original attempt artifacts")
+        {
+            let entry = entry.expect("read original attempt artifact entry");
+            present |= entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("publication-");
+        }
+        present
+    }
+
+    pub(in crate::executor) fn has_finished_marker(&self) -> bool {
+        match std::fs::symlink_metadata(self.directory.join(super::contracts::FINISHED_MARKER)) {
+            Ok(metadata) => {
+                assert!(metadata.is_file(), "finished marker is a regular file");
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("read original attempt finished marker: {error}"),
+        }
     }
 }
 

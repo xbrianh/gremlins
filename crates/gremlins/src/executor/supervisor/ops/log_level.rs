@@ -111,11 +111,11 @@ mod tests {
         )
         .unwrap();
         let pin = AttemptPin::select(id);
-        pin.assert_worker_backing(&gremlin.state);
+        gremlin.assert_attempt_pin(&pin);
         let gremlin = registry
             .register_chat_gremlin(id.to_string(), gremlin, CancelToken::new())
             .await;
-        pin.assert_worker_backing(&gremlin.state);
+        gremlin.assert_attempt_pin(&pin);
         assert_eq!(
             handle_log_level(&json!({"id": id}), &registry).await,
             json!({"type": "ok", "id": id, "level": "info"})

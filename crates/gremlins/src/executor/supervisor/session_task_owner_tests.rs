@@ -281,12 +281,12 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         )
         .unwrap();
         let pin = AttemptPin::select(&id);
-        pin.assert_worker_backing(&gremlin.state);
+        gremlin.assert_attempt_pin(&pin);
         let cancel = CancelToken::new();
         let gremlin = registry
             .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
             .await;
-        pin.assert_worker_backing(&gremlin.state);
+        gremlin.assert_attempt_pin(&pin);
         let mut state = SessionState::new("sess-teardown-owner".into());
         state.state_root = dir.path().into();
         state.chat_ids.insert(id.clone());

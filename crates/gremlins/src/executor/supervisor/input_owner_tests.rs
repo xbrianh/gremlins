@@ -32,22 +32,8 @@ impl Fixture {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        if kind != "chat" {
-            {
-                let store = gremlin.state.store_ref();
-                let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-                let mut candidate = checkpoint
-                    .decode_object()
-                    .expect("decode fixture checkpoint");
-                candidate.insert("kind".into(), json!(kind));
-                let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-                assert_eq!(
-                    store
-                        .replace_checkpoint(checkpoint.version(), &bytes)
-                        .expect("replace fixture checkpoint"),
-                    crate::executor::state::contracts::CheckpointWrite::Applied
-                );
-            }
+        if kind == "pipeline" {
+            gremlin.arrange_pipeline_input_owner();
         }
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));

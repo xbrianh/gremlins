@@ -257,21 +257,7 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
     )
     .unwrap();
     let id = gremlin.id.to_string();
-    {
-        let store = gremlin.state.store_ref();
-        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = checkpoint
-            .decode_object()
-            .expect("decode fixture checkpoint");
-        candidate.insert("status".into(), json!("running"));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(checkpoint.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-    }
+    gremlin.arrange_running_resume();
     let (registry, _shutdown) = spawn_test_actor().await;
     let resume_guard = registry.acquire_id_lock(&id).await;
     let request = json!({"id": id});
@@ -393,21 +379,7 @@ async fn chat_finish_closes_log_and_removes_exact_policy() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    {
-        let store = gremlin.state.store_ref();
-        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = checkpoint
-            .decode_object()
-            .expect("decode fixture checkpoint");
-        candidate.insert("log_level".into(), json!("warn"));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(checkpoint.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-    }
+    gremlin.arrange_saved_warn();
     events::set_run_log_level(&parent, RunLogLevel::Debug);
     let gremlin = registry
         .register_chat_gremlin(

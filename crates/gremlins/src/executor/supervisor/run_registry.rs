@@ -1368,38 +1368,24 @@ mod accounting_barrier_tests {
         )
         .unwrap();
         let id = gremlin.id.to_string();
-        let observation = crate::executor::state::AttemptPin::observe_attempt(&id, &gremlin.state);
-        let store = gremlin.state.store_handle();
+        let pin = crate::executor::state::AttemptPin::select(&id);
+        gremlin.assert_attempt_pin(&pin);
+        let publication = gremlin.bind_aborted_branch_publication();
+        let assert_unpublished = gremlin.bind_aborted_branch_assertion();
         gremlin
             .enter_cursor(&[], serde_json::json!({"type":"branch","done":false}))
             .unwrap();
-        let lock = observation.lock_registry();
+        let lock = pin.lock_registry();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let cancel = crate::clients::CancelToken::new();
         let _gremlin = registry
             .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
             .await;
-        let task = {
-            let store = store.clone();
-            tokio::spawn(async move {
-                crate::executor::gremlin::publish_outputs(
-                    store.as_ref(),
-                    crate::executor::gremlin::PublicationBatch::Branch(vec![(
-                        "artifact://branch/out".into(),
-                        "artifact://out".into(),
-                        "https://output".into(),
-                    )]),
-                    &[],
-                    None,
-                )
-                .await
-                .unwrap();
-            })
-        };
+        let task = tokio::spawn(publication);
         registry.runs.write().await.get_mut(&id).unwrap().task = Some(task);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !observation.has_publication_staging() {
+            while !pin.has_publication_staging() {
                 tokio::task::yield_now().await;
             }
         })
@@ -1414,23 +1400,19 @@ mod accounting_barrier_tests {
         let stopped =
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut stopping).await;
         if stopped.is_err() {
-            assert!(!observation.has_finished_marker());
+            assert!(!pin.has_finished_marker());
         }
         // Check cleanup while the lock is still held if stop finished early.
         if stopped.is_ok() {
-            assert!(!observation.has_publication_staging());
+            assert!(!pin.has_publication_staging());
         }
         drop(lock);
         if stopped.is_err() {
             stopping.await.unwrap();
         }
-        assert!(observation.has_finished_marker());
-        assert_eq!(
-            crate::executor::gremlin::materialize_history(store.as_ref())["cursor"]["done"],
-            false
-        );
-        assert!(store.data_uri("artifact://branch/out").await.is_err());
-        assert!(!observation.has_publication_staging());
+        assert!(pin.has_finished_marker());
+        assert_unpublished.await;
+        assert!(!pin.has_publication_staging());
     }
     #[tokio::test]
     async fn stop_joins_producer_before_publishing_terminal() {

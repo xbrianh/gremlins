@@ -131,7 +131,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     let pin = AttemptPin::select(ID);
-    pin.assert_worker_backing(&worker.state);
+    worker.assert_attempt_pin(&pin);
     pin.assert_model_selection(REPLACEMENT, REPLACEMENT, &json!({"acceptance":"keep"}));
     pin.assert_done();
     let mut expected: Value = serde_json::from_slice(&parent_definition).unwrap();

@@ -9,7 +9,6 @@ use crate::clients::interactive::{InteractiveHandle, InteractiveSessionFactory};
 use crate::clients::protocol::{CompletedRun, UsageStats};
 use crate::clients::InteractiveSession;
 use crate::events::Recv;
-use crate::executor::accounting_test_support::assert_persisted_tokens;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::test_harness::{usage_rows, GremlinBuilder};
 use crate::test_support::drain_events;
@@ -217,7 +216,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
             error.contains("operator bailed: wrong deployment target"),
             "{error}"
         );
-        assert_persisted_tokens(&gremlin, 17, 3);
+        gremlin.assert_persisted_tokens(17, 3);
         let rows = usage_rows(&gremlin);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage_run_id"], invocation.stage_run_id);

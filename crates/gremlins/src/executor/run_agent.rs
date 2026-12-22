@@ -472,9 +472,6 @@ mod tests {
     use crate::clients::InteractiveSession;
     use crate::definition::{GremlinDefinition, ResolvedModelSelection, StaticDefinition};
     use crate::events::CorrId;
-    use crate::executor::accounting_test_support::{
-        assert_no_chat_balances, bind_prompt_tokens_assertion,
-    };
     use crate::executor::stage_boundary::StageInvocation;
     use crate::executor::test_harness::{usage_rows as recorded_rows, GremlinBuilder};
     use crate::test_support::{assert_contains, within, Sandbox, Subscription};
@@ -857,7 +854,7 @@ mod tests {
             let result = fixture.run(1).await;
             assert_eq!(result.is_ok(), matches!(outcome, Outcome::Success));
             fixture.reopen().await;
-            bind_prompt_tokens_assertion(&fixture.gremlin)(expected_tokens);
+            fixture.gremlin.bind_prompt_tokens_assertion()(expected_tokens);
         }
     }
 
@@ -1239,7 +1236,7 @@ mod tests {
                 assert_eq!(events.terminal, 1);
                 assert_eq!(events.live.last(), Some(&if turn == 1 { 50 } else { 20 }));
                 assert_eq!(native_prompt_tokens(gremlin), Some(native_tokens));
-                assert_no_chat_balances(gremlin);
+                gremlin.assert_no_chat_balances();
                 fixture.reopen().await;
                 assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(native_tokens));
             }
@@ -1274,7 +1271,7 @@ mod tests {
                 let result = fixture.execute(&node, &invocation).await;
                 let gremlin = &fixture.gremlin;
                 assert_eq!(result.is_err(), missing_output);
-                bind_prompt_tokens_assertion(gremlin)(180);
+                gremlin.bind_prompt_tokens_assertion()(180);
                 let done = done_events(&fixture.rx.drain());
                 for (corr, payload) in &done {
                     assert_eq!(corr, &invocation.corr_id());
@@ -1314,8 +1311,8 @@ mod tests {
                 let result = fixture.run(1).await;
                 let gremlin = &fixture.gremlin;
                 assert_eq!(native_prompt_tokens(gremlin), Some(6 * turns));
-                assert_no_chat_balances(gremlin);
-                bind_prompt_tokens_assertion(gremlin)(306 * turns);
+                gremlin.assert_no_chat_balances();
+                gremlin.bind_prompt_tokens_assertion()(306 * turns);
                 if matches!(outcome, Outcome::Failure) {
                     let error = result.unwrap_err();
                     assert_contains(error, CAPTURED);

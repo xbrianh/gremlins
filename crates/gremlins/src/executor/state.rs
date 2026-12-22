@@ -1,6 +1,8 @@
 //! The selected-backing state handle, and the public surface of its storage modules.
 //!
-//! Gremlin owns run identity; storage selects the backing for an existing attempt.
+//! Gremlin owns run identity and retained worker backings; storage selects the backing
+//! for an existing attempt. Store accessors are executor-only, and only Gremlin
+//! clones a worker's selected store for deferred work or test evidence.
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives and `artifacts` registry operations. Private `bindings`
@@ -262,16 +264,13 @@ impl StateData {
         }
     }
 
-    /// Return a clone of the inner [`StateStore`] [`Arc`] handle so that
-    /// callers (e.g. [`RunHandle`]) can read state without touching the
-    /// filesystem.
-    pub fn store_handle(&self) -> Arc<dyn StateStore + Send + Sync> {
+    /// Retain the selected backing for Gremlin-owned work.
+    pub(in crate::executor) fn store_handle(&self) -> Arc<dyn StateStore + Send + Sync> {
         Arc::clone(&self.store)
     }
 
-    /// Access the inner [`StateStore`] for callers that need the trait object
-    /// (e.g. `resolve_interpolation_map`, `prepare_agent`).
-    pub(crate) fn store_ref(&self) -> &(dyn StateStore + Send + Sync) {
+    /// Borrow the selected backing within the executor.
+    pub(in crate::executor) fn store_ref(&self) -> &(dyn StateStore + Send + Sync) {
         self.store.as_ref()
     }
 
