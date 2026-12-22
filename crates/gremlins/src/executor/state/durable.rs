@@ -568,7 +568,10 @@ pub fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
 pub(in crate::executor) mod log_policy_fixture {
     use super::{attempt_dir_path, latest_attempt_dir, lock_path, write_state};
     use serde_json::{json, Map, Value};
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     fn record(id: &str) -> (PathBuf, Map<String, Value>) {
         let dir = latest_attempt_dir(id).expect("existing log-policy attempt");
@@ -621,12 +624,35 @@ pub(in crate::executor) mod log_policy_fixture {
         }
     }
 
-    pub(in crate::executor) fn block_level_write(id: &str) -> LevelWriteFault {
-        let (dir, _) = record(id);
+    fn obstruct_state_lock(dir: &Path) -> PathBuf {
         let lock = lock_path(&dir.join("state.json"));
         fs::remove_file(&lock).expect("remove existing state lock");
         fs::create_dir(&lock).expect("obstruct state lock creation");
+        lock
+    }
+
+    pub(in crate::executor) fn block_level_write(id: &str) -> LevelWriteFault {
+        let (dir, _) = record(id);
+        let lock = obstruct_state_lock(&dir);
         LevelWriteFault { lock }
+    }
+
+    pub(in crate::executor) struct FailedLaunchObservation {
+        dir: PathBuf,
+    }
+
+    impl FailedLaunchObservation {
+        pub(in crate::executor) fn assert_removed(self) {
+            let error = fs::symlink_metadata(&self.dir)
+                .expect_err("failed launch must remove the exact attempt directory");
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+
+    pub(in crate::executor) fn block_launch_options_write(id: &str) -> FailedLaunchObservation {
+        let (dir, _) = record(id);
+        obstruct_state_lock(&dir);
+        FailedLaunchObservation { dir }
     }
 }
 

@@ -21,7 +21,7 @@ fn rejects_invalid_strings_and_all_non_string_types() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn launch_rejects_failed_options_write_before_registration() {
-    use crate::executor::supervisor::create_chat_gremlin;
+    use crate::executor::{state::log_policy_fixture, supervisor::create_chat_gremlin};
     let sandbox = crate::test_support::Sandbox::new();
     let (shutdown, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
@@ -35,10 +35,7 @@ async fn launch_rejects_failed_options_write_before_registration() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let dir = gremlin.state.state_dir();
-    let lock = dir.join("state.json.lock");
-    std::fs::remove_file(&lock).unwrap();
-    std::fs::create_dir(lock).unwrap();
+    let cleanup = log_policy_fixture::block_launch_options_write(id);
     let response = launch_initialized_with_outcome(
         &registry,
         gremlin,
@@ -54,5 +51,5 @@ async fn launch_rejects_failed_options_write_before_registration() {
         .unwrap()
         .contains("persist launch options"));
     assert!(!registry.contains_run(id).await);
-    assert!(!dir.exists());
+    cleanup.assert_removed();
 }
