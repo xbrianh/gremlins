@@ -169,6 +169,7 @@ impl FileSystemStateStore {
             .writers
             .run(move |lease| -> Result<(), StateError> {
                 let _root = root;
+                check_writer(lease)?;
                 if let Some(parent) = rp.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -374,7 +375,6 @@ impl FileSystemStateStore {
     pub(super) async fn seed_fork_registry_keys(
         &self,
         child: &FileSystemStateStore,
-        child_ad: &Path,
         final_ad: &Path,
         keys: &[String],
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -383,36 +383,51 @@ impl FileSystemStateStore {
         let selected = keys
             .iter()
             .filter_map(|key| {
-                parent_registry
-                    .get(key)
-                    .map(|binding| source.suffix(binding).map(|suffix| (key, binding, suffix)))
+                parent_registry.get(key).map(|binding| {
+                    source
+                        .suffix(binding)
+                        .map(|suffix| (key.clone(), binding.clone(), suffix))
+                })
             })
             .collect::<std::io::Result<Vec<_>>>()?;
 
-        let mut selected_registry = HashMap::new();
-        let mut copied = HashSet::new();
-        for (key, binding, suffix) in selected {
-            let relocated = if let Some(suffix) = suffix {
-                match tokio::fs::metadata(binding).await {
-                    Ok(metadata) if metadata.is_file() => (),
-                    Ok(_) => continue,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
+        let root = child.root.clone();
+        let child_ad = child.artifact_dir();
+        let final_ad = final_ad.to_path_buf();
+        let selected_registry = child
+            .writers
+            .run(move |lease| {
+                let _root = root;
+                check_writer(lease)?;
+                let mut selected_registry = HashMap::new();
+                let mut copied = HashSet::new();
+                for (key, binding, suffix) in selected {
+                    let relocated = if let Some(suffix) = suffix {
+                        match std::fs::metadata(&binding) {
+                            Ok(metadata) if metadata.is_file() => (),
+                            Ok(_) => continue,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => return Err(error.into()),
+                        }
+                        if !copied.contains(&suffix) {
+                            let destination = child_ad.join(&suffix);
+                            check_writer(lease)?;
+                            if let Some(parent) = destination.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            check_writer(lease)?;
+                            std::fs::copy(&binding, &destination)?;
+                            copied.insert(suffix.clone());
+                        }
+                        final_ad.join(suffix).to_string_lossy().to_string()
+                    } else {
+                        binding
+                    };
+                    selected_registry.insert(key, relocated);
                 }
-                if !copied.contains(&suffix) {
-                    let destination = child_ad.join(&suffix);
-                    if let Some(parent) = destination.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                    tokio::fs::copy(binding, &destination).await?;
-                    copied.insert(suffix.clone());
-                }
-                final_ad.join(suffix).to_string_lossy().to_string()
-            } else {
-                binding.clone()
-            };
-            selected_registry.insert(key.clone(), relocated);
-        }
+                Ok(selected_registry)
+            })
+            .await?;
         child
             .locked_write(move |registry| {
                 *registry = selected_registry;

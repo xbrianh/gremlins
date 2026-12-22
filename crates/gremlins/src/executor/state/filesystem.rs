@@ -232,6 +232,19 @@ impl FileSystemStateStore {
         }
     }
 
+    fn hidden_fork(&self, destination: &Path) -> Result<Self, StateError> {
+        let parent = destination.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
+        })?;
+        let temporary = tempfile::Builder::new()
+            .prefix(".fork-to-stage-")
+            .tempdir_in(parent)?;
+        Ok(Self {
+            writers: self.writers.clone(),
+            root: StateRoot::Temp(Arc::new(temporary)),
+        })
+    }
+
     /// The store's root (state) directory.
     ///
     /// Persistent stores live under `config::state_root()`; ephemeral stores
@@ -691,18 +704,18 @@ impl StateStore for FileSystemStateStore {
 
         // Prepare everything out of view, with automatic cleanup on error or
         // cancellation. Keep it on the same filesystem for atomic publication.
-        let tmp_guard = tempfile::Builder::new()
-            .prefix(".fork-to-stage-")
-            .tempdir_in(child_dir.parent().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
-            })?)?;
-        let tmp_dir = tmp_guard.path().to_path_buf();
-        let child_ad = tmp_dir.join("artifacts");
-        tokio::fs::create_dir_all(&child_ad).await?;
-        let child_store = FileSystemStateStore {
-            writers: self.writers.clone(),
-            root: StateRoot::Path(tmp_dir.clone()),
-        };
+        let child_store = self.hidden_fork(&child_dir)?;
+        let tmp_dir = child_store.root.path().to_path_buf();
+        let root = child_store.root.clone();
+        let child_ad = child_store.artifact_dir();
+        self.writers
+            .run(move |lease| {
+                let _root = root;
+                check_writer(lease)?;
+                std::fs::create_dir_all(&child_ad)?;
+                Ok(())
+            })
+            .await?;
 
         // Build final bindings without creating the visible destination.
         let child_ad_final = tokio::fs::canonicalize(tmp_dir.parent().ok_or_else(|| {
@@ -711,7 +724,7 @@ impl StateStore for FileSystemStateStore {
         .await?
         .join(child_dir.file_name().expect("attempt has a file name"))
         .join("artifacts");
-        self.seed_fork_registry_keys(&child_store, &child_ad, &child_ad_final, keys)
+        self.seed_fork_registry_keys(&child_store, &child_ad_final, keys)
             .await?;
 
         for name in self.list_blobs("bin/")? {
@@ -768,7 +781,7 @@ impl StateStore for FileSystemStateStore {
         }
 
         // Atomically publish the fully prepared attempt.
-        tokio::fs::rename(&tmp_dir, &child_dir).await?;
+        std::fs::rename(&tmp_dir, &child_dir)?;
 
         Ok(Box::new(FileSystemStateStore {
             writers: Default::default(),
@@ -1044,6 +1057,34 @@ mod replacement_durability_tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_hidden_registry_write_keeps_storage_until_drained() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = FileSystemStateStore::from_path(directory.path().join("source-0001"));
+        let hidden = source
+            .hidden_fork(&directory.path().join("source-0002"))
+            .unwrap();
+        let path = hidden.root_dir().to_owned();
+        let writers = source.writers.clone();
+        drop(source);
+        let lock = acquire_lock(&hidden.registry_path()).unwrap();
+        let started = super::super::durable::signal_lock_attempt(&hidden.registry_path());
+        let mut write = Box::pin(hidden.locked_write(|registry| {
+            registry.insert("artifact:///result".into(), "unused".into());
+            Ok(())
+        }));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        started.await.unwrap();
+        drop(write);
+        drop(hidden);
+        assert!(path.is_dir());
+        let mut drain = Box::pin(writers.drain());
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        drop(lock);
+        drain.await;
+        assert!(!path.exists());
     }
 
     #[tokio::test]
