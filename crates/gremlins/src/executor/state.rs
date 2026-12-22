@@ -112,21 +112,6 @@ fn finished_marker_absent(state_dir: &Path) -> bool {
 }
 
 #[cfg(test)]
-pub(super) fn assert_finished_marker_mtime_is_last(data: &StateData) {
-    let root = data.state_dir();
-    assert!(
-        std::fs::metadata(root.join("state.json"))
-            .unwrap()
-            .modified()
-            .unwrap()
-            <= std::fs::metadata(root.join(contracts::FINISHED_MARKER))
-                .unwrap()
-                .modified()
-                .unwrap()
-    );
-}
-
-#[cfg(test)]
 pub(in crate::executor) fn corrupt_base_registry(id: &str) {
     let store = FileSystemStateStore::open(id).unwrap();
     std::fs::write(store.registry_path(), b"invalid registry").unwrap();

@@ -74,10 +74,32 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                 let (id, memory, _registration) =
                     registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
                 let state = StateData::open(&id).unwrap();
-                assert!(
-                    !state.state_dir().exists(),
-                    "must exercise a directoryless store"
-                );
+                let probe = format!("backing-probe-{}", secure_token_hex(8).unwrap());
+                let payload = b"live directoryless backing\n";
+                assert!(memory.publish_blob_if_absent(&probe, payload).unwrap());
+                let read = state.store_ref().read_blob(&probe);
+                memory.delete_blob(&probe).unwrap();
+                assert_eq!(read.expect("read live memory backing probe"), payload);
+
+                match std::fs::read_dir(crate::config::state_root()) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let name = entry.expect("read state root entry").file_name();
+                            let name = name.as_encoded_bytes();
+                            let padded_attempt =
+                                name.strip_prefix(id.as_bytes()).is_some_and(|suffix| {
+                                    suffix.len() == 5
+                                        && suffix[0] == b'-'
+                                        && suffix[1..].iter().all(u8::is_ascii_digit)
+                                });
+                            assert!(
+                                name != id.as_bytes() && !padded_attempt,
+                                "directoryless run has a physical state entry"
+                            );
+                        }
+                    }
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+                }
                 let original = state.state_tree();
                 let definition = read_definition(&state);
                 let revision = original["definition_revision"].as_str().unwrap();

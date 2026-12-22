@@ -1694,8 +1694,10 @@ mod tests {
         let _sandbox = Sandbox::new();
         let data = StateData::new("gr-terminal-test", &Map::new(), false).unwrap();
         seed_terminal_identity(data.store_ref());
+        let attempt = state::AttemptPin::select("gr-terminal-test");
+        attempt.assert_worker_backing(&data);
         Gremlin::publish_terminal_state("gr-terminal-test", data.store_ref(), 0).unwrap();
-        state::assert_finished_marker_mtime_is_last(&data);
+        attempt.assert_finished_marker_mtime_is_last();
         let raw = data.store_ref().state_tree();
         assert_eq!(raw["status"], "done");
         assert_eq!(raw["exit_code"], 0);
@@ -2113,7 +2115,8 @@ mod tests {
         let id = created.id.to_string();
         let workdir = workspace_path(&created);
         let scratchpad = created.ensure_scratchpad().unwrap();
-        let state_dir = created.state.state_dir();
+        let attempt = state::AttemptPin::select(&id);
+        attempt.assert_worker_backing(&created.state);
         assert!(created.definition.is_stub());
         drop(created);
 
@@ -2122,7 +2125,7 @@ mod tests {
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         registry.remove_run(&id, true).await.unwrap();
 
-        assert!(!state_dir.exists(), "state directory should be gone");
+        attempt.assert_removed();
         assert!(!workdir.exists(), "workspace should be gone");
         assert!(!scratchpad.exists(), "scratchpad should be gone");
     }
@@ -2133,8 +2136,10 @@ mod tests {
         let (fx, launched) = git_fixture!(false);
         let id = launched.id.to_string();
         let revision = launched.state.read_field("definition_revision").unwrap();
+        let attempt = state::AttemptPin::select(&id);
+        attempt.assert_worker_backing(&launched.state);
         // The compatibility blob and source are not authoritative after commit.
-        std::fs::remove_file(launched.state.state_dir().join("definition.json")).unwrap();
+        attempt.remove_definition_mirror();
         std::fs::write(fx.definition_path(), "invalid source").unwrap();
         drop(launched);
 
