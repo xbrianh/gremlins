@@ -9,9 +9,9 @@ use crate::clients::client::install_test_backend;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
 use crate::definition::StageSpec;
-use crate::executor::accounting_test_support::{read_json, records, usage_rows};
+use crate::executor::accounting_test_support::PinnedAccounting;
 use crate::executor::test_harness::GremlinBuilder;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::sync::Notify;
 
 #[derive(Clone, Default)]
@@ -123,18 +123,15 @@ async fn run(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunErro
     .expect("parallel accounting stalled")
 }
 
-fn assert_projection(path: &std::path::Path, tokens: u64, expected: &[(&str, String)]) {
+fn assert_projection(accounting: &PinnedAccounting, tokens: u64, expected: &[(&str, String)]) {
     let paths: Vec<_> = expected.iter().map(|(path, _)| *path).collect();
-    let journal = records(path);
+    let journal = accounting.records();
     assert_eq!(
         journal.len(),
         paths.len(),
         "one durable charge per child request"
     );
-    assert_eq!(
-        read_json(path, "state.json")["token_usage"]["prompt_tokens"],
-        tokens
-    );
+    assert_eq!(accounting.prompt_tokens(), tokens);
     let mut actual: Vec<_> = journal
         .iter()
         .map(|r| crate::executor::accounting::projection::projection_path(&r.corr_id).unwrap())
@@ -143,7 +140,7 @@ fn assert_projection(path: &std::path::Path, tokens: u64, expected: &[(&str, Str
     let mut expected_paths = paths.to_vec();
     expected_paths.sort_unstable();
     assert_eq!(actual, expected_paths);
-    let rows = usage_rows(path);
+    let rows = accounting.rows();
     assert_eq!(rows.len(), paths.len(), "no legacy rows duplicated at join");
     assert_eq!(
         rows.iter()
@@ -194,10 +191,9 @@ fn assert_projection(path: &std::path::Path, tokens: u64, expected: &[(&str, Str
 #[tokio::test]
 async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
     use crate::events::{init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
-    use crate::log_record::LogRecord;
 
     let (_sandbox, mut gremlin, stage) = fixture(group([agent("a", native(10), false)])).await;
-    let path = gremlin.state.state_dir();
+    let accounting = PinnedAccounting::open(gremlin.id.as_str());
     let id = gremlin.id.to_string();
     let (_observer, mut observed) = init_bus()
         .subscribe(SubscriberRegistration::lossless(
@@ -220,10 +216,9 @@ async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
         }
     })
     .await;
-    let usage: Vec<_> = std::fs::read_to_string(path.join("log"))
-        .unwrap()
-        .lines()
-        .map(|line| LogRecord::decode(line).unwrap())
+    let usage: Vec<_> = accounting
+        .log_records()
+        .into_iter()
         .filter(|record| matches!(record.event, EventKind::ModelCallUsage { .. }))
         .collect();
     assert_eq!(
@@ -241,11 +236,8 @@ async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
     assert!(record.corr_id.stage_run_id().is_some());
     assert_eq!(record.seq, emitted.seq());
     assert_eq!(record.ts, emitted.ts().wall_millis());
-    assert_eq!(
-        read_json(&path, "state.json")["token_usage"]["prompt_tokens"],
-        10
-    );
-    let rows = usage_rows(&path);
+    assert_eq!(accounting.prompt_tokens(), 10);
+    let rows = accounting.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["prompt_tokens"], 10);
     assert_eq!(rows[0]["stage"], "a");
@@ -273,45 +265,25 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(supervisor::run_registry::RunRegistry::new(shutdown_tx));
     gremlin.runtime_config.registry = Some(registry.clone());
-    let path = gremlin.state.state_dir();
+    let accounting = PinnedAccounting::open(gremlin.id.as_str());
     let id = gremlin.id.to_string();
     crate::executor::gremlin::publication::initialize(
         gremlin.state.store_ref(),
         &serde_json::to_vec(&snapshot).unwrap(),
     )
     .unwrap();
-    {
-        let store = gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        candidate.insert(
-            "definition_path".into(),
-            json!(path.join("definition.json")),
-        );
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied,
-        );
-    }
     let interrupted = async {
         gate.reached.notified().await;
-        crate::executor::accounting_test_support::wait_for_projection(
-            "interrupted parallel parent",
-            &path,
-            1,
-            1,
-        )
-        .await;
+        accounting
+            .wait_for_projection("interrupted parallel parent", 1, 1)
+            .await;
     };
     tokio::select! {
         result = run(&stage, &mut gremlin) => panic!("group finished before interruption: {result:?}"),
         () = interrupted => {}
     }
-    assert_projection(&path, 10, &[("a", format!("{id}.group.1.a"))]);
-    let original = records(&path)[0].clone();
+    assert_projection(&accounting, 10, &[("a", format!("{id}.group.1.a"))]);
+    let original = accounting.records()[0].clone();
     registry.stop_and_reap(&format!("{id}.group.1.a")).await;
     drop(gremlin);
 
@@ -333,19 +305,19 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     result.unwrap();
     // The interrupted billed request and the new request are distinct charges.
     assert_projection(
-        &path,
+        &accounting,
         20,
         &[
             ("a", format!("{id}.group.1.a")),
             ("a", format!("{id}.group.1.a")),
         ],
     );
-    let journal = records(&path);
+    let journal = accounting.records();
     assert_eq!(journal[0].usage.request_id, original.usage.request_id);
     assert_ne!(journal[0].usage.request_id, journal[1].usage.request_id);
     run(&stage, &mut resumed).await.unwrap();
     assert_projection(
-        &path,
+        &accounting,
         20,
         &[
             ("a", format!("{id}.group.1.a")),
@@ -366,7 +338,7 @@ async fn parent_commits_native_usage_while_child_is_still_gated() {
         false,
     )]))
     .await;
-    let path = gremlin.state.state_dir();
+    let accounting = PinnedAccounting::open(gremlin.id.as_str());
     let id = gremlin.id.to_string();
     let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = commits.clone();
@@ -390,14 +362,10 @@ async fn parent_commits_native_usage_while_child_is_still_gated() {
         .unwrap();
     let observe = async {
         gate.reached.notified().await;
-        crate::executor::accounting_test_support::wait_for_projection(
-            "parallel live child",
-            &path,
-            1,
-            1,
-        )
-        .await;
-        assert_projection(&path, 10, &[("a", format!("{id}.group.1.a"))]);
+        accounting
+            .wait_for_projection("parallel live child", 1, 1)
+            .await;
+        assert_projection(&accounting, 10, &[("a", format!("{id}.group.1.a"))]);
         crate::test_support::within(5, "parent usage commit before child release", async {
             while commits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
@@ -412,7 +380,7 @@ async fn parent_commits_native_usage_while_child_is_still_gated() {
     .await
     .expect("parallel accounting observation gate stalled");
     result.unwrap();
-    assert_projection(&path, 10, &[("a", format!("{id}.group.1.a"))]);
+    assert_projection(&accounting, 10, &[("a", format!("{id}.group.1.a"))]);
 }
 
 #[tokio::test]
@@ -426,9 +394,10 @@ async fn failing_native_child_keeps_billed_usage_and_stage_row() {
         false,
     )]))
     .await;
+    let accounting = PinnedAccounting::open(gremlin.id.as_str());
     assert!(run(&stage, &mut gremlin).await.is_err());
     assert_projection(
-        &gremlin.state.state_dir(),
+        &accounting,
         15,
         &[("bad", format!("{}.group.1.bad", gremlin.id))],
     );
@@ -453,6 +422,7 @@ async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
         .build()
         .unwrap();
     let (_sandbox, mut gremlin, stage) = fixture(outer).await;
+    let accounting = PinnedAccounting::open(gremlin.id.as_str());
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
         crate::executor::run::run_stage(&stage, &mut gremlin),
@@ -461,14 +431,14 @@ async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
     .expect("same-named parallel groups stalled")
     .unwrap();
     assert_projection(
-        &gremlin.state.state_dir(),
+        &accounting,
         30,
         &[
             ("c", format!("{}.g.1.c", gremlin.id)),
             ("c", format!("{}.g.2.c", gremlin.id)),
         ],
     );
-    let rows = usage_rows(&gremlin.state.state_dir());
+    let rows = accounting.rows();
     for (ordinal, tokens) in [(1, 10), (2, 20)] {
         let id = format!("{}.g.{ordinal}.c", gremlin.id);
         let row = rows.iter().find(|row| row["run_id"] == id).unwrap();
@@ -496,17 +466,11 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
         .unwrap();
     let (_sandbox, mut gremlin, stage) = fixture(stage).await;
     gremlin.ensure_accounting().unwrap();
-    let path = gremlin.state.state_dir();
+    let accounting = PinnedAccounting::open(gremlin.id.as_str());
     let sabotage = async {
         gate.reached.notified().await;
         // Only the parent's WAL is unwritable; the child can still persist normally.
-        let journal = path.join("log");
-        match std::fs::remove_file(&journal) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("failed to remove parent WAL before sabotage: {error}"),
-        }
-        std::fs::create_dir(&journal).unwrap();
+        accounting.obstruct_log();
         gate.release.notify_one();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -527,9 +491,9 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
         false,
         "parent accounting must flush before publishing the branch as done"
     );
-    let state: Value = read_json(&path, "state.json");
     assert_ne!(
-        state["token_usage"]["prompt_tokens"], 10,
+        accounting.prompt_tokens(),
+        10,
         "legacy folding must not hide a failed journal write"
     );
 }

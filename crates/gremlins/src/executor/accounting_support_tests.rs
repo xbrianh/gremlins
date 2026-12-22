@@ -63,22 +63,104 @@ pub(super) async fn finished_accounting(id: &str) -> (Vec<UsageRecord>, Vec<Valu
     (parse_records(&log), parse_usage_rows(&rows))
 }
 
+pub(super) struct PinnedAccounting {
+    store: FileSystemStateStore,
+}
+
+impl PinnedAccounting {
+    pub(super) fn open(id: &str) -> Self {
+        let fixture = Self {
+            store: FileSystemStateStore::open(id).expect("select accounting attempt"),
+        };
+        assert_eq!(fixture.checkpoint()["id"].as_str(), Some(id));
+        fixture
+    }
+
+    fn checkpoint(&self) -> Value {
+        Value::Object(
+            self.store
+                .read_checkpoint()
+                .expect("read accounting checkpoint")
+                .decode_object()
+                .expect("decode accounting checkpoint"),
+        )
+    }
+
+    fn log_text(&self) -> String {
+        String::from_utf8(
+            self.store
+                .read_blob(RUN_LOG_BLOB)
+                .expect("read accounting log"),
+        )
+        .expect("UTF-8 accounting log")
+    }
+
+    pub(super) fn prompt_tokens(&self) -> Value {
+        self.checkpoint()["token_usage"]["prompt_tokens"].clone()
+    }
+
+    pub(super) fn records(&self) -> Vec<UsageRecord> {
+        parse_records(&self.log_text())
+    }
+
+    pub(super) fn rows(&self) -> Vec<Value> {
+        let text = String::from_utf8(
+            self.store
+                .read_blob(TOKEN_USAGE_JSONL)
+                .expect("read accounting rows"),
+        )
+        .expect("UTF-8 accounting rows");
+        parse_usage_rows(&text)
+    }
+
+    pub(super) fn log_records(&self) -> Vec<crate::log_record::LogRecord> {
+        self.log_text()
+            .lines()
+            .map(|line| crate::log_record::LogRecord::decode(line).expect("decode full log record"))
+            .collect()
+    }
+
+    pub(super) async fn wait_for_projection(&self, case: &str, count: usize, turns: u64) {
+        poll_projection(case, &self.store, count, turns).await;
+    }
+
+    pub(super) fn obstruct_log(&self) {
+        self.store.obstruct_accounting_log();
+    }
+}
+
 pub(crate) async fn wait_for_projection(case: &str, dir: &Path, count: usize, turns: u64) {
+    let store = FileSystemStateStore::from_path(dir.to_owned());
+    poll_projection(case, &store, count, turns).await;
+}
+
+async fn poll_projection(case: &str, store: &dyn StateStore, count: usize, turns: u64) {
     // WAL appends precede projections; observe both without a flush barrier.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let state = std::fs::read(dir.join("state.json"))
+            let state = store
+                .read_checkpoint()
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            let rows = std::fs::read_to_string(dir.join("token_usage.jsonl"))
+                .and_then(|snapshot| snapshot.decode_object().ok())
+                .map(Value::Object);
+            let log = store
+                .read_blob(RUN_LOG_BLOB)
                 .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            let records = log.as_deref().map(parse_records);
+            let rows = store
+                .read_blob(TOKEN_USAGE_JSONL)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
                 .and_then(|text| {
                     text.lines()
                         .map(serde_json::from_str::<Value>)
                         .collect::<Result<Vec<_>, _>>()
                         .ok()
                 });
-            if records(dir).len() == count
+            if records
+                .as_ref()
+                .is_some_and(|records| records.len() == count)
                 && state
                     .as_ref()
                     .and_then(|s| s["token_usage"]["turns"].as_u64())

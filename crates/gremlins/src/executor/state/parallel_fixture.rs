@@ -2,6 +2,18 @@
 use super::{blob_names, durable, StateData};
 use serde_json::{Map, Value};
 
+impl super::FileSystemStateStore {
+    pub(in crate::executor) fn obstruct_accounting_log(&self) {
+        let log = self.root.path().join(super::contracts::RUN_LOG_BLOB);
+        match std::fs::remove_file(&log) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("failed to remove parent WAL before sabotage: {error}"),
+        }
+        std::fs::create_dir(&log).expect("obstruct parent accounting log");
+    }
+}
+
 fn record(id: &str) -> Map<String, Value> {
     let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
     let record =

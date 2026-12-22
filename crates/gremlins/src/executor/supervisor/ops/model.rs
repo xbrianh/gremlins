@@ -443,6 +443,8 @@ mod tests {
             .land(None)
             .random_id()
             .build();
+        let evidence =
+            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id.as_str());
         // A prior chat turn left the collector live.
         let collector = gremlin.ensure_accounting().unwrap();
         let corr = register_compaction_route(&mut gremlin).unwrap();
@@ -456,10 +458,10 @@ mod tests {
         usage.mark_compaction();
         drop(usage);
         collector.flush().await.unwrap();
-        let rows = crate::executor::accounting_test_support::usage_rows(&gremlin.state.state_dir());
+        let rows = evidence.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage"], "compact");
-        let records = crate::executor::accounting_test_support::records(&gremlin.state.state_dir());
+        let records = evidence.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].corr_id.stage(), Some("compact"));
         // Not sticky: later flushes stay healthy.
