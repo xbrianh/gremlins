@@ -894,6 +894,16 @@ impl Gremlin {
         self.into_direct_result(Err(error))
     }
 
+    #[cfg(test)]
+    pub(in crate::executor) async fn retire_fixture(&mut self) {
+        assert!(!self.is_daemon_run, "cannot retire a registered fixture");
+        self.state.store_ref().drain_writers().await;
+        drop(std::mem::take(&mut self.accounting));
+        if let Some(log) = self.run_log.take() {
+            log.close().await.expect("fixture log must close");
+        }
+    }
+
     fn into_direct_result(self, outcome: Result<RunCompletion, RunError>) -> DirectRunResult {
         DirectRunResult {
             store: self.state.store_handle(),
@@ -1072,7 +1082,7 @@ impl Gremlin {
         content: &str,
     ) -> Result<String, String> {
         let id = claim.id();
-        let state = StateData::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        let state = state::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
         let status = state.read_str("status");
         if status != "done" && status != "stopped" {
             return Err(format!(
@@ -1085,7 +1095,6 @@ impl Gremlin {
         let uri =
             Uri::parse(artifact).map_err(|e| format!("invalid artifact URI {artifact:?}: {e}"))?;
         let result = state
-            .store_ref()
             .write_bound_bytes(&uri, content.as_bytes())
             .await
             .map_err(|e| format!("failed to write artifact {artifact:?}: {e}"));
@@ -1332,7 +1341,7 @@ impl Gremlin {
     /// a hard error.
     pub(in crate::executor) fn open_claimed(claim: &InactiveRunClaim) -> Result<Gremlin, RunError> {
         let (gremlin_id, store, raw) = view::open_run_state(claim.id())?;
-        let state_data = StateData::from_store(Some(gremlin_id.as_str().into()), store);
+        let state_data = StateData::from_store(store);
         let project_root = view::project_root_from_tree(&raw);
         let recorded_path = str_field(&raw, "definition_path");
         let workdir = str_field(&raw, "workdir");

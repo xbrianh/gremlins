@@ -203,9 +203,11 @@ async fn scratchpad_clearing_between_pipeline_stages() {
         }
         assert_eq!(first.is_err(), fail_first, "{first:?}");
         if fail_first {
-            // Reopen the persisted conversation, just as a resumed run does.
-            run.state = super::state::StateData::open(run.id.as_str()).unwrap();
-            run.resume_cursor = Some(json!([]));
+            run.retire_fixture().await;
+            let mut reopened = GremlinBuilder::new([]).reconstruct(&run, run.project_root.clone());
+            reopened.runtime_config = run.runtime_config.clone();
+            reopened.resume_cursor = Some(json!([]));
+            run = reopened;
         }
         stage(&mut run, if same_stage { "first" } else { "second" })
             .await

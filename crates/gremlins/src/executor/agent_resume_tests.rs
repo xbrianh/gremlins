@@ -9,7 +9,7 @@ use crate::definition::StaticDefinition;
 use crate::executor::chat_conversation::conversation_to_json;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::state::contracts::StateStore;
-use crate::executor::state::{FileSystemStateStore, StateData};
+use crate::executor::state::FileSystemStateStore;
 use crate::executor::test_harness::GremlinBuilder;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
@@ -186,7 +186,7 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         .build()
         .unwrap();
     let (_sandbox, mut gremlin) = GremlinBuilder::new([stage.clone()]).model(&spec).build();
-    let node = StaticDefinition::stub().convert_stage(stage);
+    let node = StaticDefinition::stub().convert_stage(stage.clone());
     {
         let store = gremlin.state.store_ref();
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
@@ -225,8 +225,13 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         assert!(result.is_err(), "interruption must not complete the stage");
     }
 
-    // Reopen the on-disk store before resuming; no test-seeded conversation.
-    gremlin.state = StateData::open(gremlin.id.as_str()).unwrap();
+    gremlin.retire_fixture().await;
+    let mut reopened = GremlinBuilder::new([stage])
+        .model(&spec)
+        .reconstruct(&gremlin, gremlin.project_root.clone());
+    reopened.runtime_config = gremlin.runtime_config.clone();
+    reopened.loop_iter = gremlin.loop_iter.clone();
+    gremlin = reopened;
     let persisted = pipeline_history(gremlin.state.store_ref(), &uri)
         .await
         .unwrap();

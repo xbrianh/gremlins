@@ -326,7 +326,7 @@ impl Gremlin {
             workdir,
             scratchpad,
             project_root,
-            state: state::StateData::from_store(Some(claim.id().into()), backing),
+            state: state::StateData::from_store(backing),
             env,
             scripts,
             loop_iter,

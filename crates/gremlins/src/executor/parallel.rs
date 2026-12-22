@@ -651,7 +651,7 @@ mod tests {
 
     use crate::definition::ExecutorStage;
     use crate::definition::StageSpec;
-    use crate::executor::state::{self, StateData};
+    use crate::executor::state;
     use crate::model_uri::ModelURI;
 
     fn model(spec: &str) -> ModelURI {
@@ -1266,6 +1266,16 @@ mod tests {
 
     // --- Descendant log routing ---
 
+    fn persisted_log_text(id: &str) -> String {
+        use std::io::Read;
+
+        let view = GremlinView::from(id).unwrap();
+        let mut log = view.open_log().unwrap();
+        let mut content = String::new();
+        log.read_to_string(&mut content).unwrap();
+        content
+    }
+
     #[tokio::test]
     async fn registry_parallel_logs_preserve_child_and_nested_dispatch_records() {
         use crate::builders::composite::SequenceBuilder;
@@ -1364,14 +1374,7 @@ mod tests {
             .collect();
         assert_eq!(originals.len(), 4, "no synthetic parent relays");
         for (level, id) in [&parent, &child, &grandchild].into_iter().enumerate() {
-            let store = StateData::open(id).unwrap();
-            let content = String::from_utf8(
-                store
-                    .store_ref()
-                    .read_blob(state::contracts::RUN_LOG_BLOB)
-                    .unwrap(),
-            )
-            .unwrap();
+            let content = persisted_log_text(id);
             let records: Vec<_> = content
                 .lines()
                 .map(|line| LogRecord::decode(line).unwrap())
@@ -1499,10 +1502,7 @@ mod tests {
 
         // Failed children keep their state for forensics; their own log file
         // must stay unprefixed and timestamped.
-        let child_state =
-            StateData::open(&child_id(gremlin.id.as_str(), "group", 1, "bad")).unwrap();
-        let child_log =
-            String::from_utf8(child_state.store_ref().read_blob("log").unwrap()).unwrap();
+        let child_log = persisted_log_text(&child_id(gremlin.id.as_str(), "group", 1, "bad"));
         assert!(
             child_log.contains("exec: running"),
             "child log should contain its own log lines: {child_log}"

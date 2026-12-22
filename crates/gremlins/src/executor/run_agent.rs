@@ -648,7 +648,6 @@ mod tests {
     };
     use crate::executor::stage_boundary::StageInvocation;
     use crate::executor::state::contracts::ArtifactRead;
-    use crate::executor::state::StateData;
     use crate::executor::test_harness::{usage_rows as recorded_rows, GremlinBuilder};
     use crate::test_support::{assert_contains, within, Sandbox, Subscription};
     use fixtures::*;
@@ -762,7 +761,7 @@ mod tests {
             }),
         );
         fixture.run(1).await.unwrap();
-        fixture.reopen();
+        fixture.reopen().await;
         let first: serde_json::Value =
             serde_json::from_str(&fixture.gremlin.saved_chat_conversation(1).await).unwrap();
         assert_eq!(
@@ -781,7 +780,7 @@ mod tests {
             fixture.execute(&node, &invocation).await,
             Err(RunError::Cancelled)
         ));
-        fixture.reopen();
+        fixture.reopen().await;
         let interrupted: serde_json::Value =
             serde_json::from_str(&fixture.gremlin.saved_chat_conversation(2).await).unwrap();
         assert_eq!(
@@ -945,8 +944,17 @@ mod tests {
             (node, invocation)
         }
 
-        fn reopen(&mut self) {
-            self.gremlin.state = StateData::open(self.gremlin.id.as_str()).unwrap();
+        async fn reopen(&mut self) {
+            self.gremlin.retire_fixture().await;
+            let mut reopened = chat_gremlin_builder()
+                .reconstruct(&self.gremlin, self.gremlin.project_root.clone());
+            reopened.runtime_config = self.gremlin.runtime_config.clone();
+            reopened.execution_inputs = self.gremlin.execution_inputs.clone();
+            reopened.resume_cursor = self.gremlin.resume_cursor.clone();
+            if let Some(spec) = &self.gremlin.model_override {
+                select_model(&mut reopened, spec);
+            }
+            self.gremlin = reopened;
         }
 
         async fn run(&mut self, turn: usize) -> Result<(), RunError> {
@@ -1050,7 +1058,7 @@ mod tests {
             );
             let result = fixture.run(1).await;
             assert_eq!(result.is_ok(), matches!(outcome, Outcome::Success));
-            fixture.reopen();
+            fixture.reopen().await;
             bind_prompt_tokens_assertion(&fixture.gremlin)(expected_tokens);
         }
     }
@@ -1453,7 +1461,7 @@ mod tests {
                 assert_eq!(events.live.last(), Some(&if turn == 1 { 50 } else { 20 }));
                 assert_eq!(native_prompt_tokens(gremlin), Some(native_tokens));
                 assert_no_chat_balances(gremlin);
-                fixture.reopen();
+                fixture.reopen().await;
                 assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(native_tokens));
             }
             assert_eq!(*backend.locals.lock().unwrap(), [150, 20]);
@@ -1565,7 +1573,7 @@ mod tests {
                     assert_eq!(native_prompt_tokens(gremlin), Some(6));
                     assert_eq!(usage_events(&fixture.rx.drain()).terminal, 0);
                     // Reopening recovers the failed attempt from the ledger.
-                    fixture.reopen();
+                    fixture.reopen().await;
                 } else {
                     result.unwrap();
                     assert_eq!(*backend.baselines.lock().unwrap(), [6]);
@@ -1577,12 +1585,15 @@ mod tests {
     }
 
     fn chat_gremlin() -> (Sandbox, Gremlin) {
+        chat_gremlin_builder().build()
+    }
+
+    fn chat_gremlin_builder() -> GremlinBuilder {
         GremlinBuilder::new([AgentBuilder::new("chat-0001")
             .prompt(CHAT_A)
             .build()
             .unwrap()])
         .model("openai/run-agent-old-default")
-        .build()
     }
 
     const CHAT_A: &str = "A: remember the cobalt lighthouse";

@@ -96,8 +96,8 @@ pub fn resolve_state_file(gremlin_id: Option<&str>) -> Option<PathBuf> {
 /// components. Empty components, colons, and other characters are rejected.
 /// Valid ids are safe as raw filesystem path components.
 ///
-/// Public entry point used by both [`super::StateData::new`]/[`super::StateData::open`] and
-/// [`crate::executor::gremlin::validate_gremlin_id`].
+/// Shared validation for storage creation/selection and
+/// [`crate::executor::gremlin::validate_gremlin_id`]; Gremlin owns run identity.
 pub(crate) fn validate_gremlin_id_format(id: &str) -> Result<(), StateError> {
     if !id
         .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)

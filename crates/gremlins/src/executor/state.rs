@@ -1,5 +1,6 @@
-//! The identity-bearing state handle, and the public surface of its storage modules.
+//! The selected-backing state handle, and the public surface of its storage modules.
 //!
+//! Gremlin owns run identity; storage selects the backing for an existing attempt.
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives and `artifacts` registry operations. Private `bindings`
@@ -235,11 +236,10 @@ pub(super) struct DiscoveredAttempt {
 }
 
 // ---------------------------------------------------------------------------
-// StateData — the public handle that owns identity + store
+// StateData — the public handle over an already selected store
 // ---------------------------------------------------------------------------
 
 pub struct StateData {
-    pub gremlin_id: Option<String>,
     store: Arc<dyn StateStore + Send + Sync>,
 }
 
@@ -251,26 +251,13 @@ impl StateData {
         initial: &Map<String, Value>,
         ephemeral: bool,
     ) -> Result<Self, StateError> {
-        Ok(Self::from_store(
-            Some(gremlin_id.to_string()),
-            backend::create(gremlin_id, initial, ephemeral)?,
-        ))
+        Ok(Self::from_store(backend::create(
+            gremlin_id, initial, ephemeral,
+        )?))
     }
 
-    /// Open an existing state directory. Does NOT write anything.
-    pub fn open(gremlin_id: &str) -> Result<Self, StateError> {
-        Ok(Self::from_store(
-            Some(gremlin_id.to_string()),
-            backend::open(gremlin_id)?,
-        ))
-    }
-
-    pub fn from_store(
-        gremlin_id: Option<String>,
-        store: Box<dyn StateStore + Send + Sync>,
-    ) -> Self {
+    pub(in crate::executor) fn from_store(store: Box<dyn StateStore + Send + Sync>) -> Self {
         Self {
-            gremlin_id,
             store: Arc::from(store),
         }
     }
@@ -403,10 +390,11 @@ mod tests {
     };
     use crate::test_support::with_sandbox;
 
-    fn seeded_attempt(sandbox: &crate::test_support::Sandbox) -> (PathBuf, StateData) {
+    fn seeded_attempt(
+        sandbox: &crate::test_support::Sandbox,
+    ) -> (PathBuf, Box<dyn StateStore + Send + Sync>) {
         let path = seed(sandbox, "gr-test");
-        let data = StateData::open("gr-test").unwrap();
-        let store = data.store_ref();
+        let store = open("gr-test").unwrap();
         let snapshot = store.read_checkpoint().expect("read attempt checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode attempt checkpoint");
         candidate.insert("attempt".into(), Value::String("a1".into()));
@@ -417,7 +405,7 @@ mod tests {
                 .expect("seed attempt checkpoint"),
             CheckpointWrite::Applied
         );
-        (path, data)
+        (path, store)
     }
 
     fn seed(sandbox: &crate::test_support::Sandbox, gremlin_id: &str) -> PathBuf {
@@ -477,8 +465,7 @@ mod tests {
     fn field_reads_after_disk_write() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let store = d.store_ref();
+            let store = open("gr-test").unwrap();
             let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
             assert_eq!(
@@ -523,8 +510,8 @@ mod tests {
     fn record_stage_error_requires_attempt() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            stage_error_record(d.store_ref(), "other", "no attempt yet");
+            let store = open("gr-test").unwrap();
+            stage_error_record(store.as_ref(), "other", "no attempt yet");
             let state_dir = sf.parent().unwrap();
             assert!(std::fs::read_dir(state_dir).unwrap().all(|e| {
                 !e.unwrap()
@@ -533,7 +520,6 @@ mod tests {
                     .starts_with("bail_")
             }));
 
-            let store = d.store_ref();
             let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
             candidate.insert("attempt".into(), Value::String("a1".into()));
@@ -544,18 +530,18 @@ mod tests {
                     .expect("seed fixture checkpoint"),
                 CheckpointWrite::Applied
             );
-            stage_error_record(d.store_ref(), "other", "boom");
+            stage_error_record(store.as_ref(), "other", "boom");
             let bail = state_dir.join("bail_a1.json");
             assert!(bail.exists());
-            let info = stage_error_current(d.store_ref()).unwrap();
+            let info = stage_error_current(store.as_ref()).unwrap();
             assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
             assert_eq!(info.get("detail").unwrap().as_str(), Some("boom"));
             assert!(info.get("ts").unwrap().as_str().unwrap().len() > 20);
 
             // Second write must not clobber the existing bail file.
-            stage_error_record(d.store_ref(), "security", "second");
+            stage_error_record(store.as_ref(), "security", "second");
             assert_eq!(
-                stage_error_current(d.store_ref()).unwrap().get("class"),
+                stage_error_current(store.as_ref()).unwrap().get("class"),
                 Some(&Value::String("other".into()))
             );
         });
@@ -566,14 +552,13 @@ mod tests {
         // Many threads race to write the same bail file; exactly one payload
         // must win and no temporary files may be left behind.
         with_sandbox(None, |sandbox| {
-            let (sf, d) = seeded_attempt(sandbox);
+            let (sf, store) = seeded_attempt(sandbox);
 
             let handles: Vec<_> = (0..16)
                 .map(|i| {
-                    let _state_dir = sandbox.path().join("state").join("gr-test-0001");
                     std::thread::spawn(move || {
-                        let data = StateData::open("gr-test").unwrap();
-                        stage_error_record(data.store_ref(), "other", &format!("writer-{i}"));
+                        let store = open("gr-test").unwrap();
+                        stage_error_record(store.as_ref(), "other", &format!("writer-{i}"));
                     })
                 })
                 .collect();
@@ -585,7 +570,7 @@ mod tests {
             let bail = state_dir.join("bail_a1.json");
             assert!(bail.exists());
             // The file is valid JSON with a single winner's detail.
-            let info = stage_error_current(d.store_ref()).unwrap();
+            let info = stage_error_current(store.as_ref()).unwrap();
             assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
             let detail = info.get("detail").unwrap().as_str().unwrap();
             assert!(
@@ -851,14 +836,14 @@ mod tests {
     #[test]
     fn stage_error_keeps_non_string_values() {
         with_sandbox(None, |sandbox| {
-            let (sf, d) = seeded_attempt(sandbox);
+            let (sf, store) = seeded_attempt(sandbox);
             let state_dir = sf.parent().unwrap();
             std::fs::write(
                 state_dir.join("bail_a1.json"),
                 r#"{"class": "other", "detail": "boom", "count": 3, "nested": {"k": [1, null]}}"#,
             )
             .unwrap();
-            let info = stage_error_current(d.store_ref()).unwrap();
+            let info = stage_error_current(store.as_ref()).unwrap();
             assert_eq!(info.get("count"), Some(&Value::from(3)));
             assert_eq!(
                 info.get("nested"),
@@ -866,7 +851,7 @@ mod tests {
             );
 
             std::fs::write(state_dir.join("bail_a1.json"), "[1, 2]").unwrap();
-            assert!(stage_error_current(d.store_ref()).is_none());
+            assert!(stage_error_current(store.as_ref()).is_none());
         });
     }
 
@@ -895,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn state_data_open_reads_existing() {
+    fn open_reads_existing_attempt() {
         with_sandbox(None, |sandbox| {
             let state_dir = sandbox.path().join("state").join("existing-0001");
             std::fs::create_dir_all(&state_dir).unwrap();
@@ -904,12 +889,9 @@ mod tests {
                 r#"{"id": "existing", "cursor": {"name": "done", "type": "done", "done": true}}"#,
             )
             .unwrap();
-            let d = StateData::open("existing").unwrap();
-            assert_eq!(d.read_str("stage"), "done");
-            assert_eq!(
-                d.store_ref().state_uri_display(),
-                state_dir.display().to_string()
-            );
+            let store = open("existing").unwrap();
+            assert_eq!(store.read_str("stage"), "done");
+            assert_eq!(store.state_uri_display(), state_dir.display().to_string());
             let _ = sandbox;
         });
     }
@@ -917,11 +899,11 @@ mod tests {
     #[test]
     fn clear_stage_error_removes_bail_file() {
         with_sandbox(None, |sandbox| {
-            let (sf, d) = seeded_attempt(sandbox);
-            stage_error_record(d.store_ref(), "other", "boom");
+            let (sf, store) = seeded_attempt(sandbox);
+            stage_error_record(store.as_ref(), "other", "boom");
             let state_dir = sf.parent().unwrap();
             assert!(state_dir.join("bail_a1.json").exists());
-            stage_error_clear(d.store_ref(), "a1").unwrap();
+            stage_error_clear(store.as_ref(), "a1").unwrap();
             assert!(!state_dir.join("bail_a1.json").exists());
         });
     }
@@ -1009,7 +991,7 @@ mod tests {
             store.read_registry_strict().await.unwrap()["artifact://out"],
             "binding"
         );
-        let data = StateData::from_store(None, Box::new(store));
+        let data = StateData::from_store(Box::new(store));
         assert_eq!(data.read_str("stage"), "current");
         assert_eq!(data.read_str("model_stage_path"), "current");
         stage_error_record(data.store_ref(), "other", "measured bail");

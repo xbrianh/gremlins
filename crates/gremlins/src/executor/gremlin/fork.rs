@@ -407,10 +407,7 @@ impl Gremlin {
                 .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
         }
         let forked_store: Box<dyn StateStore + Send + Sync> = forked_store;
-        Ok(StateData::from_store(
-            Some(child_gremlin_id.to_string()),
-            forked_store,
-        ))
+        Ok(StateData::from_store(forked_store))
     }
 
     async fn persist_fork_snapshot(

@@ -79,10 +79,7 @@ impl GremlinBuilder {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()), None);
         config.registry = Some(Arc::new(RunRegistry::new(shutdown)));
-        let state = StateData::from_store(
-            Some(self.id.clone()),
-            Box::new(FileSystemStateStore::from_path(dir)),
-        );
+        let state = StateData::from_store(Box::new(FileSystemStateStore::from_path(dir)));
         let gremlin = self.assemble(state, workdir, sandbox.path().to_path_buf(), config);
         (sandbox, gremlin)
     }
@@ -93,10 +90,7 @@ impl GremlinBuilder {
         workdir: Option<WorkDir>,
         project_root: PathBuf,
     ) -> Gremlin {
-        let state = StateData::from_store(
-            Some(self.id.clone()),
-            Box::new(FileSystemStateStore::from_path(dir)),
-        );
+        let state = StateData::from_store(Box::new(FileSystemStateStore::from_path(dir)));
         self.assemble(state, workdir, project_root, RuntimeConfig::default())
     }
 
@@ -106,14 +100,18 @@ impl GremlinBuilder {
         project_root: PathBuf,
     ) -> Gremlin {
         self.id = seed.id.to_string();
-        let state = StateData::open(&self.id).expect("fixture state must open");
-        let checkpoint = state
-            .store_ref()
+        let store = state::open(&self.id).expect("fixture state must open");
+        let checkpoint = store
             .read_checkpoint()
             .expect("fixture checkpoint must be readable")
             .decode_object()
             .expect("fixture checkpoint must be an object");
-        let mut gremlin = self.assemble(state, None, project_root, RuntimeConfig::default());
+        let mut gremlin = self.assemble(
+            StateData::from_store(store),
+            None,
+            project_root,
+            RuntimeConfig::default(),
+        );
         gremlin.resume_cursor = checkpoint.get("cursor").cloned();
         gremlin
     }
