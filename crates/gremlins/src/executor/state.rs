@@ -71,13 +71,6 @@ pub(in crate::executor) fn assert_definition_mirror_present(state: &StateData, e
     );
 }
 
-macro_rules! delegate {
-    (pub $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*)) => {
-        pub fn $name(&self $(, $arg: $aty)*) {
-            self.$field.$name($($arg),*)
-        }
-    };
-}
 mod history;
 pub(in crate::executor) use history::prepare as prepare_history_append;
 pub(in crate::executor) use history::{
@@ -228,28 +221,6 @@ impl StateData {
             ))
         } else {
             self.store.read_str(field)
-        }
-    }
-
-    // --- locality ---
-
-    delegate!(pub store, fn clean(&self));
-
-    // --- methods with guards that stay on StateData ---
-
-    /// Create a `StateData` pointed at an explicit state directory.
-    /// Only available in tests — production code uses [`StateData::new`]
-    /// which derives the directory from `config::state_root`.
-    #[cfg(test)]
-    pub(crate) fn with_state_dir(state_dir: &std::path::Path) -> Self {
-        let _ = std::fs::create_dir_all(state_dir);
-        let sf = state_dir.join("state.json");
-        if !sf.exists() {
-            let _ = std::fs::write(&sf, "{}");
-        }
-        Self {
-            gremlin_id: Some("test".into()),
-            store: Arc::new(FileSystemStateStore::from_path(state_dir.to_path_buf())),
         }
     }
 }

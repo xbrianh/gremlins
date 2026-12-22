@@ -79,6 +79,44 @@ impl std::fmt::Debug for RecordSnapshot {
 }
 
 impl AttemptPin {
+    fn exec_log_path(&self, stem: &str) -> PathBuf {
+        assert_eq!(
+            Path::new(stem).file_name(),
+            Some(std::ffi::OsStr::new(stem)),
+            "exec log stem must be one filename component"
+        );
+        self.directory
+            .join("command_logs")
+            .join(format!("exec-{stem}.log"))
+    }
+
+    pub(in crate::executor) fn exec_log_text(&self, stem: &str) -> String {
+        fs::read_to_string(self.exec_log_path(stem)).expect("read expected exec log")
+    }
+
+    pub(in crate::executor) fn obstruct_command_logs(&self) {
+        fs::write(self.directory.join("command_logs"), "block")
+            .expect("obstruct command log directory with a regular file");
+    }
+
+    pub(in crate::executor) fn assert_no_drain_events_sidecar(&self) {
+        assert!(!self
+            .exec_log_path("drain")
+            .with_extension("log.events")
+            .exists());
+    }
+
+    pub(in crate::executor) fn assert_no_resilient_log(&self) {
+        assert!(!self.exec_log_path("resilient").exists());
+    }
+
+    pub(in crate::executor) fn assert_exec_log_contained(&self, stem: &str) {
+        let path = self.exec_log_path(stem);
+        assert!(path.exists());
+        let directory = self.directory.join("command_logs").canonicalize().unwrap();
+        assert!(path.canonicalize().unwrap().starts_with(directory));
+    }
+
     pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
         self.register_terminal(TerminalFault::None, false)
     }

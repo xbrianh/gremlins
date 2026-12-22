@@ -4,8 +4,8 @@ use std::sync::Arc;
 use super::Gremlin;
 use crate::config;
 use crate::definition::StaticDefinition;
+use crate::executor::state;
 use crate::executor::state::contracts::StateStore;
-use crate::executor::state::StateData;
 use crate::executor::RunError;
 
 pub(super) fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), RunError> {
@@ -63,11 +63,13 @@ impl Gremlin {
         if let Some(scripts) = &self.scripts {
             return Ok(scripts.clone());
         }
-        materialize_scripts(&self.state)
+        materialize_scripts(self.state.store_ref())
     }
 }
 
-pub(super) fn materialize_scripts(state: &StateData) -> Result<Arc<tempfile::TempDir>, RunError> {
+pub(super) fn materialize_scripts(
+    state: &dyn StateStore,
+) -> Result<Arc<tempfile::TempDir>, RunError> {
     let mut ancestor = None;
     let mut parent = state.read_str("parent_id");
     let mut seen = std::collections::HashSet::new();
@@ -75,11 +77,11 @@ pub(super) fn materialize_scripts(state: &StateData) -> Result<Arc<tempfile::Tem
         if !seen.insert(parent.clone()) {
             return Err(RunError::Message("cyclic script ancestry".into()));
         }
-        let state = StateData::open(&parent)?;
+        let state = state::open(&parent)?;
         parent = state.read_str("parent_id");
         ancestor = Some(state);
     }
-    let store = ancestor.as_ref().unwrap_or(state).store_ref();
+    let store = ancestor.as_ref().map_or(state, |store| store.as_ref());
     let root = config::work_root();
     std::fs::create_dir_all(&root)?;
     let directory = tempfile::Builder::new()

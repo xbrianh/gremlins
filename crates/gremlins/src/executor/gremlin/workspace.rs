@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::{system_env, Gremlin, GremlinId, InactiveRunClaim, StateData, WorkDir};
+use super::{system_env, Gremlin, GremlinId, InactiveRunClaim, WorkDir};
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
-use crate::executor::state::contracts::{ArtifactRead, StreamWriter};
+use crate::executor::state::contracts::{ArtifactRead, StateStore, StreamWriter};
 use crate::executor::{vars, RunError};
 
 enum CommandLog<'a> {
@@ -18,7 +18,7 @@ enum CommandLog<'a> {
 }
 
 impl CommandLog<'_> {
-    async fn open(self, state: &StateData) -> Option<Box<dyn StreamWriter>> {
+    async fn open(self, store: &dyn StateStore) -> Option<Box<dyn StreamWriter>> {
         let name = match self {
             Self::Exec(stage) => format!("command_logs/exec-{}.log", sanitize_log_filename(stage)),
             Self::Bootstrap => "command_logs/bootstrap.log".to_string(),
@@ -33,7 +33,7 @@ impl CommandLog<'_> {
             }
             Self::Clean => "command_logs/clean.log".to_string(),
         };
-        state.store_ref().append_stream(&name).await.ok()
+        store.append_stream(&name).await.ok()
     }
 }
 
@@ -44,7 +44,7 @@ pub(in crate::executor) struct ChildResult {
 
 struct WorkspaceTeardown {
     id: GremlinId,
-    state: StateData,
+    store: Arc<dyn StateStore + Send + Sync>,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
     project_root: PathBuf,
@@ -57,9 +57,8 @@ pub(in crate::executor) trait TerminalCursorObservation {
     fn terminal_cursor_done(&self) -> bool;
 }
 
-fn terminal_cursor_done(state: &StateData) -> bool {
-    state
-        .store_ref()
+fn terminal_cursor_done(store: &dyn StateStore) -> bool {
+    store
         .read_checkpoint()
         .and_then(|snapshot| snapshot.decode_object())
         .is_ok_and(|checkpoint| {
@@ -73,25 +72,25 @@ fn terminal_cursor_done(state: &StateData) -> bool {
 
 impl TerminalCursorObservation for Gremlin {
     fn terminal_cursor_done(&self) -> bool {
-        terminal_cursor_done(&self.state)
+        terminal_cursor_done(self.state.store_ref())
     }
 }
 
 impl TerminalCursorObservation for ChildResult {
     fn terminal_cursor_done(&self) -> bool {
-        terminal_cursor_done(&self.teardown.state)
+        terminal_cursor_done(self.teardown.store.as_ref())
     }
 }
 
 impl ChildResult {
     pub(in crate::executor) fn assessment(&self) -> Result<(), String> {
-        let code = super::stored_exit_code(self.teardown.state.store_ref()).unwrap_or(1);
+        let code = super::stored_exit_code(self.teardown.store.as_ref()).unwrap_or(1);
         if code == 0 {
             Ok(())
         } else {
             Err(child_failure_reason(
-                &super::raw_checkpoint(self.teardown.state.store_ref()),
-                super::stage_errors::current(self.teardown.state.store_ref()).as_ref(),
+                &super::raw_checkpoint(self.teardown.store.as_ref()),
+                super::stage_errors::current(self.teardown.store.as_ref()).as_ref(),
                 code,
             ))
         }
@@ -140,18 +139,20 @@ impl Gremlin {
         &self,
         stage: &str,
     ) -> Option<Box<dyn StreamWriter>> {
-        CommandLog::Exec(stage).open(&self.state).await
+        CommandLog::Exec(stage).open(self.state.store_ref()).await
     }
 
     pub(in crate::executor) async fn bootstrap_log_writer(&self) -> Option<Box<dyn StreamWriter>> {
-        CommandLog::Bootstrap.open(&self.state).await
+        CommandLog::Bootstrap.open(self.state.store_ref()).await
     }
 
     pub(in crate::executor) async fn join_log_writer(
         &self,
         child_name: &str,
     ) -> Option<Box<dyn StreamWriter>> {
-        CommandLog::Join(child_name).open(&self.state).await
+        CommandLog::Join(child_name)
+            .open(self.state.store_ref())
+            .await
     }
 
     pub(in crate::executor) fn into_child_result(self) -> ChildResult {
@@ -168,7 +169,7 @@ impl Gremlin {
         };
         WorkspaceTeardown {
             id: self.id,
-            state: self.state,
+            store: self.state.store_handle(),
             workdir: self.workdir,
             scratchpad: self.scratchpad,
             project_root: self.project_root,
@@ -194,7 +195,7 @@ impl Gremlin {
         {
             return Ok(());
         }
-        let source = child.teardown.state.store_ref();
+        let source = child.teardown.store.as_ref();
         let keys = source.keys().await;
         let outputs = Self::resolve_publication_sources(source, &keys).await?;
         let outputs = outputs
@@ -366,7 +367,9 @@ impl Gremlin {
             .collect();
 
         let log_name = format!("fork-{child_key}");
-        let log_writer = CommandLog::Fork(child_key).open(&self.state).await;
+        let log_writer = CommandLog::Fork(child_key)
+            .open(self.state.store_ref())
+            .await;
         let result = run_logged_commands(
             &log_name,
             &substituted_cmds,
@@ -427,7 +430,7 @@ impl WorkspaceTeardown {
     pub(super) async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
         // marker reads as a crash, not an intentional cleanup.
-        if let Err(error) = self.state.store_ref().publish_blob_if_absent("closed", &[]) {
+        if let Err(error) = self.store.publish_blob_if_absent("closed", &[]) {
             log::warn!("clean: could not touch closed marker: {error}");
         }
 
@@ -448,7 +451,7 @@ impl WorkspaceTeardown {
         }
 
         if remove_state_dir {
-            self.state.clean();
+            self.store.clean();
         }
     }
 
@@ -461,7 +464,7 @@ impl WorkspaceTeardown {
             .scripts
             .clone()
             .map(Ok)
-            .unwrap_or_else(|| super::scripts::materialize_scripts(&self.state))
+            .unwrap_or_else(|| super::scripts::materialize_scripts(self.store.as_ref()))
         {
             Ok(scripts) => scripts,
             Err(error) => {
@@ -504,7 +507,7 @@ impl WorkspaceTeardown {
                     continue;
                 }
                 let uri_str = format!("artifact://{key}");
-                match ArtifactRead::content(self.state.store_ref(), &uri_str, None).await {
+                match ArtifactRead::content(self.store.as_ref(), &uri_str, None).await {
                     Ok(content) => {
                         let trimmed = content.trim_end_matches('\n').to_string();
                         subst_vars.insert(key.to_string(), trimmed);
@@ -566,7 +569,7 @@ impl WorkspaceTeardown {
         substitution_env: &HashMap<String, String>,
     ) {
         let log_name = "clean";
-        let log_writer = CommandLog::Clean.open(&self.state).await;
+        let log_writer = CommandLog::Clean.open(self.store.as_ref()).await;
         let result = run_logged_commands(
             log_name,
             substituted,
@@ -671,14 +674,15 @@ mod tests {
 
 #[cfg(test)]
 mod shell_tests {
-    use super::{CommandLog, StateData};
     use crate::events::{emit_corr_event, CorrId};
     use crate::executor::exec_runner::{run_shell, ExecError, ExecPrepared};
-    use std::{collections::HashMap, fs, path::Path};
+    use crate::executor::state::AttemptPin;
+    use crate::executor::test_harness::GremlinBuilder;
+    use std::collections::HashMap;
 
     // --- run_shell header/footer framing ---
 
-    fn make_prepared(name: &str, cmds: Vec<&str>, state_dir: &Path) -> ExecPrepared {
+    fn make_prepared(name: &str, cmds: Vec<&str>) -> ExecPrepared {
         ExecPrepared {
             name: name.to_string(),
             interpolation_map: HashMap::new(),
@@ -686,7 +690,7 @@ mod shell_tests {
             output_uris: Vec::new(),
             cmds: cmds.into_iter().map(|s| s.to_string()).collect(),
             cwd: std::env::current_dir().unwrap(),
-            artifact_dir: state_dir.join("artifacts"),
+            artifact_dir: Default::default(),
             timeout: Some(5.0),
             env: HashMap::new(),
             base_env: HashMap::new(),
@@ -709,22 +713,22 @@ mod shell_tests {
     async fn assert_output_drained(rc: i32) {
         use crate::events::{subscribe_run, EventKind};
 
-        let tmp = tempfile::tempdir().unwrap();
-        let id = format!("exec-drain-{}", tmp.path().display());
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let pin = AttemptPin::select(worker.id.as_str());
+        let id = worker.id.to_string();
         let (_subscription, mut rx) = subscribe_run(&id);
         let command = format!(
             "for ((i=0; i<4096; i++)); do printf 'out-%s\\n' \"$i\"; done; \
              printf 'stderr-tail' >&2; exit {rc}"
         );
-        let mut prepared = make_prepared("drain", vec![&command], tmp.path());
+        let mut prepared = make_prepared("drain", vec![&command]);
         prepared.gremlin_id = Some(id.clone());
         let route = CorrId::new()
             .with_run(&id)
             .with_stage("drain")
             .with_stage_run_id("drain-execution");
         prepared.output_corr_id = route.clone();
-        let state = StateData::with_state_dir(tmp.path());
-        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let writer = worker.exec_log_writer(&prepared.name).await;
         let result = run_shell(&prepared, writer).await;
         if rc == 0 {
             assert_eq!(result.unwrap().rc, 0);
@@ -746,11 +750,8 @@ mod shell_tests {
         );
         emit_corr_event(&run_corr_id, EventKind::RunCompleted { exit_code: rc });
 
-        assert!(!tmp
-            .path()
-            .join("command_logs/exec-drain.log.events")
-            .exists());
-        let raw = read_log(tmp.path(), "drain");
+        pin.assert_no_drain_events_sidecar();
+        let raw = pin.exec_log_text("drain");
         assert!(raw.contains("out-4095"));
         assert!(raw.contains("stderr-tail"));
         let mut stdout_lines = Vec::new();
@@ -790,19 +791,10 @@ mod shell_tests {
         }
     }
 
-    fn read_log(state_dir: &Path, name: &str) -> String {
-        let safe = crate::core::proc::sanitize_log_filename(name);
-        let path = state_dir
-            .join("command_logs")
-            .join(format!("exec-{safe}.log"));
-        fs::read_to_string(&path).unwrap_or_default()
-    }
-
     #[tokio::test]
     async fn test_run_shell_resolves_env_vars_in_command_line() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let pin = AttemptPin::select(worker.id.as_str());
 
         let mut substitution_env = HashMap::new();
         substitution_env.insert("GREMLINS_INPUT".to_string(), "/tmp/input.md".to_string());
@@ -810,14 +802,13 @@ mod shell_tests {
             name: "resolved".to_string(),
             cmds: vec!["echo \"${GREMLINS_INPUT}\"".to_string()],
             substitution_env,
-            ..make_prepared("resolved", vec!["echo ok"], &state_dir)
+            ..make_prepared("resolved", vec!["echo ok"])
         };
-        let state = StateData::with_state_dir(&state_dir);
-        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let writer = worker.exec_log_writer(&prepared.name).await;
         let result = run_shell(&prepared, writer).await.unwrap();
         assert!(result.output.contains("/tmp/input.md"));
 
-        let log = read_log(&state_dir, "resolved");
+        let log = pin.exec_log_text("resolved");
         assert!(
             log.contains("resolved: echo \"/tmp/input.md\""),
             "log should contain resolved command, got: {log}"
@@ -826,18 +817,16 @@ mod shell_tests {
 
     #[tokio::test]
     async fn test_run_shell_writes_header_and_footer() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let pin = AttemptPin::select(worker.id.as_str());
 
-        let prepared = make_prepared("hello", vec!["echo UNIQUE_OUTPUT_MARKER"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let prepared = make_prepared("hello", vec!["echo UNIQUE_OUTPUT_MARKER"]);
+        let writer = worker.exec_log_writer(&prepared.name).await;
         let result = run_shell(&prepared, writer).await.unwrap();
         assert!(result.output.contains("UNIQUE_OUTPUT_MARKER"));
         assert_eq!(result.rc, 0);
 
-        let log = read_log(&state_dir, "hello");
+        let log = pin.exec_log_text("hello");
         assert!(log.contains("=== exec-hello ==="), "missing header: {log}");
         assert!(log.contains("cwd:"), "missing cwd: {log}");
         assert!(log.contains("cmds: 1"), "missing cmds count: {log}");
@@ -877,18 +866,16 @@ mod shell_tests {
 
     #[tokio::test]
     async fn test_run_shell_footer_shows_nonzero_exit_code() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let pin = AttemptPin::select(worker.id.as_str());
 
-        let prepared = make_prepared("failing", vec!["exit 42"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
+        let prepared = make_prepared("failing", vec!["exit 42"]);
 
-        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let writer = worker.exec_log_writer(&prepared.name).await;
         let err = run_shell(&prepared, writer).await.unwrap_err();
         assert!(matches!(err, ExecError::NonZeroExit { rc: 42, .. }));
 
-        let log = read_log(&state_dir, "failing");
+        let log = pin.exec_log_text("failing");
         assert!(
             log.contains("--- exit: 42"),
             "footer missing exit 42: {log}"
@@ -897,19 +884,17 @@ mod shell_tests {
 
     #[tokio::test]
     async fn test_run_shell_repeated_invocations_append() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let pin = AttemptPin::select(worker.id.as_str());
 
-        let prepared1 = make_prepared("repeat", vec!["echo RUN_ONE"], &state_dir);
-        let prepared2 = make_prepared("repeat", vec!["echo RUN_TWO"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        let writer = CommandLog::Exec(&prepared1.name).open(&state).await;
+        let prepared1 = make_prepared("repeat", vec!["echo RUN_ONE"]);
+        let prepared2 = make_prepared("repeat", vec!["echo RUN_TWO"]);
+        let writer = worker.exec_log_writer(&prepared1.name).await;
         run_shell(&prepared1, writer).await.unwrap();
-        let writer = CommandLog::Exec(&prepared2.name).open(&state).await;
+        let writer = worker.exec_log_writer(&prepared2.name).await;
         run_shell(&prepared2, writer).await.unwrap();
 
-        let log = read_log(&state_dir, "repeat");
+        let log = pin.exec_log_text("repeat");
         // Both runs appear.
         let first_header = log.find("=== exec-repeat ===");
         let second_header = log.rfind("=== exec-repeat ===");
@@ -929,45 +914,29 @@ mod shell_tests {
 
     #[tokio::test]
     async fn test_run_shell_succeeds_when_log_dir_cannot_be_created() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        // Create a file where the log directory would be, so create_dir_all fails.
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-        let log_dir = state_dir.join("command_logs");
-        fs::write(&log_dir, "block").unwrap(); // file, not dir — create_dir_all will fail
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let pin = AttemptPin::select(worker.id.as_str());
+        pin.obstruct_command_logs();
 
-        let prepared = make_prepared("resilient", vec!["echo still-works"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let prepared = make_prepared("resilient", vec!["echo still-works"]);
+        let writer = worker.exec_log_writer(&prepared.name).await;
         let result = run_shell(&prepared, writer).await.unwrap();
         assert!(result.output.contains("still-works"));
         assert_eq!(result.rc, 0);
-        // The log file was never created.
-        let safe = crate::core::proc::sanitize_log_filename("resilient");
-        let log_path = log_dir.join(format!("exec-{safe}.log"));
-        assert!(!log_path.exists());
+        pin.assert_no_resilient_log();
     }
 
     #[tokio::test]
     async fn test_run_shell_sanitizes_dangerous_stage_name() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let pin = AttemptPin::select(worker.id.as_str());
 
-        let prepared = make_prepared("../../../etc/passwd", vec!["echo ok"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        let writer = CommandLog::Exec(&prepared.name).open(&state).await;
+        let prepared = make_prepared("../../../etc/passwd", vec!["echo ok"]);
+        let writer = worker.exec_log_writer(&prepared.name).await;
         let result = run_shell(&prepared, writer).await.unwrap();
         assert!(result.output.contains("ok"));
 
-        // The log file must be inside command_logs, not escaped.
-        let log_dir = state_dir.join("command_logs");
         let safe = crate::core::proc::sanitize_log_filename("../../../etc/passwd");
-        let log_path = log_dir.join(format!("exec-{safe}.log"));
-        assert!(log_path.exists());
-        // The path must not escape the log dir.
-        let canon_log_dir = log_dir.canonicalize().unwrap();
-        let canon_log = log_path.canonicalize().unwrap();
-        assert!(canon_log.starts_with(&canon_log_dir));
+        pin.assert_exec_log_contained(&safe);
     }
 }

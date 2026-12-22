@@ -8,14 +8,13 @@ use crate::artifacts::resolve::resolve_checkout_keys;
 use crate::definition::Exec;
 use crate::executor::checkout::Checkout;
 use crate::executor::exec_runner::{exec_prepare_err, prepare_exec};
-use crate::executor::state::contracts::ArtifactRead;
-use crate::executor::state::StateData;
+use crate::executor::state::contracts::{ArtifactRead, StateStore};
 use crate::executor::RunError;
 
 /// A selected land attempt, without runtime initialization or recovery.
 /// Its private backing is used for all committed reads and script selection.
 pub struct LandPreparation {
-    state: StateData,
+    store: Box<dyn StateStore + Send + Sync>,
     status: GremlinStatus,
 }
 
@@ -23,8 +22,7 @@ impl LandPreparation {
     pub fn open(id: &str) -> Result<Self, RunError> {
         let (id, store, tree) = view::open_run_state(id)?;
         let status = view::persisted_status(id.as_str(), store.as_ref(), &tree);
-        let state = StateData::from_store(Some(id.as_str().into()), store);
-        Ok(Self { state, status })
+        Ok(Self { store, status })
     }
 
     /// Status captured when the attempt was selected.
@@ -33,11 +31,11 @@ impl LandPreparation {
     }
 
     pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
-        definition_bytes_from_store(self.state.store_ref())
+        definition_bytes_from_store(self.store.as_ref())
     }
 
     pub fn materialize_scripts(&self) -> Result<Arc<tempfile::TempDir>, RunError> {
-        scripts::materialize_scripts(&self.state)
+        scripts::materialize_scripts(self.store.as_ref())
     }
 
     /// Resolve commands against committed content and an exact, private checkout.
@@ -45,7 +43,7 @@ impl LandPreparation {
     pub async fn prepare(&self, exec: &Exec) -> Result<LandPrepared, RunError> {
         let framework_subs = HashMap::new();
         let (mut keys, inputs) = resolve_checkout_keys(
-            self.state.store_ref(),
+            self.store.as_ref(),
             &exec.interpolation_map,
             &exec.outputs_map,
             &exec.options,
@@ -55,17 +53,17 @@ impl LandPreparation {
         .await
         .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
         for key in inputs {
-            if ArtifactRead::data_uri(self.state.store_ref(), &key)
+            if ArtifactRead::data_uri(self.store.as_ref(), &key)
                 .await
                 .is_ok()
             {
                 keys.push(key);
             }
         }
-        let checkout = Checkout::new(self.state.store_ref(), &keys)
+        let checkout = Checkout::new(self.store.as_ref(), &keys)
             .await
             .map_err(|error| RunError::stage_failed(&exec.name, error))?;
-        let prepared = prepare_exec(exec, self.state.store_ref(), &checkout, "", &framework_subs)
+        let prepared = prepare_exec(exec, self.store.as_ref(), &checkout, "", &framework_subs)
             .await
             .map_err(|error| exec_prepare_err(error, &exec.name))?;
         Ok(LandPrepared {
