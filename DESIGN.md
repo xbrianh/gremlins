@@ -224,10 +224,16 @@ best-effort. Gremlin owns selection, record meaning and retirement policy;
 state provides physical checkpoint/blob reads, first-writer publication and
 idempotent deletion, not stage-error operations.
 
-The run loop does not explicitly catch bail errors; any unhandled error ends
-the run and is logged. Bail errors are caught in specific contexts (e.g.,
-parallel fan-in) to aggregate and handle multiple concurrent bails before
-re-raising.
+When a stage returns `RunError::Bail`, Gremlin's `run_announced_stage` emits
+the bail event with the full reason and returns the error unchanged. Its
+`execute_run` loop explicitly catches that bail before the generic error arm,
+attempts to record class `other` with the reason truncated to at most 200 UTF-8
+bytes, and returns `Ok(RunCompletion::Bail)` without dispatching another stage.
+This best-effort recording neither replaces an earlier winner nor determines
+the execution outcome: a collision or failed write still yields bail completion.
+In parallel, a reported child that bailed counts as a stage failure for the
+parent's error policy, not a bail to collect and re-raise; parallel group policy
+determines whether that failure reaches the parent.
 
 ## 3. Context management
 
