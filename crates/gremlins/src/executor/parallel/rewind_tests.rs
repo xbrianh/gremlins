@@ -159,14 +159,18 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .unwrap();
     let keep = "artifact://keep.txt";
     let drop = "artifact://drop.txt";
-    for key in [keep, drop] {
-        source
-            .state
-            .store_ref()
-            .write_bound_bytes(&crate::artifacts::uri::Uri::parse(key).unwrap(), b"source")
-            .await
-            .unwrap();
-    }
+    let keep_binding = source
+        .state
+        .store_ref()
+        .write_bound_bytes(&crate::artifacts::uri::Uri::parse(keep).unwrap(), b"source")
+        .await
+        .unwrap();
+    source
+        .state
+        .store_ref()
+        .write_bound_bytes(&crate::artifacts::uri::Uri::parse(drop).unwrap(), b"source")
+        .await
+        .unwrap();
     let inline = "artifact://inline.bin";
     let inline_bytes = [0x00, 0xff, 0x80, 0x41, 0x0a];
     let inline_store = crate::executor::state::directoryless_store();
@@ -197,6 +201,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let mut definition = child.definition.clone_box();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
+    source.assert_artifact_binding(keep, &keep_binding).await;
     let frame = json!({
         "name": "target", "type": "branch", "done": false,
         "rewind_seed": {
@@ -204,7 +209,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
             "keys": [keep, inline],
             "source_snapshot": {
                 "bindings": {
-                    keep: source.state.data_uri(keep).await.unwrap(),
+                    keep: keep_binding,
                     inline: inline_binding,
                 },
                 "history": [],

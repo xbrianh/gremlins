@@ -31,7 +31,7 @@ pub(super) use blob_names::{
     publish_stage_error_bytes, read_definition_archive, read_stage_error_bytes,
 };
 pub mod contracts;
-use contracts::{MissingArtifact, StateError, StateStore};
+use contracts::{StateError, StateStore};
 
 mod artifacts;
 mod bindings;
@@ -79,11 +79,6 @@ macro_rules! delegate {
     (pub $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*)) => {
         pub fn $name(&self $(, $arg: $aty)*) {
             self.$field.$name($($arg),*)
-        }
-    };
-    (pub $field:ident, async fn $name:ident(&self $(, $arg:ident: $aty:ty)*) -> $ret:ty) => {
-        pub async fn $name(&self $(, $arg: $aty)*) -> $ret {
-            self.$field.$name($($arg),*).await
         }
     };
 }
@@ -269,10 +264,6 @@ impl StateData {
     // --- locality ---
 
     delegate!(pub store, fn clean(&self));
-
-    // --- artifact delegating methods ---
-
-    delegate!(pub store, async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>);
 
     // --- methods with guards that stay on StateData ---
 

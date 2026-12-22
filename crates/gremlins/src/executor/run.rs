@@ -1680,7 +1680,9 @@ mod tests {
             .unwrap()];
         let (_sandbox, mut gremlin) = stage_fixture(stages);
         dispatch_first(&mut gremlin).await.unwrap();
-        assert!(gremlin.state.data_uri("artifact://writer.md").await.is_ok());
+        gremlin
+            .assert_artifact_registered("artifact://writer.md", true)
+            .await;
     }
 
     #[tokio::test]

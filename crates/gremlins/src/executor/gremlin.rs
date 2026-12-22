@@ -436,18 +436,23 @@ impl DirectRunResult {
 #[cfg(test)]
 mod result_assertions {
     use super::*;
+    use crate::executor::state::contracts::ArtifactRead;
 
     impl DirectRunResult {
         pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
             assert_eq!(
-                self.state.data_uri(key).await.is_ok(),
+                ArtifactRead::data_uri(self.state.store_ref(), key)
+                    .await
+                    .is_ok(),
                 expected,
                 "artifact: {key}"
             );
         }
 
         pub(in crate::executor) async fn assert_committed_file(&self, key: &str) {
-            let committed = self.state.data_uri(key).await.unwrap();
+            let committed = ArtifactRead::data_uri(self.state.store_ref(), key)
+                .await
+                .unwrap();
             assert!(
                 Path::new(&committed).is_file(),
                 "committed artifact is not a file"
@@ -455,7 +460,9 @@ mod result_assertions {
         }
 
         pub(crate) async fn assert_checkout_differs(&self, key: &str, original: &Path) {
-            let committed = self.state.data_uri(key).await.unwrap();
+            let committed = ArtifactRead::data_uri(self.state.store_ref(), key)
+                .await
+                .unwrap();
             assert_ne!(committed, original.to_string_lossy());
         }
     }
@@ -463,6 +470,23 @@ mod result_assertions {
 
 #[cfg(test)]
 impl Gremlin {
+    pub(in crate::executor) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
+        assert_eq!(
+            super::state::contracts::ArtifactRead::data_uri(self.state.store_ref(), key)
+                .await
+                .is_ok(),
+            expected,
+            "artifact: {key}"
+        );
+    }
+
+    pub(in crate::executor) async fn assert_artifact_binding(&self, key: &str, expected: &str) {
+        let actual = super::state::contracts::ArtifactRead::data_uri(self.state.store_ref(), key)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected, "artifact: {key}");
+    }
+
     pub(in crate::executor) async fn assert_artifact_text(&self, uri: &str, expected: &str) {
         let actual =
             super::state::contracts::ArtifactRead::content(self.state.store_ref(), uri, None)

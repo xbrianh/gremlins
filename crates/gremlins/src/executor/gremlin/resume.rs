@@ -9,6 +9,7 @@ use crate::config;
 use crate::definition::{ResolvedModelSelection, StaticDefinition};
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
+use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::RunError;
 use crate::stage_spec::node::StageSpec;
 
@@ -432,7 +433,7 @@ impl Gremlin {
                 .localized_file(&key)
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;
-            if let Ok(existing) = self.state.data_uri(&key).await {
+            if let Ok(existing) = ArtifactRead::data_uri(self.state.store_ref(), &key).await {
                 return Err(RunError::Message(
                     state::contracts::DuplicateArtifact {
                         key,

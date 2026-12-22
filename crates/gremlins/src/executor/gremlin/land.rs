@@ -8,6 +8,7 @@ use crate::artifacts::resolve::resolve_checkout_keys;
 use crate::definition::Exec;
 use crate::executor::checkout::Checkout;
 use crate::executor::exec_runner::{exec_prepare_err, prepare_exec};
+use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::state::StateData;
 use crate::executor::RunError;
 
@@ -53,7 +54,10 @@ impl LandPreparation {
         .await
         .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
         for key in inputs {
-            if self.state.data_uri(&key).await.is_ok() {
+            if ArtifactRead::data_uri(self.state.store_ref(), &key)
+                .await
+                .is_ok()
+            {
                 keys.push(key);
             }
         }
