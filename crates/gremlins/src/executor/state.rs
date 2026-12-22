@@ -1785,24 +1785,19 @@ mod tests {
                         .await
                         .unwrap();
 
-                    let fs = forked
-                        .as_any()
-                        .unwrap()
-                        .downcast_ref::<FileSystemStateStore>()
-                        .unwrap();
                     let expected = format!("{id}-0002");
                     assert!(
-                        fs.root_dir().to_string_lossy().ends_with(&expected),
+                        forked.state_uri_display().ends_with(&expected),
                         "{name}: next attempt"
                     );
-                    assert_eq!(fs.read_str("stage"), target_stage, "{name}: stage");
-                    assert!(fs.read_field("status").is_none(), "{name}: status");
+                    assert_eq!(forked.read_str("stage"), target_stage, "{name}: stage");
+                    assert!(forked.read_field("status").is_none(), "{name}: status");
                     assert!(
-                        fs.read_field("parallel_attempts").is_none(),
+                        forked.read_field("parallel_attempts").is_none(),
                         "{name}: parallel attempts"
                     );
                     assert!(
-                        fs.read_field(ACTIVE_INVOCATIONS).is_none(),
+                        forked.read_field(ACTIVE_INVOCATIONS).is_none(),
                         "{name}: child invocations"
                     );
                     assert_eq!(
@@ -1811,19 +1806,19 @@ mod tests {
                         "{name}: parent invocations"
                     );
                     assert_eq!(
-                        fs.keys().await,
+                        forked.keys().await,
                         vec!["artifact://a".to_string()],
                         "{name}: keys"
                     );
                     assert_eq!(
-                        contracts::ArtifactRead::content(fs, "artifact://a", None)
+                        contracts::ArtifactRead::content(forked.as_ref(), "artifact://a", None)
                             .await
                             .unwrap(),
                         "A",
                         "{name}: content"
                     );
                     assert!(
-                        fs.data_uri("artifact://b").await.is_err(),
+                        forked.data_uri("artifact://b").await.is_err(),
                         "{name}: excluded key"
                     );
                     let reopened = FileSystemStateStore::open(id).unwrap();
@@ -2533,12 +2528,12 @@ mod tests {
         assert!(stage_error_for_attempt(&store, "historical")
             .unwrap()
             .is_none());
-        let opened = StateData::open_with("virtual-only", |_| {
-            Ok(Box::new(memory_store::MemoryStore::default()))
-        })
-        .unwrap();
+        let opened = StateData::open_with("virtual-only", |_| Ok(Box::new(store))).unwrap();
         assert_eq!(opened.gremlin_id.as_deref(), Some("virtual-only"));
-        assert!(opened.store_handle().as_any().is_none());
+        assert_eq!(
+            stage_error(opened.store_ref()).unwrap()["detail"],
+            "structured bail"
+        );
     }
 }
 

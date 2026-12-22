@@ -829,30 +829,41 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_finish_joins_cancelled_output_before_publishing_finished() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+
         let (_sandbox, mut gremlin) = stage_fixture([]);
         assert!(gremlin.run_log.is_none());
-        let root = gremlin.state.state_dir();
-        let store = gremlin.state.store_handle();
-        let filesystem = store
-            .as_any()
-            .unwrap()
-            .downcast_ref::<crate::executor::state::FileSystemStateStore>()
+        let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+        let writer = gremlin
+            .state
+            .store_ref()
+            .reserve_checkpoint_writer()
+            .await
             .unwrap();
+        let probe = Arc::new(AtomicU8::new(0));
+        let job_probe = probe.clone();
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
-        let mut write = Box::pin(filesystem.gated_output_write(entered, wait));
+        let mut write = Box::pin(writer.submit(move |_, _| {
+            job_probe.store(1, Ordering::SeqCst);
+            let _ = entered.send(());
+            wait.recv().unwrap();
+            job_probe.store(2, Ordering::SeqCst);
+            Ok(())
+        }));
         assert!(futures::poll!(write.as_mut()).is_pending());
         started.await.unwrap();
         drop(write);
         let (exit, accounting) = gremlin.worker_cut(0).await;
         let mut finish = Box::pin(gremlin.finish(Ok(RunCompletion::Exit(0)), exit, accounting));
         assert!(futures::poll!(finish.as_mut()).is_pending());
-        assert!(!root.join("finished").exists());
-        assert_eq!(std::fs::read(root.join("output.log")).unwrap(), b"partial");
+        assert!(!view.is_finished());
+        assert_eq!(probe.load(Ordering::SeqCst), 1);
         release.send(()).unwrap();
         finish.await.into_outcome().unwrap();
-        assert!(root.join("finished").exists());
-        assert_eq!(std::fs::read(root.join("output.log")).unwrap(), b"complete");
+        assert!(view.is_finished());
+        assert_eq!(probe.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -233,24 +233,6 @@ impl FileSystemStateStore {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn gated_output_write(
-        &self,
-        entered: tokio::sync::oneshot::Sender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    ) -> Result<(), StateError> {
-        let path = self.root.path().join("output.log");
-        self.writers
-            .run(move |_| {
-                std::fs::write(&path, b"partial")?;
-                let _ = entered.send(());
-                release.recv().unwrap();
-                std::fs::write(path, b"complete")?;
-                Ok(())
-            })
-            .await
-    }
-
     /// The store's root (state) directory.
     ///
     /// Persistent stores live under `config::state_root()`; ephemeral stores
