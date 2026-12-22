@@ -695,9 +695,8 @@ mod tests {
     async fn parallel_identity_follows_structural_occurrence() {
         let (_sandbox, mut gremlin, stage) = fixture(vec![group([exec("bad", "exit 1")])]).await;
         assert!(run_group(&stage, &mut gremlin).await.is_err());
-        let first =
-            gremlin.state.read_field("cursor").unwrap()["branches"]["bad"]["cursor_run_id"].clone();
-        let child = GremlinView::from(first.as_str().unwrap()).unwrap();
+        let first = gremlin.recorded_branch_child_id("bad");
+        let child = GremlinView::from(first.as_str()).unwrap();
         let workdir = &child.status_view().workdir;
         assert!(!workdir.as_os_str().is_empty());
         assert!(workdir.exists(), "failed child workspace must survive");
@@ -718,22 +717,15 @@ mod tests {
         }
         let resumed = run_group(&stage, &mut gremlin).await.unwrap_err();
         assert!(matches!(resumed, RunError::StageFailed { .. }), "{resumed}");
-        assert_eq!(
-            gremlin.state.read_field("cursor").unwrap()["branches"]["bad"]["cursor_run_id"],
-            first
-        );
+        assert_eq!(gremlin.recorded_branch_child_id("bad"), first);
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserved");
         gremlin
             .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
             .unwrap();
         assert!(run_group(&stage, &mut gremlin).await.is_err());
-        let second =
-            gremlin.state.read_field("cursor").unwrap()["branches"]["bad"]["cursor_run_id"].clone();
+        let second = gremlin.recorded_branch_child_id("bad");
         assert_ne!(first, second);
-        assert_eq!(
-            gremlin.state.read_field("parallel_tries").unwrap()["group"]["ordinal"],
-            2
-        );
+        gremlin.assert_recorded_parallel_try_ordinal("group", 2);
     }
 
     async fn assert_recorded_child_rejected(damage: fn(&str)) {
@@ -745,12 +737,9 @@ mod tests {
             run_group(&stage, &mut gremlin).await,
             Err(RunError::StageFailed { .. })
         ));
-        let branch = gremlin.state.read_field("cursor").unwrap()["branches"]["bad"].clone();
+        let (child_id, assert_preserved) = gremlin.recorded_branch_preservation("bad");
         let registry = gremlin.runtime_config.registry.clone().unwrap();
-        let claim = registry
-            .claim_inactive_run(branch["cursor_run_id"].as_str().unwrap())
-            .await
-            .unwrap();
+        let claim = registry.claim_inactive_run(&child_id).await.unwrap();
         let child = Gremlin::open_claimed(&claim).unwrap();
         let sentinel = child
             .workdir
@@ -759,7 +748,7 @@ mod tests {
             .path()
             .join("resume-sentinel");
         std::fs::write(&sentinel, "preserved").unwrap();
-        damage(branch["cursor_run_id"].as_str().unwrap());
+        damage(&child_id);
         drop(child);
         drop(claim);
 
@@ -770,10 +759,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(executions).unwrap(), "run\n");
         assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "preserved");
-        assert_eq!(
-            gremlin.state.read_field("cursor").unwrap()["branches"]["bad"],
-            branch
-        );
+        assert_preserved(&gremlin);
     }
 
     #[tokio::test]
