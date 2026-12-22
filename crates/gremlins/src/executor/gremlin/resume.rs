@@ -492,7 +492,7 @@ impl Gremlin {
         if status == "done" && !resume_with_stage {
             return Err(format!("gremlin {id} is already done"));
         }
-        let has_bail = snapshot_has_bail(&gremlin.state, &expected_state)
+        let has_bail = snapshot_has_bail(gremlin.state.store_ref(), &expected_state)
             .map_err(|e| format!("gremlin {id}: failed to read bail record: {e}"))?;
         if status != "stopped" && !has_bail && !(status == "done" && resume_with_stage) {
             return Err(format!(
@@ -618,14 +618,14 @@ fn snapshot_str(snapshot: &serde_json::Map<String, Value>, field: &str) -> Strin
 }
 
 fn snapshot_has_bail(
-    state: &state::StateData,
+    store: &dyn state::contracts::StateStore,
     snapshot: &serde_json::Map<String, Value>,
 ) -> Result<bool, String> {
     let attempt = snapshot_str(snapshot, "attempt");
     if attempt.is_empty() {
         return Ok(false);
     }
-    stage_errors::read(state.store_ref(), &attempt).map(|error| error.is_some())
+    stage_errors::read(store, &attempt).map(|error| error.is_some())
 }
 
 fn load_definition_snapshot(
@@ -733,14 +733,13 @@ mod snapshot_tests {
             .unwrap()
             .clone();
         store.write_state(&snapshot).unwrap();
-        let data = state::StateData::from_store(None, Box::new(store));
-        assert!(!snapshot_has_bail(&data, &snapshot).unwrap());
+        assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
         let path = dir.path().join("bail_1.json");
         std::fs::write(&path, b"broken json").unwrap();
-        assert!(snapshot_has_bail(&data, &snapshot).is_err());
+        assert!(snapshot_has_bail(&store, &snapshot).is_err());
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(snapshot_has_bail(&data, &snapshot).is_err());
+        assert!(snapshot_has_bail(&store, &snapshot).is_err());
     }
 
     #[test]
@@ -749,31 +748,25 @@ mod snapshot_tests {
         let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
         let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
         store.write_state(&snapshot).unwrap();
-        let data = state::StateData::from_store(None, Box::new(store));
-        stage_errors::record(data.store_ref(), "other", "A detail");
-        data.write_state(&serde_json::Map::from_iter([(
-            "attempt".into(),
-            Value::from("B"),
-        )]))
-        .unwrap();
-        stage_errors::record(data.store_ref(), "security", "B detail");
+        stage_errors::record(&store, "other", "A detail");
+        store
+            .write_state(&serde_json::Map::from_iter([(
+                "attempt".into(),
+                Value::from("B"),
+            )]))
+            .unwrap();
+        stage_errors::record(&store, "security", "B detail");
+        assert_eq!(stage_errors::current(&store).unwrap()["detail"], "B detail");
+        assert!(snapshot_has_bail(&store, &snapshot).unwrap());
         assert_eq!(
-            stage_errors::current(data.store_ref()).unwrap()["detail"],
-            "B detail"
-        );
-        assert!(snapshot_has_bail(&data, &snapshot).unwrap());
-        assert_eq!(
-            stage_errors::read(data.store_ref(), "A").unwrap().unwrap()["detail"],
+            stage_errors::read(&store, "A").unwrap().unwrap()["detail"],
             "A detail"
         );
-        stage_errors::clear(data.store_ref(), "A").unwrap();
-        stage_errors::clear(data.store_ref(), "A").unwrap();
-        assert!(!snapshot_has_bail(&data, &snapshot).unwrap());
-        assert_eq!(
-            stage_errors::current(data.store_ref()).unwrap()["detail"],
-            "B detail"
-        );
-        assert!(!snapshot_has_bail(&data, &serde_json::Map::new()).unwrap());
+        stage_errors::clear(&store, "A").unwrap();
+        stage_errors::clear(&store, "A").unwrap();
+        assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
+        assert_eq!(stage_errors::current(&store).unwrap()["detail"], "B detail");
+        assert!(!snapshot_has_bail(&store, &serde_json::Map::new()).unwrap());
     }
 
     #[tokio::test]
@@ -787,24 +780,23 @@ mod snapshot_tests {
         .unwrap()
         .clone();
         store.write_state(&original).unwrap();
-        let data = state::StateData::from_store(None, Box::new(store));
-        let expected = data.state_tree();
+        let expected = store.state_tree();
         assert_eq!(snapshot_str(&expected, "status"), "stopped");
         assert_eq!(snapshot_str(&expected, "stage"), "review");
 
-        stage_errors::record(data.store_ref(), "other", "old attempt");
-        assert!(snapshot_has_bail(&data, &expected).unwrap());
+        stage_errors::record(&store, "other", "old attempt");
+        assert!(snapshot_has_bail(&store, &expected).unwrap());
         let changed = serde_json::json!({
             "status": "running", "stage": "implement", "attempt": 2, "kind": "changed"
         })
         .as_object()
         .unwrap()
         .clone();
-        data.write_state(&changed).unwrap();
+        store.write_state(&changed).unwrap();
 
         // Bail lookup and all planning fields remain tied to the original attempt.
-        assert!(snapshot_has_bail(&data, &expected).unwrap());
-        assert!(stage_errors::current(data.store_ref()).is_none());
+        assert!(snapshot_has_bail(&store, &expected).unwrap());
+        assert!(stage_errors::current(&store).is_none());
         assert_eq!(snapshot_str(&expected, "attempt"), "1");
         assert_eq!(snapshot_str(&expected, "kind"), "pipeline");
         let fields = serde_json::json!({"status": "running"})
@@ -812,7 +804,7 @@ mod snapshot_tests {
             .unwrap()
             .clone();
         assert!(super::super::publication::resume(
-            data.store_ref(),
+            &store,
             &expected,
             &fields,
             None,
@@ -821,13 +813,13 @@ mod snapshot_tests {
         .is_err());
         let (destination, companions) =
             prepare_rewind_destination(&expected, &expected, None).unwrap();
-        let error = publish_rewind(data.store_ref(), &expected, &[], &destination, &companions)
+        let error = publish_rewind(&store, &expected, &[], &destination, &companions)
             .await
             .unwrap_err();
         assert_eq!(
             error.to_string(),
             "resume conflict: state changed since planning"
         );
-        assert_eq!(data.state_tree(), changed);
+        assert_eq!(store.state_tree(), changed);
     }
 }

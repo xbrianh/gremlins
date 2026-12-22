@@ -181,6 +181,22 @@ impl GremlinBuilder {
     }
 }
 
+pub(in crate::executor) fn log_reader() -> Gremlin {
+    let dir = state::attempt_dir_path("gr-log-reader", 1);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
+        dir.clone(),
+        None,
+        crate::config::project_root(),
+    );
+    state::write_state(
+        &dir,
+        &serde_json::from_value(serde_json::json!({"id": "gr-log-reader"})).unwrap(),
+    )
+    .unwrap();
+    gremlin
+}
+
 pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
     let bytes = gremlin
         .state

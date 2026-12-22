@@ -387,9 +387,7 @@ impl Gremlin {
                 .map_err(|e| RunError::Message(e.to_string()))?,
         );
 
-        let child_state = StateData::from_store(Some(child_gremlin_id.to_string()), forked_store);
-        if let Ok(destination) = child_state
-            .store_ref()
+        if let Ok(destination) = forked_store
             .read_checkpoint()
             .and_then(|snapshot| snapshot.decode_object())
         {
@@ -399,10 +397,13 @@ impl Gremlin {
                 }
             }
         }
-        child_state
+        forked_store
             .write_state(&child)
             .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
-        Ok(child_state)
+        Ok(StateData::from_store(
+            Some(child_gremlin_id.to_string()),
+            forked_store,
+        ))
     }
 
     async fn persist_fork_snapshot(

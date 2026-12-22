@@ -1586,19 +1586,7 @@ mod tests {
         use std::io::{Read, Seek, SeekFrom};
 
         let _sandbox = Sandbox::new();
-        let state_dir = config::state_root().join("gr-log-reader-0001");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let mut gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
-            state_dir,
-            None,
-            config::project_root(),
-        );
-        gremlin
-            .state
-            .write_state(
-                &serde_json::from_value(serde_json::json!({"id": "gr-log-reader"})).unwrap(),
-            )
-            .unwrap();
+        let mut gremlin = crate::executor::test_harness::log_reader();
         let view = GremlinView::from("gr-log-reader").unwrap();
         assert_eq!(view.id().as_str(), "gr-log-reader");
         assert!(matches!(view.open_log(), Err(StateError::Io(error))

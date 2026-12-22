@@ -256,10 +256,7 @@ impl StateData {
         }
     }
 
-    // --- delegating writes ---
-
     delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);
-    delegate!(pub store, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
 
     // --- locality ---
 
@@ -876,19 +873,6 @@ mod tests {
                 state_dir.display().to_string()
             );
             let _ = sandbox;
-        });
-    }
-
-    #[test]
-    fn write_state_writes_and_tree_reads_it() {
-        with_sandbox(None, |sandbox| {
-            let _sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut data = Map::new();
-            data.insert("stage".into(), Value::String("seeded".into()));
-            d.write_state(&data).unwrap();
-            let tree = d.state_tree();
-            assert_eq!(tree.get("stage").unwrap(), "seeded");
         });
     }
 
