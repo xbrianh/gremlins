@@ -46,9 +46,9 @@ const STREAMS: [&str; 2] = ["OUT_MARKER", "ERR_MARKER"];
 const TURN: &str = "chat-0001";
 const READY: &str = "artifact://ready";
 type Event = DispatchEvent<EventKind>;
-type Store = Arc<dyn state::contracts::StateStore + Send + Sync>;
 type RunResult = Result<(), super::RunError>;
 type Task = tokio::task::JoinHandle<(Gremlin, RunResult)>;
+type InvocationAssertion = Box<dyn Fn(&Map<String, Value>) + Send + Sync>;
 fn single<'a>(events: &[&'a Event]) -> &'a Event {
     assert_eq!(events.len(), 1);
     events[0]
@@ -84,7 +84,7 @@ struct Fixture {
     node: Arc<ExecutorStage>,
     handle: Option<InteractiveHandle>,
     bus: Subscription,
-    store: Store,
+    assert_invocations: InvocationAssertion,
     trace: Trace,
     running: Option<Task>,
     cancel: Arc<CancelToken>,
@@ -94,7 +94,7 @@ impl Fixture {
     fn assert_active(&self, case: &str, count: usize) {
         let expected = active_boundaries(&self.trace.events);
         assert_eq!(expected.len(), count, "{case}: count");
-        assert_eq!(active_invocations(&*self.store), expected, "{case}: active");
+        (self.assert_invocations)(&expected);
     }
     fn subscriptions<const N: usize>(&mut self, names: [&str; N]) -> [Subscription; N] {
         let prefix = CorrId::new().with_run(&self.trace.run);
@@ -122,7 +122,7 @@ impl Fixture {
             None
         };
         let bus = Subscription::for_run(&g);
-        let store = g.state.store_handle();
+        let assert_invocations = Box::new(g.bind_active_invocations_assertion());
         let trace = Trace::new(g.id.to_string(), Vec::new());
         Self {
             _sandbox: sandbox,
@@ -130,7 +130,7 @@ impl Fixture {
             node,
             handle,
             bus,
-            store,
+            assert_invocations,
             trace,
             running: None,
             cancel: CancelToken::new(),
@@ -150,7 +150,8 @@ impl Fixture {
     async fn with_ready(stage: StageSpec) -> Self {
         let fx = Self::new(stage, false).await;
         let uri = Uri::parse(READY).unwrap();
-        fx.store.write_bound_bytes(&uri, b"ready").await.unwrap();
+        let store = fx.gremlin.as_ref().unwrap().state.store_ref();
+        store.write_bound_bytes(&uri, b"ready").await.unwrap();
         fx
     }
     fn spawn(&mut self) -> Option<String> {
@@ -163,8 +164,11 @@ impl Fixture {
             .then(|| StageInvocation::new(&g, TURN, "agent", Some("turn-0001")));
         if let Some(invocation) = &invocation {
             let id = &invocation.stage_run_id;
-            let active = json!(active_invocations(&*self.store));
-            assert_eq!(active, json!({id: {"stage": TURN, "stage_type": "agent"}}));
+            g.assert_active_invocations(
+                json!({id: {"stage": TURN, "stage_type": "agent"}})
+                    .as_object()
+                    .unwrap(),
+            );
         }
         let id = invocation.as_ref().map(|value| value.stage_run_id.clone());
         self.running = Some(tokio::spawn(async move {
@@ -183,8 +187,7 @@ impl Fixture {
         self.trace.events.last().unwrap().clone()
     }
     fn trace(&mut self) -> Trace {
-        let active = active_invocations(&*self.store);
-        assert!(active.is_empty(), "invocations leaked");
+        (self.assert_invocations)(&Map::new());
         self.trace.events.extend(self.bus.drain());
         Trace::new(&self.trace.run, std::mem::take(&mut self.trace.events))
     }
@@ -239,12 +242,6 @@ enum Outcome {
     Cancel,
 }
 use Outcome::*;
-fn active_invocations(store: &dyn state::contracts::StateStore) -> Map<String, Value> {
-    let value = store
-        .read_field("active_invocations")
-        .expect("invocation bookkeeping must be persisted");
-    serde_json::from_value(value).expect("active_invocations must be a map")
-}
 fn active_boundaries(events: &[Event]) -> Map<String, Value> {
     let mut active = Map::new();
     for event in events.iter().filter(|e| is_active(e.kind())) {
@@ -637,7 +634,7 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     fx.finish("cancelled pipeline", Cancel, "chat").await;
     assert!(observer.active_invocations().is_empty());
     let writer = fx.gremlin.as_ref().unwrap();
-    assert!(active_invocations(writer.state.store_ref()).is_empty());
+    writer.assert_active_invocations(&Map::new());
 }
 #[tokio::test]
 async fn chat_input_and_output_use_invocation_identity() {

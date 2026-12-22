@@ -161,7 +161,6 @@ impl Drop for StageInvocation {
 
 #[cfg(test)]
 mod tests {
-    use super::super::state::contracts::ACTIVE_INVOCATIONS;
     use super::super::test_harness::GremlinBuilder;
     use super::*;
     use crate::events::Recv;
@@ -343,18 +342,12 @@ mod tests {
                     "each guard needs a unique identity"
                 );
             }
-            assert_eq!(
-                worker.state.read_field(ACTIVE_INVOCATIONS),
-                Some(expected.clone().into())
-            );
+            worker.assert_active_invocations(&expected);
             for (index, release) in releases.into_iter().enumerate() {
                 release.send(()).unwrap();
                 assert_eq!(dropped_rx.recv().unwrap(), index);
                 expected.remove(&ids[index]);
-                assert_eq!(
-                    worker.state.read_field(ACTIVE_INVOCATIONS),
-                    Some(expected.clone().into())
-                );
+                worker.assert_active_invocations(&expected);
                 assert_eq!(worker.state.read_str("stage"), "pipeline");
             }
         });

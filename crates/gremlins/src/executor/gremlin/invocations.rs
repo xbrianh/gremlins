@@ -160,7 +160,31 @@ impl<'a> InvocationOwner<&'a dyn StateStore> {
     }
 }
 
+#[cfg(test)]
+fn assert_invocations(store: &(impl StateStore + ?Sized), expected: &Map<String, Value>) {
+    let observation = Observation::read(store).expect("read invocation checkpoint object");
+    let actual = observation
+        .tree
+        .get(ACTIVE_INVOCATIONS)
+        .and_then(Value::as_object)
+        .expect("active_invocations must be a present object");
+    assert_eq!(actual, expected, "persisted active invocations");
+}
+
 impl Gremlin {
+    #[cfg(test)]
+    pub(in crate::executor) fn assert_active_invocations(&self, expected: &Map<String, Value>) {
+        assert_invocations(self.state.store_ref(), expected);
+    }
+
+    #[cfg(test)]
+    pub(in crate::executor) fn bind_active_invocations_assertion(
+        &self,
+    ) -> impl Fn(&Map<String, Value>) + Send + Sync + 'static {
+        let store = self.state.store_handle();
+        move |expected| assert_invocations(store.as_ref(), expected)
+    }
+
     pub(in crate::executor) fn register_invocation(
         &self,
         execution: &str,

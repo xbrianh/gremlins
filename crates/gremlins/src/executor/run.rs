@@ -877,9 +877,12 @@ mod tests {
                 .expect("replace fixture checkpoint"),
             CheckpointWrite::Applied,
         );
-        assert_eq!(
-            gremlin.state.read_field(ACTIVE_INVOCATIONS).unwrap(),
-            serde_json::json!({"stale-execution": stale})
+        gremlin.assert_active_invocations(
+            serde_json::json!({"stale-execution": {
+                "stage": "interrupted-stage", "stage_type": "exec"
+            }})
+            .as_object()
+            .unwrap(),
         );
         let accounting =
             crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id.as_str());
