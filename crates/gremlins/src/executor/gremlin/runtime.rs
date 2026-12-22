@@ -65,9 +65,21 @@ impl Gremlin {
         &self,
         resume_from: Option<&str>,
     ) -> Result<(String, Option<Value>), RunError> {
-        let loop_iter = match self.state.read_field("parallel_loop_iter") {
-            Some(Value::String(scope)) if !scope.is_empty() => scope,
-            None if self.state.read_field("parallel_admitted").is_none() => self.loop_iter.clone(),
+        let Ok(state) = self
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+        else {
+            return Ok((self.loop_iter.clone(), None));
+        };
+        let loop_iter = match state.get("parallel_loop_iter") {
+            Some(Value::String(scope)) if !scope.is_empty() => scope.clone(),
+            None | Some(Value::Null)
+                if state.get("parallel_admitted").is_none_or(Value::is_null) =>
+            {
+                self.loop_iter.clone()
+            }
             _ => {
                 return Err(RunError::Message(format!(
                     "child {} has missing or invalid parallel_loop_iter",
@@ -76,7 +88,10 @@ impl Gremlin {
             }
         };
         let resume_cursor = if resume_from.is_none() {
-            self.state.read_field("cursor")
+            state
+                .get("cursor")
+                .filter(|value| !value.is_null())
+                .cloned()
         } else {
             None
         };

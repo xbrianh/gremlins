@@ -102,15 +102,7 @@ impl Gremlin {
         }
 
         let store = self.state.store_ref();
-        let mut frame = store.read_field("cursor").unwrap_or(Value::Null);
-        let mut path = Vec::new();
-        while frame.get("type").and_then(Value::as_str) == Some("sequence") {
-            let Some(child) = frame.get("child").cloned() else {
-                break;
-            };
-            path.push("child".into());
-            frame = child;
-        }
+        let path = Self::primitive_output_path(store);
         async {
             let outputs = Self::resolve_publication_sources(&checkout, produced_keys).await?;
             publish_outputs(
@@ -123,6 +115,27 @@ impl Gremlin {
         }
         .await
         .map_err(publication_error)
+    }
+
+    fn primitive_output_path(store: &dyn StateStore) -> Vec<String> {
+        let Ok(state) = store
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+        else {
+            return Vec::new();
+        };
+        let mut frame = state.get("cursor");
+        let mut path = Vec::new();
+        while let Some(sequence) =
+            frame.filter(|frame| frame.get("type").and_then(Value::as_str) == Some("sequence"))
+        {
+            let Some(child) = sequence.get("child") else {
+                break;
+            };
+            path.push("child".into());
+            frame = Some(child);
+        }
+        path
     }
 
     pub(super) async fn resolve_publication_sources<R: ArtifactRead + ?Sized>(
@@ -772,9 +785,10 @@ mod tests {
                 .unwrap(),
             7
         );
-        assert_eq!(state.read_field("cursor").unwrap()["child"], frame);
+        let committed = state.read_checkpoint().unwrap().decode_object().unwrap();
+        assert_eq!(committed["cursor"]["child"], frame);
         assert_eq!(
-            state.read_field("parallel_tries").unwrap()["new-scope"],
+            committed["parallel_tries"]["new-scope"],
             json!({"scope": "child", "group": "group", "ordinal": 7})
         );
         assert_eq!(
