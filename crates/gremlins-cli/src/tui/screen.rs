@@ -984,8 +984,8 @@ fn pad_to_display_width(s: &str, target: usize) -> String {
 
 /// Column widths computed from the visible runs for aligned rendering.
 struct ColumnWidths {
-    id: usize,
     status: usize,
+    id: usize,
     stage: usize,
     definition: usize,
     duration: Option<usize>,
@@ -1003,7 +1003,7 @@ impl ColumnWidths {
     ) -> (String, Option<Range<usize>>) {
         use unicode_segmentation::UnicodeSegmentation;
 
-        let widths = [self.id, self.status, self.stage, self.definition];
+        let widths = [self.status, self.id, self.stage, self.definition];
         let mut line = format!("{cursor} ");
         let mut glyph_range = None;
         for (index, (value, width)) in identity.into_iter().zip(widths).enumerate() {
@@ -1011,7 +1011,7 @@ impl ColumnWidths {
                 line.push_str("  ");
             }
             let cell = truncate_str(value, width);
-            if index == 1 && !value.is_empty() && cell == value {
+            if index == 0 && !value.is_empty() && cell == value {
                 glyph_range = Some(line.len()..line.len() + cell.len());
             }
             line.push_str(&pad_to_display_width(&cell, width));
@@ -1044,8 +1044,8 @@ impl ColumnWidths {
 
     fn from_runs(runs: &[(&str, &ActiveRun)], now: chrono::DateTime<chrono::Utc>) -> Self {
         let mut w = ColumnWidths {
-            id: 2,
             status: 0,
+            id: 2,
             stage: 5,
             definition: 4,
             duration: Some(UnicodeWidthStr::width(DURATION_HEADER)),
@@ -1065,10 +1065,10 @@ impl ColumnWidths {
             w.duration = Some(w.duration.unwrap_or_default().max(duration.width()));
 
             // For text columns we measure display width, not byte length.
-            w.id = w.id.max(unicode_width::UnicodeWidthStr::width(raw_id));
             w.status = w
                 .status
                 .max(unicode_width::UnicodeWidthStr::width(raw_status));
+            w.id = w.id.max(unicode_width::UnicodeWidthStr::width(raw_id));
             w.stage = w
                 .stage
                 .max(unicode_width::UnicodeWidthStr::width(raw_stage));
@@ -1084,7 +1084,7 @@ impl ColumnWidths {
 
     /// Drop usage from the right, then duration, preserving the identity minima.
     fn clamp(&mut self, max_width: usize) {
-        let identity_min = 2 + self.status + 5 + 4;
+        let identity_min = self.status + 2 + 5 + 4;
         const OVERHEAD: usize = 2 + 3 * 2;
         self.clip_width = (max_width < OVERHEAD + identity_min).then_some(max_width);
         while OVERHEAD
@@ -1102,14 +1102,14 @@ impl ColumnWidths {
             + self.duration.map_or(0, |w| w + 2)
             + self.metrics.iter().map(|w| w + 2).sum::<usize>();
         let text_budget = max_width.saturating_sub(fixed);
-        let text_desired = self.id + self.status + self.stage + self.definition;
+        let text_desired = self.status + self.id + self.stage + self.definition;
         if text_desired <= text_budget {
             return;
         }
-        let mins = [2usize, self.status, 5, 4]; // id, status, stage, definition
+        let mins = [self.status, 2, 5, 4]; // status, id, stage, definition
         let cols = [
-            &mut self.id,
             &mut self.status,
+            &mut self.id,
             &mut self.stage,
             &mut self.definition,
         ];
@@ -1197,7 +1197,7 @@ impl RunsView {
         let glyph = run_status(run);
         let (text, glyph_range) = w.line(
             sel,
-            [id, glyph, &run.stage, &run.definition],
+            [glyph, id, &run.stage, &run.definition],
             &run.duration(now),
             &run_usage_cells(run),
         );
@@ -1380,7 +1380,7 @@ impl RunsView {
         // Column-header row using the same computed widths.
         let (col_header, _) = widths.line(
             " ",
-            ["ID", "", "STAGE", "DEF"],
+            ["", "ID", "STAGE", "DEF"],
             DURATION_HEADER,
             &USAGE_HEADERS.map(str::to_string),
         );
@@ -4266,28 +4266,30 @@ mod tests {
             };
             let header = if width == 4 { String::new() } else { row(1) };
             let first = (0..area.height)
-                .find(|&y| row(y).contains("g1"))
+                .find(|&y| row(y).starts_with("▶ "))
                 .expect("first run remains visible");
-            if metric_count > 0 {
+            for y in [first, first + 1] {
+                assert_eq!(buf[(2, y)].symbol(), motif::glyph::RUNNING);
+                assert_eq!(buf[(1, y)].symbol(), " ");
+                assert_eq!(buf[(3, y)].symbol(), " ");
+            }
+            assert_eq!(buf[(2, first + 1)].fg, DEFAULT_THEME.sunburst);
+            if width > 4 {
                 assert_eq!(first, 3);
-                for y in [first, first + 1] {
-                    assert_eq!(buf[(6, y)].symbol(), motif::glyph::RUNNING);
-                    assert_eq!(buf[(5, y)].symbol(), " ");
-                    assert_eq!(buf[(7, y)].symbol(), " ");
-                }
-                assert_eq!(buf[(6, first + 1)].fg, DEFAULT_THEME.sunburst);
-                assert_eq!(buf[(2, first + 1)].fg, DEFAULT_THEME.text);
+                assert_eq!(buf[(5, first + 1)].fg, DEFAULT_THEME.text);
                 assert_eq!(buf[(9, first + 1)].fg, DEFAULT_THEME.text);
-                for x in [0, 2, 6, 9] {
+                assert!(header.starts_with("     ID"), "{header}");
+                for x in [0, 2, 5, 9] {
                     assert_eq!(buf[(x, first)].fg, DEFAULT_THEME.midnight);
                     assert_eq!(buf[(x, first)].bg, DEFAULT_THEME.cursor);
                     assert!(buf[(x, first)].modifier.contains(Modifier::BOLD));
                 }
             }
             let rows = [row(first), row(first + 1)];
-            assert!(rows[0].starts_with("▶ "), "{rows:?}");
-            assert!(rows[0].contains("g1"), "{rows:?}");
-            assert!(rows[1].contains("g2"), "{rows:?}");
+            if width > 4 {
+                assert!(rows[0].starts_with("▶ ▲  g1"), "{rows:?}");
+                assert!(rows[1].starts_with("  ▲  g2"), "{rows:?}");
+            }
             assert_eq!(row(first + 2), "");
             for text in [&header, &rows[0], &rows[1]] {
                 assert!(UnicodeWidthStr::width(text.as_str()) <= width as usize);
@@ -4302,7 +4304,7 @@ mod tests {
             );
             for ((text, values), duration) in rows.iter().zip(expected).zip(["1m34s", "12m05s"]) {
                 if width == 4 {
-                    assert_eq!(text, if text == &rows[0] { "▶ g1" } else { "  g2" });
+                    assert_eq!(text, if text == &rows[0] { "▶ ▲" } else { "  ▲" });
                     continue;
                 }
                 if show_duration {
