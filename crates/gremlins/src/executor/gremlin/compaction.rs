@@ -22,7 +22,7 @@ impl Gremlin {
         let client = Client::from_uri(model)
             .map_err(|error| format!("failed to build backend for compaction: {error}"))?;
         let (history, context, retained_content) =
-            read_chat_conversation_with_context(self.state.store_ref(), None).await;
+            read_chat_conversation_with_context(self.state.as_ref(), None).await;
         let backend = client
             .get_or_build_backend()
             .map_err(|error| format!("failed to build backend for compaction: {error}"))?;
@@ -43,7 +43,7 @@ impl Gremlin {
             Err(failure) => return Err(failure.to_string()),
         };
         persist_compacted_conversation_with_context(
-            self.state.store_ref(),
+            self.state.as_ref(),
             &conversation.committed_history(),
             conversation.request_context(),
             conversation.retained_content(),
@@ -65,13 +65,13 @@ impl Gremlin {
             persist_chat_conversation_turn, read_chat_conversation,
         };
 
-        persist_chat_conversation_turn(self.state.store_ref(), 1, &messages[..1])
+        persist_chat_conversation_turn(self.state.as_ref(), 1, &messages[..1])
             .await
             .unwrap();
-        persist_chat_conversation_turn(self.state.store_ref(), 2, &messages[1..])
+        persist_chat_conversation_turn(self.state.as_ref(), 2, &messages[1..])
             .await
             .unwrap();
-        let backing = self.state.store_handle();
+        let backing = self.state.clone();
         move |expected| {
             Box::pin(async move {
                 assert_eq!(

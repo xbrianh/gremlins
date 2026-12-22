@@ -111,7 +111,7 @@ impl Gremlin {
             return Err(RunError::Cancelled);
         }
 
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         let path = Self::primitive_output_path(store);
         async {
             let outputs = Self::resolve_publication_sources(&checkout, produced_keys).await?;
@@ -170,7 +170,7 @@ impl Gremlin {
     fn observe_cursor_completion(
         &self,
     ) -> Result<(CheckpointSnapshot, Map<String, Value>), StateError> {
-        let snapshot = self.state.store_ref().read_checkpoint()?;
+        let snapshot = self.state.as_ref().read_checkpoint()?;
         let tree = snapshot.decode_object()?;
         Ok((snapshot, tree))
     }
@@ -324,7 +324,7 @@ impl Gremlin {
     > {
         let observation = self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .and_then(|snapshot| snapshot.decode_object())
             .ok();
@@ -389,7 +389,7 @@ impl Gremlin {
     pub(in crate::executor) fn can_resume_parallel_child(&self) -> bool {
         if self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .and_then(|snapshot| snapshot.decode_object())
             .ok()
@@ -400,7 +400,7 @@ impl Gremlin {
         }
         // Before the first stage, bootstrap is still pending. Synthesizing a
         // stage cursor would incorrectly skip bootstrap on launch and recovery.
-        let state = history::materialize(self.state.store_ref());
+        let state = history::materialize(self.state.as_ref());
         state.get("parallel_admitted").and_then(Value::as_bool) == Some(true)
             && state
                 .get("progress_history_complete")
@@ -451,7 +451,7 @@ impl Gremlin {
         plan: impl Fn(&mut Map<String, Value>) -> Result<(T, state::contracts::CheckpointAppend), E>,
         unchanged: impl Fn(&Map<String, Value>, &Map<String, Value>) -> bool,
     ) -> Result<T, E> {
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         let mut current = first.clone();
         loop {
             let (result, append) = plan(&mut current)?;
@@ -917,7 +917,7 @@ mod tests {
 
     // Preserve the fixture worker identity while replacing only its test payload.
     fn seed_cursor_snapshot(gremlin: &Gremlin, payload: Value) {
-        let store = gremlin.state.store_ref();
+        let store = gremlin.state.as_ref();
         let snapshot = store.read_checkpoint().unwrap();
         let original = snapshot.decode_object().unwrap();
         let mut tree = payload.as_object().unwrap().clone();
@@ -939,7 +939,7 @@ mod tests {
         use serde_json::json;
 
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let store = gremlin.state.store_ref();
+        let store = gremlin.state.as_ref();
         // Branch names are literal keys, not cursor syntax.
         let path = vec!["branches".into(), "child".into()];
         let frame = json!({"name": "child", "type": "branch", "done": false});
@@ -986,7 +986,7 @@ mod tests {
         use serde_json::json;
 
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let state = gremlin.state.store_ref();
+        let state = gremlin.state.as_ref();
         let frame = json!({
             "type": "parallel", "name": "group", "ordinal": 7,
             "done": false, "branches": {"branch": {"done": true}}, "custom": 42
@@ -1025,7 +1025,7 @@ mod tests {
         use serde_json::json;
 
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let state = gremlin.state.store_ref();
+        let state = gremlin.state.as_ref();
         for snapshot in [
             json!({}),
             json!({"cursor": null}),
@@ -1051,7 +1051,7 @@ mod tests {
         use serde_json::json;
 
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let state = gremlin.state.store_ref();
+        let state = gremlin.state.as_ref();
         seed_cursor_snapshot(
             &gremlin,
             json!({
@@ -1111,7 +1111,7 @@ mod tests {
     #[test]
     fn completion_retries_parallel_sibling_change_on_original_backing() {
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let store = gremlin.state.store_ref();
+        let store = gremlin.state.as_ref();
         let initial = store.read_checkpoint().unwrap();
         let mut seeded = initial.decode_object().unwrap();
         seeded.insert(
@@ -1220,7 +1220,7 @@ mod tests {
     #[test]
     fn completion_rejects_competing_sequence_advance_without_writing() {
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let store = gremlin.state.store_ref();
+        let store = gremlin.state.as_ref();
         let initial = store.read_checkpoint().unwrap();
         let mut seeded = initial.decode_object().unwrap();
         seeded.insert(

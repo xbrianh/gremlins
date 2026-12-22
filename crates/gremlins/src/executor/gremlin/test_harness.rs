@@ -1,7 +1,7 @@
 //! Shared seeded executor fixtures.
-use super::{
-    gremlin::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir},
-    state::{self, FileSystemStateStore, StateData},
+use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir};
+use crate::executor::{
+    state::{self, contracts::StateStore},
     supervisor::run_registry::RunRegistry,
 };
 use crate::{
@@ -67,10 +67,7 @@ impl GremlinBuilder {
     }
     pub(crate) fn build(self) -> (Sandbox, Gremlin) {
         let sandbox = Sandbox::new();
-        let dir = state::attempt_dir_path(&self.id, 1);
-        std::fs::create_dir_all(dir.join("artifacts")).unwrap();
-        let data = serde_json::json!({"id":self.id,"attempt":"test-0001","stage":"starting","model":self.model});
-        state::write_state(&dir, data.as_object().unwrap()).unwrap();
+        let state = state::seeded_worker_store(&self.id, &self.model);
         let workdir = self.worktree.then(|| {
             let path = sandbox.path().join("worktree");
             std::fs::create_dir_all(&path).unwrap();
@@ -79,7 +76,6 @@ impl GremlinBuilder {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()), None);
         config.registry = Some(Arc::new(RunRegistry::new(shutdown)));
-        let state = StateData::from_store(Box::new(FileSystemStateStore::from_path(dir)));
         let gremlin = self.assemble(state, workdir, sandbox.path().to_path_buf(), config);
         (sandbox, gremlin)
     }
@@ -90,7 +86,7 @@ impl GremlinBuilder {
         workdir: Option<WorkDir>,
         project_root: PathBuf,
     ) -> Gremlin {
-        let state = StateData::from_store(Box::new(FileSystemStateStore::from_path(dir)));
+        let state = state::exact_worker_store(dir);
         self.assemble(state, workdir, project_root, RuntimeConfig::default())
     }
 
@@ -106,12 +102,7 @@ impl GremlinBuilder {
             .expect("fixture checkpoint must be readable")
             .decode_object()
             .expect("fixture checkpoint must be an object");
-        let mut gremlin = self.assemble(
-            StateData::from_store(store),
-            None,
-            project_root,
-            RuntimeConfig::default(),
-        );
+        let mut gremlin = self.assemble(store, None, project_root, RuntimeConfig::default());
         gremlin.resume_cursor = checkpoint.get("cursor").cloned();
         gremlin
     }
@@ -140,22 +131,21 @@ impl GremlinBuilder {
 
     fn assemble(
         mut self,
-        state: StateData,
+        state: Box<dyn StateStore + Send + Sync>,
         workdir: Option<WorkDir>,
         project_root: PathBuf,
         runtime_config: RuntimeConfig,
     ) -> Gremlin {
         let definition = self.take_definition();
         Gremlin {
-            scratchpad: super::gremlin::scratchpad(&validate_gremlin_id(&self.id).unwrap(), false)
-                .unwrap(),
+            scratchpad: super::scratchpad(&validate_gremlin_id(&self.id).unwrap(), false).unwrap(),
             id: validate_gremlin_id(&self.id).unwrap(),
             definition,
             definition_path: None,
             model_override: None,
             workdir,
             project_root,
-            state,
+            state: Arc::from(state),
             env: self.env,
             scripts: None,
             loop_iter: "1".into(),
@@ -180,25 +170,21 @@ impl GremlinBuilder {
 }
 
 pub(in crate::executor) fn log_reader() -> Gremlin {
-    let dir = state::attempt_dir_path("gr-log-reader", 1);
-    std::fs::create_dir_all(&dir).unwrap();
-    let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
-        dir.clone(),
-        None,
-        crate::config::project_root(),
-    );
-    state::write_state(
-        &dir,
-        &serde_json::from_value(serde_json::json!({"id": "gr-log-reader"})).unwrap(),
-    )
-    .unwrap();
+    let id = "gr-log-reader";
+    let dir = state::log_reader_directory(id);
+    let gremlin =
+        GremlinBuilder::new([])
+            .stub()
+            .id(id)
+            .at(dir.clone(), None, crate::config::project_root());
+    state::seed_log_reader_checkpoint(&dir, id);
     gremlin
 }
 
 pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
     let bytes = gremlin
         .state
-        .store_ref()
+        .as_ref()
         .read_blob("token_usage.jsonl")
         .unwrap();
     let text = String::from_utf8(bytes).unwrap();

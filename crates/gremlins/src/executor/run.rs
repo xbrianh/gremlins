@@ -730,7 +730,7 @@ mod tests {
     };
     use crate::executor::gremlin::{GremlinStatus, GremlinView, RuntimeConfig};
     use crate::executor::run_agent::resolve_task_models;
-    use crate::executor::state::{self, contracts::CheckpointWrite, AttemptPin};
+    use crate::executor::state::{self, AttemptPin};
     use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::task_kind::TaskKind;
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
@@ -763,32 +763,12 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_finish_joins_cancelled_output_before_publishing_finished() {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
 
         let (_sandbox, mut gremlin) = stage_fixture([]);
         assert!(gremlin.run_log.is_none());
         let view = GremlinView::from(gremlin.id.as_str()).unwrap();
-        let writer = gremlin
-            .state
-            .store_ref()
-            .reserve_checkpoint_writer()
-            .await
-            .unwrap();
-        let probe = Arc::new(AtomicU8::new(0));
-        let job_probe = probe.clone();
-        let (entered, started) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let mut write = Box::pin(writer.submit(move |_, _| {
-            job_probe.store(1, Ordering::SeqCst);
-            let _ = entered.send(());
-            wait.recv().unwrap();
-            job_probe.store(2, Ordering::SeqCst);
-            Ok(())
-        }));
-        assert!(futures::poll!(write.as_mut()).is_pending());
-        started.await.unwrap();
-        drop(write);
+        let (release, probe) = gremlin.arrange_cancelled_checkpoint_writer().await;
         let (exit, accounting) = gremlin.worker_cut(0).await;
         let mut finish = Box::pin(gremlin.finish(Ok(RunCompletion::Exit(0)), exit, accounting));
         assert!(futures::poll!(finish.as_mut()).is_pending());
@@ -1725,11 +1705,7 @@ mod tests {
                 .unwrap(),
         );
         gremlin.definition_path = Some(path);
-        crate::executor::gremlin::publication::initialize(
-            gremlin.state.store_ref(),
-            &gremlin.definition.serialize().unwrap(),
-        )
-        .unwrap();
+        gremlin.initialize_run_definition();
         (sandbox, gremlin)
     }
 
@@ -1905,24 +1881,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let (sandbox, gremlin) = markdown_fixture(source, &[]);
         let id = gremlin.id.to_string();
         let registry = gremlin.runtime_config.registry.clone().unwrap();
-        let store = gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        candidate.insert(
-            "project_root".into(),
-            serde_json::json!(gremlin.project_root),
-        );
-        candidate.insert(
-            "definition_path".into(),
-            serde_json::json!(gremlin.definition_path),
-        );
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            CheckpointWrite::Applied,
-        );
+        gremlin.arrange_feedback_resume_paths();
         let result = gremlin.run(None).await.into_outcome();
         assert_stage_failed(result, "feedback");
 
@@ -2024,11 +1983,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         gremlin
             .definition
             .with_model(&model("unknown-run-default/model"));
-        crate::executor::gremlin::publication::initialize(
-            gremlin.state.store_ref(),
-            &gremlin.definition.serialize().unwrap(),
-        )
-        .unwrap();
+        gremlin.initialize_run_definition();
         gremlin.definition = Box::new(StaticDefinition::stub());
 
         let id = gremlin.id.clone();
@@ -2214,25 +2169,8 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let id = gremlin.id.to_string();
         let pin = AttemptPin::select(&id);
         let registry = gremlin.runtime_config.registry.clone().unwrap();
-        let store = gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        candidate.insert(
-            "project_root".into(),
-            serde_json::json!(gremlin.project_root),
-        );
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            CheckpointWrite::Applied,
-        );
-        crate::executor::gremlin::publication::initialize(
-            gremlin.state.store_ref(),
-            &gremlin.definition.serialize().unwrap(),
-        )
-        .unwrap();
+        gremlin.arrange_parallel_retry_project_root();
+        gremlin.initialize_run_definition();
 
         let (_sub, mut event_rx) = crate::events::subscribe_all();
 
@@ -2287,18 +2225,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let mut resumed = Gremlin::open_claimed(&retry_claim).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
         resumed.admit_relaunch_claimed(&retry_claim).unwrap();
-        let store = resumed.state.store_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        candidate.remove("exit_code");
-        candidate.insert("status".into(), Value::from("running"));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            CheckpointWrite::Applied,
-        );
+        resumed.arrange_parallel_retry_running();
 
         // Resume the same structural occurrence: only "bad" runs again.
         let result = resumed.run(None).await.into_outcome();
@@ -2332,17 +2259,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let fresh_attempt_claim = registry.claim_inactive_run(&id).await.unwrap();
         let mut resumed = Gremlin::open_claimed(&fresh_attempt_claim).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
-        let store = resumed.state.store_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        candidate.insert("attempt".into(), serde_json::json!(""));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            CheckpointWrite::Applied,
-        );
+        resumed.arrange_parallel_retry_fresh_attempt();
         resumed
             .admit_relaunch_claimed(&fresh_attempt_claim)
             .unwrap();

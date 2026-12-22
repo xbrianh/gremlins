@@ -2,8 +2,7 @@ use super::*;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::executor::gremlin::cursor_frame;
 use crate::executor::gremlin::GremlinView;
-use crate::executor::state::contracts::StateStore;
-use crate::executor::state::AttemptPin;
+use crate::executor::state::{contracts::StateStore, AttemptPin};
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::json;
 
@@ -86,29 +85,7 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
         .await
         .unwrap();
     let keep = "artifact://keep.bin";
-    let drop = "artifact://drop.txt";
-    let bytes = [0x00, 0xff, 0x80, 0x41, 0x0a];
-    let source = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(source.path(), bytes).unwrap();
-    child
-        .state
-        .store_ref()
-        .copy_into_registry(
-            &crate::artifacts::uri::Uri::parse(keep).unwrap(),
-            source.path(),
-        )
-        .await
-        .unwrap();
-    child
-        .state
-        .store_ref()
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse(drop).unwrap(),
-            b"unselected",
-        )
-        .await
-        .unwrap();
-    std::mem::drop(source);
+    child.arrange_nonhistorical_binary_rewind().await;
     let mut definition = child.definition.clone_box();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
@@ -129,15 +106,7 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
         .unwrap_or_else(|(_, error)| panic!("{error}"));
     // The retained checkout has been dropped when preparation returns.
     child.assert_registered_inputs(&[keep]).await;
-    assert_eq!(
-        child
-            .state
-            .store_ref()
-            .read_bound_bytes(keep)
-            .await
-            .unwrap(),
-        bytes
-    );
+    child.assert_rewind_binary_checkout_retained().await;
     assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
     std::mem::drop(claim);
 }
@@ -158,19 +127,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .await
         .unwrap();
     let keep = "artifact://keep.txt";
-    let drop = "artifact://drop.txt";
-    let keep_binding = source
-        .state
-        .store_ref()
-        .write_bound_bytes(&crate::artifacts::uri::Uri::parse(keep).unwrap(), b"source")
-        .await
-        .unwrap();
-    source
-        .state
-        .store_ref()
-        .write_bound_bytes(&crate::artifacts::uri::Uri::parse(drop).unwrap(), b"source")
-        .await
-        .unwrap();
+    let keep_binding = source.arrange_selected_rewind_source().await;
     let inline = "artifact://inline.bin";
     let inline_bytes = [0x00, 0xff, 0x80, 0x41, 0x0a];
     let inline_store = crate::executor::state::directoryless_store();
@@ -220,7 +177,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     // An independent rewind publishes a newer attempt under the same ID after
     // planning. Dispatch must still use the original pinned bindings.
     let assert_source_unchanged = competing_rewind.await;
-    let before_admission = child.state.store_ref().read_checkpoint().unwrap();
+    let (assert_rejected, assert_admitted) = child.assert_rewind_admission_checkpoint();
     let other_claim = registry
         .claim_inactive_run(&format!("{}.other", parent.id))
         .await
@@ -228,54 +185,26 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     assert!(child
         .admit_fresh_child_claimed(&other_claim, "outer/group", Some(&seed))
         .is_err());
-    assert_eq!(
-        child.state.store_ref().read_checkpoint().unwrap().bytes(),
-        before_admission.bytes()
-    );
+    assert_rejected(&child);
     child
         .admit_fresh_child_claimed(&claim, "outer/group", Some(&seed))
         .unwrap();
-    let admitted = child
-        .state
-        .store_ref()
-        .read_checkpoint()
-        .unwrap()
-        .decode_object()
-        .unwrap();
-    let mut expected = before_admission.decode_object().unwrap();
-    expected.insert("parallel_admitted".into(), json!(false));
-    expected.insert("model_stage_prefix".into(), json!("outer/group"));
-    assert_eq!(admitted, expected);
+    assert_admitted(&child);
     let child = child
         .prepare_rewind_child(seed, &claim)
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
     assert_ne!(AttemptPin::select(&child_id), child_attempt);
     child.assert_registered_inputs(&[inline, keep]).await;
-    assert_eq!(
-        child
-            .state
-            .store_ref()
-            .read_bound_bytes(inline)
-            .await
-            .unwrap(),
-        inline_bytes
-    );
+    child
+        .assert_rewind_inline_successor_retained(&child_id)
+        .await;
     child.assert_artifact_text(keep, "source").await;
-    assert_eq!(child.state.read_str("id"), child_id);
     assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
     assert_source_unchanged(&source);
     let latest = GremlinView::from(source.id.as_str()).unwrap();
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
-    child
-        .state
-        .store_ref()
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse(keep).unwrap(),
-            b"changed",
-        )
-        .await
-        .unwrap();
+    child.mutate_selected_rewind_child().await;
     let selected = GremlinView::from(&child_id).unwrap();
     assert_eq!(selected.content(keep, None).await.unwrap(), "changed");
     source.assert_artifact_text(keep, "source").await;

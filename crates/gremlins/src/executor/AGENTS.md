@@ -2,7 +2,7 @@
 
 The executor is the harness that turns a loaded definition tree into a
 running gremlin. It owns the gremlin handle (`Gremlin`), the persisted
-`state.json` + artifact registry (`StateStore`/`StateData`), the stage
+`state.json` + artifact registry (`StateStore`), the stage
 dispatch loop (`run`), bootstrap/agent/exec execution, parallel fan-out,
 and the single-instance daemon (`supervisor`).
 
@@ -34,7 +34,7 @@ inputs for interpolation and output verification.
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
-| `state.rs` | `StateData`, a handle over an already selected store; Gremlin owns run identity. Re-exports storage's executor-only required opener, public storage types from `state/`, and the executor-scoped effective binding merge and checkpoint key. |
+| `state.rs` | Storage creation and selection boundary. Re-exports executor-only `create`, `open` and `open_existing`, public storage types from `state/`, and the executor-scoped effective binding merge and checkpoint key. Gremlin privately retains the selected backing. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective reads, explicit single-key edits and reconciliation), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
@@ -390,7 +390,7 @@ Bail events and first-writer error recording remain authoritative.
 
 ### Stage-error record ownership
 
-Gremlin owns record policy in private `gremlin/stage_errors.rs`, not `StateData`
+Gremlin owns record policy in private `gremlin/stage_errors.rs`, not storage
 or state-level stage-error operations. Current-attempt recording and status lookup
 first check `state.json` presence, then read a fresh checkpoint on the exact
 backing. A literal nonempty string or any JSON number (including `0`) selects the
@@ -508,12 +508,18 @@ use this narrow reader; checkout does not implement `StateStore`.
 
 `StateStore::write_bound_bytes` places exact bytes, including empty or non-UTF-8
 payloads, and returns the resulting opaque binding. Text owners encode bytes
-and borrow the selected backing within the executor; no StateData text or copy
-adapter mediates placement. `Gremlin.state` and StateData's store accessors are
-executor-only. Gremlin alone clones a worker's selected store, retaining it for
+and borrow the selected backing at its consumer. A worker's selected Arc is private
+to Gremlin and its descendants. Creation transfers the selected box directly to that
+Arc without another selection. Gremlin alone clones it, retaining it for
 its own deferred work and fixed test arrangements or assertions. Supervisor tests
 use those named Gremlin operations and independently proven `state::AttemptPin`
-physical checks, never a worker storage handle. The ChatGPT test observer retains
+physical checks, never a worker storage handle. The sole shared `executor::test_harness`
+module is re-exported from a test-only Gremlin child, so worker construction and
+JSONL usage observations remain inside that privacy boundary. Exact-path fixture
+storage setup belongs to `state`: it returns erased boxes, seeds only fresh builds,
+and leaves `at` paths untouched. Reconstruction selects once through the resolver
+and installs that same box. Storage assertions accept borrowed stores, not workers.
+The ChatGPT test observer retains
 only a weak backing reference between callbacks, with an opaque per-response
 isolation guard. `gremlin/conversations.rs`
 owns conversation scope, serialization calls and writes on that same backing;
@@ -543,8 +549,7 @@ Filesystem and memory copy local bindings directly with `tokio::fs::copy`, retai
 relative-path interpretation and permissions; memory alone decodes its inline binary
 format and writes those bytes, without a memory guard across I/O. No remote fetching,
 text conversion, payload URI following or source registry mutation occurs.
-Publication and counting wrappers forward unchanged. There is no StateData export
-adapter or scoped-store admission layer.
+Publication and counting wrappers forward unchanged.
 
 `Checkout::new` validates every requested key before allocating files or exporting
 bytes, stripping leading slashes and rejecting empty filenames, traversal and
@@ -986,7 +991,7 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
 ## Key invariants
 
 - **`state.json` is rename-atomic and flock-guarded.** Never write it
-  directly from run-loop code; go through `StateData`/`StateStore`.
+  directly from run-loop code; use the owning Gremlin operation or `StateStore` for independently owned storage.
 - **Bail classes are byte-stable.** `reviewer_requested_changes`,
   `security`, `secrets`, `other` are persisted and read cross-process.
   See top-level `AGENTS.md`.

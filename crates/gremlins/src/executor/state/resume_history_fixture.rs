@@ -343,7 +343,7 @@ impl AttemptPin {
         }
     }
 
-    pub(in crate::executor) fn assert_worker_backing(&self, state: &super::StateData) {
+    pub(in crate::executor) fn assert_worker_backing(&self, state: &dyn StateStore) {
         let mut probe =
             tempfile::NamedTempFile::new_in(&self.directory).expect("create attempt backing probe");
         let payload = b"claimed attempt backing\n";
@@ -355,7 +355,7 @@ impl AttemptPin {
             .expect("probe basename")
             .to_str()
             .expect("probe basename is UTF-8");
-        let read = state.store_ref().read_blob(basename);
+        let read = state.read_blob(basename);
         probe.close().expect("close and remove backing probe");
         assert_eq!(read.expect("read worker backing probe"), payload);
     }

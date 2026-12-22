@@ -21,7 +21,7 @@ impl Gremlin {
         optional: &'static str,
     ) -> ChatGptOutputObserver {
         ChatGptOutputObserver {
-            store: Arc::downgrade(&self.state.store_handle()),
+            store: Arc::downgrade(&self.state),
             outputs: [report, empty, optional],
         }
     }

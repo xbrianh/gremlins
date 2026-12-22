@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
@@ -9,8 +10,8 @@ use super::{
 use crate::clients::client::Client;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
+use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointWrite, StateError, StateStore, FINISHED_MARKER};
-use crate::executor::state::{self, StateData};
 use crate::executor::{str_field, RunError};
 use crate::model_uri::ModelURI;
 
@@ -43,7 +44,7 @@ impl Gremlin {
 
     #[cfg(test)]
     pub(in crate::executor) async fn assert_registered_inputs(&self, expected: &[&str]) {
-        let mut actual = self.state.store_ref().keys().await;
+        let mut actual = self.state.as_ref().keys().await;
         actual.sort();
         assert_eq!(actual, expected);
     }
@@ -62,7 +63,7 @@ impl Gremlin {
                 claim.id()
             )));
         }
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         store
             .recover_checkpoint()
             .map_err(|error| RunError::Message(error.to_string()))?;
@@ -169,7 +170,12 @@ impl Gremlin {
                 enclosing_task_models,
             )
             .await?;
-        Self::persist_fork_snapshot(&child_state, child_provider.as_ref(), &child_workdir).await?;
+        Self::persist_fork_snapshot(
+            child_state.as_ref(),
+            child_provider.as_ref(),
+            &child_workdir,
+        )
+        .await?;
 
         log::debug!("fork: child {child_id} ready (parent {parent_id})");
 
@@ -304,16 +310,16 @@ impl Gremlin {
         child_workdir_str: String,
         effective_model: Option<&ModelURI>,
         enclosing_task_models: Option<&IndexMap<String, String>>,
-    ) -> Result<StateData, RunError> {
+    ) -> Result<Arc<dyn StateStore + Send + Sync>, RunError> {
         // Invalidate completion before copying bindings; initialize the child below.
         let forked_store = self
             .state
-            .store_ref()
+            .as_ref()
             .prepare_binding_namespace(child_gremlin_id.as_str(), FINISHED_MARKER)
             .await
             .map_err(|error| RunError::Message(error.to_string()))?;
 
-        let parent = super::raw_checkpoint(self.state.store_ref());
+        let parent = super::raw_checkpoint(self.state.as_ref());
         let mut child = Map::new();
         for (name, default) in [
             ("attempt", Value::String(String::new())),
@@ -415,11 +421,11 @@ impl Gremlin {
                 .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
         }
         let forked_store: Box<dyn StateStore + Send + Sync> = forked_store;
-        Ok(StateData::from_store(forked_store))
+        Ok(Arc::from(forked_store))
     }
 
     async fn persist_fork_snapshot(
-        child_state: &StateData,
+        child_state: &(dyn StateStore + Send + Sync),
         child_provider: &dyn GremlinDefinition,
         child_workdir: &WorkDir,
     ) -> Result<(), RunError> {
@@ -432,15 +438,13 @@ impl Gremlin {
             })?;
             let mut expanded: Value =
                 serde_json::from_slice(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
-            let mut inherited_inputs =
-                Self::select_child_inputs(child_state.store_ref(), &[]).await?;
+            let mut inherited_inputs = Self::select_child_inputs(child_state, &[]).await?;
             inherited_inputs.sort();
             expanded["inherited_artifact_inputs"] = serde_json::to_value(inherited_inputs)
                 .map_err(|e| RunError::Message(e.to_string()))?;
             let snapshot =
                 serde_json::to_vec(&expanded).map_err(|e| RunError::Message(e.to_string()))?;
-            super::publication::initialize(child_state.store_ref(), &snapshot)
-                .map_err(RunError::Message)?;
+            super::publication::initialize(child_state, &snapshot).map_err(RunError::Message)?;
         }
         Ok(())
     }

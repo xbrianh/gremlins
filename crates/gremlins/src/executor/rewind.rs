@@ -560,11 +560,13 @@ mod tests {
         use super::super::gremlin::pipeline_conversation_uri;
         use crate::artifacts::uri::Uri;
         use crate::builders::agent::AgentBuilder;
-        use crate::executor::test_harness::GremlinBuilder;
+        use crate::{executor::state, test_support::Sandbox};
 
         let agent = AgentBuilder::new("check").prompt("check").build().unwrap();
         let stages = vec![sequence("outer", vec![agent])];
-        let (_sandbox, gremlin) = GremlinBuilder::new(stages.clone()).build();
+        let _sandbox = Sandbox::new();
+        let initial = json!({"id":"gr-test", "attempt":"test-0001", "stage":"starting", "model":"openai/true"});
+        let store = state::create("gr-test", initial.as_object().unwrap(), false).unwrap();
         let state = json!({
             "cursor": {"name":"outer", "type":"sequence", "done":true, "iteration":1,"child_index":0},
             "progress_history":[], "progress_history_complete":true,
@@ -578,30 +580,36 @@ mod tests {
         )
         .unwrap();
         for uri in [&target, &other] {
-            gremlin
-                .state
-                .store_ref()
+            store
                 .write_bound_bytes(&Uri::parse(uri).unwrap(), checkpoint.as_bytes())
                 .await
                 .unwrap();
         }
-        let store = gremlin.state.store_ref();
-        let rewind = plan(store, &stages, state.as_object().unwrap(), "outer.check")
-            .await
-            .unwrap();
+        let rewind = plan(
+            store.as_ref(),
+            &stages,
+            state.as_object().unwrap(),
+            "outer.check",
+        )
+        .await
+        .unwrap();
         assert!(!rewind.keys.contains(&target));
         assert!(rewind.keys.contains(&other));
         assert_eq!(
-            ArtifactRead::content(store, &target, None).await.unwrap(),
+            ArtifactRead::content(store.as_ref(), &target, None)
+                .await
+                .unwrap(),
             checkpoint
         );
     }
 
     #[tokio::test]
     async fn plan_requires_cursor_and_publication_provenance() {
-        use crate::executor::test_harness::GremlinBuilder;
+        use crate::{executor::state, test_support::Sandbox};
         let stages = vec![sequence("outer", vec![exec("target", "true")])];
-        let (_sandbox, gremlin) = GremlinBuilder::new(stages.clone()).build();
+        let _sandbox = Sandbox::new();
+        let initial = json!({"id":"gr-test", "attempt":"test-0001", "stage":"starting", "model":"openai/true"});
+        let store = state::create("gr-test", initial.as_object().unwrap(), false).unwrap();
         let cursor = json!({"name":"outer", "type":"sequence", "done":false, "iteration":1, "child_index":0});
         for state in [
             json!({}),
@@ -609,7 +617,7 @@ mod tests {
             json!({"cursor":null,"progress_history":[]}),
         ] {
             assert!(plan(
-                gremlin.state.store_ref(),
+                store.as_ref(),
                 &stages,
                 state.as_object().unwrap(),
                 "outer.target"
@@ -619,7 +627,7 @@ mod tests {
         }
         let state = json!({"cursor":cursor,"progress_history":[],"progress_history_complete":true});
         assert!(plan(
-            gremlin.state.store_ref(),
+            store.as_ref(),
             &stages,
             state.as_object().unwrap(),
             "outer.target"
@@ -627,18 +635,15 @@ mod tests {
         .await
         .is_ok());
         for target in ["outer/target", "outer..target", ".outer", "outer.", ""] {
-            assert!(plan(
-                gremlin.state.store_ref(),
-                &stages,
-                state.as_object().unwrap(),
-                target
-            )
-            .await
-            .is_err());
+            assert!(
+                plan(store.as_ref(), &stages, state.as_object().unwrap(), target)
+                    .await
+                    .is_err()
+            );
         }
-        super::super::state::corrupt_base_registry(gremlin.id.as_str());
+        super::super::state::corrupt_base_registry("gr-test");
         assert!(plan(
-            gremlin.state.store_ref(),
+            store.as_ref(),
             &stages,
             state.as_object().unwrap(),
             "outer.target"

@@ -9,7 +9,6 @@ use super::{
 };
 use crate::clients::backend::ClientError::Runtime;
 use crate::{
-    artifacts::uri::Uri,
     builders::{
         agent::AgentBuilder as Agent,
         artifacts::output,
@@ -107,16 +106,7 @@ impl Fixture {
             let (sessions, handle) = Sessions::new();
             handle.set_input_registry(g.execution_inputs.clone());
             g.interactive_sessions = Some(sessions);
-            let store = g.state.store_ref();
-            let snapshot = store.read_checkpoint().unwrap();
-            let mut state = snapshot.decode_object().unwrap();
-            state.insert("kind".into(), json!("chat"));
-            assert!(matches!(
-                store
-                    .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                    .unwrap(),
-                state::contracts::CheckpointWrite::Applied
-            ));
+            g.arrange_agent_chat();
             Some(handle)
         } else {
             None
@@ -149,9 +139,11 @@ impl Fixture {
     }
     async fn with_ready(stage: StageSpec) -> Self {
         let fx = Self::new(stage, false).await;
-        let uri = Uri::parse(READY).unwrap();
-        let store = fx.gremlin.as_ref().unwrap().state.store_ref();
-        store.write_bound_bytes(&uri, b"ready").await.unwrap();
+        fx.gremlin
+            .as_ref()
+            .unwrap()
+            .arrange_invocation_ready()
+            .await;
         fx
     }
     fn spawn(&mut self) -> Option<String> {
@@ -593,16 +585,7 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     });
     let mut fx = Fixture::new(sequence(OUTER, stages), false).await;
     fx.pipeline_sessions();
-    let store = fx.gremlin.as_ref().unwrap().state.store_ref();
-    let snapshot = store.read_checkpoint().unwrap();
-    let mut state = snapshot.decode_object().unwrap();
-    state.insert("status".into(), json!("running"));
-    assert!(matches!(
-        store
-            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-            .unwrap(),
-        state::contracts::CheckpointWrite::Applied
-    ));
+    fx.gremlin.as_ref().unwrap().arrange_running_resume();
     let observer = crate::executor::gremlin::GremlinView::from(&fx.trace.run).unwrap();
     assert!(observer.active_invocations().is_empty());
     fx.spawn();

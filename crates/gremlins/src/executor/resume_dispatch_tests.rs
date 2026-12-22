@@ -229,15 +229,7 @@ async fn committed_last_child_boundary_finishes_parent_without_replaying_child()
 async fn fresh_sequence_honors_guard_but_saved_position_continues() {
     let (sandbox, gremlin) = GremlinBuilder::new([]).build();
     let root = sandbox.path();
-    gremlin
-        .state
-        .store_ref()
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
-            b"present",
-        )
-        .await
-        .unwrap();
+    gremlin.arrange_present_dispatch_guard().await;
     let stages = vec![SequenceBuilder::new("guarded")
         .skip_if_exists("artifact://guard.txt")
         .stage(counted(root, "child"))
@@ -274,14 +266,7 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
 async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     let (sandbox, seed) = GremlinBuilder::new([]).build();
     let root = sandbox.path();
-    seed.state
-        .store_ref()
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
-            b"present",
-        )
-        .await
-        .unwrap();
+    seed.arrange_present_dispatch_guard().await;
     let stages = vec![SequenceBuilder::new("guarded")
         .max_iterations(3)
         .skip_if_exists("artifact://guard.txt")
@@ -330,15 +315,7 @@ async fn admitted_exec_retry_runs_even_after_guard_is_registered() {
     let stage = next(&mut first).await;
     assert!(run_stage(&stage, &mut first).await.is_err());
     assert_eq!(count(root, "runs"), 1);
-    first
-        .state
-        .store_ref()
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
-            b"present",
-        )
-        .await
-        .unwrap();
+    first.arrange_present_dispatch_guard().await;
     std::fs::write(root.join("release"), "").unwrap();
     let mut resumed = reopen(&first, stages, root);
     let stage = next(&mut resumed).await;
@@ -403,35 +380,8 @@ async fn rewind_into_guarded_parallel_branch_reaches_target() {
         .stage(counted(root, "target"))
         .build()
         .unwrap()];
-    seed.state
-        .store_ref()
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
-            b"present",
-        )
-        .await
-        .unwrap();
-    let state = json!({"cursor":{"name":"group", "type":"parallel", "done":false,
-        "branches":{}}, "progress_history_complete":true, "progress_history":[]});
-    let fresh = super::rewind::plan(
-        seed.state.store_ref(),
-        &stages,
-        state.as_object().unwrap(),
-        "group",
-    )
-    .await
-    .unwrap();
-    assert_ne!(fresh.cursor["admitted"], true);
-    let rewind = super::rewind::plan(
-        seed.state.store_ref(),
-        &stages,
-        state.as_object().unwrap(),
-        "group.target",
-    )
-    .await
-    .unwrap();
-    assert_eq!(rewind.cursor["admitted"], true);
-    seed.enter_cursor(&[], rewind.cursor).unwrap();
+    seed.arrange_present_dispatch_guard().await;
+    seed.arrange_guarded_parallel_branch_rewind(&stages).await;
     let mut resumed = reopen(&seed, stages, root);
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
@@ -483,15 +433,7 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
         .artifact_keys()
         .await
         .contains(&"artifact://result.txt".to_string()));
-    still_missing
-        .state
-        .store_ref()
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse("artifact://required.txt").unwrap(),
-            b"provided",
-        )
-        .await
-        .unwrap();
+    still_missing.arrange_provided_required_input().await;
     let mut resumed = reopen(&still_missing, stages, root);
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();

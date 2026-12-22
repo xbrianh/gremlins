@@ -67,7 +67,7 @@ impl Gremlin {
     ) -> Result<AgentConversation, RunError> {
         let checkpoint = self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .and_then(|snapshot| snapshot.decode_object())
             .unwrap_or_default();
@@ -110,7 +110,7 @@ impl Gremlin {
                     ))
                 })?;
                 let (messages, prefix, retained) =
-                    restore_chat_snapshot(self.state.store_ref(), turn).await?;
+                    restore_chat_snapshot(self.state.as_ref(), turn).await?;
                 // Only committed earlier turns form the delta baseline. A current-turn
                 // replacement owns the whole history and therefore has no prefix.
                 scope.baseline.replacement = matches!(prefix, ChatTurnHistory::Replacement);
@@ -119,7 +119,7 @@ impl Gremlin {
             }
             // Some([]) still denotes resume: dispatch may have consumed every frame.
             Scope::Pipeline(Some(uri)) if self.resume_cursor.is_some() => Ok((
-                pipeline_history(self.state.store_ref(), uri).await?,
+                pipeline_history(self.state.as_ref(), uri).await?,
                 Vec::new(),
             )),
             _ => Ok((None, Vec::new())),
@@ -137,7 +137,7 @@ impl Gremlin {
         let uri =
             crate::artifacts::uri::Uri::parse(uri).map_err(|error| stage_failed(stage, error))?;
         self.state
-            .store_ref()
+            .as_ref()
             .write_bound_bytes(&uri, json.as_bytes())
             .await
             .map_err(|error| stage_failed(stage, error))?;
@@ -156,7 +156,7 @@ impl Gremlin {
                     let messages = conversation.messages();
                     if conversation.compacted_prefix() || scope.baseline.replacement {
                         if let Err(error) = persist_chat_conversation_replacement_with_context(
-                            self.state.store_ref(),
+                            self.state.as_ref(),
                             turn,
                             &messages,
                             conversation.request_context(),
@@ -169,7 +169,7 @@ impl Gremlin {
                     } else {
                         let diff = conversation_diff(&messages, &scope.baseline.prefix);
                         if let Err(error) = persist_chat_conversation_turn_with_context(
-                            self.state.store_ref(),
+                            self.state.as_ref(),
                             turn,
                             &diff,
                             conversation.request_context(),
@@ -200,7 +200,7 @@ impl Gremlin {
         if scope.is_chat() {
             if let Some(turn) = scope.turn {
                 if let Err(error) = persist_chat_conversation_turn_with_context(
-                    self.state.store_ref(),
+                    self.state.as_ref(),
                     turn,
                     &[Message::user(render_prompt())],
                     None,

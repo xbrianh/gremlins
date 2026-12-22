@@ -174,14 +174,14 @@ fn assert_invocations(store: &(impl StateStore + ?Sized), expected: &Map<String,
 impl Gremlin {
     #[cfg(test)]
     pub(in crate::executor) fn assert_active_invocations(&self, expected: &Map<String, Value>) {
-        assert_invocations(self.state.store_ref(), expected);
+        assert_invocations(self.state.as_ref(), expected);
     }
 
     #[cfg(test)]
     pub(in crate::executor) fn bind_active_invocations_assertion(
         &self,
     ) -> impl Fn(&Map<String, Value>) + Send + Sync + 'static {
-        let store = self.state.store_handle();
+        let store = self.state.clone();
         move |expected| assert_invocations(store.as_ref(), expected)
     }
 
@@ -189,7 +189,7 @@ impl Gremlin {
     pub(in crate::executor) fn bind_active_invocations_absence_assertion(
         &self,
     ) -> impl FnOnce() + 'static {
-        let store = self.state.store_handle();
+        let store = self.state.clone();
         move || {
             let observation =
                 Observation::read(store.as_ref()).expect("read invocation checkpoint object");
@@ -207,7 +207,7 @@ impl Gremlin {
         stage_type: &str,
     ) -> Option<InvocationRegistration> {
         let (owner, observation) =
-            match InvocationOwner::observe(self.state.store_handle(), self.id.as_str()) {
+            match InvocationOwner::observe(self.state.clone(), self.id.as_str()) {
                 Ok(owner) => owner,
                 Err(error) => {
                     log::warn!(
@@ -248,7 +248,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn clear_stale_active_invocations(&self) {
-        if let Err(error) = InvocationOwner::reset(self.state.store_ref(), self.id.as_str()) {
+        if let Err(error) = InvocationOwner::reset(self.state.as_ref(), self.id.as_str()) {
             log::warn!("invocation stale reset run={}: {}", self.id, error);
         }
     }
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn concurrent_registrations_preserve_siblings() {
         let (_sandbox, worker) = GremlinBuilder::new([]).build();
-        let backing = worker.state.store_handle();
+        let backing = worker.state.clone();
         let id = worker.id.as_str();
         let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn checked_edits_merge_siblings_but_never_retire_replacements_or_reset_new_work() {
         let (_sandbox, worker) = GremlinBuilder::new([]).build();
-        let backing = worker.state.store_handle();
+        let backing = worker.state.clone();
         let (owner, observed) =
             InvocationOwner::observe(backing.clone(), worker.id.as_str()).unwrap();
         let mut competing = observed.tree.clone();

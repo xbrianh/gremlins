@@ -296,19 +296,7 @@ mod tests {
         let (_sandbox, worker) = GremlinBuilder::new([])
             .id(&format!("guards-{}", super::super::state::token_hex(16)))
             .build();
-        let store = worker.state.store_ref();
-        let snapshot = store.read_checkpoint().unwrap();
-        let mut state = snapshot.decode_object().unwrap();
-        state.insert(
-            "cursor".into(),
-            serde_json::json!({"name": "pipeline", "type": "sequence", "done": false}),
-        );
-        assert!(matches!(
-            store
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                .unwrap(),
-            super::super::state::contracts::CheckpointWrite::Applied
-        ));
+        worker.arrange_guard_pipeline_cursor();
         let guards: Vec<_> = (0..8)
             .map(|_| StageInvocation::new(&worker, "pipeline/worker", "exec", None))
             .collect();
@@ -348,7 +336,7 @@ mod tests {
                 assert_eq!(dropped_rx.recv().unwrap(), index);
                 expected.remove(&ids[index]);
                 worker.assert_active_invocations(&expected);
-                assert_eq!(worker.state.read_str("stage"), "pipeline");
+                worker.assert_guard_pipeline_stage();
             }
         });
     }

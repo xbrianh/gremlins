@@ -175,11 +175,10 @@ impl Gremlin {
                 )),
             )));
         }
-        let recovery = self
-            .state
-            .store_ref()
-            .recover_checkpoint()
-            .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Recovery(error.to_string())))?;
+        let recovery =
+            self.state.as_ref().recover_checkpoint().map_err(|error| {
+                ClaimedRecoveryError(RecoveryFailure::Recovery(error.to_string()))
+            })?;
         match recovery {
             state::contracts::CheckpointRecovery::Clean => Ok(self),
             state::contracts::CheckpointRecovery::Recovered => {
@@ -201,7 +200,7 @@ impl Gremlin {
                 "child selection claim identity mismatch".into(),
             ));
         }
-        let expected = history::read_planning_state(self.state.store_ref()).map_err(|error| {
+        let expected = history::read_planning_state(self.state.as_ref()).map_err(|error| {
             RunError::Message(format!(
                 "gremlin {}: failed to read planning state: {error}",
                 self.id
@@ -236,7 +235,7 @@ impl Gremlin {
             "model_selection_profile": null,
         });
         super::publication::resume(
-            self.state.store_ref(),
+            self.state.as_ref(),
             &expected,
             fields.as_object().unwrap(),
             Some(&bytes),
@@ -277,7 +276,7 @@ impl Gremlin {
                 Err(error) => return Err((Box::new(self), error)),
             };
         let backing = match publish_rewind(
-            self.state.store_ref(),
+            self.state.as_ref(),
             expected,
             keys,
             &destination,
@@ -326,7 +325,7 @@ impl Gremlin {
             workdir,
             scratchpad,
             project_root,
-            state: state::StateData::from_store(backing),
+            state: Arc::from(backing),
             env,
             scripts,
             loop_iter,
@@ -364,18 +363,18 @@ impl Gremlin {
         let RewindSeed(seed) = seed;
         // Keep a nonhistorical checkout alive until import has completed.
         let retained = if seed.source_snapshot.is_none() {
-            let keys = match Self::select_child_inputs(self.state.store_ref(), &seed.keys).await {
+            let keys = match Self::select_child_inputs(self.state.as_ref(), &seed.keys).await {
                 Ok(keys) => keys,
                 Err(error) => return Err((Box::new(self), error)),
             };
-            match Checkout::new(self.state.store_ref(), &keys).await {
+            match Checkout::new(self.state.as_ref(), &keys).await {
                 Ok(checkout) => Some(checkout),
                 Err(error) => return Err((Box::new(self), RunError::Message(error.to_string()))),
             }
         } else {
             None
         };
-        let expected = match history::read_planning_state(self.state.store_ref()) {
+        let expected = match history::read_planning_state(self.state.as_ref()) {
             Ok(expected) => expected,
             Err(error) => {
                 let error = RunError::Message(format!(
@@ -410,7 +409,7 @@ impl Gremlin {
                     let uri = crate::artifacts::uri::Uri::parse(&key)
                         .map_err(|error| RunError::Message(error.to_string()))?;
                     state::contracts::import_captured_binding(
-                        successor.state.store_ref(),
+                        successor.state.as_ref(),
                         &uri,
                         &binding,
                     )
@@ -433,7 +432,7 @@ impl Gremlin {
                 .localized_file(&key)
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;
-            if let Ok(existing) = ArtifactRead::data_uri(self.state.store_ref(), &key).await {
+            if let Ok(existing) = ArtifactRead::data_uri(self.state.as_ref(), &key).await {
                 return Err(RunError::Message(
                     state::contracts::DuplicateArtifact {
                         key,
@@ -446,7 +445,7 @@ impl Gremlin {
             let uri = crate::artifacts::uri::Uri::parse(&key)
                 .map_err(|error| RunError::Message(error.to_string()))?;
             self.state
-                .store_ref()
+                .as_ref()
                 .copy_into_registry(&uri, &file)
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;
@@ -482,7 +481,7 @@ impl Gremlin {
             .map_err(|error| error.into_resume_error(id))?;
         gremlin.install_config(Arc::clone(&cfg));
 
-        let expected_state = history::read_planning_state(gremlin.state.store_ref())
+        let expected_state = history::read_planning_state(gremlin.state.as_ref())
             .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
         let status = snapshot_str(&expected_state, "status");
         if status == "running" {
@@ -492,7 +491,7 @@ impl Gremlin {
         if status == "done" && !resume_with_stage {
             return Err(format!("gremlin {id} is already done"));
         }
-        let has_bail = snapshot_has_bail(gremlin.state.store_ref(), &expected_state)
+        let has_bail = snapshot_has_bail(gremlin.state.as_ref(), &expected_state)
             .map_err(|e| format!("gremlin {id}: failed to read bail record: {e}"))?;
         if status != "stopped" && !has_bail && !(status == "done" && resume_with_stage) {
             return Err(format!(
@@ -537,7 +536,7 @@ impl Gremlin {
 
         let resume_stage = if let Some(target) = requested_stage {
             let plan = crate::executor::rewind::plan(
-                gremlin.state.store_ref(),
+                gremlin.state.as_ref(),
                 &definition.stages,
                 &expected_state,
                 &target,
@@ -591,7 +590,7 @@ impl Gremlin {
                 })
                 .unwrap_or_default();
             super::publication::resume(
-                gremlin.state.store_ref(),
+                gremlin.state.as_ref(),
                 &expected_state,
                 &running,
                 replacement.as_ref().map(|(_, bytes)| bytes.as_slice()),

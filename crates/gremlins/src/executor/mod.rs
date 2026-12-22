@@ -1,6 +1,6 @@
 //! The executor runtime layer.
 //!
-//! [`state`] owns `state.json` I/O and [`state::StateData`]; [`gremlin`] owns
+//! [`state`] owns backing creation and `state.json` I/O; [`gremlin`] owns
 //! the [`gremlin::Gremlin`] handle — id validation, environment resolution,
 //! and the `launch`/`open`/`fork` constructors the run loop builds on; [`run`]
 //! owns the sequential run loop that walks a definition's stages and drives each
@@ -189,7 +189,6 @@ pub mod supervisor;
 pub mod vars;
 
 #[cfg(test)]
-#[path = "test_harness_tests.rs"]
-pub(crate) mod test_harness;
+pub(crate) use gremlin::test_harness;
 
 pub(crate) mod rewind;

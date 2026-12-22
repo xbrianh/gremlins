@@ -22,7 +22,7 @@ impl Gremlin {
         if let Some(selection) = &self.runtime_config.resolved_model_selection {
             let checkpoint = self
                 .state
-                .store_ref()
+                .as_ref()
                 .read_checkpoint()
                 .and_then(|snapshot| snapshot.decode_object())
                 .unwrap_or_default();
@@ -76,7 +76,7 @@ impl Gremlin {
         loop_iter: &str,
     ) -> Result<(AgentPrepared, Checkout), RunError> {
         let checkout_keys = collect_checkout_keys(
-            self.state.store_ref(),
+            self.state.as_ref(),
             &agent.interpolation_map,
             &agent.outputs_map,
             &agent.options,
@@ -85,12 +85,12 @@ impl Gremlin {
         )
         .await
         .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
-        let checkout = Checkout::new(self.state.store_ref(), &checkout_keys)
+        let checkout = Checkout::new(self.state.as_ref(), &checkout_keys)
             .await
             .map_err(|error| RunError::stage_failed(&agent.name, error))?;
         let prepared = prepare_agent(
             agent,
-            self.state.store_ref(),
+            self.state.as_ref(),
             &checkout,
             loop_iter,
             framework_subs,
@@ -107,7 +107,7 @@ impl Gremlin {
         loop_iter: &str,
     ) -> Result<(ExecPrepared, Checkout), RunError> {
         let checkout_keys = collect_checkout_keys(
-            self.state.store_ref(),
+            self.state.as_ref(),
             &exec.interpolation_map,
             &exec.outputs_map,
             &exec.options,
@@ -116,12 +116,12 @@ impl Gremlin {
         )
         .await
         .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
-        let checkout = Checkout::new(self.state.store_ref(), &checkout_keys)
+        let checkout = Checkout::new(self.state.as_ref(), &checkout_keys)
             .await
             .map_err(|error| RunError::stage_failed(&exec.name, error))?;
         let prepared = prepare_exec(
             exec,
-            self.state.store_ref(),
+            self.state.as_ref(),
             &checkout,
             loop_iter,
             framework_subs,

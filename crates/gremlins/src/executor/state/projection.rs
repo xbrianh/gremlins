@@ -1,13 +1,6 @@
 //! Stage and model-path fields are read projections of the durable cursor.
 use serde_json::{Map, Value};
 
-pub(crate) fn is_projected(key: &str) -> bool {
-    matches!(
-        key,
-        "stage" | "sub_stage" | "active_sequence" | "model_stage_path"
-    )
-}
-
 /// Parallel groups are intentionally a display boundary. Their branches run in
 /// independent attempt stores, and multiple branches may be active at once.
 /// Following an arbitrary branch (or a not-yet-dispatched rewind seed) would

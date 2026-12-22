@@ -82,7 +82,7 @@ impl Gremlin {
     pub(in crate::executor) fn prepare_stage_attempt(&self, stage: &str) {
         let result = self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .and_then(|snapshot| self.prepare_stage_attempt_from(stage, snapshot));
         if let Err(error) = result {
@@ -130,7 +130,7 @@ impl Gremlin {
         // The top-level stage turn is serialized, but replacement and deletion are
         // separate writes. Only confirmed publication authorizes this exact cleanup.
         if reuse {
-            if let Err(error) = stage_errors::clear(self.state.store_ref(), &selected) {
+            if let Err(error) = stage_errors::clear(self.state.as_ref(), &selected) {
                 self.warn_worker_operation("clear previous stage bail", &error);
             }
         }
@@ -142,14 +142,14 @@ impl Gremlin {
         command: &str,
         level: Option<RunLogLevel>,
     ) -> Result<(), StateError> {
-        let snapshot = self.state.store_ref().read_checkpoint()?;
+        let snapshot = self.state.as_ref().read_checkpoint()?;
         self.commit_worker_edit(WorkerEdit::Launch { command, level }, snapshot)
     }
 
     pub(in crate::executor) fn save_model_label(&self, label: String) {
         let result = self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .and_then(|snapshot| self.commit_worker_edit(WorkerEdit::Model(&label), snapshot));
         if let Err(error) = result {
@@ -185,7 +185,7 @@ impl Gremlin {
         mut snapshot: CheckpointSnapshot,
         mut candidate: Map<String, Value>,
     ) -> Result<(), StateError> {
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         let guards = ["attempt", "status", "exit_code", "ended_at"]
             .map(|key| (key, candidate.get(key).cloned()));
         let targets = edit.targets(&candidate)?;
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn stage_attempt_cleanup_requires_confirmed_selection() {
         let (_sandbox, worker) = GremlinBuilder::new([]).build();
-        let store = worker.state.store_ref();
+        let store = worker.state.as_ref();
         let replace = |snapshot: &CheckpointSnapshot, key: &str, value: Value| {
             let mut candidate = snapshot.decode_object().unwrap();
             candidate.insert(key.into(), value);
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn worker_options_merge_siblings_but_model_publication_respects_winner() {
         let (_sandbox, worker) = GremlinBuilder::new([]).build();
-        let store = worker.state.store_ref();
+        let store = worker.state.as_ref();
         let initial = store.read_checkpoint().unwrap();
         let mut sibling = initial.decode_object().unwrap();
         sibling.insert(

@@ -18,7 +18,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn arrange_run_parent(&self, parent_id: &str) {
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
         assert_eq!(
@@ -36,7 +36,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn arrange_run_stale_active_invocation(&self) {
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
         candidate.insert(
@@ -56,7 +56,7 @@ impl Gremlin {
 
     pub(in crate::executor) async fn seed_run_failing_agent_guard_artifact(&self) {
         self.state
-            .store_ref()
+            .as_ref()
             .write_bound_bytes(&Uri::parse("artifact://done.md").unwrap(), b"done")
             .await
             .unwrap();
@@ -64,9 +64,70 @@ impl Gremlin {
 
     pub(in crate::executor) async fn seed_run_done_artifact(&self) {
         self.state
-            .store_ref()
+            .as_ref()
             .write_bound_bytes(&Uri::parse("artifact://done").unwrap(), b"yes")
             .await
+            .unwrap();
+    }
+
+    pub(in crate::executor) fn arrange_feedback_resume_paths(&self) {
+        self.edit_fixture_checkpoint(
+            &[
+                ("project_root", serde_json::json!(self.project_root)),
+                ("definition_path", serde_json::json!(self.definition_path)),
+            ],
+            &[],
+        );
+    }
+
+    pub(in crate::executor) fn arrange_parallel_retry_project_root(&self) {
+        self.edit_fixture_checkpoint(
+            &[("project_root", serde_json::json!(self.project_root))],
+            &[],
+        );
+    }
+
+    pub(in crate::executor) fn arrange_parallel_retry_running(&self) {
+        self.edit_fixture_checkpoint(&[("status", Value::from("running"))], &["exit_code"]);
+    }
+
+    pub(in crate::executor) fn arrange_parallel_retry_fresh_attempt(&self) {
+        self.edit_fixture_checkpoint(&[("attempt", serde_json::json!(""))], &[]);
+    }
+
+    pub(in crate::executor) async fn arrange_cancelled_checkpoint_writer(
+        &self,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+        let writer = self
+            .state
+            .as_ref()
+            .reserve_checkpoint_writer()
+            .await
+            .unwrap();
+        let probe = Arc::new(AtomicU8::new(0));
+        let job_probe = probe.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut write = Box::pin(writer.submit(move |_, _| {
+            job_probe.store(1, Ordering::SeqCst);
+            let _ = entered.send(());
+            wait.recv().unwrap();
+            job_probe.store(2, Ordering::SeqCst);
+            Ok(())
+        }));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        started.await.unwrap();
+        drop(write);
+        (release, probe)
+    }
+
+    pub(in crate::executor) fn initialize_run_definition(&self) {
+        super::publication::initialize(self.state.as_ref(), &self.definition.serialize().unwrap())
             .unwrap();
     }
 }

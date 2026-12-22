@@ -1,6 +1,6 @@
 //! Observations and controlled damage of exact persisted parallel resume facts.
 use super::contracts::StateStore;
-use super::{blob_names, durable, StateData};
+use super::{blob_names, durable};
 use serde_json::{Map, Value};
 
 impl dyn super::contracts::StateStore + Send + Sync {
@@ -222,9 +222,8 @@ impl StoppedParallelFrame {
             .is_none());
     }
 
-    pub(in crate::executor) fn assert_worker_cursor(&self, state: &StateData) {
+    pub(in crate::executor) fn assert_worker_cursor(&self, state: &dyn StateStore) {
         let record = state
-            .store_ref()
             .read_checkpoint()
             .expect("read supplied worker checkpoint")
             .decode_object()

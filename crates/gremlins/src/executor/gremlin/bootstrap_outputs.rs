@@ -32,7 +32,7 @@ impl Gremlin {
                     .map_err(|error| output_failed(name, error.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let checkout = Checkout::new(self.state.store_ref(), &keys)
+        let checkout = Checkout::new(self.state.as_ref(), &keys)
             .await
             .map_err(|error| RunError::BootstrapFailed {
                 exit_code: 1,
@@ -92,7 +92,7 @@ impl Gremlin {
                 }
             }
             self.state
-                .store_ref()
+                .as_ref()
                 .copy_into_registry(&uri, Path::new(&path))
                 .await
                 .map_err(|e| failed(e.to_string()))?;

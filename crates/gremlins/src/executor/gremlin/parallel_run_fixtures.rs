@@ -1,10 +1,19 @@
+mod rewind;
+
 use super::Gremlin;
 use crate::executor::state::contracts::CheckpointWrite;
 use serde_json::Value;
 
 impl Gremlin {
+    pub(in crate::executor) fn assert_stopped_parallel_cursor(
+        &self,
+        frame: &crate::executor::state::StoppedParallelFrame,
+    ) {
+        frame.assert_worker_cursor(self.state.as_ref());
+    }
+
     pub(in crate::executor) fn arrange_parallel_new_attempt(&self) {
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         let snapshot = store
             .read_checkpoint()
             .expect("read parallel fixture checkpoint");
@@ -28,7 +37,7 @@ impl Gremlin {
     pub(in crate::executor) fn assert_parallel_cursor_while_leaf_active(
         &self,
     ) -> impl FnOnce() + Send + 'static {
-        let store = self.state.store_handle();
+        let store = self.state.clone();
         move || {
             let cursor = &super::history::materialize(store.as_ref())["cursor"];
             let branches = &cursor["branches"];

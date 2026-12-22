@@ -78,7 +78,7 @@ fn definition_observation(
 pub(super) fn assert_launch_revision_retained(
     launched: &super::Gremlin,
 ) -> impl FnOnce(&super::DirectRunResult) + 'static {
-    let launch = definition_observation(launched.state.store_ref()).unwrap();
+    let launch = definition_observation(launched.state.as_ref()).unwrap();
     let revision = launch
         .get("definition_revision")
         .filter(|revision| !revision.is_null())
@@ -117,14 +117,12 @@ impl super::Gremlin {
         &self,
         snapshot: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Vec<u8>, String> {
-        definition_bytes_from_snapshot(self.state.store_ref(), snapshot).map_err(
-            |error| match error {
-                DefinitionReadError::MissingRevision | DefinitionReadError::InvalidRevision => {
-                    "saved definition has no valid committed revision".to_owned()
-                }
-                DefinitionReadError::Revision(detail) => detail,
-            },
-        )
+        definition_bytes_from_snapshot(self.state.as_ref(), snapshot).map_err(|error| match error {
+            DefinitionReadError::MissingRevision | DefinitionReadError::InvalidRevision => {
+                "saved definition has no valid committed revision".to_owned()
+            }
+            DefinitionReadError::Revision(detail) => detail,
+        })
     }
 
     /// Read the definition selected by a caller's planning observation on this worker.
@@ -141,7 +139,7 @@ impl super::Gremlin {
         missing: &str,
     ) -> Result<Vec<u8>, crate::executor::RunError> {
         use crate::executor::RunError;
-        let snapshot = definition_observation(self.state.store_ref())
+        let snapshot = definition_observation(self.state.as_ref())
             .map_err(|error| RunError::Message(error.to_string()))?;
         if snapshot
             .get("definition_revision")
@@ -158,20 +156,28 @@ impl super::Gremlin {
 impl super::Gremlin {
     pub(in crate::executor) fn assert_selection_definition_retained(
         &self,
-    ) -> (impl Fn(&Self) + 'static, impl Fn(&Self) + 'static, Vec<u8>) {
-        let baseline = std::sync::Arc::new(history::materialize(self.state.store_ref()));
-        let original = self.pinned_definition_bytes(&baseline).unwrap();
+    ) -> (
+        impl Fn(&Self) + 'static,
+        impl Fn(&Self, &crate::definition::ResolvedModelSelection) + 'static,
+    ) {
+        let baseline = std::sync::Arc::new(history::materialize(self.state.as_ref()));
+        let pinned_bytes = self.pinned_definition_bytes(&baseline).unwrap();
         let unchanged = baseline.clone();
-        let pinned_bytes = original.clone();
         (
-            move |worker| assert_eq!(history::materialize(worker.state.store_ref()), *unchanged),
-            move |worker| {
+            move |worker| assert_eq!(history::materialize(worker.state.as_ref()), *unchanged),
+            move |worker, selection| {
                 assert_eq!(
                     worker.pinned_definition_bytes(&baseline).unwrap(),
                     pinned_bytes
                 );
+                let live = definition_bytes_from_store(worker.state.as_ref()).unwrap();
+                assert_ne!(live, pinned_bytes);
+                let committed: serde_json::Value = serde_json::from_slice(&live).unwrap();
+                assert_eq!(
+                    committed["resolved_model_selection"],
+                    serde_json::json!(selection)
+                );
             },
-            original,
         )
     }
 
@@ -181,7 +187,7 @@ impl super::Gremlin {
         original: &[u8],
         current: &[u8],
     ) {
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         let checkpoint = definition_observation(store).unwrap();
         let history = checkpoint["definition_history"].as_array().unwrap();
         assert_eq!(history.len(), refresh_index + 2);

@@ -1,8 +1,8 @@
-//! The selected-backing state handle, and the public surface of its storage modules.
+//! Backend selection, creation and the public surface of storage modules.
 //!
 //! Gremlin owns run identity and retained worker backings; storage selects the backing
-//! for an existing attempt. Store accessors are executor-only, and only Gremlin
-//! clones a worker's selected store for deferred work or test evidence.
+//! for an existing attempt and creates new stores. Worker authority stays private
+//! to Gremlin, which retains its selected backing for deferred work or test evidence.
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives and `artifacts` registry operations. Private `bindings`
@@ -24,19 +24,21 @@
 #[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
 mod backend;
-pub(in crate::executor) use backend::{open, open_existing};
+pub(in crate::executor) use backend::{create, open, open_existing};
 mod blob_names;
 pub(super) use blob_names::{
     checkpoint_entry_present, definition_alias_present, delete_stage_error_bytes,
     publish_stage_error_bytes, read_definition_archive, read_stage_error_bytes,
 };
 pub mod contracts;
-use contracts::{StateError, StateStore};
+#[cfg(test)]
+use contracts::StateStore;
 
 mod artifacts;
 mod bindings;
@@ -69,17 +71,25 @@ pub use fields::now_stamp;
 pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::{resolve_state_file, FileSystemStateStore};
 #[cfg(test)]
-pub(in crate::executor) fn assert_definition_mirror_present(state: &StateData, expected: bool) {
+pub(in crate::executor) fn assert_definition_mirror_present(
+    state: &dyn StateStore,
+    expected: bool,
+) {
     assert_eq!(
         state
-            .store_ref()
             .try_exists("definition.json")
             .expect("look up editable definition mirror entry"),
         expected
     );
 }
 
+#[cfg(test)]
+mod harness_fixture;
 mod history;
+#[cfg(test)]
+pub(in crate::executor) use harness_fixture::{
+    exact_worker_store, log_reader_directory, seed_log_reader_checkpoint, seeded_worker_store,
+};
 #[cfg(test)]
 pub(crate) mod memory_store;
 #[cfg(test)]
@@ -95,7 +105,7 @@ pub(in crate::executor) use parallel_fixture::{
     assert_terminal_cursor, committed_revision, inner_done_published, outer_done_published,
     remove_checkpoint, remove_cursor, remove_parallel_loop_iter, set_invalid_cursor_type,
     set_numeric_parallel_loop_iter, stopped_parallel_frame, write_invalid_checkpoint_json,
-    write_invalid_definition_archive_json,
+    write_invalid_definition_archive_json, StoppedParallelFrame,
 };
 mod resume;
 #[cfg(test)]
@@ -236,64 +246,6 @@ pub(super) struct DiscoveredAttempt {
     pub(super) display_blob: PathBuf,
     pub(super) finished_marker_absent: bool,
 }
-
-// ---------------------------------------------------------------------------
-// StateData — the public handle over an already selected store
-// ---------------------------------------------------------------------------
-
-pub struct StateData {
-    store: Arc<dyn StateStore + Send + Sync>,
-}
-
-impl StateData {
-    /// Create a new state directory, write exactly the supplied map to state.json,
-    /// and return a live handle.
-    pub fn new(
-        gremlin_id: &str,
-        initial: &Map<String, Value>,
-        ephemeral: bool,
-    ) -> Result<Self, StateError> {
-        Ok(Self::from_store(backend::create(
-            gremlin_id, initial, ephemeral,
-        )?))
-    }
-
-    pub(in crate::executor) fn from_store(store: Box<dyn StateStore + Send + Sync>) -> Self {
-        Self {
-            store: Arc::from(store),
-        }
-    }
-
-    /// Retain the selected backing for Gremlin-owned work.
-    pub(in crate::executor) fn store_handle(&self) -> Arc<dyn StateStore + Send + Sync> {
-        Arc::clone(&self.store)
-    }
-
-    /// Borrow the selected backing within the executor.
-    pub(in crate::executor) fn store_ref(&self) -> &(dyn StateStore + Send + Sync) {
-        self.store.as_ref()
-    }
-
-    // --- delegating reads ---
-
-    pub fn read_str(&self, field: &str) -> String {
-        if projection::is_projected(field) {
-            projection::string(projection::field(
-                self.store
-                    .read_checkpoint()
-                    .and_then(|snapshot| snapshot.decode_object())
-                    .unwrap_or_default(),
-                field,
-            ))
-        } else {
-            self.store.read_str(field)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Free functions (unchanged)
-// ---------------------------------------------------------------------------
 
 pub use crate::core::entropy::secure_token_hex;
 
@@ -855,23 +807,17 @@ mod tests {
     }
 
     #[test]
-    fn state_data_new_creates_dir_and_writes_state() {
+    fn create_preserves_initial_checkpoint_and_creates_artifacts() {
         with_sandbox(None, |sandbox| {
             let mut payload = Map::new();
             payload.insert("id".into(), Value::String("child".into()));
             payload.insert("definition_path".into(), Value::String("/p.yaml".into()));
             payload.insert("progress_history_complete".into(), Value::Bool(false));
-            let d = StateData::new("child", &payload, false).unwrap();
-            let raw = d
-                .store_ref()
-                .read_checkpoint()
-                .unwrap()
-                .decode_object()
-                .unwrap();
+            let store = create("child", &payload, false).unwrap();
+            let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
             assert_eq!(raw, payload);
-            assert!(checkpoint_entry_present(d.store_ref()));
-            assert!(d
-                .store_ref()
+            assert!(checkpoint_entry_present(store.as_ref()));
+            assert!(store
                 .try_exists("artifacts")
                 .expect("look up artifacts entry"));
             let _ = sandbox;
@@ -990,17 +936,21 @@ mod tests {
             store.read_registry_strict().await.unwrap()["artifact://out"],
             "binding"
         );
-        let data = StateData::from_store(Box::new(store));
-        assert_eq!(data.read_str("stage"), "current");
-        assert_eq!(data.read_str("model_stage_path"), "current");
-        stage_error_record(data.store_ref(), "other", "measured bail");
+        for field in ["stage", "model_stage_path"] {
+            let checkpoint = store.read_checkpoint().unwrap().decode_object().unwrap();
+            assert_eq!(
+                projection::string(projection::field(checkpoint, field)),
+                "current"
+            );
+        }
+        stage_error_record(&store, "other", "measured bail");
         assert_eq!(
-            stage_error_current(data.store_ref()).unwrap()["detail"],
+            stage_error_current(&store).unwrap()["detail"],
             "measured bail"
         );
         assert_eq!(history_replays.get(), before);
         assert_eq!(
-            materialize_history(data.store_ref())["progress_history"],
+            materialize_history(&store)["progress_history"],
             serde_json::json!([entry])
         );
         assert_eq!(history_replays.get(), before + 1);

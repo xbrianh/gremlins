@@ -72,7 +72,7 @@ fn terminal_cursor_done(store: &dyn StateStore) -> bool {
 
 impl TerminalCursorObservation for Gremlin {
     fn terminal_cursor_done(&self) -> bool {
-        terminal_cursor_done(self.state.store_ref())
+        terminal_cursor_done(self.state.as_ref())
     }
 }
 
@@ -139,20 +139,18 @@ impl Gremlin {
         &self,
         stage: &str,
     ) -> Option<Box<dyn StreamWriter>> {
-        CommandLog::Exec(stage).open(self.state.store_ref()).await
+        CommandLog::Exec(stage).open(self.state.as_ref()).await
     }
 
     pub(in crate::executor) async fn bootstrap_log_writer(&self) -> Option<Box<dyn StreamWriter>> {
-        CommandLog::Bootstrap.open(self.state.store_ref()).await
+        CommandLog::Bootstrap.open(self.state.as_ref()).await
     }
 
     pub(in crate::executor) async fn join_log_writer(
         &self,
         child_name: &str,
     ) -> Option<Box<dyn StreamWriter>> {
-        CommandLog::Join(child_name)
-            .open(self.state.store_ref())
-            .await
+        CommandLog::Join(child_name).open(self.state.as_ref()).await
     }
 
     pub(in crate::executor) fn into_child_result(self) -> ChildResult {
@@ -169,7 +167,7 @@ impl Gremlin {
         };
         WorkspaceTeardown {
             id: self.id,
-            store: self.state.store_handle(),
+            store: self.state.clone(),
             workdir: self.workdir,
             scratchpad: self.scratchpad,
             project_root: self.project_root,
@@ -191,8 +189,7 @@ impl Gremlin {
     ) -> Result<(), RunError> {
         self.flush_accounting().await?;
         // The registered job repeats this exact-path check under its physical locks.
-        if super::progress::cursor_done(&super::raw_checkpoint(self.state.store_ref()), branch_path)
-        {
+        if super::progress::cursor_done(&super::raw_checkpoint(self.state.as_ref()), branch_path) {
             return Ok(());
         }
         let source = child.teardown.store.as_ref();
@@ -206,7 +203,7 @@ impl Gremlin {
             })
             .collect();
         super::progress::publish_outputs(
-            self.state.store_ref(),
+            self.state.as_ref(),
             super::progress::PublicationBatch::Branch(outputs),
             branch_path,
             None,
@@ -367,9 +364,7 @@ impl Gremlin {
             .collect();
 
         let log_name = format!("fork-{child_key}");
-        let log_writer = CommandLog::Fork(child_key)
-            .open(self.state.store_ref())
-            .await;
+        let log_writer = CommandLog::Fork(child_key).open(self.state.as_ref()).await;
         let result = run_logged_commands(
             &log_name,
             &substituted_cmds,

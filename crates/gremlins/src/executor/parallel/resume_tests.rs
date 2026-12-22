@@ -187,7 +187,7 @@ async fn regression(nested: bool) {
         assert_eq!(count(root, name), expected, "before resume: {name}");
     }
     let mut resumed = Gremlin::open_claimed(&claim).unwrap();
-    before.assert_worker_cursor(&resumed.state);
+    resumed.assert_stopped_parallel_cursor(&before);
     let artifact_key = |ordinal: usize, name: &str| {
         let branch = if name == "done" { "done" } else { "slow" };
         let mut child_id = format!("{id}.fanout.{ordinal}.{branch}");
@@ -224,8 +224,7 @@ async fn regression(nested: bool) {
     };
     let completed_id = format!("{id}.fanout.2.done");
     let completed_revision = committed_revision(&completed_id);
-    let (assert_unchanged, assert_pinned, original) =
-        resumed.assert_selection_definition_retained();
+    let (assert_unchanged, assert_pinned) = resumed.assert_selection_definition_retained();
     let original_override = resumed.model_override.clone();
     let other_claim = registry.claim_inactive_run(&slow_id).await.unwrap();
     assert!(resumed
@@ -235,15 +234,7 @@ async fn regression(nested: bool) {
     assert_eq!(resumed.model_override, original_override);
     drop(other_claim);
     resumed.apply_selection_claimed(&claim, &selection).unwrap();
-    assert_pinned(&resumed);
-    let live =
-        crate::executor::gremlin::definition_bytes_from_store(resumed.state.store_ref()).unwrap();
-    assert_ne!(live, original);
-    let committed: serde_json::Value = serde_json::from_slice(&live).unwrap();
-    assert_eq!(
-        committed["resolved_model_selection"],
-        serde_json::json!(selection)
-    );
+    assert_pinned(&resumed, &selection);
     resumed.init_runtime(None).await.unwrap();
     resumed.admit_relaunch_claimed(&claim).unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());

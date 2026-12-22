@@ -13,7 +13,7 @@ impl Gremlin {
     ) -> Result<(), RunError> {
         self.ensure_run_log();
         self.clear_stale_active_invocations();
-        crate::executor::accounting::journal::recover(self.state.store_handle()).await?;
+        crate::executor::accounting::journal::recover(self.state.clone()).await?;
         self.init_runtime(resume_from).await?;
         if let Some(cursor) = &self.resume_cursor {
             let name = cursor["name"]
@@ -31,7 +31,7 @@ impl Gremlin {
         if key.is_empty() {
             return false;
         }
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         store.data_uri(&key).await.is_ok()
             || store.data_uri(&format!("artifact://{key}")).await.is_ok()
     }
@@ -116,7 +116,7 @@ impl Gremlin {
     ) -> Result<(String, Option<Value>), RunError> {
         let Ok(state) = self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .and_then(|snapshot| snapshot.decode_object())
         else {
@@ -191,7 +191,7 @@ impl Gremlin {
     ) -> Result<HashMap<String, String>, RunError> {
         if register_inputs {
             register_stage_inputs(
-                self.state.store_ref(),
+                self.state.as_ref(),
                 &definition.bootstrap,
                 &self.stage_inputs,
             )

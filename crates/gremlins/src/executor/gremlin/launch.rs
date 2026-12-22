@@ -12,7 +12,8 @@ use crate::clients::client::Client as ModelClient;
 use crate::clients::execution_input::InputRegistry;
 use crate::config;
 use crate::definition::{ChatDefinition, GremlinDefinition, StaticDefinition};
-use crate::executor::state::{self, StateData};
+use crate::executor::state;
+use crate::executor::state::contracts::StateStore;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 
@@ -29,7 +30,7 @@ impl Gremlin {
         let gremlin_id = validate_gremlin_id(id).map_err(|e| format!("invalid id: {e}"))?;
         let project_root = project_root.to_path_buf();
 
-        // Build initial state and create StateData (which writes state.json).
+        // Create the selected backing with the complete initial checkpoint.
         let mut initial: Map<String, Value> = serde_json::json!({
             "id": gremlin_id.as_str(),
             "kind": "chat",
@@ -57,7 +58,8 @@ impl Gremlin {
         .clone();
 
         Gremlin::initialize_progress(&mut initial);
-        let state = StateData::new(gremlin_id.as_str(), &initial, /* ephemeral */ false)
+        let state = state::create(gremlin_id.as_str(), &initial, /* ephemeral */ false)
+            .map(Arc::from)
             .map_err(|e| format!("failed to write state: {e}"))?;
 
         Self::assemble_chat(
@@ -78,7 +80,7 @@ impl Gremlin {
         project_root: PathBuf,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
-        state: StateData,
+        state: Arc<dyn StateStore + Send + Sync>,
     ) -> Result<Gremlin, String> {
         let id = gremlin_id.as_str().to_owned();
         // Chat definitions are never serialized — skip the definition.json blob.
@@ -169,7 +171,7 @@ impl Gremlin {
             config,
         )?;
 
-        super::scripts::save_scripts(&definition_path, state.store_ref())?;
+        super::scripts::save_scripts(&definition_path, state.as_ref())?;
         let runtime_config = RuntimeConfig::snapshot(settings, model_override);
 
         write_launch_snapshot(
@@ -177,7 +179,7 @@ impl Gremlin {
             has_native_stage,
             &runtime_config,
             model_override,
-            &state,
+            state.as_ref(),
         )?;
 
         // Retain the source path so `definition.path()` identifies the
@@ -306,8 +308,8 @@ fn create_launch_state(
     stage_inputs: &HashMap<String, String>,
     model_override: Option<&str>,
     config: &GremlinConfig,
-) -> Result<StateData, RunError> {
-    // 3. Build initial state and create StateData (which writes state.json).
+) -> Result<Arc<dyn StateStore + Send + Sync>, RunError> {
+    // 3. Create the selected backing with the complete initial checkpoint.
     let definition_path_str = definition_path.to_string_lossy().into_owned();
 
     let inputs: Map<String, Value> = stage_inputs
@@ -358,8 +360,8 @@ fn create_launch_state(
     initial.insert("metadata".to_string(), Value::Object(Map::new()));
 
     Gremlin::initialize_progress(&mut initial);
-    let state = match StateData::new(gremlin_id.as_str(), &initial, config.ephemeral) {
-        Ok(s) => s,
+    let state = match state::create(gremlin_id.as_str(), &initial, config.ephemeral) {
+        Ok(s) => Arc::from(s),
         Err(error) => {
             return Err(RunError::Message(format!(
                 "failed to create state: {error}"
@@ -374,7 +376,7 @@ fn write_launch_snapshot(
     has_native_stage: bool,
     runtime_config: &RuntimeConfig,
     model_override: Option<&str>,
-    state: &StateData,
+    state: &(dyn StateStore + Send + Sync),
 ) -> Result<(), RunError> {
     // Write the hermetic definition.json snapshot now, before we
     // return the handle, so the spawned child always sees the
@@ -387,7 +389,7 @@ fn write_launch_snapshot(
             runtime_config.launch_model_selection(_definition, model_override);
         let json_bytes = serde_json::to_vec(&snapshot)
             .map_err(|e| RunError::Message(format!("failed to serialize definition: {e}")))?;
-        super::publication::initialize(state.store_ref(), &json_bytes)
+        super::publication::initialize(state, &json_bytes)
             .map_err(|e| RunError::Message(format!("failed to write hermetic definition: {e}")))?;
     }
     Ok(())
@@ -414,12 +416,12 @@ impl Gremlin {
             {"name": "persisted-only", "type": "exec", "options": {"cmds": ["true"]}}
         ]});
         super::publication::initialize(
-            disk.state.store_ref(),
+            disk.state.as_ref(),
             &serde_json::to_vec(&definition).unwrap(),
         )
         .unwrap();
         disk.state
-            .store_ref()
+            .as_ref()
             .write_bound_bytes(
                 &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
                 b"persisted artifact",
@@ -430,17 +432,15 @@ impl Gremlin {
 
         let initial =
             serde_json::json!({"id": "chat-test", "status": "stopped", "model": "openai/echo"});
-        let state = StateData::new("chat-test", initial.as_object().unwrap(), true).unwrap();
+        let state: Arc<dyn StateStore + Send + Sync> =
+            Arc::from(state::create("chat-test", initial.as_object().unwrap(), true).unwrap());
         let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
             {"name": "registered-only", "type": "exec", "options": {"cmds": ["true"]}}
         ]});
-        super::publication::initialize(
-            state.store_ref(),
-            &serde_json::to_vec(&definition).unwrap(),
-        )
-        .unwrap();
+        super::publication::initialize(state.as_ref(), &serde_json::to_vec(&definition).unwrap())
+            .unwrap();
         state
-            .store_ref()
+            .as_ref()
             .write_bound_bytes(
                 &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
                 br#"{"message":"live artifact"}"#,
@@ -461,7 +461,7 @@ impl Gremlin {
 
     pub(in crate::executor) fn assert_chat_project_root(&self, expected: &str) {
         let pin = state::AttemptPin::select(&self.id);
-        pin.assert_worker_backing(&self.state);
+        pin.assert_worker_backing(self.state.as_ref());
         pin.assert_recorded_project_root(expected);
     }
 
@@ -473,7 +473,7 @@ impl Gremlin {
         observation.assert_first_attempt("chat-persist");
         let mut log = self
             .state
-            .store_ref()
+            .as_ref()
             .append_stream(state::contracts::RUN_LOG_BLOB)
             .await
             .unwrap();

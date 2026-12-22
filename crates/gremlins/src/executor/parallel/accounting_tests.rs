@@ -267,11 +267,7 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     gremlin.runtime_config.registry = Some(registry.clone());
     let accounting = PinnedAccounting::open(gremlin.id.as_str());
     let id = gremlin.id.to_string();
-    crate::executor::gremlin::publication::initialize(
-        gremlin.state.store_ref(),
-        &serde_json::to_vec(&snapshot).unwrap(),
-    )
-    .unwrap();
+    gremlin.initialize_parallel_accounting_snapshot(&snapshot);
     let interrupted = async {
         gate.reached.notified().await;
         accounting

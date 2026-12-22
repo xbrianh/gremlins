@@ -1,5 +1,8 @@
 //! Checked, writer-side arrangements for agent execution tests.
 
+#[path = "execution_fixtures.rs"]
+mod execution_fixtures;
+
 use rig_core::completion::Message;
 use serde_json::{json, Value};
 
@@ -17,7 +20,7 @@ enum AgentArrangement<'a> {
 
 impl Gremlin {
     fn arrange_agent(&self, arrangement: AgentArrangement<'_>) {
-        let store = self.state.store_ref();
+        let store = self.state.as_ref();
         let snapshot = store
             .read_checkpoint()
             .expect("read agent fixture checkpoint");
@@ -95,7 +98,7 @@ impl Gremlin {
     async fn write_agent_fixture_conversation(&self, scope: &str, path: &str, bytes: &[u8]) {
         let snapshot = self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .expect("read agent fixture identity");
         let state = snapshot
@@ -108,7 +111,7 @@ impl Gremlin {
         let uri =
             Uri::parse(&super::pipeline_conversation_uri(scope, path)).expect("agent fixture URI");
         self.state
-            .store_ref()
+            .as_ref()
             .write_bound_bytes(&uri, bytes)
             .await
             .expect("write agent fixture conversation");
@@ -120,7 +123,7 @@ impl Gremlin {
         path: &str,
     ) -> Result<Option<Vec<Message>>, RunError> {
         let uri = super::pipeline_conversation_uri(scope, path);
-        super::conversations::pipeline_history(self.state.store_ref(), &uri).await
+        super::conversations::pipeline_history(self.state.as_ref(), &uri).await
     }
 }
 
@@ -131,7 +134,7 @@ impl Gremlin {
         summary: &str,
     ) -> impl std::future::Future<Output = ()> + 'static {
         self.assert_agent_fixture_identity();
-        let store = self.state.store_handle();
+        let store = self.state.clone();
         let summary = summary.to_owned();
         async move {
             use crate::executor::state::contracts::ArtifactRead;
@@ -169,7 +172,7 @@ impl Gremlin {
     fn assert_agent_fixture_identity(&self) {
         let snapshot = self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .expect("read agent fixture identity");
         let state = snapshot
@@ -189,7 +192,7 @@ impl Gremlin {
     ) {
         self.assert_agent_fixture_identity();
         crate::executor::chat_conversation::persist_chat_conversation_turn_with_context(
-            self.state.store_ref(),
+            self.state.as_ref(),
             turn,
             messages,
             context,
@@ -206,7 +209,7 @@ impl Gremlin {
     ) {
         self.assert_agent_fixture_identity();
         crate::executor::chat_conversation::persist_compacted_conversation_with_context(
-            self.state.store_ref(),
+            self.state.as_ref(),
             messages,
             context,
             &[],

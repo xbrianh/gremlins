@@ -1,7 +1,6 @@
 //! Persisted progress is observable independently of the live executor task.
 use super::{gremlin::GremlinView, run::run_stage, test_harness::GremlinBuilder};
 use crate::{
-    artifacts::uri::Uri,
     builders::{
         agent::AgentBuilder, artifacts::output, composite::SequenceBuilder, exec::ExecBuilder,
     },
@@ -302,12 +301,7 @@ async fn duplicate_publication(agent: bool) {
     let ready = sandbox.path().join("ready");
     let release = sandbox.path().join("release");
     std::fs::write(&release, "").unwrap();
-    gremlin
-        .state
-        .store_ref()
-        .write_bound_bytes(&Uri::parse("artifact://two.txt").unwrap(), b"original")
-        .await
-        .unwrap();
+    gremlin.arrange_duplicate_publication_original().await;
     let mut definition = crate::definition::StaticDefinition::from_builder(
         crate::builders::definition::DefinitionBuilder::new(
             "cursor-test",

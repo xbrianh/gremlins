@@ -22,7 +22,7 @@ impl Gremlin {
     pub(in crate::executor) fn assert_no_chat_balances(&self) {
         let checkpoint = self
             .state
-            .store_ref()
+            .as_ref()
             .read_checkpoint()
             .expect("read worker accounting checkpoint")
             .decode_object()
@@ -44,7 +44,7 @@ impl Gremlin {
         prompt_tokens: u64,
         completion_tokens: u64,
     ) {
-        let usage = checkpoint_token_usage(self.state.store_ref());
+        let usage = checkpoint_token_usage(self.state.as_ref());
         let prompt = usage
             .get("prompt_tokens")
             .expect("accounting checkpoint must contain prompt tokens");
@@ -64,7 +64,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn bind_prompt_tokens_assertion(&self) -> impl FnOnce(u64) + 'static {
-        let store = self.state.store_handle();
+        let store = self.state.clone();
         move |expected| {
             let usage = checkpoint_token_usage(store.as_ref());
             let actual = usage
@@ -79,7 +79,7 @@ impl Gremlin {
         record: &UsageRecord,
         line: String,
     ) {
-        let store = self.state.store_handle();
+        let store = self.state.clone();
         let log = RunLog::start(store.clone(), self.id.to_string(), None);
         let mut journal = NativeJournal::load(store.clone()).await.unwrap();
         assert!(journal
@@ -92,5 +92,10 @@ impl Gremlin {
             .await
             .unwrap();
         log.close().await.unwrap();
+    }
+
+    pub(in crate::executor) fn initialize_parallel_accounting_snapshot(&self, snapshot: &Value) {
+        super::publication::initialize(self.state.as_ref(), &serde_json::to_vec(snapshot).unwrap())
+            .unwrap();
     }
 }

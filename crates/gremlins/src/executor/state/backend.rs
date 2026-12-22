@@ -21,7 +21,7 @@ fn resolvers() -> &'static RwLock<BTreeMap<String, Arc<BackendResolver>>> {
 }
 
 /// Create a store using the default backend.
-pub(super) fn create(
+pub(in crate::executor) fn create(
     gremlin_id: &str,
     initial: &Map<String, Value>,
     ephemeral: bool,
