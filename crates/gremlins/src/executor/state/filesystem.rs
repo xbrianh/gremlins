@@ -1,6 +1,5 @@
 //! Filesystem-backed state storage and attempt lifecycle.
 use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
-use super::contracts::FINISHED_MARKER;
 use super::contracts::{check_writer, BlockingWriters, WriterLease};
 use super::contracts::{
     validate_replacements, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
@@ -562,76 +561,49 @@ impl StateStore for FileSystemStateStore {
         super::artifacts::bound_regular_files(keys, &registry).await
     }
 
-    async fn fork(
+    async fn prepare_binding_namespace(
         &self,
-        child_gremlin_id: &str,
+        name: &str,
+        remove_blob: &str,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        validate_gremlin_id_format(child_gremlin_id)?;
-        let parent_ad = self.artifact_dir();
-
-        if self.root.is_temp() {
-            let child_temp = tempfile::TempDir::new().map_err(StateError::Io)?;
-            let child_dir = child_temp.path().to_path_buf();
-            let child_ad = child_dir.join("artifacts");
-            std::fs::create_dir_all(&child_ad)?;
-            if parent_ad.is_dir() {
-                copy_dir_sync(&parent_ad, &child_ad)?;
-            }
-            let mut child_store = FileSystemStateStore {
-                writers: self.writers.clone(),
-                root: StateRoot::Temp(Arc::new(child_temp)),
-            };
-            self.seed_fork_registry(&child_store, &child_ad, &parent_ad, false)
-                .await?;
-            let mut initial = Map::new();
-            initial.insert("id".into(), Value::String(child_gremlin_id.to_string()));
-            initial.insert("progress_history_complete".into(), Value::Bool(true));
-            initial.insert("progress_history".into(), Value::Array(Vec::new()));
-            for field in ["definition_revision", "definition_history"] {
-                if let Some(value) = child_store.state_tree().get(field) {
-                    initial.insert(field.into(), value.clone());
+        validate_gremlin_id_format(name)?;
+        validate_blob_write_name(remove_blob)?;
+        let registry = self.read_namespace_registry().await?;
+        let source = Self {
+            root: self.root.clone(),
+            writers: self.writers.clone(),
+        };
+        let name = name.to_owned();
+        let remove_blob = remove_blob.to_owned();
+        let mut child = self
+            .writers
+            .run(move |lease| {
+                let root = if source.root.is_temp() {
+                    StateRoot::Temp(Arc::new(tempfile::TempDir::new()?))
+                } else {
+                    let destination = attempt_dir_path(&name, 1);
+                    reject_source_alias(source.root.path(), &destination)?;
+                    StateRoot::Path(destination)
+                };
+                let child = Self {
+                    writers: source.writers.clone(),
+                    root,
+                };
+                check_writer(lease)?;
+                std::fs::create_dir_all(child.root.path())?;
+                child.delete_blob(&remove_blob)?;
+                let parent_ad = source.artifact_dir();
+                let child_ad = child.artifact_dir();
+                std::fs::create_dir_all(&child_ad)?;
+                if parent_ad.is_dir() {
+                    copy_dir_sync(&parent_ad, &child_ad)?;
                 }
-            }
-            child_store.write_state(&initial)?;
-            child_store.writers = Default::default();
-            Ok(Box::new(child_store))
-        } else {
-            let child_dir = attempt_dir_path(child_gremlin_id, 1);
-            if child_dir == self.root.path() {
-                return Err(Box::new(StateError::Other(format!(
-                    "cannot fork state store onto its source: {}",
-                    child_dir.display()
-                ))));
-            }
-            tokio::fs::create_dir_all(&child_dir).await?;
-            let child_ad = child_dir.join("artifacts");
-            // Build the store directly: state.json is not written until after
-            // the registry is seeded, so `open` (which requires a recorded id)
-            // cannot resolve the directory yet.
-            let mut child_store = FileSystemStateStore {
-                writers: self.writers.clone(),
-                root: StateRoot::Path(child_dir),
-            };
-            child_store.delete_blob(FINISHED_MARKER)?;
-            tokio::fs::create_dir_all(&child_ad).await?;
-            if parent_ad.is_dir() {
-                copy_dir_sync(&parent_ad, &child_ad)?;
-            }
-            self.seed_fork_registry(&child_store, &child_ad, &parent_ad, true)
-                .await?;
-            let mut initial = Map::new();
-            initial.insert("id".into(), Value::String(child_gremlin_id.to_string()));
-            initial.insert("progress_history_complete".into(), Value::Bool(true));
-            initial.insert("progress_history".into(), Value::Array(Vec::new()));
-            for field in ["definition_revision", "definition_history"] {
-                if let Some(value) = child_store.state_tree().get(field) {
-                    initial.insert(field.into(), value.clone());
-                }
-            }
-            child_store.write_state(&initial)?;
-            child_store.writers = Default::default();
-            Ok(Box::new(child_store))
-        }
+                Ok(child)
+            })
+            .await?;
+        self.seed_binding_registry(&child, registry).await?;
+        child.writers = Default::default();
+        Ok(Box::new(child))
     }
 
     async fn fork_to_stage_conditional(
@@ -923,6 +895,29 @@ impl StateStore for FileSystemStateStore {
 
     fn blob_uri_display(&self, name: &str) -> String {
         self.root.path().join(name).display().to_string()
+    }
+}
+
+fn reject_source_alias(source: &Path, destination: &Path) -> Result<(), StateError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let source = std::fs::metadata(source)?;
+    match std::fs::metadata(destination) {
+        Ok(target) if (target.dev(), target.ino()) == (source.dev(), source.ino()) => {
+            Err(StateError::Other(format!(
+                "cannot prepare binding namespace onto its source: {}",
+                destination.display()
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(destination) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(other) => Err(other.into()),
+                Ok(_) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

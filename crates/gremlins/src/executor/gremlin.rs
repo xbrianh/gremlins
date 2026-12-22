@@ -2202,6 +2202,23 @@ mod tests {
     async fn fork_copies_artifacts_and_seeds_child_state() {
         let (fx, parent) = git_fixture!(false);
 
+        let store = parent.state.store_ref();
+        let checkpoint = store.read_checkpoint().unwrap();
+        let mut candidate = checkpoint.decode_object().unwrap();
+        candidate.insert(
+            ACTIVE_INVOCATIONS.into(),
+            serde_json::json!({"running": {"stage": "build", "stage_type": "agent"}}),
+        );
+        assert_eq!(
+            store
+                .replace_checkpoint(
+                    checkpoint.version(),
+                    &serde_json::to_vec(&candidate).unwrap()
+                )
+                .unwrap(),
+            CheckpointWrite::Applied,
+        );
+
         let parent_note = Uri::parse("artifact://note.txt").unwrap();
         parent
             .state
@@ -2250,6 +2267,9 @@ mod tests {
         assert_eq!(raw["status"], "running");
         assert_eq!(raw["enclosing_model"], "model://openai/true");
         assert_eq!(raw["enclosing_task_models"]["review"], "openai/true");
+        assert!(raw.get(ACTIVE_INVOCATIONS).is_none());
+        assert_eq!(raw["progress_history_complete"], true);
+        assert_eq!(raw["progress_history"], serde_json::json!([]));
         assert!(raw["pid"].is_null());
         assert!(raw.get("token_usage").is_none());
 

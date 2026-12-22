@@ -10,7 +10,7 @@ use super::{
 use crate::clients::client::Client;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::state::contracts::{CheckpointWrite, StateError};
+use crate::executor::state::contracts::{CheckpointWrite, StateError, FINISHED_MARKER};
 use crate::executor::state::{self, StateData};
 use crate::executor::{str_field, RunError};
 use crate::model_uri::ModelURI;
@@ -273,11 +273,11 @@ impl Gremlin {
         effective_model: Option<&ModelURI>,
         enclosing_task_models: Option<&IndexMap<String, String>>,
     ) -> Result<StateData, RunError> {
-        // fork creates the child state directory, copies artifacts, seeds the
-        // registry, and writes an initial state.json with the child id.
+        // Invalidate completion before copying bindings; initialize the child below.
         let forked_store = self
             .state
-            .fork(child_gremlin_id.as_str())
+            .store_ref()
+            .prepare_binding_namespace(child_gremlin_id.as_str(), FINISHED_MARKER)
             .await
             .map_err(|error| RunError::Message(error.to_string()))?;
 

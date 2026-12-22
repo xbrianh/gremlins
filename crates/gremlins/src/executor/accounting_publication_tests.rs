@@ -172,11 +172,14 @@ impl StateStore for PublicationStore {
     ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
         self.inner.bound_regular_files(keys).await
     }
-    async fn fork(
+    async fn prepare_binding_namespace(
         &self,
-        id: &str,
+        name: &str,
+        remove_blob: &str,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        self.inner.fork(id).await
+        self.inner
+            .prepare_binding_namespace(name, remove_blob)
+            .await
     }
 }
 

@@ -772,14 +772,25 @@ pub trait StateStore: Send + Sync + Debug {
         keys: &[String],
     ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>>;
 
-    /// Fork this store for a child gremlin.
-    ///
-    /// Creates the child's state directory, copies parent artifacts,
-    /// copies parent registry bindings, writes initial `state.json`
-    /// (with `id` stamped), and returns a `StateStore` pointed at the child.
-    async fn fork(
+    /// Prepare an independent binding namespace named `name`, without initializing
+    /// a checkpoint, stamping an ID or copying source checkpoint/history fields.
+    /// Existing destination storage may be reused; do not reset its checkpoint
+    /// fields or copy unrelated source blobs. Ordinary registry-edit reconciliation
+    /// of destination overrides remains part of installing bindings.
+    /// Copy one checked effective registry image (base plus checkpoint overrides)
+    /// into the destination's independent base registry. Destination-owned payloads
+    /// and bindings must remain independent of subsequent source or destination edits;
+    /// preserve inline bytes and opaque external bindings without interpretation.
+    /// Validate `name` with the shared gremlin-ID validator and `remove_blob` with
+    /// ordinary blob-write validation, including reserved-name rejection, before
+    /// side effects. Before copying or changing bindings, use `delete_blob` to
+    /// remove that blob only from the destination, even when absent;
+    /// never delete it from the source. Do not hold source locks across awaits.
+    /// Wrappers forward both arguments unchanged. Executor callers initialize state.
+    async fn prepare_binding_namespace(
         &self,
-        child_gremlin_id: &str,
+        name: &str,
+        remove_blob: &str,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
 
     /// Fork into a new attempt, comparing source state before publication.

@@ -18,6 +18,13 @@ pub(super) fn read_base_registry(path: &Path) -> Result<HashMap<String, String>,
     }
 }
 
+fn read_optional_checkpoint(path: &Path) -> Result<Map<String, Value>, StateError> {
+    match read_optional_bytes(path)? {
+        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        None => Ok(Map::new()),
+    }
+}
+
 pub(super) async fn read_bound_path_bytes(
     key: &str,
     binding: &str,
@@ -116,10 +123,7 @@ impl FileSystemStateStore {
                 let _state_lock = acquire_lock(&state_file)?;
                 check_writer(lease)?;
                 let data = read_base_registry(&rp)?;
-                let state: Map<String, Value> = match read_optional_bytes(&state_file)? {
-                    Some(bytes) => serde_json::from_slice(&bytes)?,
-                    None => Map::new(),
-                };
+                let state = read_optional_checkpoint(&state_file)?;
                 let (registry, checkpoint) = bindings::plan_edit(data, state, apply)?;
                 let checkpoint = checkpoint
                     .map(|state| serde_json::to_vec(&state))
@@ -239,7 +243,28 @@ impl FileSystemStateStore {
     /// Strict registry read for existence queries: an absent registry is
     /// empty, anything else unreadable is an error.
     pub(super) async fn read_registry_strict(&self) -> std::io::Result<HashMap<String, String>> {
-        let mut registry = match tokio::fs::read_to_string(self.registry_path()).await {
+        let mut registry = self.read_base_registry_strict().await?;
+        bindings::merge_outputs(
+            &self
+                .read_checkpoint()
+                .and_then(|snapshot| snapshot.decode_object())
+                .unwrap_or_default(),
+            &mut registry,
+        );
+        Ok(registry)
+    }
+
+    pub(super) async fn read_namespace_registry(
+        &self,
+    ) -> Result<HashMap<String, String>, StateError> {
+        let mut registry = self.read_base_registry_strict().await?;
+        let checkpoint = read_optional_checkpoint(&self.state_file())?;
+        bindings::merge_outputs(&checkpoint, &mut registry);
+        Ok(registry)
+    }
+
+    async fn read_base_registry_strict(&self) -> std::io::Result<HashMap<String, String>> {
+        match tokio::fs::read_to_string(self.registry_path()).await {
             Ok(content) => serde_json::from_str(&content).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -259,82 +284,65 @@ impl FileSystemStateStore {
                 }
             }
             Err(e) => Err(e),
-        }?;
-        bindings::merge_outputs(
-            &self
-                .read_checkpoint()
-                .and_then(|snapshot| snapshot.decode_object())
-                .unwrap_or_default(),
-            &mut registry,
-        );
-        Ok(registry)
+        }
     }
 
-    /// Seed a forked child's registry from this parent, remapping file paths
-    /// that point inside `parent_ad` to point into `child_ad` instead.
-    /// When `clear_first` the child registry is cleared before seeding.
-    pub(super) async fn seed_fork_registry(
+    /// Seed relocated bindings through the destination's ordinary registry edit.
+    pub(super) async fn seed_binding_registry(
         &self,
         child: &FileSystemStateStore,
-        child_ad: &Path,
-        parent_ad: &Path,
-        clear_first: bool,
+        parent_registry: HashMap<String, String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let parent_registry = self.read_registry_json().await;
-        if parent_registry.is_empty() && !clear_first {
-            return Ok(());
-        }
-        let canonical_parent = match tokio::fs::canonicalize(parent_ad).await {
+        let parent_ad = self.artifact_dir();
+        let canonical_parent = match std::fs::canonicalize(&parent_ad) {
             Ok(path) => Some(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match tokio::fs::symlink_metadata(parent_ad).await {
+                match std::fs::symlink_metadata(&parent_ad) {
                     Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(other) => return Err(Box::new(other)),
-                    Ok(_) => return Err(Box::new(error)),
+                    Err(other) => return Err(other.into()),
+                    Ok(_) => return Err(error.into()),
                 }
             }
-            Err(error) => return Err(Box::new(error)),
+            Err(error) => return Err(error.into()),
         };
-        let parent_ad = parent_ad.to_path_buf();
-        let child_ad = tokio::fs::canonicalize(child_ad).await?;
-        child
-            .locked_write(move |data| {
-                if clear_first {
-                    data.clear();
-                }
-                for (key, binding) in &parent_registry {
-                    let path = Path::new(binding);
-                    let suffix = is_file_artifact(binding)
-                        .then(|| {
-                            path.strip_prefix(&parent_ad).ok().or_else(|| {
-                                canonical_parent
-                                    .as_ref()
-                                    .and_then(|base| path.strip_prefix(base).ok())
-                            })
-                        })
-                        .flatten();
-                    let relocated = match suffix {
-                        Some(suffix) => {
-                            let mut relocated = child_ad.clone();
-                            for part in suffix.components() {
-                                match part {
-                                    Component::Normal(name) => relocated.push(name),
-                                    Component::CurDir => (),
-                                    _ => {
-                                        return Err(std::io::Error::new(
-                                            std::io::ErrorKind::InvalidInput,
-                                            format!("path escapes artifact directory: {binding}"),
-                                        )
-                                        .into());
-                                    }
-                                }
+        let child_ad = std::fs::canonicalize(child.artifact_dir())?;
+        let mut data = HashMap::new();
+        for (key, binding) in &parent_registry {
+            let path = Path::new(binding);
+            let suffix = is_file_artifact(binding)
+                .then(|| {
+                    path.strip_prefix(&parent_ad).ok().or_else(|| {
+                        canonical_parent
+                            .as_ref()
+                            .and_then(|base| path.strip_prefix(base).ok())
+                    })
+                })
+                .flatten();
+            let relocated = match suffix {
+                Some(suffix) => {
+                    let mut relocated = child_ad.clone();
+                    for part in suffix.components() {
+                        match part {
+                            Component::Normal(name) => relocated.push(name),
+                            Component::CurDir => (),
+                            _ => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!("path escapes artifact directory: {binding}"),
+                                )
+                                .into());
                             }
-                            relocated.to_string_lossy().to_string()
                         }
-                        None => binding.clone(),
-                    };
-                    data.insert(key.clone(), relocated);
+                    }
+                    relocated.to_string_lossy().to_string()
                 }
+                None => binding.clone(),
+            };
+            data.insert(key.clone(), relocated);
+        }
+        child
+            .locked_write(move |registry| {
+                *registry = data;
                 Ok(())
             })
             .await

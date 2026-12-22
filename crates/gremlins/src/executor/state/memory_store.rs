@@ -609,10 +609,27 @@ impl StateStore for MemoryStore {
         let data = self.0.lock().unwrap();
         effective_registry(&data).into_keys().collect()
     }
-    async fn fork(
+    async fn prepare_binding_namespace(
         &self,
-        _: &str,
+        name: &str,
+        remove_blob: &str,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        Err("unsupported".into())
+        super::validate_gremlin_id_format(name)?;
+        blob_names::validate_blob_write_name(remove_blob)?;
+        let registry = {
+            let data = self.0.lock().unwrap();
+            let mut registry = read_base_registry(&data)?;
+            bindings::merge_outputs(&data.state, &mut registry);
+            registry
+        };
+        let destination = Self::default();
+        destination.delete_blob(remove_blob)?;
+        destination
+            .edit_registry(move |base| {
+                *base = registry;
+                Ok(())
+            })
+            .await?;
+        Ok(Box::new(destination))
     }
 }

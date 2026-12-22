@@ -325,7 +325,6 @@ impl StateData {
         contracts::ArtifactRead::content(self.store.as_ref(), uri_str, json_path).await
     }
     delegate!(pub store, async fn keys(&self) -> Vec<String>);
-    delegate!(pub store, async fn fork(&self, child_gremlin_id: &str) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
 
     // --- methods with guards that stay on StateData ---
 
@@ -1640,10 +1639,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prepared_binding_namespace_owns_bindings_and_accepts_caller_checkpoint() {
+        with_sandbox(None, |sandbox| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let parent_state = seed(sandbox, "gr-binding-parent");
+                let filesystem =
+                    FileSystemStateStore::from_path(parent_state.parent().unwrap().to_path_buf());
+                let memory = memory_store::MemoryStore::default();
+                for source in [&filesystem as &dyn StateStore, &memory as &dyn StateStore] {
+                    let uri = Uri::parse("artifact://payload.bin").unwrap();
+                    let original = b"\0\xfforiginal\x80";
+                    source.write_bound_bytes(&uri, original).await.unwrap();
+                    source
+                        .commit("artifact://opaque", "opaque:value")
+                        .await
+                        .unwrap();
+                    let destination = source
+                        .prepare_binding_namespace("gr-binding-child", "finished")
+                        .await
+                        .unwrap();
+                    source
+                        .write_bound_bytes(&uri, b"changed source")
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        destination
+                            .read_bound_bytes(&uri.to_string())
+                            .await
+                            .unwrap(),
+                        original
+                    );
+                    assert_eq!(
+                        destination.data_uri("artifact://opaque").await.unwrap(),
+                        "opaque:value"
+                    );
+                    let checkpoint =
+                        serde_json::json!({"id": "caller-chosen", "custom": [1, 2, 3]});
+                    destination
+                        .write_state(checkpoint.as_object().unwrap())
+                        .unwrap();
+                    assert_eq!(
+                        destination
+                            .read_checkpoint()
+                            .unwrap()
+                            .decode_object()
+                            .unwrap(),
+                        checkpoint.as_object().unwrap().clone()
+                    );
+                }
+            });
+        });
+    }
+
     // --- artifact_dir tests ---
 
     #[test]
-    fn ordinary_fork_keeps_aliased_bindings_with_copied_payloads() {
+    fn prepared_namespace_keeps_aliased_bindings_with_copied_payloads() {
         with_sandbox(None, |sandbox| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let parent_state = seed(sandbox, "gr-aliased-parent");
@@ -1667,7 +1719,10 @@ mod tests {
                     .await
                     .unwrap();
 
-                let child = parent.fork("gr-aliased-child").await.unwrap();
+                let child = parent
+                    .prepare_binding_namespace("gr-aliased-child", "finished")
+                    .await
+                    .unwrap();
                 parent
                     .write_bound_bytes(&uri, b"changed parent")
                     .await
@@ -1692,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_self_fork_preserves_source_through_state_store() {
+    fn failed_self_copy_preserves_source_through_state_store() {
         with_sandbox(None, |_| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let id = "gr-self-fork";
@@ -1730,7 +1785,10 @@ mod tests {
                     .map(|name| (name.clone(), store.read_blob(name).unwrap()))
                     .collect();
 
-                store.fork(id).await.unwrap_err();
+                store
+                    .prepare_binding_namespace(id, "finished")
+                    .await
+                    .unwrap_err();
                 assert_eq!(store.state_tree(), before);
                 let mut after_names = store.list_blobs("").unwrap();
                 after_names.sort();
@@ -1792,11 +1850,6 @@ mod tests {
                                 .replace_checkpoint(snapshot.version(), &bytes)
                                 .expect("seed fork checkpoint"),
                             CheckpointWrite::Applied
-                        );
-                        let ordinary = store.fork("gr-child").await.unwrap();
-                        assert!(
-                            ordinary.read_field(ACTIVE_INVOCATIONS).is_none(),
-                            "{name}: ordinary fork invocations"
                         );
                     }
 
