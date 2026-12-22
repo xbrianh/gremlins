@@ -3,7 +3,7 @@ use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{check_writer, BlockingWriters, WriterLease};
 use super::contracts::{
-    validate_replacements, Checkout, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
+    validate_replacements, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
     CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact,
     RegisteredCheckpointWriter, StateError, StateStore, StreamChunk, StreamWriter,
 };
@@ -122,15 +122,13 @@ pub(crate) fn validate_gremlin_id_format(id: &str) -> Result<(), StateError> {
 pub(super) enum StateRoot {
     Path(PathBuf),
     Temp(Arc<tempfile::TempDir>),
-    // Checkout backing is temporary, but fork, rewind and clean retain path semantics.
-    Checkout(Arc<tempfile::TempDir>),
 }
 
 impl StateRoot {
     pub(super) fn path(&self) -> &Path {
         match self {
             StateRoot::Path(p) => p.as_path(),
-            StateRoot::Temp(t) | StateRoot::Checkout(t) => t.path(),
+            StateRoot::Temp(t) => t.path(),
         }
     }
 
@@ -144,7 +142,6 @@ impl std::fmt::Debug for StateRoot {
         match self {
             StateRoot::Path(p) => f.debug_tuple("Path").field(p).finish(),
             StateRoot::Temp(t) => f.debug_tuple("Temp").field(&t.path()).finish(),
-            StateRoot::Checkout(t) => f.debug_tuple("Checkout").field(&t.path()).finish(),
         }
     }
 }
@@ -657,13 +654,6 @@ impl StateStore for FileSystemStateStore {
             child_store.writers = Default::default();
             Ok(Box::new(child_store))
         }
-    }
-
-    async fn checkout_registry(
-        &self,
-        keys: &[String],
-    ) -> Result<Checkout, Box<dyn std::error::Error>> {
-        self.checkout_registry(keys).await
     }
 
     async fn fork_to_stage_conditional(

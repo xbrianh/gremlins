@@ -7,6 +7,7 @@ use crate::artifacts::loop_refs::replace_loop_references;
 use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
 use crate::definition::Agent;
+use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::StateStore;
 use crate::executor::vars;
 use crate::executor::RunError;
@@ -121,10 +122,10 @@ impl From<ResolveError> for AgentError {
 // prepare_agent — phase 1: resolve everything without touching the client
 // ---------------------------------------------------------------------------
 
-pub async fn prepare_agent(
+pub(in crate::executor) async fn prepare_agent(
     agent: &Agent,
     main_state: &dyn StateStore,
-    local_state: &dyn StateStore,
+    local_state: &Checkout,
     loop_iter: &str,
     framework_subs: &HashMap<String, String>,
 ) -> Result<AgentPrepared, AgentError> {
@@ -179,7 +180,7 @@ pub async fn prepare_agent(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && main_state.data_uri(&uri_str).await.is_ok() {
+        if !optional && StateStore::data_uri(main_state, &uri_str).await.is_ok() {
             return Err(AgentError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -283,12 +284,12 @@ pub async fn prepare_agent(
 // commit_agent
 // ---------------------------------------------------------------------------
 
-/// Commit produced artifacts into the localized state store. Every non-optional
+/// Register produced artifacts in the private workspace. Every non-optional
 /// bind must have a file that exists; only extant files are committed.
 /// Optional binds may be absent.
-pub async fn commit_agent(
+pub(in crate::executor) async fn commit_agent(
     prepared: &AgentPrepared,
-    local_state: &dyn StateStore,
+    local_state: &mut Checkout,
 ) -> Result<Vec<String>, AgentError> {
     let mut produced_keys = Vec::new();
     for output in &prepared.outputs {
@@ -362,7 +363,27 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::state::FileSystemStateStore;
+
+    async fn checkout_for_agent(
+        agent: &Agent,
+        store: &dyn StateStore,
+        loop_iter: &str,
+        framework_subs: &HashMap<String, String>,
+    ) -> Checkout {
+        let keys = crate::artifacts::resolve::collect_checkout_keys(
+            store,
+            &agent.interpolation_map,
+            &agent.outputs_map,
+            &agent.options,
+            loop_iter,
+            framework_subs,
+        )
+        .await
+        .unwrap();
+        Checkout::new(store, &keys).await.unwrap()
+    }
 
     // ---- prepare_agent tests ----
 
@@ -408,7 +429,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         assert!(prepared.prompt.contains("world-value"));
@@ -436,7 +458,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         // The bound path shadows the interpolation value.
@@ -465,7 +488,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let err = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let err = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Resolve { .. }));
@@ -493,7 +517,8 @@ mod tests {
         ] {
             agent.outputs_map =
                 HashMap::from([("out".to_string(), format!("artifact://{reference}/out.txt"))]);
-            let prepared = prepare_agent(&agent, &store, &store, scope, &HashMap::new())
+            let checkout = checkout_for_agent(&agent, &store, scope, &HashMap::new()).await;
+            let prepared = prepare_agent(&agent, &store, &checkout, scope, &HashMap::new())
                 .await
                 .unwrap();
             assert_eq!(
@@ -524,7 +549,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "1~my-agent~3", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "1~my-agent~3", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "1~my-agent~3", &fw)
             .await
             .unwrap();
         assert_eq!(prepared.outputs[0].uri, "artifact://1~my-agent~3/out.txt");
@@ -555,7 +581,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "1~my-agent~2", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "1~my-agent~2", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "1~my-agent~2", &fw)
             .await
             .unwrap();
         assert!(prepared.prompt.contains("Plan: # Plan"));
@@ -579,7 +606,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         assert_eq!(prepared.outputs[0].key, "result");
@@ -596,7 +624,8 @@ mod tests {
             .insert("{alias}?".into(), "artifact://optional.md".into());
         let fw = HashMap::from([("alias".into(), "report".into())]);
 
-        let err = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let err = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap_err();
         assert_eq!(
@@ -630,7 +659,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         assert_eq!(prepared.model, Some("openai/{variant}".to_string()));
@@ -654,7 +684,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         assert!(prepared.model.is_none());
@@ -681,7 +712,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::from([("name".to_string(), "my-agent".to_string())]);
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         assert_eq!(prepared.outputs[0].key, "my-agent");
@@ -710,7 +742,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         assert_eq!(prepared.prompt, "Line 1\n\nLine 2\n\nLine 3");
@@ -746,12 +779,13 @@ mod tests {
         let ad = ensure_artifact_dir(&tmp);
         let store = make_state_store(ad.clone());
         let agent = agent_with_bind("out", "artifact://out.md");
-        let prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
+        let mut checkout = checkout_for_agent(&agent, &store, "", &HashMap::new()).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &HashMap::new())
             .await
             .unwrap();
         std::fs::write(&prepared.outputs[0].path, "").unwrap();
-        commit_agent(&prepared, &store).await.unwrap();
-        assert!(store.data_uri("artifact://out.md").await.is_ok());
+        commit_agent(&prepared, &mut checkout).await.unwrap();
+        assert!(checkout.data_uri("artifact://out.md").await.is_ok());
     }
 
     #[tokio::test]
@@ -774,17 +808,18 @@ mod tests {
             tool_hooks: None,
             retained_inputs: Vec::new(),
         };
-        let mut prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
+        let mut checkout = checkout_for_agent(&agent, &store, "", &HashMap::new()).await;
+        let mut prepared = prepare_agent(&agent, &store, &checkout, "", &HashMap::new())
             .await
             .unwrap();
         // Pin iteration order so the missing bind is evaluated last.
         prepared.outputs.sort_by(|x, y| x.key.cmp(&y.key));
         std::fs::write(&prepared.outputs[0].path, "content").unwrap();
-        let err = commit_agent(&prepared, &store).await.unwrap_err();
+        let err = commit_agent(&prepared, &mut checkout).await.unwrap_err();
         assert!(matches!(err, AgentError::MissingArtifact { key, .. } if key == "b"));
         // The file that was written is still committed.
-        assert!(store.data_uri("artifact://a.md").await.is_ok());
-        assert!(store.data_uri("artifact://b.md").await.is_err());
+        assert!(checkout.data_uri("artifact://a.md").await.is_ok());
+        assert!(checkout.data_uri("artifact://b.md").await.is_err());
     }
 
     #[tokio::test]
@@ -807,7 +842,8 @@ mod tests {
             tool_hooks: None,
             retained_inputs: Vec::new(),
         };
-        let prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
+        let mut checkout = checkout_for_agent(&agent, &store, "", &HashMap::new()).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &HashMap::new())
             .await
             .unwrap();
         let required = prepared
@@ -816,10 +852,10 @@ mod tests {
             .find(|output| !output.optional)
             .unwrap();
         std::fs::write(&required.path, "content").unwrap();
-        let produced = commit_agent(&prepared, &store).await.unwrap();
+        let produced = commit_agent(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://a.md"]);
-        assert!(store.data_uri("artifact://a.md").await.is_ok());
-        assert!(store.data_uri("artifact://b.md").await.is_err());
+        assert!(checkout.data_uri("artifact://a.md").await.is_ok());
+        assert!(checkout.data_uri("artifact://b.md").await.is_err());
     }
 
     #[tokio::test]
@@ -843,7 +879,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         assert_eq!(prepared.system_prompt(), "custom override prompt");
@@ -867,7 +904,8 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let mut prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let mut prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         prepared.cwd = "/work".to_string();
@@ -908,7 +946,8 @@ mod tests {
             ("value".to_string(), value.to_string()),
             ("sentinel".to_string(), "stage-env".to_string()),
         ]);
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
+        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
+        let prepared = prepare_agent(&agent, &store, &checkout, "", &fw)
             .await
             .unwrap();
         let done = prepared.done_check.unwrap();

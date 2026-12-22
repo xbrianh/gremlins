@@ -2,10 +2,9 @@
 use super::bindings;
 use super::contracts::check_writer;
 use super::contracts::is_file_artifact;
-use super::contracts::{Checkout, MissingArtifact, StateError, StateStore};
+use super::contracts::{MissingArtifact, StateError, StateStore};
 use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
-use super::filesystem::{FileSystemStateStore, StateRoot};
-use super::scoping::ScopedFileSystemStateStore;
+use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -269,43 +268,6 @@ impl FileSystemStateStore {
             &mut registry,
         );
         Ok(registry)
-    }
-
-    /// Produce a localized store containing only the given keys.
-    pub async fn checkout_registry(
-        &self,
-        keys: &[String],
-    ) -> Result<Checkout, Box<dyn std::error::Error>> {
-        let temp_dir = std::sync::Arc::new(tempfile::TempDir::new()?);
-        let artifact_dir = temp_dir.path().join("artifacts");
-        tokio::fs::create_dir_all(&artifact_dir).await?;
-        let new_store = FileSystemStateStore {
-            writers: self.writers.clone(),
-            root: StateRoot::Checkout(temp_dir),
-        };
-        let mut allowed = HashSet::new();
-
-        for key in keys {
-            let uri = Uri::parse(key).map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid key URI {key:?}: {e}"),
-                ))
-            })?;
-            let path = new_store.path_for_uri(&uri).await?;
-            if self.copy_bound_to(key, Path::new(&path)).await? {
-                new_store.commit(key, &path).await?;
-            }
-            allowed.insert(key.clone());
-        }
-
-        Ok(Checkout {
-            store: Box::new(ScopedFileSystemStateStore {
-                inner: new_store,
-                allowed_keys: allowed,
-            }),
-            artifact_dir,
-        })
     }
 
     /// Seed a forked child's registry from this parent, remapping file paths

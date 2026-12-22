@@ -32,6 +32,7 @@ use crate::executor::chat_conversation::{
     conversation_uri, persist_chat_conversation_turn, persist_compacted_conversation_with_context,
     read_chat_conversation_with_context,
 };
+use crate::executor::checkout::Checkout;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::{stage_failed, RunError};
 #[cfg(test)]
@@ -168,7 +169,7 @@ pub(crate) async fn run_agent_with_client(
     let framework_subs = gremlin.framework_subs(&agent.name);
     let loop_iter = gremlin.loop_iter.clone();
 
-    let (mut prepared, checkout) = match preparation {
+    let (mut prepared, mut checkout) = match preparation {
         Some(preparation) => preparation,
         None => {
             let checkout_keys = collect_checkout_keys(
@@ -182,16 +183,14 @@ pub(crate) async fn run_agent_with_client(
             .await
             .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
 
-            let checkout = gremlin
-                .state
-                .checkout_registry(&checkout_keys)
+            let checkout = Checkout::new(gremlin.state.store_ref(), &checkout_keys)
                 .await
                 .map_err(|error| stage_failed(&agent.name, error))?;
 
             let prepared = prepare_agent(
                 agent,
                 gremlin.state.store_ref(),
-                checkout.store.as_ref(),
+                &checkout,
                 &loop_iter,
                 &framework_subs,
             )
@@ -201,7 +200,7 @@ pub(crate) async fn run_agent_with_client(
         }
     };
 
-    let artifact_dir = checkout.artifact_dir.clone();
+    let artifact_dir = checkout.artifact_dir().to_path_buf();
     prepared.cwd = gremlin.cwd().to_string_lossy().into_owned();
     prepared.artifact_dir = artifact_dir.to_string_lossy().into_owned();
 
@@ -534,7 +533,7 @@ pub(crate) async fn run_agent_with_client(
             return Err(RunError::Cancelled);
         }
 
-        let produced_keys = commit_agent(&prepared, checkout.store.as_ref())
+        let produced_keys = commit_agent(&prepared, &mut checkout)
             .await
             .map_err(|error| agent_commit_err(error, &prepared.name))?;
 

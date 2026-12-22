@@ -367,14 +367,20 @@ Artifacts are the only communication channel between stages (§3.1). Every
 artifact lives in an **artifact registry** — a key-value store that maps
 artifact URIs (`artifact://plan.md`) to filesystem paths or inline content.
 
-### 4.1 One trait, two roles
+### 4.1 Storage and artifact readers
 
 The `StateStore` trait is the unified storage backend. It provides both
 state.json operations (read, patch, lock) and artifact operations (content
 lookup, URI resolution, registration, path resolution, file-existence
-checks, and file copy) through a single trait. There is no separate
-"localized" companion trait — the filesystem-scoped operations are part of
-`StateStore` itself.
+checks, and byte import/export) through a single backend seam. Checkout is
+not a backend: `executor/checkout.rs` owns a private temporary workspace,
+key admission and local registration, without implementing `StateStore`.
+
+`ArtifactRead` is the narrow shared reader (`data_uri` and `content`). Stores
+implement it through a blanket implementation; checkout reads its actual
+local bindings directly. Both use the same UTF-8 and optional dotted JSON
+selection decoder. Byte export uses `StateStore::copy_bound_to`, not text
+content decoding.
 
 Named blobs are whole values: `read_blob(name)` blocks and returns all bytes,
 with a NotFound I/O error for a missing blob. `publish_blob_if_absent(name, bytes)`
@@ -507,8 +513,8 @@ The store has two consumers with different needs:
 - **Agent stages** must be constrained. An agent that can see every artifact
   in the registry can read files it was never meant to see. Section 3 says
   each agent gets exactly the information it needs and nothing else. To
-  enforce this, agent stages receive a **checkout** — a scoped, temporary
-  `StateStore` containing only the stage's declared bind and interpolation keys.
+  enforce this, agent stages receive a **checkout** — an executor-owned
+  temporary workspace admitting only the stage's declared artifact keys.
 - **Exec stages** also use a checkout. They run shell commands and need
   filesystem access to artifacts. The checkout gives them a scoped directory
   containing only their declared inputs.
@@ -521,37 +527,47 @@ The store has two consumers with different needs:
 
 ### 4.2 Checkout as the canonical entry point for stages
 
-`StateStore::checkout_registry(&keys)` creates a scoped `StateStore` in a
-temporary directory. For each key:
+`Checkout::new(store, &keys)` validates the entire request before allocating
+files or exporting bytes. It rejects unsafe paths and prepares exact-key
+slots using URI paths beneath its canonical private artifacts directory.
+It calls the source store's `copy_bound_to` exactly once per distinct key.
+Bound payloads are copied byte-for-byte; an unbound key leaves an admitted
+output path but creates neither a placeholder file nor a binding. Missing
+bound files and other export failures fail construction and drop the workspace.
 
-- If the key is already registered, the artifact file (or content) is copied
-  into the checkout.
-- If the key is not yet registered, an empty placeholder path is created so
-  the stage can write the file. The stage's `commit_agent` / `commit_exec`
-  then registers it.
+Admission and registration are separate. `path_for_uri` returns an admitted
+slot; `keys`, `data_uri` and `localized_file` expose only actual bindings.
+Writing a slot does not register it. Local `commit` checks admission, accepts
+an identical binding and rejects conflicting rebinding. `commit_agent` /
+`commit_exec` verify outputs and return the exact produced-key list.
 
-After the stage completes, `merge_registry` copies the checkout's new
-artifacts back into the main store. The checkout directory is discarded.
+After successful local commit, the runner transfers checkout ownership to
+`Gremlin::publish_primitive_outputs`. Gremlin resolves only that produced
+list, preserving order and duplicates, and submits one publication combining
+those outputs with cursor completion—even for an empty list. It does not
+merge all checkout bindings or republish inputs. The registered storage job
+retains the checkout through installation or early return, so caller
+cancellation cannot remove queued or running source files prematurely.
 
-Agent and exec stages **must** use checkout to move objects into the
-registry. The checkout is what guarantees that:
-
-1. The stage cannot discover artifacts outside its declared inputs.
-2. The stage cannot read or write files in the main artifact directory.
-3. The `artifact_dir` path injected into the agent's system prompt points
-   into the checkout, not the main store.
+Agent and exec artifact paths, including the agent's injected `artifact_dir`,
+point into this private workspace rather than the main artifact directory.
+Checkout admission restricts artifact lookup and registration; it is not an
+OS sandbox for arbitrary shell commands.
 
 ### 4.3 Why checkout exists
 
-The `FileSystemStateStore` is the single filesystem-backed implementation of
-`StateStore`. The alternative — forcing agent and exec stages to never touch
-the filesystem and instead call store APIs for every read and write — is too
-constraining. Agents already have filesystem tools (Read, Write, Edit, Bash);
-exec stages run arbitrary shell commands. Both need real files to work with.
+Filesystem and memory stores provide storage; neither needs to become a
+stage workspace. Agents already have filesystem tools (Read, Write, Edit,
+Bash), and exec stages run shell commands. Checkout gives both real private
+files while leaving the main store authoritative and storage unaware of
+stage admission or local registration.
 
-Checkout gives them real files, scoped to exactly what they should see. The
-main store remains the authoritative store; checkouts are transient
-workspaces.
+Land preparation uses the same private checkout for command and filepath
+substitution against committed inputs, but never publishes edits. Its
+`LandPrepared` owner must stay alive through shell completion. Retained-input
+resume seeding likewise keeps checkout ownership through the last copy into
+the successor store; a localized path alone carries no workspace ownership.
+Dropping the owner removes the transient files.
 
 ## 5. Boss gremlins and chained workflows
 

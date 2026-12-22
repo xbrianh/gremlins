@@ -4,14 +4,15 @@ use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::client::Client;
 use crate::definition::ExecutorStage;
 use crate::executor::agent_runner::{agent_prepare_err, prepare_agent, AgentPrepared};
+use crate::executor::checkout::Checkout;
 use crate::executor::gremlin::{Gremlin, RuntimeConfig};
-use crate::executor::state::contracts::{Checkout, StateStore};
+use crate::executor::state::contracts::StateStore;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 
 pub(crate) struct AgentClient {
     pub(crate) client: Client,
-    pub(crate) preparation: Option<(AgentPrepared, Checkout)>,
+    pub(in crate::executor) preparation: Option<(AgentPrepared, Checkout)>,
 }
 
 impl From<Client> for AgentClient {
@@ -52,15 +53,13 @@ impl Gremlin {
         )
         .await
         .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
-        let checkout = self
-            .state
-            .checkout_registry(&checkout_keys)
+        let checkout = Checkout::new(self.state.store_ref(), &checkout_keys)
             .await
             .map_err(|error| RunError::stage_failed(&agent.name, error))?;
         let prepared = prepare_agent(
             agent,
             self.state.store_ref(),
-            checkout.store.as_ref(),
+            &checkout,
             &self.loop_iter,
             &framework_subs,
         )

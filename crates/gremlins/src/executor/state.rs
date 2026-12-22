@@ -2,10 +2,10 @@
 //!
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! selects and constructs stores; `filesystem` implements them using `durable`
-//! persistence primitives, `artifacts` registry operations, and `scoping` access
-//! restrictions. Private `bindings` owns pure effective-read, reconciliation and
-//! publication rules over in-memory maps. `progress` owns pure cursor/output
-//! publication planning; Gremlin owns target association and completion decisions.
+//! persistence primitives and `artifacts` registry operations. Private `bindings`
+//! owns pure effective-read, reconciliation and publication rules over in-memory
+//! maps. `progress` owns pure cursor/output publication planning; Gremlin owns
+//! target association and completion decisions.
 //! Private `staging` owns payload preparation, locked physical reads, append and
 //! checkpoint installation, retaining registry then checkpoint guards through
 //! payload retention; `resume` owns definition/state recovery transactions.
@@ -29,7 +29,7 @@ mod backend;
 mod blob_names;
 pub(super) use blob_names::{definition_alias_present, read_definition_archive};
 pub mod contracts;
-use contracts::{Checkout, MissingArtifact, StateError, StateStore};
+use contracts::{MissingArtifact, StateError, StateStore};
 
 mod artifacts;
 mod bindings;
@@ -42,8 +42,6 @@ mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]
 pub(crate) mod watch_fixture;
-pub use fields::{default_for, field_names, now_stamp};
-mod scoping;
 pub(crate) use durable::attempt_dir_path;
 pub(super) use durable::discover_open_attempts;
 #[cfg(test)]
@@ -55,9 +53,31 @@ pub use durable::{
 };
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
+pub use fields::{default_for, field_names, now_stamp};
 pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::{resolve_state_file, FileSystemStateStore};
-use scoping::delegate;
+macro_rules! delegate {
+    (pub $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*) -> $ret:ty) => {
+        pub fn $name(&self $(, $arg: $aty)*) -> $ret {
+            self.$field.$name($($arg),*)
+        }
+    };
+    (pub $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*)) => {
+        pub fn $name(&self $(, $arg: $aty)*) {
+            self.$field.$name($($arg),*)
+        }
+    };
+    (pub $field:ident, async fn $name:ident(&self $(, $arg:ident: $aty:ty)*) -> $ret:ty) => {
+        pub async fn $name(&self $(, $arg: $aty)*) -> $ret {
+            self.$field.$name($($arg),*).await
+        }
+    };
+    (pub(crate) $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*) -> $ret:ty) => {
+        pub(crate) fn $name(&self $(, $arg: $aty)*) -> $ret {
+            self.$field.$name($($arg),*)
+        }
+    };
+}
 mod history;
 pub(in crate::executor) use history::{planning_projection, read_planning_state};
 #[cfg(test)]
@@ -309,7 +329,6 @@ impl StateData {
     delegate!(pub store, async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>);
     delegate!(pub store, async fn keys(&self) -> Vec<String>);
     delegate!(pub store, async fn fork(&self, child_gremlin_id: &str) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
-    delegate!(pub store, async fn checkout_registry(&self, keys: &[String]) -> Result<Checkout, Box<dyn std::error::Error>>);
 
     // --- methods with guards that stay on StateData ---
 
@@ -1165,24 +1184,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bound_regular_files_preserves_operational_errors_and_checkout_restrictions() {
+    async fn bound_regular_files_preserves_operational_errors() {
         let (tmp, _) = setup_registry();
         let store = FileSystemStateStore::from_path(tmp.path().to_owned());
         let keys = [
             "artifact://first".to_string(),
             "artifact://second".to_string(),
         ];
-        let checkout = store.checkout_registry(&keys[..1]).await.unwrap();
-        assert_eq!(
-            checkout
-                .store
-                .bound_regular_files(&keys[..1])
-                .await
-                .unwrap(),
-            std::collections::HashSet::new()
-        );
-        assert!(checkout.store.bound_regular_files(&keys).await.is_err());
-
         // A self-referential symlink deterministically fails metadata lookup,
         // including when tests run with elevated filesystem permissions.
         let cyclic = tmp.path().join("cycle");
@@ -1548,64 +1556,100 @@ mod tests {
     // --- checkout tests ---
 
     #[tokio::test]
-    async fn test_filesystem_checkout_cases() {
-        let cases = [
-            (
-                "subset",
-                vec![("a", "content-a"), ("b", "content-b"), ("c", "content-c")],
-                vec!["a", "c"],
-            ),
-            ("empty_keys", vec![("a", "content-a")], vec![]),
-            (
-                "isolated_directory",
-                vec![("secret", "classified")],
-                vec!["secret"],
-            ),
+    async fn test_filesystem_and_memory_checkout_cases() {
+        use crate::executor::checkout::Checkout;
+        use contracts::ArtifactRead;
+
+        let files = [
+            ("a", &b"\0\xffcontent-a"[..]),
+            ("b", &b"content-b\x80"[..]),
+            ("c", &b"\xfecontent-c\0"[..]),
         ];
-        for (name, files, selected) in cases {
+        for (name, selected) in [
+            ("exact", vec!["a", "b", "c"]),
+            ("subset", vec!["a", "c"]),
+            ("empty_keys", vec![]),
+        ] {
             let (_tmp, artifact_dir) = setup_registry();
-            let store =
+            let filesystem =
                 FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
-            for (key, value) in &files {
-                write_file(&store, key, value).await;
-            }
-            let keys: Vec<_> = selected
-                .iter()
-                .map(|key| format!("artifact://{key}"))
-                .collect();
-            let Checkout {
-                store: localized,
-                artifact_dir,
-            } = store.checkout_registry(&keys).await.unwrap();
-            for (key, value) in files {
-                let uri = format!("artifact://{key}");
-                assert_eq!(
-                    localized.data_uri(&uri).await.is_ok(),
-                    selected.contains(&key),
-                    "{name}: registration {key}"
-                );
-                if selected.contains(&key) {
-                    assert_eq!(
-                        contracts::ArtifactRead::content(localized.as_ref(), &uri, None)
-                            .await
-                            .unwrap(),
-                        value,
-                        "{name}: content {key}"
-                    );
+            let memory = memory_store::MemoryStore::default();
+            for store in [&filesystem as &dyn StateStore, &memory as &dyn StateStore] {
+                for (key, bytes) in files {
+                    store
+                        .write_bound_bytes(
+                            &Uri::parse(&format!("artifact://{key}")).unwrap(),
+                            bytes,
+                        )
+                        .await
+                        .unwrap();
                 }
+                let keys: Vec<_> = selected
+                    .iter()
+                    .map(|key| format!("artifact://{key}"))
+                    .collect();
+                let mut checkout = Checkout::new(store, &keys).await.unwrap();
+                let mut actual = checkout.keys().await;
+                actual.sort();
+                assert_eq!(actual, keys, "{name}: exact selected registrations");
+                for (key, bytes) in files {
+                    let uri = format!("artifact://{key}");
+                    assert_eq!(
+                        checkout.data_uri(&uri).await.is_ok(),
+                        selected.contains(&key),
+                        "{name}: registration {key}"
+                    );
+                    if selected.contains(&key) {
+                        let path = checkout.localized_file(&uri).await.unwrap();
+                        assert_eq!(
+                            std::fs::read(&path).unwrap(),
+                            bytes,
+                            "{name}: binary content {key}"
+                        );
+                        assert!(path
+                            .starts_with(std::fs::canonicalize(checkout.artifact_dir()).unwrap()));
+                        std::fs::write(path, b"changed locally").unwrap();
+                        assert_eq!(
+                            store.read_bound_bytes(&uri).await.unwrap(),
+                            bytes,
+                            "{name}: source isolation {key}"
+                        );
+                    } else {
+                        assert!(checkout.localized_file(&uri).await.is_err());
+                        assert!(checkout
+                            .path_for_uri(&Uri::parse(&uri).unwrap())
+                            .await
+                            .is_err());
+                    }
+                }
+                let denied = Uri::parse("artifact://unselected-output").unwrap();
+                assert!(checkout.path_for_uri(&denied).await.is_err());
+                let output = checkout.artifact_dir().join("unselected-output");
+                std::fs::write(&output, b"output").unwrap();
+                assert!(checkout
+                    .commit(&denied.to_string(), output.to_str().unwrap())
+                    .await
+                    .is_err());
+                assert!(checkout.data_uri(&denied.to_string()).await.is_err());
+                assert!(store.data_uri(&denied.to_string()).await.is_err());
+                let mut after = checkout.keys().await;
+                after.sort();
+                assert_eq!(
+                    after, keys,
+                    "{name}: denied output leaves registrations unchanged"
+                );
+                assert_ne!(
+                    checkout.artifact_dir(),
+                    filesystem.artifact_dir(),
+                    "{name}: different directory"
+                );
+                assert!(
+                    !checkout
+                        .artifact_dir()
+                        .starts_with(filesystem.artifact_dir()),
+                    "{name}: isolated directory"
+                );
             }
-            if selected.is_empty() {
-                assert!(localized.keys().await.is_empty(), "{name}: empty checkout");
-            }
-            assert_ne!(
-                artifact_dir,
-                store.artifact_dir(),
-                "{name}: different directory"
-            );
-            assert!(
-                !artifact_dir.starts_with(store.artifact_dir()),
-                "{name}: isolated directory"
-            );
         }
     }
 
@@ -2532,28 +2576,30 @@ mod native_storage_tests {
             let parent = FileSystemStateStore::from_path(dir.path().to_path_buf());
             let state_path = dir.path().join("state.json");
             std::fs::write(&state_path, b"{}").unwrap();
-            let checkout = parent.checkout_registry(&[]).await.unwrap();
-            checkout.store.write_state(&Map::new()).unwrap();
-            let checkout_path = checkout.artifact_dir.parent().unwrap().to_owned();
-            let registry_checkout = parent
-                .checkout_registry(&["artifact://key".into()])
-                .await
-                .unwrap();
-            let publication_checkout = parent.checkout_registry(&[]).await.unwrap();
-            let registry_path = registry_checkout.artifact_dir.parent().unwrap().to_owned();
-            let publication_path = publication_checkout
-                .artifact_dir
-                .parent()
-                .unwrap()
-                .to_owned();
-            let source_checkout = parent
-                .checkout_registry(&["artifact://produced".into()])
-                .await
-                .unwrap();
-            let source_path = source_checkout.artifact_dir.parent().unwrap().to_owned();
+            let checkout =
+                FileSystemStateStore::create("queued-checkpoint", &Map::new(), true).unwrap();
+            let registry_checkout =
+                FileSystemStateStore::create("queued-registry", &Map::new(), true).unwrap();
+            let publication_checkout =
+                FileSystemStateStore::create("queued-publication", &Map::new(), true).unwrap();
+            let checkout_path = checkout.root_dir().to_owned();
+            let registry_path = registry_checkout.root_dir().to_owned();
+            let publication_path = publication_checkout.root_dir().to_owned();
+            let checkout_writers = checkout.writers.clone();
+            let registry_writers = registry_checkout.writers.clone();
+            let publication_writers = publication_checkout.writers.clone();
+            let mut source_checkout =
+                crate::executor::checkout::Checkout::new(&parent, &["artifact://produced".into()])
+                    .await
+                    .unwrap();
+            let source_path = source_checkout.artifact_dir().to_owned();
             let source_binding = source_checkout
-                .store
-                .write_bound_bytes(&Uri::parse("artifact://produced").unwrap(), b"output")
+                .path_for_uri(&Uri::parse("artifact://produced").unwrap())
+                .await
+                .unwrap();
+            std::fs::write(&source_binding, b"output").unwrap();
+            source_checkout
+                .commit("artifact://produced", &source_binding)
                 .await
                 .unwrap();
             let source_file = PathBuf::from(&source_binding);
@@ -2567,7 +2613,7 @@ mod native_storage_tests {
                 .unwrap();
             let memory_checkpoint = memory.read_checkpoint().unwrap();
             let parent_version = parent.read_checkpoint().unwrap().version().clone();
-            let checkout_version = checkout.store.read_checkpoint().unwrap().version().clone();
+            let checkout_version = checkout.read_checkpoint().unwrap().version().clone();
             let (entered, started) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
             let gate = tokio::task::spawn_blocking(move || {
@@ -2584,7 +2630,7 @@ mod native_storage_tests {
                 br#"{"updated":true}"#.to_vec(),
                 replacements.clone(),
             ));
-            let mut checkout_write = Box::pin(checkout.store.replace_checkpoint_with_replacements(
+            let mut checkout_write = Box::pin(checkout.replace_checkpoint_with_replacements(
                 checkout_version,
                 br#"{"updated":true}"#.to_vec(),
                 replacements,
@@ -2601,13 +2647,10 @@ mod native_storage_tests {
             drop(memory_write);
             assert!(futures::poll!(parent_write.as_mut()).is_pending());
             assert!(futures::poll!(checkout_write.as_mut()).is_pending());
-            let mut registry_write = Box::pin(
-                registry_checkout
-                    .store
-                    .commit("artifact://key", "https://output"),
-            );
+            let mut registry_write =
+                Box::pin(registry_checkout.commit("artifact://key", "https://output"));
             let mut publication_write = Box::pin(crate::executor::gremlin::publish_outputs(
-                publication_checkout.store.as_ref(),
+                &publication_checkout,
                 crate::executor::gremlin::PublicationBatch::Primitive(outputs, source_checkout),
                 &[],
                 None,
@@ -2623,15 +2666,25 @@ mod native_storage_tests {
             drop(checkout);
             let mut drain = Box::pin(parent.drain_writers());
             let mut memory_drain = Box::pin(memory_sibling.drain_writers());
+            let mut checkout_drain = Box::pin(checkout_writers.drain());
+            let mut registry_drain = Box::pin(registry_writers.drain());
+            let mut publication_drain = Box::pin(publication_writers.drain());
             assert!(futures::poll!(drain.as_mut()).is_pending());
             assert!(futures::poll!(memory_drain.as_mut()).is_pending());
+            assert!(futures::poll!(checkout_drain.as_mut()).is_pending());
+            assert!(futures::poll!(registry_drain.as_mut()).is_pending());
+            assert!(futures::poll!(publication_drain.as_mut()).is_pending());
             assert!(checkout_path.join("state.json").is_file());
             assert!(registry_path.is_dir());
             assert!(publication_path.is_dir());
+            assert!(source_path.is_dir());
             assert!(source_file.is_file());
             release.send(()).unwrap();
             drain.await;
             memory_drain.await;
+            checkout_drain.await;
+            registry_drain.await;
+            publication_drain.await;
             gate.await.unwrap();
             assert_eq!(
                 memory.read_checkpoint().unwrap().bytes(),

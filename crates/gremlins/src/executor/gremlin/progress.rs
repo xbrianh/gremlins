@@ -1,6 +1,7 @@
 use super::*;
+use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{
-    CancellationToken, Checkout, CheckpointDestination, CheckpointSnapshot, WriterLease,
+    ArtifactRead, CancellationToken, CheckpointDestination, CheckpointSnapshot, WriterLease,
 };
 
 pub(in crate::executor) enum PublicationBatch {
@@ -108,8 +109,7 @@ impl Gremlin {
             frame = child;
         }
         async {
-            let outputs =
-                Self::resolve_publication_sources(checkout.store.as_ref(), produced_keys).await?;
+            let outputs = Self::resolve_publication_sources(&checkout, produced_keys).await?;
             publish_outputs(
                 store,
                 PublicationBatch::Primitive(outputs, checkout),
@@ -122,14 +122,13 @@ impl Gremlin {
         .map_err(publication_error)
     }
 
-    pub(super) async fn resolve_publication_sources(
-        source: &dyn StateStore,
+    pub(super) async fn resolve_publication_sources<R: ArtifactRead + ?Sized>(
+        source: &R,
         keys: &[String],
     ) -> Result<Vec<(String, String)>, StateError> {
         let mut outputs = Vec::with_capacity(keys.len());
         for key in keys {
-            let uri = source
-                .data_uri(key)
+            let uri = ArtifactRead::data_uri(source, key)
                 .await
                 .map_err(|error| StateError::Other(error.to_string()))?;
             outputs.push((key.clone(), uri));

@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::{Gremlin, InactiveRunClaim};
 use crate::config;
 use crate::definition::{ResolvedModelSelection, StaticDefinition};
+use crate::executor::checkout::Checkout;
 use crate::executor::state;
 use crate::executor::RunError;
 
@@ -335,7 +336,7 @@ impl Gremlin {
                 }
                 seed.keys.clone()
             };
-            match self.state.store_ref().checkout_registry(&keys).await {
+            match Checkout::new(self.state.store_ref(), &keys).await {
                 Ok(checkout) => Some(checkout),
                 Err(error) => return Err((Box::new(self), RunError::Message(error.to_string()))),
             }
@@ -393,11 +394,8 @@ impl Gremlin {
         }
     }
 
-    async fn import_retained_inputs(
-        &self,
-        retained: &state::contracts::Checkout,
-    ) -> Result<(), RunError> {
-        for key in retained.store.keys().await {
+    async fn import_retained_inputs(&self, retained: &Checkout) -> Result<(), RunError> {
+        for key in retained.keys().await {
             let file = retained
                 .localized_file(&key)
                 .await

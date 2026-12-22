@@ -26,7 +26,8 @@ semantics. Keep those seams intact.
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/progress.rs` | Worker-owned cursor transitions, primitive/branch publication orchestration and exact-path completion predicate. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (pure cursor/output planning), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention), `scoping` (key-restricted checkouts). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (pure cursor/output planning), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
 | `accounting/` | `journal` owns checkpoint format and inclusion, validation, deduplication, replay, complete state encoding, RunUsage and guarded conflict retries over generic storage; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
@@ -339,17 +340,19 @@ stage inputs taking precedence. Storage only places bytes or copies files.
 Every `state.json` mutation goes through `write_state` or `locked_update`
 under an advisory flock; reads are lock-free snapshot reads because every
 mutation is rename-atomic. `StateStore` merges state I/O and the artifact
-registry into one backend seam, so tests can substitute an in-memory or
-scoped store.
+registry into one backend seam, so tests can substitute an in-memory store.
+Checkout is executor policy, not a storage backend or forwarding store.
 
-`StateStore::read_bound_bytes` owns binding lookup, scoped admission and exact
+`StateStore::read_bound_bytes` owns binding lookup and exact
 payload bytes, without text interpretation or following payload contents as URIs.
 Both backends share the state-private local path reader in `state/artifacts.rs`;
 memory alone decodes its own percent-encoded binary payload format. Missing bindings
 or referenced files return `MissingArtifact` with the original key. The blanket
-`ArtifactRead::content` reads bytes once, decodes UTF-8 and applies optional dotted
-JSON object-key selection. Interpolation, run queries and content helpers use that
-reader; storage does not select JSON or decode text for these queries.
+`ArtifactRead::content` reads bytes once and calls the shared
+`decode_artifact_content` decoder for UTF-8 and optional dotted JSON object-key
+selection. Checkout implements `ArtifactRead` directly over its actual local
+bindings and uses that same decoder. Interpolation, run queries and content helpers
+use this narrow reader; checkout does not implement `StateStore`.
 
 `StateStore::write_bound_bytes` places exact bytes, including empty or non-UTF-8
 payloads, and returns the resulting opaque binding. Text callers own encoding
@@ -367,9 +370,8 @@ registered, guarded map edit as commit, without a separate payload map or pre-re
 
 `StateStore::copy_into_registry` defaults to reading exact bytes from the source and awaiting
 `write_bound_bytes`. Filesystem stores instead use `tokio::fs::copy` directly,
-preserving permissions. Scoped stores check the destination key before any write
-or copy source I/O, then delegate the exact operation to their inner store;
-publication and counting wrappers likewise forward both operations unchanged.
+preserving permissions. Publication and counting wrappers forward both operations
+unchanged; checkout owns its own admission and local registration instead.
 `StateStore::copy_bound_to` exports an exact bound payload to a caller-owned private
 path with an existing parent, distinct from the source. Storage looks up the effective
 binding once on its exact backing; only an unbound key returns false without touching
@@ -377,15 +379,29 @@ the destination. Missing sources, invalid inline data and I/O failures are error
 Filesystem and memory copy local bindings directly with `tokio::fs::copy`, retaining
 relative-path interpretation and permissions; memory alone decodes its inline binary
 format and writes those bytes, without a memory guard across I/O. No remote fetching,
-text conversion, payload URI following or source registry mutation occurs. Scoped
-stores reject forbidden keys before lookup or I/O; publication and counting wrappers
-forward unchanged. There is no StateData export adapter.
+text conversion, payload URI following or source registry mutation occurs.
+Publication and counting wrappers forward unchanged. There is no StateData export
+adapter or scoped-store admission layer.
 
-Checkout localization parses each requested key and prepares its canonical private
-destination through the new store's `path_for_uri`, then exports once through the
-source's `copy_bound_to`. It commits only successful exports. Unbound slots remain
-allowed but unregistered. The checkout retains its private root and shared writer
-group; errors propagate and drop the incomplete workspace.
+`Checkout::new` validates every requested key before allocating files or exporting
+bytes, stripping leading slashes and rejecting empty filenames, traversal and
+other unsafe paths. Exact-key slots preserve nested URI filenames beneath the
+canonical private artifacts directory. Each distinct key gets exactly one source
+`copy_bound_to` call. Successful exports become actual local bindings; unbound keys
+remain admitted output slots without placeholder files or registration. Errors
+propagate and drop the incomplete workspace. Checkout owns its `TempDir`, admission
+slots and bindings, not a store or writer group.
+
+`path_for_uri` checks admission and returns the slot, not a binding. `keys`,
+`data_uri` and `localized_file` expose actual registrations only. Writing a file
+does not register it; local `commit` checks admission, accepts only the prepared
+path, permits identical repeats and rejects arbitrary bindings. Local registration never
+mutates the source store. Admission controls artifact operations, not arbitrary
+shell access through an OS sandbox.
+
+`LandPreparation::prepare` uses this private checkout for committed-input command
+and filepath substitution and never publishes edits. `LandPrepared` owns the
+checkout and must stay alive through shell completion; dropping it removes files.
 
 Private `state/bindings.rs` owns backend-independent effective binding reads,
 explicit single-key edits, existing-override reconciliation and publication planning
@@ -428,8 +444,8 @@ staging or cursor dependencies; callers do not interpret overrides.
 `replace_checkpoint(&version, bytes)` conditionally replaces that checkpoint only
 when its current contents still match. Comparison and replacement use the same
 existing writer lock as other state mutations. Successful replacement is durable
-through file sync, atomic rename and directory sync before returning. Scoped and
-test wrappers delegate both operations unchanged; storage does not interpret
+through file sync, atomic rename and directory sync before returning. Forwarding
+test stores delegate both operations unchanged; storage does not interpret
 checkpoint fields or own lifecycle policy.
 
 `Gremlin::publish_primitive_outputs` in `gremlin/progress.rs` receives exactly the
@@ -438,11 +454,13 @@ from checkout keys, bindings or permissions. After successful local commit, runn
 transfer the exact owned checkout and supply only stage-specific storage error
 conversion. Gremlin checks its cancellation token before observing its own current
 cursor, follows only enclosing sequence child frames, and resolves each selected
-key once through the checkout's scoped store `data_uri`, preserving order and
+key once through the checkout's `ArtifactRead::data_uri`, preserving order and
 duplicates without interpreting the opaque URI. Resolution and destination failures
 share the runner's once-only stage-specific conversion. Gremlin submits the
 checkout with owned key/URI pairs on its exact retained backing with that same
-token, including for empty produced lists. The registered job retains the checkout
+token, including for empty produced lists. This is one exact produced-output and
+cursor-completion publication, not a merge of checkout bindings or inputs. The
+registered job retains the checkout
 through locked installation or any early return; abandoning the caller cannot
 remove queued or running source files.
 Submitted captures drop before registration releases, even on queued abandonment.
@@ -628,8 +646,8 @@ The registry is URI-based (`artifact://scope/key`). `is_registered_uri`
 accepts both a bare key and its `artifact://` form because pipelines
 spell guards/stop conditions either way. Successful `data_uri(key)` resolution
 is the single-key registration check: an effective binding counts regardless of
-its string value or whether a referenced file exists. Scoped lookups enforce
-checkout permissions before resolving the binding.
+its string value or whether a referenced file exists. Checkout admission alone
+never counts as registration: its reader resolves only actual local bindings.
 
 `StateStore::bound_regular_files` owns checked binding lookup and physical file
 metadata on the exact backing. Each batch reads one current effective registry
@@ -637,8 +655,8 @@ image, including empty requests, merging current checkpoint overrides without
 history replay. Broken registry reads and operational metadata errors propagate;
 unbound keys, missing files and non-regular files contribute nothing. Metadata
 follows symlinks, never reads payloads or probes unrequested bindings. Memory-owned
-inline binary bindings are bytes, not filenames. Scoped checkouts preflight every
-requested key before delegating one batch.
+inline binary bindings are bytes, not filenames. This is a backing-store query,
+not a checkout operation.
 
 `GremlinView::missing_artifacts` awaits that single batch on its retained backing
 and subtracts the present set from the original request, preserving order and
@@ -702,7 +720,7 @@ the successor afterward (including import failures). Parallel publishes exit 1
 on that worker and awaits cleanup before returning the combined diagnostics;
 it records parent branch admission only after successful seeding. The child claim
 remains held through preparation and registration, including successor handoff.
-Nonhistorical child seeding retains a private scoped checkout across promotion.
+Nonhistorical child seeding retains an executor-private checkout across promotion.
 Gremlin iterates its registered keys and asks `Checkout::localized_file` for each
 actual local binding before any edits; the path carries no workspace ownership.
 It refuses an already-bound successor key before writing that key, then awaits

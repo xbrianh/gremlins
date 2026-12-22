@@ -8,6 +8,7 @@ use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ShellResult};
 use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
+use crate::executor::checkout::Checkout;
 use crate::executor::state;
 use crate::executor::state::contracts::{StateStore, StreamWriter};
 use crate::executor::vars;
@@ -145,10 +146,10 @@ pub struct ExecPrepared {
 /// Returns a prepared struct requiring no further registry mutation.
 /// Before calling `run_shell`, the caller must replace `output_corr_id`'s
 /// placeholder with the active invocation's correlation ID.
-pub async fn prepare_exec(
+pub(in crate::executor) async fn prepare_exec(
     exec: &Exec,
     main_state: &dyn StateStore,
-    local_state: &dyn StateStore,
+    local_state: &Checkout,
     loop_iter: &str,
     framework_subs: &HashMap<String, String>,
 ) -> Result<ExecPrepared, ExecError> {
@@ -198,7 +199,7 @@ pub async fn prepare_exec(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && main_state.data_uri(&uri_str).await.is_ok() {
+        if !optional && StateStore::data_uri(main_state, &uri_str).await.is_ok() {
             return Err(ExecError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -369,11 +370,11 @@ pub async fn run_shell(
     }
 }
 
-/// Phase 3: commit produced artifacts into the localized state store.
+/// Phase 3: register produced artifacts in the private workspace.
 /// Non-optional artifacts that are absent abort the stage, except bail URIs.
-pub async fn commit_exec(
+pub(in crate::executor) async fn commit_exec(
     prepared: &ExecPrepared,
-    local_state: &dyn StateStore,
+    local_state: &mut Checkout,
 ) -> Result<Vec<String>, ExecError> {
     let mut produced_keys = Vec::new();
     for (key, uri_str, optional) in &prepared.output_uris {
@@ -401,6 +402,7 @@ pub async fn commit_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::state::FileSystemStateStore;
     use std::fs;
     use std::path::Path;
@@ -409,6 +411,25 @@ mod tests {
         let state_file = artifact_dir.parent().unwrap().join("state.json");
         std::fs::write(&state_file, "{}").unwrap();
         FileSystemStateStore::from_path(state_file.parent().unwrap().to_path_buf())
+    }
+
+    async fn checkout_for_exec(
+        exec: &Exec,
+        store: &dyn StateStore,
+        loop_iter: &str,
+        framework_subs: &HashMap<String, String>,
+    ) -> Checkout {
+        let keys = crate::artifacts::resolve::collect_checkout_keys(
+            store,
+            &exec.interpolation_map,
+            &exec.outputs_map,
+            &exec.options,
+            loop_iter,
+            framework_subs,
+        )
+        .await
+        .unwrap();
+        Checkout::new(store, &keys).await.unwrap()
     }
 
     #[tokio::test]
@@ -429,10 +450,17 @@ mod tests {
         ] {
             exec.outputs_map =
                 HashMap::from([("out".to_string(), format!("artifact://{reference}/out.txt"))]);
-            let prepared =
-                prepare_exec(&exec, &store, &store, "1~outer~3~inner~2", &HashMap::new())
-                    .await
-                    .unwrap();
+            let checkout =
+                checkout_for_exec(&exec, &store, "1~outer~3~inner~2", &HashMap::new()).await;
+            let prepared = prepare_exec(
+                &exec,
+                &store,
+                &checkout,
+                "1~outer~3~inner~2",
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 prepared.output_uris[0].1,
                 format!("artifact://{expected}/out.txt")
@@ -460,7 +488,8 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("out?".to_string(), "artifact://out.txt".to_string())]),
         };
-        let prepared = prepare_exec(&optional_exec, &store, &store, "", &fw)
+        let checkout = checkout_for_exec(&optional_exec, &store, "", &fw).await;
+        let prepared = prepare_exec(&optional_exec, &store, &checkout, "", &fw)
             .await
             .unwrap();
         assert_eq!(prepared.output_uris[0].0, "out");
@@ -473,7 +502,8 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
-        let err = prepare_exec(&non_optional_exec, &store, &store, "", &fw)
+        let checkout = checkout_for_exec(&non_optional_exec, &store, "", &fw).await;
+        let err = prepare_exec(&non_optional_exec, &store, &checkout, "", &fw)
             .await
             .err()
             .expect("expected duplicate-producer error");
@@ -494,10 +524,13 @@ mod tests {
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
-        let err = commit_exec(&prepared, &store).await.unwrap_err();
+        let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
+        let prepared = prepare_exec(&exec, &store, &checkout, "", &fw)
+            .await
+            .unwrap();
+        let err = commit_exec(&prepared, &mut checkout).await.unwrap_err();
         assert!(matches!(err, ExecError::MissingArtifact { .. }));
-        assert!(store.data_uri("artifact://out.txt").await.is_err());
+        assert!(checkout.data_uri("artifact://out.txt").await.is_err());
     }
 
     #[tokio::test]
@@ -514,9 +547,12 @@ mod tests {
             outputs_map: HashMap::from([("out?".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
-        commit_exec(&prepared, &store).await.unwrap();
-        assert!(store.data_uri("artifact://out.txt").await.is_err());
+        let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
+        let prepared = prepare_exec(&exec, &store, &checkout, "", &fw)
+            .await
+            .unwrap();
+        commit_exec(&prepared, &mut checkout).await.unwrap();
+        assert!(checkout.data_uri("artifact://out.txt").await.is_err());
     }
 
     #[tokio::test]
@@ -533,11 +569,14 @@ mod tests {
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
+        let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
+        let prepared = prepare_exec(&exec, &store, &checkout, "", &fw)
+            .await
+            .unwrap();
         fs::write(&prepared.output_paths["out"], "data").unwrap();
-        let produced = commit_exec(&prepared, &store).await.unwrap();
+        let produced = commit_exec(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://out.txt"]);
-        assert!(store.data_uri("artifact://out.txt").await.is_ok());
+        assert!(checkout.data_uri("artifact://out.txt").await.is_ok());
     }
 
     // --- run_shell integration: injection payloads are not executed ---

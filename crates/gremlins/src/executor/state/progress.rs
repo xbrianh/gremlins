@@ -297,6 +297,7 @@ mod tests {
     use super::super::filesystem::FileSystemStateStore;
     use super::*;
     use crate::artifacts::uri::Uri;
+    use crate::executor::checkout::Checkout;
     use crate::executor::gremlin::{publish_outputs, publish_sync, PublicationBatch};
     use serde_json::json;
     use std::path::Path;
@@ -807,9 +808,9 @@ mod tests {
             json!({"name":"read", "type":"exec", "done":false}),
         )
         .unwrap();
-        let checkout = main.checkout_registry(&[input.into()]).await.unwrap();
+        let checkout = Checkout::new(&main, &[input.into()]).await.unwrap();
         assert_eq!(
-            super::super::contracts::ArtifactRead::content(checkout.store.as_ref(), input, None)
+            super::super::contracts::ArtifactRead::content(&checkout, input, None)
                 .await
                 .unwrap(),
             "plan"
@@ -839,17 +840,20 @@ mod tests {
         )
         .unwrap();
         let keys = vec!["artifact://produced".into(), "artifact://optional".into()];
-        let checkout = main.checkout_registry(&keys).await.unwrap();
-        assert!(checkout.store.keys().await.is_empty());
-        checkout
-            .store
-            .write_bound_bytes(&Uri::parse(&keys[0]).unwrap(), b"output")
+        let mut checkout = Checkout::new(&main, &keys).await.unwrap();
+        assert!(checkout.keys().await.is_empty());
+        let path = checkout
+            .path_for_uri(&Uri::parse(&keys[0]).unwrap())
             .await
             .unwrap();
-        assert_eq!(checkout.store.keys().await, keys[..1]);
+        std::fs::write(&path, b"output").unwrap();
+        checkout.commit(&keys[0], &path).await.unwrap();
+        assert_eq!(checkout.keys().await, keys[..1]);
         let outputs = vec![(
             keys[0].clone(),
-            checkout.store.data_uri(&keys[0]).await.unwrap(),
+            super::super::contracts::ArtifactRead::data_uri(&checkout, &keys[0])
+                .await
+                .unwrap(),
         )];
         publish_outputs(
             &main,

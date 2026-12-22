@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use crate::artifacts::resolve::collect_checkout_keys;
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, EventKind};
+use crate::executor::checkout::Checkout;
 use crate::executor::exec_runner::{
     commit_exec, exec_commit_err, exec_prepare_err, prepare_exec, run_shell,
 };
@@ -55,16 +56,14 @@ pub(crate) async fn run_exec(
     .await
     .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
 
-    let checkout = gremlin
-        .state
-        .checkout_registry(&checkout_keys)
+    let mut checkout = Checkout::new(gremlin.state.store_ref(), &checkout_keys)
         .await
         .map_err(|error| RunError::stage_failed(&exec.name, error))?;
 
     let mut prepared = prepare_exec(
         exec,
         gremlin.state.store_ref(),
-        checkout.store.as_ref(),
+        &checkout,
         &loop_iter,
         &framework_subs,
     )
@@ -72,7 +71,7 @@ pub(crate) async fn run_exec(
     .map_err(|e| exec_prepare_err(e, &exec.name))?;
 
     prepared.cwd = gremlin.cwd();
-    prepared.artifact_dir = checkout.artifact_dir.clone();
+    prepared.artifact_dir = checkout.artifact_dir().to_path_buf();
     prepared.env = gremlin.env.clone();
     prepared.base_env = gremlin.runtime_config.base_process_env.clone();
     prepared.gremlin_id = Some(gremlin.id.to_string());
@@ -98,7 +97,7 @@ pub(crate) async fn run_exec(
         return Err(RunError::Cancelled);
     }
 
-    let produced_keys = commit_exec(&prepared, checkout.store.as_ref())
+    let produced_keys = commit_exec(&prepared, &mut checkout)
         .await
         .map_err(|error| exec_commit_err(error, &prepared.name))?;
 

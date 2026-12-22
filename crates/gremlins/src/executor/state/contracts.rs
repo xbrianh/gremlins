@@ -9,7 +9,7 @@ pub use writers::{BlockingWriters, RegisteredCheckpointWriter, WriterLease};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -465,7 +465,7 @@ pub struct StreamChunk {
 pub(crate) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
 
 // ---------------------------------------------------------------------------
-// Checkout
+// Artifact reads
 // ---------------------------------------------------------------------------
 
 /// Read-only artifact access for interpolation and other lookup consumers.
@@ -492,52 +492,38 @@ impl<T: StateStore + ?Sized> ArtifactRead for T {
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
         let bytes = StateStore::read_bound_bytes(self, uri).await?;
-        let text = String::from_utf8(bytes)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        log::debug!("content({:?}) read {} bytes", uri, text.len());
-        if let Some(jp) = json_path {
-            let mut data: serde_json::Value = serde_json::from_str(&text)?;
-            for segment in jp.split('.') {
-                data = data
-                    .get(segment)
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            format!("json path segment {segment:?} not found"),
-                        )
-                    })?
-                    .clone();
-            }
-            Ok(match data {
-                serde_json::Value::String(s) => s,
-                other => other.to_string(),
-            })
-        } else {
-            Ok(text)
-        }
+        decode_artifact_content(bytes, uri, json_path)
     }
 }
 
-/// The result of localizing a registry subset via [`StateStore::checkout_registry`].
-///
-/// The `store` field is the scoped store that only allows access to the
-/// checked-out keys, and `artifact_dir` is where that scoped store writes its
-/// artifacts on disk.
-#[derive(Debug)]
-pub struct Checkout {
-    pub store: Box<dyn StateStore>,
-    pub artifact_dir: PathBuf,
-}
-
-impl Checkout {
-    /// Return the path for a file localized by `checkout_registry` before any edits.
-    /// The returned path borrows no workspace ownership; keep this checkout alive
-    /// while using it.
-    pub(in crate::executor) async fn localized_file(
-        &self,
-        key: &str,
-    ) -> Result<PathBuf, MissingArtifact> {
-        Ok(PathBuf::from(self.store.data_uri(key).await?))
+/// Shared text decoding for storage and executor-local artifact readers.
+pub(in crate::executor) fn decode_artifact_content(
+    bytes: Vec<u8>,
+    uri: &str,
+    json_path: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let text = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    log::debug!("content({:?}) read {} bytes", uri, text.len());
+    if let Some(jp) = json_path {
+        let mut data: serde_json::Value = serde_json::from_str(&text)?;
+        for segment in jp.split('.') {
+            data = data
+                .get(segment)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("json path segment {segment:?} not found"),
+                    )
+                })?
+                .clone();
+        }
+        Ok(match data {
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        })
+    } else {
+        Ok(text)
     }
 }
 
@@ -738,7 +724,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// destination; missing sources, invalid inline data and I/O failures are errors.
     /// Copy local files with their permissions; only memory decodes its inline bytes.
     /// Do not fetch remote URIs, interpret payload contents or mutate the registry.
-    /// Scoped stores reject forbidden keys before lookup or destination I/O.
     async fn copy_bound_to(
         &self,
         key: &str,
@@ -783,8 +768,8 @@ pub trait StateStore: Send + Sync + Debug {
     /// non-regular files contribute nothing. Memory-owned inline bytes are not
     /// files. Propagate registry and other metadata errors without a partial set.
     /// Do not read payloads, synthesize paths or probe unrequested bindings.
-    /// Scoped stores admit every key before lookup. Storage owns lookup and file
-    /// metadata; callers own missing-list ordering and repetitions.
+    /// Storage owns lookup and file metadata; callers own missing-list ordering
+    /// and repetitions.
     async fn bound_regular_files(
         &self,
         keys: &[String],
@@ -817,21 +802,6 @@ pub trait StateStore: Send + Sync + Debug {
         _definition: Option<&DefinitionRevisionPayload>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         Err("conditional stage fork is unsupported by this state store".into())
-    }
-
-    /// Produce a localized (filesystem-scoped) store containing only the
-    /// given subset of keys. The returned store lives in a separate
-    /// directory so that unscoped artifacts cannot be discovered by
-    /// sniffing the filesystem.
-    async fn checkout_registry(
-        &self,
-        keys: &[String],
-    ) -> Result<Checkout, Box<dyn std::error::Error>> {
-        let _ = keys;
-        Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "checkout not supported for this store type",
-        )))
     }
 
     /// Enable downcast to concrete store types (for optimisation paths).

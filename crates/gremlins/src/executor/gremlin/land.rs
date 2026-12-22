@@ -6,8 +6,8 @@ use std::sync::Arc;
 use super::{definition_bytes_from_store, scripts, view, DefinitionReadError, GremlinStatus};
 use crate::artifacts::resolve::resolve_checkout_keys;
 use crate::definition::Exec;
+use crate::executor::checkout::Checkout;
 use crate::executor::exec_runner::{exec_prepare_err, prepare_exec};
-use crate::executor::state::contracts::Checkout;
 use crate::executor::state::StateData;
 use crate::executor::RunError;
 
@@ -57,20 +57,12 @@ impl LandPreparation {
                 keys.push(key);
             }
         }
-        let checkout = self
-            .state
-            .checkout_registry(&keys)
+        let checkout = Checkout::new(self.state.store_ref(), &keys)
             .await
             .map_err(|error| RunError::stage_failed(&exec.name, error))?;
-        let prepared = prepare_exec(
-            exec,
-            self.state.store_ref(),
-            checkout.store.as_ref(),
-            "",
-            &framework_subs,
-        )
-        .await
-        .map_err(|error| exec_prepare_err(error, &exec.name))?;
+        let prepared = prepare_exec(exec, self.state.store_ref(), &checkout, "", &framework_subs)
+            .await
+            .map_err(|error| exec_prepare_err(error, &exec.name))?;
         Ok(LandPrepared {
             commands: prepared.cmds,
             substitution_env: prepared.substitution_env,
