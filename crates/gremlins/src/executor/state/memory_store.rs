@@ -14,33 +14,29 @@ use super::*;
 use crate::artifacts::uri::Uri;
 use std::sync::{Mutex, MutexGuard};
 
-pub(super) fn read_map_checkpoint(
-    state: &Map<String, Value>,
-) -> Result<CheckpointSnapshot, StateError> {
-    Ok(CheckpointSnapshot::from_bytes(serde_json::to_vec(state)?))
-}
-
-pub(super) fn replace_map_checkpoint(
-    state: &mut Map<String, Value>,
-    expected: &CheckpointVersion,
-    replacement: &[u8],
-) -> Result<CheckpointWrite, StateError> {
-    let next: Map<String, Value> = serde_json::from_slice(replacement)?;
-    let current = read_map_checkpoint(state)?;
-    if !expected.matches(current.bytes()) {
-        return Ok(CheckpointWrite::Conflict);
-    }
-    *state = next;
-    Ok(CheckpointWrite::Applied)
-}
-
 #[derive(Debug, Default)]
 struct MemoryData {
     state: Map<String, Value>,
+    checkpoint_encoding: Option<Vec<u8>>,
     blobs: HashMap<String, Vec<u8>>,
     stream_writers: std::collections::HashSet<String>,
     partial_stream_failure: Option<usize>,
     stream_writes_blocked: bool,
+}
+
+impl MemoryData {
+    fn checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        let bytes = match &self.checkpoint_encoding {
+            Some(bytes) => bytes.clone(),
+            None => serde_json::to_vec(&self.state)?,
+        };
+        Ok(CheckpointSnapshot::from_bytes(bytes))
+    }
+
+    fn install_checkpoint(&mut self, state: Map<String, Value>) {
+        self.state = state;
+        self.checkpoint_encoding = None;
+    }
 }
 
 fn read_base_registry(data: &MemoryData) -> Result<HashMap<String, String>, StateError> {
@@ -102,6 +98,97 @@ fn materialize_memory(data: &MemoryData, state: &mut Map<String, Value>) -> Resu
     )
 }
 
+fn prepare_memory_fork(
+    source: &MemoryData,
+    keys: &[String],
+    state: Map<String, Value>,
+    encoding: &[u8],
+    companions: &super::contracts::NamespaceCompanions,
+) -> Result<MemoryData, StateError> {
+    let registry = read_namespace_registry(source)?;
+    let retained: HashMap<_, _> = keys
+        .iter()
+        .filter_map(|key| {
+            registry
+                .get(key)
+                .map(|binding| (key.clone(), binding.clone()))
+        })
+        .collect();
+    let mut destination = MemoryData {
+        state,
+        checkpoint_encoding: Some(encoding.to_vec()),
+        ..MemoryData::default()
+    };
+    destination
+        .blobs
+        .insert(REGISTRY.into(), serde_json::to_vec(&retained)?);
+    for (name, bytes) in &source.blobs {
+        if name.starts_with("bin/") {
+            destination.blobs.insert(name.clone(), bytes.clone());
+        }
+    }
+    prepare_fork_definitions(source, &mut destination, companions)?;
+    resume_write_failure("metadata")?;
+    Ok(destination)
+}
+
+fn prepare_fork_definitions(
+    source: &MemoryData,
+    destination: &mut MemoryData,
+    companions: &super::contracts::NamespaceCompanions,
+) -> Result<(), StateError> {
+    if companions.assigned.is_some() {
+        resume_write_failure("fork-definition")?;
+    }
+    let selected = match companions.predecessor.as_deref() {
+        Some(id) => {
+            let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
+            Some(source.blobs.get(&name).ok_or_else(|| {
+                StateError::Other(
+                    "failed to read predecessor definition: selected archive is missing".into(),
+                )
+            })?)
+        }
+        None if source.blobs.contains_key("definition.json") => {
+            return Err(StateError::Other(
+                "saved definition has no committed revision".into(),
+            ));
+        }
+        None => None,
+    };
+    for slot in &companions.copies {
+        let name = slot.blob_name();
+        if let Some(bytes) = source.blobs.get(name) {
+            destination.blobs.insert(name.into(), bytes.clone());
+        }
+    }
+    for (name, bytes) in &source.blobs {
+        if name.starts_with("definition-revisions/") {
+            destination.blobs.insert(name.clone(), bytes.clone());
+        }
+    }
+    if let Some(payload) = &companions.assigned {
+        let (id, bytes) = payload.contents();
+        let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
+        if destination.blobs.contains_key(&name) {
+            return Err(StateError::Other(
+                "definition revision already exists".into(),
+            ));
+        }
+        destination.blobs.insert(name, bytes.to_vec());
+        resume_write_failure("snapshot")?;
+        resume_write_failure("alias")?;
+        destination
+            .blobs
+            .insert("definition.json".into(), bytes.to_vec());
+    } else if let Some(bytes) = selected {
+        destination
+            .blobs
+            .insert("definition.json".into(), bytes.clone());
+    }
+    Ok(())
+}
+
 fn validate_predecessor(data: &MemoryData) -> Result<(), StateError> {
     match data.state.get("definition_revision") {
         Some(Value::String(id)) => {
@@ -127,8 +214,32 @@ fn validate_predecessor(data: &MemoryData) -> Result<(), StateError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct MemoryStore(Arc<Mutex<MemoryData>>, BlockingWriters);
+#[derive(Debug, Clone)]
+struct MemoryBacking {
+    data: Arc<Mutex<MemoryData>>,
+    writers: BlockingWriters,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MemoryStore(
+    Arc<Mutex<MemoryData>>,
+    BlockingWriters,
+    Arc<Mutex<MemoryBacking>>,
+);
+
+impl Default for MemoryStore {
+    fn default() -> Self {
+        let backing = MemoryBacking {
+            data: Arc::default(),
+            writers: BlockingWriters::default(),
+        };
+        Self(
+            backing.data.clone(),
+            backing.writers.clone(),
+            Arc::new(Mutex::new(backing)),
+        )
+    }
+}
 
 struct MemoryCheckpoint<'a> {
     data: MutexGuard<'a, MemoryData>,
@@ -168,7 +279,7 @@ impl CheckpointDestination for MemoryStore {
 
 impl LockedCheckpoint for MemoryCheckpoint<'_> {
     fn read_checkpoint(&self) -> Result<Map<String, Value>, StateError> {
-        Ok(self.data.state.clone())
+        self.data.checkpoint()?.decode_object()
     }
 
     fn read_base_registry(&self) -> Result<HashMap<String, String>, StateError> {
@@ -186,7 +297,7 @@ impl LockedCheckpoint for MemoryCheckpoint<'_> {
         let name = history::journal_name(append.stream())?;
         append_checkpoint_locked(&mut self.data, name, append)?;
         self.lease.check(self.cancellation)?;
-        self.data.state = next;
+        self.data.install_checkpoint(next);
         Ok(())
     }
 }
@@ -259,6 +370,14 @@ impl StreamWriter for MemoryStreamWriter {
 }
 
 impl MemoryStore {
+    pub(super) fn fresh_opener(&self) -> impl Fn() -> Self + Send + Sync + 'static {
+        let selection = self.2.clone();
+        move || {
+            let backing = selection.lock().unwrap().clone();
+            Self(backing.data, backing.writers, selection.clone())
+        }
+    }
+
     async fn edit_registry(
         &self,
         edit: impl FnOnce(&mut HashMap<String, String>) -> Result<(), StateError> + Send + 'static,
@@ -273,7 +392,7 @@ impl MemoryStore {
                 check_writer(lease)?;
                 data.blobs.insert(REGISTRY.into(), registry);
                 if let Some(checkpoint) = checkpoint {
-                    data.state = checkpoint;
+                    data.install_checkpoint(checkpoint);
                 }
                 Ok(())
             })
@@ -307,14 +426,20 @@ impl StateStore for MemoryStore {
         state
     }
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
-        read_map_checkpoint(&self.0.lock().unwrap().state)
+        self.0.lock().unwrap().checkpoint()
     }
     fn replace_checkpoint(
         &self,
         expected: &CheckpointVersion,
         replacement: &[u8],
     ) -> Result<CheckpointWrite, StateError> {
-        replace_map_checkpoint(&mut self.0.lock().unwrap().state, expected, replacement)
+        let next: Map<String, Value> = serde_json::from_slice(replacement)?;
+        let mut data = self.0.lock().unwrap();
+        if !expected.matches(data.checkpoint()?.bytes()) {
+            return Ok(CheckpointWrite::Conflict);
+        }
+        data.install_checkpoint(next);
+        Ok(CheckpointWrite::Applied)
     }
     fn replace_checkpoint_with_append(
         &self,
@@ -326,27 +451,28 @@ impl StateStore for MemoryStore {
         append.checked_end()?;
         let name = history::journal_name(append.stream())?;
         let mut data = self.0.lock().unwrap();
-        if !expected.matches(read_map_checkpoint(&data.state)?.bytes()) {
+        if !expected.matches(data.checkpoint()?.bytes()) {
             return Ok(CheckpointWrite::Conflict);
         }
         append_checkpoint_locked(&mut data, name, append)?;
-        data.state = next;
+        data.install_checkpoint(next);
         Ok(CheckpointWrite::Applied)
     }
     fn write_state(&self, state: &Map<String, Value>) -> Result<(), StateError> {
-        self.0.lock().unwrap().state = state.clone();
+        self.0.lock().unwrap().install_checkpoint(state.clone());
         Ok(())
     }
     fn replace_checkpoint_durable(
         &self,
         replacement: &DurableCheckpointReplacement,
     ) -> Result<CheckpointWrite, StateError> {
+        let selection = self.2.lock().unwrap();
+        if !Arc::ptr_eq(&selection.data, &self.0) {
+            return Ok(CheckpointWrite::Conflict);
+        }
         let mut data = self.0.lock().unwrap();
         let next: Map<String, Value> = serde_json::from_slice(replacement.checkpoint())?;
-        if !replacement
-            .expected()
-            .matches(read_map_checkpoint(&data.state)?.bytes())
-        {
+        if !replacement.expected().matches(data.checkpoint()?.bytes()) {
             return Ok(CheckpointWrite::Conflict);
         }
         validate_predecessor(&data)?;
@@ -375,7 +501,7 @@ impl StateStore for MemoryStore {
             data.blobs.insert(name, bytes.to_vec());
             data.blobs.insert("definition.json".into(), bytes.to_vec());
         }
-        data.state = next;
+        data.install_checkpoint(next);
         if replacement.deletion().is_some() {
             data.blobs.remove(super::contracts::FINISHED_MARKER);
         }
@@ -505,14 +631,14 @@ impl StateStore for MemoryStore {
                 check_writer(lease)?;
                 validate_replacements(&replacements)?;
                 let next: Map<String, Value> = serde_json::from_slice(&replacement)?;
-                if !expected.matches(read_map_checkpoint(&data.state)?.bytes()) {
+                if !expected.matches(data.checkpoint()?.bytes()) {
                     return Ok(CheckpointWrite::Conflict);
                 }
                 for companion in replacements {
                     let name = replacement_blob_name(companion.blob())?;
                     data.blobs.insert(name.into(), companion.bytes().to_vec());
                 }
-                data.state = next;
+                data.install_checkpoint(next);
                 Ok(CheckpointWrite::Applied)
             })
             .await
@@ -598,6 +724,38 @@ impl StateStore for MemoryStore {
         let data = self.0.lock().unwrap();
         effective_registry(&data).into_keys().collect()
     }
+    async fn fork_to_stage_conditional(
+        &self,
+        expected: &Map<String, Value>,
+        keys: &[String],
+        rewind_state: &[u8],
+        companions: &super::contracts::NamespaceCompanions,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        let mut selection = self.2.lock().unwrap();
+        if !Arc::ptr_eq(&selection.data, &self.0) {
+            return Err("resume conflict: a newer backing exists".into());
+        }
+        let source = self.0.lock().unwrap();
+        let mut checked = source.state.clone();
+        materialize_memory(&source, &mut checked)?;
+        if &checked != expected {
+            return Err("resume conflict: state changed since planning".into());
+        }
+        let state = serde_json::from_slice::<Map<String, Value>>(rewind_state)?;
+        let data = prepare_memory_fork(&source, keys, state, rewind_state, companions)?;
+        let backing = MemoryBacking {
+            data: Arc::new(Mutex::new(data)),
+            writers: BlockingWriters::default(),
+        };
+        let successor = Box::new(Self(
+            backing.data.clone(),
+            backing.writers.clone(),
+            self.2.clone(),
+        ));
+        *selection = backing;
+        Ok(successor)
+    }
+
     async fn prepare_binding_namespace(
         &self,
         name: &str,

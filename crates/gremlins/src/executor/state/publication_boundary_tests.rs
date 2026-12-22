@@ -39,12 +39,7 @@ fn registered_memory(source: &std::path::Path) -> (String, MemoryStore, Registra
             .unwrap(),
         )
         .unwrap();
-    let backend = memory.clone();
-    let candidate_id = id.clone();
-    StateData::register_backend_resolver(&id, move |candidate| {
-        (candidate == candidate_id)
-            .then(|| Ok(Box::new(backend.clone()) as Box<dyn StateStore + Send + Sync>))
-    });
+    register_memory(&id, &memory);
     let registration = Registration(id.clone());
     let state = StateData::open(&id).unwrap();
     initialize_resume_definition(state.store_ref(), source);
@@ -427,4 +422,261 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
         .unwrap(),
         winner
     );
+}
+
+#[test]
+fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_handles() {
+    use crate::artifacts::uri::Uri;
+    use crate::executor::gremlin::{Gremlin, ResumeModelInput};
+    use crate::executor::state::contracts::{CheckpointWrite, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
+    use std::future::Future;
+    use std::task::Poll;
+
+    crate::test_support::with_sandbox(None, |sandbox| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (id, memory, _registration) =
+                    registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
+                let predecessor = StateData::open(&id).unwrap();
+                let source = predecessor.store_ref();
+                let input = "artifact://input.bin";
+                let output = "artifact://work-output.bin";
+                let input_bytes = b"\0\xffretained\x80input";
+                let input_binding = source
+                    .write_bound_bytes(&Uri::parse(input).unwrap(), input_bytes)
+                    .await
+                    .unwrap();
+                let output_binding = source
+                    .write_bound_bytes(&Uri::parse(output).unwrap(), b"discarded output")
+                    .await
+                    .unwrap();
+                let mut initial = source.read_checkpoint().unwrap().decode_object().unwrap();
+                initial.insert("progress_history_complete".into(), json!(true));
+                initial.insert("progress_history".into(), json!([]));
+                source.write_state(&initial).unwrap();
+                let checkpoint = source.read_checkpoint().unwrap();
+                let mut recorded = checkpoint.decode_object().unwrap();
+                let entry =
+                    json!({"cursor": recorded["cursor"], "outputs": {output: output_binding}});
+                let append = history::prepare(&mut recorded, &entry).unwrap();
+                assert_eq!(
+                    source
+                        .replace_checkpoint_with_append(
+                            checkpoint.version(),
+                            &serde_json::to_vec(&recorded).unwrap(),
+                            &append,
+                        )
+                        .unwrap(),
+                    CheckpointWrite::Applied
+                );
+                let journal = history::journal_name(history::JOURNAL_SLOT).unwrap();
+                let companions = [
+                    (RUN_LOG_BLOB, b"predecessor log\n".as_slice()),
+                    (TOKEN_USAGE_JSONL, b"{\"usage\":17}\n".as_slice()),
+                    ("bin/helper", b"#!/bin/sh\nprintf helper\n".as_slice()),
+                ];
+                for (name, bytes) in companions {
+                    assert!(source.publish_blob_if_absent(name, bytes).unwrap());
+                }
+                assert!(source
+                    .publish_blob_if_absent("unrelated", b"do not inherit")
+                    .unwrap());
+                let expected = read_planning_state(source).unwrap();
+                assert_eq!(expected["progress_history"], json!([entry]));
+                let original_checkpoint = source.read_checkpoint().unwrap();
+                let original_bindings = source.read_bindings().await.unwrap();
+                let original_definition = read_definition(&predecessor);
+                let original_revision = expected["definition_revision"].as_str().unwrap();
+                let reservation = source.reserve_checkpoint_writer().await.unwrap();
+                let (shutdown, _receiver) = tokio::sync::watch::channel(false);
+                let registry = Arc::new(RunRegistry::new(shutdown));
+                let claim = registry.claim_inactive_run(&id).await.unwrap();
+
+                let (destination, requested) =
+                    prepare_rewind_destination(&expected, &expected, None).unwrap();
+                let mut changed_entry = expected.clone();
+                changed_entry["progress_history"][0]["outputs"][output] = json!("changed binding");
+                let conflict = source
+                    .fork_to_stage_conditional(
+                        &changed_entry,
+                        &[input.into()],
+                        &destination,
+                        &requested,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(conflict.to_string().contains("conflict"));
+                assert_eq!(
+                    StateData::open(&id)
+                        .unwrap()
+                        .store_ref()
+                        .read_checkpoint()
+                        .unwrap()
+                        .bytes(),
+                    original_checkpoint.bytes()
+                );
+
+                set_resume_write_failure(Some("metadata"));
+                let reset = ResetFailure;
+                let failed = Gremlin::prepare_resume_claimed(
+                    &claim,
+                    Some("work".into()),
+                    ResumeModelInput::Selection("openai/true".into()),
+                )
+                .await;
+                drop(reset);
+                let error = match failed {
+                    Err(error) => error,
+                    Ok(_) => panic!("fault did not reject fork"),
+                };
+                assert!(error.contains("failed to fork state"), "{error}");
+                assert!(error.contains("metadata"), "{error}");
+                let reopened = StateData::open(&id).unwrap();
+                assert_eq!(
+                    reopened.store_ref().read_checkpoint().unwrap().bytes(),
+                    original_checkpoint.bytes()
+                );
+                assert_eq!(
+                    reopened.store_ref().read_bindings().await.unwrap(),
+                    original_bindings
+                );
+                assert_eq!(read_definition(&reopened), original_definition);
+                assert_eq!(
+                    reopened.store_ref().read_blob("finished").unwrap(),
+                    b"original"
+                );
+
+                let (worker, stage, _) = Gremlin::prepare_resume_claimed(
+                    &claim,
+                    Some("work".into()),
+                    ResumeModelInput::Selection("openai/true".into()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stage, "work");
+                let successor = worker.state.store_ref();
+                let selected = read_planning_state(successor).unwrap();
+                assert_eq!(selected["status"], "running");
+                assert_eq!(selected["stage"], "work");
+                let revision = selected["definition_revision"].as_str().unwrap();
+                assert_ne!(revision, original_revision);
+                let definition = read_definition(&worker.state);
+                assert_eq!(
+                    read_definition_archive(successor, revision).unwrap(),
+                    definition
+                );
+                assert_eq!(successor.read_blob("definition.json").unwrap(), definition);
+                assert_eq!(
+                    read_definition_archive(successor, original_revision).unwrap(),
+                    original_definition
+                );
+                assert_eq!(successor.data_uri(input).await.unwrap(), input_binding);
+                assert_eq!(
+                    successor.read_bound_bytes(input).await.unwrap(),
+                    input_bytes
+                );
+                assert!(successor.data_uri(output).await.is_err());
+                for (name, bytes) in companions {
+                    assert_eq!(successor.read_blob(name).unwrap(), bytes);
+                }
+                for absent in ["finished", journal, "unrelated"] {
+                    assert!(!successor.try_exists(absent).unwrap(), "{absent}");
+                }
+                assert!(successor
+                    .publish_blob_if_absent("successor-only", b"selected backing")
+                    .unwrap());
+                for fresh in [
+                    StateData::open(&id).unwrap(),
+                    StateData::open_existing(&id).unwrap().unwrap(),
+                ] {
+                    assert_eq!(
+                        fresh.store_ref().read_blob("successor-only").unwrap(),
+                        b"selected backing"
+                    );
+                }
+                assert!(!source.try_exists("successor-only").unwrap());
+                assert_eq!(
+                    source.read_checkpoint().unwrap().bytes(),
+                    original_checkpoint.bytes()
+                );
+                assert_eq!(source.read_bindings().await.unwrap(), original_bindings);
+                assert_eq!(read_definition(&predecessor), original_definition);
+                assert_eq!(source.read_blob("finished").unwrap(), b"original");
+                let mut old_drain = std::pin::pin!(source.drain_writers());
+                let mut new_drain = std::pin::pin!(successor.drain_writers());
+                let waker = futures::task::noop_waker();
+                let mut context = std::task::Context::from_waker(&waker);
+                assert!(matches!(
+                    old_drain.as_mut().poll(&mut context),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    new_drain.as_mut().poll(&mut context),
+                    Poll::Ready(())
+                ));
+                drop(reservation);
+                old_drain.await;
+                let conflict = source
+                    .fork_to_stage_conditional(&expected, &[input.into()], &destination, &requested)
+                    .await
+                    .unwrap_err();
+                assert!(conflict.to_string().contains("conflict"));
+                assert_eq!(
+                    StateData::open(&id)
+                        .unwrap()
+                        .store_ref()
+                        .read_checkpoint()
+                        .unwrap()
+                        .bytes(),
+                    successor.read_checkpoint().unwrap().bytes()
+                );
+
+                let (encoded, inherited) =
+                    prepare_rewind_destination(&selected, &selected, None).unwrap();
+                let mut padded = b" \n\t".to_vec();
+                padded.extend_from_slice(&encoded);
+                padded.extend_from_slice(b"\n \t");
+                let next = successor
+                    .fork_to_stage_conditional(&selected, &[input.into()], &padded, &inherited)
+                    .await
+                    .unwrap();
+                let fresh = StateData::open(&id).unwrap();
+                let exact = fresh.store_ref().read_checkpoint().unwrap();
+                assert_eq!(exact.bytes(), padded);
+                assert_eq!(next.read_checkpoint().unwrap().bytes(), padded);
+                assert!(!fresh.store_ref().try_exists("successor-only").unwrap());
+                assert_eq!(
+                    read_definition_archive(next.as_ref(), original_revision).unwrap(),
+                    original_definition
+                );
+                assert_eq!(
+                    read_definition_archive(next.as_ref(), revision).unwrap(),
+                    definition
+                );
+                assert_eq!(next.read_blob("definition.json").unwrap(), definition);
+                let mut edited = exact.decode_object().unwrap();
+                edited.insert("ordinary_edit".into(), json!("visible"));
+                assert_eq!(
+                    next.replace_checkpoint(exact.version(), &serde_json::to_vec(&edited).unwrap())
+                        .unwrap(),
+                    CheckpointWrite::Applied
+                );
+                assert_eq!(
+                    StateData::open_existing(&id)
+                        .unwrap()
+                        .unwrap()
+                        .store_ref()
+                        .read_checkpoint()
+                        .unwrap()
+                        .decode_object()
+                        .unwrap(),
+                    edited
+                );
+                drop(claim);
+                drop(memory);
+            });
+    });
 }

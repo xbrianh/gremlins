@@ -13,6 +13,15 @@ fn read_definition(state: &StateData) -> Vec<u8> {
     crate::executor::gremlin::definition_bytes_from_store(state.store_ref()).unwrap()
 }
 
+fn register_memory(id: &str, memory: &MemoryStore) {
+    let open = memory.fresh_opener();
+    let resolver_id = id.to_owned();
+    StateData::register_backend_resolver(id, move |candidate| {
+        (candidate == resolver_id)
+            .then(|| Ok(Box::new(open()) as Box<dyn StateStore + Send + Sync>))
+    });
+}
+
 struct Registration(String);
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -46,12 +55,7 @@ async fn recorded_rewind_retains_directoryless_child_binding() {
         "progress_history_complete":true, "progress_history":history
     });
     child.write_state(snapshot.as_object().unwrap()).unwrap();
-    let backend = child.clone();
-    let resolver_id = id.clone();
-    StateData::register_backend_resolver(&id, move |candidate| {
-        (candidate == resolver_id)
-            .then(|| Ok(Box::new(backend.clone()) as Box<dyn StateStore + Send + Sync>))
-    });
+    register_memory(&id, &child);
     let _registration = Registration(id.clone());
     let stages = vec![ParallelBuilder::new("group")
         .stage(
@@ -139,11 +143,7 @@ fn publication_contract_for_filesystem_and_memory() {
                 })
             });
         } else {
-            let backend = memory.clone();
-            StateData::register_backend_resolver(&id, move |candidate| {
-                (candidate == resolver_id)
-                    .then(|| Ok(Box::new(backend.clone()) as Box<dyn StateStore + Send + Sync>))
-            });
+            register_memory(&id, &memory);
         }
         let _registration = Registration(id.clone());
         let state = StateData::open(&id).unwrap();
