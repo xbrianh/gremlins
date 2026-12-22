@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::{HashSet, VecDeque};
+
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{
     ArtifactRead, CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointSnapshot,
@@ -6,6 +8,7 @@ use crate::executor::state::contracts::{
 };
 use crate::executor::state::projection;
 use crate::executor::state::{merge_outputs, now_stamp, prepare_history_append, OUTPUTS};
+use futures::future::Either;
 
 pub(in crate::executor) enum PublicationBatch {
     Primitive(Vec<(String, String)>, Checkout),
@@ -190,11 +193,112 @@ impl Gremlin {
         self.commit_cursor_entry(path, frame, snapshot, first)
     }
 
-    pub(in crate::executor) fn initialize_parallel_branch(
+    #[allow(clippy::type_complexity)]
+    pub(in crate::executor) fn prepare_parallel_branches<'a>(
         &self,
         path: &[String],
-        frame: Value,
-    ) -> Result<(), StateError> {
+        children: &'a [Box<dyn GremlinDefinition>],
+    ) -> Result<
+        Option<(
+            usize,
+            VecDeque<(
+                &'a dyn GremlinDefinition,
+                Either<Option<RewindSeed>, (String, bool)>,
+            )>,
+        )>,
+        RunError,
+    > {
+        let observation = self
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .ok();
+        let frame = path.iter().fold(
+            observation.as_ref().and_then(|state| state.get("cursor")),
+            |frame, key| frame.and_then(|frame| frame.get(key)),
+        );
+        if frame
+            .and_then(|frame| frame.get("finalized"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Ok(None);
+        }
+        let branches = frame.and_then(|frame| frame.get("branches"));
+        if branches.is_some_and(|branches| !branches.is_object()) {
+            return Err(RunError::Message("invalid parallel branches".into()));
+        }
+        let mut done = HashSet::new();
+        let mut pending = VecDeque::new();
+        for child in children {
+            let name = child.first_stage_name();
+            let previous = branches.and_then(|branches| branches.get(name));
+            if let Some(frame) = previous {
+                if frame.get("type").and_then(Value::as_str) != Some("branch")
+                    || frame.get("name").and_then(Value::as_str) != Some(name)
+                    || frame.get("done").and_then(Value::as_bool).is_none()
+                {
+                    return Err(RunError::Message(format!(
+                        "invalid branch frame for {name}"
+                    )));
+                }
+            } else {
+                self.initialize_parallel_branch(
+                    &branch_cursor_path(path, name),
+                    branch_cursor_frame(name, None),
+                )?;
+            }
+            let completed = previous
+                .and_then(|frame| frame.get("done"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let seed = RewindSeed::parse(previous, name)?;
+            let decision = match previous.and_then(|frame| frame.get("cursor_run_id")) {
+                Some(value) => {
+                    let id = value.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
+                        RunError::Message(format!("invalid cursor_run_id for branch {name}"))
+                    })?;
+                    Either::Right((id.to_owned(), completed))
+                }
+                None if completed => {
+                    done.insert(name.to_owned());
+                    continue;
+                }
+                None => Either::Left(seed),
+            };
+            pending.push_back((child.as_ref(), decision));
+        }
+        Ok(Some((done.len(), pending)))
+    }
+
+    pub(in crate::executor) fn can_resume_parallel_child(&self) -> bool {
+        if self
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .ok()
+            .and_then(|state| state.get("cursor").map(|cursor| !cursor.is_null()))
+            == Some(true)
+        {
+            return true;
+        }
+        // Before the first stage, bootstrap is still pending. Synthesizing a
+        // stage cursor would incorrectly skip bootstrap on launch and recovery.
+        let state = self.state.state_tree();
+        state.get("parallel_admitted").and_then(Value::as_bool) == Some(true)
+            && state
+                .get("progress_history_complete")
+                .and_then(Value::as_bool)
+                == Some(true)
+            && state
+                .get("progress_history")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+    }
+
+    fn initialize_parallel_branch(&self, path: &[String], frame: Value) -> Result<(), StateError> {
         let (snapshot, first) = self.observe_cursor_completion()?;
         let target = path.iter().fold(first.get("cursor"), |frame, key| {
             frame.and_then(|frame| frame.get(key))

@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::future::Either;
 use futures::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 
@@ -44,18 +45,6 @@ mod resume_tests;
 #[cfg(test)]
 #[path = "parallel/rewind_tests.rs"]
 mod rewind_tests;
-
-// Before a fresh child's first stage, bootstrap is still pending. A stage
-// cursor here would incorrectly skip bootstrap on both launch and recovery.
-fn awaiting_first_stage(child: &Gremlin) -> bool {
-    let state = child.state.state_tree();
-    state.get("parallel_admitted") == Some(&serde_json::Value::Bool(true))
-        && state.get("progress_history_complete") == Some(&serde_json::Value::Bool(true))
-        && state
-            .get("progress_history")
-            .and_then(|v| v.as_array())
-            .is_some_and(Vec::is_empty)
-}
 
 use identity::child_id;
 
@@ -109,7 +98,6 @@ pub(crate) async fn run_parallel(
     let usage_scope = stage_key(stage_usage_path, group_name);
     let group = ParallelGroup {
         name: group_name,
-        children,
         cursor_path,
         usage_scope: &usage_scope,
         model: model.as_ref().or(enclosing_model),
@@ -117,7 +105,7 @@ pub(crate) async fn run_parallel(
         fork: fork.as_ref(),
         registry,
     };
-    let Some((done, pending)) = group.read_frame(gremlin)? else {
+    let Some((done, pending)) = gremlin.prepare_parallel_branches(cursor_path, children)? else {
         return Ok(());
     };
     let ordinal = gremlin.resolve_parallel_try(&usage_scope, cursor_path, group_name)?;
@@ -132,7 +120,7 @@ pub(crate) async fn run_parallel(
     let group_error = apply_error_policy(
         group_name,
         *error_policy,
-        done.len(),
+        done,
         &mut child_results,
         first_error,
     );
@@ -146,12 +134,10 @@ pub(crate) async fn run_parallel(
     }
 }
 
-struct PendingChild<'a> {
-    definition: &'a dyn GremlinDefinition,
-    recorded: Option<String>,
-    completed: bool,
-    seed: Option<RewindSeed>,
-}
+type PendingChild<'a> = (
+    &'a dyn GremlinDefinition,
+    Either<Option<RewindSeed>, (String, bool)>,
+);
 
 enum PreparedChild {
     Completed(ChildResult),
@@ -161,7 +147,6 @@ enum PreparedChild {
 
 struct ParallelGroup<'a> {
     name: &'a str,
-    children: &'a [Box<dyn GremlinDefinition>],
     cursor_path: &'a [String],
     usage_scope: &'a str,
     model: Option<&'a ModelURI>,
@@ -171,89 +156,6 @@ struct ParallelGroup<'a> {
 }
 
 impl<'a> ParallelGroup<'a> {
-    #[allow(clippy::type_complexity)]
-    fn read_frame(
-        &self,
-        gremlin: &Gremlin,
-    ) -> Result<
-        Option<(
-            HashSet<String>,
-            std::collections::VecDeque<PendingChild<'a>>,
-        )>,
-        RunError,
-    > {
-        let cursor_path = self.cursor_path;
-        let cursor = gremlin.state.read_field("cursor");
-        let group_frame = cursor_path.iter().fold(cursor.as_ref(), |frame, key| {
-            frame.and_then(|frame| frame.get(key))
-        });
-        if group_frame
-            .and_then(|f| f.get("finalized"))
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        {
-            return Ok(None);
-        }
-        if group_frame
-            .and_then(|f| f.get("branches"))
-            .is_some_and(|v| !v.is_object())
-        {
-            return Err(RunError::Message("invalid parallel branches".into()));
-        }
-        let mut done = HashSet::new();
-        let mut pending = std::collections::VecDeque::new();
-        for child in self.children {
-            let name = child.first_stage_name();
-            let previous = group_frame
-                .and_then(|f| f.get("branches"))
-                .and_then(|f| f.get(name));
-            if let Some(frame) = previous {
-                if frame.get("type").and_then(|v| v.as_str()) != Some("branch")
-                    || frame.get("name").and_then(|v| v.as_str()) != Some(name)
-                    || frame.get("done").and_then(|v| v.as_bool()).is_none()
-                {
-                    return Err(RunError::Message(format!(
-                        "invalid branch frame for {name}"
-                    )));
-                }
-            }
-            let completed = previous
-                .and_then(|f| f.get("done"))
-                .and_then(|v| v.as_bool())
-                == Some(true);
-            let seed = RewindSeed::parse(previous, name)?;
-            let recorded = previous.and_then(|f| f.get("cursor_run_id"));
-            let recorded = match recorded {
-                Some(value) => Some(
-                    value
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(|| {
-                            RunError::Message(format!("invalid cursor_run_id for branch {name}"))
-                        })?
-                        .to_owned(),
-                ),
-                None => None,
-            };
-            if previous.is_none() {
-                gremlin.initialize_parallel_branch(
-                    &branch_cursor_path(cursor_path, name),
-                    branch_cursor_frame(name, None),
-                )?;
-            }
-            if completed && recorded.is_none() {
-                done.insert(name.to_owned());
-            } else {
-                pending.push_back(PendingChild {
-                    definition: child.as_ref(),
-                    recorded,
-                    completed,
-                    seed,
-                });
-            }
-        }
-        Ok(Some((done, pending)))
-    }
     async fn schedule_pending(
         &self,
         gremlin: &mut Gremlin,
@@ -283,10 +185,13 @@ impl<'a> ParallelGroup<'a> {
                     let Some(entry) = pending.pop_front() else {
                         break;
                     };
-                    let child_name = entry.definition.first_stage_name().to_owned();
-                    let child_id = entry.recorded.clone().unwrap_or_else(|| {
-                        child_id(gremlin.id.as_str(), group_name, ordinal, &child_name)
-                    });
+                    let child_name = entry.0.first_stage_name().to_owned();
+                    let child_id = match &entry.1 {
+                        Either::Left(_) => {
+                            child_id(gremlin.id.as_str(), group_name, ordinal, &child_name)
+                        }
+                        Either::Right((id, _)) => id.clone(),
+                    };
                     if child_id == gremlin.id.as_str() {
                         return Err(RunError::Message(format!(
                             "parallel branch '{child_name}' has invalid parent target '{child_id}'"
@@ -405,12 +310,13 @@ impl<'a> ParallelGroup<'a> {
         claim: &InactiveRunClaim,
         child_name: &str,
     ) -> Result<PreparedChild, RunError> {
-        if entry.recorded.is_some() {
-            self.restore_child(gremlin, claim, entry.completed).await
-        } else {
-            self.fork_child(gremlin, entry.definition, entry.seed, claim, child_name)
+        let (definition, decision) = entry;
+        match decision {
+            Either::Left(seed) => self
+                .fork_child(gremlin, definition, seed, claim, child_name)
                 .await
-                .map(|child| PreparedChild::Launch(Box::new(child)))
+                .map(|child| PreparedChild::Launch(Box::new(child))),
+            Either::Right((_, completed)) => self.restore_child(gremlin, claim, completed).await,
         }
     }
     async fn restore_child(
@@ -434,8 +340,7 @@ impl<'a> ParallelGroup<'a> {
         if child.terminal_cursor_done() {
             return Ok(PreparedChild::Terminal(child.into_child_result()));
         }
-        let cursor = child.state.read_field("cursor");
-        if cursor.is_none() && !awaiting_first_stage(&child) {
+        if !child.can_resume_parallel_child() {
             return Err(RunError::Message(format!(
                 "child {child_id} has no resume cursor"
             )));
