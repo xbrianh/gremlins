@@ -1,5 +1,6 @@
-//! Persisted field defaults, updates, and timestamps.
-use serde_json::{Map, Value};
+//! UTC timestamps and test-only field conversion.
+#[cfg(test)]
+use serde_json::Value;
 
 fn now_utc() -> libc::tm {
     let mut t: libc::time_t = 0;
@@ -23,42 +24,6 @@ pub fn now_stamp() -> String {
         tm.tm_min,
         tm.tm_sec,
     )
-}
-
-pub fn default_for(name: &str) -> Option<Value> {
-    Some(match name {
-        "attempt" | "kind" | "project_root" | "workdir" | "status" | "started_at"
-        | "description" | "parent_id" | "model" | "definition_path" | "stage" | "group_name"
-        | "child_key" => Value::String(String::new()),
-        "definition_args" => Value::Array(Vec::new()),
-        "stage_inputs" | "metadata" => Value::Object(Map::new()),
-        "pid" | "pid_recorded_at" | "exit_code" => Value::Null,
-        _ => return None,
-    })
-}
-
-pub fn field_names() -> [&'static str; 19] {
-    [
-        "attempt",
-        "kind",
-        "project_root",
-        "workdir",
-        "status",
-        "started_at",
-        "description",
-        "parent_id",
-        "definition_args",
-        "model",
-        "definition_path",
-        "stage",
-        "pid",
-        "pid_recorded_at",
-        "stage_inputs",
-        "metadata",
-        "group_name",
-        "child_key",
-        "exit_code",
-    ]
 }
 
 #[cfg(test)]

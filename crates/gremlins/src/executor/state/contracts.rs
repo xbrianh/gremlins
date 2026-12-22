@@ -786,9 +786,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// Present, non-null value — `None` when absent or null.
     fn read_field(&self, field: &str) -> Option<Value>;
 
-    /// Value with fallback to its default.
-    fn get_field(&self, field: &str) -> Option<Value>;
-
     // --- writes ---
 
     /// Conditionally publish complete companion blobs, then the complete checkpoint.

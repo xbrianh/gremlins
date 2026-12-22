@@ -147,25 +147,6 @@ pub(crate) fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<Wor
     }
 }
 
-/// State keys that describe *this* run's live execution and must never leak
-/// into a forked child, which starts its own from scratch.
-pub(crate) const FORK_TRANSIENT: [&str; 14] = [
-    "workdir",
-    "parallel_attempts",
-    "active_invocations",
-    "active_children",
-    "token_usage",
-    "stage",
-    "stage_updated_at",
-    "sub_stage",
-    "active_sequence",
-    "ended_at",
-    "status",
-    "pid",
-    "pid_recorded_at",
-    "exit_code",
-];
-
 /// A validated gremlin id.
 ///
 /// The only way to obtain one is [`validate_gremlin_id`], so a `GremlinId` in
@@ -2223,6 +2204,8 @@ mod tests {
         let store = parent.state.store_ref();
         let checkpoint = store.read_checkpoint().unwrap();
         let mut candidate = checkpoint.decode_object().unwrap();
+        candidate.remove("definition_args");
+        candidate.insert("metadata".into(), Value::Null);
         candidate.insert(
             ACTIVE_INVOCATIONS.into(),
             serde_json::json!({"running": {"stage": "build", "stage_type": "agent"}}),
@@ -2282,6 +2265,8 @@ mod tests {
         );
 
         let raw = child.state.state_tree();
+        assert_eq!(raw.get("definition_args"), Some(&serde_json::json!([])));
+        assert_eq!(raw.get("metadata"), Some(&Value::Null));
         assert_eq!(raw["id"], "gr-child");
         assert_eq!(raw["status"], "running");
         assert_eq!(raw["enclosing_model"], "model://openai/true");

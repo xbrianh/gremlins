@@ -734,9 +734,6 @@ impl StateStore for MemoryStore {
             .filter(|v| !v.is_null())
             .cloned()
     }
-    fn get_field(&self, field: &str) -> Option<Value> {
-        self.read_field(field)
-    }
     fn read_str(&self, field: &str) -> String {
         self.read_field(field)
             .and_then(|v| v.as_str().map(str::to_owned))

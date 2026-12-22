@@ -22,10 +22,10 @@ semantics. Keep those seams intact.
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, ordinary resume publication, and protected successor publication. |
-| `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
+| `gremlin/fork.rs` | Child identity, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
-| `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/` and the executor-scoped effective binding merge and checkpoint key. |
+| `state.rs` | `StateData`, the identity-bearing handle over a store. Re-exports the public storage types from `state/` and the executor-scoped effective binding merge and checkpoint key. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective reads, explicit single-key edits and reconciliation), private `history` (append encoding, checked boundaries and replay), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
@@ -907,7 +907,7 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
 | Change the run loop / stage sequencing | `run.rs::Gremlin::run`, `run_stage_scoped`, `run_sequence` |
 | Change model selection | `model_resolution.rs::resolve_model_spec` |
 | Add or change storage/registry behavior | `state/contracts.rs::StateStore` trait + `state/filesystem.rs`, `state/artifacts.rs` |
-| Understand state fields/defaults | `state.rs::default_for`, `field_names`, `StateData` |
+| Understand child inheritance and missing-field defaults | `gremlin/fork.rs::Gremlin::write_fork_state` |
 | Change environment assembly | `gremlin.rs::resolve_env`, `system_env`, `framework_subs` |
 | Understand forking | `gremlin/fork.rs`, `parallel.rs::run_parallel` |
 | Change parallel error policy / merging | `parallel.rs` — `apply_error_policy`, `publish_child_outputs` |

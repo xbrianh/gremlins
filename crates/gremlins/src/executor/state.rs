@@ -53,7 +53,7 @@ pub use durable::{
 };
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
-pub use fields::{default_for, field_names, now_stamp};
+pub use fields::now_stamp;
 pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::{resolve_state_file, FileSystemStateStore};
 macro_rules! delegate {
@@ -229,21 +229,6 @@ impl StateData {
     }
 
     // --- delegating reads ---
-
-    pub fn get_field(&self, name: &str) -> Option<Value> {
-        if projection::is_projected(name) {
-            projection::field(
-                self.store
-                    .read_checkpoint()
-                    .and_then(|s| s.decode_object())
-                    .unwrap_or_default(),
-                name,
-            )
-            .or_else(|| default_for(name))
-        } else {
-            self.store.get_field(name)
-        }
-    }
 
     pub fn read_field(&self, field: &str) -> Option<Value> {
         if projection::is_projected(field) {
@@ -558,10 +543,13 @@ mod tests {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
             let d = StateData::open("gr-test").unwrap();
-            assert_eq!(d.get_field("stage").unwrap(), "implement");
             let store = d.store_ref();
             let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
+            assert_eq!(
+                projection::borrowed_field(&candidate, "stage"),
+                Some("implement".into())
+            );
             candidate.insert(
                 "cursor".into(),
                 serde_json::json!({"name": "review", "type": "agent", "done": false}),
@@ -573,7 +561,12 @@ mod tests {
                     .expect("seed fixture checkpoint"),
                 CheckpointWrite::Applied
             );
-            assert_eq!(d.get_field("stage").unwrap(), "review");
+            let fresh = store.read_checkpoint().expect("read updated checkpoint");
+            let updated = fresh.decode_object().expect("decode updated checkpoint");
+            assert_eq!(
+                projection::borrowed_field(&updated, "stage"),
+                Some("review".into())
+            );
             let _ = sf;
         });
     }
@@ -589,22 +582,6 @@ mod tests {
         assert_eq!(read.get("stage").unwrap(), "running");
         assert!(read_state_json(None).is_empty());
         assert!(read_state_json(Some(dir.path())).is_empty());
-    }
-
-    #[test]
-    fn get_field_falls_back_to_default() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            assert_eq!(d.get_field("attempt").unwrap(), "");
-            assert_eq!(d.get_field("stage").unwrap(), "implement");
-            assert_eq!(
-                d.get_field("definition_args").unwrap(),
-                Value::Array(vec![])
-            );
-            assert!(d.get_field("bogus").is_none());
-            let _ = sf;
-        });
     }
 
     #[test]
@@ -1093,7 +1070,6 @@ mod tests {
             "binding"
         );
         let data = StateData::from_store(None, Box::new(store));
-        assert_eq!(data.get_field("stage"), Some("current".into()));
         assert_eq!(data.read_field("stage"), Some("current".into()));
         assert_eq!(data.read_str("model_stage_path"), "current");
         data.record_stage_error("other", "measured bail");

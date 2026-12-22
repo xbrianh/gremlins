@@ -5,7 +5,6 @@ use serde_json::{Map, Value};
 
 use super::{
     inherit, validate_gremlin_id, Gremlin, GremlinId, InactiveRunClaim, RewindSeed, WorkDir,
-    FORK_TRANSIENT,
 };
 use crate::clients::client::Client;
 use crate::config;
@@ -283,15 +282,25 @@ impl Gremlin {
 
         let parent = self.state.state_tree();
         let mut child = Map::new();
-        for name in state::field_names() {
-            if FORK_TRANSIENT.contains(&name) {
-                continue;
-            }
-            if let Some(value) = parent.get(name) {
-                child.insert(name.to_string(), value.clone());
-            } else if let Some(default) = state::default_for(name) {
-                child.insert(name.to_string(), default);
-            }
+        for (name, default) in [
+            ("attempt", Value::String(String::new())),
+            ("kind", Value::String(String::new())),
+            ("project_root", Value::String(String::new())),
+            ("started_at", Value::String(String::new())),
+            ("description", Value::String(String::new())),
+            ("parent_id", Value::String(String::new())),
+            ("definition_args", Value::Array(Vec::new())),
+            ("model", Value::String(String::new())),
+            ("definition_path", Value::String(String::new())),
+            ("stage_inputs", Value::Object(Map::new())),
+            ("metadata", Value::Object(Map::new())),
+            ("group_name", Value::String(String::new())),
+            ("child_key", Value::String(String::new())),
+        ] {
+            child.insert(
+                name.to_string(),
+                parent.get(name).cloned().unwrap_or(default),
+            );
         }
 
         // A fresh branch has its own complete publication timeline; inherited

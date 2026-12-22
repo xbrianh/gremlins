@@ -16,7 +16,6 @@ use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
 use super::durable::{blob_fault, BlobFault, BlobOperation};
 use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
-use super::fields::default_for;
 use super::{history, projection, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
@@ -475,13 +474,6 @@ impl StateStore for FileSystemStateStore {
             BlobOperation::Delete,
         )?;
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<Value> {
-        let default = default_for(name)?;
-        let mut data = read_state_json(Some(&self.state_file()));
-        projection::project(&mut data);
-        Some(data.get(name).cloned().unwrap_or(default))
     }
 
     fn read_field(&self, field: &str) -> Option<Value> {
