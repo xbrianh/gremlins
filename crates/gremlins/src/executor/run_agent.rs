@@ -643,10 +643,11 @@ mod tests {
     use crate::clients::InteractiveSession;
     use crate::definition::{GremlinDefinition, ResolvedModelSelection, StaticDefinition};
     use crate::events::CorrId;
+    use crate::executor::accounting_test_support::bind_prompt_tokens_assertion;
     use crate::executor::stage_boundary::StageInvocation;
     use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::state::StateData;
-    use crate::executor::test_harness::{balance, usage_rows as recorded_rows, GremlinBuilder};
+    use crate::executor::test_harness::{usage_rows as recorded_rows, GremlinBuilder};
     use crate::test_support::{assert_contains, within, Sandbox, Subscription};
     use fixtures::*;
     use serde_json::json;
@@ -991,12 +992,6 @@ mod tests {
         }
     }
 
-    #[track_caller]
-    fn assert_prompt_tokens(name: &str, gremlin: &Gremlin, field: &str, expected: u64) {
-        let actual = &balance(gremlin, field)["prompt_tokens"];
-        assert_eq!(actual, expected, "{name}: {field}");
-    }
-
     fn install_backend(spec: &str, backend: Arc<dyn Backend>) {
         install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend);
     }
@@ -1064,12 +1059,7 @@ mod tests {
             let result = fixture.run(1).await;
             assert_eq!(result.is_ok(), matches!(outcome, Outcome::Success));
             fixture.reopen();
-            assert_prompt_tokens(
-                "debug stage durable usage",
-                &fixture.gremlin,
-                "token_usage",
-                expected_tokens,
-            );
+            bind_prompt_tokens_assertion(&fixture.gremlin)(expected_tokens);
         }
     }
 
@@ -1517,12 +1507,7 @@ mod tests {
                 let result = fixture.execute(&node, &invocation).await;
                 let gremlin = &fixture.gremlin;
                 assert_eq!(result.is_err(), missing_output);
-                assert_prompt_tokens(
-                    &format!("chat={is_chat}, missing_output={missing_output}"),
-                    gremlin,
-                    "token_usage",
-                    180,
-                );
+                bind_prompt_tokens_assertion(gremlin)(180);
                 let done = done_events(&fixture.rx.drain());
                 for (corr, payload) in &done {
                     assert_eq!(corr, &invocation.corr_id());
@@ -1581,12 +1566,7 @@ mod tests {
                 let gremlin = &fixture.gremlin;
                 assert_eq!(native_prompt_tokens(gremlin), Some(6 * turns));
                 assert_no_chat_balances(gremlin);
-                assert_prompt_tokens(
-                    &format!("native failure accounting turn {turns}"),
-                    gremlin,
-                    "token_usage",
-                    306 * turns,
-                );
+                bind_prompt_tokens_assertion(gremlin)(306 * turns);
                 if matches!(outcome, Outcome::Failure) {
                     let error = result.unwrap_err();
                     assert_contains(error, CAPTURED);

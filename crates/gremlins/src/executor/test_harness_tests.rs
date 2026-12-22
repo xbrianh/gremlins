@@ -192,9 +192,6 @@ pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
-pub(crate) fn balance(gremlin: &Gremlin, field: &str) -> serde_json::Value {
-    gremlin.state.read_field(field).unwrap()
-}
 
 pub(crate) fn exec(name: &str, command: &str) -> StageSpec {
     crate::builders::exec::ExecBuilder::new(name)
