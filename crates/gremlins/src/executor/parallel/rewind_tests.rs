@@ -1,8 +1,8 @@
 use super::*;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
+use crate::executor::gremlin::cursor_frame;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::state::contracts::StateStore;
-use crate::executor::state::progress::cursor_frame;
 use crate::executor::state::AttemptPin;
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::json;

@@ -68,7 +68,7 @@ pub(super) fn initial_cursor(dir: &Path, name: &str) -> Value {
         .find(|stage| stage.name() == name)
         .unwrap()
         .clone();
-    state::progress::cursor_frame(&definition.convert_stage(stage))
+    crate::executor::gremlin::cursor_frame(&definition.convert_stage(stage))
 }
 
 #[tokio::test]
@@ -314,7 +314,7 @@ model-profiles:
     ] {
         let stage = flagged.definition.next_stage().await.unwrap();
         flagged
-            .enter_cursor(&[], state::progress::cursor_frame(&stage))
+            .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
             .unwrap();
         assert_eq!(
             flagged.resolve_client(&stage, None).unwrap().to_string(),
@@ -343,7 +343,7 @@ model-profiles:
     ] {
         let stage = worker.definition.next_stage().await.unwrap();
         worker
-            .enter_cursor(&[], state::progress::cursor_frame(&stage))
+            .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
             .unwrap();
         assert_eq!(
             worker.resolve_client(&stage, None).unwrap().to_string(),

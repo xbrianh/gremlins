@@ -113,7 +113,7 @@ async fn fixture(stage: StageSpec) -> (crate::test_support::Sandbox, Gremlin, Ex
 
 async fn run(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunError> {
     if gremlin.state.read_field("cursor").is_none() {
-        gremlin.enter_cursor(&[], crate::executor::state::progress::cursor_frame(stage))?;
+        gremlin.enter_cursor(&[], crate::executor::gremlin::cursor_frame(stage))?;
     }
     tokio::time::timeout(
         std::time::Duration::from_secs(20),

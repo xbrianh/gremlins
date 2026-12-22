@@ -5,7 +5,6 @@ use super::resume_context::{drained, launch, source};
 use super::spawn_test_actor;
 use crate::config;
 use crate::executor::gremlin::GremlinView;
-use crate::executor::state;
 use crate::executor::state::AttemptPin;
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
@@ -77,7 +76,7 @@ fn rewind(pin: &AttemptPin) {
         .find(|stage| stage.name() == "gate")
         .unwrap()
         .clone();
-    pin.stop_at_gate(state::progress::cursor_frame(
+    pin.stop_at_gate(crate::executor::gremlin::cursor_frame(
         &definition.convert_stage(stage),
     ));
 }

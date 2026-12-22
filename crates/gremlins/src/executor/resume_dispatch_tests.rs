@@ -1,8 +1,7 @@
 //! Ordinary dispatch resumes durable structural positions, not whole composites.
 use super::{
-    gremlin::{Gremlin, GremlinView},
+    gremlin::{cursor_frame, Gremlin, GremlinView},
     run::{run_stage, validate_resume_cursor},
-    state::progress::cursor_frame,
     test_harness::{exec, GremlinBuilder},
 };
 use crate::{

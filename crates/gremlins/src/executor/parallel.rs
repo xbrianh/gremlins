@@ -23,9 +23,9 @@ use indexmap::IndexMap;
 use crate::core::proc::run_logged_commands;
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
+use crate::executor::gremlin::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed, TerminalCursorObservation};
 use crate::executor::stage_boundary::stage_key;
-use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::supervisor::run_registry::InactiveRunClaim;
 use crate::executor::supervisor::{self, LaunchResult};
 use crate::executor::RunError;
@@ -759,7 +759,7 @@ mod tests {
         let (sandbox, mut gremlin) = GremlinBuilder::new(stages).build();
         let stage = gremlin.definition.next_stage().await.unwrap();
         gremlin
-            .enter_cursor(&[], crate::executor::state::progress::cursor_frame(&stage))
+            .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
             .unwrap();
         (sandbox, gremlin, stage)
     }
@@ -819,7 +819,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserved");
         gremlin
-            .enter_cursor(&[], crate::executor::state::progress::cursor_frame(&stage))
+            .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
             .unwrap();
         assert!(run_group(&stage, &mut gremlin).await.is_err());
         let second =

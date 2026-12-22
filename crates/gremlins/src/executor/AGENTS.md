@@ -24,9 +24,9 @@ semantics. Keep those seams intact.
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, and conditional publication or rewind fork. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
-| `gremlin/progress.rs` | Worker-owned cursor transitions, primitive/branch publication orchestration and exact-path completion predicate. |
+| `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition and combined output planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), `progress` (pure cursor/output planning), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), private `history` (append encoding, checked boundaries and replay), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
@@ -501,9 +501,11 @@ not keys, cursor paths or publication policy. Its destination capability prepare
 payloads before locking and returns ordered destinations and a consuming locked
 checkpoint capability. Gremlin pairs destinations positionally, rejecting a wrong
 count, reads the mandatory raw checkpoint and applies the shared exact-path done
-predicate before requesting the lease/token-checked base registry. The pure
-`state/progress.rs` planner calls `state/bindings.rs` before completion planning
-and encoding; Gremlin passes the resulting append and bytes to consuming install.
+predicate for branch batches before requesting the lease/token-checked base registry.
+The private Gremlin planner calls `state::plan_output_bindings` exactly once, passes
+only accepted bindings to its local completion planner, and encodes the whole
+checkpoint before one consuming install. There is no separate registry write or
+second advance. The export directly names the private binding implementation.
 The binding planner owns checkpoint override merging and
 collision policy: alias-bearing items skip occupied primaries and bind each accepted primary and distinct free alias
 to one staged destination, considering earlier accepted keys. Primitive items reject
@@ -517,16 +519,25 @@ still cause redundant staging or a source error before that locked recheck.
 `Gremlin::enter_cursor` and `Gremlin::complete_cursor` own entry and completion
 meaning, checked snapshot decoding, planning and conditional publication on the
 worker's exact retained backing. Storage never reopens by run ID or interprets
-cursor fields. The pure `progress::plan_entry` records the resulting entered cursor;
-`progress::plan_completion` records the pre-transition cursor with the supplied
+cursor fields. Private `gremlin/progress.rs` owns the four frame/path builders,
+compact entry contents, target traversal, occurrence guards and transition rules.
+Run and parallel drivers supply their existing stage/path inputs through Gremlin's
+executor-only builder exports. Its local `plan_entry` records the resulting entered
+cursor; `plan_completion` records the pre-transition cursor with the supplied
 history outputs, then advances the frame once. Ordinary completion supplies an empty
 map without creating or validating published bindings; output publication supplies
 only its newly published bindings while retaining the full merged checkpoint map.
-Both planners prepare an opaque reserved-stream append and update the candidate
-checkpoint boundary and projection.
+Both planners call `state::prepare_history_append`, a direct export of private
+history preparation, to encode an opaque append and check the next byte boundary.
+Gremlin owns the single candidate and its projected stage timestamp; history owns
+physical journal selection and byte validation, not cursor advancement.
 Entry replaces only the target in its existing object parent, never inventing
-ancestors. Repeated entries remain in history; timestamps change only when the
-projected stage path changes.
+ancestors. Timestamps change only when the projected stage path changes.
+Replay remains in private `state/history.rs`: it validates committed entries before
+folding into a candidate, preserving prior inline entries and committing only after
+full success. Only empty-output observations at the same named path and ancestor
+iterations deduplicate, ignoring leaf iteration; output-bearing entries remain
+ordered and immutable. Writers never replay history.
 `replace_checkpoint_with_append` is required of every store and delegated unchanged
 by wrappers. History stream names and the checkpoint/history reservations are
 executor-owned; generic blob and stream writers must not bypass them.

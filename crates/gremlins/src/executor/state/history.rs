@@ -23,7 +23,7 @@ pub(super) fn journal_name(slot: ReservedStream) -> Result<&'static str, StateEr
     }
 }
 
-pub(super) fn prepare(
+pub(in crate::executor) fn prepare(
     state: &mut Map<String, Value>,
     entry: &Value,
 ) -> Result<CheckpointAppend, StateError> {
@@ -131,10 +131,46 @@ pub(super) fn materialize_bytes(
             {
                 return Err(StateError::Other("invalid progress history entry".into()));
             }
-            super::progress::apply_history_entry(&mut candidate, entry)?;
+            apply_history_entry(&mut candidate, entry)?;
         }
     }
     *state = candidate;
+    Ok(())
+}
+
+fn occurrence_key(cursor: &Value) -> Vec<(String, Option<u64>)> {
+    let mut key = Vec::new();
+    let mut frame = cursor;
+    while let Some(name) = frame.get("name").and_then(Value::as_str) {
+        // The leaf's iteration supersedes earlier structural observations;
+        // ancestor iterations identify the enclosing repeat occurrence.
+        key.push((name.to_owned(), None));
+        let Some(child) = frame.get("child") else {
+            break;
+        };
+        key.last_mut().unwrap().1 = frame.get("iteration").and_then(Value::as_u64);
+        frame = child;
+    }
+    key
+}
+
+fn apply_history_entry(state: &mut Map<String, Value>, entry: Value) -> Result<(), StateError> {
+    let history = state
+        .entry("progress_history")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| StateError::Other("invalid progress history".into()))?;
+    let key = occurrence_key(&entry["cursor"]);
+    if entry["outputs"].as_object().is_some_and(Map::is_empty) {
+        history.retain(|previous| {
+            !previous
+                .get("outputs")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+                || occurrence_key(&previous["cursor"]) != key
+        });
+    }
+    history.push(entry);
     Ok(())
 }
 
@@ -142,6 +178,28 @@ pub(super) fn materialize_bytes(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn repeated_admission_has_bounded_structural_history() {
+        let mut state = Map::new();
+        let mut journal = Vec::<u8>::new();
+        for iteration in 1..=1000 {
+            state.insert(
+                "cursor".into(),
+                json!({"name":"loop","type":"sequence",
+                "iteration":iteration,"child_index":0}),
+            );
+            let entry = json!({"cursor": state["cursor"], "outputs": {}});
+            for _ in 0..2 {
+                let append = prepare(&mut state, &entry).unwrap();
+                journal.extend_from_slice(append.suffix());
+            }
+        }
+        materialize_bytes(&mut state, &journal).unwrap();
+        let history = state["progress_history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["cursor"]["iteration"], 1000);
+    }
 
     #[test]
     fn ignores_and_replaces_uncommitted_suffix() {

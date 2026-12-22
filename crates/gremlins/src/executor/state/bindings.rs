@@ -72,7 +72,7 @@ fn reconcile_outputs(state: &mut Map<String, Value>, registry: &HashMap<String, 
     true
 }
 
-pub(super) fn plan_publication(
+pub(in crate::executor) fn plan_publication(
     state: &mut Map<String, Value>,
     mut registry: HashMap<String, String>,
     staged: Vec<(String, Option<String>, String, String)>,

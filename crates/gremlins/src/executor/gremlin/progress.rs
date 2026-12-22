@@ -1,8 +1,11 @@
 use super::*;
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{
-    ArtifactRead, CancellationToken, CheckpointDestination, CheckpointSnapshot, WriterLease,
+    ArtifactRead, CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointSnapshot,
+    WriterLease,
 };
+use crate::executor::state::projection;
+use crate::executor::state::{now_stamp, plan_output_bindings, prepare_history_append};
 
 pub(in crate::executor) enum PublicationBatch {
     Primitive(Vec<(String, String)>, Checkout),
@@ -79,7 +82,7 @@ pub(in crate::executor) fn publish_sync(
         return Ok(());
     }
     let registry = locked.read_base_registry()?;
-    let (append, bytes) = state::progress::plan_publication(state, registry, targets, cursor_path)?;
+    let (append, bytes) = plan_publication(state, registry, targets, cursor_path)?;
     locked.install(&append, &bytes)
 }
 
@@ -160,12 +163,7 @@ impl Gremlin {
             snapshot,
             first,
             "cursor completion occurrence changed",
-            |current| {
-                Ok((
-                    (),
-                    state::progress::plan_completion(current, path, Map::new())?,
-                ))
-            },
+            |current| Ok(((), plan_completion(current, path, Map::new())?)),
             |_, _| true,
         )
     }
@@ -206,12 +204,7 @@ impl Gremlin {
             snapshot,
             first,
             "cursor entry occurrence changed",
-            |current| {
-                Ok((
-                    (),
-                    state::progress::plan_entry(current, path, frame.clone())?,
-                ))
-            },
+            |current| Ok(((), plan_entry(current, path, frame.clone())?)),
             |_, _| true,
         )
     }
@@ -237,7 +230,7 @@ impl Gremlin {
                 CheckpointWrite::Conflict => {
                     snapshot = store.read_checkpoint()?;
                     current = snapshot.decode_object()?;
-                    if !state::progress::same_cursor_occurrence_guard(&first, &current, path)
+                    if !same_cursor_occurrence_guard(&first, &current, path)
                         || !unchanged(&first, &current)
                     {
                         return Err(StateError::Other(changed.into()).into());
@@ -269,7 +262,7 @@ impl Gremlin {
                     .as_object_mut()
                     .ok_or_else(|| StateError::Other("invalid parallel cursor frame".into()))?
                     .insert("finalized".into(), Value::Bool(true));
-                Ok(((), state::progress::plan_entry(current, path, frame)?))
+                Ok(((), plan_entry(current, path, frame)?))
             },
             |_, _| true,
         )
@@ -365,7 +358,7 @@ impl Gremlin {
                     .as_object_mut()
                     .expect("object initialized")
                     .insert(usage_scope.into(), record);
-                Ok((ordinal, state::progress::plan_entry(current, path, frame)?))
+                Ok((ordinal, plan_entry(current, path, frame)?))
             },
             |first, current| {
                 first
@@ -379,10 +372,276 @@ impl Gremlin {
     }
 }
 
+/// Durable structural frame used to reconstruct ordinary resume dispatch.
+pub(in crate::executor) fn cursor_frame(stage: &ExecutorStage) -> Value {
+    let kind = match stage {
+        ExecutorStage::Agent { .. } => "agent",
+        ExecutorStage::Exec { .. } => "exec",
+        ExecutorStage::Sequence(_) => "sequence",
+        ExecutorStage::Parallel { .. } => "parallel",
+        ExecutorStage::Done => "done",
+    };
+    let mut frame = serde_json::json!({"name": stage.name(), "type": kind, "done": false});
+    match stage {
+        ExecutorStage::Sequence(_) => {
+            frame["child_index"] = 0.into();
+            frame["iteration"] = 1.into();
+        }
+        ExecutorStage::Parallel { .. } => frame["branches"] = serde_json::json!({}),
+        _ => {}
+    }
+    frame
+}
+
+pub(in crate::executor) fn sequence_cursor_path(depth: usize) -> Vec<String> {
+    vec!["child".into(); depth]
+}
+
+pub(in crate::executor) fn branch_cursor_path(parent: &[String], name: &str) -> Vec<String> {
+    let mut path = parent.to_vec();
+    path.extend(["branches".into(), name.into()]);
+    path
+}
+
+pub(in crate::executor) fn branch_cursor_frame(name: &str, cursor_run_id: Option<&Value>) -> Value {
+    let mut frame = serde_json::json!({"name": name, "type": "branch", "done": false});
+    if let Some(reference) = cursor_run_id {
+        frame["cursor_run_id"] = reference.clone();
+    }
+    frame
+}
+
+fn frame_mut<'a>(state: &'a mut Map<String, Value>, path: &[String]) -> Option<&'a mut Value> {
+    let mut frame = state.get_mut("cursor")?;
+    for key in path {
+        frame = frame.get_mut(key)?;
+    }
+    Some(frame)
+}
+
+fn compact_cursor(cursor: &Value) -> Value {
+    let mut compact = Map::new();
+    for key in [
+        "name",
+        "type",
+        "iteration",
+        "child_index",
+        "done",
+        "cursor_run_id",
+    ] {
+        if let Some(value) = cursor.get(key) {
+            compact.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(child) = cursor.get("child") {
+        compact.insert("child".into(), compact_cursor(child));
+    }
+    if let Some(branches) = cursor.get("branches").and_then(Value::as_object) {
+        compact.insert(
+            "branches".into(),
+            branches
+                .iter()
+                .map(|(name, branch)| (name.clone(), compact_cursor(branch)))
+                .collect::<Map<_, _>>()
+                .into(),
+        );
+    }
+    compact.into()
+}
+
+fn progress_entry(state: &Map<String, Value>, outputs: Map<String, Value>) -> Value {
+    let cursor = compact_cursor(state.get("cursor").unwrap_or(&Value::Null));
+    serde_json::json!({"cursor": cursor, "outputs": outputs})
+}
+
+fn stage_path(state: &Map<String, Value>) -> Option<Value> {
+    projection::borrowed_field(state, "model_stage_path")
+}
+
+fn update_stage_timestamp(state: &mut Map<String, Value>, previous: Option<Value>) {
+    if stage_path(state) != previous {
+        state.insert("stage_updated_at".into(), now_stamp().into());
+    }
+}
+
+fn complete_frame(state: &mut Map<String, Value>, path: &[String]) {
+    let previous = stage_path(state);
+    advance_frame(state, path);
+    update_stage_timestamp(state, previous);
+}
+
+fn advance_frame(state: &mut Map<String, Value>, path: &[String]) {
+    let Some((last, parent_path)) = path.split_last() else {
+        if let Some(frame) = frame_mut(state, &[]).and_then(Value::as_object_mut) {
+            frame.insert("done".into(), Value::Bool(true));
+            frame.remove("child");
+        }
+        return;
+    };
+    let sequence_child = last == "child"
+        && frame_mut(state, parent_path)
+            .and_then(|parent| parent.get("type"))
+            .and_then(Value::as_str)
+            == Some("sequence");
+    if sequence_child {
+        if let Some(parent) = frame_mut(state, parent_path).and_then(Value::as_object_mut) {
+            let index = parent
+                .get("child_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            parent.insert("child_index".into(), Value::from(index + 1));
+            parent.remove("child");
+        }
+    } else if let Some(frame) = frame_mut(state, path).and_then(Value::as_object_mut) {
+        frame.insert("done".into(), Value::Bool(true));
+    }
+}
+
+/// The history entry records the resulting cursor, including the entered frame.
+fn plan_entry(
+    state: &mut Map<String, Value>,
+    path: &[String],
+    frame: Value,
+) -> Result<CheckpointAppend, StateError> {
+    let previous = stage_path(state);
+    if let Some((last, parent)) = path.split_last() {
+        let parent = frame_mut(state, parent)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| StateError::Other("cursor parent is missing".into()))?;
+        parent.insert(last.clone(), frame);
+    } else {
+        state.insert("cursor".into(), frame);
+    }
+    update_stage_timestamp(state, previous);
+    let entry = progress_entry(state, Map::new());
+    prepare_history_append(state, &entry)
+}
+
+/// The history entry records the cursor before its completion transition.
+fn plan_completion(
+    state: &mut Map<String, Value>,
+    path: &[String],
+    outputs: Map<String, Value>,
+) -> Result<CheckpointAppend, StateError> {
+    let entry = progress_entry(state, outputs);
+    let append = prepare_history_append(state, &entry)?;
+    complete_frame(state, path);
+    Ok(append)
+}
+
+/// A retry may merge unrelated state changes, but never a new cursor occurrence.
+fn same_cursor_occurrence_guard(
+    first: &Map<String, Value>,
+    current: &Map<String, Value>,
+    path: &[String],
+) -> bool {
+    if first.get("id") != current.get("id") || first.get("attempt") != current.get("attempt") {
+        return false;
+    }
+    same_cursor_occurrence(first.get("cursor"), current.get("cursor"), path)
+}
+
+fn same_cursor_occurrence(first: Option<&Value>, current: Option<&Value>, path: &[String]) -> bool {
+    let Some((key, rest)) = path.split_first() else {
+        // Option equality deliberately distinguishes an absent target from null.
+        return first == current;
+    };
+    let (Some(Value::Object(first)), Some(Value::Object(current))) = (first, current) else {
+        return first == current;
+    };
+    if first
+        .iter()
+        .filter(|(name, _)| *name != key && name.as_str() != "branches")
+        .ne(current
+            .iter()
+            .filter(|(name, _)| *name != key && name.as_str() != "branches"))
+    {
+        return false;
+    }
+    if key == "branches" {
+        let Some((branch, rest)) = rest.split_first() else {
+            return first.get(key) == current.get(key);
+        };
+        match (first.get(key), current.get(key)) {
+            (Some(Value::Object(first)), Some(Value::Object(current))) => {
+                same_cursor_occurrence(first.get(branch), current.get(branch), rest)
+            }
+            (first, current) => first == current,
+        }
+    } else {
+        same_cursor_occurrence(first.get(key), current.get(key), rest)
+    }
+}
+
+/// Combine accepted bindings and completion into one encoded checkpoint candidate.
+fn plan_publication(
+    mut state: Map<String, Value>,
+    registry: std::collections::HashMap<String, String>,
+    targets: Vec<(String, Option<String>, String, String)>,
+    path: &[String],
+) -> Result<(CheckpointAppend, Vec<u8>), StateError> {
+    let outputs = plan_output_bindings(&mut state, registry, targets)?;
+    let append = plan_completion(&mut state, path, outputs)?;
+    Ok((append, serde_json::to_vec(&state)?))
+}
+
+/// Seed a fixture through the same checked entry publication used by workers.
+#[cfg(test)]
+pub(in crate::executor) fn commit_entry(
+    store: &dyn StateStore,
+    path: &[String],
+    frame: Value,
+) -> Result<(), StateError> {
+    let snapshot = store.read_checkpoint()?;
+    let mut state = snapshot.decode_object()?;
+    let append = plan_entry(&mut state, path, frame)?;
+    assert!(matches!(
+        store.replace_checkpoint_with_append(
+            snapshot.version(),
+            &serde_json::to_vec(&state)?,
+            &append,
+        )?,
+        CheckpointWrite::Applied
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn commit_completion(
+    store: &dyn StateStore,
+    path: &[String],
+) -> Result<(), StateError> {
+    let snapshot = store.read_checkpoint()?;
+    let mut state = snapshot.decode_object()?;
+    let append = plan_completion(&mut state, path, Map::new())?;
+    assert!(matches!(
+        store.replace_checkpoint_with_append(
+            snapshot.version(),
+            &serde_json::to_vec(&state)?,
+            &append,
+        )?,
+        CheckpointWrite::Applied
+    ));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::executor::test_harness::GremlinBuilder;
+
+    #[test]
+    fn branch_named_child_is_not_a_sequence_slot() {
+        let mut state = serde_json::json!({"cursor":{"type":"parallel","branches":{
+            "child":{"type":"exec","done":false}
+        }}})
+        .as_object()
+        .unwrap()
+        .clone();
+        complete_frame(&mut state, &["branches".into(), "child".into()]);
+        assert_eq!(state["cursor"]["branches"]["child"]["done"], true);
+        assert!(state["cursor"]["branches"].get("child_index").is_none());
+    }
 
     // Preserve the fixture worker identity while replacing only its test payload.
     fn seed_cursor_snapshot(gremlin: &Gremlin, payload: Value) {
@@ -575,8 +834,6 @@ mod tests {
 
     #[test]
     fn completion_retries_parallel_sibling_change_on_original_backing() {
-        use state::progress::plan_completion;
-
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
         let store = gremlin.state.store_ref();
         let initial = store.read_checkpoint().unwrap();
@@ -686,8 +943,6 @@ mod tests {
 
     #[test]
     fn completion_rejects_competing_sequence_advance_without_writing() {
-        use state::progress::plan_completion;
-
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
         let store = gremlin.state.store_ref();
         let initial = store.read_checkpoint().unwrap();

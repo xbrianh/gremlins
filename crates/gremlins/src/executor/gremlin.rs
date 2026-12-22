@@ -32,8 +32,13 @@ mod fork;
 mod land;
 mod launch;
 mod progress;
+pub(in crate::executor) use progress::{
+    branch_cursor_frame, branch_cursor_path, cursor_frame, sequence_cursor_path,
+};
 #[cfg(test)]
-pub(in crate::executor) use progress::{publish_outputs, publish_sync, PublicationBatch};
+pub(in crate::executor) use progress::{
+    commit_completion, commit_entry, publish_outputs, publish_sync, PublicationBatch,
+};
 #[cfg(not(test))]
 mod publication;
 #[cfg(test)]

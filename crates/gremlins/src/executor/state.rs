@@ -4,8 +4,9 @@
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives and `artifacts` registry operations. Private `bindings`
 //! owns pure effective-read, reconciliation and publication rules over in-memory
-//! maps. `progress` owns pure cursor/output publication planning; Gremlin owns
-//! target association and completion decisions.
+//! maps. Gremlin owns frame construction, cursor transitions and combined output
+//! publication planning. Private `history` owns append encoding, checked boundaries
+//! and replay; only pure append preparation and binding selection cross to Gremlin.
 //! Private `staging` owns payload preparation, locked physical reads, append and
 //! checkpoint installation, retaining registry then checkpoint guards through
 //! payload retention; `resume` owns definition/state recovery transactions.
@@ -30,6 +31,7 @@ use contracts::{MissingArtifact, StateError, StateStore};
 
 mod artifacts;
 mod bindings;
+pub(in crate::executor) use bindings::plan_publication as plan_output_bindings;
 mod durable;
 #[cfg(test)]
 pub(in crate::executor) use durable::log_policy_fixture;
@@ -76,12 +78,14 @@ macro_rules! delegate {
     };
 }
 mod history;
+pub(in crate::executor) use history::prepare as prepare_history_append;
 pub(in crate::executor) use history::{planning_projection, read_planning_state};
 #[cfg(test)]
 pub(crate) mod memory_store;
 #[cfg(test)]
 mod parallel_fixture;
-pub(crate) mod progress;
+#[cfg(test)]
+mod progress_tests;
 pub(crate) mod projection;
 #[cfg(test)]
 mod publication_tests;

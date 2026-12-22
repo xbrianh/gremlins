@@ -82,7 +82,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         &bytes,
     )
     .unwrap();
-    state::progress::commit_entry(
+    crate::executor::gremlin::commit_entry(
         state::StateData::open(ID).unwrap().store_ref(),
         &[],
         super::resume_context::initial_cursor(&dir, "run"),
@@ -323,7 +323,7 @@ async fn unpinned_stage(worker: &mut Gremlin, concrete: &str) -> ExecutorStage {
 
 fn resolved(worker: &Gremlin, stage: &ExecutorStage) -> String {
     worker
-        .enter_cursor(&[], state::progress::cursor_frame(stage))
+        .enter_cursor(&[], crate::executor::gremlin::cursor_frame(stage))
         .unwrap();
     worker.resolve_client(stage, None).unwrap().to_string()
 }

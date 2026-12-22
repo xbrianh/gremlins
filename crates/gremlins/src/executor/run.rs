@@ -24,11 +24,11 @@ use crate::executor::parallel::run_parallel;
 use crate::model_uri::ModelURI;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
+use crate::executor::gremlin::{cursor_frame, sequence_cursor_path};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
 use crate::executor::state::contracts::StateStore;
 #[cfg(test)]
 use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
-use crate::executor::state::progress::{cursor_frame, sequence_cursor_path};
 use crate::executor::RunError;
 use indexmap::IndexMap;
 

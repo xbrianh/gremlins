@@ -62,7 +62,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         &bytes,
     )
     .unwrap();
-    state::progress::commit_entry(
+    crate::executor::gremlin::commit_entry(
         state::StateData::open(ID).unwrap().store_ref(),
         &[],
         super::resume_context::initial_cursor(&dir, "run"),

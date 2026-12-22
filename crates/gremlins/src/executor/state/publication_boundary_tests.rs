@@ -18,7 +18,7 @@ fn initialize_resume_definition(store: &dyn StateStore, source: &std::path::Path
     initial.insert("definition_path".into(), json!(source));
     initial.insert(
         "cursor".into(),
-        crate::executor::state::progress::cursor_frame(&stage),
+        crate::executor::gremlin::cursor_frame(&stage),
     );
     store.write_state(&initial).unwrap();
 }
