@@ -72,6 +72,28 @@ fn definition_observation(
         .map_err(|error| DefinitionReadError::Revision(error.to_string()))
 }
 
+#[cfg(test)]
+pub(super) fn assert_launch_revision_retained(
+    launched: &super::Gremlin,
+) -> impl FnOnce(&super::DirectRunResult) + 'static {
+    let launch = definition_observation(launched.state.store_ref()).unwrap();
+    let revision = launch
+        .get("definition_revision")
+        .filter(|revision| !revision.is_null())
+        .expect("launch must have a committed definition revision")
+        .clone();
+
+    move |result| {
+        let completed = definition_observation(result.state.store_ref()).unwrap();
+        assert_eq!(completed.get("definition_revision"), Some(&revision));
+        let history = completed
+            .get("definition_history")
+            .and_then(serde_json::Value::as_array)
+            .expect("completed definition history must be an array");
+        assert_eq!(history.len(), 1);
+    }
+}
+
 fn definition_bytes_from_snapshot(
     store: &dyn StateStore,
     snapshot: &serde_json::Map<String, serde_json::Value>,

@@ -2235,7 +2235,7 @@ mod tests {
     async fn claimed_open_then_run_triggers_lazy_init() {
         let (fx, launched) = git_fixture!(false);
         let id = launched.id.to_string();
-        let revision = launched.state.read_field("definition_revision").unwrap();
+        let assert_revision_retained = definition_read::assert_launch_revision_retained(&launched);
         let attempt = state::AttemptPin::select(&id);
         attempt.assert_worker_backing(&launched.state);
         // The compatibility blob and source are not authoritative after commit.
@@ -2254,20 +2254,7 @@ mod tests {
         assert!(matches!(result.outcome(), Ok(0)));
         let definition = definition_snapshot_from_store(result.state.store_ref()).unwrap();
         assert_eq!(definition.name(), "demo");
-        assert_eq!(
-            result.state.read_field("definition_revision"),
-            Some(revision)
-        );
-        assert_eq!(
-            result
-                .state
-                .read_field("definition_history")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_revision_retained(&result);
     }
 
     #[tokio::test]
