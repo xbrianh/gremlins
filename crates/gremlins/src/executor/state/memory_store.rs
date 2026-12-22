@@ -23,6 +23,14 @@ struct MemoryData {
     stream_writers: std::collections::HashSet<String>,
     partial_stream_failure: Option<usize>,
     stream_writes_blocked: bool,
+    replacement_attempts: Option<usize>,
+    replacement_fault: Option<ReplacementFault>,
+}
+
+#[derive(Debug)]
+enum ReplacementFault {
+    Competing(Map<String, Value>),
+    Uncertain,
 }
 
 impl MemoryData {
@@ -478,6 +486,22 @@ impl StreamWriter for MemoryStreamWriter {
 }
 
 impl MemoryStore {
+    pub(in crate::executor) fn compete_on_next_replacement(&self, checkpoint: Map<String, Value>) {
+        let mut data = self.0.lock().unwrap();
+        data.replacement_attempts = Some(0);
+        data.replacement_fault = Some(ReplacementFault::Competing(checkpoint));
+    }
+
+    pub(in crate::executor) fn fail_after_next_replacement(&self) {
+        let mut data = self.0.lock().unwrap();
+        data.replacement_attempts = Some(0);
+        data.replacement_fault = Some(ReplacementFault::Uncertain);
+    }
+
+    pub(in crate::executor) fn replacement_attempts(&self) -> Option<usize> {
+        self.0.lock().unwrap().replacement_attempts
+    }
+
     pub(super) fn fresh_opener(&self) -> impl Fn() -> Self + Send + Sync + 'static {
         let selection = self.2.clone();
         let gate = self.3.clone();
@@ -745,6 +769,14 @@ impl StateStore for MemoryStore {
                 check_writer(lease)?;
                 validate_replacements(&replacements)?;
                 let next: Map<String, Value> = serde_json::from_slice(&replacement)?;
+                if let Some(attempts) = &mut data.replacement_attempts {
+                    *attempts += 1;
+                }
+                let fault = data.replacement_fault.take();
+                let uncertain = matches!(fault, Some(ReplacementFault::Uncertain));
+                if let Some(ReplacementFault::Competing(checkpoint)) = fault {
+                    data.install_checkpoint(checkpoint);
+                }
                 if !expected.matches(data.checkpoint()?.bytes()) {
                     return Ok(CheckpointWrite::Conflict);
                 }
@@ -753,6 +785,11 @@ impl StateStore for MemoryStore {
                     data.blobs.insert(name.into(), companion.bytes().to_vec());
                 }
                 data.install_checkpoint(next);
+                if uncertain {
+                    return Err(StateError::Other(
+                        "injected uncertain replacement durability".into(),
+                    ));
+                }
                 Ok(CheckpointWrite::Applied)
             })
             .await

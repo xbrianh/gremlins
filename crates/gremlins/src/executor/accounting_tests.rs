@@ -5,12 +5,25 @@ use crate::executor::accounting::journal::NativeJournal;
 use crate::executor::accounting::projection::projection_path;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::run_log::RunLog;
+use crate::executor::state::contracts::{
+    CheckpointWrite, StateStore, RUN_LOG_BLOB, TOKEN_USAGE_JSONL,
+};
+use crate::executor::state::memory_store::MemoryStore;
 use crate::executor::test_harness::GremlinBuilder;
 use serde_json::{json, Value};
 use std::path::Path;
 
-#[path = "accounting_publication_tests.rs"]
-mod publication;
+fn memory_seed(initial: &Value) -> Arc<MemoryStore> {
+    let store = Arc::new(MemoryStore::default());
+    let snapshot = store.read_checkpoint().unwrap();
+    assert_eq!(
+        store
+            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(initial).unwrap())
+            .unwrap(),
+        CheckpointWrite::Applied
+    );
+    store
+}
 
 fn seed(initial: Value) -> (tempfile::TempDir, Arc<FileSystemStateStore>) {
     let dir = tempfile::tempdir().unwrap();
@@ -1477,8 +1490,9 @@ async fn corrupt_journal_failure_is_visible_at_barrier() {
 #[tokio::test]
 async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     let initial = json!({"cmd": ["sh", "-c", "echo hello"], "stage": "cmd", "attempt": 3});
-    let (dir, inner) = seed(initial.clone());
-    let store = publication::PublicationStore::new(inner, publication::Fault::Sibling);
+    let store = memory_seed(&initial);
+    let mut competing = initial.as_object().unwrap().clone();
+    competing.insert("cmd".into(), json!(["sh", "-c", "echo concurrent"]));
     let (_subscriber, mut commits) = crate::events::subscribe_run("accounting-interleaving");
     let collector = AccountingCollector::start(
         "accounting-interleaving",
@@ -1486,6 +1500,7 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         RunLog::start(store.clone(), "accounting-interleaving".to_string(), None),
     )
     .unwrap();
+    store.compete_on_next_replacement(competing);
     for (execution, request, tokens) in [
         ("left", "left-request", 2),
         ("right", "right-request", 3),
@@ -1518,7 +1533,7 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         assert_ne!(event.corr_id().run(), Some("accounting-interleaving-other"));
     }
     drop(prefix_subscriber);
-    let summary = read_json(dir.path(), "state.json");
+    let summary = store.read_checkpoint().unwrap().decode_object().unwrap();
     assert_eq!(
         summary["token_usage"],
         json!({"prompt_tokens": 21, "turns": 4})
@@ -1538,10 +1553,11 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
         .count();
     assert_eq!(notifications, 4);
-    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    let log = String::from_utf8(store.read_blob(RUN_LOG_BLOB).unwrap()).unwrap();
     assert_eq!(log.lines().count(), 4);
-    assert!(store.calls.load(std::sync::atomic::Ordering::SeqCst) >= 5);
-    let journal = read_json(dir.path(), "usage_checkpoint.json");
+    assert_eq!(store.replacement_attempts(), Some(6));
+    let journal: Value =
+        serde_json::from_slice(&store.read_blob("usage_checkpoint.json").unwrap()).unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 4);
     for entry in records {
@@ -1554,7 +1570,11 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         };
         assert_eq!(projection_path(&entry.corr_id).unwrap(), expected);
     }
-    let projected = rows(dir.path());
+    let projected: Vec<Value> = String::from_utf8(store.read_blob(TOKEN_USAGE_JSONL).unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(projected.len(), 3);
     for (execution, path, tokens, turns) in [
         ("left", "parallel/left/agent", 7, 2),
@@ -1570,6 +1590,62 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         assert_eq!(row["turns"], turns);
     }
 }
+#[tokio::test]
+async fn guarded_changes_and_uncertain_errors_do_not_retry_projection() {
+    let seed = json!({"cmd": "keep"});
+    for competing in [
+        Some(json!({"cmd": "keep", "token_usage": {"prompt_tokens": 99}})),
+        Some(json!({"cmd": "keep", "usage_revision": null})),
+        None,
+    ] {
+        let store = memory_seed(&seed);
+        let entry = record("publication-failure", "execution", "request", 7);
+        let line = log_line(&entry);
+        let mut journal = NativeJournal::load(store.clone()).await.unwrap();
+        assert!(journal.prepare(store.clone(), &entry, &line).await.unwrap());
+        let log = RunLog::start(store.clone(), "publication-failure".into(), None);
+        log.durable_append(line.clone()).await.unwrap();
+        log.close().await.unwrap();
+        if let Some(checkpoint) = &competing {
+            store.compete_on_next_replacement(checkpoint.as_object().unwrap().clone());
+        } else {
+            store.fail_after_next_replacement();
+        }
+        let error = journal
+            .project(store.clone(), true, Some("request"))
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(store.replacement_attempts(), Some(1));
+        assert_eq!(store.read_blob(RUN_LOG_BLOB).unwrap(), line);
+        let state = store.read_checkpoint().unwrap().decode_object().unwrap();
+        assert_eq!(state["cmd"], "keep");
+        if let Some(checkpoint) = competing {
+            assert_eq!(state, *checkpoint.as_object().unwrap());
+            assert!(!store.try_exists(TOKEN_USAGE_JSONL).unwrap());
+            assert!(!store.try_exists("usage_checkpoint.json").unwrap());
+        } else {
+            assert_eq!(state["usage_revision"], 1);
+            assert_eq!(
+                state["token_usage"],
+                json!({"prompt_tokens": 7, "turns": 1})
+            );
+            let checkpoint: Value =
+                serde_json::from_slice(&store.read_blob("usage_checkpoint.json").unwrap()).unwrap();
+            assert_eq!(checkpoint["records"], json!([entry]));
+            assert_eq!(checkpoint["log_offset"], line.len());
+            let rows = String::from_utf8(store.read_blob(TOKEN_USAGE_JSONL).unwrap()).unwrap();
+            let rows: Vec<Value> = rows
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["prompt_tokens"], 7);
+            assert_eq!(rows[0]["turns"], 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     use crate::clients::backends::anthropic::capture_compaction;
