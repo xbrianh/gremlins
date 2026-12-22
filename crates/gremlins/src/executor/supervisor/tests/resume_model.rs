@@ -710,11 +710,6 @@ async fn resume_bailed_run_can_replace_default_model() {
     assert_eq!(definition(&dir)["default_model"], "openai/recovered");
 }
 
-async fn assert_inherited_diff(gremlin: &Gremlin) {
-    let diff = gremlin.state.content("artifact://diff.txt", None).await;
-    assert_eq!(diff.unwrap(), "prior diff");
-}
-
 fn assert_inherited_input_validation(snapshot: &Value) {
     let mut missing_inputs = snapshot.clone();
     let fields = missing_inputs.as_object_mut().unwrap();
@@ -782,7 +777,9 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
         .as_array()
         .expect("child snapshot must declare its actual inherited inputs");
     assert!(inputs.contains(&json!("artifact://diff.txt")));
-    assert_inherited_diff(&child).await;
+    child
+        .assert_artifact_text("artifact://diff.txt", "prior diff")
+        .await;
     let initialized = child.init_runtime(None).await;
     initialized.expect("branch snapshot must reopen without the producer stage");
 
@@ -801,7 +798,9 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     assert_eq!(reopened.status_view().status, "done");
     reopened.init_runtime(None).await.unwrap();
     assert_default_model(&reopened, REPLACEMENT);
-    assert_inherited_diff(&reopened).await;
+    reopened
+        .assert_artifact_text("artifact://diff.txt", "prior diff")
+        .await;
 }
 
 #[tokio::test]

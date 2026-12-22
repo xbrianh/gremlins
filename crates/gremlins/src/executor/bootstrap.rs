@@ -407,7 +407,9 @@ mod tests {
             bootstrapped(bootstrap, &[("plan", &source.to_string_lossy())]).await;
 
         assert!(gremlin.state.data_uri("artifact://plan.md").await.is_ok());
-        assert_artifact(&gremlin, "artifact://plan.md", "# plan\n").await;
+        gremlin
+            .assert_artifact_text("artifact://plan.md", "# plan\n")
+            .await;
     }
 
     #[tokio::test]
@@ -419,11 +421,9 @@ mod tests {
 
         let (_sandbox, gremlin) = bootstrapped(bind_note(), &[("note", file_name)]).await;
 
-        assert_eq!(
-            artifact(&gremlin, "artifact://note.txt").await,
-            file_name,
-            "relative inline text must stay verbatim even when the process cwd has a same-named file"
-        );
+        gremlin
+            .assert_artifact_text("artifact://note.txt", file_name)
+            .await;
     }
 
     #[tokio::test]
@@ -471,7 +471,9 @@ mod tests {
             .data_uri("artifact://nested/pr.txt")
             .await
             .is_ok());
-        assert_artifact(&gremlin, "artifact://nested/pr.txt", "123").await;
+        gremlin
+            .assert_artifact_text("artifact://nested/pr.txt", "123")
+            .await;
         assert!(gremlin
             .state
             .data_uri("artifact://report.txt")
@@ -494,7 +496,7 @@ mod tests {
         let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
         assert!(gremlin.state.data_uri(uri).await.is_ok());
-        assert_artifact(&gremlin, uri, "ABC").await;
+        gremlin.assert_artifact_text(uri, "ABC").await;
     }
 
     #[tokio::test]
@@ -528,14 +530,6 @@ mod tests {
             launch_cmds: vec![command.into()],
             ..Default::default()
         }
-    }
-
-    async fn assert_artifact(gremlin: &Gremlin, uri: &str, expected: &str) {
-        assert_eq!(artifact(gremlin, uri).await, expected);
-    }
-
-    async fn artifact(gremlin: &Gremlin, uri: &str) -> String {
-        gremlin.state.content(uri, None).await.unwrap()
     }
 
     fn bootstrap_fixture(
@@ -591,7 +585,9 @@ mod tests {
         let (_sandbox, gremlin) = bootstrapped(default_note_bootstrap(), &[]).await;
 
         assert!(gremlin.state.data_uri("artifact://note.txt").await.is_ok());
-        assert_artifact(&gremlin, "artifact://note.txt", "default value").await;
+        gremlin
+            .assert_artifact_text("artifact://note.txt", "default value")
+            .await;
     }
 
     #[tokio::test]
@@ -599,7 +595,9 @@ mod tests {
         let (_sandbox, gremlin) =
             bootstrapped(default_note_bootstrap(), &[("note", "cli override")]).await;
 
-        assert_artifact(&gremlin, "artifact://note.txt", "cli override").await;
+        gremlin
+            .assert_artifact_text("artifact://note.txt", "cli override")
+            .await;
     }
 
     #[tokio::test]

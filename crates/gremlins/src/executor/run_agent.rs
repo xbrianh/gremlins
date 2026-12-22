@@ -761,7 +761,7 @@ mod tests {
         fixture.run(1).await.unwrap();
         fixture.reopen();
         let first: serde_json::Value =
-            serde_json::from_str(&conversation(&fixture.gremlin, 1).await).unwrap();
+            serde_json::from_str(&fixture.gremlin.saved_chat_conversation(1).await).unwrap();
         assert_eq!(
             first["retained_content"],
             json!([{"key": "retained:example", "text": BODY}])
@@ -780,7 +780,7 @@ mod tests {
         ));
         fixture.reopen();
         let interrupted: serde_json::Value =
-            serde_json::from_str(&conversation(&fixture.gremlin, 2).await).unwrap();
+            serde_json::from_str(&fixture.gremlin.saved_chat_conversation(2).await).unwrap();
         assert_eq!(
             interrupted["retained_content"],
             json!([{ "key": "retained:example", "text": REQUESTED }])
@@ -1033,14 +1033,6 @@ mod tests {
             prompt_tokens: Some(tokens),
             ..Default::default()
         }
-    }
-
-    async fn conversation(gremlin: &Gremlin, turn: usize) -> String {
-        gremlin
-            .state
-            .content(&conversation_uri(turn), None)
-            .await
-            .unwrap()
     }
 
     const CAPTURED: &str = "deliberate run_agent dispatch capture";
@@ -1656,7 +1648,7 @@ mod tests {
         fixture.backend(&format!("openai/chat-cancel-{_name}"), backend.clone());
         fixture.run(1).await.unwrap();
         let gremlin = &mut fixture.gremlin;
-        let a_json = conversation(gremlin, 1).await;
+        let a_json = gremlin.saved_chat_conversation(1).await;
         let a_messages = messages_from_conversation(&a_json).unwrap();
         assert_eq!(a_messages.len(), 2);
         let a_prompt = backend.requests.lock().unwrap()[0].0.clone();
@@ -1670,8 +1662,8 @@ mod tests {
         assert!(matches!(result, Err(RunError::Cancelled)), "{result:?}");
         let b_prompt = backend.requests.lock().unwrap()[1].0.clone();
         assert!(b_prompt.ends_with(CHAT_B));
-        let b_json = conversation(gremlin, 2).await;
-        assert_eq!(conversation(gremlin, 1).await, a_json);
+        let b_json = gremlin.saved_chat_conversation(2).await;
+        assert_eq!(gremlin.saved_chat_conversation(1).await, a_json);
         let b_messages = messages_from_conversation(&b_json).unwrap();
         assert_json_eq(b_messages, [Message::user(&b_prompt)]);
 
@@ -1687,8 +1679,8 @@ mod tests {
         expected.push(Message::user(&b_prompt));
         expected.push(Message::user(&requests[2].0));
         assert_json_eq(&requests[2].1, expected);
-        assert_eq!(conversation(gremlin, 1).await, a_json);
-        assert_eq!(conversation(gremlin, 2).await, b_json);
+        assert_eq!(gremlin.saved_chat_conversation(1).await, a_json);
+        assert_eq!(gremlin.saved_chat_conversation(2).await, b_json);
     }
 
     named_cases! { assert_cancelled_chat_recovery;

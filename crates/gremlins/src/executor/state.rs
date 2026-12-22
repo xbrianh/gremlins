@@ -273,13 +273,6 @@ impl StateData {
     // --- artifact delegating methods ---
 
     delegate!(pub store, async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>);
-    pub async fn content(
-        &self,
-        uri_str: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        contracts::ArtifactRead::content(self.store.as_ref(), uri_str, json_path).await
-    }
 
     // --- methods with guards that stay on StateData ---
 

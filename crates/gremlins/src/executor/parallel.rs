@@ -1247,14 +1247,9 @@ mod tests {
             .await
             .is_ok();
         assert!(registered, "parent registry should contain {merged_key}");
-        assert_eq!(
-            gremlin
-                .state
-                .content("artifact://nested/out", None)
-                .await
-                .unwrap(),
-            "hello\n"
-        );
+        gremlin
+            .assert_artifact_text("artifact://nested/out", "hello\n")
+            .await;
     }
 
     /// A parallel group's explicit `model:` is an enclosing model for its

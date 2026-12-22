@@ -461,6 +461,24 @@ mod result_assertions {
     }
 }
 
+#[cfg(test)]
+impl Gremlin {
+    pub(in crate::executor) async fn assert_artifact_text(&self, uri: &str, expected: &str) {
+        let actual =
+            super::state::contracts::ArtifactRead::content(self.state.store_ref(), uri, None)
+                .await
+                .unwrap();
+        assert_eq!(actual, expected, "artifact: {uri}");
+    }
+
+    pub(in crate::executor) async fn saved_chat_conversation(&self, turn: usize) -> String {
+        let uri = super::chat_conversation::conversation_uri(turn);
+        super::state::contracts::ArtifactRead::content(self.state.store_ref(), &uri, None)
+            .await
+            .unwrap()
+    }
+}
+
 impl DirectRunResult {
     /// Read the same live artifact backing retained from execution.
     pub async fn content(
@@ -468,7 +486,8 @@ impl DirectRunResult {
         uri_str: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        self.state.content(uri_str, json_path).await
+        super::state::contracts::ArtifactRead::content(self.state.store_ref(), uri_str, json_path)
+            .await
     }
 }
 
@@ -2318,14 +2337,9 @@ mod tests {
             parent.status_view().artifact_dir().display().to_string()
         );
         assert!(child_artifact_display.ends_with("artifacts"));
-        assert_eq!(
-            child
-                .state
-                .content("artifact://note.txt", None)
-                .await
-                .unwrap(),
-            "hello"
-        );
+        child
+            .assert_artifact_text("artifact://note.txt", "hello")
+            .await;
 
         let raw = child.state.state_tree();
         assert_eq!(raw.get("definition_args"), Some(&serde_json::json!([])));

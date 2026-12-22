@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use super::{system_env, Gremlin, GremlinId, InactiveRunClaim, StateData, WorkDir};
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
-use crate::executor::state::contracts::StreamWriter;
+use crate::executor::state::contracts::{ArtifactRead, StreamWriter};
 use crate::executor::{vars, RunError};
 
 enum CommandLog<'a> {
@@ -503,7 +503,7 @@ impl WorkspaceTeardown {
                     continue;
                 }
                 let uri_str = format!("artifact://{key}");
-                match self.state.content(&uri_str, None).await {
+                match ArtifactRead::content(self.state.store_ref(), &uri_str, None).await {
                     Ok(content) => {
                         let trimmed = content.trim_end_matches('\n').to_string();
                         subst_vars.insert(key.to_string(), trimmed);

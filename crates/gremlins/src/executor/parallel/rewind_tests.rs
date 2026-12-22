@@ -273,7 +273,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
             .unwrap(),
         inline_bytes
     );
-    assert_eq!(child.state.content(keep, None).await.unwrap(), "source");
+    child.assert_artifact_text(keep, "source").await;
     assert_eq!(child.state.read_str("id"), child_id);
     assert_eq!(child.state.read_field("cursor"), Some(seeded_cursor));
     assert_eq!(source.state.state_tree(), before);
@@ -290,7 +290,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .unwrap();
     let selected = GremlinView::from(&child_id).unwrap();
     assert_eq!(selected.content(keep, None).await.unwrap(), "changed");
-    assert_eq!(source.state.content(keep, None).await.unwrap(), "source");
+    source.assert_artifact_text(keep, "source").await;
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     assert_eq!(source.state.state_tree(), before);
     std::mem::drop(claim);
