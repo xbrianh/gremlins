@@ -2,15 +2,16 @@
 use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
 use super::contracts::{check_writer, BlockingWriters, WriterLease};
 use super::contracts::{
-    validate_replacements, CheckpointAppend, CheckpointObservation, CheckpointReplacement,
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
-    LockedNamespace, MissingArtifact, NamespaceCompanions, RegisteredCheckpointWriter,
-    ReservedStream, StateError, StateStore, StreamChunk, StreamWriter,
+    validate_replacements, CheckpointAppend, CheckpointInitialization, CheckpointObservation,
+    CheckpointReplacement, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
+    DurableCheckpointReplacement, LockedNamespace, MissingArtifact, NamespaceCompanions,
+    PreparedNamespace, RegisteredCheckpointWriter, ReservedStream, StateError, StateStore,
+    StreamChunk, StreamWriter,
 };
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
     existing_attempt_dir, latest_attempt_dir, read_state_json, recorded_attempt_id,
-    strip_attempt_suffix, write_state, RemoveOnDrop,
+    strip_attempt_suffix, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -172,33 +173,28 @@ impl FileSystemStateStore {
         self.root.path().join(super::blob_names::REGISTRY)
     }
 
-    /// Create a new state directory, write exactly the supplied map to state.json,
-    /// and return a live store.
+    /// Provision storage and exclusively install exactly the supplied checkpoint.
+    /// Existing attempt-one storage is reused without reading or merging its checkpoint.
     pub fn create(
         gremlin_id: &str,
         initial: &Map<String, Value>,
         ephemeral: bool,
     ) -> Result<Self, StateError> {
         validate_gremlin_id_format(gremlin_id)?;
-        if ephemeral {
-            let temp = tempfile::TempDir::new().map_err(StateError::Io)?;
-            let state_dir = temp.path().to_path_buf();
-            std::fs::create_dir_all(state_dir.join("artifacts"))?;
-            write_state(&state_dir, initial)?;
-            Ok(FileSystemStateStore {
-                writers: Default::default(),
-                root: StateRoot::Temp(Arc::new(temp)),
-            })
+        let root = if ephemeral {
+            StateRoot::Temp(Arc::new(tempfile::TempDir::new()?))
         } else {
-            let state_dir = attempt_dir_path(gremlin_id, 1);
-            std::fs::create_dir_all(&state_dir)?;
-            std::fs::create_dir_all(state_dir.join("artifacts"))?;
-            write_state(&state_dir, initial)?;
-            Ok(FileSystemStateStore {
-                writers: Default::default(),
-                root: StateRoot::Path(state_dir),
-            })
-        }
+            StateRoot::Path(attempt_dir_path(gremlin_id, 1))
+        };
+        std::fs::create_dir_all(root.path())?;
+        std::fs::create_dir_all(root.path().join("artifacts"))?;
+        let store = Self {
+            writers: Default::default(),
+            root,
+        };
+        let initialization = store.begin_initialization()?;
+        initialization.install(&serde_json::to_vec(initial)?)?;
+        Ok(store)
     }
 
     /// Open an existing state directory. Does NOT write anything.
@@ -347,10 +343,6 @@ impl StateStore for FileSystemStateStore {
             source: self,
             checkpoint: self.read_checkpoint()?,
         }))
-    }
-
-    fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError> {
-        write_state(self.root.path(), data)
     }
 
     fn replace_checkpoint_durable(
@@ -558,7 +550,7 @@ impl StateStore for FileSystemStateStore {
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>> {
         validate_gremlin_id_format(name)?;
         validate_blob_write_name(remove_blob)?;
         let registry = self.read_namespace_registry().await?;
@@ -704,6 +696,31 @@ impl StateStore for FileSystemStateStore {
 
     fn blob_uri_display(&self, name: &str) -> String {
         self.root.path().join(name).display().to_string()
+    }
+}
+
+impl PreparedNamespace for FileSystemStateStore {
+    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError> {
+        Ok(Box::new(FileSystemInitialization {
+            store: self,
+            _lock: acquire_lock(&self.state_file())?,
+        }))
+    }
+}
+
+struct FileSystemInitialization<'a> {
+    store: &'a FileSystemStateStore,
+    _lock: std::fs::File,
+}
+
+impl CheckpointInitialization for FileSystemInitialization<'_> {
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        self.store.read_checkpoint()
+    }
+
+    fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
+        let _: Map<String, Value> = serde_json::from_slice(bytes)?;
+        durable_replace(&self.store.state_file(), bytes)
     }
 }
 

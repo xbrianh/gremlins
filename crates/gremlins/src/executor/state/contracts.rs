@@ -378,6 +378,28 @@ pub enum CheckpointWrite {
     Conflict,
 }
 
+/// A prepared destination's authority to initialize its exact backing.
+/// Ordinary erased stores cannot acquire this role. After successful installation,
+/// callers erase it by upcasting the same box to `StateStore`.
+pub trait PreparedNamespace: StateStore {
+    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError>;
+}
+
+/// One synchronous exclusive writer interval on the exact destination backing.
+/// Acquire before any continuity read and retain through consuming installation or
+/// drop. Separate backing operations while held can deadlock; never await while held.
+/// Reads return actual raw snapshots or real errors, including absence and malformed
+/// bytes. A failed read does not invalidate this authority; an independent complete
+/// image requires no predecessor read. Dropping without installation publishes nothing.
+/// Installation validates a complete JSON object before mutation and installs exactly
+/// the supplied bytes atomically. Disk success syncs the file and containing directory;
+/// an error after rename may leave the new checkpoint visible. Never retry or roll back.
+/// This capability performs no recovery, successor selection or versioned replacement.
+pub trait CheckpointInitialization {
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
+    fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError>;
+}
+
 /// Physical preparation on one exact backing, with no executor publication policy.
 /// Stage immutable owned payloads before acquiring physical locks, including for an
 /// empty source list. Return exactly one destination for each source in the same
@@ -732,9 +754,6 @@ pub trait StateStore: Send + Sync + Debug {
         append: &CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError>;
 
-    /// Write `data` as `state.json` into the store's directory.
-    fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
-
     /// Reserve a single-use writer on this exact backing and its drain group.
     /// Wrappers forward unchanged; reservation carries no path or publication policy.
     async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError>;
@@ -920,12 +939,13 @@ pub trait StateStore: Send + Sync + Debug {
     /// side effects. Before copying or changing bindings, use `delete_blob` to
     /// remove that blob only from the destination, even when absent;
     /// never delete it from the source. Do not hold source locks across awaits.
-    /// Wrappers forward both arguments unchanged. Executor callers initialize state.
+    /// Return a prepared destination retaining its own writer group. Executor callers
+    /// initialize it under exclusive protection, then erase that role by upcasting.
     async fn prepare_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
+    ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>>;
 
     /// Protect this exact namespace observation after recovery until consumed or dropped.
     /// Acquisition must not select a different source backing.

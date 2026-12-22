@@ -15,7 +15,7 @@ pub(super) fn journal_name(slot: ReservedStream) -> Result<&'static str, StateEr
 
 #[cfg(test)]
 mod tests {
-    use super::super::contracts::StateStore;
+    use super::super::contracts::{PreparedNamespace, StateStore};
     use super::*;
     use crate::executor::gremlin::{prepare_history_append, read_planning_state};
     use serde_json::{json, Map};
@@ -124,7 +124,11 @@ mod tests {
         let store =
             super::super::filesystem::FileSystemStateStore::from_path(dir.path().to_path_buf());
         let mut state = Map::new();
-        store.write_state(&state).unwrap();
+        store
+            .begin_initialization()
+            .unwrap()
+            .install(&serde_json::to_vec(&state).unwrap())
+            .unwrap();
         for iteration in 0..1000 {
             let snapshot = store.read_checkpoint().unwrap();
             let append = prepare_history_append(&mut state, &json!({"cursor":{"name":"loop","iteration":iteration},"outputs":{format!("artifact://{iteration}"):"binding"}})).unwrap();

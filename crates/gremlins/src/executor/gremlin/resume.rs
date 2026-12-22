@@ -722,7 +722,7 @@ fn prepare_resume_model(
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
-    use state::contracts::StateStore;
+    use state::contracts::{PreparedNamespace, StateStore};
 
     #[test]
     fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
@@ -732,7 +732,11 @@ mod snapshot_tests {
             .as_object()
             .unwrap()
             .clone();
-        store.write_state(&snapshot).unwrap();
+        store
+            .begin_initialization()
+            .unwrap()
+            .install(&serde_json::to_vec(&snapshot).unwrap())
+            .unwrap();
         assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
         let path = dir.path().join("bail_1.json");
         std::fs::write(&path, b"broken json").unwrap();
@@ -747,14 +751,26 @@ mod snapshot_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
         let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
-        store.write_state(&snapshot).unwrap();
-        stage_errors::record(&store, "other", "A detail");
         store
-            .write_state(&serde_json::Map::from_iter([(
-                "attempt".into(),
-                Value::from("B"),
-            )]))
+            .begin_initialization()
+            .unwrap()
+            .install(&serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
+        stage_errors::record(&store, "other", "A detail");
+        let predecessor = store.read_checkpoint().unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint(
+                    predecessor.version(),
+                    &serde_json::to_vec(&serde_json::Map::from_iter([(
+                        "attempt".into(),
+                        Value::from("B")
+                    )]))
+                    .unwrap()
+                )
+                .unwrap(),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
         stage_errors::record(&store, "security", "B detail");
         assert_eq!(stage_errors::current(&store).unwrap()["detail"], "B detail");
         assert!(snapshot_has_bail(&store, &snapshot).unwrap());
@@ -779,20 +795,33 @@ mod snapshot_tests {
         .as_object()
         .unwrap()
         .clone();
-        store.write_state(&original).unwrap();
+        store
+            .begin_initialization()
+            .unwrap()
+            .install(&serde_json::to_vec(&original).unwrap())
+            .unwrap();
         let expected = history::materialize(&store);
         assert_eq!(snapshot_str(&expected, "status"), "stopped");
         assert_eq!(snapshot_str(&expected, "stage"), "review");
 
         stage_errors::record(&store, "other", "old attempt");
         assert!(snapshot_has_bail(&store, &expected).unwrap());
+        let predecessor = store.read_checkpoint().unwrap();
         let changed = serde_json::json!({
             "status": "running", "stage": "implement", "attempt": 2, "kind": "changed"
         })
         .as_object()
         .unwrap()
         .clone();
-        store.write_state(&changed).unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint(
+                    predecessor.version(),
+                    &serde_json::to_vec(&changed).unwrap()
+                )
+                .unwrap(),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
 
         // Bail lookup and all planning fields remain tied to the original attempt.
         assert!(snapshot_has_bail(&store, &expected).unwrap());

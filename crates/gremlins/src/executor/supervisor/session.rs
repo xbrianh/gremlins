@@ -649,17 +649,29 @@ mod definition_tests {
             json!("../bad"),
             json!("missing"),
         ] {
+            let predecessor = store.read_checkpoint().unwrap();
             let mut state = crate::executor::gremlin::materialize_history(&store);
             state.insert("definition_revision".into(), revision.clone());
-            store.write_state(&state).unwrap();
+            assert_eq!(
+                store
+                    .replace_checkpoint(predecessor.version(), &serde_json::to_vec(&state).unwrap())
+                    .unwrap(),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            );
             let response = read(&registry).await;
             assert_eq!(response["type"], "error", "revision {revision}: {response}");
         }
         // A readable but malformed committed snapshot must not use the valid alias either.
         write_blob(&store, "definition-revisions/malformed.json", b"not json");
+        let predecessor = store.read_checkpoint().unwrap();
         let mut state = crate::executor::gremlin::materialize_history(&store);
         state.insert("definition_revision".into(), json!("malformed"));
-        store.write_state(&state).unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint(predecessor.version(), &serde_json::to_vec(&state).unwrap())
+                .unwrap(),
+            crate::executor::state::contracts::CheckpointWrite::Applied
+        );
         let response = read(&registry).await;
         assert_eq!(response["type"], "error", "{response}");
         assert!(response["message"]

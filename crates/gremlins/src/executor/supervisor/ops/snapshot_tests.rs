@@ -85,17 +85,15 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
 
 #[test]
 fn snapshot_rejects_stale_state_without_replacing_active_revision() {
-    use crate::executor::state::contracts::StateStore;
+    use crate::executor::state::contracts::{PreparedNamespace, StateStore};
     use crate::executor::state::FileSystemStateStore;
 
     let dir = tempfile::tempdir().unwrap();
     let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
     store
-        .write_state(
-            json!({"status": "stopped", "attempt": 1})
-                .as_object()
-                .unwrap(),
-        )
+        .begin_initialization()
+        .unwrap()
+        .install(&serde_json::to_vec(&json!({"status": "stopped", "attempt": 1})).unwrap())
         .unwrap();
     crate::executor::gremlin::publication::initialize(&store, b"original").unwrap();
     let expected = crate::executor::gremlin::materialize_history(&store);

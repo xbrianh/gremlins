@@ -15,31 +15,48 @@ fn initialize_resume_definition(store: &dyn StateStore, source: &std::path::Path
     let definition =
         crate::definition::r#static::StaticDefinition::deserialize_owned(&bytes).unwrap();
     let stage = definition.convert_stage(definition.stages()[0].clone());
+    let predecessor = store.read_checkpoint().unwrap();
     let mut initial = materialize_history(store);
     initial.insert("definition_path".into(), json!(source));
     initial.insert(
         "cursor".into(),
         crate::executor::gremlin::cursor_frame(&stage),
     );
-    store.write_state(&initial).unwrap();
+    assert_eq!(
+        store
+            .replace_checkpoint(
+                predecessor.version(),
+                &serde_json::to_vec(&initial).unwrap()
+            )
+            .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
 }
 
 fn registered_memory(source: &std::path::Path) -> (String, MemoryStore, Registration) {
     let id = format!("gr-boundary-{}", secure_token_hex(8).unwrap());
     let memory = MemoryStore::default();
-    memory
-        .write_state(
-            json!({
-                "id": id, "kind": "boundary", "status": "stopped",
-                "stage": "work", "attempt": "original", "stage_inputs": {},
-                "ended_at": "original-end", "exit_code": 17,
-                "model": "openai/true", "model_override": "openai/true",
-                "model_selection_profile": ""
-            })
-            .as_object()
+    let predecessor = memory.read_checkpoint().unwrap();
+    assert_eq!(
+        memory
+            .replace_checkpoint(
+                predecessor.version(),
+                &serde_json::to_vec(
+                    json!({
+                        "id": id, "kind": "boundary", "status": "stopped",
+                        "stage": "work", "attempt": "original", "stage_inputs": {},
+                        "ended_at": "original-end", "exit_code": 17,
+                        "model": "openai/true", "model_override": "openai/true",
+                        "model_selection_profile": ""
+                    })
+                    .as_object()
+                    .unwrap()
+                )
+                .unwrap()
+            )
             .unwrap(),
-        )
-        .unwrap();
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
     let registration = register_memory(&id, &memory);
     let state = open(&id).unwrap();
     initialize_resume_definition(state.as_ref(), source);
@@ -164,6 +181,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     let (id, memory, _registration) =
                         registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
                     {
+                        let predecessor = memory.read_checkpoint().unwrap();
                         let mut state = materialize_history(&memory);
                         match cursor {
                             Some(cursor) => {
@@ -173,7 +191,15 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                                 state.remove("cursor");
                             }
                         }
-                        memory.write_state(&state).unwrap();
+                        assert_eq!(
+                            memory
+                                .replace_checkpoint(
+                                    predecessor.version(),
+                                    &serde_json::to_vec(&state).unwrap()
+                                )
+                                .unwrap(),
+                            crate::executor::state::contracts::CheckpointWrite::Applied
+                        );
                     }
                     let state = open(&id).unwrap();
                     let original = materialize_history(state.as_ref());
@@ -472,10 +498,19 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     .write_bound_bytes(&Uri::parse(output).unwrap(), b"discarded output")
                     .await
                     .unwrap();
-                let mut initial = source.read_checkpoint().unwrap().decode_object().unwrap();
+                let source_checkpoint = source.read_checkpoint().unwrap();
+                let mut initial = source_checkpoint.decode_object().unwrap();
                 initial.insert("progress_history_complete".into(), json!(true));
                 initial.insert("progress_history".into(), json!([]));
-                source.write_state(&initial).unwrap();
+                assert_eq!(
+                    source
+                        .replace_checkpoint(
+                            source_checkpoint.version(),
+                            &serde_json::to_vec(&initial).unwrap()
+                        )
+                        .unwrap(),
+                    crate::executor::state::contracts::CheckpointWrite::Applied
+                );
                 let checkpoint = source.read_checkpoint().unwrap();
                 let mut recorded = checkpoint.decode_object().unwrap();
                 let entry =

@@ -161,8 +161,8 @@ planning projection, never rereading the checkpoint after comparison. Without an
 expectation it performs one plain checkpoint read and no replay.
 Conditional live publication compares the entire supplied expectation, merges only
 supplied edits into the raw object, appends one assigned revision when replacing
-definition bytes, and always assigns a fresh publication ID. Initialization and
-resume recover the exact backing before observation; refresh never recovers.
+definition bytes, and always assigns a fresh publication ID. Definition initialization
+and resume recover the exact backing before observation; refresh never recovers.
 The required durable replacement accepts the exact version, complete encoded
 checkpoint, optional immutable payload and optional reserved finished deletion.
 Storage compares versions and refuses pending recovery under its writer lock
@@ -215,14 +215,14 @@ not permission to choose a new source. The complete independent data/writer pair
 and exact pinned successor exist before selection; no await or fallible work follows
 selection. Neither backend interprets history or receives a planning expectation.
 
-Visible initialization and ordinary resume retain journaled
+Visible definition initialization and ordinary resume retain journaled
 publication, including deferred alias repair after a committed live publication.
 Ordinary resume publication has a mandatory dispatch barrier under the existing writer
 lock: after checkpoint durability, remove the finished marker and sync its directory
 (even if already absent), then durably replace the committed journal with its marker
 obligation retired. Failure at either barrier is committed, recovery-required and
 prevents dispatch; it never rolls back or retries. Only alias repair and journal
-removal are deferred after retirement. Initialization and snapshot publication have
+removal are deferred after retirement. Definition initialization and snapshot publication have
 no marker obligation and retain deferred journal-commit cleanup semantics.
 Recovery uses the journal's outstanding obligation, not commit status or marker
 presence, before alias repair. A retired journal leaves later completion markers
@@ -240,7 +240,7 @@ transferring no stale fields. Storage settles publication, never reopens workers
 Recovery or reopen failure returns no worker and never retries. Private
 error conversions preserve each caller's diagnostics without exposing recovery
 outcomes. General opens and views do not recover; fresh child admission retains
-its newly prepared backing without reopening. Initialization, resume publication
+its newly prepared backing without reopening. Definition initialization, resume publication
 and fresh admission require successful settlement before reading their retained
 backing; neither outcome permits switching it. Refresh and observer reads never
 recover.
@@ -417,10 +417,31 @@ remain unregistered. Preserve launch-only substitution, shell quoting, pre-creat
 parents and normalized-name conflict checks. Later consumers use artifact bindings,
 never saved slot paths. Storage only places bytes or copies files.
 
-Every `state.json` mutation goes through `write_state` or `locked_update`
-under an advisory flock; reads are lock-free snapshot reads because every
-mutation is rename-atomic. `StateStore` merges state I/O and the artifact
-registry into one backend seam, so tests can substitute an in-memory store.
+Checkpoint initialization belongs to `PreparedNamespace`, returned by
+`StateStore::prepare_binding_namespace`, not to an ordinary erased `StateStore`.
+Its synchronous `begin_initialization` acquires one exclusive interval on the exact
+backing before any continuity read and retains it through consuming `install` or
+drop. Reads preserve raw bytes and real errors; a failed read does not release the
+interval. Installation validates a complete object and installs the supplied bytes
+exactly, without predecessor validation, recovery, retries or runtime work. Drop
+publishes nothing. Separate backing operations while held can deadlock; never await.
+Filesystem uses its checkpoint advisory lock and durable file replacement; memory
+holds its original data mutex and preserves the exact encoding until a later edit.
+Filesystem construction uses this same initializer with the supplied independent
+image, without reading old state. Only after successful initialization does a fork
+upcast the original prepared box to `StateStore`, preserving backing and writer group.
+
+Ordinary checkpoint edits use observed exact versions and conditional replacement;
+registered publication, locked append, observation and protected rewind retain their
+separate admission and lock protocols. Filesystem registry edits take registry then
+checkpoint locks; initialization takes only the checkpoint lock. Definition
+publication, including recovery and predecessor-aware revision append, is not initial
+checkpoint installation. Disk checkpoint mutations are atomic replacements; successful
+durable operations sync both file and containing directory, while an error after rename
+can leave new bytes visible. Ordinary disk checkpoint reads are lock-free snapshots.
+The free `write_state` exists only for path fixtures under test or store-test-support;
+it is not a production writer or trait method. `StateStore` unifies conditional state
+I/O and the artifact registry so tests can substitute an independent memory backend.
 Checkout is executor policy, not a storage backend or forwarding store.
 
 `StateStore::read_bound_bytes` owns binding lookup and exact

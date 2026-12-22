@@ -32,6 +32,7 @@ async fn recorded_rewind_retains_directoryless_child_binding() {
         .write_bound_bytes(&Uri::parse(keep).unwrap(), b"\0\xff\x80saved")
         .await
         .unwrap();
+    let predecessor = child.read_checkpoint().unwrap();
     let prefix = json!({"name":"branch", "type":"sequence", "done":false,
         "iteration":1, "child_index":0,
         "child":{"name":"prefix", "type":"exec", "done":true}});
@@ -42,7 +43,15 @@ async fn recorded_rewind_retains_directoryless_child_binding() {
             "iteration":1, "child_index":1},
         "progress_history_complete":true, "progress_history":history
     });
-    child.write_state(snapshot.as_object().unwrap()).unwrap();
+    assert_eq!(
+        child
+            .replace_checkpoint(
+                predecessor.version(),
+                &serde_json::to_vec(snapshot.as_object().unwrap()).unwrap()
+            )
+            .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
     let _registration = register_memory(&id, &child);
     let stages = vec![ParallelBuilder::new("group")
         .stage(
@@ -271,7 +280,16 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
             .unwrap();
             Box::new(FileSystemStateStore::from_path(dir.path().to_path_buf()))
         } else {
-            memory.write_state(&initial).unwrap();
+            let predecessor = memory.read_checkpoint().unwrap();
+            assert_eq!(
+                memory
+                    .replace_checkpoint(
+                        predecessor.version(),
+                        &serde_json::to_vec(&initial).unwrap()
+                    )
+                    .unwrap(),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            );
             Box::new(memory)
         };
         crate::executor::gremlin::publication::initialize(store.as_ref(), legacy).unwrap();
@@ -534,10 +552,19 @@ fn install_history_bytes(store: &dyn StateStore, checkpoint: &[u8], offset: u64,
 
 async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Value> {
     crate::executor::gremlin::publication::initialize(store, b"committed").unwrap();
+    let predecessor = store.read_checkpoint().unwrap();
     let expected = read_planning_state(store).unwrap();
     let mut unreadable = expected.clone();
     unreadable.insert("progress_history_bytes".into(), Value::from(10));
-    store.write_state(&unreadable).unwrap();
+    assert_eq!(
+        store
+            .replace_checkpoint(
+                predecessor.version(),
+                &serde_json::to_vec(&unreadable).unwrap()
+            )
+            .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
     let before = store.read_checkpoint().unwrap();
     let suppressed = materialize_history(store);
     assert!(!suppressed.contains_key("progress_history"));
@@ -549,7 +576,12 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
         .unwrap_err();
     assert_eq!(error.to_string(), planning_error.to_string());
     assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
-    store.write_state(&expected).unwrap();
+    assert_eq!(
+        store
+            .replace_checkpoint(before.version(), &serde_json::to_vec(&expected).unwrap())
+            .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
     expected
 }
 
@@ -688,7 +720,16 @@ fn committed_history_publication_rejects_stale_observations() {
                 attempt_dir_path(id, 2)
             );
             let memory = MemoryStore::default();
-            memory.write_state(initial.as_object().unwrap()).unwrap();
+            let predecessor = memory.read_checkpoint().unwrap();
+            assert_eq!(
+                memory
+                    .replace_checkpoint(
+                        predecessor.version(),
+                        &serde_json::to_vec(initial.as_object().unwrap()).unwrap()
+                    )
+                    .unwrap(),
+                crate::executor::state::contracts::CheckpointWrite::Applied
+            );
             let _registration = register_memory(id, &memory);
             let clean = initialize_readable_history(&memory).await;
             let fixture = CommittedHistory::setup(&memory, clean).await;
@@ -769,9 +810,18 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 Value::from("missing"),
                 Value::from(""),
             ] {
+                let predecessor = store.read_checkpoint().unwrap();
                 let mut invalid = committed.clone();
                 invalid.insert("definition_revision".into(), revision);
-                store.write_state(&invalid).unwrap();
+                assert_eq!(
+                    store
+                        .replace_checkpoint(
+                            predecessor.version(),
+                            &serde_json::to_vec(&invalid).unwrap()
+                        )
+                        .unwrap(),
+                    crate::executor::state::contracts::CheckpointWrite::Applied
+                );
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let prepared = prepare_rewind_destination(&invalid, &invalid, Some(b"replacement"));
                 if invalid["definition_revision"].is_string() {

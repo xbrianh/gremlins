@@ -47,14 +47,18 @@ mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]
 pub(crate) mod watch_fixture;
+#[cfg(test)]
+use contracts::PreparedNamespace;
 pub(crate) use durable::attempt_dir_path;
 pub(super) use durable::discover_open_attempts;
 #[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
 pub(crate) use durable::validate_resume_attempt;
+#[cfg(any(test, feature = "store-test-support"))]
+pub(crate) use durable::write_state;
 pub use durable::{
     acquire_lock, acquire_lock_async, atomic_write_json, atomic_write_json_async, locked_update,
-    read_json_map, read_state_json, write_state,
+    read_json_map, read_state_json,
 };
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
@@ -109,6 +113,20 @@ fn finished_marker_absent(state_dir: &Path) -> bool {
 pub(in crate::executor) fn corrupt_base_registry(id: &str) {
     let store = FileSystemStateStore::open(id).unwrap();
     std::fs::write(store.registry_path(), b"invalid registry").unwrap();
+}
+
+#[cfg(test)]
+fn assert_checkpoint_replaced(
+    store: &dyn StateStore,
+    predecessor: &contracts::CheckpointVersion,
+    checkpoint: &Map<String, Value>,
+) {
+    assert_eq!(
+        store
+            .replace_checkpoint(predecessor, &serde_json::to_vec(checkpoint).unwrap())
+            .unwrap(),
+        contracts::CheckpointWrite::Applied
+    );
 }
 
 /// Directoryless backing for executor tests, without exposing its concrete type.
@@ -167,16 +185,17 @@ mod view_fixtures {
     ) -> DirectorylessStatusFixture {
         const ID: &str = "gr-active-directoryless";
         let memory = memory_store::MemoryStore::default();
-        memory
-            .write_state(
-                serde_json::json!({
-                    "id": ID, "status": "running", "pid": dead_pid,
-                    "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
-                })
-                .as_object()
-                .unwrap(),
-            )
-            .unwrap();
+        let predecessor = memory.read_checkpoint().unwrap().version().clone();
+        assert_checkpoint_replaced(
+            &memory,
+            &predecessor,
+            serde_json::json!({
+                "id": ID, "status": "running", "pid": dead_pid,
+                "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
+            })
+            .as_object()
+            .unwrap(),
+        );
         let pinned = memory.clone();
         let registration = backend::register("active-invocations-directoryless", move |id| {
             (id == ID).then(|| Ok(Box::new(pinned.clone()) as Box<dyn StateStore + Send + Sync>))
@@ -777,10 +796,18 @@ mod tests {
     fn stage_error_selection_and_strict_read_contracts() {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        store
+            .begin_initialization()
+            .unwrap()
+            .install(b"{}")
+            .unwrap();
         let select = |attempt: &str| {
-            store
-                .write_state(&Map::from_iter([("attempt".into(), Value::from(attempt))]))
-                .unwrap();
+            let predecessor = store.read_checkpoint().unwrap().version().clone();
+            assert_checkpoint_replaced(
+                &store,
+                &predecessor,
+                &Map::from_iter([("attempt".into(), Value::from(attempt))]),
+            );
         };
         select("A");
         stage_error_record(&store, "other", "A detail");
@@ -955,7 +982,11 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        store.write_state(&Map::new()).unwrap();
+        store
+            .begin_initialization()
+            .unwrap()
+            .install(&serde_json::to_vec(&Map::new()).unwrap())
+            .unwrap();
         let snapshot = store.read_checkpoint().unwrap();
         let append = prepare_history_append(&mut state, &entry).unwrap();
         assert_eq!(
@@ -1115,7 +1146,6 @@ mod tests {
     #[tokio::test]
     async fn test_commit_idempotent_same_path() {
         async fn scenario(store: &dyn StateStore) {
-            store.write_state(&Map::new()).unwrap();
             let hidden = "artifact://hidden";
             let overridden = "artifact://override";
             let original = "opaque:original binding";
@@ -1158,6 +1188,11 @@ mod tests {
         let (tmp, _) = setup_registry();
         let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
         let memory = memory_store::MemoryStore::default();
+        filesystem
+            .begin_initialization()
+            .unwrap()
+            .install(b"{}")
+            .unwrap();
         scenario(&filesystem).await;
         scenario(&memory).await;
     }
@@ -1229,17 +1264,16 @@ mod tests {
 
     #[tokio::test]
     async fn locked_write_replaces_published_key() {
-        let store = FileSystemStateStore::create("overlay.replace", &Map::new(), true).unwrap();
-        store
-            .write_state(
-                &serde_json::json!({
-                    "published_outputs": {"artifact://a": "old", "artifact://b": "keep"}
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            )
-            .unwrap();
+        let store = FileSystemStateStore::create(
+            "overlay.replace",
+            serde_json::json!({
+                "published_outputs": {"artifact://a": "old", "artifact://b": "keep"}
+            })
+            .as_object()
+            .unwrap(),
+            true,
+        )
+        .unwrap();
         store
             .locked_write(|data| {
                 assert_eq!(data.get("artifact://a").map(String::as_str), Some("old"));
@@ -1259,17 +1293,16 @@ mod tests {
 
     #[tokio::test]
     async fn locked_write_deletes_published_key() {
-        let store = FileSystemStateStore::create("overlay.delete", &Map::new(), true).unwrap();
-        store
-            .write_state(
-                &serde_json::json!({
-                    "published_outputs": {"artifact://a": "old", "artifact://b": "keep"}
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            )
-            .unwrap();
+        let store = FileSystemStateStore::create(
+            "overlay.delete",
+            serde_json::json!({
+                "published_outputs": {"artifact://a": "old", "artifact://b": "keep"}
+            })
+            .as_object()
+            .unwrap(),
+            true,
+        )
+        .unwrap();
         store
             .locked_write(|data| {
                 assert_eq!(data.remove("artifact://a").as_deref(), Some("old"));
@@ -1533,17 +1566,18 @@ mod tests {
                         .commit("artifact://opaque", "opaque:value")
                         .await
                         .unwrap();
-                    source
-                        .write_state(
-                            serde_json::json!({"published_outputs": {
-                                "artifact://removed": null,
-                                "artifact://override": "opaque:override",
-                                "artifact://ignored": 42
-                            }})
-                            .as_object()
-                            .unwrap(),
-                        )
-                        .unwrap();
+                    let predecessor = source.read_checkpoint().unwrap().version().clone();
+                    assert_checkpoint_replaced(
+                        source,
+                        &predecessor,
+                        serde_json::json!({"published_outputs": {
+                            "artifact://removed": null,
+                            "artifact://override": "opaque:override",
+                            "artifact://ignored": 42
+                        }})
+                        .as_object()
+                        .unwrap(),
+                    );
                     assert_eq!(
                         source.read_bindings().await.unwrap(),
                         HashMap::from([
@@ -1587,16 +1621,29 @@ mod tests {
                     let checkpoint =
                         serde_json::json!({"id": "caller-chosen", "custom": [1, 2, 3]});
                     destination
-                        .write_state(checkpoint.as_object().unwrap())
+                        .begin_initialization()
+                        .unwrap()
+                        .install(&serde_json::to_vec(&checkpoint).unwrap())
                         .unwrap();
+                    let initialization = destination.begin_initialization().unwrap();
+                    let first = initialization.read_checkpoint().unwrap();
+                    let mut expected = first.decode_object().unwrap();
+                    assert_eq!(expected, checkpoint.as_object().unwrap().clone());
+                    expected.insert("protected".into(), serde_json::json!({"next": true}));
+                    let mut bytes = serde_json::to_vec_pretty(&expected).unwrap();
+                    bytes.push(b'\n');
+                    initialization.install(&bytes).unwrap();
+                    let destination: Box<dyn StateStore + Send + Sync> = destination;
+                    let installed = destination.read_checkpoint().unwrap();
+                    assert_eq!(installed.bytes(), bytes);
+                    assert_eq!(installed.decode_object().unwrap(), expected);
                     assert_eq!(
                         destination
-                            .read_checkpoint()
-                            .unwrap()
-                            .decode_object()
+                            .replace_checkpoint(first.version(), first.bytes())
                             .unwrap(),
-                        checkpoint.as_object().unwrap().clone()
+                        CheckpointWrite::Conflict
                     );
+                    assert_eq!(destination.read_checkpoint().unwrap().bytes(), bytes);
                 }
             });
         });
@@ -2060,7 +2107,11 @@ mod tests {
                 .tempdir_in(store.root_dir().parent().unwrap())
                 .unwrap();
             let staged_store = FileSystemStateStore::from_path(staging.path().to_path_buf());
-            staged_store.write_state(&initial).unwrap();
+            staged_store
+                .begin_initialization()
+                .unwrap()
+                .install(&serde_json::to_vec(&initial).unwrap())
+                .unwrap();
             // The staging name sorts after the parent's directory name.
             assert!(staging.path().file_name() > store.root_dir().file_name());
             let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
@@ -2209,7 +2260,11 @@ mod tests {
                 let parent_dir = attempt_dir_path(id, 9999);
                 std::fs::create_dir_all(&parent_dir).unwrap();
                 let store = FileSystemStateStore::from_path(parent_dir.clone());
-                store.write_state(&initial).unwrap();
+                store
+                    .begin_initialization()
+                    .unwrap()
+                    .install(&serde_json::to_vec(&initial).unwrap())
+                    .unwrap();
                 crate::executor::gremlin::publication::initialize(&store, b"original").unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_bound_bytes(&uri, b"preserved").await.unwrap();
@@ -2357,6 +2412,11 @@ mod tests {
     fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
         let dir = tempfile::tempdir().unwrap();
         let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        filesystem
+            .begin_initialization()
+            .unwrap()
+            .install(b"{}")
+            .unwrap();
         let memory = memory_store::MemoryStore::default();
         for boundary in [serde_json::json!("invalid"), serde_json::json!(10)] {
             let state = Map::from_iter([
@@ -2366,7 +2426,8 @@ mod tests {
                 ("unrelated".into(), serde_json::json!("preserved")),
             ]);
             for store in [&filesystem as &dyn StateStore, &memory] {
-                store.write_state(&state).unwrap();
+                let predecessor = store.read_checkpoint().unwrap().version().clone();
+                assert_checkpoint_replaced(store, &predecessor, &state);
                 let before = store.read_checkpoint().unwrap();
                 assert!(read_planning_state(store).is_err());
                 let tree = materialize_history(store);
@@ -2391,6 +2452,11 @@ mod tests {
     fn zero_history_boundary_preserves_inline_history_and_conditional_publication() {
         let dir = tempfile::tempdir().unwrap();
         let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        filesystem
+            .begin_initialization()
+            .unwrap()
+            .install(b"{}")
+            .unwrap();
         let memory = memory_store::MemoryStore::default();
         let journal = history::journal_name(history::JOURNAL_SLOT).unwrap();
         let inline = serde_json::json!([{"cursor":{"name":"inline"},"outputs":{}}]);
@@ -2402,7 +2468,8 @@ mod tests {
                     ("progress_history_complete".into(), Value::Bool(complete)),
                     ("unrelated".into(), Value::from("preserved")),
                 ]);
-                store.write_state(&state).unwrap();
+                let predecessor = store.read_checkpoint().unwrap().version().clone();
+                assert_checkpoint_replaced(store, &predecessor, &state);
                 assert!(matches!(
                     store.read_blob(journal),
                     Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
@@ -2715,11 +2782,12 @@ mod native_storage_tests {
             let outputs = vec![("artifact://produced".into(), source_binding)];
             let memory = memory_store::MemoryStore::default();
             let memory_sibling = memory.clone();
-            memory
-                .write_state(
-                    &serde_json::from_value(serde_json::json!({"original": true})).unwrap(),
-                )
-                .unwrap();
+            let predecessor = memory.read_checkpoint().unwrap().version().clone();
+            assert_checkpoint_replaced(
+                &memory,
+                &predecessor,
+                &serde_json::from_value(serde_json::json!({"original": true})).unwrap(),
+            );
             let memory_checkpoint = memory.read_checkpoint().unwrap();
             let parent_version = parent.read_checkpoint().unwrap().version().clone();
             let checkout_version = checkout.read_checkpoint().unwrap().version().clone();

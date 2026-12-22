@@ -4,11 +4,12 @@ use super::bindings;
 use super::blob_names::{replacement_blob_name, REGISTRY};
 use super::contracts::{
     check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BlockingWriters,
-    CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointObservation,
-    CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
-    CheckpointWrite, DurableCheckpointReplacement, LockedCheckpoint, LockedNamespace,
-    MissingArtifact, RegisteredCheckpointWriter, ReservedStream, StateError, StateStore,
-    StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
+    CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointInitialization,
+    CheckpointObservation, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
+    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, LockedCheckpoint,
+    LockedNamespace, MissingArtifact, PreparedNamespace, RegisteredCheckpointWriter,
+    ReservedStream, StateError, StateStore, StreamChunk, StreamWriter, WriterLease,
+    BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
 };
 use super::*;
 use crate::artifacts::uri::Uri;
@@ -262,6 +263,31 @@ fn bounded_prefix(data: &MemoryData, slot: ReservedStream, end: u64) -> Result<&
         .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
     let end = usize::try_from(end).unwrap_or(usize::MAX).min(bytes.len());
     Ok(&bytes[..end])
+}
+
+impl PreparedNamespace for MemoryStore {
+    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError> {
+        Ok(Box::new(MemoryInitialization {
+            data: self.0.lock().unwrap(),
+        }))
+    }
+}
+
+struct MemoryInitialization<'a> {
+    data: MutexGuard<'a, MemoryData>,
+}
+
+impl CheckpointInitialization for MemoryInitialization<'_> {
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        self.data.checkpoint()
+    }
+
+    fn install(mut self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
+        let state: Map<String, Value> = serde_json::from_slice(bytes)?;
+        self.data.state = state;
+        self.data.checkpoint_encoding = Some(bytes.to_vec());
+        Ok(())
+    }
 }
 
 struct MemoryObservation<'a> {
@@ -604,10 +630,6 @@ impl StateStore for MemoryStore {
         data.install_checkpoint(next);
         Ok(CheckpointWrite::Applied)
     }
-    fn write_state(&self, state: &Map<String, Value>) -> Result<(), StateError> {
-        self.0.lock().unwrap().install_checkpoint(state.clone());
-        Ok(())
-    }
     fn replace_checkpoint_durable(
         &self,
         replacement: &DurableCheckpointReplacement,
@@ -897,7 +919,7 @@ impl StateStore for MemoryStore {
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>> {
         super::validate_gremlin_id_format(name)?;
         blob_names::validate_blob_write_name(remove_blob)?;
         let registry = read_namespace_registry(&self.0.lock().unwrap())?;

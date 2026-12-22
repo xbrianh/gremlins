@@ -1,6 +1,6 @@
 //! Physical progress and publication scenarios across storage backends.
 use super::bindings::OUTPUTS;
-use super::contracts::{live_test_lease, StateError, StateStore};
+use super::contracts::{live_test_lease, PreparedNamespace, StateError, StateStore};
 use super::durable::acquire_lock;
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
@@ -16,7 +16,11 @@ use std::sync::Arc;
 fn store(root: &Path) -> FileSystemStateStore {
     std::fs::create_dir_all(root).unwrap();
     let store = FileSystemStateStore::from_path(root.to_owned());
-    store.write_state(&Map::new()).unwrap();
+    store
+        .begin_initialization()
+        .unwrap()
+        .install(&serde_json::to_vec(&Map::<String, serde_json::Value>::new()).unwrap())
+        .unwrap();
     store
 }
 
@@ -37,18 +41,34 @@ fn cursor_stage_changes_persist_timestamps() {
 
     let child_path = ["child".into()];
     let child = json!({"name":"work","type":"exec","done":false});
+    let predecessor = main.read_checkpoint().unwrap();
     let mut snapshot = materialize_history(&main);
     snapshot.insert("stage_updated_at".into(), json!("previous"));
-    main.write_state(&snapshot).unwrap();
+    assert_eq!(
+        main.replace_checkpoint(
+            predecessor.version(),
+            &serde_json::to_vec(&snapshot).unwrap()
+        )
+        .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
     commit_entry(&main, &child_path, child.clone()).unwrap();
     let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
     let timestamp = materialize_history(&reopened)["stage_updated_at"].clone();
     assert_ne!(timestamp, "previous");
     assert!(!timestamp.as_str().unwrap().is_empty());
 
+    let predecessor = main.read_checkpoint().unwrap();
     let mut snapshot = materialize_history(&main);
     snapshot.insert("stage_updated_at".into(), json!("unchanged"));
-    main.write_state(&snapshot).unwrap();
+    assert_eq!(
+        main.replace_checkpoint(
+            predecessor.version(),
+            &serde_json::to_vec(&snapshot).unwrap()
+        )
+        .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
     commit_entry(&main, &child_path, child).unwrap();
     assert_eq!(materialize_history(&main)["stage_updated_at"], "unchanged");
     commit_completion(&main, &child_path).unwrap();
@@ -57,9 +77,17 @@ fn cursor_stage_changes_persist_timestamps() {
         "unchanged"
     );
 
+    let predecessor = main.read_checkpoint().unwrap();
     let mut snapshot = materialize_history(&main);
     snapshot.insert("stage_updated_at".into(), json!("completed"));
-    main.write_state(&snapshot).unwrap();
+    assert_eq!(
+        main.replace_checkpoint(
+            predecessor.version(),
+            &serde_json::to_vec(&snapshot).unwrap()
+        )
+        .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
     commit_completion(&main, &[]).unwrap();
     assert_eq!(
         materialize_history(&reopened)["stage_updated_at"],
@@ -72,9 +100,14 @@ fn history_retains_completed_nested_iteration_and_repeat_enters() {
     let temp = tempfile::tempdir().unwrap();
     let main = store(temp.path());
     let prior = json!({"cursor":{"name":"prior"},"outputs":{}});
+    let predecessor = main.read_checkpoint().unwrap();
     let mut state = Map::new();
     state.insert("progress_history".into(), json!([prior.clone()]));
-    main.write_state(&state).unwrap();
+    assert_eq!(
+        main.replace_checkpoint(predecessor.version(), &serde_json::to_vec(&state).unwrap())
+            .unwrap(),
+        crate::executor::state::contracts::CheckpointWrite::Applied
+    );
     let root = json!({"name":"outer","type":"sequence","iteration":3,
         "child_index":0,"scope":"outer~3","child":{
             "name":"inner","type":"sequence","iteration":7,

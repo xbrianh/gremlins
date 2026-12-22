@@ -906,11 +906,15 @@ mod tests {
     fn generic_writes_ignore_resume_metadata_fault() {
         let dir = tempfile::tempdir().unwrap();
         let store = seed(dir.path());
+        let predecessor = store.read_checkpoint().unwrap();
         let mut checkpoint = materialize_history(&store);
         checkpoint.insert("cost".into(), json!(8));
         let fields = json!({"status":"running"}).as_object().unwrap().clone();
         set_resume_write_failure(Some("metadata"));
-        let write = store.write_state(&checkpoint);
+        let write = store.replace_checkpoint(
+            predecessor.version(),
+            &serde_json::to_vec(&checkpoint).unwrap(),
+        );
         let atomic = super::super::atomic_write_json(&dir.path().join("state.json"), &checkpoint);
         let publication = resume(
             &store,
@@ -920,7 +924,10 @@ mod tests {
             &Map::new(),
         );
         set_resume_write_failure(None);
-        write.unwrap();
+        assert_eq!(
+            write.unwrap(),
+            super::super::contracts::CheckpointWrite::Applied
+        );
         atomic.unwrap();
         assert!(publication
             .unwrap_err()

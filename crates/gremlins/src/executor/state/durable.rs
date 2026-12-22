@@ -463,7 +463,8 @@ pub fn read_state_json(sf: Option<&Path>) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-pub fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
+#[cfg(any(test, feature = "store-test-support"))]
+pub(crate) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
     let sf = state_dir.join("state.json");
     let _lock = acquire_lock(&sf)?;
     let tmp = state_dir.join(format!(

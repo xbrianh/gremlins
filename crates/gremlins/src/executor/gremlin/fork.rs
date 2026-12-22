@@ -386,19 +386,27 @@ impl Gremlin {
                 .map_err(|e| RunError::Message(e.to_string()))?,
         );
 
-        if let Ok(destination) = forked_store
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
         {
-            for field in ["definition_revision", "definition_history"] {
-                if let Some(value) = destination.get(field).filter(|value| !value.is_null()) {
-                    child.insert(field.into(), value.clone());
+            let initialization = forked_store
+                .begin_initialization()
+                .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
+            if let Ok(destination) = initialization
+                .read_checkpoint()
+                .and_then(|snapshot| snapshot.decode_object())
+            {
+                for field in ["definition_revision", "definition_history"] {
+                    if let Some(value) = destination.get(field).filter(|value| !value.is_null()) {
+                        child.insert(field.into(), value.clone());
+                    }
                 }
             }
+            let bytes = serde_json::to_vec(&child)
+                .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
+            initialization
+                .install(&bytes)
+                .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
         }
-        forked_store
-            .write_state(&child)
-            .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
+        let forked_store: Box<dyn StateStore + Send + Sync> = forked_store;
         Ok(StateData::from_store(
             Some(child_gremlin_id.to_string()),
             forked_store,
