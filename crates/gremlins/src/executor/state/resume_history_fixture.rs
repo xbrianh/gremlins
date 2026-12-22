@@ -177,6 +177,16 @@ impl AttemptPin {
         Self { directory }
     }
 
+    pub(in crate::executor) fn assert_recorded_project_root(&self, expected: &str) {
+        let record = strict_record(&self.directory);
+        assert_eq!(record.get("project_root"), Some(&json!(expected)));
+    }
+
+    pub(in crate::executor) fn assert_recorded_running(&self) {
+        let record = strict_record(&self.directory);
+        assert_eq!(record.get("status"), Some(&json!("running")));
+    }
+
     pub(in crate::executor) fn assert_worker_backing(&self, state: &super::StateData) {
         let mut probe =
             tempfile::NamedTempFile::new_in(&self.directory).expect("create attempt backing probe");

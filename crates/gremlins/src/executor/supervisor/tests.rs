@@ -1009,11 +1009,9 @@ fn create_chat_gremlin_seeds_project_root() {
     )
     .unwrap();
 
-    assert_eq!(
-        gremlin.state.read_str("project_root"),
-        project_root.to_string_lossy().into_owned(),
-        "state.json must record the operator's project root"
-    );
+    let pin = crate::executor::state::AttemptPin::select(&gremlin.id);
+    pin.assert_worker_backing(&gremlin.state);
+    pin.assert_recorded_project_root(&project_root.to_string_lossy());
     assert_eq!(
         gremlin.cwd(),
         project_root,

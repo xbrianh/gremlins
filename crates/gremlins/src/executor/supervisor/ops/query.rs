@@ -144,6 +144,8 @@ mod query_tests {
                 crate::executor::state::contracts::CheckpointWrite::Applied
             );
         }
+        let pin = crate::executor::state::AttemptPin::select(&id);
+        pin.assert_worker_backing(&gremlin.state);
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let request = json!({"id": id});
@@ -158,7 +160,8 @@ mod query_tests {
             .await;
         let response = handle_status(&request, &registry).await;
         assert_eq!(response["status"], "running");
-        assert_eq!(gremlin.state.read_str("status"), "running");
+        pin.assert_worker_backing(&gremlin.state);
+        pin.assert_recorded_running();
         registry
             .handle_run_finished(
                 id.to_owned(),
