@@ -102,9 +102,7 @@ async fn regression(nested: bool) {
         .stage(counted(root, "parent_tail"))
         .build()
         .unwrap();
-    let definition = GremlinBuilder::new([program, counted(root, "top_tail")])
-        .at(seed.state.state_dir(), None, root.to_owned())
-        .definition;
+    let definition = GremlinBuilder::new([program, counted(root, "top_tail")]).into_definition();
     // Fork gives the parent the same durable definition/context snapshot as its children.
     let id = format!("{}.program", seed.id);
     let mut parent = seed
@@ -403,8 +401,7 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     let group = ParallelBuilder::new("group").stage(branch).build().unwrap();
     let definition = GremlinBuilder::new([group])
         .model("openai/parallel-resume-rejected")
-        .at(seed.state.state_dir(), None, root.to_owned())
-        .definition;
+        .into_definition();
     let id = format!("{}.program", seed.id);
     let mut parent = seed
         .fork(

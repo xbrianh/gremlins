@@ -5,7 +5,7 @@ use super::{
     supervisor::run_registry::RunRegistry,
 };
 use crate::{
-    definition::{StageSpec, StaticDefinition},
+    definition::{GremlinDefinition, StageSpec, StaticDefinition},
     model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
     test_support::Sandbox,
@@ -79,7 +79,11 @@ impl GremlinBuilder {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()), None);
         config.registry = Some(Arc::new(RunRegistry::new(shutdown)));
-        let gremlin = self.at_with_config(dir, workdir, sandbox.path().to_path_buf(), config);
+        let state = StateData::from_store(
+            Some(self.id.clone()),
+            Box::new(FileSystemStateStore::from_path(dir)),
+        );
+        let gremlin = self.assemble(state, workdir, sandbox.path().to_path_buf(), config);
         (sandbox, gremlin)
     }
     /// Use an existing store without replacing its contents.
@@ -89,44 +93,71 @@ impl GremlinBuilder {
         workdir: Option<WorkDir>,
         project_root: PathBuf,
     ) -> Gremlin {
-        self.at_with_config(dir, workdir, project_root, RuntimeConfig::default())
+        let state = StateData::from_store(
+            Some(self.id.clone()),
+            Box::new(FileSystemStateStore::from_path(dir)),
+        );
+        self.assemble(state, workdir, project_root, RuntimeConfig::default())
     }
 
-    fn at_with_config(
-        self,
-        dir: PathBuf,
-        workdir: Option<WorkDir>,
+    pub(in crate::executor) fn reconstruct(
+        mut self,
+        seed: &Gremlin,
         project_root: PathBuf,
-        runtime_config: RuntimeConfig,
     ) -> Gremlin {
-        let definition = if self.stub {
+        self.id = seed.id.to_string();
+        let state = StateData::open(&self.id).expect("fixture state must open");
+        let checkpoint = state
+            .store_ref()
+            .read_checkpoint()
+            .expect("fixture checkpoint must be readable")
+            .decode_object()
+            .expect("fixture checkpoint must be an object");
+        let mut gremlin = self.assemble(state, None, project_root, RuntimeConfig::default());
+        gremlin.resume_cursor = checkpoint.get("cursor").cloned();
+        gremlin
+    }
+
+    pub(in crate::executor) fn into_definition(mut self) -> Box<dyn GremlinDefinition> {
+        self.take_definition()
+    }
+
+    fn take_definition(&mut self) -> Box<dyn GremlinDefinition> {
+        Box::new(if self.stub {
             StaticDefinition::stub()
         } else {
             StaticDefinition::new(
                 "test".into(),
                 PathBuf::from("test.yaml"),
                 ModelURI::parse(&self.model).unwrap(),
-                self.bootstrap,
-                self.stages,
-                self.land,
+                std::mem::take(&mut self.bootstrap),
+                std::mem::take(&mut self.stages),
+                self.land.take(),
                 vec![],
                 serde_json::Value::Null,
                 None,
             )
-        };
+        })
+    }
+
+    fn assemble(
+        mut self,
+        state: StateData,
+        workdir: Option<WorkDir>,
+        project_root: PathBuf,
+        runtime_config: RuntimeConfig,
+    ) -> Gremlin {
+        let definition = self.take_definition();
         Gremlin {
             scratchpad: super::gremlin::scratchpad(&validate_gremlin_id(&self.id).unwrap(), false)
                 .unwrap(),
             id: validate_gremlin_id(&self.id).unwrap(),
-            definition: Box::new(definition),
+            definition,
             definition_path: None,
             model_override: None,
             workdir,
             project_root,
-            state: StateData::from_store(
-                Some(self.id),
-                Box::new(FileSystemStateStore::from_path(dir)),
-            ),
+            state,
             env: self.env,
             scripts: None,
             loop_iter: "1".into(),
