@@ -1,15 +1,18 @@
 //! Disk fixtures and projection assertions for accounting tests.
 use super::accounting::{AccountingCollector, UsageRecord};
 use super::run_log::RunLog;
-use super::state::contracts::StateStore;
+use super::state::contracts::{StateStore, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::state::FileSystemStateStore;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) fn records(dir: &Path) -> Vec<UsageRecord> {
-    std::fs::read_to_string(dir.join("log"))
-        .unwrap_or_default()
+    parse_records(&std::fs::read_to_string(dir.join("log")).unwrap_or_default())
+}
+
+fn parse_records(input: &str) -> Vec<UsageRecord> {
+    input
         .lines()
         .filter_map(|line| {
             let record = crate::log_record::decode_usage_line(line.as_bytes()).unwrap()?;
@@ -41,11 +44,23 @@ pub(crate) fn read_json(dir: &Path, name: &str) -> Value {
 }
 
 pub(crate) fn usage_rows(dir: &Path) -> Vec<Value> {
-    std::fs::read_to_string(dir.join("token_usage.jsonl"))
-        .unwrap()
+    parse_usage_rows(&std::fs::read_to_string(dir.join("token_usage.jsonl")).unwrap())
+}
+
+fn parse_usage_rows(input: &str) -> Vec<Value> {
+    input
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+pub(super) async fn finished_accounting(id: &str) -> (Vec<UsageRecord>, Vec<Value>) {
+    let store = FileSystemStateStore::open(id).unwrap();
+    let writer = store.append_stream(RUN_LOG_BLOB).await.unwrap();
+    writer.close().await.unwrap();
+    let log = String::from_utf8(store.read_blob(RUN_LOG_BLOB).unwrap()).unwrap();
+    let rows = String::from_utf8(store.read_blob(TOKEN_USAGE_JSONL).unwrap()).unwrap();
+    (parse_records(&log), parse_usage_rows(&rows))
 }
 
 pub(crate) async fn wait_for_projection(case: &str, dir: &Path, count: usize, turns: u64) {

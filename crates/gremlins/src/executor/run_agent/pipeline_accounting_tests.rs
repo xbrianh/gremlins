@@ -8,9 +8,8 @@ use crate::clients::client::install_test_backend;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
 use crate::events::Recv;
-use crate::executor::gremlin::list_runs;
+use crate::executor::gremlin::{list_runs, GremlinView};
 use crate::executor::test_harness::GremlinBuilder;
-use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -52,10 +51,9 @@ impl Backend for PipelineBackend {
     }
 }
 
-fn assert_totals(path: &std::path::Path, id: &str, tokens: u64) {
-    let state: Value =
-        serde_json::from_slice(&std::fs::read(path.join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["token_usage"]["prompt_tokens"], tokens);
+fn assert_totals(id: &str, tokens: u64) {
+    let usage = GremlinView::from(id).unwrap().status_view().usage;
+    assert_eq!(usage.prompt_tokens, Some(tokens));
     let listing = list_runs()
         .into_iter()
         .find(|run| run.view.id == id)
@@ -101,7 +99,6 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
         finish: finish.clone(),
     });
     install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
-    let path = gremlin.state.state_dir();
     let id = gremlin.id.to_string();
     let (_guard, mut rx) = crate::events::subscribe_run(&id);
     let observe = async {
@@ -111,23 +108,21 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
             2,
             "B has started its real native request"
         );
-        assert_totals(&path, &id, 12000);
+        assert_totals(&id, 12000);
         release.notify_one();
         loop {
             let Recv::Event(event) = rx.recv().await else {
                 panic!("subscription lost");
             };
             if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
-                let state: Value =
-                    serde_json::from_slice(&std::fs::read(path.join("state.json")).unwrap())
-                        .unwrap();
-                if state["token_usage"]["prompt_tokens"] == 12800 {
+                let usage = GremlinView::from(&id).unwrap().status_view().usage;
+                if usage.prompt_tokens == Some(12800) {
                     committed.notified().await;
                     assert!(
                         !run_finished.get(),
                         "B must still be running after usage commits"
                     );
-                    assert_totals(&path, &id, 12800);
+                    assert_totals(&id, 12800);
                     finish.notify_one();
                     break;
                 }
@@ -145,12 +140,8 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
     .await
     .expect("native pipeline stalled");
     result.into_outcome().unwrap();
-    use crate::executor::state::{contracts::StateStore, FileSystemStateStore};
-    let store = FileSystemStateStore::from_path(path.clone());
-    let writer = store.append_stream("log").await.unwrap();
-    writer.close().await.unwrap();
-    assert_totals(&path, &id, 12800);
-    let records = crate::executor::accounting_test_support::records(&path);
+    let (records, rows) = crate::executor::accounting_test_support::finished_accounting(&id).await;
+    assert_totals(&id, 12800);
     assert_eq!(records.len(), 2);
     assert_eq!(
         records
@@ -159,9 +150,8 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
             .collect::<Vec<_>>(),
         vec![12000, 800]
     );
-    let state = crate::executor::accounting_test_support::read_json(&path, "state.json");
-    assert_eq!(state["token_usage"]["turns"], 2);
-    let rows = crate::executor::accounting_test_support::usage_rows(&path);
+    let usage = GremlinView::from(&id).unwrap().status_view().usage;
+    assert_eq!(usage.turns, Some(2));
     assert_eq!(rows.len(), 2);
     for (stage, tokens) in [("pipeline.A", 12000), ("pipeline.B", 800)] {
         let row = rows.iter().find(|row| row["stage"] == stage).unwrap();
