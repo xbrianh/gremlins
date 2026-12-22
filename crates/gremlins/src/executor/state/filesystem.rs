@@ -562,6 +562,10 @@ impl StateStore for FileSystemStateStore {
         self.copy_into_registry(uri, source).await
     }
 
+    async fn read_bindings(&self) -> Result<std::collections::HashMap<String, String>, StateError> {
+        self.read_namespace_registry().await
+    }
+
     async fn keys(&self) -> Vec<String> {
         self.keys().await
     }

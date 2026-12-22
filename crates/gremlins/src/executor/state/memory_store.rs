@@ -49,6 +49,12 @@ fn read_base_registry(data: &MemoryData) -> Result<HashMap<String, String>, Stat
     }
 }
 
+fn read_namespace_registry(data: &MemoryData) -> Result<HashMap<String, String>, StateError> {
+    let mut registry = read_base_registry(data)?;
+    bindings::merge_outputs(&data.state, &mut registry);
+    Ok(registry)
+}
+
 fn append_checkpoint_locked(
     data: &mut MemoryData,
     name: &str,
@@ -605,6 +611,10 @@ impl StateStore for MemoryStore {
         };
         super::artifacts::bound_regular_files(keys, &registry).await
     }
+    async fn read_bindings(&self) -> Result<HashMap<String, String>, StateError> {
+        read_namespace_registry(&self.0.lock().unwrap())
+    }
+
     async fn keys(&self) -> Vec<String> {
         let data = self.0.lock().unwrap();
         effective_registry(&data).into_keys().collect()
@@ -616,12 +626,7 @@ impl StateStore for MemoryStore {
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         super::validate_gremlin_id_format(name)?;
         blob_names::validate_blob_write_name(remove_blob)?;
-        let registry = {
-            let data = self.0.lock().unwrap();
-            let mut registry = read_base_registry(&data)?;
-            bindings::merge_outputs(&data.state, &mut registry);
-            registry
-        };
+        let registry = read_namespace_registry(&self.0.lock().unwrap())?;
         let destination = Self::default();
         destination.delete_blob(remove_blob)?;
         destination

@@ -755,6 +755,12 @@ pub trait StateStore: Send + Sync + Debug {
         self.write_bound_bytes(uri, &bytes).await
     }
 
+    /// Read one owned effective binding image, without probing payloads or replaying history.
+    /// Missing base metadata is empty; a missing checkpoint adds no overrides.
+    /// Unreadable or malformed present metadata is an error. String overrides replace
+    /// bindings, null removes them, and other override values are ignored.
+    async fn read_bindings(&self) -> Result<HashMap<String, String>, StateError>;
+
     /// All artifact URIs currently registered.
     async fn keys(&self) -> Vec<String>;
 

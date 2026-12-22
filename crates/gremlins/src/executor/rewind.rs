@@ -148,13 +148,12 @@ fn target_conversation(state: &Map<String, Value>, mut cursor: &Value) -> Option
     }
 }
 
-async fn retained_keys(
-    store: &dyn StateStore,
+fn retained_keys(
+    registered: impl IntoIterator<Item = String>,
     stages: &[StageSpec],
     state: &Map<String, Value>,
     cursor: &Value,
 ) -> Vec<String> {
-    let registered = store.keys().await;
     let mut known = HashSet::new();
     let mut keep = HashSet::new();
     for entry in state
@@ -203,9 +202,10 @@ pub(crate) async fn plan(
     {
         return Err("no execution publication provenance to rewind".into());
     }
-    let cursor = build_cursor(store, state, &path, &[]).await?;
+    let bindings = store.read_bindings().await.map_err(|e| e.to_string())?;
+    let cursor = build_cursor(state, &path, &[]).await?;
     crate::executor::run::validate_resume_cursor(stages, &cursor)?;
-    let keys = retained_keys(store, stages, state, &cursor).await;
+    let keys = retained_keys(bindings.into_keys(), stages, state, &cursor);
     let history = retained_history(stages, state, &cursor);
     Ok(RewindPlan {
         cursor,
@@ -215,7 +215,6 @@ pub(crate) async fn plan(
 }
 
 async fn build_cursor(
-    store: &dyn StateStore,
     state: &Map<String, Value>,
     path: &[&StageSpec],
     ancestors: &[(&str, u64)],
@@ -257,7 +256,7 @@ async fn build_cursor(
                 cursor["admitted"] = true.into();
                 let mut nested = ancestors.to_vec();
                 nested.push((stage.name(), iteration));
-                cursor["child"] = Box::pin(build_cursor(store, state, &path[1..], &nested)).await?;
+                cursor["child"] = Box::pin(build_cursor(state, &path[1..], &nested)).await?;
             }
         }
         StageSpec::Parallel { .. } => {
@@ -270,48 +269,14 @@ async fn build_cursor(
                     .and_then(|b| b.get(name))
                     .and_then(|f| f["cursor_run_id"].as_str());
                 let (child_cursor, keys, source_snapshot) = if let Some(id) = source_id {
-                    let source = FileSystemStateStore::open(id)
-                        .map_err(|e| format!("rewind source child {id}: {e}"))?;
-                    let snapshot = source.state_tree();
-                    let existing = snapshot.get("cursor").ok_or("no source execution cursor")?;
-                    crate::executor::run::validate_resume_cursor(
-                        std::slice::from_ref(path[1]),
-                        existing,
-                    )?;
-                    if snapshot.get("progress_history_complete") != Some(&Value::Bool(true))
-                        || !snapshot
-                            .get("progress_history")
-                            .is_some_and(Value::is_array)
-                    {
-                        return Err("no source execution publication provenance".into());
-                    }
-                    let child_cursor =
-                        Box::pin(build_cursor(&source, &snapshot, &path[1..], &[])).await?;
-                    let keys = retained_keys(
-                        &source,
-                        std::slice::from_ref(path[1]),
-                        &snapshot,
-                        &child_cursor,
-                    )
-                    .await;
-                    let history =
-                        retained_history(std::slice::from_ref(path[1]), &snapshot, &child_cursor);
-                    let mut bindings = Map::new();
-                    for key in &keys {
-                        let binding = source.data_uri(key).await.map_err(|e| e.to_string())?;
-                        bindings.insert(key.clone(), binding.into());
-                    }
-                    (
-                        child_cursor,
-                        keys,
-                        Some(json!({
-                            "attempt": source.root_dir(), "bindings": bindings, "history": history
-                        })),
-                    )
+                    let (child_cursor, keys, snapshot) =
+                        Box::pin(recorded_child_seed(id, &path[1..]))
+                            .await
+                            .map_err(|e| format!("rewind source child {id}: {e}"))?;
+                    (child_cursor, keys, Some(snapshot))
                 } else {
                     let empty = Map::new();
-                    let child_cursor =
-                        Box::pin(build_cursor(store, &empty, &path[1..], &[])).await?;
+                    let child_cursor = Box::pin(build_cursor(&empty, &path[1..], &[])).await?;
                     // No child has run: the new fork inherits the parent's safe inputs.
                     (child_cursor, Vec::new(), None)
                 };
@@ -326,6 +291,37 @@ async fn build_cursor(
         _ => {}
     }
     Ok(cursor)
+}
+
+async fn recorded_child_seed(
+    id: &str,
+    path: &[&StageSpec],
+) -> Result<(Value, Vec<String>, Value), String> {
+    let source = FileSystemStateStore::open(id).map_err(|e| e.to_string())?;
+    let snapshot = super::state::read_planning_state(&source).map_err(|e| e.to_string())?;
+    let image = source.read_bindings().await.map_err(|e| e.to_string())?;
+    let stages = std::slice::from_ref(path[0]);
+    let existing = snapshot.get("cursor").ok_or("no source execution cursor")?;
+    crate::executor::run::validate_resume_cursor(stages, existing)?;
+    if snapshot.get("progress_history_complete") != Some(&Value::Bool(true))
+        || !snapshot
+            .get("progress_history")
+            .is_some_and(Value::is_array)
+    {
+        return Err("no source execution publication provenance".into());
+    }
+    let cursor = build_cursor(&snapshot, path, &[]).await?;
+    let keys = retained_keys(image.keys().cloned(), stages, &snapshot, &cursor);
+    let history = retained_history(stages, &snapshot, &cursor);
+    let bindings: Map<String, Value> = keys
+        .iter()
+        .map(|key| (key.clone(), image[key].clone().into()))
+        .collect();
+    Ok((
+        cursor,
+        keys,
+        json!({"attempt": source.root_dir(), "bindings": bindings, "history": history}),
+    ))
 }
 
 #[cfg(test)]
@@ -528,40 +524,32 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn retention_uses_provenance_not_artifact_names() {
-        use crate::artifacts::uri::Uri;
-        use crate::executor::test_harness::GremlinBuilder;
+    #[test]
+    fn retention_uses_provenance_not_artifact_names() {
         let stages = vec![exec("early", "true"), exec("target", "true")];
-        let (_sandbox, gremlin) = GremlinBuilder::new(stages.clone()).build();
         let bootstrap = [
             "artifact://branch/out",
             "artifact://group/done/child",
             "artifact://2/target.txt",
         ];
-        for key in bootstrap.into_iter().chain([
-            "artifact://early",
-            "artifact://target",
-            "artifact://overwritten",
-        ]) {
-            gremlin
-                .state
-                .store_ref()
-                .write_bound_bytes(&Uri::parse(key).unwrap(), b"bytes")
-                .await
-                .unwrap();
-        }
+        let registered = bootstrap
+            .into_iter()
+            .chain([
+                "artifact://early",
+                "artifact://target",
+                "artifact://overwritten",
+            ])
+            .map(str::to_owned);
         let state = json!({"progress_history": [
             {"cursor":{"name":"early"}, "outputs":{"artifact://early":{}, "artifact://overwritten":{}}},
             {"cursor":{"name":"target"}, "outputs":{"artifact://target":{}, "artifact://overwritten":{}}}
         ]});
         let keys = retained_keys(
-            gremlin.state.store_ref(),
+            registered,
             &stages,
             state.as_object().unwrap(),
             &json!({"name":"target"}),
-        )
-        .await;
+        );
         for key in bootstrap.into_iter().chain(["artifact://early"]) {
             assert!(keys.contains(&key.to_owned()), "missing {key}");
         }
@@ -650,5 +638,14 @@ mod tests {
             .await
             .is_err());
         }
+        super::super::state::corrupt_base_registry(gremlin.id.as_str());
+        assert!(plan(
+            gremlin.state.store_ref(),
+            &stages,
+            state.as_object().unwrap(),
+            "outer.target"
+        )
+        .await
+        .is_err());
     }
 }

@@ -126,6 +126,12 @@ pub(super) fn assert_finished_marker_mtime_is_last(data: &StateData) {
     );
 }
 
+#[cfg(test)]
+pub(in crate::executor) fn corrupt_base_registry(id: &str) {
+    let store = FileSystemStateStore::open(id).unwrap();
+    std::fs::write(store.registry_path(), b"invalid registry").unwrap();
+}
+
 /// Directoryless backing for executor tests, without exposing its concrete type.
 #[cfg(test)]
 pub(in crate::executor) fn directoryless_store() -> impl StateStore + Clone + 'static {
@@ -1652,11 +1658,38 @@ mod tests {
                 for source in [&filesystem as &dyn StateStore, &memory as &dyn StateStore] {
                     let uri = Uri::parse("artifact://payload.bin").unwrap();
                     let original = b"\0\xfforiginal\x80";
-                    source.write_bound_bytes(&uri, original).await.unwrap();
+                    let binary = source.write_bound_bytes(&uri, original).await.unwrap();
+                    for key in [
+                        "artifact://removed",
+                        "artifact://override",
+                        "artifact://ignored",
+                    ] {
+                        source.commit(key, "opaque:base").await.unwrap();
+                    }
                     source
                         .commit("artifact://opaque", "opaque:value")
                         .await
                         .unwrap();
+                    source
+                        .write_state(
+                            serde_json::json!({"published_outputs": {
+                                "artifact://removed": null,
+                                "artifact://override": "opaque:override",
+                                "artifact://ignored": 42
+                            }})
+                            .as_object()
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        source.read_bindings().await.unwrap(),
+                        HashMap::from([
+                            (uri.to_string(), binary),
+                            ("artifact://opaque".into(), "opaque:value".into()),
+                            ("artifact://override".into(), "opaque:override".into()),
+                            ("artifact://ignored".into(), "opaque:base".into()),
+                        ])
+                    );
                     let destination = source
                         .prepare_binding_namespace("gr-binding-child", "finished")
                         .await
@@ -1675,6 +1708,18 @@ mod tests {
                     assert_eq!(
                         destination.data_uri("artifact://opaque").await.unwrap(),
                         "opaque:value"
+                    );
+                    assert_eq!(
+                        destination.read_bindings().await.unwrap(),
+                        HashMap::from([
+                            (
+                                uri.to_string(),
+                                destination.data_uri(&uri.to_string()).await.unwrap(),
+                            ),
+                            ("artifact://opaque".into(), "opaque:value".into()),
+                            ("artifact://override".into(), "opaque:override".into()),
+                            ("artifact://ignored".into(), "opaque:base".into()),
+                        ])
                     );
                     let checkpoint =
                         serde_json::json!({"id": "caller-chosen", "custom": [1, 2, 3]});

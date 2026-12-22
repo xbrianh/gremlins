@@ -163,6 +163,10 @@ impl StateStore for PublicationStore {
         self.inner.copy_into_registry(uri, source).await
     }
 
+    async fn read_bindings(&self) -> Result<std::collections::HashMap<String, String>, StateError> {
+        self.inner.read_bindings().await
+    }
+
     async fn keys(&self) -> Vec<String> {
         self.inner.keys().await
     }
