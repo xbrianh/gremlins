@@ -860,8 +860,8 @@ mod tests {
         };
         let (result, ()) = tokio::join!(run_group(&stage, &mut gremlin), inspect);
         result.unwrap();
-        let snapshot = gremlin.state.state_tree();
-        let branches = &snapshot["cursor"]["branches"];
+        let cursor = gremlin.saved_cursor().unwrap();
+        let branches = &cursor["branches"];
         assert_eq!(branches["fast"]["done"], true);
         assert_eq!(branches["slow"]["done"], true);
         assert_eq!(branches["slow"]["type"], "branch");
@@ -1158,7 +1158,7 @@ mod tests {
             .unwrap()];
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
         run_group(&stage, &mut gremlin).await.unwrap();
-        let published = gremlin.state.state_tree();
+        let assert_recovered = gremlin.assert_materialized_recovery_unchanged();
         let mut cursor = gremlin.saved_cursor().unwrap();
         let id = cursor["branches"]["writer"]["cursor_run_id"].clone();
         let child = GremlinView::from(id.as_str().unwrap()).unwrap();
@@ -1172,15 +1172,11 @@ mod tests {
         gremlin.enter_cursor(&[], cursor).unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
-        let mut recovered = gremlin.state.state_tree();
-        let mut published = published;
         // Cursor recovery records structural history, but never republishes outputs.
-        recovered.remove("progress_history");
-        published.remove("progress_history");
-        assert_eq!(recovered, published);
-        let stable = gremlin.state.state_tree();
+        assert_recovered(&gremlin);
+        let assert_stable = gremlin.assert_materialized_unchanged();
         run_group(&stage, &mut gremlin).await.unwrap();
-        assert_eq!(gremlin.state.state_tree(), stable);
+        assert_stable(&gremlin);
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
         let cursor = gremlin.saved_cursor().unwrap();
         assert_eq!(cursor["branches"]["writer"]["done"], true);

@@ -764,7 +764,7 @@ impl Gremlin {
         }
 
         if accounting_result.is_ok() {
-            let usage = super::gremlin::RunUsage::from_tree(&self.state.state_tree());
+            let usage = self.observed_usage();
             crate::events::emit_usage_committed(&corr, usage);
         }
         (exit_code, accounting_result.map_err(RunError::from))

@@ -71,11 +71,6 @@ pub(in crate::executor) fn assert_definition_mirror_present(state: &StateData, e
 }
 
 macro_rules! delegate {
-    (pub $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*) -> $ret:ty) => {
-        pub fn $name(&self $(, $arg: $aty)*) -> $ret {
-            self.$field.$name($($arg),*)
-        }
-    };
     (pub $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*)) => {
         pub fn $name(&self $(, $arg: $aty)*) {
             self.$field.$name($($arg),*)
@@ -248,8 +243,6 @@ impl StateData {
             self.store.read_str(field)
         }
     }
-
-    delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);
 
     // --- locality ---
 
@@ -975,7 +968,7 @@ mod tests {
         );
         assert_eq!(history::REPLAYS.get(), before);
         assert_eq!(
-            data.state_tree()["progress_history"],
+            data.store_ref().state_tree()["progress_history"],
             serde_json::json!([entry])
         );
         assert_eq!(history::REPLAYS.get(), before + 1);

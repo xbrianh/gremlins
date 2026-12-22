@@ -90,7 +90,7 @@ impl ChildResult {
             Ok(())
         } else {
             Err(child_failure_reason(
-                &self.teardown.state.state_tree(),
+                &super::raw_checkpoint(self.teardown.state.store_ref()),
                 super::stage_errors::current(self.teardown.state.store_ref()).as_ref(),
                 code,
             ))
@@ -190,7 +190,8 @@ impl Gremlin {
     ) -> Result<(), RunError> {
         self.flush_accounting().await?;
         // The registered job repeats this exact-path check under its physical locks.
-        if super::progress::cursor_done(&self.state.state_tree(), branch_path) {
+        if super::progress::cursor_done(&super::raw_checkpoint(self.state.store_ref()), branch_path)
+        {
             return Ok(());
         }
         let source = child.teardown.state.store_ref();

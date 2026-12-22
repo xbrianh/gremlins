@@ -104,6 +104,13 @@ use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 
+fn raw_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
+    store
+        .read_checkpoint()
+        .and_then(|snapshot| snapshot.decode_object())
+        .unwrap_or_default()
+}
+
 fn definition_snapshot_from_store(
     store: &dyn StateStore,
 ) -> Result<StaticDefinition, DefinitionSnapshotError> {
@@ -472,7 +479,53 @@ mod result_assertions {
 }
 
 #[cfg(test)]
+fn materialized_equality(baseline: Map<String, Value>) -> impl Fn(&Gremlin) + 'static {
+    move |worker| assert_eq!(worker.state.store_ref().state_tree(), baseline)
+}
+
+#[cfg(test)]
 impl Gremlin {
+    pub(in crate::executor) fn assert_materialized_unchanged(&self) -> impl Fn(&Self) + 'static {
+        materialized_equality(self.state.store_ref().state_tree())
+    }
+
+    pub(in crate::executor) fn assert_materialized_recovery_unchanged(
+        &self,
+    ) -> impl Fn(&Self) + 'static {
+        let mut baseline = self.state.store_ref().state_tree();
+        baseline.remove("progress_history");
+        move |worker| {
+            let mut recovered = worker.state.store_ref().state_tree();
+            recovered.remove("progress_history");
+            assert_eq!(recovered, baseline);
+        }
+    }
+
+    pub(in crate::executor) fn competing_rewind<'a>(
+        &'a self,
+        keep: &'a str,
+    ) -> impl std::future::Future<Output = impl Fn(&Self) + 'static> + 'a {
+        let baseline = self.state.store_ref().state_tree();
+        async move {
+            let (prepared, companions) =
+                prepare_rewind_destination(&baseline, &baseline, None).unwrap();
+            let successor = publish_rewind(
+                self.state.store_ref(),
+                &baseline,
+                &[],
+                &prepared,
+                &companions,
+            )
+            .await
+            .unwrap();
+            successor
+                .write_bound_bytes(&Uri::parse(keep).unwrap(), b"new attempt")
+                .await
+                .unwrap();
+            materialized_equality(baseline)
+        }
+    }
+
     pub(in crate::executor) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
         assert_eq!(
             super::state::contracts::ArtifactRead::data_uri(self.state.store_ref(), key)
@@ -1107,7 +1160,7 @@ impl Gremlin {
     pub fn status_view(&self) -> GremlinStatus {
         let mut view = GremlinStatus::persisted(
             self.id.as_str(),
-            &self.state.state_tree(),
+            &raw_checkpoint(self.state.store_ref()),
             self.state.store_ref(),
         );
         view.project_root = self.project_root.clone();
@@ -1118,6 +1171,10 @@ impl Gremlin {
             .unwrap_or_default();
         view.bail_info = stage_errors::current(self.state.store_ref());
         view
+    }
+
+    pub(in crate::executor) fn observed_usage(&self) -> RunUsage {
+        RunUsage::from_tree(&raw_checkpoint(self.state.store_ref()))
     }
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
@@ -2199,7 +2256,13 @@ mod tests {
         assert!(workdir.is_dir(), "{workdir:?}");
 
         assert!(state::checkpoint_entry_present(gremlin.state.store_ref()));
-        let raw = gremlin.state.state_tree();
+        let raw = gremlin
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .unwrap()
+            .decode_object()
+            .unwrap();
         assert_eq!(raw["id"], gremlin.id.as_str());
         assert_eq!(raw["status"], "running");
         assert_eq!(raw["pid"].as_i64().unwrap(), std::process::id() as i64);
@@ -2227,7 +2290,13 @@ mod tests {
             .display()
             .to_string()
             .ends_with("artifacts"));
-        let raw = gremlin.state.state_tree();
+        let raw = gremlin
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .unwrap()
+            .decode_object()
+            .unwrap();
         assert_eq!(raw["model"], "model://openai/true");
 
         // Idempotent: a second call is a no-op, not a re-parse.
@@ -2411,7 +2480,7 @@ mod tests {
             .assert_artifact_text("artifact://note.txt", "hello")
             .await;
 
-        let raw = child.state.state_tree();
+        let raw = child.state.store_ref().state_tree();
         assert_eq!(raw.get("definition_args"), Some(&serde_json::json!([])));
         assert_eq!(raw.get("metadata"), Some(&Value::Null));
         assert_eq!(raw["id"], "gr-child");
@@ -3004,7 +3073,13 @@ mod tests {
             settings,
         )
         .unwrap();
-        let state = gremlin.state.state_tree();
+        let state = gremlin
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .unwrap()
+            .decode_object()
+            .unwrap();
         let audit = &state["definition_history"][0];
         assert_eq!(audit["requested_selection"], "profile/launch");
         let selection = &audit["resolved_selection"];

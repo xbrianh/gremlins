@@ -1224,7 +1224,7 @@ mod retirement_tests {
                 false,
             )
             .await;
-        let finished = gremlin.state.state_tree();
+        let assert_finished = gremlin.assert_materialized_unchanged();
         complete_chat_retirement(
             ChatRetirement {
                 previous_done: None,
@@ -1235,7 +1235,7 @@ mod retirement_tests {
             &registry,
         )
         .await;
-        assert_eq!(gremlin.state.state_tree(), finished);
+        assert_finished(&gremlin);
         assert!(!registry.contains_run(&id).await);
     }
 }

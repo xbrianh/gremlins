@@ -151,3 +151,63 @@ impl super::Gremlin {
             .map_err(|error| RunError::Message(error.to_string()))
     }
 }
+
+#[cfg(test)]
+impl super::Gremlin {
+    pub(in crate::executor) fn assert_selection_definition_retained(
+        &self,
+    ) -> (impl Fn(&Self) + 'static, impl Fn(&Self) + 'static, Vec<u8>) {
+        let baseline = std::sync::Arc::new(self.state.store_ref().state_tree());
+        let original = self.pinned_definition_bytes(&baseline).unwrap();
+        let unchanged = baseline.clone();
+        let pinned_bytes = original.clone();
+        (
+            move |worker| assert_eq!(worker.state.store_ref().state_tree(), *unchanged),
+            move |worker| {
+                assert_eq!(
+                    worker.pinned_definition_bytes(&baseline).unwrap(),
+                    pinned_bytes
+                );
+            },
+            original,
+        )
+    }
+
+    pub(in crate::executor) fn assert_refreshed_definition(
+        &self,
+        refresh_index: usize,
+        original: &[u8],
+        current: &[u8],
+    ) {
+        let store = self.state.store_ref();
+        let checkpoint = definition_observation(store).unwrap();
+        let history = checkpoint["definition_history"].as_array().unwrap();
+        assert_eq!(history.len(), refresh_index + 2);
+        assert_eq!(
+            checkpoint["definition_revision"],
+            history.last().unwrap()["id"]
+        );
+        for revisions in history.windows(2) {
+            assert_eq!(revisions[1]["predecessor"], revisions[0]["id"]);
+        }
+        assert_eq!(
+            crate::executor::state::read_definition_archive(
+                store,
+                history[0]["id"].as_str().unwrap(),
+            )
+            .unwrap(),
+            original,
+        );
+        assert_eq!(
+            crate::executor::state::read_definition_archive(
+                store,
+                checkpoint["definition_revision"].as_str().unwrap(),
+            )
+            .unwrap(),
+            current,
+        );
+        assert_eq!(checkpoint["status"], "done");
+        assert_eq!(checkpoint["attempt"], 1);
+        assert_eq!(checkpoint["metadata"], serde_json::json!({"keep": true}));
+    }
+}

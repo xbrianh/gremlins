@@ -305,7 +305,7 @@ impl Gremlin {
             .await
             .map_err(|error| RunError::Message(error.to_string()))?;
 
-        let parent = self.state.state_tree();
+        let parent = super::raw_checkpoint(self.state.store_ref());
         let mut child = Map::new();
         for (name, default) in [
             ("attempt", Value::String(String::new())),

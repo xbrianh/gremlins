@@ -181,7 +181,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         )
         .await
         .unwrap();
-    let before = source.state.state_tree();
+    let competing_rewind = source.competing_rewind(keep);
     let child_id = format!("{}.new", parent.id);
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
@@ -219,24 +219,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
     // An independent rewind publishes a newer attempt under the same ID after
     // planning. Dispatch must still use the original pinned bindings.
-    let (prepared, companions) =
-        crate::executor::gremlin::prepare_rewind_destination(&before, &before, None).unwrap();
-    let newer = crate::executor::gremlin::publish_rewind(
-        source.state.store_ref(),
-        &before,
-        &[],
-        &prepared,
-        &companions,
-    )
-    .await
-    .unwrap();
-    newer
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse(keep).unwrap(),
-            b"new attempt",
-        )
-        .await
-        .unwrap();
+    let assert_source_unchanged = competing_rewind.await;
     let before_admission = child.state.store_ref().read_checkpoint().unwrap();
     let other_claim = registry
         .claim_inactive_run(&format!("{}.other", parent.id))
@@ -281,7 +264,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     child.assert_artifact_text(keep, "source").await;
     assert_eq!(child.state.read_str("id"), child_id);
     assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
-    assert_eq!(source.state.state_tree(), before);
+    assert_source_unchanged(&source);
     let latest = GremlinView::from(source.id.as_str()).unwrap();
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     child
@@ -297,6 +280,6 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     assert_eq!(selected.content(keep, None).await.unwrap(), "changed");
     source.assert_artifact_text(keep, "source").await;
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
-    assert_eq!(source.state.state_tree(), before);
+    assert_source_unchanged(&source);
     std::mem::drop(claim);
 }

@@ -95,7 +95,7 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                     }
                     Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
                 }
-                let original = state.state_tree();
+                let original = state.store_ref().state_tree();
                 let definition = read_definition(&state);
                 let revision = original["definition_revision"].as_str().unwrap();
                 let (shutdown, _receiver) = tokio::sync::watch::channel(false);
@@ -132,7 +132,7 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
                     let reopened = StateData::open(&id).unwrap();
-                    assert_eq!(reopened.state_tree(), original);
+                    assert_eq!(reopened.store_ref().state_tree(), original);
                     assert_eq!(read_definition(&reopened), definition);
                     assert_eq!(
                         crate::executor::state::read_definition_archive(
@@ -176,7 +176,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                         memory.write_state(&state).unwrap();
                     }
                     let state = StateData::open(&id).unwrap();
-                    let original = state.state_tree();
+                    let original = state.store_ref().state_tree();
                     let definition = read_definition(&state);
                     let revision = original["definition_revision"].as_str().unwrap();
                     let (shutdown, _receiver) = tokio::sync::watch::channel(false);
@@ -192,7 +192,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
                     let reopened = StateData::open(&id).unwrap();
-                    assert_eq!(reopened.state_tree(), original);
+                    assert_eq!(reopened.store_ref().state_tree(), original);
                     assert_eq!(read_definition(&reopened), definition);
                     assert_eq!(
                         crate::executor::state::read_definition_archive(
@@ -270,7 +270,12 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                         reopened.store_handle().recover_checkpoint().unwrap(),
                         CheckpointRecovery::Recovered
                     );
-                    let committed = reopened.state_tree();
+                    let committed = reopened
+                        .store_ref()
+                        .read_checkpoint()
+                        .unwrap()
+                        .decode_object()
+                        .unwrap();
                     assert_ne!(
                         committed["definition_revision"],
                         original["definition_revision"]
@@ -300,7 +305,12 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     let (id, memory, _registration) =
         registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
     let state = StateData::open(&id).unwrap();
-    let original = state.state_tree();
+    let original = state
+        .store_ref()
+        .read_checkpoint()
+        .unwrap()
+        .decode_object()
+        .unwrap();
     let predecessor = original["definition_revision"].as_str().unwrap().to_owned();
     let original_bytes = read_definition(&state);
     let barrier = Arc::new(Barrier::new(2));
@@ -330,7 +340,12 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     // Resolve the revision selected by each captured metadata snapshot, not a
     // mutable alias that can legitimately advance between two separate reads.
     for _ in 0..200 {
-        let snapshot = state.state_tree();
+        let snapshot = state
+            .store_ref()
+            .read_checkpoint()
+            .unwrap()
+            .decode_object()
+            .unwrap();
         let revision = snapshot["definition_revision"].as_str().unwrap();
         let bytes =
             crate::executor::state::read_definition_archive(state.store_ref(), revision).unwrap();
@@ -349,7 +364,7 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
         original_bytes
     );
     assert_eq!(
-        state.state_tree()["definition_history"]
+        state.store_ref().state_tree()["definition_history"]
             .as_array()
             .unwrap()
             .len(),
@@ -363,7 +378,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     let (id, memory, _registration) =
         registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
     let state = StateData::open(&id).unwrap();
-    let initial = state.state_tree();
+    let initial = state.store_ref().state_tree();
     let initial_revision = initial["definition_revision"].as_str().unwrap().to_owned();
     let initial_bytes = read_definition(&state);
     let barrier = Arc::new(Barrier::new(3));
@@ -394,7 +409,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
         .iter()
         .filter_map(|result| result.as_ref().err())
         .all(|error| error.contains("conflict")));
-    let committed = state.state_tree();
+    let committed = state.store_ref().state_tree();
     let history = committed["definition_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(history[1]["predecessor"], initial_revision);
@@ -411,7 +426,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     drop(reset);
     assert!(failure.is_err());
     let reopened = StateData::open(&id).unwrap();
-    assert_eq!(reopened.state_tree(), committed);
+    assert_eq!(reopened.store_ref().state_tree(), committed);
     assert_eq!(read_definition(&reopened), winner);
     assert_eq!(
         crate::executor::state::read_definition_archive(reopened.store_ref(), &initial_revision)

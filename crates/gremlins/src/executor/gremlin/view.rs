@@ -183,7 +183,10 @@ impl<S> GremlinView<S> {
     /// Read a fresh tree and checked marker presence from the selected backing.
     /// Only confirmed absence permits orphan classification; probe errors retain running.
     pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
-        super::status::active_invocations(&self.state.state_tree(), self.state.store_ref())
+        super::status::active_invocations(
+            &super::raw_checkpoint(self.state.store_ref()),
+            self.state.store_ref(),
+        )
     }
 
     /// Read current native accounting without recovery, writes, or runtime initialization.
@@ -223,7 +226,7 @@ pub(super) fn open_run_state(
 ) -> Result<(GremlinId, StateData, Map<String, Value>), RunError> {
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
     let state = StateData::open(gremlin_id.as_str())?;
-    let tree = state.state_tree();
+    let tree = state.store_ref().state_tree();
     validate_state_tree(id, &state, &tree)?;
     Ok((gremlin_id, state, tree))
 }

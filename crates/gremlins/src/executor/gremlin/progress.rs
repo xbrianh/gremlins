@@ -400,7 +400,7 @@ impl Gremlin {
         }
         // Before the first stage, bootstrap is still pending. Synthesizing a
         // stage cursor would incorrectly skip bootstrap on launch and recovery.
-        let state = self.state.state_tree();
+        let state = self.state.store_ref().state_tree();
         state.get("parallel_admitted").and_then(Value::as_bool) == Some(true)
             && state
                 .get("progress_history_complete")

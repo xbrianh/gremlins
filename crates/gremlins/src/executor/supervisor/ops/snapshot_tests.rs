@@ -46,14 +46,14 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
         .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
         .await;
     fs::write(&source, original.replace("old", "new")).unwrap();
-    let before = gremlin.state.state_tree();
+    let assert_unchanged = gremlin.assert_materialized_unchanged();
     let response = handle_snapshot(&json!({"id": id}), &registry).await;
     assert_eq!(response["type"], "error", "{response}");
     assert_eq!(
         response["message"],
         format!("gremlin {id} is running — use `gremlins stop {id}` first")
     );
-    assert_eq!(gremlin.state.state_tree(), before);
+    assert_unchanged(&gremlin);
     assert_eq!(pin.definition_mirror(), bytes);
     gremlin.state.assert_finished_sentinel(terminal_marker);
     // Simulated completion must publish a fresh marker, not reuse the sentinel.
@@ -77,33 +77,8 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
             source.canonicalize().unwrap().display().to_string()
         );
         assert_eq!(response["bytes"], expected_bytes.len());
-        let tree = gremlin.state.state_tree();
-        let history = tree["definition_history"].as_array().unwrap();
-        assert_eq!(history.len(), index + 2);
-        assert_eq!(tree["definition_revision"], history.last().unwrap()["id"]);
-        for revisions in history.windows(2) {
-            assert_eq!(revisions[1]["predecessor"], revisions[0]["id"]);
-        }
-        assert_eq!(
-            crate::executor::state::read_definition_archive(
-                gremlin.state.store_ref(),
-                history[0]["id"].as_str().unwrap(),
-            )
-            .unwrap(),
-            bytes
-        );
-        assert_eq!(
-            crate::executor::state::read_definition_archive(
-                gremlin.state.store_ref(),
-                tree["definition_revision"].as_str().unwrap(),
-            )
-            .unwrap(),
-            expected_bytes
-        );
+        gremlin.assert_refreshed_definition(index, &bytes, &expected_bytes);
         assert_eq!(pin.definition_mirror(), expected_bytes);
-        assert_eq!(tree["status"], "done");
-        assert_eq!(tree["attempt"], 1);
-        assert_eq!(tree["metadata"], json!({"keep": true}));
         gremlin.state.assert_finished_sentinel(terminal_marker);
     }
 }

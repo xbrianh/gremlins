@@ -163,7 +163,7 @@ fn publication_contract_for_filesystem_and_memory() {
                 .expect("look up finished marker"),
             "initialization must retain marker"
         );
-        let before_refresh = state.state_tree();
+        let before_refresh = state.store_ref().state_tree();
         crate::executor::gremlin::publication::refresh(
             state.store_ref(),
             &before_refresh,
@@ -178,7 +178,7 @@ fn publication_contract_for_filesystem_and_memory() {
             "refresh must retain marker"
         );
         assert_eq!(read_definition(&state), b"refreshed snapshot");
-        let initial = state.state_tree();
+        let initial = state.store_ref().state_tree();
         for fault in ["snapshot", "metadata"] {
             set_resume_write_failure(Some(fault));
             let result = crate::executor::gremlin::publication::resume(
@@ -192,7 +192,7 @@ fn publication_contract_for_filesystem_and_memory() {
             assert!(result.is_err(), "{filesystem}: {fault}");
             drop(state.store_handle());
             let restarted = StateData::open(&id).unwrap();
-            assert_eq!(restarted.state_tree(), initial);
+            assert_eq!(restarted.store_ref().state_tree(), initial);
             assert_eq!(read_definition(&restarted), b"refreshed snapshot");
             assert!(restarted
                 .store_ref()
@@ -233,7 +233,7 @@ fn publication_contract_for_filesystem_and_memory() {
                 .expect("look up finished marker"),
             "successful resume retained marker"
         );
-        let committed = state.state_tree();
+        let committed = state.store_ref().state_tree();
         let revision = committed["definition_revision"].as_str().unwrap();
         let bytes =
             crate::executor::state::read_definition_archive(state.store_ref(), revision).unwrap();
@@ -248,13 +248,13 @@ fn publication_contract_for_filesystem_and_memory() {
         }
         drop(state);
         let restarted = StateData::open(&id).unwrap();
-        assert_eq!(restarted.state_tree(), committed);
+        assert_eq!(restarted.store_ref().state_tree(), committed);
         assert_eq!(read_definition(&restarted), bytes);
         assert_eq!(
             restarted.store_handle().recover_checkpoint().unwrap(),
             CheckpointRecovery::Clean
         );
-        assert_eq!(restarted.state_tree(), committed);
+        assert_eq!(restarted.store_ref().state_tree(), committed);
     }
 }
 
