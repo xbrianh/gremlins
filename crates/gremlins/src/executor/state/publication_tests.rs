@@ -20,6 +20,75 @@ impl Drop for Registration {
     }
 }
 
+#[tokio::test]
+async fn recorded_rewind_retains_directoryless_child_binding() {
+    use crate::artifacts::uri::Uri;
+    use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
+    use crate::executor::rewind::plan;
+    use crate::executor::test_harness::exec;
+    use serde_json::json;
+
+    let id = format!("rewind-memory-{}", secure_token_hex(8).unwrap());
+    let child = MemoryStore::default();
+    let keep = "artifact://retained.bin";
+    let binding = child
+        .write_bound_bytes(&Uri::parse(keep).unwrap(), b"\0\xff\x80saved")
+        .await
+        .unwrap();
+    let prefix = json!({"name":"branch", "type":"sequence", "done":false,
+        "iteration":1, "child_index":0,
+        "child":{"name":"prefix", "type":"exec", "done":true}});
+    let history = json!([{"cursor":prefix, "outputs":{keep:binding}}]);
+    let snapshot = json!({
+        "id":id,
+        "cursor":{"name":"branch", "type":"sequence", "done":true,
+            "iteration":1, "child_index":1},
+        "progress_history_complete":true, "progress_history":history
+    });
+    child.write_state(snapshot.as_object().unwrap()).unwrap();
+    let backend = child.clone();
+    let resolver_id = id.clone();
+    StateData::register_backend_resolver(&id, move |candidate| {
+        (candidate == resolver_id)
+            .then(|| Ok(Box::new(backend.clone()) as Box<dyn StateStore + Send + Sync>))
+    });
+    let _registration = Registration(id.clone());
+    let stages = vec![ParallelBuilder::new("group")
+        .stage(
+            SequenceBuilder::new("branch")
+                .stage(exec("prefix", "true"))
+                .stage(exec("leaf", "true"))
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap()];
+    let parent = MemoryStore::default();
+    let state = json!({
+        "cursor":{"name":"group", "type":"parallel", "done":false,
+            "branches":{"branch":{"name":"branch", "type":"branch",
+                "done":true, "cursor_run_id":id}}},
+        "progress_history_complete":true, "progress_history":[]
+    });
+    let rewind = plan(
+        &parent,
+        &stages,
+        state.as_object().unwrap(),
+        "group.branch.leaf",
+    )
+    .await
+    .unwrap();
+    let seed = &rewind.cursor["branches"]["branch"]["rewind_seed"];
+    assert_eq!(seed["cursor"]["child"]["name"], "leaf");
+    assert_eq!(seed["keys"], json!([keep]));
+    assert_eq!(
+        seed["source_snapshot"],
+        json!({
+            "bindings":{keep:binding}, "history":history
+        })
+    );
+}
+
 #[test]
 fn memory_marker_invalidation_is_atomic_with_conditional_commit() {
     for definition in [None, Some(b"successor".as_slice())] {

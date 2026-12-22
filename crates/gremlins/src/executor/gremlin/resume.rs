@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{Gremlin, InactiveRunClaim};
+use super::{validate_gremlin_id, Gremlin, InactiveRunClaim};
 use crate::config;
 use crate::definition::{ResolvedModelSelection, StaticDefinition};
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
 use crate::executor::RunError;
+use crate::stage_spec::node::StageSpec;
 
 /// A validated branch seed. Only the resume owner interprets its payload.
 pub(in crate::executor) struct RewindSeed(SeedPayload);
@@ -25,7 +26,6 @@ struct SeedPayload {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RewindSource {
-    attempt: std::path::PathBuf,
     bindings: std::collections::BTreeMap<String, String>,
     history: Value,
 }
@@ -49,8 +49,7 @@ impl RewindSeed {
             || seed.cursor.get("done").and_then(Value::as_bool) != Some(false)
             || seed.source_snapshot.as_ref().is_some_and(|source| {
                 let selected: std::collections::BTreeSet<&String> = seed.keys.iter().collect();
-                !source.attempt.is_absolute()
-                    || !source.history.is_array()
+                !source.history.is_array()
                     || selected.len() != seed.keys.len()
                     || !selected.into_iter().eq(source.bindings.keys())
             })
@@ -125,6 +124,19 @@ pub(in crate::executor) fn prepare_rewind_destination(
 }
 
 impl Gremlin {
+    /// Select a recorded child's backing once and capture its read-only rewind seed.
+    pub(in crate::executor) async fn plan_recorded_child(
+        id: &str,
+        path: &[&StageSpec],
+    ) -> Result<(Value, Vec<String>, Value), String> {
+        let id = validate_gremlin_id(id)?;
+        let source = state::StateData::open(id.as_str()).map_err(|e| e.to_string())?;
+        let backing = source.store_ref();
+        let snapshot = state::read_planning_state(backing).map_err(|e| e.to_string())?;
+        let bindings = backing.read_bindings().await.map_err(|e| e.to_string())?;
+        crate::executor::rewind::recorded_child_seed(snapshot, bindings, path).await
+    }
+
     /// Recover an unstarted persisted worker under borrowed inactive-run authority.
     pub(in crate::executor) fn recover_resume_claimed(
         self,

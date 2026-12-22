@@ -1,10 +1,10 @@
 //! Structural rewind planning against the persisted, hermetic stage tree.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use super::gremlin::Gremlin;
 use super::state::contracts::StateStore;
-use super::state::FileSystemStateStore;
 use crate::stage_spec::node::StageSpec;
 
 pub(crate) struct RewindPlan {
@@ -270,7 +270,7 @@ async fn build_cursor(
                     .and_then(|f| f["cursor_run_id"].as_str());
                 let (child_cursor, keys, source_snapshot) = if let Some(id) = source_id {
                     let (child_cursor, keys, snapshot) =
-                        Box::pin(recorded_child_seed(id, &path[1..]))
+                        Box::pin(Gremlin::plan_recorded_child(id, &path[1..]))
                             .await
                             .map_err(|e| format!("rewind source child {id}: {e}"))?;
                     (child_cursor, keys, Some(snapshot))
@@ -293,13 +293,11 @@ async fn build_cursor(
     Ok(cursor)
 }
 
-async fn recorded_child_seed(
-    id: &str,
+pub(in crate::executor) async fn recorded_child_seed(
+    snapshot: Map<String, Value>,
+    image: HashMap<String, String>,
     path: &[&StageSpec],
 ) -> Result<(Value, Vec<String>, Value), String> {
-    let source = FileSystemStateStore::open(id).map_err(|e| e.to_string())?;
-    let snapshot = super::state::read_planning_state(&source).map_err(|e| e.to_string())?;
-    let image = source.read_bindings().await.map_err(|e| e.to_string())?;
     let stages = std::slice::from_ref(path[0]);
     let existing = snapshot.get("cursor").ok_or("no source execution cursor")?;
     crate::executor::run::validate_resume_cursor(stages, existing)?;
@@ -320,7 +318,7 @@ async fn recorded_child_seed(
     Ok((
         cursor,
         keys,
-        json!({"attempt": source.root_dir(), "bindings": bindings, "history": history}),
+        json!({"bindings": bindings, "history": history}),
     ))
 }
 

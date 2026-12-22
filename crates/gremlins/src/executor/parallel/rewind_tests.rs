@@ -24,7 +24,6 @@ fn rejects_ambiguous_or_malformed_seeds() {
     let mut invalid = valid;
     invalid["rewind_seed"]["keys"] = json!(["a", "a"]);
     invalid["rewind_seed"]["source_snapshot"] = json!({
-        "attempt": "/source/attempts/1",
         "history": [],
         "bindings": {"a": "/source/a", "b": "/source/b"},
     });
@@ -179,7 +178,6 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .await
         .unwrap();
     let before = source.state.state_tree();
-    let source_dir = source.state.state_dir().to_owned();
     let child_id = format!("{}.new", parent.id);
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
@@ -205,7 +203,6 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
             "cursor": seeded_cursor,
             "keys": [keep, inline],
             "source_snapshot": {
-                "attempt": source.state.state_dir(),
                 "bindings": {
                     keep: source.state.data_uri(keep).await.unwrap(),
                     inline: inline_binding,
@@ -279,7 +276,6 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     assert_eq!(child.state.read_str("id"), child_id);
     assert_eq!(child.state.read_field("cursor"), Some(seeded_cursor));
     assert_eq!(source.state.state_tree(), before);
-    assert_eq!(source.state.state_dir(), source_dir);
     let latest = GremlinView::from(source.id.as_str()).unwrap();
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     child

@@ -718,8 +718,17 @@ alone does not establish supervisor success. Recovered workers convert with
 `into_child_result()` only when they will not launch. Terminal cursor observation
 is shared by workers and results without exposing backing state. Parent-owned
 `Gremlin::publish_child_outputs` keeps publication behind the worker boundary.
+Gremlin's resume owner validates each recorded child ID and selects its backing
+once through `StateData::open`, with storage owning resolver ordering and errors.
+It reads checked planning state and bindings once each from that backing, then
+passes only owned images to structural rewind for recursion and retention. Only
+the completed cursor, retained keys and source snapshot leave this operation;
+planning failures propagate without recovery, writes, retries or fallback.
+Historical source snapshots contain only captured bindings and array history,
+with unique selected keys exactly matching the bindings and no source location.
 Gremlin's resume owner parses opaque validated rewind seeds before scheduling;
-parallel carries them without interpreting source bindings or history. Child
+parallel carries them without interpreting source bindings or history. Dispatch
+imports saved values alone and never resolves the historical source again. Child
 seeding checks the borrowed child claim before any backing access and forks the
 new child's attempt, never the pinned historical source. Setup failure returns
 exactly one worker: the predecessor before successful conditional publication,
