@@ -59,6 +59,60 @@ pub(super) async fn bound_regular_files(
     Ok(present)
 }
 
+struct ArtifactSource {
+    configured: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl ArtifactSource {
+    fn resolve(configured: PathBuf) -> std::io::Result<Self> {
+        let canonical = match std::fs::canonicalize(&configured) {
+            Ok(path) => Some(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&configured) {
+                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(other) => return Err(other),
+                    Ok(_) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            configured,
+            canonical,
+        })
+    }
+
+    fn suffix(&self, binding: &str) -> std::io::Result<Option<PathBuf>> {
+        if !is_file_artifact(binding) {
+            return Ok(None);
+        }
+        let path = Path::new(binding);
+        let suffix = path.strip_prefix(&self.configured).ok().or_else(|| {
+            self.canonical
+                .as_ref()
+                .and_then(|base| path.strip_prefix(base).ok())
+        });
+        let Some(suffix) = suffix else {
+            return Ok(None);
+        };
+        let mut checked = PathBuf::new();
+        for part in suffix.components() {
+            match part {
+                Component::Normal(name) => checked.push(name),
+                Component::CurDir => (),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("path escapes artifact directory: {binding}"),
+                    ))
+                }
+            }
+        }
+        Ok(Some(checked))
+    }
+}
+
 impl FileSystemStateStore {
     // --- registry helpers ---
 
@@ -293,49 +347,15 @@ impl FileSystemStateStore {
         child: &FileSystemStateStore,
         parent_registry: HashMap<String, String>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let parent_ad = self.artifact_dir();
-        let canonical_parent = match std::fs::canonicalize(&parent_ad) {
-            Ok(path) => Some(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(&parent_ad) {
-                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(other) => return Err(other.into()),
-                    Ok(_) => return Err(error.into()),
-                }
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let source = ArtifactSource::resolve(self.artifact_dir())?;
         let child_ad = std::fs::canonicalize(child.artifact_dir())?;
         let mut data = HashMap::new();
         for (key, binding) in &parent_registry {
-            let path = Path::new(binding);
-            let suffix = is_file_artifact(binding)
-                .then(|| {
-                    path.strip_prefix(&parent_ad).ok().or_else(|| {
-                        canonical_parent
-                            .as_ref()
-                            .and_then(|base| path.strip_prefix(base).ok())
-                    })
-                })
-                .flatten();
-            let relocated = match suffix {
-                Some(suffix) => {
-                    let mut relocated = child_ad.clone();
-                    for part in suffix.components() {
-                        match part {
-                            Component::Normal(name) => relocated.push(name),
-                            Component::CurDir => (),
-                            _ => {
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidInput,
-                                    format!("path escapes artifact directory: {binding}"),
-                                )
-                                .into());
-                            }
-                        }
-                    }
-                    relocated.to_string_lossy().to_string()
+            let relocated = match source.suffix(binding)? {
+                Some(suffix) if suffix.as_os_str().is_empty() => {
+                    child_ad.to_string_lossy().into_owned()
                 }
+                Some(suffix) => child_ad.join(suffix).to_string_lossy().to_string(),
                 None => binding.clone(),
             };
             data.insert(key.clone(), relocated);
@@ -355,68 +375,47 @@ impl FileSystemStateStore {
         &self,
         child: &FileSystemStateStore,
         child_ad: &Path,
+        final_ad: &Path,
         keys: &[String],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let parent_registry = self.read_registry_json().await;
-        if parent_registry.is_empty() {
-            return Ok(());
-        }
-        // Registry file paths are canonicalized by path_for_uri. Resolve the
-        // parent directory the same way so symlink aliases (e.g. /var on macOS)
-        // cannot leave a child bound to artifacts in its parent attempt.
-        let parent_ad = tokio::fs::canonicalize(self.artifact_dir()).await?;
-        let parent_ad_str = parent_ad.to_string_lossy().to_string();
+        let parent_registry = self.read_namespace_registry().await?;
+        let source = ArtifactSource::resolve(self.artifact_dir())?;
+        let selected = keys
+            .iter()
+            .filter_map(|key| {
+                parent_registry
+                    .get(key)
+                    .map(|binding| source.suffix(binding).map(|suffix| (key, binding, suffix)))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
 
-        // Copy preserved files before writing registry bindings.
-        // Track which file-artifact keys were successfully copied so the
-        // registry-write loop below only inserts child paths for actual
-        // copies — keys whose source files were missing are omitted so
-        // that `skip_if_exists` will re-run the producing stage.
-        let mut copied: HashSet<String> = HashSet::new();
-        for key in keys {
-            let Some(path) = parent_registry.get(key) else {
-                continue;
-            };
-            if is_file_artifact(path) && path.starts_with(&parent_ad_str) {
-                let src = Path::new(path);
-                if src.is_file() {
-                    let rel = path.strip_prefix(&parent_ad_str).unwrap_or(path);
-                    let rel = rel.trim_start_matches('/');
-                    let dest = child_ad.join(rel);
-                    if let Some(parent) = dest.parent() {
+        let mut selected_registry = HashMap::new();
+        let mut copied = HashSet::new();
+        for (key, binding, suffix) in selected {
+            let relocated = if let Some(suffix) = suffix {
+                match tokio::fs::metadata(binding).await {
+                    Ok(metadata) if metadata.is_file() => (),
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                if !copied.contains(&suffix) {
+                    let destination = child_ad.join(&suffix);
+                    if let Some(parent) = destination.parent() {
                         tokio::fs::create_dir_all(parent).await?;
                     }
-                    tokio::fs::copy(src, &dest).await?;
-                    copied.insert(key.clone());
+                    tokio::fs::copy(binding, &destination).await?;
+                    copied.insert(suffix.clone());
                 }
-            }
+                final_ad.join(suffix).to_string_lossy().to_string()
+            } else {
+                binding.clone()
+            };
+            selected_registry.insert(key.clone(), relocated);
         }
-
-        let keys = keys.to_vec();
-        let child_ad = child_ad.to_path_buf();
         child
-            .locked_write(move |data| {
-                for key in &keys {
-                    let Some(path) = parent_registry.get(key) else {
-                        continue;
-                    };
-                    if is_file_artifact(path) && path.starts_with(&parent_ad_str) {
-                        // Only insert a child-path binding when the file was
-                        // actually copied; skip the key otherwise so the
-                        // stage that produces it will re-run.
-                        if !copied.contains(key.as_str()) {
-                            continue;
-                        }
-                        let rel = path.strip_prefix(&parent_ad_str).unwrap_or(path);
-                        let rel = rel.trim_start_matches('/');
-                        data.insert(
-                            key.clone(),
-                            child_ad.join(rel).to_string_lossy().to_string(),
-                        );
-                    } else {
-                        data.insert(key.clone(), path.clone());
-                    }
-                }
+            .locked_write(move |registry| {
+                *registry = selected_registry;
                 Ok(())
             })
             .await

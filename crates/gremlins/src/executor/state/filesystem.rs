@@ -704,7 +704,14 @@ impl StateStore for FileSystemStateStore {
             root: StateRoot::Path(tmp_dir.clone()),
         };
 
-        self.seed_fork_registry_keys(&child_store, &child_ad, keys)
+        // Build final bindings without creating the visible destination.
+        let child_ad_final = tokio::fs::canonicalize(tmp_dir.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
+        })?)
+        .await?
+        .join(child_dir.file_name().expect("attempt has a file name"))
+        .join("artifacts");
+        self.seed_fork_registry_keys(&child_store, &child_ad, &child_ad_final, keys)
             .await?;
 
         for name in self.list_blobs("bin/")? {
@@ -758,33 +765,6 @@ impl StateStore for FileSystemStateStore {
             )?;
         } else {
             child_store.write_state(rewind_state)?;
-        }
-
-        // Rewrite registry paths before publication. No fallible preparation
-        // may remain after the rename exposes the new attempt.
-        // The destination does not exist yet. Canonicalize the staging
-        // directory's parent to build the final canonical registry paths.
-        let child_ad_final = tokio::fs::canonicalize(tmp_dir.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
-        })?)
-        .await?
-        .join(child_dir.file_name().expect("attempt has a file name"))
-        .join("artifacts");
-        let tmp_ad_str = child_ad.to_string_lossy().to_string();
-        let child_ad_final_str = child_ad_final.to_string_lossy().to_string();
-        if tmp_ad_str != child_ad_final_str {
-            child_store
-                .locked_write(move |data| {
-                    for path in data.values_mut() {
-                        if path.starts_with(&tmp_ad_str) {
-                            let rel = path.strip_prefix(&tmp_ad_str).unwrap_or(path);
-                            let rel = rel.trim_start_matches('/');
-                            *path = format!("{}/{}", child_ad_final_str, rel);
-                        }
-                    }
-                    Ok(())
-                })
-                .await?;
         }
 
         // Atomically publish the fully prepared attempt.

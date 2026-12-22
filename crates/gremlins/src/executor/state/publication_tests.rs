@@ -384,6 +384,79 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
 }
 
 #[test]
+fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() {
+    use crate::artifacts::uri::Uri;
+
+    crate::test_support::with_sandbox(None, |_| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let id = "publication-aliased-fork";
+            let initial = serde_json::json!({"id": id, "attempt": 1});
+            let store =
+                FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+            crate::executor::gremlin::publication::initialize(&store, b"committed").unwrap();
+            let uri = Uri::parse("artifact://nested/payload.bin").unwrap();
+            let key = uri.to_string();
+            let alias_key = "artifact://alias";
+            let external_key = "artifact://external";
+            let original = b"\0\xffinherited\x80bytes";
+            let source_binding = store.write_bound_bytes(&uri, original).await.unwrap();
+            let root = std::fs::canonicalize(store.root_dir()).unwrap();
+            // Keep the dot in the opaque binding, before the artifacts component.
+            let alias_binding = format!("{}/./artifacts/nested/payload.bin", root.display());
+            assert_eq!(
+                std::fs::canonicalize(&alias_binding).unwrap(),
+                std::fs::canonicalize(&source_binding).unwrap()
+            );
+            store.commit(alias_key, &alias_binding).await.unwrap();
+
+            let external = root.join("artifacts-sibling/external.bin");
+            std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+            let external_bytes = b"external\0\xfe";
+            std::fs::write(&external, external_bytes).unwrap();
+            let external_binding = std::fs::canonicalize(&external)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            store.commit(external_key, &external_binding).await.unwrap();
+
+            let expected = read_planning_state(&store).unwrap();
+            let mut child_fields = expected.clone();
+            child_fields.insert("attempt".into(), Value::from(2));
+            let (destination, payload) =
+                prepare_rewind_destination(&expected, &child_fields, None).unwrap();
+            let keys = vec![key.clone(), alias_key.into(), external_key.into()];
+            let child = store
+                .fork_to_stage_conditional(&expected, &keys, &destination, payload.as_ref())
+                .await
+                .unwrap();
+
+            // Mutate only after promotion so retained aliases must be independent.
+            store
+                .write_bound_bytes(&uri, b"changed source")
+                .await
+                .unwrap();
+            for local_key in [&key[..], alias_key] {
+                assert_eq!(child.read_bound_bytes(local_key).await.unwrap(), original);
+            }
+            let destination_binding = child.data_uri(&key).await.unwrap();
+            assert_eq!(
+                child.data_uri(alias_key).await.unwrap(),
+                destination_binding
+            );
+            assert_eq!(
+                child.data_uri(external_key).await.unwrap(),
+                external_binding
+            );
+            assert_eq!(
+                child.read_bound_bytes(external_key).await.unwrap(),
+                external_bytes
+            );
+        });
+    });
+}
+
+#[test]
 fn filesystem_stage_fork_rejects_stale_plans() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
