@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
+#[cfg(test)]
 use crate::config;
 
 mod backend;
@@ -217,10 +218,9 @@ impl StateData {
         }
     }
 
-    /// The filesystem directory backing this store, when the concrete store
-    /// is filesystem-backed. Falls back to `state_root/<gremlin_id>` for
-    /// backends that do not expose a directory.
-    pub fn state_dir(&self) -> PathBuf {
+    /// Test fixture directory, using `state_root/<gremlin_id>` for non-filesystem stores.
+    #[cfg(test)]
+    pub(crate) fn state_dir(&self) -> PathBuf {
         self.store
             .as_any()
             .and_then(|any| any.downcast_ref::<FileSystemStateStore>())

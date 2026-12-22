@@ -842,6 +842,7 @@ impl StateStore for FileSystemStateStore {
         }))
     }
 
+    #[cfg(test)]
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

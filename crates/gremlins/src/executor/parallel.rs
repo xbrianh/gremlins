@@ -445,13 +445,6 @@ impl<'a> ParallelGroup<'a> {
             child.apply_selection_claimed(claim, selection)?;
         }
         child.runtime_config.registry = Some(registry.clone());
-        // Fork snapshots need no external source path, but runtime
-        // initialization still requires a display path.
-        if child.definition_path.is_none()
-            && child.state.read_field("definition_revision").is_some()
-        {
-            child.definition_path = Some(child.state.state_dir().join("definition.json"));
-        }
         child.scripts = gremlin.scripts.clone();
         child.init_runtime(None).await?;
         child.admit_relaunch_claimed(claim)?;

@@ -213,7 +213,6 @@ async fn regression(nested: bool) {
         );
     }
     std::fs::write(root.join("release"), "go").unwrap();
-    resumed.definition_path = Some(resumed.state.state_dir().join("definition.json"));
     let selection = crate::definition::ResolvedModelSelection {
         requested: "replacement".into(),
         default_model: "openai/true".into(),
@@ -460,7 +459,6 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     let claim = registry.claim_inactive_run(&id).await.unwrap();
     let mut resumed = Gremlin::open_claimed(&claim).unwrap();
     resumed.install_config(resume_settings);
-    resumed.definition_path = Some(resumed.state.state_dir().join("definition.json"));
     resumed.init_runtime(None).await.unwrap();
     resumed.runtime_config.registry = seed.runtime_config.registry.clone();
 

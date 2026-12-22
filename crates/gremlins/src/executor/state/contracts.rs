@@ -801,8 +801,8 @@ pub trait StateStore: Send + Sync + Debug {
         Err("conditional stage fork is unsupported by this state store".into())
     }
 
-    /// Enable downcast to concrete store types (for optimisation paths).
-    /// Default returns `None` — backends that support downcasting override this.
+    /// Downcast concrete stores for test fixtures; defaults to `None`.
+    #[cfg(test)]
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
