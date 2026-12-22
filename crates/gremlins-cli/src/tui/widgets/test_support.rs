@@ -17,6 +17,7 @@ pub(super) fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> 
     RenderContext {
         now: chrono::Utc::now(),
         input,
+        queued_texts: Vec::new(),
         cursor,
         following_log: None,
         gremlin_count: "0",

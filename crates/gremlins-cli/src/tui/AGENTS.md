@@ -95,7 +95,7 @@ reissuing `/log` selects the latest attempt after a resume.
 - **Session chat remains background-owned.** Its daemon-client reader is independent of the selected-target watch. Returning through Watch Enter reuses session chat rather than opening duplicate output readers.
 - **Output is not input capability.** Tagged agent events may identify an execution and enable the composer as a UI hint. `DaemonSession::input()` still validates the exact execution; stale executions, unsupported backends, and competing controllers can reject binding.
 - **No correction fallback.** Selected-agent text corrects its exact execution, never an untargeted session-chat prompt or a replacement execution. Exec stages are read-only.
-- **Receipts belong to submissions.** Track their originating target/execution. A late receipt must not clear another execution's draft or a newer draft on the same target. Rejections recover text in the originating transcript and require explicit retry.
+- **Receipts belong to submissions.** Track their originating target/execution. Until its receipt arrives, a submission shows as a `queued:` row above the composer of its originating target. That row is live UI, not transcript history. A late receipt must not clear another execution's draft or a newer draft on the same target. Rejections recover text in the originating transcript and require explicit retry.
 - **Leaving is not control.** Closing a passive subscription or switching conversations sends no pause, resume, cancel, or message command.
 
 ### Session-chat identity and reset
@@ -154,7 +154,7 @@ Esc consumes only the panel dismissal: preserve the draft and do not interrupt e
 - `LiveArea` owns a typed scene and per-target render state. Conversation switches preserve transcripts, drafts, status, and model state.
 - Main-screen rendering uses diff-driven double buffering. `invalidate()` forces a repaint. Fatal errors restore terminal and real stderr before reporting visibly and returning a nonzero result.
 - The shared layout pipeline is `finalize → measure → allocate → drain overflow → paint`. Width travels down and desired height travels up. Type erasure is per-frame, not long-lived widget ownership.
-- Chat layout is transcript, reasoning band, input bar, info bar. Only the transcript FIFO produces scrollback overflow. Input and info bars stay pinned.
+- Chat layout is transcript, reasoning band, queued submissions, input bar, info bar. Only the transcript FIFO produces scrollback overflow. Queued rows, input and info bars stay pinned.
 - The slash-completion panel and argument tooltip are painted over the transcript, not allocated layout rows. They never enter the transcript FIFO or cause scrollback; showing, cycling, and hiding them must not drain transcript content.
 - Prompt, response, system, and committed tool blocks share one styled FIFO. Model text is sealed before a new tool appears, preserving arrival order.
 - Live tool titles reserve wrapped rows immediately, even without output: chrome gold `◆ ` and upright theme text. Routed call IDs own independent slots; Task progress updates that same title with stats. Live output is display-only, tail-anchored, capped, and ANSI-stripped.

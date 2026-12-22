@@ -354,6 +354,7 @@ pub struct TooltipRow {
 pub struct RenderContext<'a> {
     pub now: chrono::DateTime<chrono::Utc>,
     pub input: &'a str,
+    pub queued_texts: Vec<&'a str>,
     pub cursor: usize,
     pub following_log: Option<&'a str>,
     pub gremlin_count: &'a str,

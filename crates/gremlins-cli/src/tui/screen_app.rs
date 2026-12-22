@@ -85,6 +85,7 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
     RenderContext {
         now: chrono::Utc::now(),
         input: app.input.text(),
+        queued_texts: app.conversations.queued_texts(&app.selected_target),
         cursor: app.input_cursor,
         following_log: None,
         gremlin_count,

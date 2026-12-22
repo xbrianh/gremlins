@@ -44,7 +44,7 @@ use crate::tui::stream_pane::{StreamEntry, StreamKind};
 use crate::tui::theme::DEFAULT_THEME;
 use crate::tui::widgets::{
     layout_widgets, render_command_tooltip, render_wrapped_tail, wrapped_line_rows, InfoBarWidget,
-    InputBarWidget, LiveAreaWidget, StreamingWidget, TranscriptWidget,
+    InputBarWidget, LiveAreaWidget, QueuedWidget, StreamingWidget, TranscriptWidget,
 };
 
 /// Approximate number of rows reserved at the bottom of the screen for the
@@ -461,15 +461,15 @@ impl<B: Backend> LiveArea<B> {
             widgets.push(&mut state.transcript);
             widgets.push(&mut state.reasoning);
         }
+        let mut queued = QueuedWidget;
+        widgets.push(&mut queued);
         widgets.push(&mut scene.input_bar);
         widgets.push(&mut scene.info_bar);
         let layout = layout_widgets(widgets.as_mut_slice(), self.cols, self.rows, ctx);
-        self.reserved_rows = layout
-            .heights
-            .get(widgets.len() - 2)
+        self.reserved_rows = layout.heights[widgets.len() - 3..]
+            .iter()
             .copied()
-            .unwrap_or(0)
-            .saturating_add(layout.heights.last().copied().unwrap_or(0));
+            .fold(0, u16::saturating_add);
         let result = self.finish_compose(
             widgets.as_mut_slice(),
             &layout.heights,
@@ -2847,6 +2847,19 @@ mod tests {
             else {
                 panic!("expected correction")
             };
+            let queued = composed_text(&mut live, &app);
+            assert_eq!(queued.matches("queued: session_chat correction").count(), 1);
+            let rows: Vec<_> = queued.lines().collect();
+            let queued_row = rows
+                .iter()
+                .position(|row| row.contains("queued: session_chat correction"))
+                .unwrap();
+            let composer_row = rows
+                .iter()
+                .position(|row| row.contains(motif::glyph::CHEVRON))
+                .unwrap();
+            assert_eq!(queued_row + 1, composer_row);
+            assert!(!live.scrollback().iter().any(|row| row.contains("queued:")));
             app.enter_search();
             app.search_push_char('é');
             let result = if success {
@@ -2869,6 +2882,7 @@ mod tests {
             } else {
                 "correction: session_chat correction"
             };
+            assert!(!visible.contains("queued:"));
             assert_eq!(visible.matches(confirmation).count(), 1, "{visible}");
             assert_eq!(visible.contains("failed"), !success);
         }
@@ -2898,8 +2912,17 @@ mod tests {
                 panic!("expected correction")
             };
             let stage = Target::invocation("pipeline", "review", "original");
-            select_conversation(&mut live, &mut app, stage);
+            select_conversation(&mut live, &mut app, stage.clone());
             app.replace_input("stage draft");
+            assert!(!composed_text(&mut live, &app).contains("queued:"));
+            select_conversation(&mut live, &mut app, session_chat);
+            assert_eq!(
+                composed_text(&mut live, &app)
+                    .matches("queued: session_chat correction")
+                    .count(),
+                1
+            );
+            select_conversation(&mut live, &mut app, stage);
             let receipt = app.finish_delivery(
                 id,
                 if success {
