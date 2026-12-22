@@ -168,6 +168,41 @@ impl Gremlin {
         Ok((snapshot, tree))
     }
 
+    #[cfg(test)]
+    pub(in crate::executor) fn recorded_branch_child_id(&self, name: &str) -> String {
+        let (_, state) = self
+            .observe_cursor_completion()
+            .expect("read and decode worker checkpoint");
+        state
+            .get("cursor")
+            .and_then(|cursor| cursor.get("branches"))
+            .and_then(|branches| branches.get(name))
+            .and_then(Value::as_object)
+            .expect("missing or malformed root branch")
+            .get("cursor_run_id")
+            .and_then(Value::as_str)
+            .expect("root branch must record a string child ID")
+            .to_owned()
+    }
+
+    #[cfg(test)]
+    pub(in crate::executor) fn assert_branch_unfinished(&self, name: &str) {
+        let (_, state) = self
+            .observe_cursor_completion()
+            .expect("read and decode worker checkpoint");
+        let branch = state
+            .get("cursor")
+            .and_then(|cursor| cursor.get("branches"))
+            .and_then(|branches| branches.get(name))
+            .and_then(Value::as_object)
+            .expect("missing or malformed root branch");
+        assert_eq!(
+            branch.get("done"),
+            Some(&Value::Bool(false)),
+            "parent accounting must flush before publishing the branch as done"
+        );
+    }
+
     fn commit_cursor_completion(
         &self,
         path: &[String],

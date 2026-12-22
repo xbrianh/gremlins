@@ -351,10 +351,9 @@ async fn admitted_child_retries_bootstrap_in_original_workspace() {
     assert!(run_parallel(&stage, &mut parent, "", &[], None, None)
         .await
         .is_err());
-    let branch = parent.state.read_field("cursor").unwrap()["branches"]["leaf"].clone();
-    let child_id = branch["cursor_run_id"].as_str().unwrap();
-    assert_saved_cursor_presence(child_id, false);
-    let attempt_dir = GremlinView::from(child_id)
+    let child_id = parent.recorded_branch_child_id("leaf");
+    assert_saved_cursor_presence(&child_id, false);
+    let attempt_dir = GremlinView::from(&child_id)
         .unwrap()
         .status_view()
         .state_dir
@@ -368,7 +367,7 @@ async fn admitted_child_retries_bootstrap_in_original_workspace() {
     assert_eq!(count(root, "bootstrap"), 2);
     assert_eq!(count(root, "leaf"), 1);
     assert_eq!(
-        GremlinView::from(child_id)
+        GremlinView::from(&child_id)
             .unwrap()
             .status_view()
             .state_dir
@@ -422,9 +421,8 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     assert!(run_parallel(&stage, &mut parent, "", &[], None, None)
         .await
         .is_err());
-    let branch = parent.state.read_field("cursor").unwrap()["branches"]["branch"].clone();
-    let child_id = branch["cursor_run_id"].as_str().unwrap();
-    assert_saved_cursor_presence(child_id, true);
+    let child_id = parent.recorded_branch_child_id("branch");
+    assert_saved_cursor_presence(&child_id, true);
 
     for (spec, succeeds) in [
         ("openai/parallel-resume-selected", true),
@@ -470,6 +468,6 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     run_parallel(&stage, &mut resumed, "", &[], None, None)
         .await
         .unwrap();
-    assert_eq!(GremlinView::from(child_id).unwrap().exit_code(), Some(0));
+    assert_eq!(GremlinView::from(&child_id).unwrap().exit_code(), Some(0));
     config::clear_global();
 }

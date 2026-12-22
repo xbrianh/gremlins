@@ -486,11 +486,7 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
         !join_marker.exists(),
         "join must not run after accounting failure"
     );
-    assert_eq!(
-        gremlin.state.read_field("cursor").unwrap()["branches"]["a"]["done"],
-        false,
-        "parent accounting must flush before publishing the branch as done"
-    );
+    gremlin.assert_branch_unfinished("a");
     assert_ne!(
         accounting.prompt_tokens(),
         10,
