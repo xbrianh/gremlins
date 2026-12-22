@@ -59,6 +59,17 @@ use durable::{durable_replace, resume_write_failure};
 pub use fields::now_stamp;
 pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::{resolve_state_file, FileSystemStateStore};
+#[cfg(test)]
+pub(in crate::executor) fn assert_definition_mirror_present(state: &StateData, expected: bool) {
+    assert_eq!(
+        state
+            .store_ref()
+            .try_exists("definition.json")
+            .expect("look up editable definition mirror entry"),
+        expected
+    );
+}
+
 macro_rules! delegate {
     (pub $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*) -> $ret:ty) => {
         pub fn $name(&self $(, $arg: $aty)*) -> $ret {
@@ -73,11 +84,6 @@ macro_rules! delegate {
     (pub $field:ident, async fn $name:ident(&self $(, $arg:ident: $aty:ty)*) -> $ret:ty) => {
         pub async fn $name(&self $(, $arg: $aty)*) -> $ret {
             self.$field.$name($($arg),*).await
-        }
-    };
-    (pub(crate) $field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*) -> $ret:ty) => {
-        pub(crate) fn $name(&self $(, $arg: $aty)*) -> $ret {
-            self.$field.$name($($arg),*)
         }
     };
 }
@@ -259,8 +265,6 @@ impl StateData {
 
     delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);
     delegate!(pub store, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
-    #[cfg(test)]
-    delegate!(pub(crate) store, fn exists(&self, name: &str) -> bool);
 
     // --- locality ---
 
@@ -862,8 +866,11 @@ mod tests {
             let raw = d.state_tree();
             assert_eq!(raw.get("id").unwrap(), "child");
             assert_eq!(raw.get("definition_path").unwrap(), "/p.yaml");
-            assert!(d.exists("state.json"));
-            assert!(d.exists("artifacts"));
+            assert!(checkpoint_entry_present(d.store_ref()));
+            assert!(d
+                .store_ref()
+                .try_exists("artifacts")
+                .expect("look up artifacts entry"));
             let _ = sandbox;
         });
     }

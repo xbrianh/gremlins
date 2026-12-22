@@ -2096,7 +2096,7 @@ mod tests {
         let workdir = workspace_path(&gremlin);
         assert!(workdir.is_dir(), "{workdir:?}");
 
-        assert!(gremlin.state.exists("state.json"));
+        assert!(state::checkpoint_entry_present(gremlin.state.store_ref()));
         let raw = gremlin.state.state_tree();
         assert_eq!(raw["id"], gremlin.id.as_str());
         assert_eq!(raw["status"], "running");
@@ -2308,7 +2308,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
-        assert!(child.state.exists("definition.json"));
+        state::assert_definition_mirror_present(&child.state, true);
         assert_eq!(child.enclosing_model.as_ref(), Some(&model));
         assert_eq!(child.enclosing_task_models.as_ref(), Some(&task_models));
 
@@ -2711,7 +2711,10 @@ mod tests {
         let (_fx, gremlin) = git_fixture!(true);
 
         // State and workspace are temp-backed.
-        assert!(gremlin.state.exists("state.json"), "state dir exists");
+        assert!(
+            state::checkpoint_entry_present(gremlin.state.store_ref()),
+            "state dir exists"
+        );
         let workdir = workspace_path(&gremlin);
 
         assert!(workdir.exists(), "workdir exists");
@@ -2786,7 +2789,7 @@ mod tests {
         let fx = git_fixture!();
         let mut gremlin =
             init_definition(&fx, "gr-native-ok", &nested_definition(true), true).unwrap();
-        assert!(!gremlin.state.exists("definition.json"));
+        state::assert_definition_mirror_present(&gremlin.state, false);
         gremlin.init_runtime(None).await.unwrap();
         native_check(&mut gremlin).await;
 
@@ -2814,7 +2817,7 @@ mod tests {
             nested_definition(true),
         )
         .await;
-        assert!(!child.state.exists("definition.json"));
+        state::assert_definition_mirror_present(&child.state, false);
         child.init_runtime(None).await.unwrap();
         let verdict = native_check(&mut child)
             .await

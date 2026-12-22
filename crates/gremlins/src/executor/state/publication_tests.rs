@@ -1,7 +1,7 @@
 use super::memory_store::MemoryStore;
 use super::*;
 use crate::executor::gremlin::{prepare_rewind_destination, publish_rewind};
-use crate::executor::state::contracts::{CheckpointRecovery, StateStore};
+use crate::executor::state::contracts::{CheckpointRecovery, StateStore, FINISHED_MARKER};
 
 #[path = "publication_boundary_tests.rs"]
 mod boundary;
@@ -157,7 +157,10 @@ fn publication_contract_for_filesystem_and_memory() {
         crate::executor::gremlin::publication::initialize(state.store_ref(), b"initial snapshot")
             .unwrap();
         assert!(
-            state.exists("finished"),
+            state
+                .store_ref()
+                .try_exists(FINISHED_MARKER)
+                .expect("look up finished marker"),
             "initialization must retain marker"
         );
         let before_refresh = state.state_tree();
@@ -167,7 +170,13 @@ fn publication_contract_for_filesystem_and_memory() {
             b"refreshed snapshot",
         )
         .unwrap();
-        assert!(state.exists("finished"), "refresh must retain marker");
+        assert!(
+            state
+                .store_ref()
+                .try_exists(FINISHED_MARKER)
+                .expect("look up finished marker"),
+            "refresh must retain marker"
+        );
         assert_eq!(read_definition(&state), b"refreshed snapshot");
         let initial = state.state_tree();
         for fault in ["snapshot", "metadata"] {
@@ -185,7 +194,10 @@ fn publication_contract_for_filesystem_and_memory() {
             let restarted = StateData::open(&id).unwrap();
             assert_eq!(restarted.state_tree(), initial);
             assert_eq!(read_definition(&restarted), b"refreshed snapshot");
-            assert!(restarted.exists("finished"));
+            assert!(restarted
+                .store_ref()
+                .try_exists(FINISHED_MARKER)
+                .expect("look up finished marker"));
         }
         let barrier = Arc::new(Barrier::new(3));
         let writers: Vec<_> = (0..2)
@@ -215,7 +227,10 @@ fn publication_contract_for_filesystem_and_memory() {
             1
         );
         assert!(
-            !state.exists("finished"),
+            !state
+                .store_ref()
+                .try_exists(FINISHED_MARKER)
+                .expect("look up finished marker"),
             "successful resume retained marker"
         );
         let committed = state.state_tree();

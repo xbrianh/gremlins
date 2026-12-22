@@ -1,6 +1,6 @@
 //! Publication-boundary coverage using the directoryless backend.
 use super::*;
-use crate::executor::state::contracts::StateStore;
+use crate::executor::state::contracts::{StateStore, FINISHED_MARKER};
 use crate::executor::supervisor::{handle_resume, run_registry::RunRegistry};
 use serde_json::json;
 
@@ -283,7 +283,10 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                         )
                         .unwrap()
                     );
-                    assert!(!reopened.exists("finished"));
+                    assert!(!reopened
+                        .store_ref()
+                        .try_exists(FINISHED_MARKER)
+                        .expect("look up finished marker"));
                     assert!(!registry.contains_run(&id).await);
                 }
             });
