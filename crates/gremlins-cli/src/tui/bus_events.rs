@@ -280,7 +280,6 @@ mod bus_record_tests {
         let mut app = App::new();
         app.set_chat_run_id("A".into());
         app.active_runs.insert("A".into(), populated_run());
-        let title = app.active_runs["A"].home_usage_title(None);
         for revision in [0, 6, 7] {
             app.on_run_removed("A");
             apply_bus_record(&mut app, record("A", usage_event(revision)));
@@ -288,7 +287,10 @@ mod bus_record_tests {
             assert_eq!(run.usage_revision, Some(7));
             assert_eq!(run.prompt_tokens, Some(1));
             assert_eq!(run.completion_tokens, Some(2));
-            assert_eq!(run.home_usage_title(None), title);
+            assert_eq!(run.reasoning_tokens, Some(3));
+            assert_eq!(run.cached_input_tokens, Some(4));
+            assert_eq!(run.cache_creation_input_tokens, Some(5));
+            assert_eq!(run.turns, Some(6));
         }
         app.on_run_removed("A");
         apply_bus_record(&mut app, record("B", usage_event(0)));

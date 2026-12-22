@@ -1090,7 +1090,6 @@ mod tests {
                 "prompt_tokens":12000, "completion_tokens":600, "reasoning_tokens":200
             }]}));
             app.upsert_run_from_listing(&current[0]);
-            let title = app.active_runs["chat"].home_usage_title(None);
             reconcile_store_snapshot(&mut app, 1, 1, &[]);
             assert!(!app.active_runs.contains_key("chat"));
             for revision in [0, 6] {
@@ -1109,7 +1108,10 @@ mod tests {
                 assert_eq!(run.usage_revision, Some(7));
                 assert_eq!(run.prompt_tokens, Some(12000));
                 assert_eq!(run.completion_tokens, Some(600));
-                assert_eq!(run.home_usage_title(None), title);
+                assert_eq!(run.reasoning_tokens, Some(200));
+                assert_eq!(run.cached_input_tokens, None);
+                assert_eq!(run.cache_creation_input_tokens, None);
+                assert_eq!(run.turns, None);
                 app.on_run_removed("chat");
             }
             let mut newer = current.clone();

@@ -1,6 +1,7 @@
 //! Shared usage parsing and presentation.
 
 use chrono::{DateTime, Utc};
+use gremlins::events::UsageStats;
 use gremlins::executor::gremlin::{GremlinStatus, RunUsage};
 
 use crate::display::ColumnSpec;
@@ -225,33 +226,13 @@ pub(crate) fn compact_tokens(value: Option<u64>) -> String {
     }
 }
 
-/// Placeholder reasoning title shown as soon as the first reasoning chunk of
-/// a turn arrives, and the fixed label prefix of the live stats title. Shared
-/// by [`stats_title`] and the reasoning band in `screen.rs` so the
-/// placeholder→stats handoff can never drift between two hard-coded strings.
+/// Active reasoning label shared by [`reasoning_title`] callers and the
+/// reasoning band so the placeholder→stats handoff uses the same text.
 pub(crate) const REASONING_PLACEHOLDER_TITLE: &str = "clanking";
 
 /// Finished reasoning title used when the agent calls `Done` so the
 /// active→finished handoff can never drift between two hard-coded strings.
 pub(crate) const REASONING_COMPLETED_TITLE: &str = "clawnked";
-
-/// Format one usage object as the compact token/cache portion of the live
-/// stats title: prompt (`↑`), completion (`↓`), and reasoning (`∴`) token
-/// counts separated by ` · `, plus a single `cache <pct>%` group derived
-/// from `cached_input_tokens / prompt_tokens`.
-///
-/// `usage` is the per-turn delta; `total` is the cumulative conversation-wide
-/// total. Completion (`↓`) and reasoning (`∴`) values are drawn from `total`
-/// when available and fall back to `usage` so the title never regresses. Prompt
-/// (`↑`) and cache are always sourced from the per-turn `usage`.
-/// Missing values render as dashes. A zero or absent prompt denominator
-/// renders `cache -` and never divides by zero.
-pub(crate) fn usage_title_part(
-    usage: Option<&serde_json::Value>,
-    total: Option<&serde_json::Value>,
-) -> String {
-    usage_title_from_counts(&Usage::from_json(usage), &Usage::from_json(total))
-}
 
 /// Format per-turn prompt/cache and cumulative completion/reasoning counters.
 pub(crate) fn usage_title_from_counts(usage: &Usage, total: &Usage) -> String {
@@ -266,96 +247,30 @@ pub(crate) fn usage_title_from_counts(usage: &Usage, total: &Usage) -> String {
     )
 }
 
-/// HOME counters retain their formatted fields when only part of a run is known.
-pub(crate) struct HomeUsageTitle {
-    pub input: String,
-    pub completion: String,
-    pub reasoning: String,
-    pub cache: String,
-    pub total_input: String,
-}
-
-const HOME_USAGE_SEPARATOR: &str = " · ↑";
-
-impl HomeUsageTitle {
-    pub fn from_usage(usage: &Usage) -> Self {
-        Self {
-            input: compact_tokens(
-                usage
-                    .prompt_tokens
-                    .zip(usage.cached_input_tokens)
-                    .and_then(|(prompt, cached)| prompt.checked_sub(cached)),
-            ),
-            completion: compact_tokens(usage.completion_tokens),
-            reasoning: compact_tokens(usage.reasoning_tokens),
-            cache: format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens),
-            total_input: compact_tokens(usage.prompt_tokens),
-        }
-    }
-
-    pub fn split_title(title: &str) -> (&str, Self) {
-        let (prefix, stats) = title
-            .split_once(HOME_USAGE_SEPARATOR)
-            .unwrap_or((title, ""));
-        let field = |marker: &str| {
-            stats
-                .split(" · ")
-                .find_map(|field| field.strip_prefix(marker))
-                .unwrap_or("-")
-                .to_owned()
-        };
-        let suffix = Self {
-            input: stats
-                .split(" · ")
-                .next()
-                .filter(|value| !value.is_empty())
-                .unwrap_or("-")
-                .to_owned(),
-            completion: field("↓"),
-            reasoning: field("∴"),
-            cache: field("Cached input % "),
-            total_input: field("Σ↑"),
-        };
-        (prefix, suffix)
-    }
-}
-
-impl std::fmt::Display for HomeUsageTitle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "↑{} · ↓{} · ∴{} · Cached input % {} · Σ↑{}",
-            self.input, self.completion, self.reasoning, self.cache, self.total_input
-        )
-    }
-}
-
-pub(crate) fn home_stats_title(
-    turn: usize,
-    stats: Option<&serde_json::Value>,
-    totals: Option<&serde_json::Value>,
-) -> String {
-    let stats = Usage::from_json(stats);
-    let mut totals = Usage::from_json(totals);
-    totals.completion_tokens = totals.completion_tokens.or(stats.completion_tokens);
-    totals.reasoning_tokens = totals.reasoning_tokens.or(stats.reasoning_tokens);
+/// Build a reasoning title from this agent turn's usage with compact counters.
+/// Missing counters render as dashes; uncached input requires a valid subtraction.
+pub(crate) fn reasoning_title(label: &str, usage: &UsageStats) -> String {
+    let input = usage
+        .prompt_tokens
+        .zip(usage.cached_input_tokens)
+        .and_then(|(prompt, cached)| prompt.checked_sub(cached));
     format!(
-        "{REASONING_PLACEHOLDER_TITLE} · turn {turn} · {}",
-        HomeUsageTitle::from_usage(&totals)
+        "{label} · ↑{} · ↓{} · ∴{} · Cached input % {} · Σ↑{} · {}{}",
+        compact_tokens(input),
+        compact_tokens(usage.completion_tokens),
+        compact_tokens(usage.reasoning_tokens),
+        format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens),
+        compact_tokens(usage.prompt_tokens),
+        USAGE_HEADERS[5],
+        usage.turns,
     )
 }
 
-/// Build the reasoning-stream stats title shown on each `TurnComplete`:
-/// the `clanking` header label followed by the turn number and the compact
-/// per-turn and cumulative token/cache summary.
-pub(crate) fn stats_title(
-    turn: usize,
-    stats: Option<&serde_json::Value>,
-    total: Option<&serde_json::Value>,
-) -> String {
-    format!(
-        "{REASONING_PLACEHOLDER_TITLE} · turn {turn} · {}",
-        usage_title_part(stats, total)
+pub(crate) fn completed_reasoning_title(title: Option<&str>) -> String {
+    title.unwrap_or(REASONING_PLACEHOLDER_TITLE).replacen(
+        REASONING_PLACEHOLDER_TITLE,
+        REASONING_COMPLETED_TITLE,
+        1,
     )
 }
 
@@ -363,6 +278,34 @@ pub(crate) fn stats_title(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reasoning_titles_full_and_missing_for_both_labels() {
+        for (usage, expected) in [
+            (
+                UsageStats {
+                    prompt_tokens: Some(10_000),
+                    cached_input_tokens: Some(2_500),
+                    completion_tokens: Some(1_200),
+                    reasoning_tokens: Some(300),
+                    turns: 4,
+                    ..UsageStats::default()
+                },
+                "↑7.5k · ↓1.2k · ∴300 · Cached input % 25% · Σ↑10.0k · ↻4",
+            ),
+            (
+                UsageStats::default(),
+                "↑- · ↓- · ∴- · Cached input % - · Σ↑- · ↻0",
+            ),
+        ] {
+            for label in [REASONING_PLACEHOLDER_TITLE, REASONING_COMPLETED_TITLE] {
+                assert_eq!(
+                    reasoning_title(label, &usage),
+                    format!("{label} · {expected}")
+                );
+            }
+        }
+    }
 
     #[test]
     fn missing_and_malformed_counters_are_absent() {

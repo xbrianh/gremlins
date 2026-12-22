@@ -8,8 +8,6 @@ use super::StreamingWidget;
 use super::{LiveAreaWidget, RenderContext};
 use crate::tui::buffer::{line_wrapped_height, tail_window, LineBuffer};
 use crate::tui::markdown;
-#[cfg(test)]
-use crate::tui::motif::glyph;
 use crate::tui::theme::DEFAULT_THEME;
 use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
 use ratatui::{
@@ -33,9 +31,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// tool output, then the streaming-response tail. The FIFO head drains into
 /// terminal scrollback when the combined content exceeds the region's height.
 /// The live reasoning stream is owned by the typed scene as a top-level
-/// bottom band. At turn finish only its title line is committed through
-/// [`Self::commit_reasoning_title`]; the reasoning body is display-only and
-/// cleared with the live band.
+/// bottom band. Its title and body are display-only and never enter the
+/// transcript FIFO or terminal scrollback.
 pub struct TranscriptWidget {
     /// The single styled FIFO — the only transcript content that overflows.
     scrollable: LineBuffer,
@@ -86,9 +83,7 @@ pub struct TranscriptWidget {
 }
 
 impl TranscriptWidget {
-    /// Shared row cap for the live streaming bands and their committed
-    /// tails: reasoning band height, live tool slot height, and committed
-    /// reasoning/tool tail length.
+    /// Shared row cap for live reasoning/tool bands and committed tool tails.
     pub(crate) const STREAM_MAX_ROWS: u16 = 5;
 
     pub fn new() -> Self {
@@ -516,25 +511,6 @@ impl TranscriptWidget {
         self.compact_tools = false;
     }
 
-    /// Commit the reasoning stream's title line as the final FIFO line of
-    /// the finished turn.
-    ///
-    /// The stream's body is intentionally discarded: live reasoning is
-    /// display-only and never enters the transcript FIFO or terminal
-    /// scrollback. Call this only after [`Self::finish_turn`] has rebuilt
-    /// the response and reconciled pending tool results, so no later
-    /// pipeline step can truncate or reorder the title.
-    pub fn commit_reasoning_title(&mut self, stream: StreamingWidget) {
-        let Some(title) = stream.title_line() else {
-            return;
-        };
-        self.invalidate_desired_cache();
-        if self.boundary_needs_gap(self.scrollable.len(), Some(&title)) {
-            self.scrollable.push(Line::default());
-        }
-        self.scrollable.push(title);
-    }
-
     /// Keep system notices outside the replaceable response region.
     fn insert_system_lines(&mut self, lines: Vec<Line<'static>>) {
         self.invalidate_desired_cache();
@@ -749,9 +725,8 @@ impl TranscriptWidget {
     }
 
     /// Unpin the current turn and clear its draft state. Pending tool results
-    /// are reconciled and the dirty response region is rebuilt; reasoning is
-    /// committed separately by the scene after this call returns so its title
-    /// becomes the final FIFO line of the turn.
+    /// are reconciled and the dirty response region is rebuilt. Reasoning
+    /// remains display-only in the scene's separate band.
     pub fn finish_turn(&mut self) {
         self.reconcile_pending_tools();
         self.rebuild_response();
@@ -997,12 +972,12 @@ impl TranscriptWidget {
             *r = r.saturating_sub(drained);
         }
         self.prompt_end = self.prompt_end.saturating_sub(drained);
-        // Once older FIFO lines have drained, commit complete wrapped rows
-        // of a tall final response line. The newest (possibly incomplete) row stays live.
+        // Completed responses still need partial-line draining when pinned
+        // bands shrink the FIFO budget. Keep the newest wrapped rows live.
         if fifo_rows > 0
             && inner > 0
             && self.scrollable.len() == 1
-            && self.response_start == Some(0)
+            && !is_prompt_band(&self.scrollable.visible_lines()[0])
             && !self.response_gap
         {
             let line = &self.scrollable.visible_lines()[0];
@@ -1011,8 +986,10 @@ impl TranscriptWidget {
                 let (prefix, tail, bytes) = split_wrapped_line(line, inner, prefix_rows);
                 self.scrollable.remove(0);
                 self.scrollable.push(tail);
-                if let Some(mapped) = self.render_response_lines().into_iter().next() {
-                    self.response.set_cursor(mapped.cursor_at(bytes));
+                if self.response_start == Some(0) {
+                    if let Some(mapped) = self.render_response_lines().into_iter().next() {
+                        self.response.set_cursor(mapped.cursor_at(bytes));
+                    }
                 }
                 overflow_lines.extend(prefix);
             }

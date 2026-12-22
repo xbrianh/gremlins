@@ -56,7 +56,7 @@ const ENDED_INVOCATIONS_PER_SELECTOR: usize = 64;
 /// A fresh reasoning band: the shared reasoning stream configured with the
 /// transcript's one-cell left inset so its title and body align with the
 /// transcript's own inner margin. Constructed identically in
-/// [`Scene::default`] and [`LiveArea::finish_turn`] so the two cannot drift.
+/// the scene and fresh-turn/reset paths so their configuration cannot drift.
 pub(crate) fn new_reasoning_band() -> StreamingWidget {
     StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS).with_left_margin(1)
 }
@@ -441,29 +441,22 @@ impl<B: Backend> LiveArea<B> {
     fn compose_chat(&mut self, scene: &mut Scene, ctx: &RenderContext) -> io::Result<()> {
         let target = self.active_target.clone().expect("bound during compose");
         let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
-        // Run accounting is a live projection, never transcript history.
-        let reasoning_title = scene.reasoning.title().map(str::to_owned);
-        if ctx.target_is_session_chat
-            && reasoning_title
-                .as_deref()
-                .is_some_and(|title| title != REASONING_PLACEHOLDER_TITLE && !title.is_empty())
-        {
-            let mut retained_run = ActiveRun::default();
-            if let Some(usage) = ctx.retained_chat_usage {
-                retained_run.merge_usage(usage);
-            }
-            let run = ctx
-                .chat_run_id
-                .and_then(|id| ctx.active_runs.get(id))
-                .unwrap_or(&retained_run);
-            let title = run.home_usage_title(reasoning_title.as_deref());
-            scene.reasoning.set_title(&title);
-        }
         let mut widgets: Vec<&mut dyn LiveAreaWidget> =
             vec![&mut scene.transcript, &mut scene.reasoning];
-        for (_, state) in &mut invocations {
+        let invocation_count = invocations.len();
+        for (index, (_, state)) in invocations.iter_mut().enumerate() {
+            let mount_reasoning = index + 1 == invocation_count
+                || !state.reasoning.is_empty()
+                || state.transcript.has_current_turn()
+                || !state.transcript.response_is_empty()
+                || state
+                    .reasoning
+                    .title()
+                    .is_some_and(|title| title.starts_with(REASONING_PLACEHOLDER_TITLE));
             widgets.push(&mut state.transcript);
-            widgets.push(&mut state.reasoning);
+            if mount_reasoning {
+                widgets.push(&mut state.reasoning);
+            }
         }
         let mut queued = QueuedWidget;
         widgets.push(&mut queued);
@@ -481,11 +474,6 @@ impl<B: Backend> LiveArea<B> {
             ctx,
             true,
         );
-        // An empty title clears StreamingText's Option, restoring an idle scene
-        // to None rather than retaining the temporary accounting projection.
-        scene
-            .reasoning
-            .set_title(reasoning_title.as_deref().unwrap_or_default());
         self.invocation_states.insert(target, invocations);
         result
     }
@@ -3482,10 +3470,13 @@ mod tests {
     }
 
     #[test]
-    fn finish_turn_commits_reasoning_cases() {
-        let (mut live_area, app) = prompted_chat_test_area();
+    fn finish_turn_keeps_completed_reasoning_band_out_of_history() {
+        let (mut live_area, app) = chat_test_area(160, 12);
+        live_area.submit_prompt("hi".into());
+        let stats = "↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻3";
+        let expected = format!("clawnked · {stats}");
         live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.set_title(&format!("clanking · {stats}"));
             reasoning.push_text("thinking\n");
             reasoning.flush();
             transcript.push_response("answer");
@@ -3506,12 +3497,23 @@ mod tests {
         assert_eq!(
             visible.matches("◈ clawnked").count(),
             1,
-            "exactly one committed reasoning header should carry clawnked.\nBuffer:\n{visible}"
+            "exactly one live reasoning header should carry clawnked.\nBuffer:\n{visible}"
         );
         assert!(
             reasoning.is_none(),
-            "reasoning body must not be committed.\nBuffer:\n{visible}"
+            "completed body must be absent: {visible}"
         );
+        assert!(!visible.contains("thinking"), "{visible}");
+        assert!(visible.contains(&format!("◈ {expected}")), "{visible}");
+        assert_eq!(live_area.reasoning_mut().title(), Some(expected.as_str()));
+        assert!(!live_area.scrollback().join("\n").contains("clawnked"));
+        assert!(!backend_scrollback(live_area.backend())
+            .join("\n")
+            .contains("clawnked"));
+        live_area.reset_reasoning();
+        let transcript = composed_text(&mut live_area, &app);
+        assert!(!transcript.contains("clawnked"), "{transcript}");
+        assert!(!transcript.contains("thinking"), "{transcript}");
         let (Some(prompt), Some(header), Some(response)) = (prompt, header, response) else {
             panic!(
                 "prompt, clawnked header, and response should all be visible.\nBuffer:\n{visible}"
@@ -3519,7 +3521,7 @@ mod tests {
         };
         assert!(
             prompt < response && response < header,
-            "committed order must be prompt → response → clawnked header.\nBuffer:\n{visible}"
+            "visible order must be prompt → response → live clawnked header.\nBuffer:\n{visible}"
         );
     }
 
@@ -3590,14 +3592,108 @@ mod tests {
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
-            visible.contains("◈ clanking · turn 1 · ↑100"),
-            "TurnComplete stats should replace the placeholder without losing the turn-number or clanking prefix.\nBuffer:\n{visible}"
+            visible.contains("◈ clanking · ↑100"),
+            "TurnComplete totals should replace the placeholder with the clanking stats title.\nBuffer:\n{visible}"
         );
         assert_eq!(
             visible.matches('◈').count(),
             1,
             "the stats header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
         );
+    }
+
+    #[test]
+    fn session_chat_reasoning_title_uses_operator_totals_not_run_cumulative_usage() {
+        let (mut live, mut app) = chat_test_area(160, 16);
+        app.set_chat_run_id("chat".into());
+        app.selected_target = app.session_chat_target();
+        super::super::screen_app::sync_app_state(&mut live, &app);
+        app.conversations.begin_session_chat_turn("operator".into());
+        live.submit_prompt("question".into());
+        let mut run = ActiveRun::new("running");
+        run.prompt_tokens = Some(900_000);
+        run.cached_input_tokens = Some(800_000);
+        run.completion_tokens = Some(700_000);
+        run.reasoning_tokens = Some(600_000);
+        run.turns = Some(500);
+        app.active_runs.insert("chat".into(), run);
+        let totals = serde_json::json!({
+            "turns": 2, "prompt_tokens": 1000, "cached_input_tokens": 600,
+            "completion_tokens": 50, "reasoning_tokens": 10
+        });
+        let expected = crate::presentation::reasoning_title(
+            "clanking",
+            &serde_json::from_value(totals.clone()).unwrap(),
+        );
+        super::super::session_chat_events::apply_session_chat_event(
+            &mut app,
+            &mut live,
+            &mut Default::default(),
+            serde_json::from_value(serde_json::json!({
+                "type": "turn_complete", "turn": 2, "text": "answer", "tool_calls": [],
+                "stats": {"turn": 2, "prompt_tokens": 99, "completion_tokens": 88},
+                "totals": totals
+            }))
+            .unwrap(),
+            Some("operator".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let visible = composed_text(&mut live, &app);
+            assert!(visible.contains(&format!("◈ {expected}")), "{visible}");
+            assert_eq!(live.reasoning_mut().title(), Some(expected.as_str()));
+            assert!(visible.contains("↑400 · ↓50 · ∴10"), "{visible}");
+            assert!(
+                visible.contains("Cached input % 60% · Σ↑1.0k · ↻2"),
+                "{visible}"
+            );
+            assert!(!visible.contains("turn 2"), "{visible}");
+        }
+        assert!(super::super::session_chat_events::apply_session_chat_event(
+            &mut app,
+            &mut live,
+            &mut Default::default(),
+            serde_json::from_value(serde_json::json!({"type":"done","text":"answer","summary":""}))
+                .unwrap(),
+            Some("operator".into()),
+            None,
+            None,
+        )
+        .unwrap());
+        let completed = expected.replacen("clanking", "clawnked", 1);
+        let visible = composed_text(&mut live, &app);
+        assert!(visible.contains(&format!("◈ {completed}")), "{visible}");
+        assert_eq!(live.reasoning_mut().title(), Some(completed.as_str()));
+        assert_eq!(app.conversations.session_chat_turn(), None);
+
+        // Done retires ownership, so a late Ended must be ignored, not reset the band.
+        assert!(
+            !super::super::session_chat_events::apply_session_chat_event(
+                &mut app,
+                &mut live,
+                &mut Default::default(),
+                serde_json::from_value(serde_json::json!({"type":"ended","reason":"interrupted"}))
+                    .unwrap(),
+                Some("operator".into()),
+                None,
+                None,
+            )
+            .unwrap()
+        );
+        let visible = composed_text(&mut live, &app);
+        assert!(visible.contains(&completed), "{visible}");
+        assert_eq!(live.reasoning_mut().title(), Some(completed.as_str()));
+        for history in [
+            live.scrollback().join("\n"),
+            backend_scrollback(live.backend()).join("\n"),
+        ] {
+            assert!(
+                !history.contains("clanking") && !history.contains("clawnked"),
+                "{history}"
+            );
+        }
     }
 
     #[test]
@@ -3650,8 +3746,8 @@ mod tests {
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
-            visible.contains("clanking · turn 1 · ↑100"),
-            "TurnComplete stats should carry the turn-1 header.\nBuffer:\n{visible}"
+            visible.contains("clanking · ↑100"),
+            "TurnComplete totals should carry the stats header.\nBuffer:\n{visible}"
         );
 
         // A new agent-loop iteration streams reasoning under the previous
@@ -3674,7 +3770,7 @@ mod tests {
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
-            visible.contains("clanking · turn 1 · ↑100"),
+            visible.contains("clanking · ↑100"),
             "the latest completed turn's stats title must persist over the next turn's reasoning.\nBuffer:\n{visible}"
         );
         assert!(
@@ -4666,26 +4762,24 @@ mod tests {
             combined.contains("Done") && combined.contains("grep"),
             "tool lines should survive as transcript content.\nCombined:\n{combined}"
         );
-        // The reasoning title commits at turn end after the response; the
-        // body is display-only and cleared.
-        assert!(
-            !combined.contains("    thinking..."),
-            "reasoning body must be cleared, not committed.\nCombined:\n{combined}"
-        );
+        // The completed band stays live and never enters terminal history.
+        let history = backend_scrollback(live_area.backend()).join("\n");
+        for text in ["clawnked", "thinking..."] {
+            assert!(!sb.contains(text), "{sb}");
+            assert!(!history.contains(text), "{history}");
+        }
+        assert!(visible.contains("clawnked"), "{visible}");
         let prompt = combined.find("» hi").expect("prompt present");
         let tool = combined.find("◇ Done").expect("tool present");
         let summary = combined
             .find("final summary line")
             .expect("summary present");
-        let title = combined
-            .find("◈ clawnked")
-            .expect("reasoning title present");
         let tokens = combined
             .find("42 tokens")
             .expect("post-turn system line present");
         assert!(
-            prompt < tool && tool < summary && summary < title && title < tokens,
-            "committed order must be prompt → tools → response → reasoning title.\nCombined:\n{combined}"
+            prompt < tool && tool < summary && summary < tokens,
+            "visible order must be prompt → tools → response → system line.\nCombined:\n{combined}"
         );
     }
 

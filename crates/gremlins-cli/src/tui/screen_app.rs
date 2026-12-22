@@ -102,7 +102,6 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
         watch_screen: !app.screen.is_chat(),
         target_is_session_chat: app.is_session_chat(&app.selected_target),
         chat_run_id: app.chat_run_id.as_deref(),
-        retained_chat_usage: app.retained_chat_usage.as_ref(),
         conversation_status: app.conversation_status(&app.selected_target),
         active_runs: &app.active_runs,
         watch_ids: if app.screen.is_chat() {

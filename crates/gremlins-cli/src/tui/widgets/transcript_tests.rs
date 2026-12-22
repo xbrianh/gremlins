@@ -2,21 +2,6 @@ use super::*;
 use crate::tui::widgets::test_support::*;
 use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
 
-// Shared prompt/answer/title setup formerly repeated by the reasoning commit,
-// exactly-once, short-display, and FIFO-isolation tests.
-fn reasoning_turn(body: &[String]) -> (TranscriptWidget, StreamingWidget) {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
-    reasoning.set_title("turn 1 stats");
-    for chunk in body {
-        reasoning.push_text(chunk);
-    }
-    reasoning.flush();
-    (transcript, reasoning)
-}
-
 fn transcript_rows(transcript: &TranscriptWidget) -> Vec<String> {
     transcript
         .scrollable
@@ -719,8 +704,7 @@ fn committed_empty_tool_stream_keeps_call_title() {
     assert_eq!(rows[0].trim_end(), "◇ grep foo", "{rows:?}");
 }
 
-// Kept separate from reasoning_commit_cases: this exercises live height,
-// buffer rendering, and title_line exposure before committing an empty body.
+// Exercise live height, rendering, and title exposure without body output.
 #[test]
 fn empty_reasoning_stats_title_renders_live_and_exposes_title() {
     let ctx = input_ctx("", 0);
@@ -744,29 +728,6 @@ fn empty_reasoning_stats_title_renders_live_and_exposes_title() {
     let rows = full_rendered_rows(&[title], 20);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].trim_end(), "◈ turn 1 stats", "{rows:?}");
-
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    transcript.finish_turn();
-    transcript.commit_reasoning_title(reasoning);
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text,
-        vec![
-            "» hi".to_string(),
-            "".to_string(),
-            "answer".to_string(),
-            "".to_string(),
-            "◈ turn 1 stats".to_string(),
-        ]
-    );
 }
 
 #[test]
@@ -869,14 +830,10 @@ fn transcript_render_orders_fifo_then_live_tools() {
 
     transcript.reconcile_tool_calls(&["bash one".into(), "bash two".into()]);
     transcript.finish_turn();
-    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
-    reasoning.set_title("turn 1 stats");
-    transcript.commit_reasoning_title(reasoning);
     let mut finished = combined[..drained].to_vec();
     finished.extend(transcript_rows(&transcript));
     let mut expected = expected.into_iter().map(String::from).collect::<Vec<_>>();
     *expected.last_mut().unwrap() = "◇ bash two".into();
-    expected.extend(["".into(), "◈ turn 1 stats".into()]);
     assert_eq!(finished, expected);
     assert_eq!(
         resized, expected_live,
@@ -1369,108 +1326,14 @@ fn later_turn_complete_merges_pending_calls() {
 }
 
 #[test]
-fn reasoning_commit_cases() {
-    for (name, bodies, short_display, commit, inspect_live) in [
-        (
-            "title_commits_after_response",
-            vec![
-                vec!["thinking\n".to_string()],
-                (0..8).map(|i| format!("thinking {i}\n")).collect(),
-            ],
-            false,
-            true,
-            false,
-        ),
-        (
-            "commit_is_title_only_after_short_display",
-            vec![(0..8).map(|i| format!("thinking {i}\n")).collect()],
-            true,
-            true,
-            false,
-        ),
-        (
-            "empty_reasoning_commits_no_title",
-            vec![vec![]],
-            false,
-            false,
-            false,
-        ),
-        (
-            "body_stays_out_of_fifo_after_commit",
-            vec![vec!["thinking\n".to_string()]],
-            false,
-            true,
-            true,
-        ),
-    ] {
-        for body in bodies {
-            let (mut transcript, mut reasoning) = reasoning_turn(&body);
-            if short_display {
-                let area = Rect::new(0, 0, 40, 3);
-                let mut buf = Buffer::empty(area);
-                LiveAreaWidget::render(&mut reasoning, area, &mut buf, &input_ctx("", 0));
-            }
-            if inspect_live {
-                LiveAreaWidget::finalize(&mut transcript, 80);
-                let text = transcript_rows(&transcript);
-                assert!(
-                    !text.iter().any(|l| l.contains("thinking")),
-                    "{name}: {text:?}"
-                );
-                assert!(
-                    !text.iter().any(|l| l.contains("turn 1 stats")),
-                    "{name}: {text:?}"
-                );
-                let live: Vec<String> = reasoning
-                    .rendered_lines()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-                assert_eq!(live, vec!["thinking"], "{name}");
-            }
-            transcript.finish_turn();
-            if commit {
-                transcript.commit_reasoning_title(reasoning);
-            }
-            let text = transcript_rows(&transcript);
-            if !commit {
-                assert_eq!(text, vec!["» hi", "", "answer"], "{name}");
-                assert!(
-                    !text.iter().any(|l| l.contains(glyph::REASONING)),
-                    "{name}: empty reasoning must not commit a header: {text:?}"
-                );
-                continue;
-            }
-            assert_eq!(
-                text,
-                vec!["» hi", "", "answer", "", "◈ turn 1 stats"],
-                "{name}"
-            );
-            assert_eq!(
-                text.iter().filter(|l| *l == "◈ turn 1 stats").count(),
-                1,
-                "{name}: exactly one header: {text:?}"
-            );
-        }
-    }
-}
-
-// Kept separate: the tool event arrives before the answer, unlike the
-// prompt/answer setup used by reasoning_commit_cases.
-#[test]
-fn finish_turn_orders_prompt_tools_response_reasoning_title() {
+fn finish_turn_orders_prompt_tools_and_response() {
     let mut transcript = TranscriptWidget::new();
     transcript.submit_prompt("hi".to_string());
-    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
-    reasoning.set_title("turn 1 stats");
-    reasoning.push_text("thinking\n");
-    reasoning.flush();
     transcript.commit_tool_result("g1", "grep", ToolStatus::Succeeded);
     transcript.commit_tool_result("r1", "read", ToolStatus::Succeeded);
     transcript.push_response("answer");
     transcript.reconcile_tool_result("b1", "bash", "output\n", ToolStatus::Succeeded);
     transcript.finish_turn();
-    transcript.commit_reasoning_title(reasoning);
 
     let text: Vec<String> = transcript
         .scrollable
@@ -1490,8 +1353,6 @@ fn finish_turn_orders_prompt_tools_response_reasoning_title() {
             "".to_string(),
             "◇ bash".to_string(),
             "    output".to_string(),
-            "".to_string(),
-            "◈ turn 1 stats".to_string(),
         ]
     );
 }

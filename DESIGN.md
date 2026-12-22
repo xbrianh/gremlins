@@ -859,8 +859,12 @@ four-space indent plus nickel italic text; the tool instance uses a `◆`
 chrome title and four-space-indented, nickel italic, ANSI-stripped text. Tool
 streams retain a sliding commit tail capped at the shared stream row count so
 tool-result commits never depend on how short the live band was painted;
-reasoning is display-only — its body is cleared at turn finish and only its
-title line is committed.
+reasoning is display-only — neither its title nor its body ever enters the
+transcript FIFO or terminal scrollback. Event handlers use `clear()` to
+clear its tail while preserving the live title; explicit reset or retirement
+also clears the title. Per-turn `UsageStats` labels show `clanking` while
+running and `clawnked` on completion, retaining their counters in the live
+band until the next turn.
 
 ### 8.3 Layout and rendering model
 
@@ -918,8 +922,8 @@ pinned at the viewport bottom.
                      ─── viewport bottom ───
 ```
 
-Each finished turn retains its prompt, completed tools, response, reasoning
-title, and stats. Transcript prompts use a gold `» ` glyph and regular-weight prompt
+Each finished turn retains its prompt, completed tools, and response, never
+the reasoning band's title or body. Transcript prompts use a gold `» ` glyph and regular-weight prompt
 text on a warm tinted background band; later prompt lines have a two-cell
 indent without repeating the glyph or adding a left-edge bar. Markdown
 retains its own styling. The band
@@ -1003,14 +1007,11 @@ the viewport into terminal scrollback.
                      ─── viewport bottom ───
 ```
 
-When the turn finishes, the reasoning title is committed to the transcript
-FIFO as the final line of the turn (prompt → tools → response → reasoning
-title), so it appears in the finished history like committed tool output and
-may overflow into terminal scrollback. The reasoning body is display-only:
-it is cleared with the live band at turn finish and never enters the FIFO or
-scrollback. While the turn is still streaming, the in-progress reasoning
-strand stays display-only and never enters the FIFO or scrollback; cancel
-(Esc), clear, and new-chat paths discard it without committing it.
+When the turn finishes, only prompt, completed tools, and response remain in
+the transcript FIFO. The reasoning band is display-only throughout its
+lifecycle: neither title nor body ever enters the FIFO or terminal scrollback.
+Clearing the body preserves the live title; reset, retirement, clear, and
+new-chat paths discard the band without committing it.
 
 #### 8.4.4 Gremlins watch (Runs screen)
 
@@ -1079,7 +1080,7 @@ conversation is selected. The inline watch pane remains on `Ctrl+W`, with
               ┌─────────────────────┐
               │ transcript widget   │  same layout; tool lines, prompt and
               │ (finished)          │  response committed as history;
-              │                     │  reasoning title committed last
+              │                     │  reasoning never committed
               └─────────────────────┘
                         │
            session ends / cleared
@@ -1101,11 +1102,10 @@ conversation is selected. The inline watch pane remains on `Ctrl+W`, with
               │                     │  lines, and in-flight response all dropped
               └─────────────────────┘
 
-  The reasoning widget is ephemeral while the turn streams: it populates during
-  the turn and is display-only, never entering the transcript FIFO or terminal
-  scrollback until `Done`/`Ended`. At turn end its retained tail is committed
-  into the FIFO between the prompt and the tool-call lines, so the finished
-  reasoning block survives across turns as ordinary scrollback history.
+  The reasoning widget is display-only throughout its lifecycle. Neither its
+  title nor its body enters the transcript FIFO or terminal scrollback,
+  including on `Done`/`Ended`. Body clearing preserves its live title; explicit
+  reset and retirement discard the title too.
   Tool-call lines are folded directly into the transcript FIFO between the
   prompt and the response as they complete, so they — like the prompt and
   response — survive across turns as ordinary scrollback history. Esc/Error
