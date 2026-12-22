@@ -726,7 +726,12 @@ mod tests {
             .await
             .unwrap();
         let mut parked = session.take_gremlin(&first.id).await.unwrap();
-        let store = parked.state.store_handle();
+        let assert_prompt_tokens =
+            crate::executor::accounting_test_support::bind_prompt_tokens_assertion(&parked);
+        let view = registry
+            .get_run_view(&first.id)
+            .await
+            .expect("first chat run must be registered");
         let collector = parked.ensure_accounting().unwrap();
         emit_request(&first.id, "before-redrive", 7);
         parked.flush_accounting().await.unwrap();
@@ -759,10 +764,8 @@ mod tests {
         collector.flush().await.unwrap();
         assert!(second.cancel.is_cancelled());
         assert!(!registry.contains_run(&second.id).await);
-        let bytes = store
-            .read_stream(crate::executor::state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
-            .unwrap()
-            .bytes;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut view.open_log().unwrap(), &mut bytes).unwrap();
         let records: Vec<crate::log_record::LogRecord> = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
@@ -787,10 +790,7 @@ mod tests {
                 .count(),
             1
         );
-        let journal = crate::executor::accounting::journal::NativeJournal::load(store.clone())
-            .await
-            .unwrap();
-        let ledger = crate::executor::accounting::UsageLedger::new(journal.into_records());
+        let ledger = view.usage_ledger().unwrap();
         assert_eq!(ledger.revision(), 2);
         assert_eq!(
             ledger
@@ -798,10 +798,7 @@ mod tests {
                 .prompt_tokens,
             Some(18)
         );
-        assert_eq!(
-            store.read_field("token_usage").unwrap()["prompt_tokens"],
-            18
-        );
+        assert_prompt_tokens(18);
     }
 
     #[tokio::test]
@@ -864,7 +861,6 @@ mod tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let store = gremlin.state.store_handle();
         {
             let store = gremlin.state.store_ref();
             let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
@@ -886,15 +882,17 @@ mod tests {
                 crate::executor::state::contracts::CheckpointWrite::Applied
             );
         }
-        assert_eq!(
-            store.read_field(ACTIVE_INVOCATIONS),
-            Some(serde_json::json!({
+        gremlin.assert_active_invocations(
+            serde_json::json!({
                 "stale-execution": {
                     "stage": "chat-0001",
                     "stage_type": "agent",
                 }
-            }))
+            })
+            .as_object()
+            .unwrap(),
         );
+        let assert_invocations_absent = gremlin.bind_active_invocations_absence_assertion();
 
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
@@ -908,7 +906,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(store.read_field(ACTIVE_INVOCATIONS).is_none());
+        assert_invocations_absent();
         assert!(registry.contains_run(&handle.id).await);
         assert!(session.get_current_turn().await.is_none());
         let mut parked = session.take_gremlin(&handle.id).await.unwrap();

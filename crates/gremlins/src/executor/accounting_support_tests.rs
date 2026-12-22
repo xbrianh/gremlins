@@ -66,6 +66,25 @@ pub(super) async fn finished_accounting(id: &str) -> (Vec<UsageRecord>, Vec<Valu
     (parse_records(&log), parse_usage_rows(&rows))
 }
 
+pub(super) fn bind_prompt_tokens_assertion(
+    worker: &super::gremlin::Gremlin,
+) -> impl FnOnce(u64) + 'static {
+    let store = worker.state.store_handle();
+    move |expected| {
+        let checkpoint = store
+            .read_checkpoint()
+            .expect("read accounting checkpoint")
+            .decode_object()
+            .expect("decode accounting checkpoint");
+        let actual = checkpoint
+            .get("token_usage")
+            .and_then(Value::as_object)
+            .and_then(|usage| usage.get("prompt_tokens"))
+            .expect("accounting checkpoint must contain prompt tokens");
+        assert_eq!(actual, &Value::from(expected), "persisted prompt tokens");
+    }
+}
+
 pub(super) struct PinnedAccounting {
     store: FileSystemStateStore,
 }

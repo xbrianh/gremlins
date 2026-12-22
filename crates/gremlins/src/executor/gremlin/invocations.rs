@@ -185,6 +185,21 @@ impl Gremlin {
         move |expected| assert_invocations(store.as_ref(), expected)
     }
 
+    #[cfg(test)]
+    pub(in crate::executor) fn bind_active_invocations_absence_assertion(
+        &self,
+    ) -> impl FnOnce() + 'static {
+        let store = self.state.store_handle();
+        move || {
+            let observation =
+                Observation::read(store.as_ref()).expect("read invocation checkpoint object");
+            assert!(
+                !observation.tree.contains_key(ACTIVE_INVOCATIONS),
+                "active_invocations must be absent"
+            );
+        }
+    }
+
     pub(in crate::executor) fn register_invocation(
         &self,
         execution: &str,
