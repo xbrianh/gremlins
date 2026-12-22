@@ -2520,6 +2520,18 @@ mod native_storage_tests {
                 .parent()
                 .unwrap()
                 .to_owned();
+            let source_checkout = parent
+                .checkout_registry(&["artifact://produced".into()])
+                .await
+                .unwrap();
+            let source_path = source_checkout.artifact_dir.parent().unwrap().to_owned();
+            let source_binding = source_checkout
+                .store
+                .write_bound_bytes(&Uri::parse("artifact://produced").unwrap(), b"output")
+                .await
+                .unwrap();
+            let source_file = PathBuf::from(&source_binding);
+            let outputs = vec![("artifact://produced".into(), source_binding)];
             let memory = memory_store::MemoryStore::default();
             let memory_sibling = memory.clone();
             memory
@@ -2570,7 +2582,7 @@ mod native_storage_tests {
             );
             let mut publication_write = Box::pin(crate::executor::gremlin::publish_outputs(
                 publication_checkout.store.as_ref(),
-                crate::executor::gremlin::PublicationBatch::Primitive(vec![]),
+                crate::executor::gremlin::PublicationBatch::Primitive(outputs, source_checkout),
                 &[],
                 None,
             ));
@@ -2590,6 +2602,7 @@ mod native_storage_tests {
             assert!(checkout_path.join("state.json").is_file());
             assert!(registry_path.is_dir());
             assert!(publication_path.is_dir());
+            assert!(source_file.is_file());
             release.send(()).unwrap();
             drain.await;
             memory_drain.await;
@@ -2602,6 +2615,7 @@ mod native_storage_tests {
             assert!(!checkout_path.exists());
             assert!(!registry_path.exists());
             assert!(!publication_path.exists());
+            assert!(!source_path.exists());
             assert_eq!(std::fs::read(state_path).unwrap(), b"{}");
             assert!(!dir.path().join("usage_checkpoint.json").exists());
             assert!(!dir.path().join("token_usage.jsonl").exists());

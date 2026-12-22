@@ -33,7 +33,6 @@ use crate::executor::chat_conversation::{
     read_chat_conversation_with_context,
 };
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::contracts::Checkout;
 use crate::executor::{stage_failed, RunError};
 #[cfg(test)]
 use crate::model_uri::ModelURI;
@@ -169,13 +168,7 @@ pub(crate) async fn run_agent_with_client(
     let framework_subs = gremlin.framework_subs(&agent.name);
     let loop_iter = gremlin.loop_iter.clone();
 
-    let (
-        mut prepared,
-        Checkout {
-            store: local_registry,
-            artifact_dir,
-        },
-    ) = match preparation {
+    let (mut prepared, checkout) = match preparation {
         Some(preparation) => preparation,
         None => {
             let checkout_keys = collect_checkout_keys(
@@ -189,10 +182,7 @@ pub(crate) async fn run_agent_with_client(
             .await
             .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
 
-            let Checkout {
-                store: local_registry,
-                artifact_dir,
-            } = gremlin
+            let checkout = gremlin
                 .state
                 .checkout_registry(&checkout_keys)
                 .await
@@ -201,22 +191,17 @@ pub(crate) async fn run_agent_with_client(
             let prepared = prepare_agent(
                 agent,
                 gremlin.state.store_ref(),
-                local_registry.as_ref(),
+                checkout.store.as_ref(),
                 &loop_iter,
                 &framework_subs,
             )
             .await
             .map_err(|e| agent_prepare_err(e, &agent.name))?;
-            (
-                prepared,
-                Checkout {
-                    store: local_registry,
-                    artifact_dir,
-                },
-            )
+            (prepared, checkout)
         }
     };
 
+    let artifact_dir = checkout.artifact_dir.clone();
     prepared.cwd = gremlin.cwd().to_string_lossy().into_owned();
     prepared.artifact_dir = artifact_dir.to_string_lossy().into_owned();
 
@@ -549,12 +534,12 @@ pub(crate) async fn run_agent_with_client(
             return Err(RunError::Cancelled);
         }
 
-        let produced_keys = commit_agent(&prepared, local_registry.as_ref())
+        let produced_keys = commit_agent(&prepared, checkout.store.as_ref())
             .await
             .map_err(|error| agent_commit_err(error, &prepared.name))?;
 
         gremlin
-            .publish_primitive_outputs(local_registry.as_ref(), &produced_keys, |error| {
+            .publish_primitive_outputs(checkout, &produced_keys, |error| {
                 stage_failed(&prepared.name, error)
             })
             .await?;

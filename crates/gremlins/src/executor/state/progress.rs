@@ -558,7 +558,7 @@ mod tests {
                         source,
                     )])
                 } else {
-                    PublicationBatch::Primitive(vec![("artifact://key".into(), source)])
+                    PublicationBatch::ResolvedPrimitive(vec![("artifact://key".into(), source)])
                 };
                 publish_sync(
                     &lease,
@@ -671,7 +671,7 @@ mod tests {
             tokio::spawn(async move {
                 publish_outputs(
                     main.as_ref(),
-                    PublicationBatch::Primitive(vec![]),
+                    PublicationBatch::ResolvedPrimitive(vec![]),
                     &[],
                     Some(cancellation),
                 )
@@ -717,7 +717,7 @@ mod tests {
                 publish_sync(
                     &lease,
                     &main,
-                    PublicationBatch::Primitive(vec![(
+                    PublicationBatch::ResolvedPrimitive(vec![(
                         "artifact://result".into(),
                         source.to_string_lossy().into_owned(),
                     )]),
@@ -744,7 +744,7 @@ mod tests {
         let before = main.state_tree();
         assert!(publish_outputs(
             &main,
-            PublicationBatch::Primitive(vec![(
+            PublicationBatch::ResolvedPrimitive(vec![(
                 "artifact://missing".into(),
                 temp.path().join("absent").to_str().unwrap().to_owned(),
             )]),
@@ -778,7 +778,7 @@ mod tests {
             let before = main.state_tree();
             assert!(publish_outputs(
                 main.as_ref(),
-                PublicationBatch::Primitive(vec![
+                PublicationBatch::ResolvedPrimitive(vec![
                     ("artifact://fresh".into(), "https://fresh".into()),
                     ("artifact://duplicate".into(), "https://new".into()),
                 ]),
@@ -814,9 +814,14 @@ mod tests {
                 .unwrap(),
             "plan"
         );
-        publish_outputs(&main, PublicationBatch::Primitive(vec![]), &[], None)
-            .await
-            .unwrap();
+        publish_outputs(
+            &main,
+            PublicationBatch::Primitive(vec![], checkout),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
         let snapshot = main.state_tree();
         assert_eq!(snapshot["cursor"]["done"], true);
         assert_eq!(snapshot[OUTPUTS], json!({}));
@@ -842,12 +847,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checkout.store.keys().await, keys[..1]);
+        let outputs = vec![(
+            keys[0].clone(),
+            checkout.store.data_uri(&keys[0]).await.unwrap(),
+        )];
         publish_outputs(
             &main,
-            PublicationBatch::Primitive(vec![(
-                keys[0].clone(),
-                checkout.store.data_uri(&keys[0]).await.unwrap(),
-            )]),
+            PublicationBatch::Primitive(outputs, checkout),
             &[],
             None,
         )
@@ -886,7 +892,7 @@ mod tests {
         let publishing_cursor = main.state_tree()["cursor"].clone();
         publish_outputs(
             &main,
-            PublicationBatch::Primitive(outputs),
+            PublicationBatch::ResolvedPrimitive(outputs),
             &["child".into()],
             None,
         )
@@ -917,9 +923,14 @@ mod tests {
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         assert_eq!(reopened.keys().await.len(), 2);
         assert_eq!(reopened.state_tree(), snapshot);
-        publish_outputs(&main, PublicationBatch::Primitive(vec![]), &[], None)
-            .await
-            .unwrap();
+        publish_outputs(
+            &main,
+            PublicationBatch::ResolvedPrimitive(vec![]),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
         let completed = main.state_tree();
         assert_eq!(completed["cursor"]["done"], true);
         assert_eq!(
@@ -952,7 +963,7 @@ mod tests {
                 tasks.push(tokio::spawn(async move {
                     publish_outputs(
                         main.as_ref(),
-                        PublicationBatch::Primitive(vec![(
+                        PublicationBatch::ResolvedPrimitive(vec![(
                             format!("artifact://{name}"),
                             format!("https://{name}"),
                         )]),

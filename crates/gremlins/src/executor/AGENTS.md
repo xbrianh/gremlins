@@ -420,17 +420,21 @@ checkpoint fields or own lifecycle policy.
 
 `Gremlin::publish_primitive_outputs` in `gremlin/progress.rs` receives exactly the
 produced keys returned by a successful local agent or exec commit, never inferred
-from checkout keys, bindings or permissions. Runners retain the checkout through
-the await and supply only stage-specific storage error conversion. Gremlin checks
-its cancellation token before observing its own current cursor, follows only
-enclosing sequence child frames, and resolves each selected key once through the
-borrowed source's `data_uri`, preserving order and duplicates without interpreting
-the opaque URI. Resolution and destination failures share the runner's once-only
-stage-specific conversion. Gremlin submits owned key/URI pairs on its exact retained
-backing with that same token, including for empty produced lists. Storage and
-forwarding stores carry the token through the final post-lock commit check; late
-storage failures retain the caller's stage context rather than becoming early
-cancellation.
+from checkout keys, bindings or permissions. After successful local commit, runners
+transfer the exact owned checkout and supply only stage-specific storage error
+conversion. Gremlin checks its cancellation token before observing its own current
+cursor, follows only enclosing sequence child frames, and resolves each selected
+key once through the checkout's scoped store `data_uri`, preserving order and
+duplicates without interpreting the opaque URI. Resolution and destination failures
+share the runner's once-only stage-specific conversion. Gremlin submits the
+checkout with owned key/URI pairs on its exact retained backing with that same
+token, including for empty produced lists. The registered job retains the checkout
+through locked installation or any early return; abandoning the caller cannot
+remove queued or running source files.
+Submitted captures drop before registration releases, even on queued abandonment.
+Storage and forwarding stores carry the token through the final post-lock commit
+check; late storage failures retain the caller's stage context rather than becoming
+early cancellation.
 
 Branch publication in `gremlin/workspace.rs` flushes accounting first, then checks
 exactly the branch path from the parent's current cursor, including an empty path.

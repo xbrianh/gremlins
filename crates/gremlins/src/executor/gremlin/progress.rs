@@ -1,10 +1,12 @@
 use super::*;
 use crate::executor::state::contracts::{
-    CancellationToken, CheckpointDestination, CheckpointSnapshot, WriterLease,
+    CancellationToken, Checkout, CheckpointDestination, CheckpointSnapshot, WriterLease,
 };
 
 pub(in crate::executor) enum PublicationBatch {
-    Primitive(Vec<(String, String)>),
+    Primitive(Vec<(String, String)>, Checkout),
+    #[cfg(test)]
+    ResolvedPrimitive(Vec<(String, String)>),
     Branch(Vec<(String, String, String)>),
 }
 
@@ -36,17 +38,22 @@ pub(super) fn cursor_done(state: &Map<String, Value>, path: &[String]) -> bool {
 pub(in crate::executor) fn publish_sync(
     lease: &WriterLease,
     destination: &dyn CheckpointDestination,
-    outputs: PublicationBatch,
+    mut batch: PublicationBatch,
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
 ) -> Result<(), StateError> {
-    let branch = matches!(&outputs, PublicationBatch::Branch(_));
-    let outputs: Vec<_> = match outputs {
-        PublicationBatch::Primitive(outputs) => outputs
+    let branch = matches!(&batch, PublicationBatch::Branch(_));
+    let normalize_pairs = |pairs: &mut Vec<(String, String)>| {
+        std::mem::take(pairs)
             .into_iter()
             .map(|(key, source)| (key, None, source))
-            .collect(),
-        PublicationBatch::Branch(outputs) => outputs
+            .collect::<Vec<_>>()
+    };
+    let outputs = match &mut batch {
+        PublicationBatch::Primitive(outputs, _checkout) => normalize_pairs(outputs),
+        #[cfg(test)]
+        PublicationBatch::ResolvedPrimitive(outputs) => normalize_pairs(outputs),
+        PublicationBatch::Branch(outputs) => std::mem::take(outputs)
             .into_iter()
             .map(|(primary, alias, source)| (primary, Some(alias), source))
             .collect(),
@@ -78,7 +85,7 @@ pub(in crate::executor) fn publish_sync(
 impl Gremlin {
     pub(in crate::executor) async fn publish_primitive_outputs(
         &self,
-        local: &dyn StateStore,
+        checkout: Checkout,
         produced_keys: &[String],
         publication_error: impl FnOnce(StateError) -> RunError,
     ) -> Result<(), RunError> {
@@ -101,10 +108,11 @@ impl Gremlin {
             frame = child;
         }
         async {
-            let outputs = Self::resolve_publication_sources(local, produced_keys).await?;
+            let outputs =
+                Self::resolve_publication_sources(checkout.store.as_ref(), produced_keys).await?;
             publish_outputs(
                 store,
-                PublicationBatch::Primitive(outputs),
+                PublicationBatch::Primitive(outputs, checkout),
                 &path,
                 self.cancel_token.clone(),
             )
