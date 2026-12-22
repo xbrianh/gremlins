@@ -774,9 +774,6 @@ impl<B: Backend> LiveArea<B> {
 
     /// Measure the same Runs allocation and stream chrome used during painting.
     pub(super) fn watch_body_height(&self, ctx: &RenderContext) -> usize {
-        let Some(_) = ctx.watch_following else {
-            return 0;
-        };
         if !ctx.watch_screen {
             return 0;
         }
@@ -789,8 +786,17 @@ impl<B: Backend> LiveArea<B> {
         let mut info = InfoBarWidget;
         let layout = layout_widgets(&mut [&mut view, &mut info], self.cols, self.rows, ctx);
         let area = Rect::new(0, 0, self.cols, layout.heights[0]);
-        let (area, _) = view.split_legend_layout(area, ctx);
-        let Some((_, _, stream_area)) = watch_panes(area) else {
+        let preview = if ctx.watch_following.is_some() {
+            let (content, _) = view.split_legend_layout(area, ctx);
+            watch_panes(content).map(|(_, _, stream)| stream)
+        } else {
+            RunsView::with_list_rows(ctx, |rows| {
+                view.list_layout(area, ctx, rows)
+                    .panes
+                    .map(|(_, preview)| preview)
+            })
+        };
+        let Some(stream_area) = preview else {
             return 0;
         };
         view.stream_layout(stream_area, ctx).body.height as usize
@@ -995,6 +1001,16 @@ struct ColumnWidths {
 }
 
 impl ColumnWidths {
+    fn natural_width(&self) -> usize {
+        2 + self.status
+            + self.id
+            + self.stage
+            + self.definition
+            + 6
+            + self.duration.map_or(0, |width| width + 2)
+            + self.metrics.iter().map(|width| width + 2).sum::<usize>()
+    }
+
     fn line(
         &self,
         cursor: &str,
@@ -1135,6 +1151,22 @@ impl ColumnWidths {
             *cols[best_idx] -= 1;
         }
     }
+}
+
+struct PreparedTable {
+    widths: ColumnWidths,
+    heading: Vec<Line<'static>>,
+    footer: Line<'static>,
+    heading_height: u16,
+    footer_height: u16,
+}
+
+struct ListLayout {
+    prepared: PreparedTable,
+    content: Rect,
+    legend: Vec<Line<'static>>,
+    table: Rect,
+    panes: Option<(Rect, Rect)>,
 }
 
 impl RunsView {
@@ -1335,23 +1367,16 @@ impl RunsView {
             );
     }
 
-    fn render_table(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
-        for y in 0..area.height {
-            for x in 0..area.width {
-                buf[(area.x + x, area.y + y)].reset();
-            }
-        }
-        if area.width == 0 || area.height == 0 {
-            *self.viewport.borrow_mut() = WatchViewport::default();
-            return;
-        }
-
+    fn with_list_rows<T>(
+        ctx: &RenderContext,
+        use_rows: impl FnOnce(&[(&str, &ActiveRun)]) -> T,
+    ) -> T {
         let mut reserved = ActiveRun::new("idle");
         reserved.definition = "session chat".into();
         let mut temporary = ActiveRun::new("running");
         temporary.stage = "—".into();
         temporary.definition = "—".into();
-        let runs: Vec<_> = ctx
+        let rows: Vec<_> = ctx
             .watch_ids
             .iter()
             .map(|id| {
@@ -1363,56 +1388,126 @@ impl RunsView {
                 (id.as_str(), run)
             })
             .collect();
-        let mut widths = ColumnWidths::from_runs(&runs, ctx.now);
-        widths.clamp(area.width as usize);
+        use_rows(&rows)
+    }
 
+    fn list_layout(
+        &self,
+        area: Rect,
+        ctx: &RenderContext,
+        rows: &[(&str, &ActiveRun)],
+    ) -> ListLayout {
+        let mut widths = ColumnWidths::from_runs(rows, ctx.now);
+        let panes = ctx
+            .watch_selection
+            .and_then(|_| list_watch_panes(area, widths.natural_width()));
+        let mut table = panes.map_or(area, |(table, _, _)| table);
+        widths.clamp(table.width as usize);
+        let (heading, footer) = Self::table_chrome(table.width, &widths, rows);
+        let heading_height = wrapped_height(&heading, table.width) as u16;
+        let footer_height = line_wrapped_height(&footer, table.width) as u16;
+        let minimum = heading_height
+            .saturating_add(footer_height)
+            .saturating_add(1);
+        let (content, legend) = self.legend_layout(area, minimum);
+        table.height = content.height;
+        let panes = panes.map(|(_, mut divider, mut preview)| {
+            divider.height = content.height;
+            preview.height = content.height;
+            (divider, preview)
+        });
+        ListLayout {
+            prepared: PreparedTable {
+                widths,
+                heading,
+                footer,
+                heading_height,
+                footer_height,
+            },
+            content,
+            legend,
+            table,
+            panes,
+        }
+    }
+
+    fn render_table(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
+        Self::with_list_rows(ctx, |rows| {
+            let layout = self.list_layout(area, ctx, rows);
+            self.render_legend(layout.content, layout.legend, buf);
+            self.paint_table(layout.table, buf, ctx, rows, layout.prepared);
+            if let Some((divider, preview)) = layout.panes {
+                render_watch_divider(divider, buf);
+                self.render_stream(preview, buf, ctx);
+            }
+        });
+    }
+
+    fn table_chrome(
+        width: u16,
+        widths: &ColumnWidths,
+        rows: &[(&str, &ActiveRun)],
+    ) -> (Vec<Line<'static>>, Line<'static>) {
         let header_style = Style::default()
             .fg(DEFAULT_THEME.heading_primary)
             .add_modifier(Modifier::BOLD);
         let subhead_style = Style::default()
             .fg(DEFAULT_THEME.accent_secondary)
             .add_modifier(Modifier::BOLD);
-
-        // Column-header row using the same computed widths.
         let (col_header, _) = widths.line(
             " ",
             ["", "ID", "STAGE", "DEF"],
             DURATION_HEADER,
             &USAGE_HEADERS.map(str::to_string),
         );
-
-        let table_heading = vec![
+        let heading = vec![
             Line::from(Span::styled("  g r e m l i n s", header_style)),
             Line::from(Span::styled(col_header, subhead_style)),
-            motif::streamline_rule_brass(area.width),
+            motif::streamline_rule_brass(width),
         ];
-        let header_wrapped = wrapped_height(&table_heading, area.width) as u16;
-        let running = runs.iter().filter(|(_, r)| r.status == "running").count();
-        let total = runs.len();
-        let counts = format!("  {running} running · {total} total");
+        let running = rows
+            .iter()
+            .filter(|(_, run)| run.status == "running")
+            .count();
+        let counts = format!("  {running} running · {} total", rows.len());
         let hint = "? legend";
-        let gap = (area.width as usize).saturating_sub(counts.width() + hint.width());
-        let mut footer_line = Line::from(Span::styled(
-            counts,
-            Style::default()
-                .fg(DEFAULT_THEME.accent_secondary)
-                .add_modifier(Modifier::BOLD),
-        ));
+        let gap = (width as usize).saturating_sub(counts.width() + hint.width());
+        let mut footer = Line::from(Span::styled(counts, subhead_style));
         if gap > 0 {
-            footer_line.spans.push(Span::raw(" ".repeat(gap)));
-            footer_line.spans.push(Span::styled(
+            footer.spans.push(Span::raw(" ".repeat(gap)));
+            footer.spans.push(Span::styled(
                 hint,
                 Style::default().fg(DEFAULT_THEME.subtle),
             ));
         }
-        let footer_wrapped = line_wrapped_height(&footer_line, area.width) as u16;
-        let (area, legend) = self.legend_layout(
-            area,
-            header_wrapped
-                .saturating_add(footer_wrapped)
-                .saturating_add(1),
-        );
-        self.render_legend(area, legend, buf);
+        (heading, footer)
+    }
+
+    fn paint_table(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        ctx: &RenderContext,
+        runs: &[(&str, &ActiveRun)],
+        prepared: PreparedTable,
+    ) {
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buf[(area.x + x, area.y + y)].reset();
+            }
+        }
+        if area.width == 0 || area.height == 0 {
+            *self.viewport.borrow_mut() = WatchViewport::default();
+            return;
+        }
+
+        let PreparedTable {
+            widths,
+            heading: table_heading,
+            footer: footer_line,
+            heading_height: header_wrapped,
+            footer_height: footer_wrapped,
+        } = prepared;
 
         // Pin the header and footer, and give the run list the space between
         // them. On a one-row viewport the footer wins and the list disappears.
@@ -1547,6 +1642,31 @@ impl RunsView {
     }
 }
 
+fn list_watch_panes(area: Rect, natural_width: usize) -> Option<(Rect, Rect, Rect)> {
+    if area.height == 0 || area.width < 3 || natural_width > (area.width as usize - 3) / 2 {
+        return None;
+    }
+    let width = natural_width as u16;
+    Some((
+        Rect::new(area.x, area.y, width, area.height),
+        Rect::new(area.x + width + 1, area.y, 1, area.height),
+        Rect::new(
+            area.x + width + 3,
+            area.y,
+            area.width - width - 3,
+            area.height,
+        ),
+    ))
+}
+
+fn render_watch_divider(area: Rect, buf: &mut Buffer) {
+    for y in area.y..area.bottom() {
+        buf[(area.x, y)]
+            .set_symbol(motif::glyph::COLUMN)
+            .set_fg(DEFAULT_THEME.code_border);
+    }
+}
+
 fn watch_panes(area: Rect) -> Option<(Rect, Rect, Rect)> {
     if area.width < 5 || area.height == 0 {
         return None;
@@ -1617,11 +1737,7 @@ impl LiveAreaWidget for RunsView {
             (Some(_), Some((tree_area, divider_area, stream_area))) => {
                 self.render_stage_tree(tree_area, buf, ctx);
                 self.render_stream(stream_area, buf, ctx);
-                for y in divider_area.y..divider_area.bottom() {
-                    buf[(divider_area.x, y)]
-                        .set_symbol(motif::glyph::COLUMN)
-                        .set_fg(DEFAULT_THEME.code_border);
-                }
+                render_watch_divider(divider_area, buf);
             }
             (Some(_), None) => self.render_stage_tree(area, buf, ctx),
             (None, _) => self.render_table(area, buf, ctx),
@@ -1698,20 +1814,23 @@ mod tests {
 
     #[test]
     fn watch_body_measurement_matches_painted_layout_without_mutation() {
-        for (width, height) in [
-            (160, 45),
-            (41, 18),
-            (13, 8),
-            (3, 3),
-            (2, 3),
-            (1, 3),
-            (80, 0),
+        for (width, height, following) in [
+            (160, 45, true),
+            (41, 18, true),
+            (13, 8, true),
+            (3, 3, true),
+            (2, 3, true),
+            (1, 3, true),
+            (80, 0, true),
+            (320, 45, false),
+            (320, 8, false),
+            (41, 18, false),
         ] {
             for status in ["running", "done", "error"] {
                 let mut app = App::new();
                 app.on_run_started("long-run-identity".into(), "saved".into(), String::new());
                 app.show_runs();
-                app.watch_following = Some("long-run-identity".into());
+                app.watch_following = following.then(|| "long-run-identity".into());
                 app.active_runs.get_mut("long-run-identity").unwrap().status = status.into();
                 if status == "error" {
                     app.watch_follow_error = Some("a long disconnected message that wraps".into());
@@ -1732,7 +1851,7 @@ mod tests {
                     compose(&mut live, &app, None).unwrap();
                     let buffer = live.backend().buffer();
                     let painted = (0..height)
-                        .filter(|&y| (width / 2..width).any(|x| buffer[(x, y)].symbol() == "z"))
+                        .filter(|&y| (0..width).any(|x| buffer[(x, y)].symbol() == "z"))
                         .count();
                     assert_eq!(
                         measured, painted,
@@ -2096,6 +2215,93 @@ mod tests {
         }
         for y in content.bottom()..area.bottom() {
             assert_ne!(buf[(divider.x, y)].symbol(), "│");
+        }
+    }
+
+    #[test]
+    fn list_preview_geometry_preserves_natural_width() {
+        for (width, preview_width) in [(83, Some(40)), (82, None), (120, Some(77))] {
+            let area = Rect::new(3, 2, width, 8);
+            let expected = preview_width.map(|width| {
+                (
+                    Rect::new(3, 2, 40, 8),
+                    Rect::new(44, 2, 1, 8),
+                    Rect::new(46, 2, width, 8),
+                )
+            });
+            assert_eq!(list_watch_panes(area, 40), expected);
+        }
+    }
+
+    #[test]
+    fn run_list_previews_output_at_its_natural_width() {
+        let mut app = App::new();
+        app.chat_run_id = None;
+        app.on_run_started("run-A".into(), "saved".into(), String::new());
+        app.show_runs();
+        let ctx = render_context(&app, "0");
+        let natural = 46;
+        let mut view = RunsView::new();
+        view.push_stream_line("preview output".into());
+        for legend_open in [false, true] {
+            view.legend_open = legend_open;
+            let area = Rect::new(0, 0, natural * 2 + 3, 16);
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut buf, &ctx);
+            let left = (0..area.height)
+                .map(|y| {
+                    (0..natural)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert!(left[0].contains("g r e m l i n s"));
+            assert!(left[3].contains("▶"));
+            assert!(left[3].contains("run-A"));
+            assert!(left[3].contains("saved"));
+            assert_eq!(buf[(45, 3)].symbol(), "-");
+            let legend_start = (0..area.height).find(|&y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("whole run including pauses")
+            });
+            assert_eq!(legend_start.is_some(), legend_open);
+            let divider_end = legend_start.unwrap_or(area.height);
+            for y in 0..divider_end {
+                assert_eq!(buf[(natural, y)].symbol(), " ");
+                assert_eq!(buf[(natural + 1, y)].symbol(), "│");
+                assert_eq!(buf[(natural + 1, y)].fg, DEFAULT_THEME.code_border);
+                assert_eq!(buf[(natural + 2, y)].symbol(), " ");
+            }
+            let preview_text = (0..divider_end)
+                .map(|y| {
+                    (natural + 3..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(preview_text.contains("preview output"));
+            for y in divider_end..area.bottom() {
+                assert_ne!(buf[(natural + 1, y)].symbol(), "│");
+            }
+            let narrow = Rect::new(0, 0, natural * 2 + 2, 16);
+            let mut buf = Buffer::empty(narrow);
+            view.render(narrow, &mut buf, &ctx);
+            assert!(!dump_buffer(&buf).contains('│'));
+            assert!(!dump_buffer(&buf).contains("preview output"));
+            assert_eq!(buf[(93, 2)].symbol(), "═");
+            assert_eq!(buf[(93, 2)].fg, DEFAULT_THEME.code_border);
+
+            let mut unselected = render_context(&app, "0");
+            unselected.watch_selection = None;
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut buf, &unselected);
+            assert!(!dump_buffer(&buf).contains('│'));
+            assert!(!dump_buffer(&buf).contains("preview output"));
+            assert_eq!(buf[(94, 2)].symbol(), "─");
+            assert_eq!(buf[(94, 2)].fg, DEFAULT_THEME.code_border);
         }
     }
 
@@ -4183,6 +4389,9 @@ mod tests {
                 let mut x = 0;
                 while x < width {
                     let symbol = buf[(x, y)].symbol();
+                    if symbol == "│" {
+                        break;
+                    }
                     text.push_str(symbol);
                     x += UnicodeWidthStr::width(symbol).max(1) as u16;
                 }
