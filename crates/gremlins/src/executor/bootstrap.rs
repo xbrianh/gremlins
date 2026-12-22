@@ -4,14 +4,16 @@
 //! 2. `bootstrap.launch_cmds` — launch-only, `{var}`-substituted shell commands.
 //! 3. `bootstrap.cmds` — per-worktree shell setup, including forks.
 //! 4. `bootstrap.outputs` — launch-only registration of command outputs.
+//!
+//! This module owns ordering, source defaults and shell execution. Gremlin owns
+//! eligibility in `gremlin::runtime`, source interpretation via `bind_argument`,
+//! and private output checkout preparation/import in `gremlin::bootstrap_outputs`.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, ProcError};
 use crate::core::text::{truncate, truncate_tail};
-use crate::executor::checkout::Checkout;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::contracts::StreamWriter;
 use crate::executor::RunError;
@@ -200,43 +202,11 @@ pub async fn run_definition_bootstrap(
         }
 
         if !bootstrap.outputs.is_empty() {
-            let keys = bootstrap
-                .outputs
-                .iter()
-                .map(|(name, uri)| {
-                    Uri::parse(uri)
-                        .map(|uri| uri.to_string())
-                        .map_err(|error| output_failed(name, error.to_string()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
             output_checkout = Some(
-                Checkout::new(gremlin.state.store_ref(), &keys)
-                    .await
-                    .map_err(|error| RunError::BootstrapFailed {
-                        exit_code: 1,
-                        stderr: format!(
-                            "bootstrap outputs {:?}: {error}",
-                            bootstrap.outputs.keys().collect::<Vec<_>>()
-                        ),
-                    })?,
+                gremlin
+                    .prepare_bootstrap_outputs(&bootstrap.outputs, &mut values)
+                    .await?,
             );
-        }
-
-        // Output slots are launch-only substitutions, never stage inputs.
-        for (name, uri_str) in &bootstrap.outputs {
-            let failed = |error: String| output_failed(name, error);
-            let uri = Uri::parse(uri_str).map_err(|error| failed(error.to_string()))?;
-            let path = output_checkout
-                .as_ref()
-                .expect("declared outputs have a checkout")
-                .path_for_uri(&uri)
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-            let name = name.strip_suffix('?').unwrap_or(name);
-            let value = path;
-            values.insert(name.to_owned(), value.clone());
-            values.insert(name.replace('-', "_"), value.clone());
-            values.insert(name.replace('_', "-"), value);
         }
 
         let shell_cmds: Vec<String> = bootstrap
@@ -262,61 +232,10 @@ pub async fn run_definition_bootstrap(
             bootstrap.outputs.len()
         );
         log::info!("{msg}");
-        gremlin
-            .import_bootstrap_outputs(checkout, &bootstrap.outputs)
-            .await?;
+        gremlin.import_bootstrap_outputs(checkout).await?;
     }
 
     Ok(())
-}
-
-fn output_failed(name: &str, error: String) -> RunError {
-    RunError::BootstrapFailed {
-        exit_code: 1,
-        stderr: format!("bootstrap output {name:?}: {error}"),
-    }
-}
-
-impl Gremlin {
-    async fn import_bootstrap_outputs(
-        &self,
-        checkout: &Checkout,
-        outputs: &HashMap<String, String>,
-    ) -> Result<(), RunError> {
-        let store = self.state.store_ref();
-        for (name, uri_str) in outputs {
-            let failed = |error: String| output_failed(name, error);
-            let uri = Uri::parse(uri_str).map_err(|e| failed(e.to_string()))?;
-            let path = checkout
-                .path_for_uri(&uri)
-                .await
-                .map_err(|e| failed(e.to_string()))?;
-            match std::fs::metadata(&path) {
-                Ok(metadata) if metadata.is_file() => {}
-                Ok(_) => {
-                    return Err(failed(format!(
-                        "artifact {uri_str:?} at {path} is not a file"
-                    )));
-                }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound && name.ends_with('?') =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    return Err(failed(format!(
-                        "cannot inspect artifact {uri_str:?} at {path}: {error}"
-                    )));
-                }
-            }
-            store
-                .copy_into_registry(&uri, Path::new(&path))
-                .await
-                .map_err(|e| failed(e.to_string()))?;
-        }
-
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------

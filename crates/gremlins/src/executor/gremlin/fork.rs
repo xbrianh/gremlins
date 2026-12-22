@@ -15,6 +15,14 @@ use crate::executor::{str_field, RunError};
 use crate::model_uri::ModelURI;
 
 impl Gremlin {
+    /// Compute the complete child model scope before fork commands can run.
+    pub(in crate::executor) fn parallel_child_scope(&self, usage_scope: &str) -> String {
+        crate::executor::stage_boundary::stage_key(
+            &self.state.read_str("model_stage_prefix"),
+            usage_scope,
+        )
+    }
+
     pub(super) async fn select_child_inputs(
         store: &dyn StateStore,
         requested: &[String],

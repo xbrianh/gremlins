@@ -25,9 +25,19 @@
 //! on top afterwards — a script can shape the environment but can never
 //! redirect the harness's own paths.
 
+mod bootstrap_outputs;
+mod conversations;
+pub(in crate::executor) use conversations::pipeline_conversation_uri;
+#[cfg(test)]
+mod agent_fixtures;
 mod compaction;
 mod definition_read;
 mod history;
+#[cfg(test)]
+mod parallel_run_fixtures;
+mod primitives;
+#[cfg(test)]
+mod run_fixtures;
 #[cfg(test)]
 pub(in crate::executor) use history::{
     materialize as materialize_history, prepare as prepare_history_append, read_planning_state,
@@ -92,7 +102,6 @@ use super::chat_conversation::{
 use super::run::RunCompletion;
 use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
-use crate::clients::client::Client;
 use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::config;
@@ -423,11 +432,6 @@ pub struct Gremlin {
     pub(crate) run_log: Option<super::run_log::RunLog>,
 }
 
-pub(in crate::executor) enum AgentConversationScope {
-    Chat,
-    Pipeline(Option<String>),
-}
-
 /// Completed direct execution, retaining its exact backing and temporary resources.
 /// Artifact reads observe that backing at call time, not a frozen output snapshot.
 #[must_use]
@@ -499,13 +503,27 @@ impl Gremlin {
             &[crate::clients::conversation::RetainedContent],
         ),
     ) {
-        let (messages, _, retained) =
+        self.assert_chat_transcript_with_context(|messages, _, retained| {
+            assertion(messages, retained);
+        })
+        .await;
+    }
+
+    async fn assert_chat_transcript_with_context(
+        &self,
+        assertion: impl FnOnce(
+            &[rig_core::completion::Message],
+            Option<&crate::clients::compaction::ResolvedRequestContext>,
+            &[crate::clients::conversation::RetainedContent],
+        ),
+    ) {
+        let (messages, context, retained) =
             super::chat_conversation::read_chat_conversation_with_context(
                 self.state.store_ref(),
                 None,
             )
             .await;
-        assertion(&messages, &retained);
+        assertion(&messages, context.as_ref(), &retained);
     }
 
     pub(in crate::executor) fn assert_selected_successor(&self, expected_definition: &[u8]) {
@@ -1198,23 +1216,6 @@ impl Gremlin {
         checkpoint.get("kind").and_then(Value::as_str) == Some("chat")
     }
 
-    pub(in crate::executor) fn agent_conversation_scope(&self) -> AgentConversationScope {
-        let checkpoint = self
-            .state
-            .store_ref()
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .unwrap_or_default();
-        if Self::checkpoint_is_chat(&checkpoint) {
-            return AgentConversationScope::Chat;
-        }
-        let path = match state::projection::borrowed_field(&checkpoint, "model_stage_path") {
-            Some(Value::String(path)) if !path.is_empty() => Some(path),
-            _ => None,
-        };
-        AgentConversationScope::Pipeline(path)
-    }
-
     fn is_chat_for_claimed_resume(&self) -> bool {
         let checkpoint = self
             .state
@@ -1276,21 +1277,6 @@ impl Gremlin {
                 .store_ref()
                 .read_blob(FINISHED_MARKER)
                 .is_ok_and(|marker| marker.is_empty())
-    }
-
-    /// Adapt a live executor to the model resolution inputs.
-    pub(crate) fn resolve_client(
-        &self,
-        stage: &ExecutorStage,
-        enclosing_model: Option<&ModelURI>,
-    ) -> Result<Client, RunError> {
-        super::model_resolution::resolve_client_with_context(
-            stage,
-            &self.runtime_config,
-            self.state.store_ref(),
-            self.definition.default_model(),
-            enclosing_model,
-        )
     }
 
     pub(in crate::executor) fn install_registered_run_log(&mut self) -> super::run_log::RunLog {

@@ -1,3 +1,9 @@
+//! Exec leaf preparation, shell execution and checkout output verification.
+//!
+//! Gremlin owns backing access and checkout selection in `gremlin::primitives`.
+//! `run_exec` supplies invocation context and orchestrates worker publication;
+//! these helpers use narrow artifact readers, local checkout paths and log writers.
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -10,7 +16,7 @@ use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
-use crate::executor::state::contracts::{StateStore, StreamWriter};
+use crate::executor::state::contracts::{ArtifactRead, StreamWriter};
 use crate::executor::vars;
 use crate::executor::RunError;
 use tokio::sync::mpsc;
@@ -148,7 +154,7 @@ pub struct ExecPrepared {
 /// placeholder with the active invocation's correlation ID.
 pub(in crate::executor) async fn prepare_exec(
     exec: &Exec,
-    main_state: &dyn StateStore,
+    main_state: &(impl ArtifactRead + ?Sized),
     local_state: &Checkout,
     loop_iter: &str,
     framework_subs: &HashMap<String, String>,
@@ -199,7 +205,7 @@ pub(in crate::executor) async fn prepare_exec(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && StateStore::data_uri(main_state, &uri_str).await.is_ok() {
+        if !optional && ArtifactRead::data_uri(main_state, &uri_str).await.is_ok() {
             return Err(ExecError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -402,7 +408,7 @@ pub(in crate::executor) async fn commit_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::contracts::ArtifactRead;
+    use crate::executor::state::contracts::StateStore;
     use crate::executor::state::FileSystemStateStore;
     use std::fs;
     use std::path::Path;

@@ -1,14 +1,13 @@
 //! Agent stage runner.
 //!
-//! [`run_agent`] drives a single agent stage: it resolves the client and task
-//! models, prepares the agent, runs the client, records token usage, persists
-//! chat conversation turns, and commits the produced artifacts.
-//!
-//! Persisted chat turns and compaction storage live in `chat_conversation`.
+//! Consumes the worker-resolved client and optional retained preparation, merges
+//! task models, runs the client, records usage and verifies produced artifacts.
+//! Gremlin owns checkout preparation, conversation scope/restore/persistence and
+//! output publication in `gremlin::{primitives, conversations, progress}`.
+//! `chat_conversation` supplies chat serialization and storage helpers.
 
 use std::collections::HashMap;
 
-use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::agent::done_assess::DoneAssessment;
 use crate::clients::backend::{ClientError, RunParams};
 #[cfg(test)]
@@ -19,62 +18,21 @@ use crate::clients::protocol::UsageStats;
 use crate::config;
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, EventContext, EventKind, EventRoute};
-use crate::executor::agent_runner::{
-    agent_commit_err, agent_prepare_err, commit_agent, prepare_agent,
-};
-use crate::executor::chat_conversation::{
-    chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
-    persist_chat_conversation_replacement_with_context,
-    persist_chat_conversation_turn_with_context, restore_chat_snapshot, ChatTurnHistory,
-};
+use crate::executor::agent_runner::{agent_commit_err, commit_agent};
 #[cfg(test)]
-use crate::executor::chat_conversation::{
-    conversation_uri, persist_chat_conversation_turn, persist_compacted_conversation_with_context,
-    read_chat_conversation_with_context,
-};
-use crate::executor::checkout::Checkout;
-use crate::executor::gremlin::{AgentConversationScope, Gremlin};
+use crate::executor::chat_conversation::messages_from_conversation;
+use crate::executor::gremlin::Gremlin;
 use crate::executor::{stage_failed, RunError};
 #[cfg(test)]
 use crate::model_uri::ModelURI;
 use crate::task_kind::TaskKind;
 use indexmap::IndexMap;
+#[cfg(test)]
 use rig_core::completion::Message;
 
 // ---------------------------------------------------------------------------
 // Agent
 // ---------------------------------------------------------------------------
-
-pub(super) fn pipeline_conversation_uri(loop_iter: &str, stage_path: &str) -> String {
-    let key = serde_json::to_vec(&(loop_iter, stage_path)).expect("string tuple serializes");
-    // Preserve existing recoverable checkpoint names; hash only names that
-    // would exceed the filesystem component limit (including `.json`).
-    let key: String = if key.len() <= (255 - ".json".len()) / 2 {
-        key.iter().map(|byte| format!("{byte:02x}")).collect()
-    } else {
-        use sha2::{Digest, Sha256};
-        format!("sha256-{:x}", Sha256::digest(key))
-    };
-    format!("artifact://agent-conversation/{key}.json")
-}
-
-async fn pipeline_history(
-    store: &dyn crate::executor::state::contracts::StateStore,
-    uri: &str,
-) -> Result<Option<Vec<Message>>, RunError> {
-    match crate::executor::state::contracts::optional_content(store, uri).await {
-        Ok(Some(json)) => {
-            let messages = messages_from_conversation(&json).map_err(|error| {
-                RunError::Message(format!("conversation artifact {uri} unparseable: {error}"))
-            })?;
-            Ok((!messages.is_empty()).then_some(messages))
-        }
-        Ok(None) => Ok(None),
-        Err(error) => Err(RunError::Message(format!(
-            "failed to read conversation artifact {uri}: {error}"
-        ))),
-    }
-}
 
 /// Merge task-model layers into a kind-keyed map.
 pub(crate) fn resolve_task_models(
@@ -115,29 +73,8 @@ pub(crate) async fn run_agent_with_client(
         unreachable!("run_agent is only called for agent stages")
     };
 
-    let (is_chat, pipeline_uri) = match gremlin.agent_conversation_scope() {
-        AgentConversationScope::Chat => (true, None),
-        AgentConversationScope::Pipeline(path) => (
-            false,
-            path.map(|path| pipeline_conversation_uri(&gremlin.loop_iter, &path)),
-        ),
-    };
-    if gremlin.resume_cursor.is_none() {
-        if let Some(uri) = &pipeline_uri {
-            // A fresh execution owns this structural slot even if setup or the
-            // backend stops before it can save a replacement checkpoint.
-            let uri = crate::artifacts::uri::Uri::parse(uri)
-                .map_err(|error| stage_failed(&agent.name, error))?;
-            let json = conversation_to_json(&[], None)
-                .map_err(|error| stage_failed(&agent.name, error))?;
-            gremlin
-                .state
-                .store_ref()
-                .write_bound_bytes(&uri, json.as_bytes())
-                .await
-                .map_err(|error| stage_failed(&agent.name, error))?;
-        }
-    }
+    let mut conversation_scope = gremlin.begin_agent_conversation(&agent.name).await?;
+    let is_chat = conversation_scope.is_chat();
 
     let task_models_by_kind =
         if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
@@ -171,35 +108,12 @@ pub(crate) async fn run_agent_with_client(
     let corr_id = invocation.corr_id();
     let framework_subs = gremlin.framework_subs(&agent.name);
     let loop_iter = gremlin.loop_iter.clone();
-
     let (mut prepared, mut checkout) = match preparation {
         Some(preparation) => preparation,
         None => {
-            let checkout_keys = collect_checkout_keys(
-                gremlin.state.store_ref(),
-                &agent.interpolation_map,
-                &agent.outputs_map,
-                &agent.options,
-                &loop_iter,
-                &framework_subs,
-            )
-            .await
-            .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
-
-            let checkout = Checkout::new(gremlin.state.store_ref(), &checkout_keys)
-                .await
-                .map_err(|error| stage_failed(&agent.name, error))?;
-
-            let prepared = prepare_agent(
-                agent,
-                gremlin.state.store_ref(),
-                &checkout,
-                &loop_iter,
-                &framework_subs,
-            )
-            .await
-            .map_err(|e| agent_prepare_err(e, &agent.name))?;
-            (prepared, checkout)
+            gremlin
+                .prepare_agent_primitive(agent, &framework_subs, &loop_iter)
+                .await?
         }
     };
 
@@ -240,37 +154,9 @@ pub(crate) async fn run_agent_with_client(
         crate::clients::agent::task::build_task_selector(task_model_factory, &task_models_by_kind)
     };
 
-    let chat_turn: Option<usize> = chat_turn_from_stage_name(&agent.name);
-
-    // Messages from turns before the current one — the canonical baseline
-    // used for diff computation on rollback.
-    let mut current_replacement = false;
-    let mut canonical_prefix: Vec<Message> = Vec::new();
-    let mut initial_retained_content = Vec::new();
-    let verbatim_history = if is_chat {
-        let Some(current_turn) = chat_turn else {
-            return Err(RunError::Message(format!(
-                "chat stage name '{}' does not contain a valid turn number",
-                agent.name
-            )));
-        };
-
-        let (messages, prefix_len, retained) =
-            restore_chat_snapshot(gremlin.state.store_ref(), current_turn).await?;
-        current_replacement = matches!(prefix_len, ChatTurnHistory::Replacement);
-        canonical_prefix.extend_from_slice(&messages[..prefix_len.committed_prefix_len()]);
-        initial_retained_content = retained;
-        (!messages.is_empty()).then_some(messages)
-    } else if gremlin.resume_cursor.is_some() {
-        // The dispatcher consumes pending frames; the structural key, not the
-        // remaining cursor or a retry attempt, identifies this leaf's history.
-        match &pipeline_uri {
-            Some(uri) => pipeline_history(gremlin.state.store_ref(), uri).await?,
-            None => None,
-        }
-    } else {
-        None
-    };
+    let (verbatim_history, mut initial_retained_content) = gremlin
+        .restore_agent_conversation(&mut conversation_scope, &agent.name)
+        .await?;
 
     if gremlin.runtime_config.clear_scratchpad
         && !(gremlin.resume_cursor.is_some() && verbatim_history.is_some())
@@ -468,64 +354,14 @@ pub(crate) async fn run_agent_with_client(
             turns = completed.token_usage.as_ref().map(|u| u.turns).unwrap_or(0)
         )));
 
-        if is_chat {
-            if let (Some(conversation), Some(turn_num)) = (&completed.conversation, chat_turn) {
-                if conversation.compacted_prefix() || current_replacement {
-                    let messages = conversation.messages();
-                    if let Err(e) = persist_chat_conversation_replacement_with_context(
-                        gremlin.state.store_ref(),
-                        turn_num,
-                        &messages,
-                        conversation.request_context(),
-                        conversation.retained_content(),
-                    )
-                    .await
-                    {
-                        log::warn!("chat: failed to persist compacted conversation: {e}");
-                    }
-                } else {
-                    let messages = conversation.messages();
-                    let diff: Vec<Message> =
-                        if canonical_prefix.is_empty() || messages.len() < canonical_prefix.len() {
-                            messages.clone()
-                        } else {
-                            let cp = &messages[..canonical_prefix.len()];
-                            let same = serde_json::to_string(cp).unwrap_or_default()
-                                == serde_json::to_string(&canonical_prefix).unwrap_or_default();
-                            if same {
-                                messages[canonical_prefix.len()..].to_vec()
-                            } else {
-                                messages.clone()
-                            }
-                        };
-                    if let Err(e) = persist_chat_conversation_turn_with_context(
-                        gremlin.state.store_ref(),
-                        turn_num,
-                        &diff,
-                        conversation.request_context(),
-                        conversation.retained_content(),
-                    )
-                    .await
-                    {
-                        log::warn!("chat: failed to persist conversation turn {turn_num}: {e}");
-                    }
-                }
-            }
-        }
-
-        if let Some(pipeline_uri) = &pipeline_uri {
-            if let Some(conversation) = &completed.conversation {
-                let json = conversation_to_json(&conversation.messages(), None)
-                    .map_err(|error| stage_failed(&prepared.name, error))?;
-                let uri = crate::artifacts::uri::Uri::parse(pipeline_uri)
-                    .map_err(|error| stage_failed(&prepared.name, error))?;
-                gremlin
-                    .state
-                    .store_ref()
-                    .write_bound_bytes(&uri, json.as_bytes())
-                    .await
-                    .map_err(|error| stage_failed(&prepared.name, error))?;
-            }
+        if let Some(conversation) = &completed.conversation {
+            gremlin
+                .persist_agent_conversation(
+                    &conversation_scope,
+                    conversation.as_ref(),
+                    &prepared.name,
+                )
+                .await?;
         }
 
         if gremlin
@@ -571,21 +407,14 @@ pub(crate) async fn run_agent_with_client(
 
     // Normalize early and late cancellations alike, even after a replacement write.
     // Earlier artifacts keep signed history; only this prompt and original retention survive.
-    if matches!(&result, Err(RunError::Cancelled)) && is_chat {
-        if let Some(turn_num) = chat_turn {
-            let messages = [Message::user(prepared.user_prompt(guidance.as_ref()))];
-            if let Err(e) = persist_chat_conversation_turn_with_context(
-                gremlin.state.store_ref(),
-                turn_num,
-                &messages,
-                None,
+    if matches!(&result, Err(RunError::Cancelled)) {
+        gremlin
+            .cancel_agent_conversation(
+                &conversation_scope,
+                || prepared.user_prompt(guidance.as_ref()),
                 &initial_retained_content,
             )
-            .await
-            {
-                log::warn!("chat: failed to persist conversation on cancel: {e}");
-            }
-        }
+            .await;
     }
     result
 }
@@ -647,7 +476,6 @@ mod tests {
         assert_no_chat_balances, bind_prompt_tokens_assertion,
     };
     use crate::executor::stage_boundary::StageInvocation;
-    use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::test_harness::{usage_rows as recorded_rows, GremlinBuilder};
     use crate::test_support::{assert_contains, within, Sandbox, Subscription};
     use fixtures::*;
@@ -740,16 +568,7 @@ mod tests {
         }
 
         let mut fixture = RunFixture::new(chat_gremlin());
-        let store = fixture.gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().unwrap();
-        let mut state = snapshot.decode_object().unwrap();
-        state.insert("kind".into(), json!("chat"));
-        assert!(matches!(
-            store
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                .unwrap(),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        ));
+        fixture.gremlin.arrange_agent_chat();
         let spec = "anthropic/retained-chat-persistence";
         fixture.backend(
             spec,
@@ -805,7 +624,10 @@ mod tests {
             None,
         );
         let id = fixture.gremlin.id.to_string();
-        let store = fixture.gremlin.state.store_handle();
+        let assert_compacted = fixture.gremlin.bind_agent_compacted_chat_assertion(
+            serde_json::from_value(interrupted["retained_content"].clone()).unwrap(),
+            SUMMARY,
+        );
         let gremlin = registry
             .register_chat_gremlin(id.clone(), fixture.gremlin, supervisor::CancelToken::new())
             .await;
@@ -814,32 +636,7 @@ mod tests {
         let response = supervisor::handle_compact(&serde_json::Value::Null, &session).await;
         assert_eq!(response["type"], "ok", "{response}");
         assert_eq!(response["strategy"], "Local", "{response}");
-        let saved: serde_json::Value = serde_json::from_str(
-            &ArtifactRead::content(store.as_ref(), &conversation_uri(1), None)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(saved["retained_content"], interrupted["retained_content"]);
-        let (history, _, retained) =
-            read_chat_conversation_with_context(store.as_ref(), None).await;
-        assert_eq!(
-            retained,
-            vec![RetainedContent {
-                key: "retained:example".into(),
-                text: REQUESTED.into()
-            }]
-        );
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0], Message::assistant(SUMMARY));
-        let Message::User { content } = &history[1] else {
-            panic!("expected retained content in a user message");
-        };
-        let contents: Vec<_> = content.iter().collect();
-        let [rig_core::message::UserContent::Text(text)] = contents.as_slice() else {
-            panic!("expected one user text");
-        };
-        assert!(text.text.contains(REQUESTED));
+        assert_compacted.await;
         session.teardown(true).await;
     }
 
@@ -854,40 +651,41 @@ mod tests {
         }))
         .unwrap();
         let messages = vec![Message::user("committed"), Message::assistant("answer")];
-        let store = gremlin.state.store_ref();
         for compact in [false, true] {
-            let retained = Some(context.clone());
             if compact {
-                persist_compacted_conversation_with_context(store, &messages, retained, &[]).await
+                gremlin
+                    .arrange_compacted_agent_chat(&messages, Some(context.clone()))
+                    .await;
             } else {
-                persist_chat_conversation_turn_with_context(store, 1, &messages, retained, &[])
-                    .await
-                    .map(|_| ())
+                gremlin
+                    .arrange_chat_turn(1, &messages, Some(context.clone()))
+                    .await;
             }
-            .unwrap();
-            let (restored, retained) = restored_chat(&gremlin).await;
-            if !compact {
-                assert_json_eq(restored, &messages);
-            }
-            assert_json_eq(retained, &context);
+            gremlin
+                .assert_agent_chat_transcript_and_context(&messages, Some(&context))
+                .await;
             let replacements = if compact {
                 vec![(1, messages.clone(), false)]
             } else {
                 vec![(2, vec![], true), (2, vec![Message::user("legacy")], false)]
             };
+            let mut expected_messages = messages.clone();
             for (turn, replacement, retains_context) in replacements {
-                persist_chat_conversation_turn(store, turn, &replacement)
-                    .await
-                    .unwrap();
-                assert_eq!(restored_chat(&gremlin).await.1.is_some(), retains_context);
+                gremlin.arrange_chat_turn(turn, &replacement, None).await;
+                // Compaction clears later turns; ordinary turns append to committed history.
+                if compact {
+                    expected_messages = replacement;
+                } else {
+                    expected_messages.extend(replacement);
+                }
+                gremlin
+                    .assert_agent_chat_transcript_and_context(
+                        &expected_messages,
+                        retains_context.then_some(&context),
+                    )
+                    .await;
             }
         }
-    }
-
-    async fn restored_chat(gremlin: &Gremlin) -> (Vec<Message>, Option<ResolvedRequestContext>) {
-        let (messages, context, _) =
-            read_chat_conversation_with_context(gremlin.state.store_ref(), None).await;
-        (messages, context)
     }
 
     struct RunFixture {
@@ -1066,16 +864,7 @@ mod tests {
     #[tokio::test]
     async fn agent_lifecycle_logs_use_model_context_without_text_prefixes() {
         let mut fixture = RunFixture::new(chat_gremlin());
-        let store = fixture.gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().unwrap();
-        let mut state = snapshot.decode_object().unwrap();
-        state.insert("kind".into(), json!("chat"));
-        assert!(matches!(
-            store
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                .unwrap(),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        ));
+        fixture.gremlin.arrange_agent_chat();
         fixture.backend(
             "openai/lifecycle-log-context",
             usage_backend(UsageMode::Reported, Outcome::Success),
@@ -1415,17 +1204,7 @@ mod tests {
     async fn chat_real_loop_correction_and_next_turn_usage() {
         within(30, "real loop correction and next turn", async {
             let mut fixture = RunFixture::new(chat_gremlin());
-            let store = fixture.gremlin.state.store_ref();
-            let snapshot = store.read_checkpoint().unwrap();
-            let mut state = snapshot.decode_object().unwrap();
-            state.insert("kind".into(), json!("chat"));
-            state.insert("token_usage".into(), json!({"prompt_tokens": 900}));
-            assert!(matches!(
-                store
-                    .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                    .unwrap(),
-                crate::executor::state::contracts::CheckpointWrite::Applied
-            ));
+            fixture.gremlin.arrange_agent_chat_prompt_tokens(900);
             let backend = usage_backend(
                 UsageMode::Native(Some(fixture.gremlin.execution_inputs.clone())),
                 Outcome::Success,
@@ -1454,9 +1233,9 @@ mod tests {
                     pending.is_none(),
                     "completed invocation must reject corrections"
                 );
-                let (history, _) = restored_chat(gremlin).await;
-                let history = serde_json::to_string(&history).unwrap();
-                assert_eq!(history.matches(SESSION_CHAT_CORRECTION).count(), 1);
+                gremlin
+                    .assert_agent_chat_correction_count(SESSION_CHAT_CORRECTION, 1)
+                    .await;
                 assert_eq!(events.terminal, 1);
                 assert_eq!(events.live.last(), Some(&if turn == 1 { 50 } else { 20 }));
                 assert_eq!(native_prompt_tokens(gremlin), Some(native_tokens));
@@ -1479,19 +1258,7 @@ mod tests {
             {
                 let mut fixture = RunFixture::new(chat_gremlin());
                 if is_chat {
-                    let store = fixture.gremlin.state.store_ref();
-                    let snapshot = store.read_checkpoint().unwrap();
-                    let mut state = snapshot.decode_object().unwrap();
-                    state.insert("kind".into(), json!("chat"));
-                    assert!(matches!(
-                        store
-                            .replace_checkpoint(
-                                snapshot.version(),
-                                &serde_json::to_vec(&state).unwrap(),
-                            )
-                            .unwrap(),
-                        crate::executor::state::contracts::CheckpointWrite::Applied
-                    ));
+                    fixture.gremlin.arrange_agent_chat();
                 }
                 let backend = usage_backend(UsageMode::Native(None), Outcome::Success);
                 fixture.backend("anthropic/native-done-barrier", backend);
@@ -1524,16 +1291,7 @@ mod tests {
     #[tokio::test]
     async fn chat_corrupt_usage_history_fails_before_backend_request() {
         let mut fixture = RunFixture::new(chat_gremlin());
-        let store = fixture.gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().unwrap();
-        let mut state = snapshot.decode_object().unwrap();
-        state.insert("kind".into(), json!("chat"));
-        assert!(matches!(
-            store
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                .unwrap(),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        ));
+        fixture.gremlin.arrange_agent_chat();
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         fixture.backend("anthropic/session-chat-corrupt-history", backend.clone());
         let accounting = crate::executor::accounting_test_support::PinnedAccounting::open(
@@ -1549,16 +1307,7 @@ mod tests {
     async fn chat_native_failure_flushes_corrected_and_task_usage_before_error() {
         within(30, "native failure accounting", async {
             let mut fixture = RunFixture::new(chat_gremlin());
-            let store = fixture.gremlin.state.store_ref();
-            let snapshot = store.read_checkpoint().unwrap();
-            let mut state = snapshot.decode_object().unwrap();
-            state.insert("kind".into(), json!("chat"));
-            assert!(matches!(
-                store
-                    .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                    .unwrap(),
-                crate::executor::state::contracts::CheckpointWrite::Applied
-            ));
+            fixture.gremlin.arrange_agent_chat();
             for (outcome, turns) in [(Outcome::Failure, 1), (Outcome::Success, 2)] {
                 let backend = usage_backend(UsageMode::Reported, outcome);
                 fixture.backend("anthropic/session_chat-failed-usage", backend.clone());
@@ -1616,16 +1365,7 @@ mod tests {
 
     async fn assert_cancelled_chat_recovery(_name: &str, retry: bool) {
         let mut fixture = RunFixture::new(chat_gremlin());
-        let store = fixture.gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().unwrap();
-        let mut state = snapshot.decode_object().unwrap();
-        state.insert("kind".into(), json!("chat"));
-        assert!(matches!(
-            store
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                .unwrap(),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        ));
+        fixture.gremlin.arrange_agent_chat();
         clear_model_selection(&mut fixture.gremlin);
         let backend = Arc::new(ChatCancellationBackend::default());
         fixture.backend(&format!("openai/chat-cancel-{_name}"), backend.clone());

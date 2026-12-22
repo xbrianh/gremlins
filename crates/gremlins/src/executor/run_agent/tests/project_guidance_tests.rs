@@ -151,16 +151,7 @@ async fn project_guidance_is_not_reseeded_after_automatic_compaction() {
             "Perform the pipeline task."
         };
         let node = if chat {
-            let store = fixture.gremlin.state.store_ref();
-            let snapshot = store.read_checkpoint().unwrap();
-            let mut state = snapshot.decode_object().unwrap();
-            state.insert("kind".into(), json!("chat"));
-            assert!(matches!(
-                store
-                    .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                    .unwrap(),
-                crate::executor::state::contracts::CheckpointWrite::Applied
-            ));
+            fixture.gremlin.arrange_agent_chat();
             chat_stages(&mut fixture, &model, [task]).await.remove(0)
         } else {
             StaticDefinition::stub().convert_stage(
@@ -227,16 +218,7 @@ async fn project_guidance_orders_pipeline_prompt_and_only_seeds_first_chat_turn(
     assert_eq!(texts.len(), 1);
     assert_guided_prompt(&texts[0], "Perform the pipeline task.");
 
-    let store = fixture.gremlin.state.store_ref();
-    let snapshot = store.read_checkpoint().unwrap();
-    let mut state = snapshot.decode_object().unwrap();
-    state.insert("kind".into(), json!("chat"));
-    assert!(matches!(
-        store
-            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-            .unwrap(),
-        crate::executor::state::contracts::CheckpointWrite::Applied
-    ));
+    fixture.gremlin.arrange_agent_chat();
     let stages = chat_stages(&mut fixture, &model, [CHAT_A, CHAT_B]).await;
     for stage in &stages {
         execute_node(&mut fixture, stage).await;

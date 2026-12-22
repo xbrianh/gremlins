@@ -1,3 +1,9 @@
+//! Agent leaf preparation and checkout output verification.
+//!
+//! Uses narrow artifact readers and a local checkout, not worker policy.
+//! Gremlin selects the client and prepares the checkout in `gremlin::primitives`;
+//! `run_agent` orchestrates execution and calls worker conversation/publication ops.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +14,7 @@ use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
 use crate::definition::Agent;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::contracts::StateStore;
+use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::vars;
 use crate::executor::RunError;
 
@@ -124,7 +130,7 @@ impl From<ResolveError> for AgentError {
 
 pub(in crate::executor) async fn prepare_agent(
     agent: &Agent,
-    main_state: &dyn StateStore,
+    main_state: &(impl ArtifactRead + ?Sized),
     local_state: &Checkout,
     loop_iter: &str,
     framework_subs: &HashMap<String, String>,
@@ -180,7 +186,7 @@ pub(in crate::executor) async fn prepare_agent(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && StateStore::data_uri(main_state, &uri_str).await.is_ok() {
+        if !optional && ArtifactRead::data_uri(main_state, &uri_str).await.is_ok() {
             return Err(AgentError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -363,7 +369,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use crate::executor::state::contracts::ArtifactRead;
+    use crate::executor::state::contracts::StateStore;
     use crate::executor::state::FileSystemStateStore;
 
     async fn checkout_for_agent(

@@ -1,17 +1,15 @@
 //! Exec stage runner.
 //!
-//! [`run_exec`] drives a single exec stage from preparation through shell
-//! execution to artifact commit.
+//! [`run_exec`] orchestrates worker-owned preparation and log access, shell
+//! execution, checkout verification and worker-owned output publication.
+//! Backing access and checkout selection live in `gremlin::primitives`; leaf
+//! preparation, shell mechanics and verification live in `exec_runner`.
 
 use indexmap::IndexMap;
 
-use crate::artifacts::resolve::collect_checkout_keys;
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, EventKind};
-use crate::executor::checkout::Checkout;
-use crate::executor::exec_runner::{
-    commit_exec, exec_commit_err, exec_prepare_err, prepare_exec, run_shell,
-};
+use crate::executor::exec_runner::{commit_exec, exec_commit_err, run_shell};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
@@ -44,31 +42,9 @@ pub(crate) async fn run_exec(
     let msg = "exec: preparing".to_string();
     emit_corr_event(&invocation.corr_id(), EventKind::info(msg));
 
-    // Compute checkout keys from outputs_map + filepath interpolation map.
-    let checkout_keys = collect_checkout_keys(
-        gremlin.state.store_ref(),
-        &exec.interpolation_map,
-        &exec.outputs_map,
-        &exec.options,
-        &loop_iter,
-        &framework_subs,
-    )
-    .await
-    .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
-
-    let mut checkout = Checkout::new(gremlin.state.store_ref(), &checkout_keys)
-        .await
-        .map_err(|error| RunError::stage_failed(&exec.name, error))?;
-
-    let mut prepared = prepare_exec(
-        exec,
-        gremlin.state.store_ref(),
-        &checkout,
-        &loop_iter,
-        &framework_subs,
-    )
-    .await
-    .map_err(|e| exec_prepare_err(e, &exec.name))?;
+    let (mut prepared, mut checkout) = gremlin
+        .prepare_exec_primitive(exec, &framework_subs, &loop_iter)
+        .await?;
 
     prepared.cwd = gremlin.cwd();
     prepared.artifact_dir = checkout.artifact_dir().to_path_buf();

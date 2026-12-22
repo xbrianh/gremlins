@@ -3,16 +3,7 @@ use super::*;
 #[tokio::test]
 async fn request_cache_key_survives_chat_submissions_but_not_new_chats() {
     let mut fixture = RunFixture::new(chat_gremlin());
-    let store = fixture.gremlin.state.store_ref();
-    let snapshot = store.read_checkpoint().unwrap();
-    let mut state = snapshot.decode_object().unwrap();
-    state.insert("kind".into(), json!("chat"));
-    assert!(matches!(
-        store
-            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-            .unwrap(),
-        crate::executor::state::contracts::CheckpointWrite::Applied
-    ));
+    fixture.gremlin.arrange_agent_chat();
     let spec = "openai/executor-chat-cache-lifetime";
     let model = ModelURI::parse(spec).unwrap();
     let backend = request_backend(3);

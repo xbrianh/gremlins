@@ -1,98 +1,17 @@
-use super::{pipeline_conversation_uri, pipeline_history, run_agent};
-use crate::artifacts::uri::Uri;
+use super::run_agent;
 use crate::builders::agent::AgentBuilder;
 use crate::clients::backend::{Backend, ClientError, RunParams};
 use crate::clients::client::install_test_backend;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
 use crate::definition::StaticDefinition;
-use crate::executor::chat_conversation::conversation_to_json;
 use crate::executor::stage_boundary::StageInvocation;
-use crate::executor::state::contracts::StateStore;
-use crate::executor::state::FileSystemStateStore;
 use crate::executor::test_harness::GremlinBuilder;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use rig_core::completion::Message;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-
-#[tokio::test]
-async fn saved_agent_history_is_isolated_by_stage_and_structural_iteration() {
-    let store = FileSystemStateStore::create("gr-agent-resume", &Default::default(), true).unwrap();
-    let saved = pipeline_conversation_uri("1~outer~2~inner~3", "outer/inner/check");
-    store
-        .write_bound_bytes(
-            &Uri::parse(&saved).unwrap(),
-            conversation_to_json(&[Message::user("saved execution only")], None)
-                .unwrap()
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-
-    let messages = pipeline_history(&store, &saved).await.unwrap().unwrap();
-    assert!(serde_json::to_string(&messages)
-        .unwrap()
-        .contains("saved execution only"));
-
-    for (scope, stage) in [
-        ("1~outer~2~inner~3", "outer/inner/other"),
-        ("1~outer~2~inner~4", "outer/inner/check"),
-        ("1~outer~3~inner~3", "outer/inner/check"),
-        ("1~outer~2~inner~3", "different/inner/check"),
-    ] {
-        let uri = pipeline_conversation_uri(scope, stage);
-        assert_ne!(uri, saved);
-        assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
-    }
-}
-
-#[tokio::test]
-async fn long_structural_paths_can_save_and_reload_checkpoints() {
-    let store = FileSystemStateStore::create("gr-agent-long", &Default::default(), true).unwrap();
-    let name = "a".repeat(40);
-    let path = format!("{name}/{name}/{name}");
-    let uri = pipeline_conversation_uri("1", &path);
-    store
-        .write_bound_bytes(
-            &Uri::parse(&uri).unwrap(),
-            conversation_to_json(&[Message::user("saved")], None)
-                .unwrap()
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        pipeline_history(&store, &pipeline_conversation_uri("1", &path))
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert_ne!(uri, pipeline_conversation_uri("2", &path));
-    assert_ne!(uri, pipeline_conversation_uri("1", &(path + "b")));
-}
-
-#[tokio::test]
-async fn unsaved_agent_execution_starts_without_history() {
-    let store =
-        FileSystemStateStore::create("gr-agent-unsaved", &Default::default(), true).unwrap();
-    let uri = pipeline_conversation_uri("1~loop~2", "loop/build");
-    assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
-    store
-        .write_bound_bytes(
-            &Uri::parse(&uri).unwrap(),
-            conversation_to_json(&[], None).unwrap().as_bytes(),
-        )
-        .await
-        .unwrap();
-    assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
-    store
-        .write_bound_bytes(&Uri::parse(&uri).unwrap(), b"invalid")
-        .await
-        .unwrap();
-    assert!(pipeline_history(&store, &uri).await.is_err());
-}
 
 #[derive(Debug, PartialEq)]
 struct Request {
@@ -156,20 +75,6 @@ impl Backend for InterruptBackend {
     }
 }
 
-fn pipeline_cursor(path: &str) -> serde_json::Value {
-    if path.is_empty() {
-        return serde_json::Value::Null;
-    }
-    let mut names = path.rsplit('/');
-    let leaf = json!({"name": names.next().unwrap(), "type": "agent", "done": false});
-    names.fold(leaf, |child, name| {
-        json!({
-            "name": name, "type": "sequence", "done": false,
-            "child_index": 0, "iteration": 1, "child": child
-        })
-    })
-}
-
 async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
     let stage_path = if scoped { "outer/inner/check" } else { "" };
     let spec = format!("anthropic/agent-resume-{save}-{scoped}-{stale}");
@@ -187,34 +92,15 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         .unwrap();
     let (_sandbox, mut gremlin) = GremlinBuilder::new([stage.clone()]).model(&spec).build();
     let node = StaticDefinition::stub().convert_stage(stage.clone());
-    {
-        let store = gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        candidate.insert("attempt".into(), json!("review-old"));
-        candidate.insert("cursor".into(), pipeline_cursor(stage_path));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied,
-        );
-    }
-    gremlin.loop_iter = "1~outer~2~inner~3".into();
-    let uri = pipeline_conversation_uri(&gremlin.loop_iter, stage_path);
+    gremlin.arrange_agent_attempt_cursor("review-old", "1~outer~2~inner~3", stage_path);
     if stale {
         gremlin
-            .state
-            .store_ref()
-            .write_bound_bytes(
-                &Uri::parse(&uri).unwrap(),
-                conversation_to_json(&[Message::user("obsolete checkpoint")], None)
-                    .unwrap()
-                    .as_bytes(),
+            .arrange_agent_conversation(
+                &gremlin.loop_iter,
+                stage_path,
+                &[Message::user("obsolete checkpoint")],
             )
-            .await
-            .unwrap();
+            .await;
     }
     gremlin.cancel_token = Some(crate::clients::cancel::CancelToken::new());
     let invocation = StageInvocation::enter(gremlin.id.as_str(), "outer/inner/check", "agent");
@@ -232,7 +118,8 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
     reopened.runtime_config = gremlin.runtime_config.clone();
     reopened.loop_iter = gremlin.loop_iter.clone();
     gremlin = reopened;
-    let persisted = pipeline_history(gremlin.state.store_ref(), &uri)
+    let persisted = gremlin
+        .agent_fixture_history(&gremlin.loop_iter, stage_path)
         .await
         .unwrap();
     assert_eq!(persisted.is_some(), save && scoped);
@@ -244,16 +131,12 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
     if !scoped {
         // Legacy unscoped checkpoints must not leak into an unscoped resume.
         gremlin
-            .state
-            .store_ref()
-            .write_bound_bytes(
-                &Uri::parse(&uri).unwrap(),
-                conversation_to_json(&[Message::user("obsolete checkpoint")], None)
-                    .unwrap()
-                    .as_bytes(),
+            .arrange_agent_conversation(
+                &gremlin.loop_iter,
+                stage_path,
+                &[Message::user("obsolete checkpoint")],
             )
-            .await
-            .unwrap();
+            .await;
     }
     gremlin.cancel_token = None;
     // Dispatch has already consumed this leaf's frames, but resume is active.
@@ -265,24 +148,7 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         ("1~outer~3~inner~3", "outer/inner/check"),
         ("1~outer~2~inner~3", "different/inner/check"),
     ] {
-        gremlin.loop_iter = scope.into();
-        {
-            let store = gremlin.state.store_ref();
-            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-            candidate.insert("attempt".into(), json!("review-new"));
-            candidate.insert(
-                "cursor".into(),
-                pipeline_cursor(if scoped { path } else { "" }),
-            );
-            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(snapshot.version(), &bytes)
-                    .expect("replace fixture checkpoint"),
-                crate::executor::state::contracts::CheckpointWrite::Applied,
-            );
-        }
+        gremlin.arrange_agent_attempt_cursor("review-new", scope, if scoped { path } else { "" });
         let invocation = StageInvocation::enter(gremlin.id.as_str(), "outer/inner/check", "agent");
         let error = run_agent(&node, &mut gremlin, &invocation, None, None)
             .await

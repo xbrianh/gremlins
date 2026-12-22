@@ -13,12 +13,9 @@ use crate::core::text::truncate;
 #[cfg(test)]
 use crate::core::text::truncate_tail;
 use crate::definition::ExecutorStage;
-use crate::executor::bootstrap::run_definition_bootstrap;
 use crate::executor::gremlin::Gremlin;
 #[cfg(test)]
 use crate::executor::gremlin::GremlinConfig;
-#[cfg(test)]
-use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::model_resolution::AgentClient;
 use crate::executor::parallel::run_parallel;
 use crate::model_uri::ModelURI;
@@ -26,9 +23,6 @@ use crate::model_uri::ModelURI;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::gremlin::{cursor_frame, sequence_cursor_path};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
-use crate::executor::state::contracts::StateStore;
-#[cfg(test)]
-use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 use crate::executor::RunError;
 use indexmap::IndexMap;
 
@@ -120,20 +114,6 @@ fn prepare_child_cursor(
 // ---------------------------------------------------------------------------
 // Scope bookkeeping
 // ---------------------------------------------------------------------------
-
-/// Whether `key` is registered, accepting both a bare key and its `artifact://` URI:
-/// guards and stop conditions are spelled either way in the wild.
-async fn is_registered_uri(state: &dyn StateStore, key: &str) -> bool {
-    state.data_uri(key).await.is_ok() || state.data_uri(&format!("artifact://{key}")).await.is_ok()
-}
-
-/// An unavailable loop reference is false, never a literal registry key.
-async fn skip_guard_exists(state: &dyn StateStore, text: &str, scope: &str) -> bool {
-    let Some(key) = crate::artifacts::loop_refs::replace_loop_references(text, scope) else {
-        return false;
-    };
-    !key.is_empty() && is_registered_uri(state, &key).await
-}
 
 fn set_sequence_position(
     gremlin: &Gremlin,
@@ -256,12 +236,9 @@ async fn run_stage_scoped(
             .unwrap_or_else(|| cursor_frame(stage));
         let admitted = frame["admitted"] == true;
         if !admitted {
-            if skip_guard_exists(
-                gremlin.state.store_ref(),
-                stage.skip_if_exists(),
-                &gremlin.loop_iter,
-            )
-            .await
+            if gremlin
+                .skip_guard_exists(stage.skip_if_exists(), &gremlin.loop_iter)
+                .await
             {
                 emit_corr_event(
                     &invocation.corr_id(),
@@ -442,7 +419,7 @@ async fn run_sequence(
         // Guard before body: skip/stops if artifact exists.
         if !(admitted && iteration == start_iteration)
             && !skip_guard.is_empty()
-            && skip_guard_exists(gremlin.state.store_ref(), skip_guard, &loop_iter).await
+            && gremlin.skip_guard_exists(skip_guard, &loop_iter).await
         {
             emit_corr_event(
                 &invocation.corr_id(),
@@ -497,9 +474,7 @@ async fn run_sequence(
         }
 
         // Guard after body: produced artifact stops loop.
-        if !skip_guard.is_empty()
-            && skip_guard_exists(gremlin.state.store_ref(), skip_guard, &loop_iter).await
-        {
+        if !skip_guard.is_empty() && gremlin.skip_guard_exists(skip_guard, &loop_iter).await {
             let msg = "stopped (artifact produced)".to_string();
             emit_corr_event(&invocation.corr_id(), EventKind::info(msg));
             stopped = true;
@@ -635,44 +610,14 @@ impl Gremlin {
         })
     }
 
-    async fn prepare_run(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
-        self.ensure_run_log();
-        self.clear_stale_active_invocations();
-        // Replay an interrupted projection even when this run only uses exec
-        // stages and never starts an accounting collector.
-        super::accounting::journal::recover(self.state.store_handle()).await?;
-        self.init_runtime(resume_from).await?;
-        if let Some(cursor) = &self.resume_cursor {
-            let name = cursor["name"]
-                .as_str()
-                .ok_or_else(|| RunError::Message("invalid resume cursor".into()))?;
-            self.definition.goto(name);
-        }
-
-        Ok(())
-    }
-
     async fn execute_run(&mut self, resume_from: Option<&str>) -> Result<RunCompletion, RunError> {
-        let bootstrap = self.definition.bootstrap();
-        let is_fork = !self.state.read_str("parent_id").is_empty();
-        let has_bootstrap = !bootstrap.cmds.is_empty()
-            || (!is_fork
-                && (!bootstrap.bind.is_empty()
-                    || !bootstrap.launch_cmds.is_empty()
-                    || !bootstrap.outputs.is_empty()));
-        if self.workdir.is_some()
-            && resume_from.is_none()
-            && self.resume_cursor.is_none()
-            && has_bootstrap
-        {
-            if let Err(error) = run_definition_bootstrap(self, is_fork).await {
-                emit_corr_event(&self.run_corr_id(), EventKind::info("bootstrap failed"));
-                self.record_stage_error(
-                    "other",
-                    &truncate(&format!("bootstrap failed: {error}"), 200),
-                );
-                return Ok(RunCompletion::Exit(1));
-            }
+        if let Err(error) = self.run_applicable_bootstrap(resume_from).await {
+            emit_corr_event(&self.run_corr_id(), EventKind::info("bootstrap failed"));
+            self.record_stage_error(
+                "other",
+                &truncate(&format!("bootstrap failed: {error}"), 200),
+            );
+            return Ok(RunCompletion::Exit(1));
         }
 
         loop {
@@ -782,7 +727,6 @@ mod tests {
     use crate::executor::accounting_test_support::PinnedAccounting;
     use crate::executor::chat_conversation::{
         chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
-        persist_chat_conversation_turn, read_chat_conversation,
     };
     use crate::executor::gremlin::{GremlinStatus, GremlinView, RuntimeConfig};
     use crate::executor::run_agent::resolve_task_models;
@@ -791,7 +735,6 @@ mod tests {
     use crate::task_kind::TaskKind;
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
 
-    use crate::artifacts::uri::Uri;
     use crate::builders::agent::AgentBuilder;
     use crate::builders::artifacts::output;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
@@ -860,21 +803,7 @@ mod tests {
     #[tokio::test]
     async fn run_clears_stale_active_invocations_before_accounting_failure() {
         let (_sandbox, gremlin) = stage_fixture([]);
-        let stale = serde_json::json!({"stage": "interrupted-stage", "stage_type": "exec"});
-        let store = gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        candidate.insert(
-            ACTIVE_INVOCATIONS.into(),
-            serde_json::json!({"stale-execution": stale.clone()}),
-        );
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            CheckpointWrite::Applied,
-        );
+        gremlin.arrange_run_stale_active_invocation();
         gremlin.assert_active_invocations(
             serde_json::json!({"stale-execution": {
                 "stage": "interrupted-stage", "stage_type": "exec"
@@ -978,15 +907,6 @@ mod tests {
             )
             .build()
             .unwrap()
-    }
-
-    async fn register(gremlin: &Gremlin, uri: &str, content: &str) {
-        gremlin
-            .state
-            .store_ref()
-            .write_bound_bytes(&Uri::parse(uri).unwrap(), content.as_bytes())
-            .await
-            .unwrap();
     }
 
     fn bootstrap_fixture(stage: StageSpec, command: &str) -> Fixture {
@@ -1275,7 +1195,7 @@ mod tests {
                 sequence("failed", 2, [exec("bad", "exit 1")]),
             ];
             let (_sandbox, gremlin) = stage_fixture(stages);
-            register(&gremlin, "artifact://done", "yes").await;
+            gremlin.seed_run_done_artifact().await;
             let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
             assert!(gremlin.run(None).await.into_outcome().is_err());
             let events = drain_events(&mut rx);
@@ -1320,18 +1240,7 @@ mod tests {
             .unwrap()];
         let (_sandbox, gremlin) = stage_fixture(stages);
 
-        // Write parent_id to state so is_fork is true.
-        let store = gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        candidate.insert("parent_id".into(), Value::from("parent-gr-1234"));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            CheckpointWrite::Applied,
-        );
+        gremlin.arrange_run_parent("parent-gr-1234");
 
         let result = gremlin.run(None).await;
         assert_eq!(result.outcome().as_ref().unwrap(), &0);
@@ -1393,9 +1302,7 @@ mod tests {
     async fn conversation_fixture(turns: &[(usize, Vec<Message>)]) -> Fixture {
         let fixture = stage_fixture([]);
         for (turn, messages) in turns {
-            persist_chat_conversation_turn(fixture.1.state.store_ref(), *turn, messages)
-                .await
-                .unwrap();
+            fixture.1.arrange_chat_turn(*turn, messages, None).await;
         }
         fixture
     }
@@ -1407,10 +1314,11 @@ mod tests {
         let (_sandbox, gremlin) =
             conversation_fixture(&[(1, turn1.clone()), (2, turn2.clone())]).await;
 
-        let history = read_chat_conversation(gremlin.state.store_ref(), None).await;
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0], turn1[0]);
-        assert_eq!(history[1], turn2[0]);
+        gremlin
+            .assert_chat_transcript(|messages, _| {
+                assert_eq!(messages, &[turn1[0].clone(), turn2[0].clone()]);
+            })
+            .await;
     }
 
     #[test]
@@ -1515,14 +1423,9 @@ mod tests {
             .build();
         gremlin.runtime_config = config;
         let stage = gremlin.definition.next_stage().await.unwrap();
-        let resolved = resolve_model_spec(
-            &stage,
-            &gremlin.runtime_config,
-            gremlin.state.store_ref(),
-            gremlin.definition.default_model(),
-            pins[1].map(model).as_ref(),
-        )
-        .unwrap();
+        let resolved = gremlin
+            .resolve_model_spec(&stage, pins[1].map(model).as_ref())
+            .unwrap();
         assert_eq!(resolved, model(expected));
     }
 
@@ -1547,24 +1450,9 @@ mod tests {
                 stage_models_prefix: Default::default(),
                 task_models: None,
             });
-        gremlin
-            .enter_cursor(
-                &[],
-                serde_json::json!({
-                    "name": "pipeline", "type": "sequence", "done": false,
-                    "child": {"name": "review", "type": "agent", "done": false}
-                }),
-            )
-            .unwrap();
+        gremlin.arrange_run_model_cursor_with_differing_leaf();
         let stage = gremlin.definition.next_stage().await.unwrap();
-        let resolved = resolve_model_spec(
-            &stage,
-            &gremlin.runtime_config,
-            gremlin.state.store_ref(),
-            gremlin.definition.default_model(),
-            None,
-        )
-        .unwrap();
+        let resolved = gremlin.resolve_model_spec(&stage, None).unwrap();
         assert_eq!(resolved.to_string(), "model://openai/cursor");
     }
 
@@ -1645,7 +1533,7 @@ mod tests {
         let child = agent("writer-inner", &spec, "hi").build().unwrap();
         let stages = [guarded_sequence("writer", 1, guard, child).build().unwrap()];
         let (_sandbox, mut gremlin) = stage_fixture(stages);
-        register(&gremlin, "artifact://done.md", "done").await;
+        gremlin.seed_run_failing_agent_guard_artifact().await;
         // The backend fails if either spelling misses the registered artifact.
         assert!(dispatch_first(&mut gremlin).await.is_ok(), "guard {guard}");
     }
@@ -1752,7 +1640,7 @@ mod tests {
         // `skip_if_exists` on a sequence with max_iterations > 1 stops early
         // when the guard artifact is present.
         let (_sandbox, mut gremlin) = stage_fixture([polling_sequence(3).build().unwrap()]);
-        register(&gremlin, "artifact://done", "yes").await;
+        gremlin.seed_run_done_artifact().await;
 
         assert!(dispatch_first(&mut gremlin).await.is_ok());
         // The loop_iter is reset on the stop path too.

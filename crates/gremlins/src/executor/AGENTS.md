@@ -10,17 +10,25 @@ The module is deliberately layered: `run` sequences stages but does not
 know how a shell command runs; `exec_runner`/`agent_runner` know how a
 leaf runs but not how it was selected; `state` knows storage but not what
 the fields mean; `supervisor` knows process lifecycle but not stage
-semantics. Keep those seams intact.
+semantics. Keep those seams intact. Gremlin owns worker decisions and backing
+access: runtime preparation and guards, model/client selection, primitive checkout
+preparation, bootstrap output import, and conversation scope/restore/persistence.
+Runners orchestrate execution through those operations; they do not accept a store
+to reconstruct worker policy. Leaf helpers retain narrow `ArtifactRead`/checkout
+inputs for interpolation and output verification.
 
 ## File map
 
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and runtime configuration. Deferred runtime operations live in `gremlin/runtime.rs`. |
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
 | `gremlin/launch.rs` | Fresh pipeline validation, ID reservation, workspace creation and definition snapshot; `Gremlin::init_chat` constructs reserved chats from resolved inputs without a worktree or serialized definition. Both own initial state and progress. |
-| `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
+| `gremlin/runtime.rs` | `prepare_run`, deferred resume position, definition/environment loading and runtime installation; worker-owned bootstrap eligibility and skip guards. |
+| `gremlin/primitives.rs` | Worker-owned model/client selection and agent/exec checkout preparation on the exact retained backing. |
+| `gremlin/conversations.rs` | Worker-owned chat/pipeline conversation scope, fresh-slot reset, restore, delta/replacement persistence and cancellation policy. |
+| `gremlin/bootstrap_outputs.rs` | Private bootstrap output checkout preparation, substitution aliases, regular-file validation and import on the worker's backing. |
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, ordinary resume publication, and protected successor publication. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
@@ -37,10 +45,10 @@ semantics. Keep those seams intact.
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `LaunchResult::wait`, applies `ErrorPolicy`, publishes child outputs through the parent, and consumes terminal results for workspace cleanup. |
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
 | `agent_runner.rs` | Agent leaf execution: `prepare_agent` (resolve everything without touching the client) and `commit_agent` (verify outputs were produced). |
-| `run_agent.rs` | Agent stage runner: `resolve_task_models`, `run_agent`, and tool-call accounting. |
+| `run_agent.rs` | Agent orchestration: consumes the worker-resolved client/preparation, merges task models, runs the client, accounts usage, and invokes worker conversation/publication operations. |
 | `chat_conversation.rs` | Chat turn serialization, persistence, history reads, and compaction storage through `StateStore`. |
-| `model_resolution.rs` | Stage model precedence and client resolution, using runtime configuration and state inputs. |
-| `run_exec.rs` | Exec stage runner: thin wrapper around `prepare_exec` + `run_shell` + `commit_exec` from `exec_runner`. |
+| `model_resolution.rs` | Cached-client coordination through `Gremlin::resolve_agent_client`, `AgentClient` with optional retained preparation, and `stage_event_model` display over that same resolved result. Delegates worker selection and preparation without storage access. |
+| `run_exec.rs` | Exec orchestration: worker-owned preparation/log writer, `run_shell`, checkout verification and worker-owned output publication. |
 | `stage_boundary.rs` | Worker-bound `StageInvocation` guard: assigns exact execution identity, attempts registration before the active boundary and synchronously consumes opaque retirement before the inactive boundary, including cancellation. It retains no writable storage. `stage_type` is descriptive, not input authority. |
 | `socket.rs` | Unix-domain socket + daemon lock helpers. Lives in `executor::socket`. The socket lives at `$state_root/executor.sock`. |
 | `exec_runner.rs` | Exec leaf execution: `prepare_exec`, `run_shell`, and `commit_exec`. Owns `ExecPrepared` and `ExecError`. |
@@ -79,9 +87,12 @@ semantics. Keep those seams intact.
   The claim remains held through rewind handoff and registration.
 
 Construction is cheap on purpose: `init`/`open_claimed` only populate identity
-and paths. Definition loading, registry construction, client creation,
-and environment resolution are deferred to `Gremlin::init_runtime`,
-which `Gremlin::run` calls first. A caller that only wants to read
+and paths. Definition loading, input registration and environment resolution
+are deferred to `Gremlin::init_runtime` in `gremlin/runtime.rs`.
+The run body calls `Gremlin::prepare_run` first to establish logging, clear stale
+invocations, recover accounting and install/position the runtime. Stage model/client
+selection belongs to `gremlin/primitives.rs`, with retained agent client resolution
+in `model_resolution.rs`, not runtime installation. A caller that only wants to read
 metadata or `clean` never pays for the runtime.
 
 Operational log and Watch readers inspect a persisted run through typed
@@ -303,11 +314,20 @@ admission is separate from journaled resume publication and marker invalidation.
 `run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) is a sequence-level
 concern. Every stage kind can have a `skip_if_exists` guard. Dispatch admits once-only stages durably before work; resumed admitted stages
 continue without rechecking their guard. Repeating sequences check their guard
-before and after each pass.
+before and after each pass. `Gremlin::skip_guard_exists` in `gremlin/runtime.rs`
+expands loop references and tries the expanded key first, then prepends
+`artifact://` only on lookup failure;
+empty/unexpandable guards and lookup errors count as absent.
 
-Client resolution lives in the narrow `model_resolution.rs::resolve_client_with_context`
-helper (using `resolve_model_spec`); `Gremlin::resolve_client` in `gremlin.rs`
-adapts the live executor to those inputs. A resolved model selection is the fast
+Model/client selection is worker-owned in `gremlin/primitives.rs` through
+`Gremlin::resolve_model_spec` and `resolve_client`. Agent client resolution belongs
+to the cached-client coordinator `Gremlin::resolve_agent_client` in
+`model_resolution.rs`, which delegates selection and preparation without storage access.
+Dispatch retains the resolution result, including errors, across announcement and
+execution; `model_resolution::stage_event_model` only displays that result.
+A stage request-model option can require preparation during selection; `AgentClient`
+then carries that same prepared agent and checkout into execution, without a second
+checkout or resolution. A resolved model selection is the fast
 path, even for a pinned stage: it uses the cursor-derived `model_stage_path`
 projection, falling back to the stage name when that path is empty. Dispatch
 admits the cursor before resolving the pipeline client; it must not separately
@@ -434,7 +454,12 @@ values do nothing; existing absolute files or relative files under `project_root
 are copied; other values are inline UTF-8 bytes. It never resolves relative values
 against the daemon cwd. `bootstrap::run_definition_bootstrap` owns launch-only
 binding timing before launch commands and source-default merging, with supplied
-stage inputs taking precedence. Bootstrap output substitutions name private
+stage inputs taking precedence. `Gremlin::run_applicable_bootstrap` in
+`gremlin/runtime.rs` owns eligibility and execution, skipping runs without a worktree and explicit/cursor resumes;
+forks run only per-worktree commands, not launch bindings/commands/outputs.
+`gremlin/bootstrap_outputs.rs` owns output checkout preparation and import through
+`Gremlin::prepare_bootstrap_outputs` and `import_bootstrap_outputs`.
+Bootstrap output substitutions name private
 temporary checkout slots, not persistent registry paths. Keep the checkout alive
 through both launch commands and per-worktree commands; only after both succeed,
 import produced regular files into the main store, on launch only, not in parallel
@@ -484,9 +509,14 @@ use this narrow reader; checkout does not implement `StateStore`.
 `StateStore::write_bound_bytes` places exact bytes, including empty or non-UTF-8
 payloads, and returns the resulting opaque binding. Text callers own encoding
 and borrow the existing worker's `StateStore` through `state.store_ref()`; no
-StateData text or copy adapter mediates placement. `run_agent.rs` owns conversation
-serialization and passes `json.as_bytes()` to `write_bound_bytes` on that same
-backing, preserving fresh-slot timing, error mapping and history behavior.
+StateData text or copy adapter mediates placement. `gremlin/conversations.rs`
+owns conversation scope, serialization calls and writes on that same backing;
+`run_agent.rs` only invokes the worker's begin/restore/persist/cancel operations.
+Pipeline history uses the loop scope and cursor-derived stage path, resets its slot
+before fresh work, and restores only on cursor resume. Chat history retains its
+committed-prefix baseline for deltas, uses replacement after compaction, and
+preserves best-effort persistence/cancellation behavior. `chat_conversation.rs`
+provides chat serialization/history/compaction storage helpers, not runner policy.
 Filesystem placement validates the canonical path, writes it with `tokio::fs::write`,
 then commits and returns that path. Replacement retains this write-before-commit
 behavior; it adds no atomicity or durability guarantee. Memory encodes bytes in its
@@ -795,9 +825,10 @@ The private terminal publisher uses the exact retained backing and validates tha
 
 Direct callers receive publication errors. On terminal-publication failure, the registry produces a failed receipt, stopped watch state and a single failure event, not success or a guaranteed persisted failure rewrite. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. Incomplete data behind a marker is a writer-side ordering bug; add a case to `finished_marker_is_last_write`.
 
-The registry is URI-based (`artifact://scope/key`). `is_registered_uri`
-accepts both a bare key and its `artifact://` form because pipelines
-spell guards/stop conditions either way. Successful `data_uri(key)` resolution
+The registry is URI-based (`artifact://scope/key`). `Gremlin::skip_guard_exists`
+in `gremlin/runtime.rs` tries the loop-expanded key first and only on lookup
+failure tries prepending `artifact://`, because pipelines spell guards/stop
+conditions either way. Successful `data_uri(key)` resolution
 is the single-key registration check: an effective binding counts regardless of
 its string value or whether a referenced file exists. Checkout admission alone
 never counts as registration: its reader resolves only actual local bindings.
@@ -992,7 +1023,7 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
 | You want to … | Look at |
 |---|---|
 | Change the run loop / stage sequencing | `run.rs::Gremlin::run`, `run_stage_scoped`, `run_sequence` |
-| Change model selection | `model_resolution.rs::resolve_model_spec` |
+| Change model selection / client preparation | `gremlin/primitives.rs::Gremlin::{resolve_model_spec, resolve_client}`; `model_resolution.rs::Gremlin::resolve_agent_client` retains preparation and displays the resolved client |
 | Add or change storage/registry behavior | `state/contracts.rs::StateStore` trait + `state/filesystem.rs`, `state/artifacts.rs` |
 | Understand child inheritance and missing-field defaults | `gremlin/fork.rs::Gremlin::write_fork_state` |
 | Change environment assembly | `gremlin.rs::resolve_env`, `system_env`, `framework_subs` |
@@ -1000,10 +1031,12 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
 | Change parallel error policy / merging | `parallel.rs` — `apply_error_policy`, `publish_child_outputs` |
 | Add a supervisor op | `supervisor/ops/` — `control.rs` (launch/stop/resume/rm), `model.rs` (model/chat_model/compact), `query.rs` (ls/status/info/artifact/snapshot). Wire new ops through `dispatch_op` in `supervisor/mod.rs`. |
 | Add or change live stage display / input | `stage_boundary.rs` (boundary producer), `supervisor/attachment.rs` (live-only passive watch), and `supervisor/input.rs` (separate exact execution input) |
-| Add or change agent stage execution / conversation I/O | `run_agent.rs` + `agent_runner.rs` |
+| Add or change agent stage execution | `run_agent.rs` + `agent_runner.rs`; worker preparation in `gremlin/primitives.rs` |
+| Change conversation scope / restore / persistence | `gremlin/conversations.rs`; chat storage helpers in `chat_conversation.rs` |
+| Change run preparation / skip guards / bootstrap eligibility | `gremlin/runtime.rs` |
 | Add or change exec stage execution | `run_exec.rs` + `exec_runner.rs` |
 | Change the daemon socket/lock protocol | `executor::socket::GremlinsDaemonLock`, `bind_socket`, `connect_socket` |
-| Change bootstrap behavior / bindings | `bootstrap.rs::run_definition_bootstrap` (timing/defaults), `Gremlin::bind_argument` (source interpretation) |
+| Change bootstrap behavior / bindings / outputs | `bootstrap.rs::run_definition_bootstrap` (timing/defaults), `Gremlin::bind_argument` (source interpretation), `gremlin/bootstrap_outputs.rs` (checkout/import) |
 | Change exec/agent leaf execution | `exec_runner.rs` / `agent_runner.rs` (`prepare_*` + `commit_*`) |
 | Change agent system prompt | `agent_runner.rs` (`prepare_agent`'s `system_prompt`) and `clients/system_prompts.rs` |
 | Change the `Landscape` tool | `gremlins-landscape/src/lib.rs` (`format_landscape_block_tool`) and `clients/tools/handlers/landscape.rs` |

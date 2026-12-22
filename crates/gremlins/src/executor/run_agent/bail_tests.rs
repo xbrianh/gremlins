@@ -134,16 +134,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         .model("openai/run-agent-old-default")
         .build();
     if chat {
-        let store = gremlin.state.store_ref();
-        let snapshot = store.read_checkpoint().unwrap();
-        let mut state = snapshot.decode_object().unwrap();
-        state.insert("kind".into(), serde_json::json!("chat"));
-        assert!(matches!(
-            store
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-                .unwrap(),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        ));
+        gremlin.arrange_agent_chat();
     }
     let (sessions, handle) = InteractiveSessionFactory::new();
     handle.set_input_registry(gremlin.execution_inputs.clone());

@@ -7,6 +7,55 @@ use crate::definition::{GremlinDefinition, StaticDefinition};
 use crate::executor::RunError;
 
 impl Gremlin {
+    pub(in crate::executor) async fn prepare_run(
+        &mut self,
+        resume_from: Option<&str>,
+    ) -> Result<(), RunError> {
+        self.ensure_run_log();
+        self.clear_stale_active_invocations();
+        crate::executor::accounting::journal::recover(self.state.store_handle()).await?;
+        self.init_runtime(resume_from).await?;
+        if let Some(cursor) = &self.resume_cursor {
+            let name = cursor["name"]
+                .as_str()
+                .ok_or_else(|| RunError::Message("invalid resume cursor".into()))?;
+            self.definition.goto(name);
+        }
+        Ok(())
+    }
+
+    pub(in crate::executor) async fn skip_guard_exists(&self, text: &str, scope: &str) -> bool {
+        let Some(key) = crate::artifacts::loop_refs::replace_loop_references(text, scope) else {
+            return false;
+        };
+        if key.is_empty() {
+            return false;
+        }
+        let store = self.state.store_ref();
+        store.data_uri(&key).await.is_ok()
+            || store.data_uri(&format!("artifact://{key}")).await.is_ok()
+    }
+
+    pub(in crate::executor) async fn run_applicable_bootstrap(
+        &mut self,
+        resume_from: Option<&str>,
+    ) -> Result<(), RunError> {
+        if self.workdir.is_none() || resume_from.is_some() || self.resume_cursor.is_some() {
+            return Ok(());
+        }
+        let is_fork = !self.state.read_str("parent_id").is_empty();
+        let bootstrap = self.definition.bootstrap();
+        let has_bootstrap = !bootstrap.cmds.is_empty()
+            || (!is_fork
+                && (!bootstrap.bind.is_empty()
+                    || !bootstrap.launch_cmds.is_empty()
+                    || !bootstrap.outputs.is_empty()));
+        if has_bootstrap {
+            crate::executor::bootstrap::run_definition_bootstrap(self, is_fork).await?;
+        }
+        Ok(())
+    }
+
     /// Load the definition, build the registry, and resolve the
     /// environment — everything a handle needs before it can run a stage.
     ///

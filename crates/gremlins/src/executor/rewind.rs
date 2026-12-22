@@ -138,7 +138,7 @@ fn target_conversation(state: &Map<String, Value>, mut cursor: &Value) -> Option
         }
         path.push_str(name);
         match cursor["type"].as_str()? {
-            "agent" => return Some(super::run_agent::pipeline_conversation_uri(&scope, &path)),
+            "agent" => return Some(super::gremlin::pipeline_conversation_uri(&scope, &path)),
             "sequence" => {
                 scope = format!("{scope}~{name}~{}", cursor["iteration"].as_u64()?);
                 cursor = cursor.get("child")?;
@@ -557,7 +557,7 @@ mod tests {
 
     #[tokio::test]
     async fn rewind_excludes_only_target_agent_checkpoint_from_fork() {
-        use super::super::run_agent::pipeline_conversation_uri;
+        use super::super::gremlin::pipeline_conversation_uri;
         use crate::artifacts::uri::Uri;
         use crate::builders::agent::AgentBuilder;
         use crate::executor::test_harness::GremlinBuilder;

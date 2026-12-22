@@ -380,7 +380,7 @@ impl<'a> ParallelGroup<'a> {
                 self.task_models,
             )
             .await?;
-        let prefix = stage_key(&gremlin.state.read_str("model_stage_prefix"), usage_scope);
+        let prefix = gremlin.parallel_child_scope(usage_scope);
         if let Err(error) = gremlin
             .run_fork_cmds(
                 child_id,
@@ -702,19 +702,7 @@ mod tests {
         assert!(workdir.exists(), "failed child workspace must survive");
         let sentinel = workdir.join("resume-sentinel");
         std::fs::write(&sentinel, "preserved").unwrap();
-        {
-            let store = gremlin.state.store_ref();
-            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-            candidate.insert("attempt".into(), serde_json::json!("entirely-new-attempt"));
-            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(snapshot.version(), &bytes)
-                    .expect("replace fixture checkpoint"),
-                crate::executor::state::contracts::CheckpointWrite::Applied,
-            );
-        }
+        gremlin.arrange_parallel_new_attempt();
         let resumed = run_group(&stage, &mut gremlin).await.unwrap_err();
         assert!(matches!(resumed, RunError::StageFailed { .. }), "{resumed}");
         assert_eq!(gremlin.recorded_branch_child_id("bad"), first);
@@ -824,7 +812,7 @@ mod tests {
             fixture(vec![group([exec("fast", "exit 99"), slow])]).await;
         // A resumed completed sibling is stable while the nested leaf is blocked.
         set_branch_done(&gremlin, "fast");
-        let store = gremlin.state.store_handle();
+        let assert_cursor = gremlin.assert_parallel_cursor_while_leaf_active();
         let inspect = async {
             tokio::task::spawn_blocking(move || {
                 let mut signal = String::new();
@@ -833,21 +821,7 @@ mod tests {
                     .read_to_string(&mut signal)
                     .unwrap();
                 assert_eq!(signal, "ready");
-                let snapshot = crate::executor::gremlin::materialize_history(store.as_ref());
-                let branches = &snapshot["cursor"]["branches"];
-                assert_eq!(branches["fast"]["done"], true);
-                let branch = &branches["slow"];
-                assert_eq!(branch["name"], "slow");
-                assert_eq!(branch["type"], "branch");
-                assert_eq!(branch["done"], false);
-                let fork = GremlinView::from(branch["cursor_run_id"].as_str().unwrap()).unwrap();
-                let cursor = fork.saved_cursor();
-                assert_eq!(cursor["name"], "slow");
-                assert_eq!(cursor["child"]["name"], "nested");
-                let leaf = &cursor["child"]["child"];
-                assert_eq!(leaf["name"], "actual-leaf");
-                assert_eq!(leaf["type"], "exec");
-                assert_eq!(leaf["done"], false);
+                assert_cursor();
                 std::fs::OpenOptions::new()
                     .write(true)
                     .open(release)
