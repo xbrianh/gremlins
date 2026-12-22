@@ -78,7 +78,7 @@ use tokio::sync::mpsc;
 
 #[cfg(test)]
 use crate::presentation::format_cache_pct;
-use crate::presentation::{stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
+use crate::presentation::{reasoning_title, REASONING_PLACEHOLDER_TITLE};
 use gremlins::executor::gremlin::RunListing;
 
 use app::{App, ComposerAction, ConversationStatus, Screen, Target};
@@ -792,11 +792,14 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     .unwrap_or_default();
                 live.reconcile_tool_calls(&calls);
                 live.reconcile_response(text);
-                reasoning.set_title(&stats_title(
-                    value["turn"].as_u64().unwrap_or(0) as usize,
-                    value.get("stats"),
-                    value.get("totals"),
-                ));
+                let title = match record.as_ref().map(|r| &r.event) {
+                    Some(gremlins::events::EventKind::TurnComplete {
+                        invocation_totals: Some(totals),
+                        ..
+                    }) => reasoning_title(REASONING_PLACEHOLDER_TITLE, totals),
+                    _ => REASONING_PLACEHOLDER_TITLE.to_owned(),
+                };
+                reasoning.set_title(&title);
             }
             "done" | "ended" => {
                 if !text.is_empty() {
@@ -809,17 +812,8 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     }
                     live.push_response(summary);
                 }
-                if let Some(title) = reasoning.title().map(|title| {
-                    title.replacen(REASONING_PLACEHOLDER_TITLE, REASONING_COMPLETED_TITLE, 1)
-                }) {
-                    reasoning.set_title(&title);
-                }
-                let stream = std::mem::replace(reasoning, new_reasoning_band());
-                let had_turn = live.has_current_turn();
+                reasoning.complete();
                 live.finish_turn();
-                if had_turn {
-                    live.commit_reasoning_title(stream);
-                }
                 live.clear_tool_output();
                 if let Some(reason) = value["reason"].as_str() {
                     live.push_transcript_line(format!("{kind}: {reason}"));
@@ -2655,9 +2649,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         store_queries::run(&store_tx, app.selected_target.clone(), query);
                                         continue;
                                     }
-                                    CommandResult::Background { action, id } => {
+                                    CommandResult::Background(command) => {
                                         if !app.session_recreating {
-                                            background::request(&client, &mut app, action, id, true);
+                                            background::request(&client, &mut app, command, true);
                                         }
                                     }
                                     CommandResult::SocketOp { op, payload } => {
@@ -3319,7 +3313,7 @@ mod attachment_tests {
                 assert_eq!(app.watch_following.as_deref(), Some("run"));
                 let rendered = rendered_attachment(&mut live, &app);
                 assert!(rendered.contains(expected), "{frame}: {rendered}");
-                assert!(rendered.contains("stream error"), "{rendered}");
+                assert!(rendered.contains("disconnected"), "{rendered}");
                 for raw in [
                     "raw_marker",
                     "unrendered payload",
@@ -3442,6 +3436,190 @@ mod attachment_tests {
     }
 
     #[test]
+    fn sequential_aggregate_completion_keeps_only_latest_header() {
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
+        let a_header = "◈ clawnked · ↑80 · ↓21 · ∴3 · Cached input % 20% · Σ↑100 · ↻2";
+        let b_header = "◈ clawnked · ↑270 · ↓42 · ∴6 · Cached input % 10% · Σ↑300 · ↻5";
+        for (invocation, answer, turns, prompt, cached, completion, reasoning, calls) in [
+            ("a", "alpha answer", 2, 100, 20, 21, 3, vec!["Read(alpha)"]),
+            (
+                "b",
+                "beta answer",
+                5,
+                300,
+                30,
+                42,
+                6,
+                vec!["Read(beta)", "Read(gamma)"],
+            ),
+        ] {
+            passive_frame(
+                &mut app,
+                &mut live,
+                &mut attachment,
+                record(
+                    invocation,
+                    serde_json::json!({"type":"stream_chunk", "text":answer}),
+                ),
+            );
+            if invocation == "b" {
+                let streaming = rendered_attachment(&mut live, &app);
+                assert!(!streaming.contains("clawnked"), "{streaming}");
+                assert!(!streaming.contains("↑80"), "{streaming}");
+                for text in ["alpha answer", "beta answer"] {
+                    assert_eq!(streaming.matches(text).count(), 1, "{streaming}");
+                }
+            }
+            for event in [
+                serde_json::json!({
+                    "type":"turn_complete", "turn":turns, "text":answer, "tool_calls":calls,
+                    "totals": {"turns":99, "prompt_tokens":9999},
+                    "invocation_totals":{"turns":turns, "prompt_tokens":prompt,
+                        "cached_input_tokens":cached, "completion_tokens":completion,
+                        "reasoning_tokens":reasoning}
+                }),
+                serde_json::json!({"type":"done", "text":answer, "summary":""}),
+            ] {
+                passive_frame(
+                    &mut app,
+                    &mut live,
+                    &mut attachment,
+                    record(invocation, event),
+                );
+            }
+            let finished = rendered_attachment(&mut live, &app);
+            let headers = finished
+                .lines()
+                .filter(|line| line.contains("clawnked"))
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                headers,
+                vec![if invocation == "a" {
+                    a_header
+                } else {
+                    b_header
+                }],
+                "{finished}"
+            );
+            if invocation == "b" {
+                for text in [
+                    "alpha answer",
+                    "beta answer",
+                    "Read(alpha)",
+                    "Read(beta)",
+                    "Read(gamma)",
+                ] {
+                    assert_eq!(finished.matches(text).count(), 1, "{finished}");
+                    assert!(
+                        finished.find(text).unwrap() < finished.find(b_header).unwrap(),
+                        "{finished}"
+                    );
+                }
+                assert!(!finished.contains("↑80"), "{finished}");
+            }
+        }
+        screen_app::select_conversation(
+            &mut live,
+            &mut app,
+            Target::invocation("run", "review", "a"),
+        );
+        let exact = rendered_attachment(&mut live, &app);
+        let headers = exact
+            .lines()
+            .filter(|line| line.contains("clawnked"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec![a_header], "{exact}");
+        assert_eq!(exact.matches("alpha answer").count(), 1, "{exact}");
+        assert!(!exact.contains("beta answer"), "{exact}");
+        assert!(!exact.contains("↑270"), "{exact}");
+    }
+
+    #[test]
+    fn parallel_aggregate_completion_follows_terminal_event_order() {
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
+        let a_running = "◈ clanking · ↑80 · ↓21 · ∴3 · Cached input % 20% · Σ↑100 · ↻2";
+        let a_header = "◈ clawnked · ↑80 · ↓21 · ∴3 · Cached input % 20% · Σ↑100 · ↻2";
+        let b_header = "◈ clawnked · ↑270 · ↓42 · ∴6 · Cached input % 10% · Σ↑300 · ↻5";
+        for (invocation, answer, turns, prompt, cached, completion, reasoning) in [
+            ("a", "alpha answer", 2, 100, 20, 21, 3),
+            ("b", "beta answer", 5, 300, 30, 42, 6),
+        ] {
+            for event in [
+                serde_json::json!({"type":"stream_chunk", "text":answer}),
+                serde_json::json!({
+                    "type":"turn_complete", "turn":turns, "text":answer, "tool_calls":[],
+                    "totals": {"turns":99, "prompt_tokens":9999},
+                    "invocation_totals":{"turns":turns, "prompt_tokens":prompt,
+                        "cached_input_tokens":cached, "completion_tokens":completion,
+                        "reasoning_tokens":reasoning}
+                }),
+            ] {
+                passive_frame(
+                    &mut app,
+                    &mut live,
+                    &mut attachment,
+                    record(invocation, event),
+                );
+            }
+        }
+        passive_frame(
+            &mut app,
+            &mut live,
+            &mut attachment,
+            record(
+                "b",
+                serde_json::json!({"type":"done", "text":"beta answer", "summary":""}),
+            ),
+        );
+        let mixed = rendered_attachment(&mut live, &app);
+        assert!(
+            mixed.lines().any(|line| line.trim() == a_running),
+            "{mixed}"
+        );
+        assert!(mixed.lines().any(|line| line.trim() == b_header), "{mixed}");
+        for invocation in ["a", "b"] {
+            // B's duplicate terminal event must not revive its superseded completion.
+            passive_frame(
+                &mut app,
+                &mut live,
+                &mut attachment,
+                record(
+                    invocation,
+                    serde_json::json!({"type":"ended", "reason":"finished"}),
+                ),
+            );
+        }
+        let finished = rendered_attachment(&mut live, &app);
+        let headers = finished
+            .lines()
+            .filter(|line| line.contains("clawnked"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec![a_header], "{finished}");
+        for answer in ["alpha answer", "beta answer"] {
+            assert_eq!(finished.matches(answer).count(), 1, "{finished}");
+            assert!(
+                finished.find(answer).unwrap() < finished.find(a_header).unwrap(),
+                "{finished}"
+            );
+        }
+        screen_app::select_conversation(
+            &mut live,
+            &mut app,
+            Target::invocation("run", "review", "b"),
+        );
+        let exact = rendered_attachment(&mut live, &app);
+        let headers = exact
+            .lines()
+            .filter(|line| line.contains("clawnked"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec![b_header], "{exact}");
+    }
+
+    #[test]
     fn exec_output_records_restore_newlines_including_empty_records() {
         let (_, mut live, _, target) = passive_fixture();
         for (text, stderr) in [
@@ -3550,7 +3728,7 @@ mod attachment_tests {
         assert_count(&mut live, &app, "continue failed: cannot continue", 1);
     }
 
-    fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
+    pub(super) fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
         screen_app::compose(live, app, None).unwrap();
         let buffer = live.backend().buffer();
         buffer
@@ -3833,6 +4011,44 @@ mod attachment_tests {
     }
 
     #[test]
+    fn execution_reasoning_totals_stay_in_band_after_completion() {
+        for terminal in ["done", "ended"] {
+            let (mut app, mut live, _, _) = passive_fixture();
+            let target = Target::invocation("run", "review", "execution");
+            screen_app::select_conversation(&mut live, &mut app, target.clone());
+            for value in [
+                serde_json::json!({"type":"operator_message", "text":"prompt"}),
+                serde_json::json!({"type":"reasoning_chunk", "text":"private reasoning"}),
+                serde_json::json!({
+                    "type":"turn_complete", "turn":9, "text":"answer", "tool_calls":[],
+                    "stats":{"turn":9, "prompt_tokens":999},
+                    "totals": {"turns":99, "prompt_tokens":9999},
+                    "invocation_totals":{"turns":2, "prompt_tokens":1000, "cached_input_tokens":600,
+                        "completion_tokens":50, "reasoning_tokens":10}
+                }),
+            ] {
+                render_execution_frame(&mut live, &target, &record("execution", value));
+            }
+            let running = rendered_attachment(&mut live, &app);
+            assert!(running.contains("clanking"), "{running}");
+            assert!(running.contains("↑400 · ↓50 · ∴10"), "{running}");
+
+            render_execution_frame(
+                &mut live,
+                &target,
+                &record(
+                    "execution",
+                    serde_json::json!({"type":terminal, "text":"answer", "summary":"", "reason":"interrupted"}),
+                ),
+            );
+            let finished = rendered_attachment(&mut live, &app);
+            assert_eq!(finished.matches("clawnked").count(), 1, "{finished}");
+            assert!(finished.contains("↑400 · ↓50 · ∴10"), "{finished}");
+            assert!(finished.contains("answer"), "{finished}");
+        }
+    }
+
+    #[test]
     fn execution_frames_dispatch_progress_tools_and_completion() {
         let (mut app, mut live, mut attachment, _) = passive_fixture();
         let target = Target::invocation("run", "review", "execution");
@@ -3868,17 +4084,21 @@ mod attachment_tests {
         ] {
             assert_count(&mut live, &app, text, 1);
         }
-        assert!(!rendered_attachment(&mut live, &app).contains("not the title"));
+        let finished = rendered_attachment(&mut live, &app);
+        assert!(!finished.contains("not the title"));
+        let title = finished
+            .lines()
+            .find(|line| line.contains("clawnked"))
+            .unwrap();
+        assert_eq!(title.trim(), "◈ clawnked", "{finished}");
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::presentation::usage_title_part;
-
     use super::{
         build_chat_request, ctrl_c_should_quit, format_cache_pct, format_socket_response,
-        interrupt_press, screen_app, stats_title, watch_key_action, App, InterruptAction, Screen,
+        interrupt_press, screen_app, watch_key_action, App, InterruptAction, Screen,
         WatchKeyAction,
     };
     use std::collections::HashMap;
@@ -4034,6 +4254,76 @@ mod tests {
         assert!(!frame.contains("clawnked"), "{frame}");
     }
 
+    #[tokio::test]
+    async fn home_submission_replaces_completed_counters_before_reasoning() {
+        use super::{
+            screen::LiveArea, send_chat_input, session_chat_events::apply_session_chat_event,
+        };
+        use crate::daemon_client::DaemonSession;
+        use ratatui::backend::TestBackend;
+        use std::sync::Arc;
+
+        use super::attachment_tests::rendered_attachment;
+
+        let (session, _requests) = DaemonSession::with_captured_chat_requests();
+        let session = Arc::new(session);
+        let mut app = App::new();
+        app.set_chat_run_id(session.chat_run_id().await);
+        let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
+        let target = app.session_chat_target();
+        screen_app::select_conversation(&mut live, &mut app, target.clone());
+        let completed = "clawnked · ↑80 · ↓21 · ∴3 · Cached input % 20% · Σ↑100 · ↻2";
+        live.with_target_transcript(&target, |_, reasoning| reasoning.set_title(completed));
+        let previous = rendered_attachment(&mut live, &app);
+        assert!(previous.contains(completed), "{previous}");
+
+        send_chat_input(&mut live, &mut app, &session, "next question".into()).unwrap();
+        let submitted = rendered_attachment(&mut live, &app);
+        assert!(submitted.contains("next question"), "{submitted}");
+        let headers = submitted
+            .lines()
+            .filter(|line| line.contains("clank") || line.contains("clawnk"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec!["◈ clanking"], "{submitted}");
+        for counter in ["↑", "↓", "∴", "Cached input %", "Σ", "↻"] {
+            assert!(!submitted.contains(counter), "{submitted}");
+        }
+
+        let turn = app.conversations.session_chat_turn().unwrap().to_owned();
+        apply_session_chat_event(
+            &mut app,
+            &mut live,
+            &mut Default::default(),
+            gremlins::events::EventKind::ReasoningChunk {
+                text: "new turn reasoning".into(),
+            },
+            Some(turn),
+            None,
+            None,
+        )
+        .unwrap();
+        let reasoning = rendered_attachment(&mut live, &app);
+        let headers = reasoning
+            .lines()
+            .filter(|line| line.contains("clank") || line.contains("clawnk"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec!["◈ clanking"], "{reasoning}");
+        assert_eq!(
+            reasoning.matches("new turn reasoning").count(),
+            1,
+            "{reasoning}"
+        );
+        assert!(
+            reasoning.find("◈ clanking").unwrap() < reasoning.find("new turn reasoning").unwrap(),
+            "{reasoning}"
+        );
+        for counter in ["↑", "↓", "∴", "Cached input %", "Σ", "↻"] {
+            assert!(!reasoning.contains(counter), "{reasoning}");
+        }
+    }
+
     #[test]
     fn watch_seed_owners_tracks_live_owners_and_retains_store_reads() {
         use super::{watch_seed_owners, Attachment, Target, WatchFollow};
@@ -4129,126 +4419,6 @@ mod tests {
         ));
         assert!(typed_socket_operation("launch", &json!({"id":"run"})).is_err());
         assert!(typed_socket_operation("stop", &json!({})).is_err());
-    }
-
-    #[test]
-    fn stats_title_formats_compact_token_cache_summary() {
-        let stats = serde_json::json!({
-            "turn": 3,
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "cached_input_tokens": 40,
-            "cache_creation_input_tokens": 5,
-            "reasoning_tokens": 30
-        });
-
-        let title = stats_title(2, Some(&stats), None);
-
-        assert_eq!(
-            title, "clanking · turn 2 · ↑100 · ↓50 · ∴30 · cache 40%",
-            "{title}"
-        );
-    }
-
-    #[test]
-    fn stats_title_renders_dashes_when_usage_is_absent() {
-        let title = stats_title(0, None, None);
-
-        assert_eq!(title, "clanking · turn 0 · ↑- · ↓- · ∴- · cache -");
-    }
-
-    #[test]
-    fn stats_title_renders_zero_prompt_with_cache_dash() {
-        let stats = serde_json::json!({
-            "turn": 1,
-            "prompt_tokens": 0,
-            "completion_tokens": 7,
-            "cached_input_tokens": 0,
-            "cache_creation_input_tokens": 2,
-            "reasoning_tokens": 1
-        });
-
-        let title = stats_title(1, Some(&stats), None);
-
-        assert_eq!(title, "clanking · turn 1 · ↑0 · ↓7 · ∴1 · cache -");
-    }
-
-    #[test]
-    fn usage_title_part_compacts_thousands_and_reports_cache_rate() {
-        let usage = serde_json::json!({
-            "prompt_tokens": 46884,
-            "cached_input_tokens": 46415,
-            "completion_tokens": 500,
-            "reasoning_tokens": 200
-        });
-
-        // No cumulative total: per-turn figures are used throughout.
-        assert_eq!(
-            usage_title_part(Some(&usage), None),
-            "↑46.9k · ↓500 · ∴200 · cache 99%"
-        );
-    }
-
-    #[test]
-    fn usage_title_part_renders_cache_dash_when_cached_absent() {
-        let usage = serde_json::json!({
-            "prompt_tokens": 46884,
-            "cache_creation_input_tokens": 80,
-            "completion_tokens": 500,
-            "reasoning_tokens": 200
-        });
-
-        assert_eq!(
-            usage_title_part(Some(&usage), None),
-            "↑46.9k · ↓500 · ∴200 · cache -"
-        );
-    }
-
-    #[test]
-    fn usage_title_part_prompt_only_renders_dashes_for_missing_stats() {
-        let usage = serde_json::json!({"prompt_tokens": 46884});
-
-        assert_eq!(
-            usage_title_part(Some(&usage), None),
-            "↑46.9k · ↓- · ∴- · cache -"
-        );
-    }
-
-    #[test]
-    fn usage_title_part_falls_back_to_per_turn_when_total_missing_fields() {
-        // Total is present but only carries `completion_tokens`;
-        // reasoning should fall back to the per-turn value.
-        let stats = serde_json::json!({
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "cached_input_tokens": 40,
-            "reasoning_tokens": 30
-        });
-        let total = serde_json::json!({
-            "completion_tokens": 150
-        });
-
-        assert_eq!(
-            usage_title_part(Some(&stats), Some(&total)),
-            "↑100 · ↓150 · ∴30 · cache 40%"
-        );
-    }
-
-    #[test]
-    fn stats_title_with_cumulative_total_puts_label_first() {
-        let stats = serde_json::json!({
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "cached_input_tokens": 40,
-            "reasoning_tokens": 30
-        });
-        let total = serde_json::json!({
-            "completion_tokens": 150,
-            "reasoning_tokens": 90
-        });
-
-        let title = stats_title(3, Some(&stats), Some(&total));
-        assert_eq!(title, "clanking · turn 3 · ↑100 · ↓150 · ∴90 · cache 40%");
     }
 
     #[test]

@@ -1215,13 +1215,6 @@ impl StageTree {
         self.structure_changed();
     }
 
-    pub(crate) fn selected_label(&self) -> Option<&str> {
-        match &self.cursor {
-            RowKey::Stage(path) | RowKey::Child(path) => Some(path),
-            _ => None,
-        }
-    }
-
     pub(crate) fn current_stage(&self) -> Option<&str> {
         self.rows
             .iter()

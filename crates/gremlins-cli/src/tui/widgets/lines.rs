@@ -1,4 +1,4 @@
-use crate::tui::buffer::{line_wrapped_height, tail_window, wrapped_height, LineBuffer};
+use crate::tui::buffer::{line_wrapped_height, tail_window, wrapped_height};
 use crate::tui::theme::DEFAULT_THEME;
 use gremlins::events::ToolStatus;
 use ratatui::{
@@ -359,49 +359,6 @@ fn wrapped_symbol_rows(symbols: &[RenderedSymbol<'_>], width: u16) -> Vec<Vec<us
     rows
 }
 
-/// Find a prefix of `buffer` that does not fit within `available_rows`.
-///
-/// The head is drained unconditionally; an in-progress turn is treated like
-/// any other FIFO content. Returns the number of overflowing wrapped rows
-/// and the actual head lines (in render order).
-pub(super) fn split_overflow(
-    buffer: &LineBuffer,
-    available_rows: u16,
-    width: u16,
-) -> (usize, Vec<Line<'static>>) {
-    // Zero-area regions have no place to put overflow, and the transcript
-    // may be collapsed by a very short viewport. Keep the FIFO intact in
-    // those cases.
-    if width == 0 || available_rows == 0 {
-        return (0, Vec::new());
-    }
-
-    let available = available_rows as usize;
-    let total = buffer.wrapped_height(width);
-    if total <= available {
-        return (0, Vec::new());
-    }
-
-    let lines = buffer.visible_lines();
-    let mut dropped = 0usize;
-    let mut drop_count = 0usize;
-    // Drain the head until the remaining content fits, but never drain the
-    // final line here: transcript partial-line handling commits its complete
-    // wrapped prefix separately while retaining the uncommitted suffix. Other
-    // callers keep that line for the tail-anchored renderer.
-    while total - dropped > available && drop_count + 1 < lines.len() {
-        dropped += line_wrapped_height(&lines[drop_count], width);
-        drop_count += 1;
-    }
-
-    if drop_count == 0 {
-        return (0, Vec::new());
-    }
-
-    let overflow_lines = lines[..drop_count].to_vec();
-    (dropped, overflow_lines)
-}
-
 /// Paint only the maintained wrapped tail of `lines` into `area` using
 /// ratatui's own `Paragraph::scroll` vertical offset.
 ///
@@ -458,6 +415,7 @@ pub(crate) fn render_wrapped_tail(
 
     let window = tail_window(lines, area.width, height as usize);
     if window.skip == 0 {
+        fill_line_styles(lines, area, buf);
         Paragraph::new(lines.to_vec())
             .wrap(Wrap { trim: false })
             .render(area, buf);
@@ -472,6 +430,7 @@ pub(crate) fn render_wrapped_tail(
     let render_rows = (window.partial + height as usize).min(u16::MAX as usize) as u16;
     let render_area = Rect::new(0, 0, area.width, render_rows);
     let mut render_buf = Buffer::empty(render_area);
+    fill_line_styles(&lines[window.start..], render_area, &mut render_buf);
     Paragraph::new(lines[window.start..].to_vec())
         .wrap(Wrap { trim: false })
         .render(render_area, &mut render_buf);
@@ -486,6 +445,20 @@ pub(crate) fn render_wrapped_tail(
         let src_y = src_y as u16;
         for x in 0..area.width {
             buf[(area.x + x, area.y + y)] = render_buf[(x, src_y)].clone();
+        }
+    }
+}
+
+/// Extend each logical line's style across all of its physical rows.
+fn fill_line_styles(lines: &[Line<'static>], area: Rect, buf: &mut Buffer) {
+    let mut y = area.y;
+    for line in lines {
+        let rows = line_wrapped_height(line, area.width)
+            .min(area.bottom().saturating_sub(y) as usize) as u16;
+        buf.set_style(Rect::new(area.x, y, area.width, rows), line.style);
+        y += rows;
+        if y == area.bottom() {
+            break;
         }
     }
 }

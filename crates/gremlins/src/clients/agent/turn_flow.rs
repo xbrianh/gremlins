@@ -584,6 +584,7 @@ pub(super) async fn emit_turn_artifacts(
                 tool_calls: tool_calls.iter().map(format_tool_call).collect(),
                 stats: turn_stats.clone(),
                 totals: Some(state.usage.conversational()),
+                invocation_totals: Some(state.usage.local()),
             },
         )
         .await?;

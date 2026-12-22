@@ -126,6 +126,7 @@ mod tests {
             tool_calls: vec![],
             stats: None,
             totals: None,
+            invocation_totals: None,
         };
         transcript.push_response("before");
         assert!(transcript.apply_task_event(&corr, &context, &event));
@@ -150,31 +151,5 @@ mod tests {
             })
             .collect();
         assert!(rows.iter().any(|row| row.contains("Scout")));
-    }
-
-    #[test]
-    fn typed_usage_matches_shared_presentation() {
-        let stats: TurnStats = serde_json::from_value(serde_json::json!({
-            "turn": 1, "prompt_tokens": 1200, "completion_tokens": 0,
-            "reasoning_tokens": 20, "cached_input_tokens": 600
-        }))
-        .unwrap();
-        let totals: UsageStats = serde_json::from_value(serde_json::json!({
-            "turns": 2, "completion_tokens": 3000
-        }))
-        .unwrap();
-        for (stats, totals) in [
-            (None, Some(&totals)),
-            (Some(&stats), None),
-            (Some(&stats), Some(&totals)),
-        ] {
-            let stats_json = stats.map(|s| serde_json::to_value(s).unwrap());
-            let totals_json = totals.map(|s| serde_json::to_value(s).unwrap());
-            assert_eq!(
-                usage_title(stats, totals),
-                crate::presentation::usage_title_part(stats_json.as_ref(), totals_json.as_ref())
-            );
-        }
-        assert_eq!(usage_title(None, None), "");
     }
 }

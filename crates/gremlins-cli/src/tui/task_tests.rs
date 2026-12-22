@@ -227,19 +227,21 @@ fn titles_update_kind_model_usage_and_preserve_missing_metadata() {
         }
         let totals = json!({"turns":2,"prompt_tokens":2400,"completion_tokens":60});
         let mut latest_usage = String::new();
-        for (stats, totals) in [
-            (stats(1, 1200, 30), totals),
-            (stats(2, 3500, 90), Value::Null),
+        for (stats, totals, usage) in [
+            (stats(1, 1200, 30), totals, "↑1.2k · ↓60 · ∴- · cache -"),
+            (
+                stats(2, 3500, 90),
+                Value::Null,
+                "↑3.5k · ↓90 · ∴- · cache -",
+            ),
         ] {
-            let usage = crate::presentation::usage_title_part(Some(&stats), Some(&totals));
-            assert!(!usage.is_empty());
             h.task(None, None, complete(stats, totals));
             let title = format!("{base}  {usage}");
             once(&h.rows(), &[&title]);
             h.task(None, None, progress()[0].clone());
             once(&h.rows(), &[&title]);
             assert!(!h.rows().contains("not-a-response"));
-            latest_usage = usage;
+            latest_usage = usage.to_owned();
         }
         h.task(Some("Implement"), Some("latest"), progress()[0].clone());
         once(&h.rows(), &[&format!("Implement (latest)  {latest_usage}")]);
@@ -281,7 +283,7 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
         }
         h.scout("stream_chunk", text);
         let stats = stats(1, 1200, 30);
-        let usage = crate::presentation::usage_title_part(Some(&stats), None);
+        let usage = "↑1.2k · ↓30 · ∴- · cache -";
         h.task(None, None, complete(stats, Value::Null));
         h.title_style(&format!("Scout (m)  {usage}"), false);
         let key = h.key;

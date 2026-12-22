@@ -144,6 +144,9 @@ pub enum EventKind {
         stats: Option<TurnStats>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         totals: Option<UsageStats>,
+        /// Usage through this turn, excluding prior conversation history.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation_totals: Option<UsageStats>,
     },
     #[serde(rename = "done")]
     Done { text: String, summary: String },

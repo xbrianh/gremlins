@@ -6,21 +6,19 @@ use task_rows::{task_row_key, TaskRows};
 use super::lines::*;
 use super::StreamingWidget;
 use super::{LiveAreaWidget, RenderContext};
-use crate::tui::buffer::{line_wrapped_height, tail_window, wrapped_height, LineBuffer};
+use crate::tui::buffer::{line_wrapped_height, tail_window, LineBuffer};
 use crate::tui::markdown;
-use crate::tui::motif;
-#[cfg(test)]
-use crate::tui::motif::glyph;
 use crate::tui::theme::DEFAULT_THEME;
 use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
 use ratatui::{
-    buffer::Buffer,
+    buffer::{Buffer, CellWidth},
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
 use response::ResponseStream;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -33,9 +31,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// tool output, then the streaming-response tail. The FIFO head drains into
 /// terminal scrollback when the combined content exceeds the region's height.
 /// The live reasoning stream is owned by the typed scene as a top-level
-/// bottom band. At turn finish only its title line is committed through
-/// [`Self::commit_reasoning_title`]; the reasoning body is display-only and
-/// cleared with the live band.
+/// bottom band. Its title and body are display-only and never enter the
+/// transcript FIFO or terminal scrollback.
 pub struct TranscriptWidget {
     /// The single styled FIFO — the only transcript content that overflows.
     scrollable: LineBuffer,
@@ -77,9 +74,6 @@ pub struct TranscriptWidget {
     /// stays behind as a lower bound so tool lines can never be inserted
     /// into the prompt region.
     prompt_end: usize,
-    /// FIFO index of the turn separator rule (regenerated at `finalize`
-    /// width so the glint rule spans the full content width).
-    separator_index: Option<usize>,
     /// Last-known content width (from `finalize`), used to size rules when
     /// the response region is rebuilt outside a finalize pass.
     last_width: u16,
@@ -89,9 +83,7 @@ pub struct TranscriptWidget {
 }
 
 impl TranscriptWidget {
-    /// Shared row cap for the live streaming bands and their committed
-    /// tails: reasoning band height, live tool slot height, and committed
-    /// reasoning/tool tail length.
+    /// Shared row cap for live reasoning/tool bands and committed tool tails.
     pub(crate) const STREAM_MAX_ROWS: u16 = 5;
 
     pub fn new() -> Self {
@@ -110,7 +102,6 @@ impl TranscriptWidget {
             response_gap: false,
             response_gap_drained: false,
             prompt_end: 0,
-            separator_index: None,
             last_width: 40,
             desired_cache: Cell::new(None),
         }
@@ -520,25 +511,6 @@ impl TranscriptWidget {
         self.compact_tools = false;
     }
 
-    /// Commit the reasoning stream's title line as the final FIFO line of
-    /// the finished turn.
-    ///
-    /// The stream's body is intentionally discarded: live reasoning is
-    /// display-only and never enters the transcript FIFO or terminal
-    /// scrollback. Call this only after [`Self::finish_turn`] has rebuilt
-    /// the response and reconciled pending tool results, so no later
-    /// pipeline step can truncate or reorder the title.
-    pub fn commit_reasoning_title(&mut self, stream: StreamingWidget) {
-        let Some(title) = stream.title_line() else {
-            return;
-        };
-        self.invalidate_desired_cache();
-        if self.boundary_needs_gap(self.scrollable.len(), Some(&title)) {
-            self.scrollable.push(Line::default());
-        }
-        self.scrollable.push(title);
-    }
-
     /// Keep system notices outside the replaceable response region.
     fn insert_system_lines(&mut self, lines: Vec<Line<'static>>) {
         self.invalidate_desired_cache();
@@ -598,10 +570,9 @@ impl TranscriptWidget {
     }
 
     /// Append a block of pre-styled lines with the same insertion logic as
-    /// `push_styled_line`, but applying the blank-line padding exactly once
-    /// before the first line of the block. Lines within the block are
-    /// appended contiguously (no blank lines between them), and the blank
-    /// separator inserted during an active turn is placed after the block.
+    /// `push_styled_line`. Lines within the block stay contiguous. During an
+    /// active turn, single boundary gaps separate the notice from history and
+    /// the pinned turn; the latter gap remains part of the discard range.
     pub fn push_styled_block(&mut self, block: Vec<Line<'static>>) {
         self.invalidate_desired_cache();
         if block.is_empty() {
@@ -609,16 +580,27 @@ impl TranscriptWidget {
         }
         match self.turn_start {
             Some(t) => {
+                let trailing_gap = t > 0
+                    && block.last().is_some_and(|line| !line_is_blank(line))
+                    && self
+                        .scrollable
+                        .visible_lines()
+                        .get(t)
+                        .is_some_and(|line| !line_is_blank(line));
                 let mut inserted = 0usize;
+                if self.boundary_needs_gap(t, block.first()) {
+                    self.scrollable.insert(t, Line::default());
+                    inserted += 1;
+                }
                 for styled in block {
                     self.scrollable.insert(t + inserted, styled);
                     inserted += 1;
                 }
-                if t > 0 {
-                    self.scrollable.insert(t + inserted, Line::from(""));
+                self.turn_start = Some(t + inserted);
+                if trailing_gap {
+                    self.scrollable.insert(t + inserted, Line::default());
                     inserted += 1;
                 }
-                self.turn_start = Some(t + inserted);
                 self.prompt_end += inserted;
                 if let Some(r) = &mut self.response_start {
                     *r += inserted;
@@ -671,34 +653,22 @@ impl TranscriptWidget {
         self.push_styled_block(styled);
     }
 
-    /// Start a new turn with the given prompt: push a separator rule and the
-    /// markdown-rendered prompt, then pin the turn start. Any reasoning from
+    /// Start a new turn with a blank boundary row and a tinted markdown
+    /// prompt, pinning the boundary for discard. Any reasoning from
     /// the previous turn is cleared before the new turn begins.
     pub fn submit_prompt(&mut self, prompt: String) {
         self.invalidate_desired_cache();
         self.clear_tool_state();
-        let mut sep_index = None;
-        if !self.scrollable.is_empty() {
-            // Placeholder width; regenerated at `finalize` with the real
-            // content width.
-            self.scrollable.push(Line::from(Span::styled(
-                "─".repeat(40),
-                Style::default().fg(DEFAULT_THEME.separator),
-            )));
-            sep_index = Some(self.scrollable.len() - 1);
-        }
-        // Pin the turn at the first prompt line, so the leading separator
-        // (which belongs to the *previous* turn) may still overflow.
         let start = self.scrollable.len();
-        // The prompt prefix (▍ + » ) adds 3 cells; subtract those plus
-        // the transcript's 1-cell outer margin so thematic breaks never
-        // exceed the inner content width.
-        for line in render_prompt(&prompt, self.last_width.saturating_sub(4)) {
+        if !self.fifo_tail_is_blank() {
+            self.scrollable.push(Line::default());
+        }
+        // Reserve the two-cell prefix and the transcript's outer margin.
+        for line in render_prompt(&prompt, self.last_width.saturating_sub(3)) {
             self.scrollable.push(line);
         }
         self.turn_start = Some(start);
         self.prompt_end = self.scrollable.len();
-        self.separator_index = sep_index;
         self.response_start = None;
         self.compact_tools = false;
         self.response_gap = false;
@@ -755,9 +725,8 @@ impl TranscriptWidget {
     }
 
     /// Unpin the current turn and clear its draft state. Pending tool results
-    /// are reconciled and the dirty response region is rebuilt; reasoning is
-    /// committed separately by the scene after this call returns so its title
-    /// becomes the final FIFO line of the turn.
+    /// are reconciled and the dirty response region is rebuilt. Reasoning
+    /// remains display-only in the scene's separate band.
     pub fn finish_turn(&mut self) {
         self.reconcile_pending_tools();
         self.rebuild_response();
@@ -766,7 +735,6 @@ impl TranscriptWidget {
         self.turn_start = None;
         self.response_start = None;
         self.prompt_end = 0;
-        self.separator_index = None;
         self.response_gap = false;
         self.response_gap_drained = false;
         self.response.reset();
@@ -779,21 +747,10 @@ impl TranscriptWidget {
         self.clear_tool_state();
         if let Some(t) = self.turn_start {
             self.scrollable.truncate(t);
-            // The separator rule before the turn (pushed by `submit_prompt`)
-            // is left behind by the truncation; drop it so Esc leaves no
-            // stray rule.
-            if t > 0 && self.scrollable.len() == t {
-                if let Some(last) = self.scrollable.visible_lines().last() {
-                    if is_separator_rule(last) {
-                        self.scrollable.truncate(t - 1);
-                    }
-                }
-            }
         }
         self.turn_start = None;
         self.response_start = None;
         self.prompt_end = 0;
-        self.separator_index = None;
         self.response_gap = false;
         self.response_gap_drained = false;
         self.response.reset();
@@ -807,7 +764,6 @@ impl TranscriptWidget {
         self.turn_start = None;
         self.response_start = None;
         self.prompt_end = 0;
-        self.separator_index = None;
         self.response_gap = false;
         self.response_gap_drained = false;
         self.response.reset();
@@ -876,18 +832,6 @@ impl TranscriptWidget {
         }
     }
 
-    /// Regenerate the turn separator at the current content width.
-    fn rebuild_separator(&mut self, width: u16) {
-        let Some(idx) = self.separator_index else {
-            return;
-        };
-        let rule = motif::glint_rule(width.saturating_sub(1));
-        if idx < self.scrollable.len() {
-            self.scrollable.remove(idx);
-            self.scrollable.insert(idx, rule);
-        }
-    }
-
     /// Wrapped height of the full FIFO at the given width. Measurement
     /// happens on finalized content, so no prediction of a dirty response
     /// region is needed. The transcript paints with a one-cell left margin,
@@ -898,7 +842,13 @@ impl TranscriptWidget {
                 return h;
             }
         }
-        let h = (self.scrollable.wrapped_height(width).min(u16::MAX as usize)) as u16;
+        let h = self
+            .scrollable
+            .visible_lines()
+            .iter()
+            .map(|line| transcript_line_height(line, width))
+            .sum::<usize>()
+            .min(u16::MAX as usize) as u16;
         self.desired_cache.set(Some((width, h)));
         h
     }
@@ -996,9 +946,11 @@ impl TranscriptWidget {
         let fifo_rows = available_rows
             .saturating_sub(tool_rows)
             .saturating_sub(gaps);
-        let (_overflow_rows, mut overflow_lines): (_, Vec<_>) =
-            split_overflow(&self.scrollable, fifo_rows, inner);
-        let drained = overflow_lines.len();
+        let drained = transcript_head_drain(self.scrollable.visible_lines(), fifo_rows, inner);
+        let mut overflow_lines: Vec<_> = self.scrollable.visible_lines()[..drained]
+            .iter()
+            .flat_map(|line| transcript_display_lines(line, inner).into_owned())
+            .collect();
         // Count the drained lines that belonged to the response region so a
         // later rebuild skips them instead of emitting them to scrollback a
         // second time.
@@ -1020,21 +972,12 @@ impl TranscriptWidget {
             *r = r.saturating_sub(drained);
         }
         self.prompt_end = self.prompt_end.saturating_sub(drained);
-        if let Some(s) = &mut self.separator_index {
-            if *s < drained {
-                // The separator was drained; drop the index so a later
-                // `finalize` cannot overwrite a real transcript line.
-                self.separator_index = None;
-            } else {
-                *s -= drained;
-            }
-        }
-        // Once older FIFO lines have drained, commit complete wrapped rows
-        // of a tall final response line. The newest (possibly incomplete) row stays live.
+        // Completed responses still need partial-line draining when pinned
+        // bands shrink the FIFO budget. Keep the newest wrapped rows live.
         if fifo_rows > 0
             && inner > 0
             && self.scrollable.len() == 1
-            && self.response_start == Some(0)
+            && !is_prompt_band(&self.scrollable.visible_lines()[0])
             && !self.response_gap
         {
             let line = &self.scrollable.visible_lines()[0];
@@ -1043,8 +986,10 @@ impl TranscriptWidget {
                 let (prefix, tail, bytes) = split_wrapped_line(line, inner, prefix_rows);
                 self.scrollable.remove(0);
                 self.scrollable.push(tail);
-                if let Some(mapped) = self.render_response_lines().into_iter().next() {
-                    self.response.set_cursor(mapped.cursor_at(bytes));
+                if self.response_start == Some(0) {
+                    if let Some(mapped) = self.render_response_lines().into_iter().next() {
+                        self.response.set_cursor(mapped.cursor_at(bytes));
+                    }
                 }
                 overflow_lines.extend(prefix);
             }
@@ -1060,59 +1005,108 @@ impl Default for TranscriptWidget {
 }
 
 fn line_is_blank(line: &Line<'_>) -> bool {
-    line.spans.iter().all(|span| span.content.trim().is_empty())
+    let painted = |bg| !matches!(bg, None | Some(Color::Reset));
+    !painted(line.style.bg)
+        && line
+            .spans
+            .iter()
+            .all(|span| span.content.trim().is_empty() && !painted(span.style.bg))
 }
 
-/// Whether a line is the turn separator rule (a single span of rule glyphs).
-fn is_separator_rule(line: &Line<'static>) -> bool {
-    line.spans.len() == 1
-        && !line.spans[0].content.is_empty()
-        && line.spans[0]
-            .content
-            .chars()
-            .all(|c| c == '─' || c == '═' || c == '◆')
+fn prompt_prefix(first: bool) -> Span<'static> {
+    if first {
+        Span::styled("» ", Style::default().fg(DEFAULT_THEME.prompt_glyph))
+    } else {
+        Span::raw("  ")
+    }
 }
 
-/// Render a prompt as markdown with a two-tone `» ` chevron on the first
-/// line and continuation lines indented. `rule_width` is the content width
-/// used to size any thematic breaks in the prompt.
+fn is_prompt_band(line: &Line<'_>) -> bool {
+    line.style.bg == Some(DEFAULT_THEME.prompt_bg)
+        && line
+            .spans
+            .first()
+            .is_some_and(|span| *span == prompt_prefix(true) || *span == prompt_prefix(false))
+}
+
+/// Project logical prompt lines at the current width without changing the FIFO.
+fn transcript_display_lines<'a>(line: &'a Line<'static>, width: u16) -> Cow<'a, [Line<'static>]> {
+    if width == 0 || line.width() <= width as usize || !is_prompt_band(line) {
+        return Cow::Borrowed(std::slice::from_ref(line));
+    }
+    if width <= 2
+        || (width == 3
+            && line.spans.iter().skip(1).any(|span| {
+                span.styled_graphemes(Style::default())
+                    .any(|grapheme| grapheme.symbol.cell_width() > 1)
+            }))
+    {
+        return Cow::Owned(wrapped_line_rows(line, width));
+    }
+    let mut body = line.clone();
+    let prefix = body.spans.remove(0);
+    let mut rows = wrapped_line_rows(&body, width - 2);
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.spans.insert(
+            0,
+            if index == 0 {
+                prefix.clone()
+            } else {
+                prompt_prefix(false)
+            },
+        );
+    }
+    Cow::Owned(rows)
+}
+
+fn transcript_line_height(line: &Line<'static>, width: u16) -> usize {
+    transcript_display_lines(line, width)
+        .iter()
+        .map(|row| line_wrapped_height(row, width))
+        .sum()
+}
+
+fn transcript_head_drain(lines: &[Line<'static>], available: u16, width: u16) -> usize {
+    if width == 0 || available == 0 {
+        return 0;
+    }
+    let heights: Vec<_> = lines
+        .iter()
+        .map(|line| transcript_line_height(line, width))
+        .collect();
+    let mut remaining: usize = heights.iter().sum();
+    let mut count = 0;
+    while remaining > available as usize && count + 1 < lines.len() {
+        remaining -= heights[count];
+        count += 1;
+    }
+    count
+}
+
+/// Render a full-width tinted markdown band with a gold `» ` on the first
+/// logical line and a dedicated two-cell prefix on later lines. Soft-wrap
+/// indentation is projected at display time, leaving these styled logical
+/// lines canonical. Plain text is regular weight; markdown retains its styling.
+/// `rule_width` sizes thematic breaks.
 fn render_prompt(prompt: &str, rule_width: u16) -> Vec<Line<'static>> {
-    let marker_style = Style::default()
-        .fg(DEFAULT_THEME.prompt_marker)
-        .bg(DEFAULT_THEME.prompt_bg);
-    let text_style = Style::default()
-        .fg(DEFAULT_THEME.prompt_text)
-        .bg(DEFAULT_THEME.prompt_bg)
-        .add_modifier(Modifier::BOLD);
-    let margin_style = Style::default()
-        .fg(DEFAULT_THEME.prompt_margin)
-        .bg(DEFAULT_THEME.prompt_bg);
+    let band_style = Style::default().bg(DEFAULT_THEME.prompt_bg);
+    let text_style = Style::default().fg(DEFAULT_THEME.prompt_text);
 
     // Render the prompt once, as a single markdown document. A bare newline
     // is preserved as a hard line break (the prompt is what the user typed),
     // blank lines remain paragraph separators, and multi-line constructs such
     // as fenced code blocks still parse as one unit.
-    let rendered = markdown::render_preserving_breaks(prompt, text_style, rule_width);
+    let mut rendered = markdown::render_preserving_breaks(prompt, text_style, rule_width);
     if rendered.is_empty() {
-        // Empty and whitespace-only prompts still show the first-line marker.
-        return vec![Line::from(vec![
-            Span::styled("▍", margin_style),
-            Span::styled("» ", marker_style),
-        ])];
+        rendered.push(Line::default());
     }
 
     let mut out = Vec::with_capacity(rendered.len());
     for (index, line) in rendered.into_iter().enumerate() {
-        let mut spans = Vec::with_capacity(line.spans.len() + 2);
-        if index == 0 {
-            spans.push(Span::styled("▍", margin_style));
-            spans.push(Span::styled("» ", marker_style));
-        } else {
-            spans.push(Span::styled(" ", margin_style));
-            spans.push(Span::styled("  ", marker_style));
-        }
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        spans.push(prompt_prefix(index == 0));
         spans.extend(line.spans);
-        out.push(Line::from(spans));
+        out.push(Line::from(spans).style(band_style.patch(line.style)));
     }
     out
 }
@@ -1159,7 +1153,6 @@ impl LiveAreaWidget for TranscriptWidget {
             self.response.mark_dirty();
         }
         self.last_width = width;
-        self.rebuild_separator(width);
         self.rebuild_response();
         let inner = width.saturating_sub(1);
         for stream in self.tools.values_mut() {
@@ -1174,6 +1167,14 @@ impl LiveAreaWidget for TranscriptWidget {
         ctx: &RenderContext,
     ) -> Vec<Line<'static>> {
         self.take_overflow(available_rows, width, ctx)
+            .into_iter()
+            .map(|mut line| {
+                if line.style.bg == Some(DEFAULT_THEME.prompt_bg) {
+                    line.spans.insert(0, Span::styled(" ", Style::reset()));
+                }
+                line
+            })
+            .collect()
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
@@ -1209,11 +1210,15 @@ impl LiveAreaWidget for TranscriptWidget {
         let fifo_h = if lines.is_empty() || fifo_budget == 0 {
             0
         } else {
-            (wrapped_height(lines, width).min(fifo_budget as usize)) as u16
+            self.fifo_desired_height(width).min(fifo_budget)
         };
         if fifo_h > 0 {
             let fifo_area = Rect::new(inner.x, inner.y, width, fifo_h);
-            render_wrapped_tail(lines, fifo_area, buf, fifo_h as usize);
+            let display: Vec<_> = lines
+                .iter()
+                .flat_map(|line| transcript_display_lines(line, width).into_owned())
+                .collect();
+            render_wrapped_tail(&display, fifo_area, buf, fifo_h as usize);
         }
 
         let mut y = inner.y + fifo_h;

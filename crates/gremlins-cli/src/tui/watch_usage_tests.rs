@@ -748,11 +748,8 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     // Usage remains visible alongside the name and duration.
     for width in [120, 80, 60] {
         let rows = rendered_usage(&f.app, width);
-        // The side-pane marker is on the header, not on each data row.
-        let tree_width = rows[0].chars().position(|ch| ch == '◆').unwrap();
-        let root: String = rows[1].chars().take(tree_width).collect();
         assert!(
-            root.split_whitespace().any(|cell| cell == "740"),
+            rows[1].split_whitespace().any(|cell| cell == "740"),
             "width {width}: {rows:?}"
         );
     }

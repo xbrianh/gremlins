@@ -147,39 +147,6 @@ impl ActiveRun {
         self.ended_at = view.ended_at_display();
     }
 
-    /// Project HOME accounting without changing the stored turn title.
-    pub fn home_usage_title(&self, title: Option<&str>) -> String {
-        use crate::presentation::{HomeUsageTitle, Usage, REASONING_PLACEHOLDER_TITLE};
-        if title == Some(REASONING_PLACEHOLDER_TITLE) {
-            return REASONING_PLACEHOLDER_TITLE.to_owned();
-        }
-        let title = title
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or(REASONING_PLACEHOLDER_TITLE);
-        let (prefix, suffix) = HomeUsageTitle::split_title(title);
-        let mut usage = HomeUsageTitle::from_usage(&Usage {
-            prompt_tokens: self.prompt_tokens,
-            cached_input_tokens: self.cached_input_tokens,
-            completion_tokens: self.completion_tokens,
-            reasoning_tokens: self.reasoning_tokens,
-            ..Default::default()
-        });
-        if self.prompt_tokens.is_none() && self.cached_input_tokens.is_none() {
-            usage.input = suffix.input;
-            usage.total_input = suffix.total_input;
-        }
-        if self.prompt_tokens.is_none() || self.cached_input_tokens.is_none() {
-            usage.cache = suffix.cache;
-        }
-        if self.completion_tokens.is_none() {
-            usage.completion = suffix.completion;
-        }
-        if self.reasoning_tokens.is_none() {
-            usage.reasoning = suffix.reasoning;
-        }
-        format!("{prefix} · {usage}")
-    }
-
     pub fn merge_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
         if !self.accepts_revision(usage.revision, false) {
             return;
@@ -354,6 +321,7 @@ pub struct TooltipRow {
 pub struct RenderContext<'a> {
     pub now: chrono::DateTime<chrono::Utc>,
     pub input: &'a str,
+    pub queued_texts: Vec<&'a str>,
     pub cursor: usize,
     pub following_log: Option<&'a str>,
     pub gremlin_count: &'a str,
@@ -367,7 +335,6 @@ pub struct RenderContext<'a> {
     pub watch_screen: bool,
     pub target_is_session_chat: bool,
     pub chat_run_id: Option<&'a str>,
-    pub retained_chat_usage: Option<&'a gremlins::executor::gremlin::RunUsage>,
     pub conversation_status: ConversationStatus,
     pub active_runs: &'a HashMap<String, ActiveRun>,
     pub watch_ids: Vec<String>,

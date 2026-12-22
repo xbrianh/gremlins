@@ -100,6 +100,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             tool_calls: vec!["tool".into()],
             stats: None,
             totals: Some(usage()),
+            invocation_totals: Some(usage()),
         },
         Done {
             text: "done".into(),

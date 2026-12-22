@@ -50,7 +50,12 @@ static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
     ),
     command!(
         "bg",
-        ("", "list this session's background commands", Always),
+        (
+            "",
+            "list this session's running background commands",
+            Always
+        ),
+        ("all", "list finished background commands too", Always),
         (
             "<id>",
             "show captured output (full ID or unique prefix)",
@@ -223,6 +228,14 @@ pub enum StoreQuery {
     Info { id: String },
 }
 
+#[derive(Debug)]
+pub enum BackgroundCommand {
+    ListRunning,
+    ListAll,
+    Output(String),
+    Stop(String),
+}
+
 /// Result of executing a slash command.
 #[derive(Debug)]
 pub enum CommandResult {
@@ -250,7 +263,7 @@ pub enum CommandResult {
     /// List discovered skills grouped by source.
     ListSkills,
     /// Manage Bash background jobs in the current chat session.
-    Background { action: String, id: Option<String> },
+    Background(BackgroundCommand),
 }
 
 pub(super) fn skill_invocation(rest: &str) -> Option<SkillInvocation> {
@@ -331,18 +344,14 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "help" => Some(CommandResult::Lines(help_text())),
         "ls" => Some(CommandResult::StoreQuery(StoreQuery::List)),
         "bg" => Some(match args.as_slice() {
-            [] => CommandResult::Background {
-                action: "list".to_string(),
-                id: None,
-            },
-            [id] if !id.trim().is_empty() && *id != "stop" => CommandResult::Background {
-                action: "output".to_string(),
-                id: Some((*id).to_string()),
-            },
-            ["stop", id] if !id.trim().is_empty() => CommandResult::Background {
-                action: "stop".to_string(),
-                id: Some((*id).to_string()),
-            },
+            [] => CommandResult::Background(BackgroundCommand::ListRunning),
+            ["all"] => CommandResult::Background(BackgroundCommand::ListAll),
+            [id] if !id.trim().is_empty() && !matches!(*id, "stop" | "all") => {
+                CommandResult::Background(BackgroundCommand::Output((*id).to_string()))
+            }
+            ["stop", id] if !id.trim().is_empty() => {
+                CommandResult::Background(BackgroundCommand::Stop((*id).to_string()))
+            }
             _ => usage_error("bg"),
         }),
         "launch" => {
@@ -605,18 +614,23 @@ mod tests {
     fn background_dispatches_only_planned_forms() {
         assert!(matches!(
             dispatch("/bg"),
-            Some(CommandResult::Background { action, id: None }) if action == "list"
+            Some(CommandResult::Background(BackgroundCommand::ListRunning))
         ));
-        for (input, action) in [("/bg abc-12", "output"), ("/bg stop abc-12", "stop")] {
-            assert!(matches!(
-                dispatch(input),
-                Some(CommandResult::Background { action: actual, id: Some(id) })
-                    if actual == action && id == "abc-12"
-            ));
-        }
+        assert!(matches!(
+            dispatch("/bg all"),
+            Some(CommandResult::Background(BackgroundCommand::ListAll))
+        ));
+        assert!(matches!(
+            dispatch("/bg abc-12"),
+            Some(CommandResult::Background(BackgroundCommand::Output(id))) if id == "abc-12"
+        ));
+        assert!(matches!(
+            dispatch("/bg stop abc-12"),
+            Some(CommandResult::Background(BackgroundCommand::Stop(id))) if id == "abc-12"
+        ));
         assert!(!matches!(
             dispatch("/bg stop"),
-            Some(CommandResult::Background { .. })
+            Some(CommandResult::Background(_))
         ));
     }
 

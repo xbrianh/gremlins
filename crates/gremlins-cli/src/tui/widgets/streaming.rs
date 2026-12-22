@@ -40,10 +40,8 @@ pub struct StreamingWidget {
     title: Option<String>,
     /// Prefix rendered before the title row (e.g. the `◆ ` tool chrome).
     title_prefix: String,
-    /// Whether the title row is committed even when the body is empty. Tool
-    /// streams keep their call title at commit time; the reasoning
-    /// stream keeps the live stats title so no-body turns persist a line to
-    /// scrollback.
+    /// Whether the title row is committed even when the body is empty.
+    /// Tool streams keep their call title at commit time.
     pub(super) retain_title_when_empty: bool,
     /// Whether the title reserves live rows even without body output.
     /// Tool calls and reasoning stats both remain visible while silent.
@@ -110,8 +108,7 @@ impl StreamingWidget {
     /// Commit the title row even when the stream body is empty.
     ///
     /// By default a stream with no body collapses entirely at commit time so
-    /// no stray header line is emitted; flagged streams (tools and the
-    /// reasoning stats title) keep their title instead.
+    /// no stray header line is emitted; flagged tool streams keep their title.
     pub fn retain_title_when_empty(mut self) -> Self {
         self.retain_title_when_empty = true;
         self
@@ -175,17 +172,14 @@ impl StreamingWidget {
     }
 
     /// The configured reasoning stream: four-cell body gutter, `◈ `-prefixed
-    /// chrome title, nickel italic text. The title renders and commits even
-    /// when the stream has no reasoning body, so the chat TUI's live token
-    /// stats line is visible (and its title persists to scrollback) on turns
-    /// that produced no reasoning text. The body is display-only and cleared
-    /// at turn finish, so the stream keeps no retained commit tail.
+    /// chrome title, nickel italic text. The title renders even without a
+    /// reasoning body. Both title and body are display-only and never enter
+    /// the transcript FIFO or terminal scrollback.
     pub fn reasoning(row_cap: u16) -> Self {
         Self::new(reasoning_stream_line, row_cap, 20)
             .with_title_prefix(&format!("{} ", glyph::REASONING))
             .with_body_indent(4)
             .with_title_styler(reasoning_chrome_line)
-            .retain_title_when_empty()
             .render_title_when_empty()
     }
 

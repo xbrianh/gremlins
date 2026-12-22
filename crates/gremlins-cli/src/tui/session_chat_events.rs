@@ -5,12 +5,10 @@ use std::{
 
 use super::{
     app::{App, ConversationStatus},
-    screen::{new_reasoning_band, LiveArea},
+    screen::LiveArea,
     screen_app,
 };
-use crate::presentation::{
-    home_stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE,
-};
+use crate::presentation::{reasoning_title, REASONING_PLACEHOLDER_TITLE};
 
 /// Ctrl+C is treated as a reset key (exactly like Esc). A second press
 /// within this window quits the TUI; a later press becomes a fresh first
@@ -235,11 +233,10 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             });
         }
         gremlins::events::EventKind::TurnComplete {
-            turn,
             text,
             tool_calls,
-            stats,
-            totals,
+            invocation_totals: totals,
+            ..
         } => {
             log::debug!(
                 "TurnComplete text_len={} tool_calls={:?}",
@@ -250,17 +247,11 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
                 transcript.reconcile_response(&text);
                 transcript.reconcile_tool_calls(&tool_calls);
-                let stats_json = stats
-                    .as_ref()
-                    .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
-                let totals_json = totals
-                    .as_ref()
-                    .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
-                reasoning.set_title(&home_stats_title(
-                    turn,
-                    stats_json.as_ref(),
-                    totals_json.as_ref(),
-                ));
+                let title = totals.as_ref().map_or_else(
+                    || REASONING_PLACEHOLDER_TITLE.to_owned(),
+                    |totals| reasoning_title(REASONING_PLACEHOLDER_TITLE, totals),
+                );
+                reasoning.set_title(&title);
             });
         }
         gremlins::events::EventKind::Done { text, summary, .. } => {
@@ -270,34 +261,15 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 summary.len(),
                 live_area.target_has_current_turn(&session_chat)
             );
-            let mut retained_run = super::render_context::ActiveRun::default();
-            if let Some(usage) = &app.retained_chat_usage {
-                retained_run.merge_usage(usage);
-            }
-            let run = app
-                .chat_run_id
-                .as_ref()
-                .and_then(|id| app.active_runs.get(id))
-                .unwrap_or(&retained_run);
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                if !transcript.has_current_turn() {
-                    return;
+                if transcript.has_current_turn() {
+                    transcript.reconcile_response(&text);
+                    if transcript.response_is_empty() && text.is_empty() {
+                        transcript.push_response(&summary);
+                    }
                 }
-                transcript.reconcile_response(&text);
-                if transcript.response_is_empty() && text.is_empty() {
-                    transcript.push_response(&summary);
-                }
-                let title = run.home_usage_title(Some(
-                    reasoning.title().unwrap_or(REASONING_PLACEHOLDER_TITLE),
-                ));
-                reasoning.set_title(&title.replacen(
-                    REASONING_PLACEHOLDER_TITLE,
-                    REASONING_COMPLETED_TITLE,
-                    1,
-                ));
-                let stream = std::mem::replace(reasoning, new_reasoning_band());
+                reasoning.complete();
                 transcript.finish_turn();
-                transcript.commit_reasoning_title(stream);
                 transcript.clear_tool_output();
             });
             finish_session_chat_request(app, live_area);
@@ -313,13 +285,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             let msg = format!("chat ended: {reason}");
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                let had_turn = transcript.has_current_turn();
-                let stream = std::mem::replace(reasoning, new_reasoning_band());
+                reasoning.complete();
                 transcript.finish_turn();
                 transcript.clear_tool_output();
-                if had_turn {
-                    transcript.commit_reasoning_title(stream);
-                }
                 transcript.push_transcript_line(msg);
             });
             // Preserve the interrupted turn for double-press hard cancellation.
@@ -335,12 +303,8 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             let full = format!("chat error: {msg}");
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                let stream = std::mem::replace(reasoning, new_reasoning_band());
-                let had_turn = transcript.has_current_turn();
+                reasoning.complete();
                 transcript.finish_turn();
-                if had_turn {
-                    transcript.commit_reasoning_title(stream);
-                }
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(full);
             });

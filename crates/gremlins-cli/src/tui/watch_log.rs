@@ -123,6 +123,7 @@ pub(super) struct ResultEvent {
 #[derive(Default)]
 pub(super) struct WatchLog {
     selection: Option<Selection>,
+    previewing: bool,
     generation: u64,
     follow: Option<LogFollow>,
     body_height: usize,
@@ -138,17 +139,28 @@ impl WatchLog {
         sender: &mpsc::UnboundedSender<ResultEvent>,
         live: &mut LiveArea<impl ratatui::backend::Backend>,
     ) {
-        let selection = app.watch_following.as_ref().and_then(|_| {
-            let tree = app.watch_tree.as_ref()?;
-            Some(Selection {
+        let body_height = super::screen_app::watch_body_height(live, app);
+        let selection = if app.watch_following.is_some() {
+            app.watch_tree.as_ref().map(|tree| Selection {
                 run: tree.run_id.clone(),
                 row: tree.cursor.clone(),
             })
-        });
-        let body_height = super::screen_app::watch_body_height(live, app);
-        if self.selection == selection && (selection.is_none() || body_height <= self.body_height) {
+        } else if body_height > 0 {
+            app.watch_selection.as_ref().map(|run| Selection {
+                run: run.clone(),
+                row: RowKey::Root,
+            })
+        } else {
+            None
+        };
+        let previewing = app.watch_following.is_none() && selection.is_some();
+        if self.selection == selection
+            && self.previewing == previewing
+            && (selection.is_none() || body_height <= self.body_height)
+        {
             return;
         }
+        self.previewing = previewing;
         self.restart(selection, sender, live, app);
     }
 
@@ -737,6 +749,7 @@ mod tests {
         let result = selected.start_cancellable(height, cancelled.clone());
         let mut watch = WatchLog {
             selection: Some(selected),
+            previewing: false,
             generation: 1,
             follow: None,
             body_height: height,
@@ -836,6 +849,38 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_session_preview_waits_for_registration() {
+        sandbox("sandbox_session_preview_waits_for_registration", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut app = App::new();
+                app.set_chat_run_id("R".into());
+                app.show_runs();
+                let mut live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                live.show_runs();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let mut watch = WatchLog::default();
+                watch.reconcile(&app, &tx, &mut live);
+                let painted = rendered(&app, &mut live);
+                assert!(painted.contains("session chat"), "{painted}");
+                assert!(!watch.is_active());
+                assert!(rx.try_recv().is_err());
+
+                log_fixture(&[chunk("registered-session-output")]);
+                app.on_run_started("R".into(), "saved".into(), String::new());
+                watch.reconcile(&app, &tx, &mut live);
+                assert!(watch.is_active());
+                let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                watch.apply(result, &mut live);
+                let painted = rendered(&app, &mut live);
+                assert!(painted.contains("registered-session-output"), "{painted}");
+            });
+        });
+    }
+
+    #[test]
     fn sandbox_body_growth_reloads_unchanged_selection() {
         sandbox("sandbox_body_growth_reloads_unchanged_selection", || {
             let rows: Vec<_> = (0..100).map(|i| format!("row-{i:03}")).collect();
@@ -879,6 +924,140 @@ mod tests {
                 assert!(rx.try_recv().is_err());
             });
         });
+    }
+
+    #[test]
+    fn sandbox_list_previews_highlighted_run_and_follow_scopes_to_cursor() {
+        sandbox(
+            "sandbox_list_previews_highlighted_run_and_follow_scopes_to_cursor",
+            || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    let (mut app, mut live) = fixture();
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let mut watch = WatchLog::default();
+                    // Persist discoverable attempts, just like log_fixture's R-0001.
+                    for run in ["A", "B"] {
+                        let dir = gremlins::config::state_root().join(format!("{run}-0001"));
+                        fs::create_dir_all(&dir).unwrap();
+                        fs::write(dir.join("state.json"), json!({"id": run}).to_string()).unwrap();
+                        fs::write(
+                            dir.join("log"),
+                            format!(
+                                "{}\n{}\n",
+                                record(run, "inspect", &format!("{run}-inspect-preview")),
+                                record(run, "publish", &format!("{run}-publish-preview"))
+                            ),
+                        )
+                        .unwrap();
+                        app.on_run_started(run.into(), "saved".into(), String::new());
+                    }
+
+                    // List preview follows the selected run, not the retained tree cursor.
+                    app.watch_following = None;
+                    app.watch_selection = Some("A".into());
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(watch.is_active());
+                    let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(first, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    assert!(painted.contains("A-inspect-preview"), "{painted}");
+                    assert!(painted.contains("A-publish-preview"), "{painted}");
+                    assert!(!painted.contains("B-inspect-preview"), "{painted}");
+                    app.watch_selection = Some("B".into());
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(watch.is_active());
+                    let second = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(second, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    assert!(painted.contains("B-inspect-preview"), "{painted}");
+                    assert!(painted.contains("B-publish-preview"), "{painted}");
+                    assert!(!painted.contains("A-inspect-preview"), "{painted}");
+                    assert!(!painted.contains("A-publish-preview"), "{painted}");
+
+                    assert!(watch.is_active());
+                    for following in [true, false] {
+                        if following {
+                            app.open_watch_follow("B".into());
+                        } else {
+                            app.watch_following = None;
+                            app.watch_tree = None;
+                        }
+                        live.clear_watch_stream();
+                        let cleared = rendered(&app, &mut live);
+                        assert!(!cleared.contains("B-inspect-preview"), "{cleared}");
+                        assert!(!cleared.contains("B-publish-preview"), "{cleared}");
+                        watch.reconcile(&app, &tx, &mut live);
+                        assert!(watch.is_active());
+                        let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        watch.apply(result, &mut live);
+                        assert!(watch.is_active());
+                        let painted = rendered(&app, &mut live);
+                        assert!(painted.contains("B-inspect-preview"), "{painted}");
+                        assert!(painted.contains("B-publish-preview"), "{painted}");
+                        assert!(!painted.contains("A-inspect-preview"), "{painted}");
+                        assert!(!painted.contains("A-publish-preview"), "{painted}");
+                    }
+
+                    // A narrow list hides the preview.
+                    live = LiveArea::with_backend(TestBackend::new(40, 45), 40, 45);
+                    live.show_runs();
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(!watch.is_active());
+
+                    // Widen and follow B: its stage cursor overrides the root preview.
+                    live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                    live.show_runs();
+                    app.open_watch_follow("B".into());
+                    app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("inspect".into());
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(watch.is_active());
+                    let followed = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(followed, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    assert!(painted.contains("B-inspect-preview"), "{painted}");
+                    assert!(!painted.contains("B-publish-preview"), "{painted}");
+                    assert!(!painted.contains("A-inspect-preview"), "{painted}");
+
+                    // Closing follow restores B's root, not its retained stage cursor.
+                    app.watch_following = None;
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(watch.is_active());
+                    let preview = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(preview, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    assert!(painted.contains("B-inspect-preview"), "{painted}");
+                    assert!(painted.contains("B-publish-preview"), "{painted}");
+                    assert!(!painted.contains("A-inspect-preview"), "{painted}");
+                    assert!(!painted.contains("A-publish-preview"), "{painted}");
+
+                    // Neither an absent selection nor another screen starts a preview.
+                    live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                    live.show_runs();
+                    app.watch_selection = None;
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(!watch.is_active());
+                    app.watch_selection = Some("A".into());
+                    app.exit_screen();
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(!watch.is_active());
+                });
+            },
+        );
     }
 
     #[test]
@@ -1078,6 +1257,7 @@ mod tests {
             let result = selected.start(45);
             let mut watch = WatchLog {
                 selection: Some(selected),
+                previewing: false,
                 generation: 1,
                 follow: None,
                 body_height: 45,
@@ -1195,6 +1375,7 @@ mod tests {
                         watch.launch(|| panic!("duplicate scan"));
                         let cancelled = watch.cancelled.clone();
                         if close {
+                            app.watch_selection = None;
                             app.watch_following = None;
                             watch.reconcile(&app, &tx, &mut live);
                             // Keep the pane visible when checking late cancellation errors.
@@ -1365,6 +1546,7 @@ mod tests {
                 watch.apply(stale, &mut live);
                 assert_eq!(rendered(&app, &mut live), refreshed);
                 let closed = watch.cancelled.clone();
+                app.watch_selection = None;
                 app.watch_following = None;
                 watch.reconcile(&app, &tx, &mut live);
                 assert!(closed.load(Ordering::Relaxed));

@@ -537,7 +537,13 @@ mod tests {
                 Some(vec![
                     (
                         "/bg",
-                        "list this session's background commands",
+                        "list this session's running background commands",
+                        true,
+                        false,
+                    ),
+                    (
+                        "/bg all",
+                        "list finished background commands too",
                         true,
                         false,
                     ),

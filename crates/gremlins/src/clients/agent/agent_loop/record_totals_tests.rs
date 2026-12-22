@@ -91,6 +91,43 @@ fn assert_totals(usage: &UsageStats, prompt: Option<u64>, turns: usize) {
 }
 
 #[tokio::test]
+async fn successive_prompts_keep_invocation_totals_separate_from_history() {
+    let run = uuid::Uuid::new_v4().to_string();
+    let (_subscription, mut events) = crate::events::subscribe_run(&run);
+    let mut prior = vec![history()];
+    for (tokens, cumulative) in [(7, 107), (11, 118)] {
+        let mut ctx = context(&run);
+        ctx.params.usage_history = prior.clone();
+        run_agent_loop(
+            Scripted::new([done(tokens)]).erase("successive"),
+            "finish",
+            ctx,
+            CancelToken::new(),
+            loop_opts(None),
+            InteractiveSession::unattached(),
+        )
+        .await
+        .unwrap();
+        let observed = crate::test_support::drain_events(&mut events);
+        let (local, conversation) = observed
+            .iter()
+            .find_map(|event| match event.kind() {
+                EventKind::TurnComplete {
+                    invocation_totals: Some(local),
+                    totals: Some(conversation),
+                    ..
+                } => Some((local, conversation)),
+                _ => None,
+            })
+            .unwrap();
+        assert_totals(local, Some(tokens), 1);
+        assert_totals(conversation, Some(cumulative), prior.len() + 1);
+        let (attempts, _) = usage_events(observed);
+        prior.extend(attempts.into_iter().map(|(_, record)| record));
+    }
+}
+
+#[tokio::test]
 async fn interrupted_correction_folds_local_records_before_stage_end_without_collector() {
     let run = uuid::Uuid::new_v4().to_string();
     let (_subscription, mut events) = crate::events::subscribe_run(&run);

@@ -179,6 +179,19 @@ impl Conversations {
         self.retire_session_chat_turn();
     }
 
+    pub fn queued_texts(&self, target: &Target) -> Vec<&str> {
+        let mut entries: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| &pending.target == target)
+            .collect();
+        entries.sort_unstable_by_key(|(id, _)| **id);
+        entries
+            .into_iter()
+            .map(|(_, pending)| pending.text.as_str())
+            .collect()
+    }
+
     pub fn finish(&mut self, id: u64, result: Result<(), String>) -> Option<Receipt> {
         let pending = self.pending.remove(&id)?;
         Some(Receipt {
@@ -251,9 +264,11 @@ mod tests {
         text.replace_all("new");
         state.set_execution(stage(), Some(execution(3)));
         let next = correction(&mut state, &stage(), &text, &execution(3));
+        assert_eq!(state.queued_texts(&stage()), ["old", "new"]);
         let receipt = state.finish(id, Ok(())).unwrap();
         assert_eq!(receipt.target, stage());
         assert_eq!(receipt.text, "old [execution runner/stage-2 nonce 2]");
+        assert_eq!(state.queued_texts(&stage()), ["new"]);
         assert!(state.finish(id, Ok(())).is_none());
         assert!(state.finish(next, Ok(())).is_some());
     }
@@ -391,6 +406,8 @@ mod tests {
 
         state.retire_session_chat_session();
 
+        assert!(state.queued_texts(&session_chat()).is_empty());
+        assert_eq!(state.queued_texts(&stage()), ["edit"]);
         assert!(state.latest_session_chat_turn().is_none());
         assert!(state.session_chat_turn().is_none());
         assert!(state.finish(chat_id, Ok(())).is_none());
