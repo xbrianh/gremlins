@@ -616,10 +616,14 @@ impl TerminalOwner {
 impl Gremlin {
     /// Decode the launching worker's saved policy; absent or invalid means no override.
     pub(in crate::executor) fn persisted_log_level(&self) -> Option<crate::events::RunLogLevel> {
-        let value = self.state.read_field("log_level");
-        crate::events::RunLogLevel::from_json(value.as_ref())
-            .ok()
-            .flatten()
+        let checkpoint = self
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .ok()?;
+        let value = checkpoint.get("log_level").filter(|value| !value.is_null());
+        crate::events::RunLogLevel::from_json(value).ok().flatten()
     }
 
     /// Transfer once, after channel setup and before dispatch or parking.
@@ -1150,11 +1154,13 @@ impl Gremlin {
             .then(|| PathBuf::from(&recorded_path))
             .map(|path| path.canonicalize().unwrap_or(path));
 
-        // `stage_inputs` is what this worker's `bind_argument` resolves against;
-        // an absent or null field is an empty map, exactly as the Python
-        // `state_json.get("stage_inputs") or {}` read it.
+        // `stage_inputs` is what this worker's `bind_argument` resolves against.
         let stage_inputs: HashMap<String, String> = state_data
-            .read_field("stage_inputs")
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .ok()
+            .and_then(|mut checkpoint| checkpoint.remove("stage_inputs"))
             .and_then(|value| match value {
                 Value::Object(map) => Some(
                     map.into_iter()
@@ -1239,7 +1245,12 @@ impl Gremlin {
     pub(crate) fn install_config(&mut self, config: Arc<config::Config>) {
         let selection_profile = self
             .state
-            .read_field("model_selection_profile")
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .ok()
+            .and_then(|mut checkpoint| checkpoint.remove("model_selection_profile"))
+            .filter(|value| !value.is_null())
             .map(|value| value.as_str().unwrap_or("").to_owned())
             .unwrap_or_else(|| self.model_override.clone().unwrap_or_default());
         self.runtime_config
