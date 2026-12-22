@@ -89,6 +89,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let daemon_level = crate::executor::daemon_log_level::current();
+        use crate::executor::state::AttemptPin;
         use crate::executor::supervisor::{create_chat_gremlin, CancelToken};
         use crate::model_uri::ModelURI;
         use crate::test_support::Sandbox;
@@ -109,10 +110,12 @@ mod tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let store = gremlin.state.store_handle();
+        let pin = AttemptPin::select(id);
+        pin.assert_worker_backing(&gremlin.state);
         let gremlin = registry
             .register_chat_gremlin(id.to_string(), gremlin, CancelToken::new())
             .await;
+        pin.assert_worker_backing(&gremlin.state);
         assert_eq!(
             handle_log_level(&json!({"id": id}), &registry).await,
             json!({"type": "ok", "id": id, "level": "info"})
@@ -122,26 +125,26 @@ mod tests {
                 handle_log_level(&json!({"id": id, "level": level}), &registry).await,
                 json!({"type": "ok", "id": id, "level": level, "previous": previous})
             );
-            assert_eq!(store.read_str("log_level"), level);
+            pin.assert_recorded_log_level(level);
             assert_eq!(run_log_level(id).to_string(), level);
             assert_eq!(crate::executor::daemon_log_level::current(), daemon_level);
         }
-        let before = store.state_tree();
+        let assert_live_unchanged = pin.bind_rejected_log_level_assertion();
         for level in [json!(null), json!(false), json!("trace"), json!("INFO")] {
             assert_eq!(
                 handle_log_level(&json!({"id": id, "level": level}), &registry).await["type"],
                 "error"
             );
-            assert_eq!(store.state_tree(), before);
+            assert_live_unchanged();
             assert_eq!(run_log_level(id), RunLogLevel::Warn);
         }
         registry.stop_run(id).await;
         assert_eq!(run_log_level(id), RunLogLevel::Info);
         assert_eq!(crate::executor::daemon_log_level::current(), daemon_level);
-        let stopped = store.state_tree();
+        let assert_stopped_unchanged = pin.bind_rejected_log_level_assertion();
         for request in [json!({"id": id}), json!({"id": id, "level": "debug"})] {
             assert_eq!(handle_log_level(&request, &registry).await["type"], "error");
-            assert_eq!(store.state_tree(), stopped);
+            assert_stopped_unchanged();
         }
         drop(gremlin);
     }

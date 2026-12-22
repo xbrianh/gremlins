@@ -187,6 +187,26 @@ impl AttemptPin {
         assert_eq!(record.get("status"), Some(&json!("running")));
     }
 
+    pub(in crate::executor) fn assert_recorded_log_level(&self, expected: &str) {
+        let record = strict_record(&self.directory);
+        assert_eq!(record.get("log_level"), Some(&json!(expected)));
+    }
+
+    pub(in crate::executor) fn assert_recorded_stopped(&self) {
+        let record = strict_record(&self.directory);
+        assert_eq!(record.get("status"), Some(&json!("stopped")));
+    }
+
+    pub(in crate::executor) fn bind_rejected_log_level_assertion(&self) -> impl Fn() + '_ {
+        let baseline = FileSystemStateStore::from_path(self.directory.clone()).state_tree();
+        move || {
+            assert_eq!(
+                FileSystemStateStore::from_path(self.directory.clone()).state_tree(),
+                baseline
+            );
+        }
+    }
+
     pub(in crate::executor) fn assert_worker_backing(&self, state: &super::StateData) {
         let mut probe =
             tempfile::NamedTempFile::new_in(&self.directory).expect("create attempt backing probe");
