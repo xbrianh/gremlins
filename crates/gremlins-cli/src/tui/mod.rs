@@ -794,7 +794,7 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                 live.reconcile_response(text);
                 let title = match record.as_ref().map(|r| &r.event) {
                     Some(gremlins::events::EventKind::TurnComplete {
-                        totals: Some(totals),
+                        invocation_totals: Some(totals),
                         ..
                     }) => reasoning_title(REASONING_PLACEHOLDER_TITLE, totals),
                     _ => REASONING_PLACEHOLDER_TITLE.to_owned(),
@@ -3473,7 +3473,8 @@ mod attachment_tests {
             for event in [
                 serde_json::json!({
                     "type":"turn_complete", "turn":turns, "text":answer, "tool_calls":calls,
-                    "totals":{"turns":turns, "prompt_tokens":prompt,
+                    "totals": {"turns":99, "prompt_tokens":9999},
+                    "invocation_totals":{"turns":turns, "prompt_tokens":prompt,
                         "cached_input_tokens":cached, "completion_tokens":completion,
                         "reasoning_tokens":reasoning}
                 }),
@@ -3549,7 +3550,8 @@ mod attachment_tests {
                 serde_json::json!({"type":"stream_chunk", "text":answer}),
                 serde_json::json!({
                     "type":"turn_complete", "turn":turns, "text":answer, "tool_calls":[],
-                    "totals":{"turns":turns, "prompt_tokens":prompt,
+                    "totals": {"turns":99, "prompt_tokens":9999},
+                    "invocation_totals":{"turns":turns, "prompt_tokens":prompt,
                         "cached_input_tokens":cached, "completion_tokens":completion,
                         "reasoning_tokens":reasoning}
                 }),
@@ -4020,7 +4022,8 @@ mod attachment_tests {
                 serde_json::json!({
                     "type":"turn_complete", "turn":9, "text":"answer", "tool_calls":[],
                     "stats":{"turn":9, "prompt_tokens":999},
-                    "totals":{"turns":2, "prompt_tokens":1000, "cached_input_tokens":600,
+                    "totals": {"turns":99, "prompt_tokens":9999},
+                    "invocation_totals":{"turns":2, "prompt_tokens":1000, "cached_input_tokens":600,
                         "completion_tokens":50, "reasoning_tokens":10}
                 }),
             ] {

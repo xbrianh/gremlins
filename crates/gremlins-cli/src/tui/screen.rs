@@ -3691,7 +3691,8 @@ mod tests {
                         "reasoning_tokens": 30,
                         "cached_input_tokens": 40
                     },
-                    "totals": {
+                    "totals": {"turns":99, "prompt_tokens":9999},
+                    "invocation_totals": {
                         "turns": 1,
                         "prompt_tokens": 100,
                         "cached_input_tokens": 0
@@ -3708,7 +3709,7 @@ mod tests {
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
             visible.contains("◈ clanking · ↑100"),
-            "TurnComplete totals should replace the placeholder with the clanking stats title.\nBuffer:\n{visible}"
+            "TurnComplete invocation totals should replace the placeholder with the clanking stats title.\nBuffer:\n{visible}"
         );
         assert_eq!(
             visible.matches('◈').count(),
@@ -3738,7 +3739,8 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "type": "turn_complete", "turn": 2, "text": "answer", "tool_calls": [],
                 "stats": {"turn": 2, "prompt_tokens": 99, "completion_tokens": 88},
-                "totals": totals
+                "totals": {"turns":99, "prompt_tokens":9999},
+                "invocation_totals": totals
             }))
             .unwrap(),
             Some("operator".into()),
@@ -3824,7 +3826,8 @@ mod tests {
                         "reasoning_tokens": 30,
                         "cached_input_tokens": 40
                     },
-                    "totals": {
+                    "totals": {"turns":99, "prompt_tokens":9999},
+                    "invocation_totals": {
                         "turns": 1,
                         "prompt_tokens": 100,
                         "cached_input_tokens": 0
@@ -3841,7 +3844,7 @@ mod tests {
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
             visible.contains("clanking · ↑100"),
-            "TurnComplete totals should carry the stats header.\nBuffer:\n{visible}"
+            "TurnComplete invocation totals should carry the stats header.\nBuffer:\n{visible}"
         );
 
         // A new agent-loop iteration streams reasoning under the previous

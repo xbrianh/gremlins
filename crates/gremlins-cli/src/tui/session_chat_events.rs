@@ -235,7 +235,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         gremlins::events::EventKind::TurnComplete {
             text,
             tool_calls,
-            totals,
+            invocation_totals: totals,
             ..
         } => {
             log::debug!(

@@ -126,6 +126,7 @@ mod tests {
             tool_calls: vec![],
             stats: None,
             totals: None,
+            invocation_totals: None,
         };
         transcript.push_response("before");
         assert!(transcript.apply_task_event(&corr, &context, &event));
