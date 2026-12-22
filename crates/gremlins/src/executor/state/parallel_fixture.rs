@@ -2,6 +2,39 @@
 use super::{blob_names, durable, StateData};
 use serde_json::{Map, Value};
 
+impl dyn super::contracts::StateStore + Send + Sync {
+    pub(crate) fn assert_output_outside_backing(&self, output: &std::path::Path) {
+        let parent = output
+            .parent()
+            .expect("output has a parent")
+            .canonicalize()
+            .expect("canonicalize existing output parent");
+        let probe = format!(
+            "checkout-isolation-{}",
+            super::secure_token_hex(16).expect("generate isolation probe name")
+        );
+        assert!(
+            self.publish_blob_if_absent(&probe, b"probe")
+                .expect("publish isolation probe"),
+            "isolation probe name collision"
+        );
+        let isolated =
+            parent.ancestors().try_fold(
+                true,
+                |isolated, ancestor| match std::fs::symlink_metadata(ancestor.join(&probe)) {
+                    Ok(_) => Ok(false),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(isolated),
+                    Err(error) => Err(error),
+                },
+            );
+        self.delete_blob(&probe).expect("delete isolation probe");
+        assert!(
+            isolated.expect("observe isolation probe at output ancestors"),
+            "output destination is inside the backing"
+        );
+    }
+}
+
 impl super::FileSystemStateStore {
     pub(in crate::executor) fn corrupt_accounting_checkpoint(&self) {
         let name = blob_names::replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)

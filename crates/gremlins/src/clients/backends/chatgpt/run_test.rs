@@ -319,7 +319,6 @@ struct WriteAfterReminder {
     http: SequencedHttpClient,
     state: std::sync::Weak<dyn crate::executor::state::contracts::StateStore + Send + Sync>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
-    main_state_dir: PathBuf,
 }
 
 impl HttpMiddleware for WriteAfterReminder {
@@ -363,10 +362,7 @@ impl HttpMiddleware for WriteAfterReminder {
                 assert!(
                     path.is_absolute() && path.ends_with(uri.trim_start_matches("artifact://"))
                 );
-                assert!(
-                    !path.starts_with(&self.main_state_dir),
-                    "not a checkout: {path:?}"
-                );
+                state.assert_output_outside_backing(path);
                 assert!(!path.exists(), "presence check created {path:?}");
                 assert_eq!(
                     reminder.contains(path.to_str().unwrap()) || reminder.contains(uri),
@@ -424,7 +420,6 @@ async fn run_producer(
         http: http.clone(),
         state: Arc::downgrade(&gremlin.state.store_handle()),
         calls,
-        main_state_dir: gremlin.state.state_dir().canonicalize().unwrap(),
     });
     let spec = Client::parse(model).unwrap();
     let backend =
