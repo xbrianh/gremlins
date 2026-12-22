@@ -1,7 +1,5 @@
 use super::*;
-use crate::clients::tools::{
-    command_streams::CommandStreams, handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode,
-};
+use crate::clients::tools::{handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode};
 use crate::events::{CorrId, EventContext, EventRoute};
 use crate::model_uri::ModelURI;
 use crate::test_support::Sandbox;
@@ -64,7 +62,7 @@ async fn session_background_lifecycle() {
             let error = request(json!({"action":action,"id":"bash://missing","req_id":action,"expected_type":"error"}), &registry, &session).await;
             assert_eq!(error["message"], "unknown command: bash://missing");
         }
-        let gremlin = super::super::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             &id,
             &ModelURI::parse("openai/true").unwrap(),
             "helpful",
@@ -73,7 +71,7 @@ async fn session_background_lifecycle() {
          std::sync::Arc::new(crate::config::Config::default()))
         .unwrap();
         let commands = gremlin.background_commands.clone().unwrap();
-        let streams = CommandStreams::new(gremlin.state.store_handle());
+        let streams = gremlin.command_context(None).command_streams;
         let handle = super::super::chat::spawn_chat_gremlin(
             gremlin,
             registry.clone(),
@@ -90,7 +88,7 @@ async fn session_background_lifecycle() {
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
             command_context: crate::clients::tools::CommandContext {
                 cwd: Some(sandbox.path().to_path_buf()),
-                command_streams: Some(streams),
+                command_streams: streams,
                 background_commands: Some(commands.clone()),
                 extra_env: None,
                 base_env: None,

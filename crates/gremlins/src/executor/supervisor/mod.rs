@@ -68,9 +68,7 @@ pub(crate) use self::session::handle_session_main;
 
 // Items needed by tests (referenced as `super::TypeName` in tests.rs).
 #[allow(unused_imports)]
-pub(crate) use self::chat::{
-    create_chat_gremlin, handle_chat, resolve_chat_env, reusable_chat_gremlin_id,
-};
+pub(crate) use self::chat::{handle_chat, resolve_chat_env, reusable_chat_gremlin_id};
 #[cfg(test)]
 pub(crate) use self::ops::parallel_runtime_keys;
 #[allow(unused_imports)]

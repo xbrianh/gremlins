@@ -22,17 +22,14 @@ pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::clients::client::Client as ModelClient;
 use crate::config;
-use crate::definition::ChatDefinition;
-use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
-use crate::executor::state;
+use crate::executor::gremlin::Gremlin;
 use crate::model_uri::ModelURI;
 
 use super::input_rules;
@@ -472,7 +469,7 @@ async fn spawn_fresh_chat_gremlin(
     };
     // Parking commits the reservation atomically; every setup failure leaves
     // the advertised identity owned by the session until retry or teardown.
-    let gremlin = create_chat_gremlin(&id, chat_model, system_prompt, project_root, env, cfg)
+    let gremlin = Gremlin::init_chat(&id, chat_model, system_prompt, project_root, env, cfg)
         .map_err(|error| error_response(&error))?;
     if session_task.is_closed().await {
         return Err(error_response("session closed"));
@@ -539,98 +536,6 @@ pub(crate) async fn reusable_chat_gremlin_id(session_task: &SessionTaskHandle) -
         }
         // The turn finished — loop to re-check the parked set.
     }
-}
-
-pub(crate) fn create_chat_gremlin(
-    id: &str,
-    default_model: &ModelURI,
-    system_prompt: &str,
-    project_root: &Path,
-    env: &HashMap<String, String>,
-    cfg: Arc<config::Config>,
-) -> Result<Gremlin, String> {
-    use crate::executor::gremlin::RuntimeConfig;
-    use crate::executor::state::StateData;
-
-    let project_root = project_root.to_path_buf();
-
-    // Id is pre-reserved through the actor, so no collision check needed.
-    let gremlin_id = validate_gremlin_id(id).map_err(|e| format!("invalid id: {e}"))?;
-
-    // Build initial state and create StateData (which writes state.json).
-    let mut initial: Map<String, Value> = serde_json::json!({
-        "id": gremlin_id.as_str(),
-        "kind": "chat",
-        "project_root": project_root.to_string_lossy(),
-        "workdir": "",
-        "status": "running",
-        "started_at": state::now_stamp(),
-        "model": default_model.to_string(),
-        "stage": "chat",
-        "pid": std::process::id(),
-        "pid_recorded_at": state::now_stamp(),
-        "attempt": "",
-        "exit_code": null,
-        "definition_path": "",
-        "description": "",
-        "parent_id": "",
-        "definition_args": [],
-        "stage_inputs": {},
-        "group_name": "",
-        "child_key": "",
-        "metadata": {},
-    })
-    .as_object()
-    .unwrap()
-    .clone();
-
-    Gremlin::initialize_progress(&mut initial);
-    let state = StateData::new(gremlin_id.as_str(), &initial, /* ephemeral */ false)
-        .map_err(|e| format!("failed to write state: {e}"))?;
-
-    // Chat definitions are never serialized — skip the definition.json blob.
-
-    let runtime_config = RuntimeConfig::snapshot(cfg, None);
-    ModelClient::from_uri(default_model.clone())
-        .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
-
-    let scratchpad = crate::executor::gremlin::scratchpad(&gremlin_id, false)
-        .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
-
-    Ok(Gremlin {
-        id: gremlin_id,
-        definition_path: None,
-        model_override: None,
-        definition: Box::new(ChatDefinition::new(
-            "chat".to_string(),
-            PathBuf::from("."),
-            default_model.clone(),
-            system_prompt.to_string(),
-        )),
-        workdir: None,
-        scratchpad,
-        project_root,
-        state,
-        env: env.clone(),
-        scripts: None,
-        loop_iter: "1".to_string(),
-        stage_inputs: HashMap::new(),
-        runtime_config,
-        cancel_token: None,
-        background_commands: Some(crate::clients::tools::BackgroundCommands::for_run(id)),
-        interactive_sessions: None,
-        is_daemon_run: false,
-        execution_inputs: Default::default(),
-        accounting: Arc::new(std::sync::OnceLock::new()),
-        run_log: None,
-        clean_cmds: Vec::new(),
-        enclosing_task_models: None,
-        enclosing_model: None,
-        session_access: Default::default(),
-        extra_sandbox_roots: Vec::new(),
-        native_definition: None,
-        resume_cursor: None,
-    })
 }
 
 #[cfg(test)]

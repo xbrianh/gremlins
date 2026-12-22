@@ -119,13 +119,26 @@ Each attempt tries eligible server compaction first, then a local handoff on the
 same messages if the server is skipped or unsuccessful. The summary replaces the
 whole committed history, including short chats; no recent-turn tail is retained.
 
-`handle_compact` accepts `Result<CompactionReport, CompactionFailure>` from the
-conversation. Persist only `Ok` reports. Reinsert the parked gremlin on both
-paths. `NothingToCompact` returns an `ok` no-op with `{"compacted": false,
-"reason": "nothing to compact"}`. `NoBackend` returns an error containing
-`compaction failed: no backend`. `LocalSummaryFailed` returns an error via
-`CompactionFailure::Display`, including both the local failure reason and server
-decision. Reports retain `server_decision` for the TUI's local-fallback explanation.
+`handle_compact` owns session selection, same-ID turn exclusion, taking the parked
+worker, and checking its `ChatDefinition` for interruption. Interrupted workers
+are reinserted before rejection. Otherwise it passes the shared compaction state
+and static chat-system fallback to `Gremlin::compact_chat`, then awaits guarded
+reinsertion exactly once on every ordinary result before formatting a response.
+
+The private `gremlin/compaction.rs` operation owns client construction from the
+worker definition's default model, full history reconstruction on that worker's
+backing, accounting correlation, one manual compaction attempt and persistence.
+Saved request context is preserved verbatim, including an absent system; the
+fallback applies only when the whole context is absent. Conversation owns the
+strategy and chat persistence owns replacement-before-cleanup ordering. Only a
+persisted summary returns `Ok(Some(CompactionReport))`; `NothingToCompact` alone
+returns `Ok(None)`. All other failures return owned strings without attempting
+persistence on pre-persistence failure or no-op.
+
+`None` returns an `ok` no-op with `{"compacted": false, "reason": "nothing to
+compact"}`. `NoBackend` and `LocalSummaryFailed` retain their Display errors,
+including the server decision. Reports retain `server_decision` for the TUI's
+local-fallback explanation.
 
 ## Key invariants
 
@@ -141,7 +154,9 @@ decision. Reports retain `server_decision` for the TUI's local-fallback explanat
   rewind planning, not the test-only `parallel_runtime_keys` helper.
 - **Model ops are session-scoped.** `handle_model` sets a global TUI config
   override; `handle_chat_model` reads the effective model for a specific
-  session's parked gremlin.
+  session, selecting the parked key before the active turn ID. Gremlin interprets
+  a nonempty parked recorded label first and lazily asks the registry for that
+  exact session key's live status model only when the parked label is absent.
 
 ## Where to look for…
 
@@ -153,5 +168,5 @@ decision. Reports retain `server_decision` for the TUI's local-fallback explanat
 | Change resume behavior | `control.rs::handle_resume` (wire only), `../run_registry.rs::RunRegistry::resume_run`, `../../gremlin/resume.rs::Gremlin::prepare_resume_claimed` |
 | Change status output fields | `query.rs::handle_status` |
 | Change model resolution for TUI | `model.rs::handle_model`, `handle_chat_model` |
-| Change compaction logic | `model.rs::handle_compact` |
+| Change manual compaction | `model.rs::handle_compact` (eligibility and responses), `../../gremlin/compaction.rs` (worker operation) |
 | Change artifact read/write | `query.rs::handle_artifact` |

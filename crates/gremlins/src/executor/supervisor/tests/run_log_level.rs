@@ -384,7 +384,7 @@ async fn chat_finish_closes_log_and_removes_exact_policy() {
     let (registry, _shutdown) = spawn_test_actor().await;
     let parent = format!("chat-policy-{}", state::token_hex(8));
     let id = format!("{parent}.child");
-    let gremlin = supervisor::create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         &id,
         &super::model("openai/true"),
         "helpful",

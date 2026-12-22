@@ -18,7 +18,6 @@ use crate::{
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    chat::create_chat_gremlin,
     ops::control::handle_stop,
     run_registry::{LaunchOutcome, RunRegistry},
 };
@@ -96,7 +95,7 @@ impl GremlinDefinition for WritingDefinition {
 async fn race(stop: bool) {
     let sandbox = Sandbox::new();
     let id = format!("marker-race-{}", crate::executor::state::token_hex(8));
-    let mut gremlin = create_chat_gremlin(
+    let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
         &id,
         &ModelURI::parse("openai/true").unwrap(),
         "helpful",
@@ -170,7 +169,7 @@ async fn race(stop: bool) {
 async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
     let sandbox = Sandbox::new();
     let id = format!("terminal-fault-{}", crate::executor::state::token_hex(8));
-    let mut gremlin = create_chat_gremlin(
+    let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
         &id,
         &ModelURI::parse("openai/true").unwrap(),
         "helpful",
@@ -304,7 +303,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let sandbox = Sandbox::new();
         let id = format!("background-marker-{}", crate::executor::state::token_hex(8));
-        let mut gremlin = create_chat_gremlin(
+        let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
             &id,
             &ModelURI::parse("openai/true").unwrap(),
             "helpful",

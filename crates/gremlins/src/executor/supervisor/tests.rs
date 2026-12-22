@@ -10,9 +10,8 @@ mod resume_runtime_default;
 mod run_log_level;
 
 use super::{
-    create_chat_gremlin, handle_artifact, handle_chat_model, handle_compact, handle_launch,
-    handle_model, handle_status, parallel_runtime_keys, resolve_chat_env,
-    resolve_filepath_source_values,
+    handle_artifact, handle_chat_model, handle_compact, handle_launch, handle_model, handle_status,
+    parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
 };
 use crate::clients::client::Client;
 use crate::executor::state::contracts::StateStore;
@@ -694,7 +693,7 @@ async fn handle_artifact_put_waits_for_claim_and_round_trips_persisted_binding()
 async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
     let sandbox = Sandbox::new();
     let (registry, _shutdown) = spawn_test_actor().await;
-    let registered = create_chat_gremlin(
+    let registered = crate::executor::gremlin::Gremlin::init_chat(
         "remove-registered",
         &model("openai/echo"),
         "helpful",
@@ -784,7 +783,7 @@ async fn handle_artifact_reads_live_run_map_store() {
     let project_root = tmp.path().join("proj");
     std::fs::create_dir_all(&project_root).unwrap();
 
-    let mut gremlin = create_chat_gremlin(
+    let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
         "chat-test",
         &model("openai/echo"),
         "helpful",
@@ -991,7 +990,7 @@ async fn chat_handle_finished_flag_tracks_task_exit_independently_of_sender() {
 /// it is recorded in `state.json` and `gremlin.cwd()` resolves to it even
 /// though the gremlin has no worktree.
 #[test]
-fn create_chat_gremlin_seeds_project_root() {
+fn chat_launch_seeds_project_root() {
     let _sandbox = Sandbox::new();
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("operator-project");
@@ -999,7 +998,7 @@ fn create_chat_gremlin_seeds_project_root() {
     let state_root = tmp.path().join("state");
     std::fs::create_dir_all(&state_root).unwrap();
 
-    let gremlin = create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         "chat-pr",
         &model("openai/echo"),
         "you are helpful",
@@ -1009,9 +1008,7 @@ fn create_chat_gremlin_seeds_project_root() {
     )
     .unwrap();
 
-    let pin = crate::executor::state::AttemptPin::select(&gremlin.id);
-    pin.assert_worker_backing(&gremlin.state);
-    pin.assert_recorded_project_root(&project_root.to_string_lossy());
+    gremlin.assert_chat_project_root(&project_root.to_string_lossy());
     assert_eq!(
         gremlin.cwd(),
         project_root,
@@ -1026,7 +1023,7 @@ fn create_chat_gremlin_seeds_project_root() {
 /// The chat gremlin's `env` must be seeded from the resolved environment
 /// map (the TUI's environment, or the daemon's base env when absent).
 #[test]
-fn create_chat_gremlin_seeds_environment() {
+fn chat_launch_seeds_environment() {
     let _sandbox = Sandbox::new();
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("operator-project");
@@ -1039,7 +1036,7 @@ fn create_chat_gremlin_seeds_environment() {
         ("HOME".to_string(), "/home/operator".to_string()),
     ]);
 
-    let gremlin = create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         "chat-env",
         &model("openai/echo"),
         "you are helpful",
@@ -1056,11 +1053,11 @@ fn create_chat_gremlin_seeds_environment() {
 }
 
 #[tokio::test]
-async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
+async fn chat_launch_persists_state_log_and_artifacts_after_drop() {
     use crate::executor::gremlin::GremlinView;
 
     let sandbox = Sandbox::new();
-    let gremlin = create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         "chat-persist",
         &model("openai/echo"),
         "helpful",
@@ -1069,25 +1066,13 @@ async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let observation =
-        crate::executor::state::AttemptPin::observe_attempt("chat-persist", &gremlin.state);
-    observation.assert_first_attempt("chat-persist");
-    {
-        let mut log = gremlin
-            .state
-            .store_ref()
-            .append_stream("log")
-            .await
-            .unwrap();
-        log.write(b"persisted log\n").await.unwrap();
-        log.close().await.unwrap();
-    }
-    observation.write_conversation(b"conversation");
+    assert_eq!(gremlin.id.as_str(), "chat-persist");
+    let assert_persisted = gremlin.arrange_chat_launch_persistence().await;
     drop(gremlin);
 
     let reopened = GremlinView::from("chat-persist").unwrap();
     assert_eq!(reopened.status_view().kind, "chat");
-    observation.assert_chat_bytes(b"persisted log\n", b"conversation");
+    assert_persisted();
 }
 
 #[tokio::test]
@@ -1153,7 +1138,7 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
             |_| panic!("empty history must not run a model"),
         )),
     );
-    let gremlin = create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         "chat-cmp",
         &model(spec),
         "helpful",
@@ -1216,9 +1201,6 @@ impl crate::clients::backend::Backend for CompactTestBackend {
 async fn compact_short_chat(summary: &str, succeeds: bool) {
     use crate::clients::agent::scripted::{named_mock, scripted_turn, ScriptedBackend};
     use crate::clients::client::install_test_backend;
-    use crate::executor::chat_conversation::{
-        persist_chat_conversation_turn, read_chat_conversation,
-    };
     use rig_core::completion::Message;
     use rig_core::test_utils::MockStreamEvent;
 
@@ -1239,7 +1221,7 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
     );
     let (registry, _shutdown) = spawn_test_actor().await;
     let (_, session) = create_session(&registry).await;
-    let gremlin = create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         "chat-compact-short",
         &uri,
         "helpful",
@@ -1248,17 +1230,11 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let original = vec![
+    let original = [
         Message::user("short question"),
         Message::assistant("short answer"),
     ];
-    let store = gremlin.state.store_handle();
-    persist_chat_conversation_turn(store.as_ref(), 1, &original[..1])
-        .await
-        .unwrap();
-    persist_chat_conversation_turn(store.as_ref(), 2, &original[1..])
-        .await
-        .unwrap();
+    let assert_history = gremlin.arrange_short_chat(&original).await;
     let id = gremlin.id.to_string();
     let gremlin = registry
         .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
@@ -1276,14 +1252,11 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
             "backend provider=anthropic does not support compaction"
         );
         assert_eq!(response["messages_compacted"], 2);
-        assert_eq!(
-            read_chat_conversation(store.as_ref(), None).await,
-            vec![Message::assistant(summary)]
-        );
+        assert_history(vec![Message::assistant(summary)]).await;
     } else {
         assert_eq!(response["type"], "error", "{response}");
         assert_eq!(response["message"], "compaction failed: empty summary; server skipped: backend provider=anthropic does not support compaction");
-        assert_eq!(read_chat_conversation(store.as_ref(), None).await, original);
+        assert_history(original.to_vec()).await;
     }
     assert_eq!(transport.requests().len(), 1);
     teardown_session(&session).await;

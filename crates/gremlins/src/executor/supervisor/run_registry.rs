@@ -1207,7 +1207,7 @@ mod lifecycle_event_tests {
         for result in [0, 7, -1] {
             let root = tempfile::tempdir().unwrap();
             let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-            let gremlin = super::super::chat::create_chat_gremlin(
+            let gremlin = crate::executor::gremlin::Gremlin::init_chat(
                 &format!("lifecycle-events-{result}"),
                 &model,
                 "helpful",
@@ -1276,7 +1276,7 @@ mod accounting_barrier_tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let root = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::chat::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             "accounting-chat-barrier",
             &model,
             "helpful",
@@ -1344,21 +1344,7 @@ mod accounting_barrier_tests {
         assert!(!stopping.is_finished());
         assert_eq!(state.borrow().status, "running");
         let updated_model = "openai/late-stop-model";
-        {
-            let store = gremlin.state.store_ref();
-            let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = checkpoint
-                .decode_object()
-                .expect("decode fixture checkpoint");
-            candidate.insert("model".into(), serde_json::json!(updated_model));
-            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(checkpoint.version(), &bytes)
-                    .expect("replace fixture checkpoint"),
-                crate::executor::state::contracts::CheckpointWrite::Applied
-            );
-        }
+        gremlin.save_model_label(updated_model.into());
         drop(last_done_tx); // panic/abort releases the barrier by sender destruction.
         let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
             .await
@@ -1372,7 +1358,7 @@ mod accounting_barrier_tests {
     #[tokio::test]
     async fn stop_drains_aborted_branch_publication_before_finished_marker() {
         let sandbox = crate::test_support::Sandbox::new();
-        let gremlin = super::super::chat::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             "marker-blocking-branch",
             &crate::model_uri::ModelURI::parse("openai/true").unwrap(),
             "helpful",
@@ -1458,7 +1444,7 @@ mod accounting_barrier_tests {
 
         let root = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::chat::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             "accounting-stop-barrier",
             &model,
             "helpful",

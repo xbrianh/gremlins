@@ -9,7 +9,7 @@ bounded(1) prompt queue.
 
 | File | Role |
 |---|---|
-| `mod.rs` | Chat request handling and gremlin lifecycle: `handle_chat` (the op handler), gremlin lifecycle (`create_chat_gremlin`, `reusable_chat_gremlin_id`, `spawn_fresh_chat_gremlin`), and env resolution (`base_process_env`, `resolve_chat_env`). |
+| `mod.rs` | Chat request handling and gremlin lifecycle: `handle_chat` (the op handler), gremlin reservation/reuse (`reusable_chat_gremlin_id`, `spawn_fresh_chat_gremlin`), and env resolution (`base_process_env`, `resolve_chat_env`). |
 | `turn.rs` | Chat turn execution: the persistent `chat_gremlin_task` / `run_turn` loop, the shared `TurnRunner` terminal-path helper, and `handle_cancel_chat`. |
 | `../chat_handle.rs` | State-layer-neutral type shared by the session task and the turn loop: `ChatGremlinHandle` (prompt channel + persistent cancel token + finished flag). |
 
@@ -43,7 +43,11 @@ A session's chat gremlin is owned by a single long-lived task
 1. `handle_chat` resolves the model, discovers skills, and either reuses the
    session's parked gremlin (matching id + live handle) or calls
    `spawn_fresh_chat_gremlin` to reserve an id, build the gremlin, and start a
-   task.
+   task. `Gremlin::init_chat` alone constructs the worker from the reserved ID
+   and resolved model, prompt, root, environment and config. It writes the initial
+   persistent checkpoint before model-client validation and scratchpad preparation;
+   no definition or environment is persisted. The supervisor retains reservations
+   on setup failure and owns closure checks, registration and guarded parking.
 2. `handle_chat` queues a `PromptMsg`. The task takes the parked worker and waits
    for wake release if applicable. Registry admission then atomically checks live
    membership and cancel-token identity, granting a producer lifetime spanning
@@ -69,6 +73,17 @@ the gremlin is parked in the session between turns. Reuse conditions:
 The per-turn model is rebuilt from the `PromptMsg` each turn, so a `/model`
 change takes effect on the next turn without recreating the gremlin.
 
+### Model labels and manual compaction
+
+The session actor chooses the parked key first, then the current-turn ID.
+Gremlin interprets the parked worker's fresh recorded model label and lazily
+consults registered status by that exact key only when the label is empty or no
+worker is parked. The supervisor receives no backing metadata for this choice.
+Manual compaction keeps eligibility and interrupted checks in the op handler;
+Gremlin reconstructs, accounts, compacts and persists on the worker. Every
+ordinary result returns through one awaited guarded reinsertion before response
+formatting. No-ops and failures before persistence leave conversation history unchanged. Persistence replaces turn 1 before clearing later turns. If cleanup fails, `/compact` returns an error without rolling back the replacement.
+
 ### Cancellation
 
 Two cancel tokens govern a chat gremlin:
@@ -90,7 +105,7 @@ work still in setup or terminal cleanup; waiting first can deadlock.
 
 ### Background Bash commands
 
-`create_chat_gremlin` installs a shared optional `BackgroundCommands` table.
+`Gremlin::init_chat` installs a shared optional `BackgroundCommands` table.
 A Bash command reaching its foreground timeout can transfer its
 `RunningCommand` to this table. The persistent pump and `bash://<id>` stream
 survive normal turns and soft/hard turn cancellation; background bytes remain

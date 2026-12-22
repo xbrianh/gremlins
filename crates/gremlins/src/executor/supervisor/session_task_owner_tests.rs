@@ -1,4 +1,3 @@
-use super::super::create_chat_gremlin;
 use super::*;
 use crate::model_uri::ModelURI;
 use std::future::Future;
@@ -126,7 +125,7 @@ async fn real_driver_race(panic: bool) {
         }),
     );
     let model = ModelURI::parse(&model).unwrap();
-    let gremlin = create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         &id,
         &model,
         "helpful",
@@ -272,7 +271,7 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let id = registry.reserve_chat_id().await.unwrap();
-        let gremlin = create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             &id,
             &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
@@ -498,7 +497,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     let mut state = SessionState::new("sess-model-owner".into());
     assert_eq!(state.session_chat_model(&registry).await, None);
     let id = registry.reserve_chat_id().await.unwrap();
-    let live = create_chat_gremlin(
+    let live = crate::executor::gremlin::Gremlin::init_chat(
         &id,
         &ModelURI::parse("openai/echo").unwrap(),
         "helpful",
@@ -507,26 +506,12 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    {
-        let store = live.state.store_ref();
-        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = checkpoint
-            .decode_object()
-            .expect("decode fixture checkpoint");
-        candidate.insert("model".into(), serde_json::json!("openai/live"));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(checkpoint.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-    }
+    live.save_model_label("openai/live".into());
     let live = registry
         .register_chat_gremlin(id.clone(), live, CancelToken::new())
         .await;
     let parked_id = registry.reserve_chat_id().await.unwrap();
-    let parked = create_chat_gremlin(
+    let parked = crate::executor::gremlin::Gremlin::init_chat(
         &parked_id,
         &ModelURI::parse("openai/echo").unwrap(),
         "helpful",
@@ -535,41 +520,13 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    {
-        let store = parked.state.store_ref();
-        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = checkpoint
-            .decode_object()
-            .expect("decode fixture checkpoint");
-        candidate.insert("model".into(), serde_json::json!("openai/parked"));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(checkpoint.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-    }
+    parked.save_model_label("openai/parked".into());
     state.chat_gremlins.insert(id.clone(), parked);
     assert_eq!(
         state.session_chat_model(&registry).await.as_deref(),
         Some("openai/parked")
     );
-    {
-        let store = state.chat_gremlins[&id].state.store_ref();
-        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = checkpoint
-            .decode_object()
-            .expect("decode fixture checkpoint");
-        candidate.insert("model".into(), serde_json::json!(""));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(checkpoint.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-    }
+    state.chat_gremlins[&id].save_model_label(String::new());
     assert_eq!(
         state.session_chat_model(&registry).await.as_deref(),
         Some("openai/live")
@@ -587,21 +544,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         state.session_chat_model(&registry).await.as_deref(),
         Some("openai/live")
     );
-    {
-        let store = live.state.store_ref();
-        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = checkpoint
-            .decode_object()
-            .expect("decode fixture checkpoint");
-        candidate.insert("model".into(), serde_json::json!(""));
-        let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(checkpoint.version(), &bytes)
-                .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-    }
+    live.save_model_label(String::new());
     assert_eq!(state.session_chat_model(&registry).await, None);
     registry.stop_run(&id).await;
     assert_eq!(state.session_chat_model(&registry).await, None);
@@ -621,7 +564,7 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
     );
     let id = registry.reserve_chat_id().await.unwrap();
     assert!(session.reserve_chat_run_id(&id).await);
-    let gremlin = create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         &id,
         &ModelURI::parse("openai/echo").unwrap(),
         "helpful",

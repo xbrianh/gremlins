@@ -306,18 +306,7 @@ impl SessionState {
             .next()
             .cloned()
             .or_else(|| self.current_turn.as_ref().map(|turn| turn.id.clone()))?;
-        let parked = self
-            .chat_gremlins
-            .get(&id)
-            .map(|gremlin| gremlin.state.read_str("model"))
-            .filter(|model| !model.is_empty());
-        if parked.is_some() {
-            return parked;
-        }
-        // Run-map fallback: the gremlin is mid-turn, so its state lives in the
-        // shared registry rather than in the session.
-        let model = registry.get_run_view(&id).await?.status_view().ok()?.model;
-        (!model.is_empty()).then_some(model)
+        Gremlin::effective_chat_model(&id, self.chat_gremlins.get(&id), registry).await
     }
 }
 
@@ -1202,7 +1191,7 @@ mod retirement_tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let root = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::chat::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             "retirement-finished",
             &model,
             "helpful",

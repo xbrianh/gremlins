@@ -21,12 +21,12 @@ fn rejects_invalid_strings_and_all_non_string_types() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn launch_rejects_failed_options_write_before_registration() {
-    use crate::executor::{state::log_policy_fixture, supervisor::create_chat_gremlin};
+    use crate::executor::state::log_policy_fixture;
     let sandbox = crate::test_support::Sandbox::new();
     let (shutdown, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let id = "gr-launch-persist-error";
-    let gremlin = create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         id,
         &crate::model_uri::ModelURI::parse("openai/true").unwrap(),
         "helpful",

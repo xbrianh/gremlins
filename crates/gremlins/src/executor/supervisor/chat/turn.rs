@@ -41,8 +41,6 @@ use crate::definition::ChatDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
-#[cfg(test)]
-use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
 use super::super::error_response;
@@ -631,7 +629,6 @@ pub(crate) async fn handle_cancel_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::chat_conversation;
 
     fn emit_request(id: &str, request: &str, tokens: u64) {
         let usage = serde_json::from_value(serde_json::json!({
@@ -656,7 +653,7 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             "chat-permanent-cancel",
             &model,
             "",
@@ -701,7 +698,7 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             "chat-redrive",
             &model,
             "",
@@ -802,7 +799,7 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             "chat-removed-redrive",
             &model,
             "",
@@ -848,7 +845,7 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             "chat-stale-invocations",
             &model,
             "",
@@ -857,27 +854,10 @@ mod tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        {
-            let store = gremlin.state.store_ref();
-            let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = checkpoint
-                .decode_object()
-                .expect("decode fixture checkpoint");
-            candidate.insert(
-                ACTIVE_INVOCATIONS.into(),
-                serde_json::json!({"stale-execution": {
-                    "stage": "chat-0001",
-                    "stage_type": "agent",
-                }}),
-            );
-            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(checkpoint.version(), &bytes)
-                    .expect("replace fixture checkpoint"),
-                crate::executor::state::contracts::CheckpointWrite::Applied
-            );
-        }
+        let registration = gremlin
+            .register_invocation("stale-execution", "chat-0001", "agent")
+            .expect("register stale invocation");
+        drop(registration);
         gremlin.assert_active_invocations(
             serde_json::json!({
                 "stale-execution": {
@@ -1068,50 +1048,55 @@ mod tests {
         .await
         .expect("chat must recover after a failed skill");
         let gremlin = session.take_gremlin(&id).await.unwrap();
-        let (messages, _, retained) =
-            chat_conversation::read_chat_conversation_with_context(gremlin.state.store_ref(), None)
-                .await;
-        let operator_messages: Vec<_> = messages
-            .iter()
-            .filter_map(|message| {
-                let Message::User { content } = message else {
-                    return None;
-                };
-                let text = content
+        gremlin
+            .assert_chat_transcript(|messages, retained| {
+                let operator_messages: Vec<_> = messages
                     .iter()
-                    .filter_map(|part| match part {
-                        UserContent::Text(text) => Some(text.text.as_str()),
-                        _ => None,
+                    .filter_map(|message| {
+                        let Message::User { content } = message else {
+                            return None;
+                        };
+                        let text = content
+                            .iter()
+                            .filter_map(|part| match part {
+                                UserContent::Text(text) => Some(text.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        text.contains("Operator message").then_some(text)
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                text.contains("Operator message").then_some(text)
+                    .collect();
+                let saved_history = serde_json::to_string(&messages).unwrap();
+                assert!(!saved_history.contains("Failed operator message"));
+                assert!(!saved_history.contains("skill-command-failed"));
+                assert_eq!(operator_messages.len(), 4);
+                let (preamble, remainder) = operator_messages[0].split_once("\n---\n").unwrap();
+                let (body, operator) = remainder.rsplit_once("\n---\n").unwrap();
+                assert!(!preamble.contains(BODY));
+                assert!(preamble.contains("Available skills"));
+                assert!(body.contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
+                assert!(!body.contains("$ARGUMENTS"));
+                assert!(body.contains("skill-command-output"));
+                assert!(!body.contains("!`printf"));
+                assert_eq!(operator, "Operator message 0");
+                assert!(
+                    !operator_messages[1].contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS))
+                );
+                assert!(!operator_messages[1].contains("skill-command-output"));
+                assert_eq!(retained.len(), 1);
+                assert_eq!(retained[0].key, "review");
+                let (_, remainder) = operator_messages[2].split_once("\n---\n").unwrap();
+                let (replacement_body, operator) = remainder.rsplit_once("\n---\n").unwrap();
+                assert_eq!(operator, "Operator message 2");
+                assert!(
+                    replacement_body.contains(&BODY.replace("$ARGUMENTS", REPLACEMENT_ARGUMENTS))
+                );
+                assert!(!replacement_body.contains(FIRST_ARGUMENTS));
+                assert!(replacement_body.contains("skill-command-output"));
+                assert_eq!(retained[0].text, replacement_body);
             })
-            .collect();
-        let saved_history = serde_json::to_string(&messages).unwrap();
-        assert!(!saved_history.contains("Failed operator message"));
-        assert!(!saved_history.contains("skill-command-failed"));
-        assert_eq!(operator_messages.len(), 4);
-        let (preamble, remainder) = operator_messages[0].split_once("\n---\n").unwrap();
-        let (body, operator) = remainder.rsplit_once("\n---\n").unwrap();
-        assert!(!preamble.contains(BODY));
-        assert!(preamble.contains("Available skills"));
-        assert!(body.contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
-        assert!(!body.contains("$ARGUMENTS"));
-        assert!(body.contains("skill-command-output"));
-        assert!(!body.contains("!`printf"));
-        assert_eq!(operator, "Operator message 0");
-        assert!(!operator_messages[1].contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
-        assert!(!operator_messages[1].contains("skill-command-output"));
-        assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].key, "review");
-        let (_, remainder) = operator_messages[2].split_once("\n---\n").unwrap();
-        let (replacement_body, operator) = remainder.rsplit_once("\n---\n").unwrap();
-        assert_eq!(operator, "Operator message 2");
-        assert!(replacement_body.contains(&BODY.replace("$ARGUMENTS", REPLACEMENT_ARGUMENTS)));
-        assert!(!replacement_body.contains(FIRST_ARGUMENTS));
-        assert!(replacement_body.contains("skill-command-output"));
-        assert_eq!(retained[0].text, replacement_body);
+            .await;
         session.reinsert_gremlin(&id, gremlin).await;
         session.teardown(true).await;
     }
@@ -1227,13 +1212,14 @@ mod tests {
         assert!(script.requests().is_empty());
         assert!(session.is_idle_for_chat().await);
         let gremlin = session.take_gremlin(id).await.unwrap();
-        let (messages, _, retained) =
-            chat_conversation::read_chat_conversation_with_context(gremlin.state.store_ref(), None)
-                .await;
-        assert!(!serde_json::to_string(&messages)
-            .unwrap()
-            .contains("Cancelled operator message"));
-        assert!(retained.is_empty());
+        gremlin
+            .assert_chat_transcript(|messages, retained| {
+                assert!(!serde_json::to_string(&messages)
+                    .unwrap()
+                    .contains("Cancelled operator message"));
+                assert!(retained.is_empty());
+            })
+            .await;
         session.reinsert_gremlin(id, gremlin).await;
         session.teardown(true).await;
     }

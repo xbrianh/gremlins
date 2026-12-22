@@ -3,7 +3,7 @@ use crate::clients::execution_input::{
     ExecutionIdentity, InputCommand, InputReceiver, InputRegistry, InputRevoker,
 };
 use crate::executor::supervisor::{
-    chat, run_registry::LiveInput, session_task::spawn_session_task, CancelToken,
+    run_registry::LiveInput, session_task::spawn_session_task, CancelToken,
 };
 use crate::model_uri::ModelURI;
 use serde_json::json;
@@ -23,7 +23,7 @@ impl Fixture {
     async fn with_saved_kind(kind: &str) -> Self {
         let sandbox = crate::test_support::Sandbox::new();
         let run_id = format!("owner-{}", uuid::Uuid::new_v4());
-        let gremlin = chat::create_chat_gremlin(
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             &run_id,
             &ModelURI::parse("openai/echo").unwrap(),
             "helpful",

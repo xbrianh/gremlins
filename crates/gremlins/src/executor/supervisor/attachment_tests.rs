@@ -120,7 +120,7 @@ async fn registered_watch(
     sandbox: &crate::test_support::Sandbox,
 ) -> (Arc<RunRegistry>, Gremlin) {
     let registry = watch_registry();
-    let gremlin = super::super::chat::create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         id,
         &crate::model_uri::ModelURI::parse("openai/echo").unwrap(),
         "helpful",

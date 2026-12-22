@@ -49,7 +49,7 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     let suffix = crate::executor::state::token_hex(8);
     let id = format!("chat-interrupt-{suffix}");
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-    let gremlin = super::super::create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         &id,
         &model,
         "",
@@ -153,7 +153,6 @@ use crate::clients::protocol::CompletedRun;
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_chat_turn_delivery_and_discard() {
-    use crate::clients::tools::command_streams::CommandStreams;
     use crate::clients::tools::runtime::{AgentLoopRuntime, SandboxMode};
     use crate::clients::tools::BackgroundCommands;
     use crate::events::{EventContext, EventRoute};
@@ -172,7 +171,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
             prompts: prompts.clone(),
         }),
     );
-    let gremlin = super::super::create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         &format!("chat-notices-{suffix}"),
         &model,
         "",
@@ -191,7 +190,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         ),
         command_context: crate::clients::tools::CommandContext {
             cwd: Some(sandbox.path().to_path_buf()),
-            command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
+            command_streams: gremlin.command_context(None).command_streams,
             background_commands: Some(commands.clone()),
             extra_env: None,
             base_env: None,
@@ -305,7 +304,6 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_wake_delivery() {
-    use crate::clients::tools::command_streams::CommandStreams;
     use crate::clients::tools::runtime::{AgentLoopRuntime, SandboxMode};
     use crate::clients::tools::BackgroundCommands;
     use crate::events::{EventContext, EventRoute};
@@ -329,7 +327,7 @@ async fn background_notices_follow_wake_delivery() {
             prompts: prompts.clone(),
         }),
     );
-    let gremlin = super::super::create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
         &format!("chat-notices-{suffix}"),
         &model,
         "",
@@ -348,7 +346,7 @@ async fn background_notices_follow_wake_delivery() {
         ),
         command_context: crate::clients::tools::CommandContext {
             cwd: Some(sandbox.path().to_path_buf()),
-            command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
+            command_streams: gremlin.command_context(None).command_streams,
             background_commands: Some(commands.clone()),
             extra_env: None,
             base_env: None,

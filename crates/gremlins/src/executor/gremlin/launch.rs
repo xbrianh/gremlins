@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
@@ -7,18 +8,108 @@ use super::{
     project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId, RuntimeConfig,
     WorkDir,
 };
+use crate::clients::client::Client as ModelClient;
 use crate::clients::execution_input::InputRegistry;
 use crate::config;
-use crate::definition::{GremlinDefinition, StaticDefinition};
+use crate::definition::{ChatDefinition, GremlinDefinition, StaticDefinition};
 use crate::executor::state::{self, StateData};
 use crate::executor::RunError;
+use crate::model_uri::ModelURI;
 
 impl Gremlin {
-    /// Start a fresh run: generate an id, reserve the state directory, create
+    pub(in crate::executor) fn init_chat(
+        id: &str,
+        default_model: &ModelURI,
+        system_prompt: &str,
+        project_root: &Path,
+        env: &HashMap<String, String>,
+        cfg: Arc<config::Config>,
+    ) -> Result<Gremlin, String> {
+        // The caller already reserved this identity.
+        let gremlin_id = validate_gremlin_id(id).map_err(|e| format!("invalid id: {e}"))?;
+        let project_root = project_root.to_path_buf();
+
+        // Build initial state and create StateData (which writes state.json).
+        let mut initial: Map<String, Value> = serde_json::json!({
+            "id": gremlin_id.as_str(),
+            "kind": "chat",
+            "project_root": project_root.to_string_lossy(),
+            "workdir": "",
+            "status": "running",
+            "started_at": state::now_stamp(),
+            "model": default_model.to_string(),
+            "stage": "chat",
+            "pid": std::process::id(),
+            "pid_recorded_at": state::now_stamp(),
+            "attempt": "",
+            "exit_code": null,
+            "definition_path": "",
+            "description": "",
+            "parent_id": "",
+            "definition_args": [],
+            "stage_inputs": {},
+            "group_name": "",
+            "child_key": "",
+            "metadata": {},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        Gremlin::initialize_progress(&mut initial);
+        let state = StateData::new(gremlin_id.as_str(), &initial, /* ephemeral */ false)
+            .map_err(|e| format!("failed to write state: {e}"))?;
+
+        // Chat definitions are never serialized — skip the definition.json blob.
+
+        let runtime_config = RuntimeConfig::snapshot(cfg, None);
+        ModelClient::from_uri(default_model.clone())
+            .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
+
+        let scratchpad = crate::executor::gremlin::scratchpad(&gremlin_id, false)
+            .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
+
+        Ok(Gremlin {
+            id: gremlin_id,
+            definition_path: None,
+            model_override: None,
+            definition: Box::new(ChatDefinition::new(
+                "chat".to_string(),
+                PathBuf::from("."),
+                default_model.clone(),
+                system_prompt.to_string(),
+            )),
+            workdir: None,
+            scratchpad,
+            project_root,
+            state,
+            env: env.clone(),
+            scripts: None,
+            loop_iter: "1".to_string(),
+            stage_inputs: HashMap::new(),
+            runtime_config,
+            cancel_token: None,
+            background_commands: Some(crate::clients::tools::BackgroundCommands::for_run(id)),
+            interactive_sessions: None,
+            is_daemon_run: false,
+            execution_inputs: Default::default(),
+            accounting: Arc::new(std::sync::OnceLock::new()),
+            run_log: None,
+            clean_cmds: Vec::new(),
+            enclosing_task_models: None,
+            enclosing_model: None,
+            session_access: Default::default(),
+            extra_sandbox_roots: Vec::new(),
+            native_definition: None,
+            resume_cursor: None,
+        })
+    }
+
+    /// Start a fresh pipeline run: generate an id, reserve the state directory, create
     /// a workspace directory, write `state.json` and a hermetic `definition.json`,
     /// and return a handle ready for [`Gremlin::run`].
     ///
-    /// This is the single library-owned creation path — the CLI calls it and
+    /// This is the single library-owned fresh-pipeline creation path — the CLI calls it and
     /// then spawns the child; nothing else is needed to bootstrap a gremlin.
     ///
     /// `definition_name` seeds the generated id (`<name>-<4-hex>`).
@@ -279,4 +370,30 @@ fn write_launch_snapshot(
             .map_err(|e| RunError::Message(format!("failed to write hermetic definition: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl Gremlin {
+    pub(in crate::executor) fn assert_chat_project_root(&self, expected: &str) {
+        let pin = state::AttemptPin::select(&self.id);
+        pin.assert_worker_backing(&self.state);
+        pin.assert_recorded_project_root(expected);
+    }
+
+    pub(in crate::executor) async fn arrange_chat_launch_persistence(
+        &self,
+    ) -> impl FnOnce() + 'static {
+        let observation = state::AttemptPin::observe_attempt("chat-persist", &self.state);
+        observation.assert_first_attempt("chat-persist");
+        let mut log = self
+            .state
+            .store_ref()
+            .append_stream(state::contracts::RUN_LOG_BLOB)
+            .await
+            .unwrap();
+        log.write(b"persisted log\n").await.unwrap();
+        log.close().await.unwrap();
+        observation.write_conversation(b"conversation");
+        move || observation.assert_chat_bytes(b"persisted log\n", b"conversation")
+    }
 }

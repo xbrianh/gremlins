@@ -17,9 +17,9 @@ semantics. Keep those seams intact.
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
-| `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
+| `gremlin/launch.rs` | Fresh pipeline validation, ID reservation, workspace creation and definition snapshot; `Gremlin::init_chat` constructs reserved chats from resolved inputs without a worktree or serialized definition. Both own initial state and progress. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, ordinary resume publication, and protected successor publication. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
@@ -51,9 +51,15 @@ semantics. Keep those seams intact.
 
 ### Gremlin lifecycle
 
-- `Gremlin::init` starts a fresh run (generates id, reserves state dir,
+- `Gremlin::init` starts a fresh pipeline run (generates id, reserves state dir,
   creates workdir, writes `state.json` and the hermetic
   `definition.json`).
+- `Gremlin::init_chat` accepts the supervisor's reserved ID and resolved model,
+  prompt, project root, environment and config. It validates identity, initializes
+  progress and writes persistent state before runtime-config snapshot, model-client
+  validation and scratchpad preparation. Late failure retains the checkpoint.
+  It creates no reservation, worktree, definition snapshot or runtime, and does
+  not register or clean up. Supervisor owns session eligibility and guarded parking.
 - Executor callers reopen a writable worker with `Gremlin::open_claimed(&claim)`
   for internal cleanup/recovery and claimed operations. The caller holds a
   registry-issued `InactiveRunClaim` for that exact inactive run; the claim
@@ -102,6 +108,26 @@ logs are retried when following, while a failed read ends the follow.
 Keep persisted read decisions on `GremlinView` and
 storage operations generic. Completion follows the finished-marker guarantee
 below, not bus events or inferred status.
+
+### Session chat operations
+
+The session owner chooses the exact parked key, or the current-turn ID when no
+worker is parked. Gremlin resolves the effective model: a fresh nonempty recorded
+label on the parked worker wins without consulting the registry; otherwise one
+registered status lookup uses that exact session key. Empty labels mean absent,
+without trimming or normalization. Terminal capture shares the private recorded
+label rule on its retained backing, after stop's producer and accounting barriers,
+and never falls back to registry or persisted lookup.
+
+`gremlin/compaction.rs` owns manual compaction on the taken worker: client and
+backend construction, full committed-history reconstruction with saved context and
+retained content, correlated accounting, the conversation's compaction request,
+and successful history persistence before sparse cleanup. It accepts shared
+compaction state and a supplied static fallback prompt, not supervisor prompt
+construction. It returns an optional typed report only after persistence, `None`
+for nothing to compact, or an owned error. The supervisor owns session selection,
+eligibility and interrupted checks, then awaits guarded reinsertion once on every
+ordinary operation result before constructing the wire response.
 
 ### Claimed resume
 

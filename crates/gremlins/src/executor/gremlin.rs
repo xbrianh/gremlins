@@ -25,6 +25,7 @@
 //! on top afterwards — a script can shape the environment but can never
 //! redirect the harness's own paths.
 
+mod compaction;
 mod definition_read;
 mod history;
 #[cfg(test)]
@@ -491,6 +492,22 @@ fn materialized_equality(baseline: Map<String, Value>) -> impl Fn(&Gremlin) + 's
 
 #[cfg(test)]
 impl Gremlin {
+    pub(in crate::executor) async fn assert_chat_transcript(
+        &self,
+        assertion: impl FnOnce(
+            &[rig_core::completion::Message],
+            &[crate::clients::conversation::RetainedContent],
+        ),
+    ) {
+        let (messages, _, retained) =
+            super::chat_conversation::read_chat_conversation_with_context(
+                self.state.store_ref(),
+                None,
+            )
+            .await;
+        assertion(&messages, &retained);
+    }
+
     pub(in crate::executor) fn assert_selected_successor(&self, expected_definition: &[u8]) {
         use futures::FutureExt;
 
@@ -667,6 +684,32 @@ pub(in crate::executor) struct TerminalOwner {
     mode: TerminalMode,
 }
 
+fn recorded_model_label(store: &dyn StateStore) -> Option<String> {
+    let model = store.read_str("model");
+    (!model.is_empty()).then_some(model)
+}
+
+impl Gremlin {
+    pub(in crate::executor) async fn effective_chat_model(
+        session_key: &str,
+        parked: Option<&Self>,
+        registry: &super::supervisor::run_registry::RunRegistry,
+    ) -> Option<String> {
+        if let Some(model) =
+            parked.and_then(|worker| recorded_model_label(worker.state.store_ref()))
+        {
+            return Some(model);
+        }
+        let model = registry
+            .get_run_view(session_key)
+            .await?
+            .status_view()
+            .ok()?
+            .model;
+        (!model.is_empty()).then_some(model)
+    }
+}
+
 impl TerminalOwner {
     /// Retain the exact registered attempt without accessing its backing.
     pub(in crate::executor) fn capture(&self) -> view::RegisteredObservation {
@@ -702,7 +745,7 @@ impl TerminalOwner {
 
     /// Capture the recorded model after stop's producer and accounting barriers.
     pub(in crate::executor) fn recorded_model(&self) -> String {
-        self.store.read_str("model")
+        recorded_model_label(self.store.as_ref()).unwrap_or_default()
     }
 
     pub(in crate::executor) fn record_error(&self, detail: &str) {
