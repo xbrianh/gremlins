@@ -363,9 +363,15 @@ impl Gremlin {
         );
 
         let child_state = StateData::from_store(Some(child_gremlin_id.to_string()), forked_store);
-        for field in ["definition_revision", "definition_history"] {
-            if let Some(value) = child_state.read_field(field) {
-                child.insert(field.into(), value);
+        if let Ok(destination) = child_state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+        {
+            for field in ["definition_revision", "definition_history"] {
+                if let Some(value) = destination.get(field).filter(|value| !value.is_null()) {
+                    child.insert(field.into(), value.clone());
+                }
             }
         }
         child_state
