@@ -119,31 +119,95 @@ impl AccountingEventFixture for Arc<FileSystemStateStore> {
 }
 
 struct LedgerFixture {
-    dir: std::path::PathBuf,
+    writer: Arc<FileSystemStateStore>,
     id: String,
+    pin: super::super::state::AttemptPin,
 }
 
 impl LedgerFixture {
-    fn path(&self) -> &Path {
-        &self.dir
+    fn view(&self) -> GremlinView {
+        assert_eq!(super::super::state::AttemptPin::select(&self.id), self.pin);
+        GremlinView::from(&self.id).unwrap()
     }
 
-    fn view(&self) -> GremlinView {
-        GremlinView::from(&self.id).unwrap()
+    fn tree_snapshot(&self) -> impl PartialEq + std::fmt::Debug {
+        self.pin.tree_snapshot()
+    }
+
+    fn replace_summary(&self, mut initial: Value) {
+        use super::super::state::contracts::CheckpointWrite;
+        let checkpoint = self.writer.read_checkpoint().unwrap();
+        let raw = checkpoint.decode_object().unwrap();
+        assert_eq!(
+            raw.get("id").and_then(Value::as_str),
+            Some(self.id.as_str())
+        );
+        initial["id"] = json!(self.id);
+        assert_eq!(
+            self.writer
+                .replace_checkpoint(checkpoint.version(), &serde_json::to_vec(&initial).unwrap())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
+    }
+
+    fn usage_revision(&self) -> u64 {
+        self.writer
+            .read_checkpoint()
+            .unwrap()
+            .decode_object()
+            .unwrap()["usage_revision"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn account_event(&self, entry: &UsageRecord) -> crate::usage::RunUsage {
+        self.writer.account_event(entry).unwrap()
+    }
+
+    fn recover_usage(&self) {
+        self.writer.recover_usage().unwrap();
+    }
+
+    fn log_bytes(&self) -> Vec<u8> {
+        self.writer
+            .read_blob(super::super::state::contracts::RUN_LOG_BLOB)
+            .unwrap()
+    }
+
+    fn overwrite_log(&self, bytes: &[u8]) {
+        self.writer.overwrite_accounting_log(bytes);
+    }
+
+    fn remove_log(&self) {
+        self.writer.remove_accounting_log();
+    }
+
+    fn journal_checkpoint(&self) -> Value {
+        serde_json::from_slice(&self.writer.accounting_checkpoint_bytes()).unwrap()
+    }
+
+    fn overwrite_journal_checkpoint(&self, bytes: &[u8]) {
+        self.writer.overwrite_accounting_checkpoint(bytes);
+    }
+
+    fn remove_journal_checkpoint(&self) {
+        self.writer.remove_accounting_checkpoint();
+    }
+
+    fn overwrite_rows(&self, bytes: &[u8]) {
+        self.writer.overwrite_accounting_rows(bytes);
     }
 }
 
-fn with_ledger_seed(
-    mut initial: Value,
-    body: impl FnOnce(LedgerFixture, Arc<FileSystemStateStore>),
-) {
-    let id = "gr-ledger".to_string();
-    let (_sandbox, gremlin) = GremlinBuilder::new([]).id(&id).build();
-    initial["id"] = json!(id);
-    let dir = gremlin.state.state_dir();
-    std::fs::write(dir.join("state.json"), initial.to_string()).unwrap();
-    let store = Arc::new(FileSystemStateStore::from_path(dir.clone()));
-    body(LedgerFixture { dir, id }, store);
+fn with_ledger_seed(initial: Value, body: impl FnOnce(LedgerFixture)) {
+    let (_sandbox, gremlin) = GremlinBuilder::new([]).random_id().build();
+    let id = gremlin.id.to_string();
+    let pin = super::super::state::AttemptPin::select(&id);
+    let writer = Arc::new(FileSystemStateStore::open(&id).unwrap());
+    let fixture = LedgerFixture { writer, id, pin };
+    fixture.replace_summary(initial);
+    body(fixture);
 }
 
 fn ledger_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
@@ -162,68 +226,47 @@ fn ledger_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 
 #[test]
 fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
-    with_ledger_seed(
-        json!({"token_usage":{"prompt_tokens":9999}}),
-        |dir, store| {
-            let first = record("run", "one", "first", 7);
-            store.account_event(&first).unwrap();
-            store.recover_usage().unwrap();
-            let second = record("run", "two", "second", 11);
-            let skipped = record("run", "pre-offset", "not-in-checkpoint", 1000);
-            let mut bytes = log_line(&skipped);
-            bytes.extend(log_line(&first));
-            bytes.extend(log_line(&second));
-            bytes.extend(log_line(&second));
-            bytes.extend(b"not json\n{\"event\":{\"type\":\"unrelated\"}}\n");
-            let tail = record("run", "three", "tail", 100);
-            let tail_line = log_line(&tail);
-            bytes.extend(&tail_line[..tail_line.len() - 1]);
-            std::fs::write(
-                dir.path()
-                    .join(super::super::state::contracts::RUN_LOG_BLOB),
-                &bytes,
-            )
-            .unwrap();
-            // The distinct pre-offset record is absent from the checkpoint: replaying from zero
-            // would incorrectly add 1000 tokens, even with request deduplication.
-            let mut checkpoint = read_json(dir.path(), "usage_checkpoint.json");
-            assert_eq!(checkpoint["records"].as_array().unwrap().len(), 1);
-            assert_eq!(checkpoint["records"][0]["usage"]["request_id"], "first");
-            checkpoint["log_offset"] = json!(log_line(&skipped).len() + log_line(&first).len());
-            std::fs::write(
-                dir.path().join("usage_checkpoint.json"),
-                checkpoint.to_string(),
-            )
-            .unwrap();
-            std::fs::write(dir.path().join("token_usage.jsonl"), b"invalid projection").unwrap();
-            std::fs::write(
-                dir.path().join("state.json"),
-                br#"{"id":"gr-ledger","token_usage":"invalid summary"}"#,
-            )
-            .unwrap();
-            let before = ledger_files(dir.path());
-            let view = dir.view();
-            let ledger = view.usage_ledger().unwrap();
-            assert_eq!(ledger.revision(), 2);
-            let total = ledger.totals(&[CorrId::new().with_run("run")]);
-            assert_eq!(total.prompt_tokens, Some(18));
-            assert_eq!(total.turns, Some(2));
-            assert_eq!(ledger_files(dir.path()), before);
-            std::fs::write(
-                dir.path()
-                    .join(super::super::state::contracts::RUN_LOG_BLOB),
-                [bytes, b"\n".to_vec()].concat(),
-            )
-            .unwrap();
-            assert_eq!(view.usage_ledger().unwrap().revision(), 3);
-            assert_eq!(ledger.revision(), 2, "snapshot is immutable");
-        },
-    );
+    with_ledger_seed(json!({"token_usage":{"prompt_tokens":9999}}), |fixture| {
+        let first = record("run", "one", "first", 7);
+        fixture.account_event(&first);
+        fixture.recover_usage();
+        let second = record("run", "two", "second", 11);
+        let skipped = record("run", "pre-offset", "not-in-checkpoint", 1000);
+        let mut bytes = log_line(&skipped);
+        bytes.extend(log_line(&first));
+        bytes.extend(log_line(&second));
+        bytes.extend(log_line(&second));
+        bytes.extend(b"not json\n{\"event\":{\"type\":\"unrelated\"}}\n");
+        let tail = record("run", "three", "tail", 100);
+        let tail_line = log_line(&tail);
+        bytes.extend(&tail_line[..tail_line.len() - 1]);
+        fixture.overwrite_log(&bytes);
+        // The distinct pre-offset record is absent from the checkpoint: replaying from zero
+        // would incorrectly add 1000 tokens, even with request deduplication.
+        let mut checkpoint = fixture.journal_checkpoint();
+        assert_eq!(checkpoint["records"].as_array().unwrap().len(), 1);
+        assert_eq!(checkpoint["records"][0]["usage"]["request_id"], "first");
+        checkpoint["log_offset"] = json!(log_line(&skipped).len() + log_line(&first).len());
+        fixture.overwrite_journal_checkpoint(checkpoint.to_string().as_bytes());
+        fixture.overwrite_rows(b"invalid projection");
+        fixture.replace_summary(json!({"token_usage":"invalid summary"}));
+        let before = fixture.tree_snapshot();
+        let view = fixture.view();
+        let ledger = view.usage_ledger().unwrap();
+        assert_eq!(ledger.revision(), 2);
+        let total = ledger.totals(&[CorrId::new().with_run("run")]);
+        assert_eq!(total.prompt_tokens, Some(18));
+        assert_eq!(total.turns, Some(2));
+        assert_eq!(fixture.tree_snapshot(), before);
+        fixture.overwrite_log(&[bytes, b"\n".to_vec()].concat());
+        assert_eq!(view.usage_ledger().unwrap().revision(), 3);
+        assert_eq!(ledger.revision(), 2, "snapshot is immutable");
+    });
 }
 
 #[test]
 fn usage_ledger_prefix_union_and_native_counter_semantics() {
-    with_ledger_seed(json!({"status":"running"}), |dir, _| {
+    with_ledger_seed(json!({"status":"running"}), |fixture| {
         let mut first = record("run", "one", "first", 0);
         first.corr_id = first.corr_id.with_stage("inspect.left");
         first.usage.usage.turns = 9;
@@ -238,13 +281,8 @@ fn usage_ledger_prefix_union_and_native_counter_semantics() {
             .into_iter()
             .flat_map(log_line)
             .collect();
-        std::fs::write(
-            dir.path()
-                .join(super::super::state::contracts::RUN_LOG_BLOB),
-            bytes,
-        )
-        .unwrap();
-        let ledger = dir.view().usage_ledger().unwrap();
+        fixture.overwrite_log(&bytes);
+        let ledger = fixture.view().usage_ledger().unwrap();
         let prefix = CorrId::new().with_run("run").with_stage("inspect");
         let total = ledger.totals(&[prefix.clone(), first.corr_id.clone(), prefix]);
         assert_eq!(total.revision, 3);
@@ -270,7 +308,7 @@ fn usage_ledger_prefix_union_and_native_counter_semantics() {
 
 #[test]
 fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
-    with_ledger_seed(json!({"status":"running"}), |_dir, store| {
+    with_ledger_seed(json!({"status":"running"}), |fixture| {
         for (run, stage, tokens) in [
             ("run", "inspect", 2),
             ("run", "inspect.plan", 3),
@@ -282,9 +320,9 @@ fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
         ] {
             let mut entry = record(run, run, &format!("{run}:{stage}"), tokens);
             entry.corr_id = entry.corr_id.with_stage(stage);
-            store.account_event(&entry).unwrap();
+            fixture.account_event(&entry);
         }
-        let ledger = _dir.view().usage_ledger().unwrap();
+        let ledger = fixture.view().usage_ledger().unwrap();
         let direct = ledger.totals_for_stage("run", "inspect", &[]);
         assert_eq!(direct.revision, 7);
         assert_eq!(direct.prompt_tokens, Some(5));
@@ -309,7 +347,7 @@ fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
 
 #[test]
 fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
-    with_ledger_seed(json!({"status":"running"}), |dir, store| {
+    with_ledger_seed(json!({"status":"running"}), |fixture| {
         let mut plan = record("run", "plan", "plan-request", 7);
         plan.corr_id = plan.corr_id.with_stage("inspect.plan");
         plan.usage.usage.completion_tokens = Some(0);
@@ -323,15 +361,13 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
         let mut child = record("run.verify.1.left", "check", "child-request", 13);
         child.corr_id = child.corr_id.with_stage("check");
         for entry in [&plan, &reported, &unreported, &child] {
-            store.account_event(entry).unwrap();
+            fixture.account_event(entry);
         }
 
-        let view = dir.view();
-        let before = ledger_files(dir.path());
+        let view = fixture.view();
+        let before = fixture.tree_snapshot();
         let ledger = view.usage_ledger().unwrap();
-        let revision = read_json(dir.path(), "state.json")["usage_revision"]
-            .as_u64()
-            .unwrap();
+        let revision = fixture.usage_revision();
         assert_eq!(revision, 4);
         assert_eq!(ledger.revision(), revision);
         let run = CorrId::new().with_run("run");
@@ -368,36 +404,31 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
             ]),
             total
         );
-        assert_eq!(ledger_files(dir.path()), before);
+        assert_eq!(fixture.tree_snapshot(), before);
 
-        store.account_event(&reported).unwrap();
-        let duplicate_revision = read_json(dir.path(), "state.json")["usage_revision"]
-            .as_u64()
-            .unwrap();
+        fixture.account_event(&reported);
+        let duplicate_revision = fixture.usage_revision();
         assert_eq!(duplicate_revision, revision);
         let duplicate = view.usage_ledger().unwrap();
         assert_eq!(duplicate.revision(), duplicate_revision);
         assert_eq!(duplicate.totals(std::slice::from_ref(&run)), total);
 
-        let log_path = dir
-            .path()
-            .join(super::super::state::contracts::RUN_LOG_BLOB);
-        let mut bytes = std::fs::read(&log_path).unwrap();
+        let mut bytes = fixture.log_bytes();
         let tail = log_line(&record("run", "tail", "torn-request", 100));
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
-        std::fs::write(&log_path, &bytes).unwrap();
-        let before_tail_read = ledger_files(dir.path());
+        fixture.overwrite_log(&bytes);
+        let before_tail_read = fixture.tree_snapshot();
         let torn = view.usage_ledger().unwrap();
         assert_eq!(torn.revision(), duplicate_revision);
         assert_eq!(torn.totals(std::slice::from_ref(&run)), total);
-        assert_eq!(ledger_files(dir.path()), before_tail_read);
-        assert_eq!(std::fs::read(&log_path).unwrap(), bytes);
+        assert_eq!(fixture.tree_snapshot(), before_tail_read);
+        assert_eq!(fixture.log_bytes(), bytes);
 
         // A separate writer commits after this view was opened. The same view must
         // read the new journal revision and totals, without mutating old snapshots.
         let next = record("run", "next", "next-request", 17);
-        let committed = store.account_event(&next).unwrap();
-        let before_live_read = ledger_files(dir.path());
+        let committed = fixture.account_event(&next);
+        let before_live_read = fixture.tree_snapshot();
         let live = view.usage_ledger().unwrap();
         assert_eq!(committed.revision, revision + 1);
         assert_eq!(live.revision(), committed.revision);
@@ -406,21 +437,21 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
         assert_eq!(committed.turns, Some(3));
         assert_eq!(ledger.revision(), revision);
         assert_eq!(ledger.totals(&[run]), total);
-        assert_eq!(ledger_files(dir.path()), before_live_read);
+        assert_eq!(fixture.tree_snapshot(), before_live_read);
     });
 }
 
 #[test]
 fn usage_ledger_checkpoint_only_and_log_only_agree() {
-    with_ledger_seed(json!({"status":"running"}), |dir, store| {
+    with_ledger_seed(json!({"status":"running"}), |fixture| {
         let mut entry = record("run.child", "execution", "request", 3);
         entry.usage.usage.completion_tokens = Some(5);
         entry.usage.usage.reasoning_tokens = Some(2);
         entry.usage.usage.cached_input_tokens = Some(1);
         entry.usage.usage.cache_creation_input_tokens = Some(4);
-        store.account_event(&entry).unwrap();
-        store.recover_usage().unwrap();
-        let view = dir.view();
+        fixture.account_event(&entry);
+        fixture.recover_usage();
+        let view = fixture.view();
         let prefix = CorrId::new().with_run("run");
         let expected = view
             .usage_ledger()
@@ -431,19 +462,16 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
         assert_eq!(expected.reasoning_tokens, Some(2));
         assert_eq!(expected.cached_input_tokens, Some(1));
         assert_eq!(expected.cache_creation_input_tokens, Some(4));
-        let log_path = dir
-            .path()
-            .join(super::super::state::contracts::RUN_LOG_BLOB);
-        let log = std::fs::read(&log_path).unwrap();
-        std::fs::remove_file(&log_path).unwrap();
+        let log = fixture.log_bytes();
+        fixture.remove_log();
         assert_eq!(
             view.usage_ledger()
                 .unwrap()
                 .totals(std::slice::from_ref(&prefix)),
             expected
         );
-        std::fs::write(&log_path, log).unwrap();
-        std::fs::remove_file(dir.path().join("usage_checkpoint.json")).unwrap();
+        fixture.overwrite_log(&log);
+        fixture.remove_journal_checkpoint();
         assert_eq!(view.usage_ledger().unwrap().totals(&[prefix]), expected);
         assert_eq!(
             view.usage_ledger()
@@ -466,13 +494,13 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
 fn usage_ledger_empty_legacy_store_ignores_derived_totals() {
     with_ledger_seed(
         json!({"usage_revision":42,"token_usage":{"prompt_tokens":900}}),
-        |dir, _| {
-            std::fs::write(dir.path().join("token_usage.jsonl"), b"legacy\n").unwrap();
-            let before = ledger_files(dir.path());
-            let ledger = dir.view().usage_ledger().unwrap();
+        |fixture| {
+            fixture.overwrite_rows(b"legacy\n");
+            let before = fixture.tree_snapshot();
+            let ledger = fixture.view().usage_ledger().unwrap();
             assert_eq!(ledger.revision(), 0);
             assert_eq!(ledger.totals(&[CorrId::new()]), Default::default());
-            assert_eq!(ledger_files(dir.path()), before);
+            assert_eq!(fixture.tree_snapshot(), before);
         },
     );
 }
@@ -480,26 +508,17 @@ fn usage_ledger_empty_legacy_store_ignores_derived_totals() {
 #[test]
 fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
     for case in ["conflict", "malformed", "checkpoint", "overflow"] {
-        with_ledger_seed(json!({"status":"running"}), |dir, store| {
+        with_ledger_seed(json!({"status":"running"}), |fixture| {
             let first = record("run", "one", "first", 7);
-            store.account_event(&first).unwrap();
-            store.recover_usage().unwrap();
-            let offset = read_json(dir.path(), "usage_checkpoint.json")["log_offset"]
-                .as_u64()
-                .unwrap() as usize;
+            fixture.account_event(&first);
+            fixture.recover_usage();
+            let offset = fixture.journal_checkpoint()["log_offset"].as_u64().unwrap() as usize;
             let mut log = vec![b' '; offset];
             match case {
-                "checkpoint" => {
-                    std::fs::write(dir.path().join("usage_checkpoint.json"), b"broken").unwrap()
-                }
+                "checkpoint" => fixture.overwrite_journal_checkpoint(b"broken"),
                 "malformed" => {
                     log.extend(b"{\"event\":{\"type\":\"model_call_usage\"}}\n");
-                    std::fs::write(
-                        dir.path()
-                            .join(super::super::state::contracts::RUN_LOG_BLOB),
-                        log,
-                    )
-                    .unwrap();
+                    fixture.overwrite_log(&log);
                 }
                 _ => {
                     let second = record(
@@ -512,20 +531,13 @@ fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
                         },
                         if case == "conflict" { 8 } else { u64::MAX },
                     );
-                    std::fs::write(
-                        dir.path()
-                            .join(super::super::state::contracts::RUN_LOG_BLOB),
-                        {
-                            log.extend(log_line(&second));
-                            log
-                        },
-                    )
-                    .unwrap();
+                    log.extend(log_line(&second));
+                    fixture.overwrite_log(&log);
                 }
             }
-            let before = ledger_files(dir.path());
-            assert!(dir.view().usage_ledger().is_err(), "{case}");
-            assert_eq!(ledger_files(dir.path()), before, "{case}");
+            let before = fixture.tree_snapshot();
+            assert!(fixture.view().usage_ledger().is_err(), "{case}");
+            assert_eq!(fixture.tree_snapshot(), before, "{case}");
         });
     }
 }
@@ -1103,7 +1115,7 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
 
 #[test]
 fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
-    with_ledger_seed(json!({}), |_dir, store| {
+    with_ledger_seed(json!({}), |fixture| {
         let mut failed = record("session_chat", "outer", "failed", 3);
         failed.usage.agent_id.clear();
         failed.usage.completed = false;
@@ -1119,9 +1131,9 @@ fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
         let child = record("session_chat.child", "outer", "child", 300);
         let expected = vec![failed.usage.clone(), completed.usage.clone()];
         for record in [failed, completed, task, foreign, compaction, child] {
-            store.account_event(&record).unwrap();
+            fixture.account_event(&record);
         }
-        let ledger = _dir.view().usage_ledger().unwrap();
+        let ledger = fixture.view().usage_ledger().unwrap();
         let history = ledger.conversational_records("session_chat");
         assert_eq!(
             serde_json::to_value(&history).unwrap(),

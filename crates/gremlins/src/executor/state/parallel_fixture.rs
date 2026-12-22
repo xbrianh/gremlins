@@ -1,4 +1,5 @@
 //! Observations and controlled damage of exact persisted parallel resume facts.
+use super::contracts::StateStore;
 use super::{blob_names, durable, StateData};
 use serde_json::{Map, Value};
 
@@ -36,6 +37,43 @@ impl dyn super::contracts::StateStore + Send + Sync {
 }
 
 impl super::FileSystemStateStore {
+    pub(in crate::executor) fn overwrite_accounting_log(&self, bytes: &[u8]) {
+        std::fs::write(self.root.path().join(super::contracts::RUN_LOG_BLOB), bytes)
+            .expect("overwrite accounting log");
+    }
+
+    pub(in crate::executor) fn remove_accounting_log(&self) {
+        std::fs::remove_file(self.root.path().join(super::contracts::RUN_LOG_BLOB))
+            .expect("remove accounting log");
+    }
+
+    pub(in crate::executor) fn accounting_checkpoint_bytes(&self) -> Vec<u8> {
+        let name = blob_names::replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)
+            .expect("accounting checkpoint name");
+        self.read_blob(name).expect("read accounting checkpoint")
+    }
+
+    pub(in crate::executor) fn overwrite_accounting_checkpoint(&self, bytes: &[u8]) {
+        let name = blob_names::replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)
+            .expect("accounting checkpoint name");
+        std::fs::write(self.root.path().join(name), bytes)
+            .expect("overwrite accounting checkpoint");
+    }
+
+    pub(in crate::executor) fn remove_accounting_checkpoint(&self) {
+        let name = blob_names::replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)
+            .expect("accounting checkpoint name");
+        std::fs::remove_file(self.root.path().join(name)).expect("remove accounting checkpoint");
+    }
+
+    pub(in crate::executor) fn overwrite_accounting_rows(&self, bytes: &[u8]) {
+        std::fs::write(
+            self.root.path().join(super::contracts::TOKEN_USAGE_JSONL),
+            bytes,
+        )
+        .expect("overwrite accounting rows");
+    }
+
     pub(in crate::executor) fn corrupt_accounting_checkpoint(&self) {
         let name = blob_names::replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)
             .expect("accounting checkpoint name");
