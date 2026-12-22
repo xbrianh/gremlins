@@ -1,4 +1,16 @@
+use rig_core::completion::message::ToolCall;
 use rig_core::completion::Message;
+
+pub(super) fn done_answer(call: &ToolCall) -> Option<&str> {
+    if call.function.name.as_str() != "Done" {
+        return None;
+    }
+    call.function
+        .arguments
+        .get("answer")
+        .and_then(|value| value.as_str())
+        .filter(|answer| !answer.trim().is_empty())
+}
 
 /// Build the merged Done action-ledger + tool_result user message.
 pub(crate) fn done_user_message(

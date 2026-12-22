@@ -172,6 +172,7 @@ pub(super) fn stream_diagnostics(
     tool_calls: &[ToolCall],
     response: &CompletionResponse,
     confirms_saved_answer: bool,
+    has_done_answer: bool,
 ) -> StreamDiagnostics {
     let metadata = EndMetadata {
         choices: response
@@ -191,6 +192,7 @@ pub(super) fn stream_diagnostics(
             response,
             &metadata,
             confirms_saved_answer,
+            has_done_answer,
         ),
     }
 }
@@ -208,6 +210,7 @@ fn collect_reasons(
     response: &CompletionResponse,
     metadata: &EndMetadata,
     confirms_saved_answer: bool,
+    has_done_answer: bool,
 ) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     if text.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
@@ -233,6 +236,7 @@ fn collect_reasons(
         reasons.push("aborted");
     }
     if !confirms_saved_answer
+        && !has_done_answer
         && text.trim().is_empty()
         && tool_calls
             .iter()
@@ -306,7 +310,7 @@ mod tests {
         let enabled = Cell::new(false);
         let lines = RefCell::new(Vec::new());
         let response = response();
-        let diagnostics = stream_diagnostics(1, "", "", &[], &response, false);
+        let diagnostics = stream_diagnostics(1, "", "", &[], &response, false, false);
         diagnostics.report(
             &response.raw,
             || {
@@ -332,7 +336,7 @@ mod tests {
     #[test]
     fn report_skips_debug_check_without_anomalies() {
         let response = response();
-        stream_diagnostics(1, "answer", "", &[], &response, false).report(
+        stream_diagnostics(1, "answer", "", &[], &response, false, false).report(
             &response.raw,
             || panic!("normal turns must not query the debug level"),
             |msg| assert!(msg.starts_with("stream: ")),
@@ -343,7 +347,7 @@ mod tests {
     #[test]
     fn report_omits_raw_preview_when_debug_is_disabled() {
         let response = response();
-        stream_diagnostics(1, "", "", &[], &response, false).report(
+        stream_diagnostics(1, "", "", &[], &response, false, false).report(
             &response.raw,
             || false,
             |msg| assert!(msg.starts_with("stream: ")),
@@ -390,7 +394,7 @@ mod tests {
         let mut response = response();
         response.error = Some("failure\nforged\r\t\0\u{1b}".into());
         response.aborted = Some("abort\u{2028}forged\u{2029}".into());
-        let diagnostics = stream_diagnostics(1, "answer", "", &[], &response, false);
+        let diagnostics = stream_diagnostics(1, "answer", "", &[], &response, false, false);
         assert_eq!(diagnostics.reasons, ["error", "aborted"]);
         assert!(!diagnostics.fields.chars().any(char::is_control));
         assert!(diagnostics
@@ -431,7 +435,7 @@ mod tests {
             assert_eq!(msg.matches(",...]").count(), 2);
             assert!(msg.ends_with("... output_tokens=-"));
         };
-        stream_diagnostics(1, "answer", "", &tools, &response, false).report(
+        stream_diagnostics(1, "answer", "", &tools, &response, false, false).report(
             &response.raw,
             || false,
             check,
@@ -444,7 +448,7 @@ mod tests {
         let mut response = response();
         response = response.with_finish_reason(FinishReason::ToolCalls);
         response.raw = serde_json::json!({"choices": [{"index": 0}]});
-        let diagnostics = stream_diagnostics(1, "", "", &[call("Read")], &response, false);
+        let diagnostics = stream_diagnostics(1, "", "", &[call("Read")], &response, false, false);
         assert!(diagnostics.reasons.is_empty());
         assert!(diagnostics.fields.contains("choices=1"));
     }
@@ -452,15 +456,15 @@ mod tests {
     #[test]
     fn diagnoses_empty_and_done_turns() {
         assert_eq!(
-            stream_diagnostics(1, "", "", &[], &response(), false).reasons,
+            stream_diagnostics(1, "", "", &[], &response(), false, false).reasons,
             ["empty"]
         );
         assert_eq!(
-            stream_diagnostics(1, "  ", "", &[call("Done")], &response(), false).reasons,
+            stream_diagnostics(1, "  ", "", &[call("Done")], &response(), false, false).reasons,
             ["done_without_text"]
         );
         assert!(
-            stream_diagnostics(1, "answer", "", &[call("Done")], &response(), false)
+            stream_diagnostics(1, "answer", "", &[call("Done")], &response(), false, false)
                 .reasons
                 .is_empty()
         );
@@ -471,13 +475,13 @@ mod tests {
         let mut response = response();
         response.raw = serde_json::json!({"choices": [{"index": 0}, {"index": 1}]});
         assert_eq!(
-            stream_diagnostics(1, "answer", "", &[], &response, false).reasons,
+            stream_diagnostics(1, "answer", "", &[], &response, false, false).reasons,
             ["multiple_choices"]
         );
         response.raw = serde_json::json!({});
         response = response.with_finish_reason(FinishReason::Length);
         assert_eq!(
-            stream_diagnostics(1, "answer", "", &[], &response, false).reasons,
+            stream_diagnostics(1, "answer", "", &[], &response, false, false).reasons,
             ["finish_reason"]
         );
     }
@@ -488,7 +492,7 @@ mod tests {
         response.error = Some("provider error".into());
         response.aborted = Some("provider abort".into());
         response.usage.output_tokens = Some(17);
-        let diagnostics = stream_diagnostics(3, "秘密", "考え", &[], &response, false);
+        let diagnostics = stream_diagnostics(3, "秘密", "考え", &[], &response, false, false);
         assert_eq!(diagnostics.reasons, ["error", "aborted"]);
         assert_eq!(diagnostics.fields, "turn=3 finish_reason=- choices=- text_len=2 reasoning_len=2 tool_calls=[] unfinished_calls=[] error=provider error aborted=provider abort request_id=- output_tokens=17");
     }
@@ -503,7 +507,7 @@ mod tests {
             serde_json::json!({}),
         )
         .with_unfinished_calls([tool.id]);
-        let diagnostics = stream_diagnostics(1, "answer", "", &[], &response, false);
+        let diagnostics = stream_diagnostics(1, "answer", "", &[], &response, false, false);
         assert_eq!(diagnostics.reasons, ["unfinished_calls"]);
         assert!(diagnostics.fields.contains("unfinished_calls=[call]"));
     }

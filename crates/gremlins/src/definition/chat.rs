@@ -398,7 +398,7 @@ mod tests {
         };
         assert_eq!(
             check.call(ctx.clone()).await,
-            DoneVerdict::Retry("No answer text was written in the reply that called Done. In your next reply, write the complete answer as ordinary assistant text and call Done in that same reply, as its only tool call.".into())
+            DoneVerdict::Retry("No answer was given. Call Done again, alone, with the complete answer in its `answer` argument.".into())
         );
         ctx.transcript.push(DoneMessage {
             role: DoneRole::Assistant,

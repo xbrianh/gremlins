@@ -15,7 +15,7 @@ use rig_core::completion::message::{Origin, Reasoning, ToolCall};
 use rig_core::completion::Usage;
 
 use super::done_assess::{assess, missing_outputs, Assessment, DoneAssessment};
-use super::done_helpers::done_user_message;
+use super::done_helpers::{done_answer, done_user_message};
 use super::event_emit::emit_cancellable;
 use crate::clients::cancel::CancelToken;
 use crate::clients::conversation::Conversation;
@@ -71,7 +71,7 @@ fn completed_run(
 fn assessment_transcript(
     state: &LoopState,
     turn: &CompletedTurn,
-    saved_answer: Option<&str>,
+    answer: Option<&str>,
 ) -> Vec<crate::stage_spec::done_check::DoneMessage> {
     use crate::stage_spec::done_check::{DoneMessage, DoneRole, DoneToolCall, DoneToolResult};
     use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
@@ -80,7 +80,7 @@ fn assessment_transcript(
     let mut messages = state.transcript.clone();
     messages.extend(state.conv.messages_from(state.transcript_start));
     messages.push(crate::clients::format::assistant_tool_message(
-        saved_answer.unwrap_or(&turn.text),
+        answer.unwrap_or(&turn.text),
         &turn.reasoning_items,
         &turn.tool_calls,
         true,
@@ -174,6 +174,7 @@ async fn accept_finish(
     context: &RunResolution<'_>,
     done_tc: Option<&ToolCall>,
     done_summary: &str,
+    done_answer: Option<&str>,
     saved_answer: Option<&str>,
 ) -> Result<DoneDecision, ClientError> {
     let RunResolution {
@@ -189,13 +190,14 @@ async fn accept_finish(
         reasoning_items,
         ..
     } = turn;
-    let answer = saved_answer.unwrap_or(text);
+    let explicit_answer = done_answer.or(saved_answer);
+    let answer = explicit_answer.unwrap_or(text);
     let reminder = if let (false, Some(done)) = (nested, done) {
         match assess(
             done,
             tool_ctx.command_context.cwd.as_deref(),
             done_summary,
-            || assessment_transcript(state, turn, saved_answer),
+            || assessment_transcript(state, turn, Some(answer)),
             cancel,
         )
         .await?
@@ -290,7 +292,7 @@ async fn accept_finish(
         .conv
         .finalize(state.turn_num, text, reasoning_items, done_tc);
     Ok(DoneDecision::Accepted(Box::new(completed_run(
-        Some(if saved_answer.is_some() {
+        Some(if explicit_answer.is_some() {
             result_text
         } else {
             artifact.final_text
@@ -374,6 +376,7 @@ pub(super) async fn handle_done_decision(
                 context,
                 Some(done_tc),
                 &done_summary,
+                done_answer(done_tc),
                 saved_answer.as_deref(),
             )
             .await;
@@ -444,7 +447,7 @@ pub(super) async fn handle_empty_turn(
     }
 
     if !text.trim().is_empty() && done.is_some_and(DoneAssessment::assess_text_turn) {
-        return match accept_finish(state, turn, context, None, "", None).await? {
+        return match accept_finish(state, turn, context, None, "", None, None).await? {
             DoneDecision::Accepted(run) => Ok(EmptyTurnAction::ReturnRun(run)),
             DoneDecision::RetryNeeded => Ok(EmptyTurnAction::ContinueLoop),
             DoneDecision::NotDone => unreachable!("a proposed finish is accepted or retried"),

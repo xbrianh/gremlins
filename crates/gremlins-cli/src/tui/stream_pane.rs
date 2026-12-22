@@ -354,8 +354,13 @@ impl StreamPane {
         } else {
             done_text
         };
-        if self.streamed_agent_text.is_empty() && !fallback.is_empty() {
-            self.emit_text_lines(StreamKind::Text, fallback, true);
+        if !fallback.is_empty()
+            && !self
+                .streamed_agent_text
+                .trim_end()
+                .ends_with(fallback.trim_end())
+        {
+            self.emit_text_lines(StreamKind::Text, fallback, false);
         }
         if !summary.is_empty() && summary != fallback {
             self.push_entry(StreamEntry::new(
@@ -458,7 +463,7 @@ mod tests {
         push(
             &mut pane,
             "one",
-            json!({"type":"done","text":"joined answer","summary":""}),
+            json!({"type":"done","text":"The timeout is 30 seconds.","summary":"Configuration inspected"}),
         );
         push(
             &mut pane,
@@ -506,6 +511,8 @@ mod tests {
             lines,
             [
                 "joined answer",
+                "The timeout is 30 seconds.",
+                "── summary: Configuration inspected",
                 "── done",
                 "{\"usage\":42}",
                 "usage is useful",
@@ -521,16 +528,16 @@ mod tests {
         assert_eq!(
             pane.stream_lines
                 .iter()
-                .skip(8)
+                .skip(10)
                 .map(|entry| entry.kind)
                 .collect::<Vec<_>>(),
             [StreamKind::Boundary, StreamKind::Tool, StreamKind::Tool]
         );
         let rendered = pane.log_lines();
-        assert_completed_tool(&rendered[5], "Bash partial output");
-        assert_completed_tool(&rendered[6], "Bash final output");
-        assert_completed_tool(&rendered[9], "Bash(command=\"pwd\", timeout=120)");
-        assert_completed_tool(&rendered[10], "Read(file_path=\"README.md\", limit=50)");
+        assert_completed_tool(&rendered[7], "Bash partial output");
+        assert_completed_tool(&rendered[8], "Bash final output");
+        assert_completed_tool(&rendered[11], "Bash(command=\"pwd\", timeout=120)");
+        assert_completed_tool(&rendered[12], "Read(file_path=\"README.md\", limit=50)");
     }
 
     #[test]
