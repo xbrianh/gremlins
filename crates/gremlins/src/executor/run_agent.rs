@@ -33,7 +33,7 @@ use crate::executor::chat_conversation::{
     read_chat_conversation_with_context,
 };
 use crate::executor::checkout::Checkout;
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{AgentConversationScope, Gremlin};
 use crate::executor::{stage_failed, RunError};
 #[cfg(test)]
 use crate::model_uri::ModelURI;
@@ -115,10 +115,13 @@ pub(crate) async fn run_agent_with_client(
         unreachable!("run_agent is only called for agent stages")
     };
 
-    let is_chat = gremlin.state.read_str("kind") == "chat";
-    let stage_path = gremlin.state.read_str("model_stage_path");
-    let pipeline_uri = (!is_chat && !stage_path.is_empty())
-        .then(|| pipeline_conversation_uri(&gremlin.loop_iter, &stage_path));
+    let (is_chat, pipeline_uri) = match gremlin.agent_conversation_scope() {
+        AgentConversationScope::Chat => (true, None),
+        AgentConversationScope::Pipeline(path) => (
+            false,
+            path.map(|path| pipeline_conversation_uri(&gremlin.loop_iter, &path)),
+        ),
+    };
     if gremlin.resume_cursor.is_none() {
         if let Some(uri) = &pipeline_uri {
             // A fresh execution owns this structural slot even if setup or the

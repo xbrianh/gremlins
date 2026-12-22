@@ -400,6 +400,11 @@ pub struct Gremlin {
     pub(crate) run_log: Option<super::run_log::RunLog>,
 }
 
+pub(in crate::executor) enum AgentConversationScope {
+    Chat,
+    Pipeline(Option<String>),
+}
+
 /// Completed direct execution, retaining its exact backing and temporary resources.
 /// Artifact reads observe that backing at call time, not a frozen output snapshot.
 #[must_use]
@@ -951,6 +956,37 @@ fn usage_ledger(state: &StateData) -> Result<UsageLedger, StateError> {
 }
 
 impl Gremlin {
+    fn checkpoint_is_chat(checkpoint: &Map<String, Value>) -> bool {
+        checkpoint.get("kind").and_then(Value::as_str) == Some("chat")
+    }
+
+    pub(in crate::executor) fn agent_conversation_scope(&self) -> AgentConversationScope {
+        let checkpoint = self
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .unwrap_or_default();
+        if Self::checkpoint_is_chat(&checkpoint) {
+            return AgentConversationScope::Chat;
+        }
+        let path = match state::projection::borrowed_field(&checkpoint, "model_stage_path") {
+            Some(Value::String(path)) if !path.is_empty() => Some(path),
+            _ => None,
+        };
+        AgentConversationScope::Pipeline(path)
+    }
+
+    fn is_chat_for_claimed_resume(&self) -> bool {
+        let checkpoint = self
+            .state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .unwrap_or_default();
+        Self::checkpoint_is_chat(&checkpoint)
+    }
+
     /// Read metadata without loading the definition or initializing the runtime.
     pub fn status_view(&self) -> GremlinStatus {
         let mut view = GremlinStatus::persisted(

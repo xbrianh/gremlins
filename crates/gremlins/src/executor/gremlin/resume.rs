@@ -470,7 +470,7 @@ impl Gremlin {
         let id = claim.id();
         config::init_global().map_err(|error| format!("failed to load config: {error}"))?;
         let mut gremlin = Self::open_claimed(claim).map_err(|e| format!("gremlin {id}: {e}"))?;
-        if gremlin.state.read_str("kind") == "chat" {
+        if gremlin.is_chat_for_claimed_resume() {
             return Err(format!(
                 "gremlin {id} is a chat gremlin and cannot be resumed"
             ));
