@@ -97,7 +97,12 @@ pub(in crate::executor) fn prepare_rewind_destination(
     expected: &serde_json::Map<String, Value>,
     planned: &serde_json::Map<String, Value>,
     replacement: Option<&[u8]>,
-) -> Result<(Vec<u8>, Option<state::contracts::DefinitionRevisionPayload>), String> {
+) -> Result<(Vec<u8>, state::contracts::NamespaceCompanions), String> {
+    let predecessor = match expected.get("definition_revision") {
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => return Err("invalid definition_revision: expected a string".into()),
+        None => None,
+    };
     let mut destination = planned.clone();
     destination.remove(state::contracts::ACTIVE_INVOCATIONS);
     for field in ["definition_revision", "definition_history"] {
@@ -115,7 +120,15 @@ pub(in crate::executor) fn prepare_rewind_destination(
         })
         .transpose()?;
     let checkpoint = serde_json::to_vec(&destination).map_err(|error| error.to_string())?;
-    Ok((checkpoint, payload))
+    let companions = state::contracts::NamespaceCompanions::new(
+        predecessor,
+        payload,
+        vec![
+            state::contracts::NamespaceCopySlot::SLOT_0,
+            state::contracts::NamespaceCopySlot::SLOT_1,
+        ],
+    );
+    Ok((checkpoint, companions))
 }
 
 impl Gremlin {
@@ -242,7 +255,7 @@ impl Gremlin {
             self.accounting.get().is_none(),
             "rewind after accounting initialization"
         );
-        let (destination, payload) =
+        let (destination, companions) =
             match prepare_rewind_destination(expected, planned, replacement) {
                 Ok(prepared) => prepared,
                 Err(error) => return Err((Box::new(self), error)),
@@ -250,7 +263,7 @@ impl Gremlin {
         let backing = match self
             .state
             .store_ref()
-            .fork_to_stage_conditional(expected, keys, &destination, payload.as_ref())
+            .fork_to_stage_conditional(expected, keys, &destination, &companions)
             .await
         {
             Ok(backing) => backing,
@@ -790,11 +803,11 @@ mod snapshot_tests {
             &serde_json::Map::new()
         )
         .is_err());
-        let (destination, payload) =
+        let (destination, companions) =
             prepare_rewind_destination(&expected, &expected, None).unwrap();
         assert!(data
             .store_ref()
-            .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
+            .fork_to_stage_conditional(&expected, &[], &destination, &companions)
             .await
             .is_err());
         assert_eq!(data.state_tree(), changed);

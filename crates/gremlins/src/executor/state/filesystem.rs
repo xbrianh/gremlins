@@ -6,7 +6,6 @@ use super::contracts::{
     CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact,
     RegisteredCheckpointWriter, StateError, StateStore, StreamChunk, StreamWriter,
 };
-use super::contracts::{RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
     existing_attempt_dir, latest_attempt_dir, read_state_json, strip_attempt_suffix, write_state,
@@ -628,7 +627,7 @@ impl StateStore for FileSystemStateStore {
         expected: &Map<String, Value>,
         keys: &[String],
         rewind_state: &[u8],
-        definition: Option<&super::contracts::DefinitionRevisionPayload>,
+        companions: &super::contracts::NamespaceCompanions,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         let _lock = acquire_lock_async(&self.state_file()).await?;
         resume::recover_unlocked(self.root.path())?;
@@ -739,21 +738,22 @@ impl StateStore for FileSystemStateStore {
         // Carry the hermetic definition snapshot into the new attempt so
         // `init_runtime`, `land`, and teardown can keep reading it through
         // the store even when the original source file has since moved.
+        let definition = companions.assigned.as_ref();
         if definition.is_some() {
             resume_write_failure("fork-definition")?;
         }
-        let selected = match expected.get("definition_revision") {
-            Some(Value::String(revision)) => Some(super::read_definition_archive(self, revision)?),
-            Some(_) => return Err("invalid definition_revision: expected a string".into()),
-            None if self.exists("definition.json") => {
+        let selected = match companions.predecessor.as_deref() {
+            Some(revision) => Some(super::read_definition_archive(self, revision)?),
+            None if self.root.path().join("definition.json").try_exists()? => {
                 return Err("saved definition has no committed revision".into());
             }
             None => None,
         };
-        // Preserve full history for log, debug, and analyze across `--stage` resumes.
-        for name in [RUN_LOG_BLOB, TOKEN_USAGE_JSONL] {
-            if self.exists(name) {
-                let mut source = std::fs::File::open(self.root.path().join(name))?;
+        for slot in &companions.copies {
+            let name = slot.blob_name();
+            let source_path = self.root.path().join(name);
+            if source_path.try_exists()? {
+                let mut source = std::fs::File::open(source_path)?;
                 let mut destination = std::fs::File::create(tmp_dir.join(name))?;
                 std::io::copy(&mut source, &mut destination)?;
             }

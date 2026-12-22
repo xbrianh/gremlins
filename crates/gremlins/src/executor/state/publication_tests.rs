@@ -371,12 +371,12 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                 let expected = store.state_tree();
                 let mut child_fields = expected.clone();
                 child_fields.insert("attempt".into(), Value::from(2));
-                let (destination, payload) =
+                let (destination, companions) =
                     prepare_rewind_destination(&expected, &child_fields, Some(b"B")).unwrap();
                 if rewind_first {
                     std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
                     let child = store
-                        .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
+                        .fork_to_stage_conditional(&expected, &[], &destination, &companions)
                         .await
                         .unwrap();
                     assert_eq!(store.state_tree(), expected);
@@ -441,7 +441,7 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                     .unwrap();
                     let committed = store.state_tree();
                     let result = store
-                        .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
+                        .fork_to_stage_conditional(&expected, &[], &destination, &companions)
                         .await;
                     assert!(result.unwrap_err().to_string().contains("conflict"));
                     assert_eq!(store.state_tree(), committed);
@@ -492,11 +492,11 @@ fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() 
             let expected = read_planning_state(&store).unwrap();
             let mut child_fields = expected.clone();
             child_fields.insert("attempt".into(), Value::from(2));
-            let (destination, payload) =
+            let (destination, companions) =
                 prepare_rewind_destination(&expected, &child_fields, None).unwrap();
             let keys = vec![key.clone(), alias_key.into(), external_key.into()];
             let child = store
-                .fork_to_stage_conditional(&expected, &keys, &destination, payload.as_ref())
+                .fork_to_stage_conditional(&expected, &keys, &destination, &companions)
                 .await
                 .unwrap();
 
@@ -538,10 +538,10 @@ fn filesystem_stage_fork_rejects_stale_plans() {
             let mut changed = expected.clone();
             changed.insert("status".into(), Value::String("changed".into()));
             store.write_state(&changed).unwrap();
-            let (destination, payload) =
+            let (destination, companions) =
                 prepare_rewind_destination(&expected, &expected, None).unwrap();
             let result = store
-                .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
+                .fork_to_stage_conditional(&expected, &[], &destination, &companions)
                 .await;
             assert!(result.unwrap_err().to_string().contains("conflict"));
             assert_eq!(store.state_tree(), changed);
@@ -554,10 +554,10 @@ fn filesystem_stage_fork_rejects_stale_plans() {
             let suppressed = store.state_tree();
             assert!(!suppressed.contains_key("progress_history"));
             let planning_error = read_planning_state(&store).unwrap_err();
-            let (destination, payload) =
+            let (destination, companions) =
                 prepare_rewind_destination(&suppressed, &suppressed, None).unwrap();
             let error = store
-                .fork_to_stage_conditional(&suppressed, &[], &destination, payload.as_ref())
+                .fork_to_stage_conditional(&suppressed, &[], &destination, &companions)
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), planning_error.to_string());
@@ -569,15 +569,15 @@ fn filesystem_stage_fork_rejects_stale_plans() {
             assert!(!attempt_dir_path(id, 2).exists());
 
             store.write_state(&changed).unwrap();
-            let (destination, payload) =
+            let (destination, companions) =
                 prepare_rewind_destination(&changed, &changed, None).unwrap();
             store
-                .fork_to_stage_conditional(&changed, &[], &destination, payload.as_ref())
+                .fork_to_stage_conditional(&changed, &[], &destination, &companions)
                 .await
                 .unwrap();
             // Even unchanged parent state cannot publish a second successor.
             let result = store
-                .fork_to_stage_conditional(&changed, &[], &destination, payload.as_ref())
+                .fork_to_stage_conditional(&changed, &[], &destination, &companions)
                 .await;
             assert!(result.unwrap_err().to_string().contains("conflict"));
         });
@@ -611,11 +611,10 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                     &Map::new()
                 )
                 .is_err());
-                // Keep invalid-predecessor rejection at the backend boundary.
-                let (destination, payload) =
+                let (destination, companions) =
                     prepare_rewind_destination(&expected, &expected, replacement).unwrap();
                 assert!(store
-                    .fork_to_stage_conditional(&expected, &[], &destination, payload.as_ref())
+                    .fork_to_stage_conditional(&expected, &[], &destination, &companions)
                     .await
                     .is_err());
                 assert_eq!(entries(), before);
@@ -638,14 +637,25 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 invalid.insert("definition_revision".into(), revision);
                 store.write_state(&invalid).unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
-                let (destination, payload) =
-                    prepare_rewind_destination(&invalid, &invalid, Some(b"replacement")).unwrap();
-                assert!(store
-                    .fork_to_stage_conditional(&invalid, &[], &destination, payload.as_ref())
-                    .await
-                    .is_err());
+                let prepared = prepare_rewind_destination(&invalid, &invalid, Some(b"replacement"));
+                if invalid["definition_revision"].is_string() {
+                    let (destination, companions) = prepared.unwrap();
+                    assert!(store
+                        .fork_to_stage_conditional(&invalid, &[], &destination, &companions)
+                        .await
+                        .is_err());
+                } else {
+                    assert_eq!(
+                        prepared.unwrap_err(),
+                        "invalid definition_revision: expected a string"
+                    );
+                }
                 assert_eq!(entries(), before);
                 assert_eq!(std::fs::read(store.state_file()).unwrap(), state_before);
+                assert_eq!(
+                    std::fs::read(store.root_dir().join("definition.json")).unwrap(),
+                    b"committed"
+                );
             }
         });
     });

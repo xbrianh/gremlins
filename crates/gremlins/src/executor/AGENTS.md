@@ -149,6 +149,10 @@ Neither conflicts nor errors trigger replanning or retries.
 
 Rewind prepares its successor entirely in memory before calling storage: it clears
 active invocations and inherits the exact source revision/history (including absence).
+Gremlin selects the predecessor ID from that same expected snapshot before replacement,
+rejecting present non-string revisions. It selects the bounded log and usage-row copy
+slots in order, without knowing storage filenames, and owns those choices in the
+required opaque namespace companions alongside any assigned replacement payload.
 The same pure revision preparation code appends assigned replacement history and
 mints publication IDs without invoking live publication. An opaque payload pairs
 the assigned revision ID with the original immutable bytes. Preparation failure
@@ -156,9 +160,13 @@ returns the predecessor without staging or writes. After all edits, Gremlin enco
 the complete destination object once into owned JSON bytes for storage.
 
 Filesystem rewind prepares a hidden successor while holding the source lock through
-promotion. It validates the whole materialized source and predecessor archive even
-for replacements, carries the archive tree, and persists supplied assigned bytes
-without clobbering. Storage writes the supplied checkpoint without edits or successor
+promotion. After recovery and whole-source comparison it checks the supplied predecessor
+ID physically and reads its archive even for replacements; no predecessor requires an
+absent alias. Storage never chooses from run fields or reads alias contents as input.
+It maps only the supplied copy slots to files and copies each present source unchanged
+in order, propagating lookup and copy errors. It carries the archive tree and persists
+supplied assigned bytes without clobbering. Storage writes the supplied checkpoint
+without edits or successor
 ID/history generation. Storage validates that the supplied bytes encode a JSON
 object after locked source recovery and comparison, without reserialization.
 Hidden preparation never uses the live recovery journal. Registry bindings for the

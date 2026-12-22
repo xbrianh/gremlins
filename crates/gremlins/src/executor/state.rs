@@ -1871,7 +1871,7 @@ mod tests {
         for (name, id, initial_stage, target_stage) in cases {
             with_sandbox(None, |sandbox| {
                 let rt = tokio::runtime::Runtime::new().unwrap();
-                let (store, source, mut prepared, payload) = rt.block_on(async {
+                let (store, source, mut prepared, companions) = rt.block_on(async {
                     let mut initial = Map::new();
                     initial.insert("id".into(), Value::String(id.into()));
                     initial.insert(
@@ -1920,11 +1920,12 @@ mod tests {
                         );
                     }
 
-                    let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
-                        &source, &rewind, None,
-                    )
-                    .unwrap();
-                    (store, source, prepared, payload)
+                    let (prepared, companions) =
+                        crate::executor::gremlin::prepare_rewind_destination(
+                            &source, &rewind, None,
+                        )
+                        .unwrap();
+                    (store, source, prepared, companions)
                 });
 
                 if name == "preserved_keys" {
@@ -1958,7 +1959,7 @@ mod tests {
                                 &source,
                                 &["artifact://a".to_string()],
                                 &prepared,
-                                payload.as_ref(),
+                                &companions,
                             ))
                         },
                     );
@@ -1978,7 +1979,7 @@ mod tests {
                             &source,
                             &["artifact://a".to_string()],
                             &prepared,
-                            payload.as_ref(),
+                            &companions,
                         )
                         .await
                         .unwrap();
@@ -2043,13 +2044,23 @@ mod tests {
                 let store = FileSystemStateStore::create("gr-definition", &initial, false).unwrap();
                 let original = b"{\"name\":\"parent\"}";
                 let replacement = b"{\"name\":\"replacement\"}";
+                let companion_bytes = [
+                    (contracts::RUN_LOG_BLOB, b"\0\xfflog\x80bytes".as_slice()),
+                    (
+                        contracts::TOKEN_USAGE_JSONL,
+                        b"\xfeusage\0rows\n\x81".as_slice(),
+                    ),
+                ];
+                for (name, bytes) in companion_bytes {
+                    assert!(store.publish_blob_if_absent(name, bytes).unwrap());
+                }
                 crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_bound_bytes(&uri, b"preserved").await.unwrap();
                 let source = store.state_tree();
                 let rewind = source.clone();
 
-                let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                let (prepared, companions) = crate::executor::gremlin::prepare_rewind_destination(
                     &source,
                     &rewind,
                     Some(replacement),
@@ -2060,12 +2071,15 @@ mod tests {
                         &source,
                         &["artifact://kept".to_string()],
                         &prepared,
-                        payload.as_ref(),
+                        &companions,
                     )
                     .await
                     .unwrap();
                 let bytes = forked.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
+                for (name, bytes) in companion_bytes {
+                    assert_eq!(forked.read_blob(name).unwrap(), bytes);
+                }
                 let replaced = forked.state_tree();
                 assert_eq!(
                     read_definition_archive(
@@ -2107,18 +2121,21 @@ mod tests {
 
                 let successor_source = forked.state_tree();
                 let rewind = successor_source.clone();
-                let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                let (prepared, companions) = crate::executor::gremlin::prepare_rewind_destination(
                     &successor_source,
                     &rewind,
                     None,
                 )
                 .unwrap();
                 let copied = forked
-                    .fork_to_stage_conditional(&successor_source, &[], &prepared, payload.as_ref())
+                    .fork_to_stage_conditional(&successor_source, &[], &prepared, &companions)
                     .await
                     .unwrap();
                 let bytes = copied.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
+                for (name, bytes) in companion_bytes {
+                    assert_eq!(copied.read_blob(name).unwrap(), bytes);
+                }
                 let inherited = copied.state_tree();
                 assert_eq!(
                     inherited["definition_revision"],
@@ -2189,19 +2206,20 @@ mod tests {
                 let mut rewind = source.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
                 for fault in ["fork-definition", "alias"] {
-                    let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
-                        &source,
-                        &rewind,
-                        Some(b"replacement"),
-                    )
-                    .unwrap();
+                    let (prepared, companions) =
+                        crate::executor::gremlin::prepare_rewind_destination(
+                            &source,
+                            &rewind,
+                            Some(b"replacement"),
+                        )
+                        .unwrap();
                     set_resume_write_failure(Some(fault));
                     let result = store
                         .fork_to_stage_conditional(
                             &source,
                             &["artifact://kept".to_string()],
                             &prepared,
-                            payload.as_ref(),
+                            &companions,
                         )
                         .await;
                     set_resume_write_failure(None);
@@ -2263,14 +2281,14 @@ mod tests {
                 let parent = store.root_dir().parent().unwrap();
                 let entries = || directory_entries(parent);
                 let before = entries();
-                let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
+                let (prepared, companions) = crate::executor::gremlin::prepare_rewind_destination(
                     &source,
                     &rewind,
                     Some(b"replacement"),
                 )
                 .unwrap();
                 assert!(store
-                    .fork_to_stage_conditional(&source, &[], &prepared, payload.as_ref())
+                    .fork_to_stage_conditional(&source, &[], &prepared, &companions)
                     .await
                     .is_err());
                 assert!(!attempt_dir_path("gr-failure", 2).exists());
@@ -2313,12 +2331,13 @@ mod tests {
                     ("replacement", Some(b"replacement".as_slice())),
                 ];
                 for (name, definition) in cases {
-                    let (prepared, payload) = crate::executor::gremlin::prepare_rewind_destination(
-                        &source, &rewind, definition,
-                    )
-                    .unwrap();
+                    let (prepared, companions) =
+                        crate::executor::gremlin::prepare_rewind_destination(
+                            &source, &rewind, definition,
+                        )
+                        .unwrap();
                     let result = store
-                        .fork_to_stage_conditional(&source, &keys, &prepared, payload.as_ref())
+                        .fork_to_stage_conditional(&source, &keys, &prepared, &companions)
                         .await;
                     let error = result.unwrap_err();
                     let error = error.downcast_ref::<std::io::Error>().unwrap();

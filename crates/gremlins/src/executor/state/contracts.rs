@@ -174,6 +174,47 @@ impl DefinitionRevisionPayload {
     }
 }
 
+/// Opaque copy-source identity, not append or replacement authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::executor) struct NamespaceCopySlot(u8);
+
+impl NamespaceCopySlot {
+    pub(in crate::executor) const SLOT_0: Self = Self(0);
+    pub(in crate::executor) const SLOT_1: Self = Self(1);
+
+    pub(super) fn blob_name(self) -> &'static str {
+        match self {
+            Self::SLOT_0 => RUN_LOG_BLOB,
+            Self::SLOT_1 => TOKEN_USAGE_JSONL,
+            _ => unreachable!("closed namespace copy slot"),
+        }
+    }
+}
+
+/// Executor-selected companions for the same expected source snapshot.
+/// An absent predecessor requires an absent definition alias. Selected copy
+/// sources are carried unchanged if present, in the supplied order.
+#[derive(Debug)]
+pub struct NamespaceCompanions {
+    pub(super) predecessor: Option<String>,
+    pub(super) assigned: Option<DefinitionRevisionPayload>,
+    pub(super) copies: Vec<NamespaceCopySlot>,
+}
+
+impl NamespaceCompanions {
+    pub(in crate::executor) fn new(
+        predecessor: Option<String>,
+        assigned: Option<DefinitionRevisionPayload>,
+        copies: Vec<NamespaceCopySlot>,
+    ) -> Self {
+        Self {
+            predecessor,
+            assigned,
+            copies,
+        }
+    }
+}
+
 /// The only reserved deletion admitted by durable checkpoint publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::executor) struct ReservedDeletion(());
@@ -850,8 +891,11 @@ pub trait StateStore: Send + Sync + Debug {
     ///
     /// `expected` is the full materialized source state used in planning,
     /// distinct from `rewind_state`, the rewind target for the new attempt.
-    /// `keys` select the artifacts retained in that attempt. Optional `definition`
-    /// carries assigned immutable replacement bytes; `None` inherits the selected archive.
+    /// `keys` select the artifacts retained in that attempt. `companions` supplies
+    /// the predecessor archive, optional assigned replacement and ordered copy
+    /// selection for the same `expected` snapshot. An absent predecessor requires
+    /// an absent definition alias; selected files are copied if present.
+    /// Without an assigned replacement, inherit the selected archive.
     /// `rewind_state` must encode a JSON object. The prepared destination
     /// checkpoint bytes are written without edits or reserialization.
     /// Supporting backends compare the source against `expected` and reject
@@ -861,7 +905,7 @@ pub trait StateStore: Send + Sync + Debug {
         _expected: &Map<String, Value>,
         _keys: &[String],
         _rewind_state: &[u8],
-        _definition: Option<&DefinitionRevisionPayload>,
+        _companions: &NamespaceCompanions,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         Err("conditional stage fork is unsupported by this state store".into())
     }
