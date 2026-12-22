@@ -22,9 +22,6 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-#[cfg(test)]
-use crate::config;
-
 mod backend;
 mod blob_names;
 pub(super) use blob_names::{definition_alias_present, read_definition_archive};
@@ -209,21 +206,6 @@ impl StateData {
             gremlin_id,
             store: Arc::from(store),
         }
-    }
-
-    /// Test fixture directory, using `state_root/<gremlin_id>` for non-filesystem stores.
-    #[cfg(test)]
-    pub(crate) fn state_dir(&self) -> PathBuf {
-        self.store
-            .as_any()
-            .and_then(|any| any.downcast_ref::<FileSystemStateStore>())
-            .map(|fs| fs.root_dir().to_path_buf())
-            .unwrap_or_else(|| {
-                self.gremlin_id
-                    .as_deref()
-                    .map(|id| config::state_root().join(id))
-                    .unwrap_or_default()
-            })
     }
 
     /// Return a clone of the inner [`StateStore`] [`Arc`] handle so that

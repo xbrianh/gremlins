@@ -910,12 +910,6 @@ pub trait StateStore: Send + Sync + Debug {
         Err("conditional stage fork is unsupported by this state store".into())
     }
 
-    /// Downcast concrete stores for test fixtures; defaults to `None`.
-    #[cfg(test)]
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        None
-    }
-
     /// Remove the store's private state directory. Best-effort: a failed
     /// removal logs a warning and never aborts teardown.
     ///
