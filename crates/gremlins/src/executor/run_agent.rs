@@ -1556,15 +1556,10 @@ mod tests {
         ));
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         fixture.backend("anthropic/session-chat-corrupt-history", backend.clone());
-        std::fs::write(
-            fixture
-                .gremlin
-                .state
-                .state_dir()
-                .join("usage_checkpoint.json"),
-            b"not json",
-        )
-        .unwrap();
+        let accounting = crate::executor::accounting_test_support::PinnedAccounting::open(
+            fixture.gremlin.id.as_str(),
+        );
+        accounting.corrupt_journal();
         let error = fixture.run(1).await.unwrap_err();
         assert_contains(error, "session_chat usage journal");
         assert!(backend.captured.lock().unwrap().is_none());

@@ -3,6 +3,21 @@ use super::{blob_names, durable, StateData};
 use serde_json::{Map, Value};
 
 impl super::FileSystemStateStore {
+    pub(in crate::executor) fn corrupt_accounting_checkpoint(&self) {
+        let name = blob_names::replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)
+            .expect("accounting checkpoint name");
+        std::fs::write(self.root.path().join(name), b"invalid journal")
+            .expect("corrupt accounting checkpoint");
+    }
+
+    pub(in crate::executor) fn obstruct_accounting_checkpoint(&self) {
+        let name = blob_names::replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)
+            .expect("accounting checkpoint name");
+        let checkpoint = self.root.path().join(name);
+        std::fs::remove_file(&checkpoint).expect("remove flushed accounting checkpoint");
+        std::fs::create_dir(&checkpoint).expect("obstruct accounting checkpoint");
+    }
+
     pub(in crate::executor) fn obstruct_accounting_log(&self) {
         let log = self.root.path().join(super::contracts::RUN_LOG_BLOB);
         match std::fs::remove_file(&log) {

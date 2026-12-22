@@ -1,7 +1,9 @@
 //! Disk fixtures and projection assertions for accounting tests.
 use super::accounting::{AccountingCollector, UsageRecord};
 use super::run_log::RunLog;
-use super::state::contracts::{StateStore, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
+use super::state::contracts::{
+    StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER, RUN_LOG_BLOB, TOKEN_USAGE_JSONL,
+};
 use super::state::FileSystemStateStore;
 use serde_json::Value;
 use std::path::Path;
@@ -122,6 +124,26 @@ impl PinnedAccounting {
 
     pub(super) async fn wait_for_projection(&self, case: &str, count: usize, turns: u64) {
         poll_projection(case, &self.store, count, turns).await;
+    }
+
+    pub(super) fn corrupt_journal(&self) {
+        self.store.corrupt_accounting_checkpoint();
+    }
+
+    pub(super) fn obstruct_journal_checkpoint(&self) {
+        self.store.obstruct_accounting_checkpoint();
+    }
+
+    pub(super) fn assert_startup_failure_cleanup(&self) {
+        let checkpoint = self.checkpoint();
+        assert!(!checkpoint
+            .as_object()
+            .expect("run checkpoint object")
+            .contains_key(ACTIVE_INVOCATIONS));
+        assert!(!self
+            .store
+            .try_exists(FINISHED_MARKER)
+            .expect("look up finished marker after startup failure"));
     }
 
     pub(super) fn obstruct_log(&self) {

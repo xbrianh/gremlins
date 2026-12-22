@@ -815,14 +815,6 @@ mod tests {
         };
     }
 
-    fn corrupt_accounting(gremlin: &Gremlin) {
-        std::fs::write(
-            gremlin.state.state_dir().join("usage_checkpoint.json"),
-            b"invalid journal",
-        )
-        .unwrap();
-    }
-
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
     }
@@ -888,14 +880,12 @@ mod tests {
             gremlin.state.read_field(ACTIVE_INVOCATIONS).unwrap(),
             serde_json::json!({"stale-execution": stale})
         );
-        corrupt_accounting(&gremlin);
+        let accounting =
+            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id.as_str());
+        accounting.corrupt_journal();
 
-        let directory = gremlin.state.state_dir();
         assert!(gremlin.run(None).await.into_outcome().is_err());
-
-        let raw = read_state(&directory);
-        assert!(raw.get(ACTIVE_INVOCATIONS).is_none());
-        assert!(!directory.join("finished").exists());
+        accounting.assert_startup_failure_cleanup();
     }
 
     #[tokio::test]
@@ -913,9 +903,9 @@ mod tests {
         ));
         gremlin.flush_accounting().await.unwrap();
         // Make checkpoint persistence fail even though the journal is cached.
-        let checkpoint = gremlin.state.state_dir().join("usage_checkpoint.json");
-        std::fs::remove_file(&checkpoint).unwrap();
-        std::fs::create_dir(&checkpoint).unwrap();
+        let accounting =
+            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id.as_str());
+        accounting.obstruct_journal_checkpoint();
         let mut subscription = Subscription::for_run(&gremlin);
         let id = gremlin.id.to_string();
         let (exit, accounting) = gremlin.worker_cut(0).await;
