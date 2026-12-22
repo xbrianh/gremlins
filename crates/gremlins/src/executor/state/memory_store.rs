@@ -3,11 +3,12 @@
 use super::bindings;
 use super::blob_names::{replacement_blob_name, REGISTRY};
 use super::contracts::{
-    check_writer, is_file_artifact, validate_replacements, BlockingWriters, CancellationToken,
-    CheckpointAppend, CheckpointDestination, CheckpointRecovery, CheckpointReplacement,
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
-    LockedCheckpoint, MissingArtifact, RegisteredCheckpointWriter, StateError, StateStore,
-    StreamChunk, StreamWriter, WriterLease, STREAM_PART_SIZE,
+    check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BlockingWriters,
+    CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointRecovery,
+    CheckpointReplacement, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
+    DurableCheckpointReplacement, LockedCheckpoint, MissingArtifact, RegisteredCheckpointWriter,
+    StateError, StateStore, StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX,
+    STREAM_PART_SIZE,
 };
 use super::*;
 use crate::artifacts::uri::Uri;
@@ -71,8 +72,6 @@ fn append_checkpoint_locked(
     Ok(())
 }
 
-const BINARY_DATA_URI_PREFIX: &str = "data:application/octet-stream,";
-
 fn binary_data_uri(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut uri = String::from(BINARY_DATA_URI_PREFIX);
@@ -82,26 +81,6 @@ fn binary_data_uri(bytes: &[u8]) -> String {
         uri.push(HEX[usize::from(byte & 15)] as char);
     }
     uri
-}
-
-fn decode_binary_data_uri(payload: &str) -> std::io::Result<Vec<u8>> {
-    let invalid =
-        || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid binary data URI");
-    let hex = |byte| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    };
-    let mut bytes = Vec::with_capacity(payload.len() / 3);
-    for chunk in payload.as_bytes().chunks(3) {
-        if chunk.len() != 3 || chunk[0] != b'%' {
-            return Err(invalid());
-        }
-        let high = hex(chunk[1]).ok_or_else(invalid)?;
-        let low = hex(chunk[2]).ok_or_else(invalid)?;
-        bytes.push((high << 4) | low);
-    }
-    Ok(bytes)
 }
 
 fn effective_registry(data: &MemoryData) -> HashMap<String, String> {

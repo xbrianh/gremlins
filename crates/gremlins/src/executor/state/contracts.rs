@@ -375,6 +375,53 @@ pub(in crate::executor::state) fn is_file_artifact(data_uri: &str) -> bool {
     data_uri.starts_with('/')
 }
 
+pub(in crate::executor::state) const BINARY_DATA_URI_PREFIX: &str =
+    "data:application/octet-stream,";
+
+pub(in crate::executor::state) fn decode_binary_data_uri(
+    payload: &str,
+) -> std::io::Result<Vec<u8>> {
+    let invalid =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid binary data URI");
+    let hex = |byte| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut bytes = Vec::with_capacity(payload.len() / 3);
+    for chunk in payload.as_bytes().chunks(3) {
+        if chunk.len() != 3 || chunk[0] != b'%' {
+            return Err(invalid());
+        }
+        let high = hex(chunk[1]).ok_or_else(invalid)?;
+        let low = hex(chunk[2]).ok_or_else(invalid)?;
+        bytes.push((high << 4) | low);
+    }
+    Ok(bytes)
+}
+
+/// Install one captured value without resolving a current binding or following its contents.
+pub(in crate::executor) async fn import_captured_binding(
+    destination: &dyn StateStore,
+    uri: &Uri,
+    binding: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if is_file_artifact(binding) {
+        return destination
+            .copy_into_registry(uri, Path::new(binding))
+            .await;
+    }
+    if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
+        let bytes = decode_binary_data_uri(payload)?;
+        return destination.write_bound_bytes(uri, &bytes).await;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "unsupported captured artifact binding",
+    )
+    .into())
+}
+
 // ---------------------------------------------------------------------------
 // Stream readers and writers
 // ---------------------------------------------------------------------------

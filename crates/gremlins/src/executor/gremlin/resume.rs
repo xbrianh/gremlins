@@ -377,12 +377,13 @@ impl Gremlin {
                 for (key, binding) in source.bindings {
                     let uri = crate::artifacts::uri::Uri::parse(&key)
                         .map_err(|error| RunError::Message(error.to_string()))?;
-                    successor
-                        .state
-                        .store_ref()
-                        .copy_into_registry(&uri, std::path::Path::new(&binding))
-                        .await
-                        .map_err(|error| RunError::Message(error.to_string()))?;
+                    state::contracts::import_captured_binding(
+                        successor.state.store_ref(),
+                        &uri,
+                        &binding,
+                    )
+                    .await
+                    .map_err(|error| RunError::Message(error.to_string()))?;
                 }
             }
             Ok(())

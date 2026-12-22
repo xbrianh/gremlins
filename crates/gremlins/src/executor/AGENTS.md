@@ -733,10 +733,16 @@ actual local binding before any edits; the path carries no workspace ownership.
 It refuses an already-bound successor key before writing that key, then awaits
 `StateStore::copy_into_registry` borrowed from the same successor's
 `state.store_ref()`, with the localized file unchanged. Gremlin's resume owner
-owns both retained-input and historical-seed copies. The checkout
+owns retained-input copies and historical key publication order. The checkout
 stays alive through the last copy, preserving binary bytes and permissions without
 store-to-store access, aliases or prefixes. Import stops at the first error with
-no rollback or retry. Historical seeds continue copying their pinned bindings.
+no rollback or retry. For each historical key, Gremlin parses the URI and passes
+its captured binding unchanged to `state::contracts::import_captured_binding` on
+the same promoted successor. Storage alone interprets the value: absolute files
+use direct registry copy with permissions preserved; exact binary inline bindings
+are strictly decoded before a byte write. Other forms fail without a destination
+write. Neither owner reopens the source or follows payload contents as a binding;
+an import failure returns the promoted successor.
 Join commands include failed children with workspaces; cleanup follows the
 durable group-finalized cursor commit, never a failed group.
 

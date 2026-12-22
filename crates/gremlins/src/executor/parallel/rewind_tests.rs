@@ -1,6 +1,7 @@
 use super::*;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::executor::gremlin::GremlinView;
+use crate::executor::state::contracts::StateStore;
 use crate::executor::state::progress::cursor_frame;
 use crate::executor::state::AttemptPin;
 use crate::executor::test_harness::{exec, GremlinBuilder};
@@ -167,6 +168,16 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
             .await
             .unwrap();
     }
+    let inline = "artifact://inline.bin";
+    let inline_bytes = [0x00, 0xff, 0x80, 0x41, 0x0a];
+    let inline_store = crate::executor::state::directoryless_store();
+    let inline_binding = inline_store
+        .write_bound_bytes(
+            &crate::artifacts::uri::Uri::parse(inline).unwrap(),
+            &inline_bytes,
+        )
+        .await
+        .unwrap();
     let before = source.state.state_tree();
     let source_dir = source.state.state_dir().to_owned();
     let child_id = format!("{}.new", parent.id);
@@ -192,10 +203,13 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         "name": "target", "type": "branch", "done": false,
         "rewind_seed": {
             "cursor": seeded_cursor,
-            "keys": [keep],
+            "keys": [keep, inline],
             "source_snapshot": {
                 "attempt": source.state.state_dir(),
-                "bindings": {keep: source.state.data_uri(keep).await.unwrap()},
+                "bindings": {
+                    keep: source.state.data_uri(keep).await.unwrap(),
+                    inline: inline_binding,
+                },
                 "history": [],
             },
         },
@@ -249,7 +263,18 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
     assert_ne!(AttemptPin::select(&child_id), child_attempt);
-    assert_eq!(child.state.keys().await, vec![keep.to_owned()]);
+    let mut child_keys = child.state.keys().await;
+    child_keys.sort();
+    assert_eq!(child_keys, vec![inline.to_owned(), keep.to_owned()]);
+    assert_eq!(
+        child
+            .state
+            .store_ref()
+            .read_bound_bytes(inline)
+            .await
+            .unwrap(),
+        inline_bytes
+    );
     assert_eq!(child.state.content(keep, None).await.unwrap(), "source");
     assert_eq!(child.state.read_str("id"), child_id);
     assert_eq!(child.state.read_field("cursor"), Some(seeded_cursor));
