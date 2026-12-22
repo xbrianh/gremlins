@@ -9,6 +9,7 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     use crate::clients::cancel::CancelToken;
     use crate::definition::{GremlinDefinition, StaticDefinition};
     use crate::executor::run::RunCompletion;
+    use crate::executor::state;
     use crate::test_support::Sandbox;
 
     let sandbox = Sandbox::with_config(None);
@@ -32,12 +33,13 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
             crate::executor::state::contracts::CheckpointWrite::Applied
         );
     }
-    let dir = gremlin.state.state_dir();
+    let pin = state::AttemptPin::select(&id);
+    pin.assert_worker_backing(&gremlin.state);
     let bytes = GremlinView::from(&id).unwrap().definition_bytes().unwrap();
     let committed: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(committed["stages"][0]["name"], "old");
     let terminal_marker = b"terminal sentinel";
-    fs::write(dir.join("finished"), terminal_marker).unwrap();
+    gremlin.state.install_finished_sentinel(terminal_marker);
     let (tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(tx));
     let gremlin = registry
@@ -52,18 +54,14 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
         format!("gremlin {id} is running — use `gremlins stop {id}` first")
     );
     assert_eq!(gremlin.state.state_tree(), before);
-    assert_eq!(fs::read(dir.join("definition.json")).unwrap(), bytes);
-    assert_eq!(fs::read(dir.join("finished")).unwrap(), terminal_marker);
+    assert_eq!(pin.definition_mirror(), bytes);
+    gremlin.state.assert_finished_sentinel(terminal_marker);
     // Simulated completion must publish a fresh marker, not reuse the sentinel.
-    gremlin
-        .state
-        .store_ref()
-        .delete_blob(crate::executor::state::contracts::FINISHED_MARKER)
-        .unwrap();
+    gremlin.state.remove_finished_sentinel();
     registry
         .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
         .await;
-    fs::write(dir.join("finished"), terminal_marker).unwrap();
+    gremlin.state.install_finished_sentinel(terminal_marker);
     for (index, name) in ["new", "newer"].iter().enumerate() {
         fs::write(&source, original.replace("old", name)).unwrap();
         let expected_bytes =
@@ -102,14 +100,11 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
             .unwrap(),
             expected_bytes
         );
-        assert_eq!(
-            fs::read(dir.join("definition.json")).unwrap(),
-            expected_bytes
-        );
+        assert_eq!(pin.definition_mirror(), expected_bytes);
         assert_eq!(tree["status"], "done");
         assert_eq!(tree["attempt"], 1);
         assert_eq!(tree["metadata"], json!({"keep": true}));
-        assert_eq!(fs::read(dir.join("finished")).unwrap(), terminal_marker);
+        gremlin.state.assert_finished_sentinel(terminal_marker);
     }
 }
 

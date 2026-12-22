@@ -1382,12 +1382,12 @@ mod accounting_barrier_tests {
         )
         .unwrap();
         let id = gremlin.id.to_string();
-        let root = gremlin.state.state_dir();
+        let observation = crate::executor::state::AttemptPin::observe_attempt(&id, &gremlin.state);
         let store = gremlin.state.store_handle();
         gremlin
             .enter_cursor(&[], serde_json::json!({"type":"branch","done":false}))
             .unwrap();
-        let lock = crate::executor::state::acquire_lock(&root.join("registry.json")).unwrap();
+        let lock = observation.lock_registry();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let cancel = crate::clients::CancelToken::new();
@@ -1413,11 +1413,7 @@ mod accounting_barrier_tests {
         };
         registry.runs.write().await.get_mut(&id).unwrap().task = Some(task);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !std::fs::read_dir(root.join("artifacts"))
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("publication-"))
-            {
+            while !observation.has_publication_staging() {
                 tokio::task::yield_now().await;
             }
         })
@@ -1432,26 +1428,20 @@ mod accounting_barrier_tests {
         let stopped =
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut stopping).await;
         if stopped.is_err() {
-            assert!(!root.join("finished").exists());
+            assert!(!observation.has_finished_marker());
         }
         // Check cleanup while the lock is still held if stop finished early.
-        let has_staging = || {
-            std::fs::read_dir(root.join("artifacts"))
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("publication-"))
-        };
         if stopped.is_ok() {
-            assert!(!has_staging());
+            assert!(!observation.has_publication_staging());
         }
         drop(lock);
         if stopped.is_err() {
             stopping.await.unwrap();
         }
-        assert!(root.join("finished").exists());
+        assert!(observation.has_finished_marker());
         assert_eq!(store.state_tree()["cursor"]["done"], false);
         assert!(store.data_uri("artifact://branch/out").await.is_err());
-        assert!(!has_staging());
+        assert!(!observation.has_publication_staging());
     }
     #[tokio::test]
     async fn stop_joins_producer_before_publishing_terminal() {

@@ -729,15 +729,11 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
     });
     let state =
         crate::executor::state::StateData::new(id, initial.as_object().unwrap(), false).unwrap();
-    let state_dir = state.state_dir();
+    let observation = crate::executor::state::AttemptPin::observe_attempt(id, &state);
     let definition = serde_json::json!({
         "default_model": "unavailable/cleanup-needs-no-client",
         "stages": [],
-        "land": {"clean_cmds": [format!(
-            "test -d '{}' && test -f '{}' && test -f '{}' && touch '{}'",
-            workspace.display(), state_dir.join("state.json").display(),
-            state_dir.join("closed").display(), marker.display()
-        )]}
+        "land": {"clean_cmds": [observation.cleanup_command(&workspace, &marker)]}
     });
     crate::executor::gremlin::publication::initialize(
         state.store_handle().as_ref(),
@@ -762,8 +758,7 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
         "clean commands observe assets before teardown"
     );
     assert!(!workspace.exists());
-    assert!(state_dir.join("state.json").is_file());
-    assert!(state_dir.join("closed").is_file());
+    observation.assert_closed_checkpoint();
 
     drop(subscription);
     let mut removed = 0;
@@ -776,7 +771,7 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
 
     let purged = super::handle_rm(&serde_json::json!({"id": id, "purge": true}), &registry).await;
     assert_eq!(purged["removed"], true);
-    assert!(!state_dir.exists());
+    observation.assert_purged();
 }
 
 #[tokio::test]
@@ -1076,11 +1071,9 @@ async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let dir = gremlin.state.state_dir();
-    assert_eq!(
-        dir,
-        crate::executor::state::attempt_dir_path("chat-persist", 1)
-    );
+    let observation =
+        crate::executor::state::AttemptPin::observe_attempt("chat-persist", &gremlin.state);
+    observation.assert_first_attempt("chat-persist");
     {
         let mut log = gremlin
             .state
@@ -1091,16 +1084,12 @@ async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
         log.write(b"persisted log\n").await.unwrap();
         log.close().await.unwrap();
     }
-    std::fs::write(dir.join("artifacts/turn.json"), b"conversation").unwrap();
+    observation.write_conversation(b"conversation");
     drop(gremlin);
 
     let reopened = GremlinView::from("chat-persist").unwrap();
     assert_eq!(reopened.status_view().kind, "chat");
-    assert_eq!(std::fs::read(dir.join("log")).unwrap(), b"persisted log\n");
-    assert_eq!(
-        std::fs::read(dir.join("artifacts/turn.json")).unwrap(),
-        b"conversation"
-    );
+    observation.assert_chat_bytes(b"persisted log\n", b"conversation");
 }
 
 #[tokio::test]
@@ -1114,14 +1103,13 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
         .unwrap()
         .clone();
     let state = crate::executor::state::StateData::new(&first, &initial, false).unwrap();
-    let bytes = std::fs::read(state.state_dir().join("state.json")).unwrap();
+    let pin = crate::executor::state::AttemptPin::select(&first);
+    pin.assert_worker_backing(&state);
+    let bytes = pin.record_snapshot();
     drop(registry);
     let (registry, _) = spawn_test_actor().await;
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0002");
-    assert_eq!(
-        std::fs::read(state.state_dir().join("state.json")).unwrap(),
-        bytes
-    );
+    assert_eq!(pin.record_snapshot(), bytes);
     // An incomplete first attempt must not be overwritten either.
     std::fs::create_dir_all(crate::executor::state::attempt_dir_path("chat-0003", 1)).unwrap();
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0004");
