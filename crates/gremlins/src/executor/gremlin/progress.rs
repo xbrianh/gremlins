@@ -2,10 +2,10 @@ use super::*;
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{
     ArtifactRead, CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointSnapshot,
-    WriterLease,
+    DuplicateArtifact, WriterLease,
 };
 use crate::executor::state::projection;
-use crate::executor::state::{now_stamp, plan_output_bindings, prepare_history_append};
+use crate::executor::state::{merge_outputs, now_stamp, prepare_history_append, OUTPUTS};
 
 pub(in crate::executor) enum PublicationBatch {
     Primitive(Vec<(String, String)>, Checkout),
@@ -580,9 +580,50 @@ fn plan_publication(
     targets: Vec<(String, Option<String>, String, String)>,
     path: &[String],
 ) -> Result<(CheckpointAppend, Vec<u8>), StateError> {
-    let outputs = plan_output_bindings(&mut state, registry, targets)?;
+    let outputs = select_output_bindings(&mut state, registry, targets)?;
     let append = plan_completion(&mut state, path, outputs)?;
     Ok((append, serde_json::to_vec(&state)?))
+}
+
+fn select_output_bindings(
+    state: &mut Map<String, Value>,
+    mut registry: std::collections::HashMap<String, String>,
+    targets: Vec<(String, Option<String>, String, String)>,
+) -> Result<Map<String, Value>, StateError> {
+    merge_outputs(state, &mut registry);
+    let mut accepted = Map::new();
+    for (primary, alias, source, destination) in targets {
+        if let Some(alias) = alias {
+            if registry.contains_key(&primary) || accepted.contains_key(&primary) {
+                continue;
+            }
+            accepted.insert(primary.clone(), Value::String(destination.clone()));
+            if alias != primary && !registry.contains_key(&alias) && !accepted.contains_key(&alias)
+            {
+                accepted.insert(alias, Value::String(destination));
+            }
+        } else {
+            // Primitive duplicates are checked against the pre-batch bindings only.
+            if let Some(existing) = registry.get(&primary) {
+                return Err(StateError::Other(
+                    DuplicateArtifact {
+                        key: primary,
+                        existing: existing.clone(),
+                        incoming: source,
+                    }
+                    .to_string(),
+                ));
+            }
+            accepted.insert(primary, Value::String(destination));
+        }
+    }
+    let published = state
+        .entry(OUTPUTS)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| StateError::Other("invalid published output map".into()))?;
+    published.extend(accepted.clone());
+    Ok(accepted)
 }
 
 /// Seed a fixture through the same checked entry publication used by workers.

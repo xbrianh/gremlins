@@ -3,10 +3,11 @@
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives and `artifacts` registry operations. Private `bindings`
-//! owns pure effective-read, reconciliation and publication rules over in-memory
-//! maps. Gremlin owns frame construction, cursor transitions and combined output
-//! publication planning. Private `history` owns append encoding, checked boundaries
-//! and replay; only pure append preparation and binding selection cross to Gremlin.
+//! owns the shared effective-read interpretation, explicit single-key edits and
+//! reconciliation over in-memory maps. Gremlin owns frame construction, cursor
+//! transitions, ordered output selection and checkpoint candidate updates. Private
+//! `history` owns append encoding, checked boundaries and replay; pure append
+//! preparation, the effective-read merge and its checkpoint key cross to Gremlin.
 //! Private `staging` owns payload preparation, locked physical reads, append and
 //! checkpoint installation, retaining registry then checkpoint guards through
 //! payload retention; `resume` owns definition/state recovery transactions.
@@ -31,7 +32,7 @@ use contracts::{MissingArtifact, StateError, StateStore};
 
 mod artifacts;
 mod bindings;
-pub(in crate::executor) use bindings::plan_publication as plan_output_bindings;
+pub(in crate::executor) use bindings::{merge_outputs, OUTPUTS};
 mod durable;
 #[cfg(test)]
 pub(in crate::executor) use durable::log_policy_fixture;

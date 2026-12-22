@@ -24,9 +24,9 @@ semantics. Keep those seams intact.
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, ordinary resume publication, and protected successor publication. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
-| `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition and combined output planning, checked worker publication and exact-path completion predicate. |
-| `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (pure binding rules), private `history` (append encoding, checked boundaries and replay), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
+| `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/` and the executor-scoped effective binding merge and checkpoint key. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective reads, explicit single-key edits and reconciliation), private `history` (append encoding, checked boundaries and replay), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
@@ -449,8 +449,11 @@ and filepath substitution and never publishes edits. `LandPrepared` owns the
 checkout and must stay alive through shell completion; dropping it removes files.
 
 Private `state/bindings.rs` owns backend-independent effective binding reads,
-explicit single-key edits, existing-override reconciliation and publication planning
-over in-memory maps only. Explicit edits insert opaque strings, accept identical
+explicit single-key edits and existing-override reconciliation over in-memory maps
+only. `state` directly re-exports its pure `merge_outputs` and `OUTPUTS` key within
+the executor. The shared merge applies string overrides, removes null tombstones
+and ignores other cells; a missing or non-object override map contributes nothing.
+Explicit edits insert opaque strings, accept identical
 rebinding and reject different values with `DuplicateArtifact`; this is separate
 from output-batch collision policy. Its synchronous edit planner consumes checked
 base and raw checkpoint maps, merges overrides once without history replay, applies
@@ -527,16 +530,23 @@ payloads before locking and returns ordered destinations and a consuming locked
 checkpoint capability. Gremlin pairs destinations positionally, rejecting a wrong
 count, reads the mandatory raw checkpoint and applies the shared exact-path done
 predicate for branch batches before requesting the lease/token-checked base registry.
-The private Gremlin planner calls `state::plan_output_bindings` exactly once, passes
-only accepted bindings to its local completion planner, and encodes the whole
-checkpoint before one consuming install. There is no separate registry write or
-second advance. The export directly names the private binding implementation.
-The binding planner owns checkpoint override merging and
-collision policy: alias-bearing items skip occupied primaries and bind each accepted primary and distinct free alias
-to one staged destination, considering earlier accepted keys. Primitive items reject
-primaries in the pre-batch effective map; repeated fresh keys keep the last destination.
-Only accepted bindings reach completion history. The batch distinction remains with
-Gremlin's job for the locked done recheck, including empty branch batches.
+The private Gremlin planner calls `state::merge_outputs` once on the checked base
+from that locked observation, then keeps the effective map fixed during ordered
+selection. Gremlin owns collision policy: alias-bearing items skip the entire item
+when its primary is effective or already accepted, otherwise binding the primary
+and its distinct alias, if free in both maps, to the same staged destination.
+Primitive items reject primaries in the effective map, even identical bindings,
+using `DuplicateArtifact` with the effective value and incoming source, not the
+destination. Repeated fresh primaries keep the last destination.
+After selection, Gremlin creates a missing `published_outputs` object or rejects a
+non-object even for empty or wholly skipped batches; primitive collisions take
+precedence over that map error. It extends the candidate's object with accepted
+destinations, preserving unrelated cells, and passes only this batch's accepted
+bindings to its local completion planner. The pre-advance history entry, completion
+and whole-checkpoint encoding stay together before one consuming storage install.
+Planning errors install nothing. There is no separate registry write or second
+advance. Only accepted bindings reach completion history. The batch distinction
+remains with Gremlin's job for the locked done recheck, including empty branch batches.
 The unlocked parent retry check avoids touching removed child sources; Gremlin's
 authoritative locked done recheck prevents duplicate commits. A stale false may
 still cause redundant staging or a source error before that locked recheck.
