@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
+    executor::gremlin::GremlinView,
     executor::state::{
         contracts::{
             CheckpointAppend, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
@@ -207,7 +208,6 @@ impl StateStore for CountingStore {
     delegate!(inner, fn state_uri_display(&self) -> String);
     delegate!(inner, fn artifact_uri_display(&self) -> String);
     delegate!(inner, fn blob_uri_display(&self, name: &str) -> String);
-    delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
 
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         self.inner.data_uri(key).await
@@ -340,7 +340,7 @@ async fn race(stop: bool) {
     )
     .unwrap();
     let terminal_writes = Arc::new(AtomicUsize::new(0));
-    let marker = gremlin.state.state_dir().join("finished");
+    let view = GremlinView::from(&id).unwrap();
     gremlin.state = StateData::from_store(
         gremlin.state.gremlin_id.clone(),
         Box::new(CountingStore {
@@ -368,7 +368,7 @@ async fn race(stop: bool) {
     let progress = accepted.clone();
     let (seen_tx, seen_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
-        while !marker.exists() {
+        while !view.is_finished() {
             tokio::task::yield_now().await;
         }
         let _ = seen_tx.send(());
@@ -569,7 +569,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let commands = gremlin.background_commands.clone().unwrap();
         let probe = Arc::new(CommandProbe::default());
         let terminal_writes = Arc::new(AtomicUsize::new(0));
-        let marker = gremlin.state.state_dir().join("finished");
+        let view = GremlinView::from(&id).unwrap();
         gremlin.state = StateData::from_store(
             gremlin.state.gremlin_id.clone(),
             Box::new(CountingStore {
@@ -661,13 +661,13 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         probe.closing.notified().await;
         probe.assert_reaped();
         assert!(!stopping.is_finished());
-        assert!(!marker.exists());
+        assert!(!view.is_finished());
         assert_eq!(terminal_writes.load(Ordering::SeqCst), 0);
         assert_eq!(probe.drains.load(Ordering::SeqCst), 0);
         probe.release_close.notify_one();
 
         assert_eq!(stopping.await.unwrap()["type"], "ok");
-        assert!(marker.exists());
+        assert!(view.is_finished());
         probe.assert_reaped();
         assert_eq!(probe.closed.load(Ordering::SeqCst), 1);
         assert!(probe.drains.load(Ordering::SeqCst) > 0);
