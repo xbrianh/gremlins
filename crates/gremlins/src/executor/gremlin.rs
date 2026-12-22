@@ -703,6 +703,10 @@ impl Gremlin {
         stage_errors::record(self.state.store_ref(), class, detail);
     }
 
+    pub(in crate::executor) fn report_run_error(&self, detail: &str) {
+        Self::record_run_error(self.id.as_str(), &self.state.store_handle(), detail);
+    }
+
     /// Persist the first stage error and emit one correlated line per report.
     pub(in crate::executor) fn record_run_error(
         id: &str,
@@ -1112,6 +1116,17 @@ impl Gremlin {
             self.definition.default_model(),
             enclosing_model,
         )
+    }
+
+    pub(in crate::executor) fn install_registered_run_log(&mut self) -> super::run_log::RunLog {
+        let subscription = crate::events::subscribe_run(self.id.as_str());
+        let log = super::run_log::RunLog::start(
+            self.state.store_handle(),
+            self.id.to_string(),
+            Some(subscription),
+        );
+        self.run_log = Some(log.clone());
+        log
     }
 
     pub(crate) fn ensure_run_log(&mut self) -> super::run_log::RunLog {

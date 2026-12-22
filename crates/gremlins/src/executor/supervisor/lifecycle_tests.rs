@@ -1,19 +1,19 @@
 use super::*;
-use crate::events::{emit_corr_event, EventKind, Recv};
+use crate::events::{emit_corr_event, init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
 use crate::executor::state::{self, contracts::StateStore};
+use crate::executor::test_harness::GremlinBuilder;
 use std::sync::Arc;
 
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
     let id = format!("run-error-{}", state::token_hex(8));
-    let store: Arc<dyn StateStore + Send + Sync> =
-        Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
+    let (_sandbox, gremlin) = GremlinBuilder::new([]).id(&id).build();
     let corr = CorrId::new().with_run(&id);
     let (_sub, mut rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(corr.clone()))
         .unwrap();
 
-    Gremlin::record_run_error(&id, &store, "run failed");
+    gremlin.report_run_error("run failed");
 
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await

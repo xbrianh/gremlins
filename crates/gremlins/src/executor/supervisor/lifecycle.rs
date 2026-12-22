@@ -8,26 +8,13 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
 
-use crate::events::{init_bus, CorrId, SubscriberRegistration};
-
 /// Set up interactive channels and the run-owned log.
 pub(crate) fn setup_gremlin_channels(gremlin: &mut Gremlin) -> (InteractiveHandle, RunLog) {
     let (sessions, interactive_handle) = InteractiveSessionFactory::new();
     interactive_handle.set_input_registry(gremlin.execution_inputs.clone());
     gremlin.interactive_sessions = Some(sessions);
 
-    let store = gremlin.state.store_handle();
-    let run_id = gremlin.id.to_string();
-
-    // The run prefix includes descendants; persist their original records too.
-    let (log_sub, log_rx) = init_bus()
-        .subscribe(SubscriberRegistration::lossless(
-            CorrId::new().with_run(&run_id),
-        ))
-        .expect("lossless subscription cannot fail");
-
-    let log = RunLog::start(store, run_id, Some((log_sub, log_rx)));
-    gremlin.run_log = Some(log.clone());
+    let log = gremlin.install_registered_run_log();
     (interactive_handle, log)
 }
 
@@ -41,11 +28,7 @@ pub(crate) async fn run_gremlin_task(
         .await;
     let result = match result {
         Ok(Ok((Ok(RunCompletion::Bail), Err(error)))) => {
-            Gremlin::record_run_error(
-                gremlin.id.as_str(),
-                &gremlin.state.store_handle(),
-                &error.to_string(),
-            );
+            gremlin.report_run_error(&error.to_string());
             Ok(RunCompletion::Bail)
         }
         Ok(Ok((outcome, finish_result))) => Gremlin::complete_run(outcome, finish_result),
@@ -55,19 +38,11 @@ pub(crate) async fn run_gremlin_task(
         )),
     };
     let mut completion = result.unwrap_or_else(|error| {
-        Gremlin::record_run_error(
-            gremlin.id.as_str(),
-            &gremlin.state.store_handle(),
-            &error.to_string(),
-        );
+        gremlin.report_run_error(&error.to_string());
         RunCompletion::Exit(1)
     });
     if let Err(error) = gremlin.flush_accounting().await {
-        Gremlin::record_run_error(
-            gremlin.id.as_str(),
-            &gremlin.state.store_handle(),
-            &format!("accounting flush failed: {error}"),
-        );
+        gremlin.report_run_error(&format!("accounting flush failed: {error}"));
         if completion != RunCompletion::Bail {
             completion = RunCompletion::Exit(1);
         }
