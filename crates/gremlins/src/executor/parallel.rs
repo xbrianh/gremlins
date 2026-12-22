@@ -831,7 +831,7 @@ mod tests {
         );
     }
 
-    async fn assert_recorded_child_rejected(damage: fn(&Gremlin)) {
+    async fn assert_recorded_child_rejected(damage: fn(&str)) {
         let counter = tempfile::tempdir().unwrap();
         let executions = counter.path().join("executions");
         let command = format!("echo run >> '{}'; exit 1", executions.display());
@@ -854,7 +854,7 @@ mod tests {
             .path()
             .join("resume-sentinel");
         std::fs::write(&sentinel, "preserved").unwrap();
-        damage(&child);
+        damage(branch["cursor_run_id"].as_str().unwrap());
         drop(child);
         drop(claim);
 
@@ -873,73 +873,37 @@ mod tests {
 
     #[tokio::test]
     async fn recorded_child_missing_state_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(|child| {
-            std::fs::remove_file(child.state.state_dir().join("state.json")).unwrap();
-        })
-        .await;
+        assert_recorded_child_rejected(state::remove_checkpoint).await;
     }
 
     #[tokio::test]
     async fn recorded_child_corrupt_state_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(|child| {
-            std::fs::write(child.state.state_dir().join("state.json"), "not json").unwrap();
-        })
-        .await;
+        assert_recorded_child_rejected(state::write_invalid_checkpoint_json).await;
     }
 
     #[tokio::test]
     async fn recorded_child_missing_cursor_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(|child| {
-            let mut state = child.state.state_tree();
-            assert!(state.remove("cursor").is_some());
-            child.state.store_ref().write_state(&state).unwrap();
-        })
-        .await;
+        assert_recorded_child_rejected(state::remove_cursor).await;
     }
 
     #[tokio::test]
     async fn recorded_child_corrupt_cursor_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(|child| {
-            let mut state = child.state.state_tree();
-            state["cursor"]["type"] = serde_json::json!("invalid-stage-type");
-            child.state.store_ref().write_state(&state).unwrap();
-        })
-        .await;
+        assert_recorded_child_rejected(state::set_invalid_cursor_type).await;
     }
 
     #[tokio::test]
     async fn recorded_child_missing_iteration_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(|child| {
-            let mut state = child.state.state_tree();
-            assert!(state.remove("parallel_loop_iter").is_some());
-            child.state.store_ref().write_state(&state).unwrap();
-        })
-        .await;
+        assert_recorded_child_rejected(state::remove_parallel_loop_iter).await;
     }
 
     #[tokio::test]
     async fn recorded_child_malformed_iteration_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(|child| {
-            let mut state = child.state.state_tree();
-            state.insert("parallel_loop_iter".into(), serde_json::json!(42));
-            child.state.store_ref().write_state(&state).unwrap();
-        })
-        .await;
+        assert_recorded_child_rejected(state::set_numeric_parallel_loop_iter).await;
     }
 
     #[tokio::test]
     async fn recorded_child_corrupt_definition_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(|child| {
-            let revision = child.state.read_str("definition_revision");
-            assert!(!revision.is_empty());
-            let snapshot = child
-                .state
-                .state_dir()
-                .join("definition-revisions")
-                .join(format!("{revision}.json"));
-            std::fs::write(snapshot, "not json").unwrap();
-        })
-        .await;
+        assert_recorded_child_rejected(state::write_invalid_definition_archive_json).await;
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-//! Read-only observations of exact persisted parallel resume facts.
-use super::{durable, StateData};
+//! Observations and controlled damage of exact persisted parallel resume facts.
+use super::{blob_names, durable, StateData};
 use serde_json::{Map, Value};
 
 fn record(id: &str) -> Map<String, Value> {
@@ -8,6 +8,70 @@ fn record(id: &str) -> Map<String, Value> {
         durable::read_json_map(&dir.join("state.json")).expect("read parallel attempt record");
     assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
     record
+}
+
+pub(in crate::executor) fn remove_checkpoint(id: &str) {
+    record(id);
+    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    std::fs::remove_file(dir.join("state.json")).expect("remove parallel checkpoint");
+}
+
+pub(in crate::executor) fn write_invalid_checkpoint_json(id: &str) {
+    record(id);
+    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    std::fs::write(dir.join("state.json"), "not json").expect("corrupt parallel checkpoint");
+}
+
+pub(in crate::executor) fn remove_cursor(id: &str) {
+    let mut record = record(id);
+    assert!(record.remove("cursor").is_some(), "saved child cursor");
+    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    durable::write_state(&dir, &record).expect("write parallel checkpoint without cursor");
+}
+
+pub(in crate::executor) fn set_invalid_cursor_type(id: &str) {
+    let mut record = record(id);
+    let cursor = record
+        .get_mut("cursor")
+        .and_then(Value::as_object_mut)
+        .expect("saved child cursor object");
+    let stage_type = cursor.get_mut("type").expect("saved child cursor type");
+    *stage_type = Value::String("invalid-stage-type".into());
+    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    durable::write_state(&dir, &record)
+        .expect("write parallel checkpoint with invalid cursor type");
+}
+
+pub(in crate::executor) fn remove_parallel_loop_iter(id: &str) {
+    let mut record = record(id);
+    assert!(
+        record.remove("parallel_loop_iter").is_some(),
+        "saved parallel loop iteration"
+    );
+    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    durable::write_state(&dir, &record).expect("write parallel checkpoint without loop iteration");
+}
+
+pub(in crate::executor) fn set_numeric_parallel_loop_iter(id: &str) {
+    let mut record = record(id);
+    let iteration = record
+        .get_mut("parallel_loop_iter")
+        .expect("saved parallel loop iteration");
+    *iteration = Value::from(42);
+    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    durable::write_state(&dir, &record)
+        .expect("write parallel checkpoint with numeric loop iteration");
+}
+
+pub(in crate::executor) fn write_invalid_definition_archive_json(id: &str) {
+    let revision = committed_revision(id);
+    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let archive = dir.join(
+        blob_names::definition_archive_name(&revision.0)
+            .expect("valid committed definition revision"),
+    );
+    assert!(archive.is_file(), "selected immutable definition archive");
+    std::fs::write(archive, "not json").expect("corrupt selected immutable definition archive");
 }
 
 fn saved_cursor(record: &Map<String, Value>) -> Option<&Value> {
