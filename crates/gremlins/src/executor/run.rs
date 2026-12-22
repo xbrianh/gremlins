@@ -781,13 +781,14 @@ impl Gremlin {
 mod tests {
     use super::*;
     use crate::events::{CorrId, DispatchEvent};
+    use crate::executor::accounting_test_support::PinnedAccounting;
     use crate::executor::chat_conversation::{
         chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
         persist_chat_conversation_turn, read_chat_conversation,
     };
-    use crate::executor::gremlin::{GremlinView, RuntimeConfig};
+    use crate::executor::gremlin::{GremlinStatus, GremlinView, RuntimeConfig};
     use crate::executor::run_agent::resolve_task_models;
-    use crate::executor::state::{self, contracts::CheckpointWrite};
+    use crate::executor::state::{self, contracts::CheckpointWrite, AttemptPin};
     use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::task_kind::TaskKind;
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
@@ -2113,11 +2114,13 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     #[tokio::test]
     async fn run_walks_every_stage_and_writes_terminal_state() {
         let (_sandbox, gremlin) = stage_fixture([exec("one", "true"), exec("two", "true")]);
-        let state_dir = gremlin.state.state_dir().to_path_buf();
+        let id = gremlin.id.clone();
+        let pin = AttemptPin::select(id.as_str());
 
-        let raw = run_and_read_state(gremlin, 0).await;
-        assert!(state_dir.join("finished").is_file());
-        assert_terminal(&raw, "done", 0);
+        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 0);
+        let status = fresh_pinned_view(id.as_str(), &pin).status_view();
+        pin.assert_finished_file();
+        assert_terminal(&status, "done", 0);
     }
 
     #[tokio::test]
@@ -2140,7 +2143,8 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         .unwrap();
         gremlin.definition = Box::new(StaticDefinition::stub());
 
-        let directory = gremlin.state.state_dir();
+        let id = gremlin.id.clone();
+        let pin = AttemptPin::select(id.as_str());
         let result = gremlin.run(None).await;
         assert_contains(
             result.outcome().as_ref().unwrap_err(),
@@ -2150,23 +2154,24 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert!(sandbox.path().join("before.marker").is_file());
         assert!(!sandbox.path().join("after.marker").exists());
         assert_stage_failed::<i32>(Err(error), "agent");
-        assert!(directory.join("finished").is_file());
-        assert_terminal(&read_state(&directory), "stopped", 1);
+        let status = fresh_pinned_view(id.as_str(), &pin).status_view();
+        pin.assert_finished_file();
+        assert_terminal(&status, "stopped", 1);
     }
 
     fn broken_exec(name: &str) -> StageSpec {
         exec(name, "gremlins-nonexistent-cmd-xyz")
     }
 
-    async fn run_and_read_state(gremlin: Gremlin, code: i32) -> Value {
-        let directory = gremlin.state.state_dir();
-        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), code);
-        read_state(&directory)
+    fn fresh_pinned_view(id: &str, pin: &AttemptPin) -> GremlinView {
+        let view = GremlinView::from(id).unwrap();
+        assert_eq!(&AttemptPin::select(id), pin);
+        view
     }
 
-    fn assert_terminal(state: &Value, status: &str, exit_code: i32) {
-        assert_eq!(state["status"], status);
-        assert_eq!(state["exit_code"], exit_code);
+    fn assert_terminal(recorded: &GremlinStatus, status: &str, exit_code: i32) {
+        assert_eq!(recorded.status, status);
+        assert_eq!(recorded.exit_code(), Some(exit_code));
     }
 
     fn broken_fixture() -> Fixture {
@@ -2191,10 +2196,15 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     #[tokio::test]
     async fn run_records_a_bail_and_returns_one() {
         let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
-        let directory = gremlin.state.state_dir();
-        let raw = run_and_read_state(gremlin, 1).await;
-        assert_eq!(read_bail(&directory)["class"], "other");
-        assert_terminal(&raw, "stopped", 1);
+        let id = gremlin.id.clone();
+        let pin = AttemptPin::select(id.as_str());
+        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
+        let status = fresh_pinned_view(id.as_str(), &pin).status_view();
+        assert_eq!(
+            status.bail_info.as_ref().expect("current-attempt bail")["class"],
+            "other"
+        );
+        assert_terminal(&status, "stopped", 1);
     }
 
     #[tokio::test]
@@ -2204,7 +2214,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
 
         let id = gremlin.id.clone();
-        let state_dir = gremlin.state.state_dir();
+        let pin = AttemptPin::select(id.as_str());
         // Subscribe to the event bus before running so we see the Bail and log lines.
         let (_event_sub, mut event_rx) = crate::events::subscribe_all();
 
@@ -2226,8 +2236,8 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             .expect("parent log should contain the bail line");
         assert_contains(bail_line, "out");
 
-        // ── persisted bail file ──
-        let bail = read_bail(&state_dir);
+        let status = fresh_pinned_view(id.as_str(), &pin).status_view();
+        let bail = status.bail_info.expect("current-attempt bail");
         assert_eq!(bail["class"], "other");
     }
 
@@ -2265,10 +2275,8 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     #[tokio::test]
     async fn run_exec_only_resume_reconciles_interrupted_native_accounting() {
         let (sandbox, gremlin) = stage_fixture([exec("resume", "touch resumed.marker")]);
-        let state_dir = gremlin.state.state_dir();
-        let state_path = state_dir.join("state.json");
-        let rows_path = state_dir.join("token_usage.jsonl");
-        let original_state = std::fs::read(&state_path).unwrap();
+        let accounting = PinnedAccounting::open(gremlin.id.as_str());
+        let interrupt = accounting.arrange_projection_interruption();
         let record = crate::executor::accounting::UsageRecord {
             corr_id: CorrId::new()
                 .with_run(gremlin.id.as_str())
@@ -2305,19 +2313,15 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             .await
             .unwrap();
         log.close().await.unwrap();
-        // Simulate interruption after the journal commit but before either
-        // derived projection was written.
-        std::fs::write(&state_path, original_state).unwrap();
-        std::fs::remove_file(&rows_path).unwrap();
+        interrupt();
 
         assert_eq!(gremlin.run(Some("resume")).await.into_outcome().unwrap(), 0);
         assert!(sandbox.path().join("resumed.marker").exists());
-        let state = read_json(&state_path);
         assert_eq!(
-            state["token_usage"],
+            accounting.token_usage(),
             serde_json::json!({"prompt_tokens": 17, "completion_tokens": 5, "turns": 1})
         );
-        let rows = crate::executor::accounting_test_support::usage_rows(&state_dir);
+        let rows = accounting.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage"], "pipeline.agent");
         assert_eq!(rows[0]["stage_run_id"], "interrupted-execution");
@@ -2332,8 +2336,8 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         // child identity on resume, independently of the stage attempt.
         let stages = [parallel([exec("good", "true"), exec("bad", "false")])];
         let (_sandbox, gremlin) = stage_fixture(stages);
-        let state_dir = gremlin.state.state_dir().to_path_buf();
         let id = gremlin.id.to_string();
+        let pin = AttemptPin::select(&id);
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         let store = gremlin.state.store_ref();
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
@@ -2372,16 +2376,17 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         );
         let bad = GremlinView::from(&bad_id).unwrap();
         assert_eq!(bad.exit_code(), Some(1));
-        let bad_state_dir = bad.status_view().state_dir;
-        let state_after: Value = read_state(&state_dir);
-        let first_attempt = state_after["attempt"].as_str().unwrap().to_string();
+        let bad_pin = AttemptPin::select(&bad_id);
+        let parent = fresh_pinned_view(&id, &pin);
+        let cursor = parent.saved_cursor();
+        let tries = parent.parallel_tries().expect("recorded parallel tries");
+        let status = parent.status_view();
+        let first_attempt = status.attempt;
         assert!(
             first_attempt.starts_with("group-"),
             "unexpected attempt: {first_attempt}"
         );
-        assert_eq!(state_after["status"], "stopped");
-
-        let cursor = &state_after["cursor"];
+        assert_eq!(status.status, "stopped");
         assert_eq!(cursor["name"], "group");
         assert_eq!(cursor["type"], "parallel");
         assert_eq!(cursor["done"], false);
@@ -2396,7 +2401,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_eq!(branches["bad"]["done"], false);
         assert_eq!(branches["bad"]["cursor_run_id"], bad_id);
         assert_eq!(
-            state_after["parallel_tries"],
+            tries,
             serde_json::json!({"group": {
                 "scope": "", "ordinal": 1, "group": "group"
             }})
@@ -2432,17 +2437,21 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert!(parallel_child_starts(&events, id.as_str(), "good").is_empty());
         let bad = GremlinView::from(&bad_id).unwrap();
         assert_eq!(bad.exit_code(), Some(1));
-        assert_eq!(bad.status_view().state_dir, bad_state_dir);
+        assert_eq!(AttemptPin::select(&bad_id), bad_pin);
 
-        let state_final: Value = read_state(&state_dir);
-        assert_eq!(state_final["parallel_tries"], state_after["parallel_tries"]);
-        let second_attempt = state_final["attempt"].as_str().unwrap();
+        let parent = fresh_pinned_view(&id, &pin);
+        assert_eq!(parent.saved_cursor(), cursor);
+        assert_eq!(
+            parent.parallel_tries().expect("recorded parallel tries"),
+            tries
+        );
+        let status = parent.status_view();
+        assert_eq!(status.status, "stopped");
+        let second_attempt = status.attempt;
         assert_eq!(
             second_attempt, first_attempt,
             "attempt was regenerated on resume: {first_attempt} vs {second_attempt}"
         );
-
-        assert_eq!(state_final["cursor"], state_after["cursor"]);
 
         // A fresh attempt still resumes the same structural occurrence.
         let fresh_attempt_claim = registry.claim_inactive_run(&id).await.unwrap();
@@ -2474,15 +2483,17 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert!(parallel_child_starts(&events, id.as_str(), "good").is_empty());
         let bad = GremlinView::from(&fresh_bad_id).unwrap();
         assert_eq!(bad.exit_code(), Some(1));
-        assert_eq!(bad.status_view().state_dir, bad_state_dir);
-        let state_final = read_state(&state_dir);
-        assert_eq!(state_final["cursor"], state_after["cursor"]);
-        assert_eq!(state_final["parallel_tries"], state_after["parallel_tries"]);
-        let suffix = state_final["attempt"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("group-")
-            .unwrap();
+        assert_eq!(AttemptPin::select(&fresh_bad_id), bad_pin);
+        let parent = fresh_pinned_view(&id, &pin);
+        assert_eq!(parent.saved_cursor(), cursor);
+        assert_eq!(
+            parent.parallel_tries().expect("recorded parallel tries"),
+            tries
+        );
+        let status = parent.status_view();
+        assert_eq!(status.status, "stopped");
+        assert_ne!(status.attempt, first_attempt);
+        let suffix = status.attempt.strip_prefix("group-").unwrap();
         assert_eq!(suffix.len(), 8);
         assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
@@ -2490,16 +2501,14 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     #[tokio::test]
     async fn run_propagates_a_non_bail_failure() {
         let (_sandbox, gremlin) = broken_fixture();
-        let state_dir = gremlin.state.state_dir().to_path_buf();
+        let id = gremlin.id.clone();
+        let pin = AttemptPin::select(id.as_str());
 
         assert_stage_failed(gremlin.run(None).await.into_outcome(), "broken");
-        // The failure is on record even though it is not a bail.
-        let raw: Value = read_state(&state_dir);
-        let attempt = raw["attempt"].as_str().unwrap();
-        assert!(state_dir.join(format!("bail_{attempt}.json")).is_file());
-        // ...and the terminal state is written on that path too.
-        assert!(state_dir.join("finished").is_file());
-        assert_terminal(&raw, "stopped", 1);
+        let status = fresh_pinned_view(id.as_str(), &pin).status_view();
+        assert!(status.bail_info.is_some(), "recorded current-attempt error");
+        pin.assert_finished_file();
+        assert_terminal(&status, "stopped", 1);
     }
 
     // --- bootstrap integration ---
@@ -2509,12 +2518,15 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn run_fails_the_bootstrap_and_records_a_bail() {
         let (sandbox, gremlin) = bootstrap_fixture(exec("never", "touch never.marker"), "exit 5");
         let worktree = sandbox.path().join("worktree");
-        let state_dir = gremlin.state.state_dir().to_path_buf();
+        let id = gremlin.id.clone();
+        let pin = AttemptPin::select(id.as_str());
 
-        let raw = run_and_read_state(gremlin, 1).await;
+        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
         assert!(!worktree.join("never.marker").exists());
-        assert_terminal(&raw, "stopped", 1);
-        let bail = read_json(state_dir.join("bail_test-0001.json"));
+        let status = fresh_pinned_view(id.as_str(), &pin).status_view();
+        assert_terminal(&status, "stopped", 1);
+        assert_eq!(status.attempt, "test-0001");
+        let bail = status.bail_info.expect("current-attempt bootstrap bail");
         assert_eq!(bail["class"], "other");
         assert!(bail["detail"]
             .as_str()
@@ -2592,19 +2604,5 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_eq!(code, 0);
         assert_eq!(status.status, "done");
         assert_eq!(status.exit_code(), Some(0));
-    }
-
-    fn read_json(path: impl AsRef<std::path::Path>) -> Value {
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-    }
-
-    fn read_state(state_dir: &std::path::Path) -> Value {
-        read_json(state_dir.join("state.json"))
-    }
-
-    fn read_bail(state_dir: &std::path::Path) -> Value {
-        let state = read_state(state_dir);
-        let attempt = state["attempt"].as_str().unwrap();
-        read_json(state_dir.join(format!("bail_{attempt}.json")))
     }
 }

@@ -75,6 +75,13 @@ impl AttemptPin {
         Self { directory }
     }
 
+    pub(in crate::executor) fn assert_finished_file(&self) {
+        assert!(self
+            .directory
+            .join(super::contracts::FINISHED_MARKER)
+            .is_file());
+    }
+
     pub(in crate::executor) fn edit_saved_script_helper(&self) {
         let store = FileSystemStateStore::from_path(self.directory.clone());
         store

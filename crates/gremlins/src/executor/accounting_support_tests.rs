@@ -2,7 +2,8 @@
 use super::accounting::{AccountingCollector, UsageRecord};
 use super::run_log::RunLog;
 use super::state::contracts::{
-    StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER, RUN_LOG_BLOB, TOKEN_USAGE_JSONL,
+    CheckpointWrite, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER, RUN_LOG_BLOB,
+    TOKEN_USAGE_JSONL,
 };
 use super::state::FileSystemStateStore;
 use serde_json::Value;
@@ -99,6 +100,42 @@ impl PinnedAccounting {
 
     pub(super) fn prompt_tokens(&self) -> Value {
         self.checkpoint()["token_usage"]["prompt_tokens"].clone()
+    }
+
+    pub(super) fn token_usage(&self) -> Value {
+        self.checkpoint()["token_usage"].clone()
+    }
+
+    /// Capture the checkpoint now; interrupt its later projection without changing the log or journal.
+    pub(super) fn arrange_projection_interruption(&self) -> impl FnOnce() + '_ {
+        let original = self
+            .store
+            .read_checkpoint()
+            .expect("capture accounting checkpoint before projection")
+            .bytes()
+            .to_vec();
+        move || {
+            let current = self
+                .store
+                .read_checkpoint()
+                .expect("read accounting checkpoint before interruption");
+            assert_eq!(
+                self.store
+                    .replace_checkpoint(current.version(), &original)
+                    .expect("restore original accounting checkpoint bytes"),
+                CheckpointWrite::Applied,
+                "accounting checkpoint restoration must apply"
+            );
+            assert!(
+                self.store
+                    .try_exists(TOKEN_USAGE_JSONL)
+                    .expect("look up accounting rows before interruption"),
+                "accounting rows must exist before interruption"
+            );
+            self.store
+                .delete_blob(TOKEN_USAGE_JSONL)
+                .expect("delete interrupted accounting rows projection");
+        }
     }
 
     pub(super) fn records(&self) -> Vec<UsageRecord> {
