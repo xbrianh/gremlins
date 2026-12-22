@@ -5,17 +5,18 @@
 //! persistence primitives and `artifacts` registry operations. Private `bindings`
 //! owns the shared effective-read interpretation, explicit single-key edits and
 //! reconciliation over in-memory maps. Gremlin owns frame construction, cursor
-//! transitions, ordered output selection and checkpoint candidate updates. Private
-//! `history` owns append encoding, checked boundaries and replay; pure append
-//! preparation, the effective-read merge and its checkpoint key cross to Gremlin.
+//! transitions, ordered output selection, checkpoint candidate updates, progress
+//! append encoding, boundary interpretation and replay. Private `history` maps
+//! opaque reserved stream slots to physical names; no history meaning lives here.
 //! Private `staging` owns payload preparation, locked physical reads, append and
 //! checkpoint installation, retaining registry then checkpoint guards through
 //! payload retention; `resume` owns definition/state recovery transactions.
-//! Reads are rename-atomic snapshots. Accounting owns usage journal reads and
-//! folding and publication planning over generic blob and stream reads. Storage
-//! conditionally publishes opaque reserved-blob replacements before a complete
-//! checkpoint under one writer lock, retaining cancellation leases and drain
-//! registration through every queued or running blocking write.
+//! Read-only checkpoint observations retain one checkpoint and bounded access to
+//! the same backing until the caller owns its required prefix. Accounting owns
+//! usage journal reads, folding and publication planning over generic blob and
+//! stream reads. Storage conditionally publishes opaque reserved-blob replacements
+//! before a complete checkpoint under one writer lock, retaining cancellation
+//! leases and drain registration through every queued or running blocking write.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -72,10 +73,6 @@ pub(in crate::executor) fn assert_definition_mirror_present(state: &StateData, e
 }
 
 mod history;
-pub(in crate::executor) use history::prepare as prepare_history_append;
-pub(in crate::executor) use history::{
-    locked_planning_projection, planning_projection, read_planning_state,
-};
 #[cfg(test)]
 pub(crate) mod memory_store;
 #[cfg(test)]
@@ -382,6 +379,7 @@ mod tests {
     use super::*;
     use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::{
+        history_replays, materialize_history, prepare_history_append, read_planning_state,
         stage_error_clear, stage_error_current, stage_error_read, stage_error_record,
     };
     use crate::test_support::with_sandbox;
@@ -959,7 +957,7 @@ mod tests {
         .clone();
         store.write_state(&Map::new()).unwrap();
         let snapshot = store.read_checkpoint().unwrap();
-        let append = history::prepare(&mut state, &entry).unwrap();
+        let append = prepare_history_append(&mut state, &entry).unwrap();
         assert_eq!(
             store
                 .replace_checkpoint_with_append(
@@ -971,7 +969,7 @@ mod tests {
             CheckpointWrite::Applied
         );
 
-        let before = history::REPLAYS.get();
+        let before = history_replays.get();
         assert_eq!(
             store.read_registry_json().await["artifact://out"],
             "binding"
@@ -988,12 +986,12 @@ mod tests {
             stage_error_current(data.store_ref()).unwrap()["detail"],
             "measured bail"
         );
-        assert_eq!(history::REPLAYS.get(), before);
+        assert_eq!(history_replays.get(), before);
         assert_eq!(
-            data.store_ref().state_tree()["progress_history"],
+            materialize_history(data.store_ref())["progress_history"],
             serde_json::json!([entry])
         );
-        assert_eq!(history::REPLAYS.get(), before + 1);
+        assert_eq!(history_replays.get(), before + 1);
     }
 
     #[tokio::test]
@@ -1254,7 +1252,7 @@ mod tests {
         assert_eq!(reopened.data_uri("artifact://a").await.unwrap(), "new");
         assert_eq!(reopened.data_uri("artifact://b").await.unwrap(), "keep");
         assert_eq!(
-            reopened.state_tree()["published_outputs"]["artifact://a"],
+            materialize_history(&reopened)["published_outputs"]["artifact://a"],
             "new"
         );
     }
@@ -1282,11 +1280,11 @@ mod tests {
         let reopened = FileSystemStateStore::from_path(store.root_dir().to_path_buf());
         assert!(reopened.data_uri("artifact://a").await.is_err());
         assert_eq!(reopened.data_uri("artifact://b").await.unwrap(), "keep");
-        assert!(reopened.state_tree()["published_outputs"]["artifact://a"].is_null());
+        assert!(materialize_history(&reopened)["published_outputs"]["artifact://a"].is_null());
         // A reader that obtained the registry before deletion must also see
         // the deletion when it subsequently merges the new state snapshot.
         let mut stale = HashMap::from([("artifact://a".into(), "old".into())]);
-        bindings::merge_outputs(&reopened.state_tree(), &mut stale);
+        bindings::merge_outputs(&materialize_history(&reopened), &mut stale);
         assert!(!stale.contains_key("artifact://a"));
         reopened
             .locked_write(|data| {
@@ -1689,7 +1687,7 @@ mod tests {
                     CheckpointWrite::Applied
                 );
                 assert!(store.publish_blob_if_absent("finished", b"").unwrap());
-                let before = store.state_tree();
+                let before = materialize_history(store.as_ref());
                 let mut names = store.list_blobs("").unwrap();
                 names.sort();
                 let blobs: Vec<_> = names
@@ -1701,7 +1699,7 @@ mod tests {
                     .prepare_binding_namespace(id, "finished")
                     .await
                     .unwrap_err();
-                assert_eq!(store.state_tree(), before);
+                assert_eq!(materialize_history(store.as_ref()), before);
                 let mut after_names = store.list_blobs("").unwrap();
                 after_names.sort();
                 assert_eq!(after_names, names);
@@ -1716,7 +1714,7 @@ mod tests {
                 );
                 let reopened: Box<dyn StateStore + Send + Sync> =
                     Box::new(FileSystemStateStore::open(id).unwrap());
-                assert_eq!(reopened.state_tree(), before);
+                assert_eq!(materialize_history(reopened.as_ref()), before);
                 assert_eq!(
                     contracts::ArtifactRead::content(reopened.as_ref(), "artifact://kept", None)
                         .await
@@ -1770,7 +1768,7 @@ mod tests {
                     store.write_bound_bytes(&uri_a, b"A").await.unwrap();
                     store.write_bound_bytes(&uri_b, b"B").await.unwrap();
 
-                    let source = store.state_tree();
+                    let source = materialize_history(&store);
                     let mut rewind = Map::new();
                     rewind.insert("id".into(), Value::String(id.into()));
                     rewind.insert(
@@ -1839,7 +1837,7 @@ mod tests {
                         .contains("injected hidden checkpoint directory sync failure"));
                     let reopened = FileSystemStateStore::open(id).unwrap();
                     assert_eq!(reopened.root_dir(), store.root_dir());
-                    assert_eq!(reopened.state_tree(), source);
+                    assert_eq!(materialize_history(&reopened), source);
                     assert_eq!(siblings(), before, "no attempt or staging entry leaked");
                 }
 
@@ -1942,7 +1940,7 @@ mod tests {
                 crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_bound_bytes(&uri, b"preserved").await.unwrap();
-                let source = store.state_tree();
+                let source = materialize_history(&store);
                 let rewind = source.clone();
 
                 let (prepared, companions) = crate::executor::gremlin::prepare_rewind_destination(
@@ -1965,7 +1963,7 @@ mod tests {
                 for (name, bytes) in companion_bytes {
                     assert_eq!(forked.read_blob(name).unwrap(), bytes);
                 }
-                let replaced = forked.state_tree();
+                let replaced = materialize_history(forked.as_ref());
                 assert_eq!(
                     read_definition_archive(
                         forked.as_ref(),
@@ -2004,7 +2002,7 @@ mod tests {
                 );
                 assert_eq!(read_state_json(Some(&store.state_file())), source);
 
-                let successor_source = forked.state_tree();
+                let successor_source = materialize_history(forked.as_ref());
                 let rewind = successor_source.clone();
                 let (prepared, companions) = crate::executor::gremlin::prepare_rewind_destination(
                     &successor_source,
@@ -2026,7 +2024,7 @@ mod tests {
                 for (name, bytes) in companion_bytes {
                     assert_eq!(copied.read_blob(name).unwrap(), bytes);
                 }
-                let inherited = copied.state_tree();
+                let inherited = materialize_history(copied.as_ref());
                 assert_eq!(
                     inherited["definition_revision"],
                     replaced["definition_revision"]
@@ -2068,7 +2066,7 @@ mod tests {
             let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
             assert_eq!(selected.len(), 1);
             assert_eq!(selected[0].id, id);
-            assert_eq!(selected[0].snapshot, store.state_tree());
+            assert_eq!(selected[0].snapshot, materialize_history(&store));
             assert_eq!(
                 FileSystemStateStore::open(id).unwrap().root_dir(),
                 store.root_dir()
@@ -2091,7 +2089,7 @@ mod tests {
                 crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_bound_bytes(&uri, b"preserved").await.unwrap();
-                let source = store.state_tree();
+                let source = materialize_history(&store);
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
                 let entries = || directory_entries(store.root_dir().parent().unwrap());
@@ -2167,7 +2165,7 @@ mod tests {
                 let mut initial = Map::new();
                 initial.insert("id".into(), Value::String("gr-failure".into()));
                 let store = FileSystemStateStore::create("gr-failure", &initial, false).unwrap();
-                let source = store.state_tree();
+                let source = materialize_history(&store);
                 let rewind = source.clone();
                 // Fail while carrying the log, before staged replacement initialization.
                 std::fs::create_dir(store.root_dir().join("log")).unwrap();
@@ -2219,7 +2217,7 @@ mod tests {
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
                 let entries = || directory_entries(parent_dir.parent().unwrap());
                 let before = entries();
-                let source = store.state_tree();
+                let source = materialize_history(&store);
                 let mut rewind = source.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
                 let keys = ["artifact://kept".to_string()];
@@ -2371,7 +2369,7 @@ mod tests {
                 store.write_state(&state).unwrap();
                 let before = store.read_checkpoint().unwrap();
                 assert!(read_planning_state(store).is_err());
-                let tree = store.state_tree();
+                let tree = materialize_history(store);
                 assert!(!tree.contains_key("progress_history_bytes"));
                 assert!(!tree.contains_key("progress_history"));
                 assert!(!tree.contains_key("progress_history_complete"));
@@ -2411,7 +2409,7 @@ mod tests {
                 ));
                 let before = store.read_checkpoint().unwrap();
                 let expected = read_planning_state(store).unwrap();
-                assert_eq!(store.state_tree(), expected);
+                assert_eq!(materialize_history(store), expected);
                 assert!(!expected.contains_key("progress_history_bytes"));
                 assert_eq!(expected["progress_history"], inline);
                 assert_eq!(expected["progress_history_complete"], complete);
@@ -2430,7 +2428,7 @@ mod tests {
                 assert_eq!(raw["progress_history"], inline);
                 assert_eq!(raw["progress_history_complete"], complete);
                 assert_eq!(raw["edited"], true);
-                let tree = store.state_tree();
+                let tree = materialize_history(store);
                 assert!(!tree.contains_key("progress_history_bytes"));
                 assert_eq!(tree["progress_history"], inline);
                 assert_eq!(tree["progress_history_complete"], complete);
@@ -2469,7 +2467,7 @@ mod tests {
         let winner = serde_json::json!({"cursor":{"name":"winner"},"outputs":{}});
         let loser = serde_json::json!({"cursor":{"name":"loser"},"outputs":{}});
         let mut proposed = first.decode_object().unwrap();
-        let append = history::prepare(&mut proposed, &winner).unwrap();
+        let append = prepare_history_append(&mut proposed, &winner).unwrap();
         let winner_bytes = serde_json::to_vec(&proposed).unwrap();
         assert_eq!(
             store
@@ -2480,7 +2478,7 @@ mod tests {
         let journal_bytes = sibling.read_blob(journal).unwrap();
         assert_eq!(journal_bytes, append.suffix());
         let mut competing = stale.decode_object().unwrap();
-        let losing_append = history::prepare(&mut competing, &loser).unwrap();
+        let losing_append = prepare_history_append(&mut competing, &loser).unwrap();
         assert_ne!(append.suffix(), losing_append.suffix());
         assert_eq!(
             sibling
@@ -2498,18 +2496,25 @@ mod tests {
         let fresh = sibling.read_checkpoint().unwrap();
         let next = serde_json::json!({"cursor":{"name":"next"},"outputs":{}});
         let mut proposed = fresh.decode_object().unwrap();
-        let append = history::prepare(&mut proposed, &next).unwrap();
+        let append = prepare_history_append(&mut proposed, &next).unwrap();
         assert_eq!(append.committed_bytes(), journal_bytes.len() as u64);
+        let next_bytes = serde_json::to_vec(&proposed).unwrap();
         assert_eq!(
             sibling
-                .replace_checkpoint_with_append(
-                    fresh.version(),
-                    &serde_json::to_vec(&proposed).unwrap(),
-                    &append
-                )
+                .replace_checkpoint_with_append(fresh.version(), &next_bytes, &append)
                 .unwrap(),
             CheckpointWrite::Applied
         );
+        {
+            let observation = sibling.observe_checkpoint().unwrap();
+            assert_eq!(observation.checkpoint().bytes(), next_bytes);
+            assert_eq!(
+                observation
+                    .read_prefix(append.stream(), append.committed_bytes())
+                    .unwrap(),
+                journal_bytes
+            );
+        }
         let mut expected_journal = journal_bytes;
         expected_journal.extend_from_slice(append.suffix());
         assert_eq!(store.read_blob(journal).unwrap(), expected_journal);
@@ -2517,7 +2522,7 @@ mod tests {
         assert!(!raw.contains_key("progress_history"));
         assert_eq!(raw["progress_history_bytes"], expected_journal.len() as u64);
         let expected = read_planning_state(store).unwrap();
-        assert_eq!(store.state_tree(), expected);
+        assert_eq!(materialize_history(store), expected);
         assert_eq!(
             expected["progress_history"],
             serde_json::json!([winner, next])
@@ -2534,7 +2539,7 @@ mod tests {
         assert_eq!(raw["edited"], true);
         assert_eq!(raw["progress_history_bytes"], expected_journal.len() as u64);
         assert!(!raw.contains_key("progress_history"));
-        let tree = store.state_tree();
+        let tree = materialize_history(store);
         assert_eq!(tree["edited"], true);
         assert!(!tree.contains_key("progress_history_bytes"));
         assert_eq!(tree["progress_history"], expected["progress_history"]);
@@ -2557,7 +2562,7 @@ mod tests {
         );
         let before = sibling.read_checkpoint().unwrap();
         let mut proposed = before.decode_object().unwrap();
-        let append = history::prepare(&mut proposed, &loser).unwrap();
+        let append = prepare_history_append(&mut proposed, &loser).unwrap();
         assert!(sibling
             .replace_checkpoint_with_append(
                 before.version(),

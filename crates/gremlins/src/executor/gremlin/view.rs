@@ -1,8 +1,8 @@
 //! Read-only access to a selected run backing, without an executor runtime.
 
 use super::{
-    validate_gremlin_id, ActiveInvocation, DefinitionReadError, DefinitionSnapshotError, GremlinId,
-    GremlinStatus, UsageLedger,
+    history, validate_gremlin_id, ActiveInvocation, DefinitionReadError, DefinitionSnapshotError,
+    GremlinId, GremlinStatus, UsageLedger,
 };
 use crate::config;
 use crate::definition::StaticDefinition;
@@ -227,7 +227,7 @@ type OpenedRunState = (
 pub(super) fn open_run_state(id: &str) -> Result<OpenedRunState, RunError> {
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
     let store = state::open(gremlin_id.as_str())?;
-    let tree = store.state_tree();
+    let tree = history::materialize(store.as_ref());
     validate_state_tree(gremlin_id.as_str(), store.as_ref(), &tree)?;
     Ok((gremlin_id, store, tree))
 }

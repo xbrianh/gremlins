@@ -6,7 +6,8 @@ use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
 use crate::executor::gremlin::{
-    commit_completion, commit_entry, publish_outputs, publish_sync, PublicationBatch,
+    commit_completion, commit_entry, materialize_history, publish_outputs, publish_sync,
+    PublicationBatch,
 };
 use serde_json::{json, Map};
 use std::path::Path;
@@ -29,35 +30,41 @@ fn cursor_stage_changes_persist_timestamps() {
         json!({"name":"pipeline","type":"sequence","done":false}),
     )
     .unwrap();
-    assert!(!main.state_tree()["stage_updated_at"]
+    assert!(!materialize_history(&main)["stage_updated_at"]
         .as_str()
         .unwrap()
         .is_empty());
 
     let child_path = ["child".into()];
     let child = json!({"name":"work","type":"exec","done":false});
-    let mut snapshot = main.state_tree();
+    let mut snapshot = materialize_history(&main);
     snapshot.insert("stage_updated_at".into(), json!("previous"));
     main.write_state(&snapshot).unwrap();
     commit_entry(&main, &child_path, child.clone()).unwrap();
     let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
-    let timestamp = reopened.state_tree()["stage_updated_at"].clone();
+    let timestamp = materialize_history(&reopened)["stage_updated_at"].clone();
     assert_ne!(timestamp, "previous");
     assert!(!timestamp.as_str().unwrap().is_empty());
 
-    let mut snapshot = main.state_tree();
+    let mut snapshot = materialize_history(&main);
     snapshot.insert("stage_updated_at".into(), json!("unchanged"));
     main.write_state(&snapshot).unwrap();
     commit_entry(&main, &child_path, child).unwrap();
-    assert_eq!(main.state_tree()["stage_updated_at"], "unchanged");
+    assert_eq!(materialize_history(&main)["stage_updated_at"], "unchanged");
     commit_completion(&main, &child_path).unwrap();
-    assert_ne!(reopened.state_tree()["stage_updated_at"], "unchanged");
+    assert_ne!(
+        materialize_history(&reopened)["stage_updated_at"],
+        "unchanged"
+    );
 
-    let mut snapshot = main.state_tree();
+    let mut snapshot = materialize_history(&main);
     snapshot.insert("stage_updated_at".into(), json!("completed"));
     main.write_state(&snapshot).unwrap();
     commit_completion(&main, &[]).unwrap();
-    assert_eq!(reopened.state_tree()["stage_updated_at"], "completed");
+    assert_eq!(
+        materialize_history(&reopened)["stage_updated_at"],
+        "completed"
+    );
 }
 
 #[test]
@@ -82,7 +89,7 @@ fn history_retains_completed_nested_iteration_and_repeat_enters() {
     commit_completion(&main, &[]).unwrap();
 
     let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
-    let snapshot = reopened.state_tree();
+    let snapshot = materialize_history(&reopened);
     let history = snapshot["progress_history"].as_array().unwrap();
     assert_eq!(history.len(), 3);
     assert_eq!(history[0], prior);
@@ -144,7 +151,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     publish_outputs(&main, PublicationBatch::Branch(outputs), &path, None)
         .await
         .unwrap();
-    let snapshot = main.state_tree();
+    let snapshot = materialize_history(&main);
     assert_eq!(snapshot["cursor"]["branches"]["child"]["done"], true);
     assert_eq!(snapshot[OUTPUTS].as_object().unwrap().len(), 3);
     let history = snapshot["progress_history"].as_array().unwrap();
@@ -186,7 +193,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     publish_outputs(&main, PublicationBatch::Branch(vec![]), &path, None)
         .await
         .unwrap();
-    assert_eq!(main.state_tree(), snapshot);
+    assert_eq!(materialize_history(&main), snapshot);
     let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
     assert_eq!(
         super::contracts::ArtifactRead::content(&reopened, "artifact://selected/result", None)
@@ -261,15 +268,15 @@ fn staging_precedes_locks_and_commit_rechecks_collisions_and_done() {
             )
             .unwrap();
         }
-        let before = main.state_tree();
+        let before = materialize_history(&main);
         drop(lock);
         let result = worker.join().unwrap();
         if !branch {
             assert!(result.is_err());
-            assert_eq!(main.state_tree(), before);
+            assert_eq!(materialize_history(&main), before);
         } else {
             result.unwrap();
-            let snapshot = main.state_tree();
+            let snapshot = materialize_history(&main);
             assert_eq!(snapshot["cursor"]["done"], true);
             assert!(snapshot
                 .get(OUTPUTS)
@@ -283,7 +290,7 @@ async fn branch_copy_failure_preserves_outputs_and_completion() {
     let temp = tempfile::tempdir().unwrap();
     let main = store(&temp.path().join("main"));
     commit_entry(&main, &[], json!({"type":"branch","done":false})).unwrap();
-    let before = main.state_tree();
+    let before = materialize_history(&main);
     assert!(publish_outputs(
         &main,
         PublicationBatch::Branch(vec![(
@@ -296,7 +303,7 @@ async fn branch_copy_failure_preserves_outputs_and_completion() {
     )
     .await
     .is_err());
-    assert_eq!(main.state_tree(), before);
+    assert_eq!(materialize_history(&main), before);
     assert!(main.keys().await.is_empty());
 }
 
@@ -320,7 +327,7 @@ async fn cancelled_empty_publication_preserves_cursor_after_lock_wait() {
     let temp = tempfile::tempdir().unwrap();
     let main = Arc::new(store(&temp.path().join("main")));
     commit_entry(main.as_ref(), &[], json!({"type":"exec","done":false})).unwrap();
-    let before = main.state_tree();
+    let before = materialize_history(main.as_ref());
     let lock = acquire_lock(&main.registry_path()).unwrap();
     let cancellation = crate::clients::CancelToken::new();
     let task = {
@@ -341,7 +348,7 @@ async fn cancelled_empty_publication_preserves_cursor_after_lock_wait() {
     cancellation.cancel();
     drop(lock);
     assert!(task.await.unwrap().is_err());
-    assert_eq!(main.state_tree(), before);
+    assert_eq!(materialize_history(main.as_ref()), before);
     assert_eq!(std::fs::read_dir(main.artifact_dir()).unwrap().count(), 0);
 }
 
@@ -399,7 +406,7 @@ async fn copy_failure_cleans_staged_files_and_preserves_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let main = store(&temp.path().join("main"));
     commit_entry(&main, &[], json!({"type":"exec","done":false})).unwrap();
-    let before = main.state_tree();
+    let before = materialize_history(&main);
     assert!(publish_outputs(
         &main,
         PublicationBatch::ResolvedPrimitive(vec![(
@@ -411,7 +418,7 @@ async fn copy_failure_cleans_staged_files_and_preserves_snapshot() {
     )
     .await
     .is_err());
-    assert_eq!(main.state_tree(), before);
+    assert_eq!(materialize_history(&main), before);
     assert_eq!(std::fs::read_dir(main.artifact_dir()).unwrap().count(), 0);
 }
 
@@ -433,7 +440,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
         main.commit("artifact://duplicate", "https://old")
             .await
             .unwrap();
-        let before = main.state_tree();
+        let before = materialize_history(main.as_ref());
         assert!(publish_outputs(
             main.as_ref(),
             PublicationBatch::ResolvedPrimitive(vec![
@@ -446,7 +453,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
         .await
         .is_err());
         assert!(main.data_uri("artifact://fresh").await.is_err());
-        assert_eq!(main.state_tree(), before);
+        assert_eq!(materialize_history(main.as_ref()), before);
     }
 }
 
@@ -480,7 +487,7 @@ async fn input_only_checkout_advances_without_republishing_input() {
     )
     .await
     .unwrap();
-    let snapshot = main.state_tree();
+    let snapshot = materialize_history(&main);
     assert_eq!(snapshot["cursor"]["done"], true);
     assert_eq!(snapshot[OUTPUTS], json!({}));
     assert_eq!(main.data_uri(input).await.unwrap(), original);
@@ -527,7 +534,7 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
         "output"
     );
     assert!(main.data_uri(&keys[1]).await.is_err());
-    assert_eq!(main.state_tree()["cursor"]["done"], true);
+    assert_eq!(materialize_history(&main)["cursor"]["done"], true);
 }
 
 #[tokio::test]
@@ -550,7 +557,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
             .unwrap();
         outputs.push((key.to_owned(), local.data_uri(key).await.unwrap()));
     }
-    let publishing_cursor = main.state_tree()["cursor"].clone();
+    let publishing_cursor = materialize_history(&main)["cursor"].clone();
     publish_outputs(
         &main,
         PublicationBatch::ResolvedPrimitive(outputs),
@@ -559,7 +566,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     )
     .await
     .unwrap();
-    let snapshot = main.state_tree();
+    let snapshot = materialize_history(&main);
     assert_eq!(snapshot["cursor"]["child_index"], 2);
     assert_eq!(snapshot["cursor"]["iteration"], 2);
     assert!(snapshot["cursor"].get("child").is_none());
@@ -583,7 +590,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     }
     let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
     assert_eq!(reopened.keys().await.len(), 2);
-    assert_eq!(reopened.state_tree(), snapshot);
+    assert_eq!(materialize_history(&reopened), snapshot);
     publish_outputs(
         &main,
         PublicationBatch::ResolvedPrimitive(vec![]),
@@ -592,7 +599,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     )
     .await
     .unwrap();
-    let completed = main.state_tree();
+    let completed = materialize_history(&main);
     assert_eq!(completed["cursor"]["done"], true);
     assert_eq!(
         completed["progress_history"][2]["cursor"],
@@ -638,7 +645,7 @@ async fn independent_branches_complete_without_lost_updates() {
         for task in tasks {
             task.await.unwrap();
         }
-        let snapshot = main.state_tree();
+        let snapshot = materialize_history(main.as_ref());
         assert_eq!(snapshot["cursor"]["branches"]["left"]["done"], true);
         assert_eq!(snapshot["cursor"]["branches"]["right"]["done"], true);
         assert_eq!(main.keys().await.len(), 2);
@@ -697,7 +704,7 @@ async fn memory_branch_retains_binary_payload_and_empty_retry_is_unchanged() {
         .unwrap();
     assert_eq!(main.read_checkpoint().unwrap().bytes(), before.bytes());
     assert_eq!(
-        main.state_tree()["progress_history"]
+        materialize_history(&main)["progress_history"]
             .as_array()
             .unwrap()
             .len(),

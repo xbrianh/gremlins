@@ -336,7 +336,11 @@ pub struct CheckpointAppend {
 }
 
 impl CheckpointAppend {
-    pub(super) fn new(stream: ReservedStream, committed_bytes: u64, suffix: Vec<u8>) -> Self {
+    pub(in crate::executor) fn new(
+        stream: ReservedStream,
+        committed_bytes: u64,
+        suffix: Vec<u8>,
+    ) -> Self {
         assert!(
             !suffix.is_empty(),
             "checkpoint append suffix must be nonempty"
@@ -406,6 +410,20 @@ pub trait LockedCheckpoint {
     fn read_checkpoint(&self) -> Result<Map<String, Value>, StateError>;
     fn read_base_registry(&self) -> Result<HashMap<String, String>, StateError>;
     fn install(self: Box<Self>, append: &CheckpointAppend, bytes: &[u8]) -> Result<(), StateError>;
+}
+
+/// Read-only access to one immutable checkpoint captured at acquisition and bounded
+/// stream reads on that same backing. This is not an atomic snapshot of arbitrary
+/// mutable files. Published prefixes are stable under the append protocol; an
+/// uncommitted tail has no stability guarantee. Dropping the observation releases
+/// any backing read guard. It carries no publication authority.
+pub trait CheckpointObservation {
+    fn checkpoint(&self) -> &CheckpointSnapshot;
+
+    /// Read at most `[0, end)` without loading and discarding a stream suffix.
+    /// Reject unknown slots; zero on a known slot performs no stream I/O.
+    /// Preserve short reads and propagate missing-stream and other I/O errors.
+    fn read_prefix(&self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError>;
 }
 
 /// Single-use storage authority over an immutable recovered source observation.
@@ -677,8 +695,10 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- state.json ---
 
-    /// Lock-free snapshot of the full state tree.
-    fn state_tree(&self) -> Map<String, Value>;
+    /// Capture one immutable checkpoint and read bounded prefixes on this backing.
+    /// The read-only observation need not be Send and must be dropped before
+    /// separate backing operations or asynchronous suspension.
+    fn observe_checkpoint(&self) -> Result<Box<dyn CheckpointObservation + '_>, StateError>;
 
     /// Read owned, unprojected checkpoint bytes and their version in one observation.
     /// Does not load history, select another attempt or interpret run semantics.

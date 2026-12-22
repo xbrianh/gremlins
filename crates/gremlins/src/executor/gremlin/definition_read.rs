@@ -1,4 +1,6 @@
 //! Read a run's authoritative committed definition without loading its runtime.
+#[cfg(test)]
+use super::history;
 use crate::executor::state::contracts::{StateError, StateStore};
 
 /// Failure to read a run's authoritative definition snapshot.
@@ -157,12 +159,12 @@ impl super::Gremlin {
     pub(in crate::executor) fn assert_selection_definition_retained(
         &self,
     ) -> (impl Fn(&Self) + 'static, impl Fn(&Self) + 'static, Vec<u8>) {
-        let baseline = std::sync::Arc::new(self.state.store_ref().state_tree());
+        let baseline = std::sync::Arc::new(history::materialize(self.state.store_ref()));
         let original = self.pinned_definition_bytes(&baseline).unwrap();
         let unchanged = baseline.clone();
         let pinned_bytes = original.clone();
         (
-            move |worker| assert_eq!(worker.state.store_ref().state_tree(), *unchanged),
+            move |worker| assert_eq!(history::materialize(worker.state.store_ref()), *unchanged),
             move |worker| {
                 assert_eq!(
                     worker.pinned_definition_bytes(&baseline).unwrap(),

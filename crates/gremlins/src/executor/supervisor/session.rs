@@ -649,7 +649,7 @@ mod definition_tests {
             json!("../bad"),
             json!("missing"),
         ] {
-            let mut state = store.state_tree();
+            let mut state = crate::executor::gremlin::materialize_history(&store);
             state.insert("definition_revision".into(), revision.clone());
             store.write_state(&state).unwrap();
             let response = read(&registry).await;
@@ -657,7 +657,7 @@ mod definition_tests {
         }
         // A readable but malformed committed snapshot must not use the valid alias either.
         write_blob(&store, "definition-revisions/malformed.json", b"not json");
-        let mut state = store.state_tree();
+        let mut state = crate::executor::gremlin::materialize_history(&store);
         state.insert("definition_revision".into(), json!("malformed"));
         store.write_state(&state).unwrap();
         let response = read(&registry).await;

@@ -98,7 +98,7 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
         )
         .unwrap();
     crate::executor::gremlin::publication::initialize(&store, b"original").unwrap();
-    let expected = store.state_tree();
+    let expected = crate::executor::gremlin::materialize_history(&store);
     {
         let store = &store;
         let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
@@ -114,11 +114,14 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
             crate::executor::state::contracts::CheckpointWrite::Applied
         );
     }
-    let changed = store.state_tree();
+    let changed = crate::executor::gremlin::materialize_history(&store);
     assert!(
         crate::executor::gremlin::publication::refresh(&store, &expected, b"replacement").is_err()
     );
-    assert_eq!(store.state_tree(), changed);
+    assert_eq!(
+        crate::executor::gremlin::materialize_history(&store),
+        changed
+    );
     assert_eq!(
         fs::read(dir.path().join("definition.json")).unwrap(),
         b"original"
@@ -135,7 +138,7 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
     let result = crate::executor::gremlin::publication::refresh(&store, &changed, b"committed");
     crate::executor::state::set_resume_write_failure(None);
     result.unwrap();
-    let expected = store.state_tree();
+    let expected = crate::executor::gremlin::materialize_history(&store);
     let checkpoint = store.read_checkpoint().unwrap();
     let files = || {
         fs::read_dir(dir.path())

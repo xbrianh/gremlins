@@ -1,5 +1,6 @@
 //! Publication-boundary coverage using the directoryless backend.
 use super::*;
+use crate::executor::gremlin::{materialize_history, prepare_history_append, read_planning_state};
 use crate::executor::state::contracts::{StateStore, FINISHED_MARKER};
 use crate::executor::supervisor::{handle_resume, run_registry::RunRegistry};
 use serde_json::json;
@@ -14,7 +15,7 @@ fn initialize_resume_definition(store: &dyn StateStore, source: &std::path::Path
     let definition =
         crate::definition::r#static::StaticDefinition::deserialize_owned(&bytes).unwrap();
     let stage = definition.convert_stage(definition.stages()[0].clone());
-    let mut initial = store.state_tree();
+    let mut initial = materialize_history(store);
     initial.insert("definition_path".into(), json!(source));
     initial.insert(
         "cursor".into(),
@@ -94,7 +95,7 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                     }
                     Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
                 }
-                let original = state.as_ref().state_tree();
+                let original = materialize_history(state.as_ref());
                 let definition = read_definition(state.as_ref());
                 let revision = original["definition_revision"].as_str().unwrap();
                 let (shutdown, _receiver) = tokio::sync::watch::channel(false);
@@ -131,7 +132,7 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
                     let reopened = open(&id).unwrap();
-                    assert_eq!(reopened.as_ref().state_tree(), original);
+                    assert_eq!(materialize_history(reopened.as_ref()), original);
                     assert_eq!(read_definition(reopened.as_ref()), definition);
                     assert_eq!(
                         crate::executor::state::read_definition_archive(
@@ -163,7 +164,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     let (id, memory, _registration) =
                         registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
                     {
-                        let mut state = memory.state_tree();
+                        let mut state = materialize_history(&memory);
                         match cursor {
                             Some(cursor) => {
                                 state.insert("cursor".into(), cursor);
@@ -175,7 +176,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                         memory.write_state(&state).unwrap();
                     }
                     let state = open(&id).unwrap();
-                    let original = state.as_ref().state_tree();
+                    let original = materialize_history(state.as_ref());
                     let definition = read_definition(state.as_ref());
                     let revision = original["definition_revision"].as_str().unwrap();
                     let (shutdown, _receiver) = tokio::sync::watch::channel(false);
@@ -191,7 +192,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
                     let reopened = open(&id).unwrap();
-                    assert_eq!(reopened.as_ref().state_tree(), original);
+                    assert_eq!(materialize_history(reopened.as_ref()), original);
                     assert_eq!(read_definition(reopened.as_ref()), definition);
                     assert_eq!(
                         crate::executor::state::read_definition_archive(
@@ -238,7 +239,7 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                         &sandbox.join("project/.gremlins/boundary.gremlin.md"),
                     );
                     std::fs::write(store.root_dir().join("finished"), b"original").unwrap();
-                    let original = store.state_tree();
+                    let original = materialize_history(&store);
                     let (shutdown, _receiver) = tokio::sync::watch::channel(false);
                     let registry = Arc::new(RunRegistry::new(shutdown));
                     set_resume_write_failure(Some(fault));
@@ -318,7 +319,7 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     let thread = std::thread::spawn(move || {
         writer_barrier.wait();
         for index in 0..100 {
-            let expected = writer.state_tree();
+            let expected = materialize_history(&writer);
             let bytes = format!("snapshot {index}");
             let fields = json!({"snapshot_number": index})
                 .as_object()
@@ -363,7 +364,7 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
         original_bytes
     );
     assert_eq!(
-        state.as_ref().state_tree()["definition_history"]
+        materialize_history(state.as_ref())["definition_history"]
             .as_array()
             .unwrap()
             .len(),
@@ -377,7 +378,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     let (id, memory, _registration) =
         registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
     let state = open(&id).unwrap();
-    let initial = state.as_ref().state_tree();
+    let initial = materialize_history(state.as_ref());
     let initial_revision = initial["definition_revision"].as_str().unwrap().to_owned();
     let initial_bytes = read_definition(state.as_ref());
     let barrier = Arc::new(Barrier::new(3));
@@ -408,7 +409,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
         .iter()
         .filter_map(|result| result.as_ref().err())
         .all(|error| error.contains("conflict")));
-    let committed = state.as_ref().state_tree();
+    let committed = materialize_history(state.as_ref());
     let history = committed["definition_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(history[1]["predecessor"], initial_revision);
@@ -425,7 +426,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     drop(reset);
     assert!(failure.is_err());
     let reopened = open(&id).unwrap();
-    assert_eq!(reopened.as_ref().state_tree(), committed);
+    assert_eq!(materialize_history(reopened.as_ref()), committed);
     assert_eq!(read_definition(reopened.as_ref()), winner);
     assert_eq!(
         crate::executor::state::read_definition_archive(reopened.as_ref(), &initial_revision)
@@ -479,7 +480,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 let mut recorded = checkpoint.decode_object().unwrap();
                 let entry =
                     json!({"cursor": recorded["cursor"], "outputs": {output: output_binding}});
-                let append = history::prepare(&mut recorded, &entry).unwrap();
+                let append = prepare_history_append(&mut recorded, &entry).unwrap();
                 assert_eq!(
                     source
                         .replace_checkpoint_with_append(

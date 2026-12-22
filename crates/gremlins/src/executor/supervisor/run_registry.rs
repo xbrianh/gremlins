@@ -1439,7 +1439,10 @@ mod accounting_barrier_tests {
             stopping.await.unwrap();
         }
         assert!(observation.has_finished_marker());
-        assert_eq!(store.state_tree()["cursor"]["done"], false);
+        assert_eq!(
+            crate::executor::gremlin::materialize_history(store.as_ref())["cursor"]["done"],
+            false
+        );
         assert!(store.data_uri("artifact://branch/out").await.is_err());
         assert!(!observation.has_publication_staging());
     }

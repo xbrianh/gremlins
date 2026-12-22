@@ -27,7 +27,8 @@ semantics. Keep those seams intact.
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store. Re-exports the public storage types from `state/` and the executor-scoped effective binding merge and checkpoint key. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective reads, explicit single-key edits and reconciliation), private `history` (append encoding, checked boundaries and replay), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective reads, explicit single-key edits and reconciliation), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
@@ -110,15 +111,25 @@ live membership before config or storage access. It lends the claim to
 registration. No detached wrapper or claim reacquisition intervenes.
 
 Gremlin owns global/overlay config, persisted opening and recovery, then captures
-one checked full expected-state snapshot via `state::read_planning_state` on its
-retained backing. This reads one checkpoint and replays only its committed history
-prefix; missing or corrupt committed history aborts planning without fallback.
-Observer `state_tree` reads remain best-effort and suppress failed replay; their
-lossy projections must never authorize resume, selection, snapshot or rewind.
-Filesystem rewind uses the same checked read after recovery under the existing
-source writer lock, before staging or promotion. Ordinary resume still merges
-fields into the raw checkpoint, retaining its boundary rather than persisting a
-materialized duplicate. Eligibility, attempt/bail checks, committed
+one checked full expected-state snapshot via private `gremlin/history` on its
+retained backing. Ordinary planning acquires one `CheckpointObservation`, decodes
+its immutable checkpoint and owns only the required committed prefix from that
+same observation. It releases the observation before folding, other backing
+operations, writes or any await. Missing or corrupt committed history aborts
+planning without fallback. Filesystem observation takes no writer lock and bounds
+stream I/O to the requested prefix; memory retains one original data guard through
+checkpoint capture and bounded prefix copying, without reacquiring any lock.
+Neither reader can publish or recover. This is not a snapshot of arbitrary mutable
+files: published prefixes are stable under the append protocol, uncommitted tails
+are not. Known-slot zero reads require no stream I/O.
+Best-effort Gremlin observers use the same acquisition and replay. Acquisition or
+decode failure returns an empty map; any later failure removes only the boundary,
+history and completeness fields from the decoded object. They never expose partial
+folds or write back. Their lossy projections must never authorize resume, selection,
+snapshot or rewind. Protected rewind instead reads once through its retained
+`LockedNamespace`, including its mutable bounded reads, before staging or promotion.
+Ordinary resume still merges fields into the raw checkpoint, retaining its boundary
+rather than persisting a materialized duplicate. Eligibility, attempt/bail checks, committed
 `definition_revision` reads, model replacement and cursor validation use that
 snapshot. Running runs are rejected; done requires an explicit stage; otherwise
 stopped or a recorded bail is required. Invalid model input is rejected after
@@ -143,8 +154,11 @@ registration.
 Only the registry receives the prepared writable Gremlin; handlers receive a stage or
 owned error, never a claim, store or writable handle.
 
-The private Gremlin publication owner observes one raw checkpoint and derives its
-checked planning projection by bounded history replay from that same observation.
+With an expectation, the private Gremlin publication owner acquires one read-only
+checkpoint observation and retains its owned raw snapshot and required prefix
+together. It releases the observation before replay and derives the full checked
+planning projection, never rereading the checkpoint after comparison. Without an
+expectation it performs one plain checkpoint read and no replay.
 Conditional live publication compares the entire supplied expectation, merges only
 supplied edits into the raw object, appends one assigned revision when replacing
 definition bytes, and always assigns a fresh publication ID. Initialization and
@@ -583,20 +597,25 @@ cursor; `plan_completion` records the pre-transition cursor with the supplied
 history outputs, then advances the frame once. Ordinary completion supplies an empty
 map without creating or validating published bindings; output publication supplies
 only its newly published bindings while retaining the full merged checkpoint map.
-Both planners call `state::prepare_history_append`, a direct export of private
-history preparation, to encode an opaque append and check the next byte boundary.
-Gremlin owns the single candidate and its projected stage timestamp; history owns
-physical journal selection and byte validation, not cursor advancement.
+Both planners call private `gremlin/history::prepare` to select opaque slot zero
+and encode the supplied entry exactly once as compact JSON plus one newline.
+An absent boundary means zero; a present boundary must be a JSON u64. The candidate
+boundary advances only after the append's checked end succeeds. Gremlin owns the
+single candidate and its projected stage timestamp; storage owns physical slot/name
+resolution, nonempty suffix enforcement and checked append arithmetic.
 Entry replaces only the target in its existing object parent, never inventing
 ancestors. Timestamps change only when the projected stage path changes.
-Replay remains in private `state/history.rs`: it validates committed entries before
+Replay lives in private `gremlin/history.rs`: it validates committed entries before
 folding into a candidate, preserving prior inline entries and committing only after
 full success. Only empty-output observations at the same named path and ancestor
 iterations deduplicate, ignoring leaf iteration; output-bearing entries remain
 ordered and immutable. Writers never replay history.
 `replace_checkpoint_with_append` is required of every store and delegated unchanged
-by wrappers. History stream names and the checkpoint/history reservations are
-executor-owned; generic blob and stream writers must not bypass them.
+by wrappers. Physical history stream names, slot mapping and checkpoint/history
+reservations remain solely in state; no filename reaches Gremlin. Generic blob and
+stream writers must not bypass those reservations. Absent boundaries leave decoded
+objects untouched; zero removes only the boundary without requiring a stream or
+validating inline history. Positive boundaries read only the committed prefix.
 
 For conditional entry and completion publication, the backend validates the append
 before locking and checks the exact checkpoint version under the writer lock before

@@ -1,7 +1,10 @@
 use super::backend::{register_memory, Registration};
 use super::memory_store::MemoryStore;
 use super::*;
-use crate::executor::gremlin::{prepare_rewind_destination, publish_rewind};
+use crate::executor::gremlin::{
+    materialize_history, prepare_history_append, prepare_rewind_destination, publish_rewind,
+    read_planning_state,
+};
 use crate::executor::state::contracts::{CheckpointRecovery, StateStore, FINISHED_MARKER};
 
 #[path = "publication_boundary_tests.rs"]
@@ -85,7 +88,7 @@ fn memory_marker_invalidation_is_atomic_with_conditional_commit() {
         memory
             .publish_blob_if_absent("finished", b"original")
             .unwrap();
-        let expected = memory.state_tree();
+        let expected = materialize_history(&memory);
         set_resume_write_failure(Some("terminal-marker"));
         let result = crate::executor::gremlin::publication::resume(
             &memory,
@@ -96,7 +99,7 @@ fn memory_marker_invalidation_is_atomic_with_conditional_commit() {
         );
         set_resume_write_failure(None);
         assert!(result.unwrap_err().contains("terminal-marker"));
-        assert_eq!(memory.state_tree(), expected);
+        assert_eq!(materialize_history(&memory), expected);
         assert!(memory.exists("finished"));
         crate::executor::gremlin::publication::resume(
             &memory,
@@ -146,7 +149,7 @@ fn publication_contract_for_filesystem_and_memory() {
                 .expect("look up finished marker"),
             "initialization must retain marker"
         );
-        let before_refresh = state.as_ref().state_tree();
+        let before_refresh = materialize_history(state.as_ref());
         crate::executor::gremlin::publication::refresh(
             state.as_ref(),
             &before_refresh,
@@ -161,7 +164,7 @@ fn publication_contract_for_filesystem_and_memory() {
             "refresh must retain marker"
         );
         assert_eq!(read_definition(state.as_ref()), b"refreshed snapshot");
-        let initial = state.as_ref().state_tree();
+        let initial = materialize_history(state.as_ref());
         for fault in ["snapshot", "metadata"] {
             set_resume_write_failure(Some(fault));
             let result = crate::executor::gremlin::publication::resume(
@@ -174,7 +177,7 @@ fn publication_contract_for_filesystem_and_memory() {
             set_resume_write_failure(None);
             assert!(result.is_err(), "{filesystem}: {fault}");
             let restarted = open(&id).unwrap();
-            assert_eq!(restarted.as_ref().state_tree(), initial);
+            assert_eq!(materialize_history(restarted.as_ref()), initial);
             assert_eq!(read_definition(restarted.as_ref()), b"refreshed snapshot");
             assert!(restarted
                 .as_ref()
@@ -215,7 +218,7 @@ fn publication_contract_for_filesystem_and_memory() {
                 .expect("look up finished marker"),
             "successful resume retained marker"
         );
-        let committed = state.as_ref().state_tree();
+        let committed = materialize_history(state.as_ref());
         let revision = committed["definition_revision"].as_str().unwrap();
         let bytes =
             crate::executor::state::read_definition_archive(state.as_ref(), revision).unwrap();
@@ -230,13 +233,13 @@ fn publication_contract_for_filesystem_and_memory() {
         }
         drop(state);
         let restarted = open(&id).unwrap();
-        assert_eq!(restarted.as_ref().state_tree(), committed);
+        assert_eq!(materialize_history(restarted.as_ref()), committed);
         assert_eq!(read_definition(restarted.as_ref()), bytes);
         assert_eq!(
             restarted.recover_checkpoint().unwrap(),
             CheckpointRecovery::Clean
         );
-        assert_eq!(restarted.as_ref().state_tree(), committed);
+        assert_eq!(materialize_history(restarted.as_ref()), committed);
     }
 }
 
@@ -272,7 +275,7 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
             Box::new(memory)
         };
         crate::executor::gremlin::publication::initialize(store.as_ref(), legacy).unwrap();
-        let initial = store.state_tree();
+        let initial = materialize_history(store.as_ref());
         let fields = serde_json::json!({
             "attempt": 2, "model_override": "profile/child"
         })
@@ -288,7 +291,7 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
             &Map::new(),
         )
         .unwrap();
-        let imported = store.state_tree();
+        let imported = materialize_history(store.as_ref());
         let history = imported["definition_history"].as_array().unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0]["attempt"], 1);
@@ -327,7 +330,7 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
             &metadata,
         )
         .unwrap();
-        let committed = store.state_tree();
+        let committed = materialize_history(store.as_ref());
         let mut entry = committed["definition_history"][2]
             .as_object()
             .unwrap()
@@ -365,7 +368,7 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                 let store =
                     FileSystemStateStore::create(&id, initial.as_object().unwrap(), false).unwrap();
                 crate::executor::gremlin::publication::initialize(&store, b"A").unwrap();
-                let expected = store.state_tree();
+                let expected = materialize_history(&store);
                 let mut child_fields = expected.clone();
                 child_fields.insert("attempt".into(), Value::from(2));
                 let (destination, companions) =
@@ -375,7 +378,7 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                     let child = publish_rewind(&store, &expected, &[], &destination, &companions)
                         .await
                         .unwrap();
-                    assert_eq!(store.state_tree(), expected);
+                    assert_eq!(materialize_history(&store), expected);
                     let result = crate::executor::gremlin::publication::resume(
                         &store,
                         &expected,
@@ -384,8 +387,8 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                         &Map::new(),
                     );
                     assert!(result.unwrap_err().contains("newer attempt"));
-                    assert_eq!(store.state_tree(), expected);
-                    let child_state = child.state_tree();
+                    assert_eq!(materialize_history(&store), expected);
+                    let child_state = materialize_history(child.as_ref());
                     assert_eq!(child_state["attempt"], 2);
                     assert_eq!(
                         crate::executor::state::read_definition_archive(
@@ -435,11 +438,11 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                         &Map::new(),
                     )
                     .unwrap();
-                    let committed = store.state_tree();
+                    let committed = materialize_history(&store);
                     let result =
                         publish_rewind(&store, &expected, &[], &destination, &companions).await;
                     assert!(result.unwrap_err().to_string().contains("conflict"));
-                    assert_eq!(store.state_tree(), committed);
+                    assert_eq!(materialize_history(&store), committed);
                     assert!(!attempt_dir_path(&id, 2).exists());
                 }
             }
@@ -536,7 +539,7 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
     unreadable.insert("progress_history_bytes".into(), Value::from(10));
     store.write_state(&unreadable).unwrap();
     let before = store.read_checkpoint().unwrap();
-    let suppressed = store.state_tree();
+    let suppressed = materialize_history(store);
     assert!(!suppressed.contains_key("progress_history"));
     let planning_error = read_planning_state(store).unwrap_err();
     let (destination, companions) =
@@ -572,8 +575,8 @@ impl CommittedHistory {
         changed_entry["outputs"]["artifact://result"] = json!("modified");
         let mut changed_map = starting.clone();
         let mut recorded = starting;
-        let append = history::prepare(&mut recorded, &entry).unwrap();
-        let changed_append = history::prepare(&mut changed_map, &changed_entry).unwrap();
+        let append = prepare_history_append(&mut recorded, &entry).unwrap();
+        let changed_append = prepare_history_append(&mut changed_map, &changed_entry).unwrap();
         assert_eq!(append.committed_bytes(), 0);
         assert_eq!(changed_append.committed_bytes(), 0);
         assert_eq!(append.suffix().len(), changed_append.suffix().len());
@@ -726,7 +729,7 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 .clone();
             let store = FileSystemStateStore::create("gr-uncommitted", &fields, false).unwrap();
             std::fs::write(store.root_dir().join("definition.json"), b"uncommitted").unwrap();
-            let expected = store.state_tree();
+            let expected = materialize_history(&store);
             let state_before = std::fs::read(store.state_file()).unwrap();
             let entries = || {
                 std::fs::read_dir(store.root_dir().parent().unwrap())
@@ -759,7 +762,7 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
             }
             std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
             crate::executor::gremlin::publication::initialize(&store, b"committed").unwrap();
-            let committed = store.state_tree();
+            let committed = materialize_history(&store);
             for revision in [
                 Value::Null,
                 Value::from(42),

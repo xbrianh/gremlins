@@ -1,5 +1,6 @@
 use super::*;
 use crate::executor::gremlin::definition_read::DefinitionReadError;
+use crate::executor::gremlin::history;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::state::contracts::StateStore;
 use crate::executor::state::FileSystemStateStore;
@@ -61,7 +62,7 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
             }
         }),
     );
-    let before = store.state_tree();
+    let before = history::materialize(&store);
     let expected = [
         ("a", "zebra", "exec"),
         ("b", "middle", "exec"),
@@ -82,7 +83,7 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
         let view = gremlin.status_view();
         assert!(!view.info_json().contains_key("active_invocations"));
         assert!(!view.common_json().contains_key("active_invocations"));
-        assert_eq!(store.state_tree(), before);
+        assert_eq!(history::materialize(&store), before);
     }
     let gremlin = GremlinView::from("gr-active-sort").unwrap();
     assert_eq!(gremlin.active_invocations(), expected);
@@ -135,14 +136,14 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         if finished {
             std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
         }
-        let before = store.state_tree();
+        let before = history::materialize(&store);
         let gremlin = GremlinView::from(&id).unwrap();
         assert_eq!(
             gremlin.active_invocations().len(),
             usize::from(visible),
             "{id}"
         );
-        assert_eq!(store.state_tree(), before);
+        assert_eq!(history::materialize(&store), before);
     }
 
     const ID: &str = "gr-active-directoryless";
@@ -381,7 +382,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
         if finished {
             std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
         }
-        let before = store.state_tree();
+        let before = history::materialize(&store);
         assert_eq!(
             GremlinView::from(&id).unwrap().status_view().status,
             expected,
@@ -392,7 +393,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
             .find(|run| run.view.id == id)
             .unwrap();
         assert_eq!(listing.view.status, expected, "{id}");
-        assert_eq!(store.state_tree(), before);
+        assert_eq!(history::materialize(&store), before);
     }
 }
 
@@ -466,7 +467,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
         .unwrap();
     std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
     let gremlin = GremlinView::from("gr-snapshot").unwrap();
-    let before = store.state_tree();
+    let before = history::materialize(&store);
     let mut definition = gremlin.definition_snapshot().unwrap();
     assert_eq!(definition.name(), "saved");
     let inspect = definition.next_stage().await.unwrap();
@@ -490,7 +491,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
             .name(),
         "inspect"
     );
-    assert_eq!(store.state_tree(), before);
+    assert_eq!(history::materialize(&store), before);
 }
 
 #[test]

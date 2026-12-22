@@ -26,6 +26,12 @@
 //! redirect the harness's own paths.
 
 mod definition_read;
+mod history;
+#[cfg(test)]
+pub(in crate::executor) use history::{
+    materialize as materialize_history, prepare as prepare_history_append, read_planning_state,
+    REPLAYS as history_replays,
+};
 mod invocations;
 pub(in crate::executor) use invocations::InvocationRegistration;
 mod fork;
@@ -480,7 +486,7 @@ mod result_assertions {
 
 #[cfg(test)]
 fn materialized_equality(baseline: Map<String, Value>) -> impl Fn(&Gremlin) + 'static {
-    move |worker| assert_eq!(worker.state.store_ref().state_tree(), baseline)
+    move |worker| assert_eq!(history::materialize(worker.state.store_ref()), baseline)
 }
 
 #[cfg(test)]
@@ -498,16 +504,16 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn assert_materialized_unchanged(&self) -> impl Fn(&Self) + 'static {
-        materialized_equality(self.state.store_ref().state_tree())
+        materialized_equality(history::materialize(self.state.store_ref()))
     }
 
     pub(in crate::executor) fn assert_materialized_recovery_unchanged(
         &self,
     ) -> impl Fn(&Self) + 'static {
-        let mut baseline = self.state.store_ref().state_tree();
+        let mut baseline = history::materialize(self.state.store_ref());
         baseline.remove("progress_history");
         move |worker| {
-            let mut recovered = worker.state.store_ref().state_tree();
+            let mut recovered = history::materialize(worker.state.store_ref());
             recovered.remove("progress_history");
             assert_eq!(recovered, baseline);
         }
@@ -517,7 +523,7 @@ impl Gremlin {
         &'a self,
         keep: &'a str,
     ) -> impl std::future::Future<Output = impl Fn(&Self) + 'static> + 'a {
-        let baseline = self.state.store_ref().state_tree();
+        let baseline = history::materialize(self.state.store_ref());
         async move {
             let (prepared, companions) =
                 prepare_rewind_destination(&baseline, &baseline, None).unwrap();
@@ -988,7 +994,7 @@ impl Gremlin {
     ) -> Result<(PathBuf, usize), String> {
         let id = claim.id();
         let gremlin = Self::open_claimed(&claim).map_err(|e| format!("gremlin {id}: {e}"))?;
-        let expected = state::read_planning_state(gremlin.state.store_ref())
+        let expected = history::read_planning_state(gremlin.state.store_ref())
             .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
         let status = expected.get("status").and_then(Value::as_str).unwrap_or("");
         if status != "done" && status != "stopped" {
@@ -1819,12 +1825,12 @@ mod tests {
                 .get(ACTIVE_INVOCATIONS)
                 .is_none_or(Value::is_null));
             assert!(store.exists(FINISHED_MARKER));
-            let raw = store.state_tree();
+            let raw = history::materialize(store);
             assert_eq!(raw["status"], status);
             assert_eq!(raw["exit_code"], exit_code);
             assert!(raw["ended_at"].is_string());
             Gremlin::publish_terminal_state("gr-terminal-test", store, exit_code + 1).unwrap_err();
-            assert_eq!(store.state_tree(), raw);
+            assert_eq!(history::materialize(store), raw);
         }
 
         for (exit_code, status) in [(0, "done"), (3, "stopped")] {
@@ -1918,7 +1924,7 @@ mod tests {
         attempt.assert_worker_backing(&data);
         Gremlin::publish_terminal_state("gr-terminal-test", data.store_ref(), 0).unwrap();
         attempt.assert_finished_marker_mtime_is_last();
-        let raw = data.store_ref().state_tree();
+        let raw = history::materialize(data.store_ref());
         assert_eq!(raw["status"], "done");
         assert_eq!(raw["exit_code"], 0);
         assert!(raw["ended_at"].is_string());
@@ -2468,7 +2474,7 @@ mod tests {
             .assert_artifact_text("artifact://note.txt", "hello")
             .await;
 
-        let raw = child.state.store_ref().state_tree();
+        let raw = history::materialize(child.state.store_ref());
         assert_eq!(raw.get("definition_args"), Some(&serde_json::json!([])));
         assert_eq!(raw.get("metadata"), Some(&Value::Null));
         assert_eq!(raw["id"], "gr-child");

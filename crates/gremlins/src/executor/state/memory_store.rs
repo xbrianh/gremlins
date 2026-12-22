@@ -4,11 +4,11 @@ use super::bindings;
 use super::blob_names::{replacement_blob_name, REGISTRY};
 use super::contracts::{
     check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BlockingWriters,
-    CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointRecovery,
-    CheckpointReplacement, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
-    DurableCheckpointReplacement, LockedCheckpoint, LockedNamespace, MissingArtifact,
-    RegisteredCheckpointWriter, ReservedStream, StateError, StateStore, StreamChunk, StreamWriter,
-    WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
+    CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointObservation,
+    CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
+    CheckpointWrite, DurableCheckpointReplacement, LockedCheckpoint, LockedNamespace,
+    MissingArtifact, RegisteredCheckpointWriter, ReservedStream, StateError, StateStore,
+    StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
 };
 use super::*;
 use crate::artifacts::uri::Uri;
@@ -97,14 +97,6 @@ fn effective_registry(data: &MemoryData) -> HashMap<String, String> {
     });
     bindings::merge_outputs(&data.state, &mut registry);
     registry
-}
-
-fn materialize_memory(data: &MemoryData, state: &mut Map<String, Value>) -> Result<(), StateError> {
-    let name = history::journal_name(history::JOURNAL_SLOT)?;
-    history::materialize_bytes(
-        state,
-        data.blobs.get(name).map(Vec::as_slice).unwrap_or(&[]),
-    )
 }
 
 fn prepare_memory_fork(
@@ -270,6 +262,25 @@ fn bounded_prefix(data: &MemoryData, slot: ReservedStream, end: u64) -> Result<&
         .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
     let end = usize::try_from(end).unwrap_or(usize::MAX).min(bytes.len());
     Ok(&bytes[..end])
+}
+
+struct MemoryObservation<'a> {
+    data: MutexGuard<'a, MemoryData>,
+    checkpoint: CheckpointSnapshot,
+}
+
+impl CheckpointObservation for MemoryObservation<'_> {
+    fn checkpoint(&self) -> &CheckpointSnapshot {
+        &self.checkpoint
+    }
+
+    fn read_prefix(&self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError> {
+        history::journal_name(slot)?;
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(bounded_prefix(&self.data, slot, end)?.to_vec())
+    }
 }
 
 struct MemoryNamespace<'a> {
@@ -555,13 +566,10 @@ impl StateStore for MemoryStore {
     async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError> {
         Ok(self.1.reserve(Box::new(self.clone())).await)
     }
-    fn state_tree(&self) -> Map<String, Value> {
+    fn observe_checkpoint(&self) -> Result<Box<dyn CheckpointObservation + '_>, StateError> {
         let data = self.0.lock().unwrap();
-        let mut state = data.state.clone();
-        if materialize_memory(&data, &mut state).is_err() {
-            history::suppress_failed_replay(&mut state);
-        }
-        state
+        let checkpoint = data.checkpoint()?;
+        Ok(Box::new(MemoryObservation { data, checkpoint }))
     }
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
         self.0.lock().unwrap().checkpoint()

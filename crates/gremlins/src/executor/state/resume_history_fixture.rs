@@ -13,6 +13,8 @@ use tokio::sync::Notify;
 
 use serde_json::{json, Map, Value};
 
+use crate::executor::gremlin::materialize_history;
+
 use super::{
     contracts::{StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER},
     durable,
@@ -236,10 +238,11 @@ impl AttemptPin {
     }
 
     pub(in crate::executor) fn bind_rejected_log_level_assertion(&self) -> impl Fn() + '_ {
-        let baseline = FileSystemStateStore::from_path(self.directory.clone()).state_tree();
+        let baseline =
+            materialize_history(&FileSystemStateStore::from_path(self.directory.clone()));
         move || {
             assert_eq!(
-                FileSystemStateStore::from_path(self.directory.clone()).state_tree(),
+                materialize_history(&FileSystemStateStore::from_path(self.directory.clone())),
                 baseline
             );
         }
@@ -439,7 +442,7 @@ impl AttemptPin {
 
     pub(in crate::executor) fn assert_nonempty_materialized_history(&self) {
         let store = FileSystemStateStore::from_path(self.directory.clone());
-        let tree = store.state_tree();
+        let tree = materialize_history(&store);
         let history = tree
             .get("progress_history")
             .and_then(Value::as_array)

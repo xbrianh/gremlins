@@ -833,7 +833,7 @@ mod tests {
                     .read_to_string(&mut signal)
                     .unwrap();
                 assert_eq!(signal, "ready");
-                let snapshot = store.state_tree();
+                let snapshot = crate::executor::gremlin::materialize_history(store.as_ref());
                 let branches = &snapshot["cursor"]["branches"];
                 assert_eq!(branches["fast"]["done"], true);
                 let branch = &branches["slow"];

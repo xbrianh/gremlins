@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{stage_errors, validate_gremlin_id, Gremlin, InactiveRunClaim};
+use super::{history, stage_errors, validate_gremlin_id, Gremlin, InactiveRunClaim};
 use crate::config;
 use crate::definition::{ResolvedModelSelection, StaticDefinition};
 use crate::executor::checkout::Checkout;
@@ -140,7 +140,7 @@ pub(in crate::executor) async fn publish_rewind(
     companions: &state::contracts::NamespaceCompanions,
 ) -> Result<Box<dyn state::contracts::StateStore + Send + Sync>, Box<dyn std::error::Error>> {
     let mut namespace = source.lock_namespace().await?;
-    let observed = state::locked_planning_projection(namespace.as_mut())?;
+    let observed = history::locked_planning_projection(namespace.as_mut())?;
     if &observed != expected {
         return Err("resume conflict: state changed since planning".into());
     }
@@ -156,7 +156,7 @@ impl Gremlin {
         let id = validate_gremlin_id(id)?;
         let source = state::open(id.as_str()).map_err(|e| e.to_string())?;
         let backing = source.as_ref();
-        let snapshot = state::read_planning_state(backing).map_err(|e| e.to_string())?;
+        let snapshot = history::read_planning_state(backing).map_err(|e| e.to_string())?;
         let bindings = backing.read_bindings().await.map_err(|e| e.to_string())?;
         crate::executor::rewind::recorded_child_seed(snapshot, bindings, path).await
     }
@@ -201,7 +201,7 @@ impl Gremlin {
                 "child selection claim identity mismatch".into(),
             ));
         }
-        let expected = state::read_planning_state(self.state.store_ref()).map_err(|error| {
+        let expected = history::read_planning_state(self.state.store_ref()).map_err(|error| {
             RunError::Message(format!(
                 "gremlin {}: failed to read planning state: {error}",
                 self.id
@@ -375,7 +375,7 @@ impl Gremlin {
         } else {
             None
         };
-        let expected = match state::read_planning_state(self.state.store_ref()) {
+        let expected = match history::read_planning_state(self.state.store_ref()) {
             Ok(expected) => expected,
             Err(error) => {
                 let error = RunError::Message(format!(
@@ -482,7 +482,7 @@ impl Gremlin {
             .map_err(|error| error.into_resume_error(id))?;
         gremlin.install_config(Arc::clone(&cfg));
 
-        let expected_state = state::read_planning_state(gremlin.state.store_ref())
+        let expected_state = history::read_planning_state(gremlin.state.store_ref())
             .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
         let status = snapshot_str(&expected_state, "status");
         if status == "running" {
@@ -780,7 +780,7 @@ mod snapshot_tests {
         .unwrap()
         .clone();
         store.write_state(&original).unwrap();
-        let expected = store.state_tree();
+        let expected = history::materialize(&store);
         assert_eq!(snapshot_str(&expected, "status"), "stopped");
         assert_eq!(snapshot_str(&expected, "stage"), "review");
 
@@ -820,6 +820,6 @@ mod snapshot_tests {
             error.to_string(),
             "resume conflict: state changed since planning"
         );
-        assert_eq!(store.state_tree(), changed);
+        assert_eq!(history::materialize(&store), changed);
     }
 }

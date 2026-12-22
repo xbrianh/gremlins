@@ -59,14 +59,16 @@ fn publish(
     metadata: &Map<String, Value>,
     deletion: Option<ReservedDeletion>,
 ) -> Result<(), String> {
-    let snapshot = store.read_checkpoint().map_err(|error| error.to_string())?;
-    if let Some(expected) = expected {
-        let projection =
-            state::planning_projection(store, &snapshot).map_err(|error| error.to_string())?;
+    let snapshot = if let Some(expected) = expected {
+        let (snapshot, projection) =
+            super::history::read_planning_pair(store).map_err(|error| error.to_string())?;
         if expected != &projection {
             return Err("resume conflict: state changed since planning".into());
         }
-    }
+        snapshot
+    } else {
+        store.read_checkpoint().map_err(|error| error.to_string())?
+    };
     let mut destination = snapshot
         .decode_object()
         .map_err(|error| error.to_string())?;

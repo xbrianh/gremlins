@@ -7,7 +7,7 @@ use crate::executor::state::contracts::{
     DuplicateArtifact, WriterLease,
 };
 use crate::executor::state::projection;
-use crate::executor::state::{merge_outputs, now_stamp, prepare_history_append, OUTPUTS};
+use crate::executor::state::{merge_outputs, now_stamp, OUTPUTS};
 use futures::future::Either;
 
 pub(in crate::executor) enum PublicationBatch {
@@ -400,7 +400,7 @@ impl Gremlin {
         }
         // Before the first stage, bootstrap is still pending. Synthesizing a
         // stage cursor would incorrectly skip bootstrap on launch and recovery.
-        let state = self.state.store_ref().state_tree();
+        let state = history::materialize(self.state.store_ref());
         state.get("parallel_admitted").and_then(Value::as_bool) == Some(true)
             && state
                 .get("progress_history_complete")
@@ -745,7 +745,7 @@ fn plan_entry(
     }
     update_stage_timestamp(state, previous);
     let entry = progress_entry(state, Map::new());
-    prepare_history_append(state, &entry)
+    history::prepare(state, &entry)
 }
 
 /// The history entry records the cursor before its completion transition.
@@ -755,7 +755,7 @@ fn plan_completion(
     outputs: Map<String, Value>,
 ) -> Result<CheckpointAppend, StateError> {
     let entry = progress_entry(state, outputs);
-    let append = prepare_history_append(state, &entry)?;
+    let append = history::prepare(state, &entry)?;
     complete_frame(state, path);
     Ok(append)
 }
@@ -955,13 +955,16 @@ mod tests {
                     "branches": {"child": recorded}}}),
             );
             let before = store.read_checkpoint().unwrap();
-            let history = store.state_tree().get("progress_history").cloned();
+            let history = history::materialize(store).get("progress_history").cloned();
             assert!(matches!(
                 gremlin.initialize_parallel_branch(&path, frame.clone()),
                 Err(StateError::Other(message)) if message == "cursor entry occurrence changed"
             ));
             assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
-            assert_eq!(store.state_tree().get("progress_history").cloned(), history);
+            assert_eq!(
+                history::materialize(store).get("progress_history").cloned(),
+                history
+            );
         }
 
         seed_cursor_snapshot(
@@ -1203,7 +1206,7 @@ mod tests {
         let committed = store.read_checkpoint().unwrap().decode_object().unwrap();
         assert_eq!(committed["cursor"]["branches"]["child"], frame);
         assert_eq!(committed["cursor"]["branches"]["sibling"]["done"], true);
-        let materialized = store.state_tree();
+        let materialized = history::materialize(store);
         assert_eq!(
             materialized["progress_history"]
                 .as_array()

@@ -2,10 +2,10 @@
 use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
 use super::contracts::{check_writer, BlockingWriters, WriterLease};
 use super::contracts::{
-    validate_replacements, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, LockedNamespace,
-    MissingArtifact, NamespaceCompanions, RegisteredCheckpointWriter, ReservedStream, StateError,
-    StateStore, StreamChunk, StreamWriter,
+    validate_replacements, CheckpointAppend, CheckpointObservation, CheckpointReplacement,
+    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
+    LockedNamespace, MissingArtifact, NamespaceCompanions, RegisteredCheckpointWriter,
+    ReservedStream, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
@@ -342,14 +342,11 @@ impl StateStore for FileSystemStateStore {
         Ok(CheckpointWrite::Applied)
     }
 
-    fn state_tree(&self) -> Map<String, Value> {
-        let path = self.state_file();
-        let mut state = read_state_json(Some(&path));
-        // Never expose an incomplete provenance array as complete to rewind.
-        if history::materialize(&path, &mut state).is_err() {
-            history::suppress_failed_replay(&mut state);
-        }
-        state
+    fn observe_checkpoint(&self) -> Result<Box<dyn CheckpointObservation + '_>, StateError> {
+        Ok(Box::new(FileSystemObservation {
+            source: self,
+            checkpoint: self.read_checkpoint()?,
+        }))
     }
 
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError> {
@@ -707,6 +704,25 @@ impl StateStore for FileSystemStateStore {
 
     fn blob_uri_display(&self, name: &str) -> String {
         self.root.path().join(name).display().to_string()
+    }
+}
+
+struct FileSystemObservation<'a> {
+    source: &'a FileSystemStateStore,
+    checkpoint: CheckpointSnapshot,
+}
+
+impl CheckpointObservation for FileSystemObservation<'_> {
+    fn checkpoint(&self) -> &CheckpointSnapshot {
+        &self.checkpoint
+    }
+
+    fn read_prefix(&self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError> {
+        let name = history::journal_name(slot)?;
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self.source.read_stream(name, 0..end)?.bytes)
     }
 }
 

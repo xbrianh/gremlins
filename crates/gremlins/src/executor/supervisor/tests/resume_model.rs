@@ -5,7 +5,6 @@ use super::{spawn_test_actor, TestRegistry};
 use crate::config;
 use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::contracts::StateStore as _;
 use crate::executor::state::{self, AttemptPin};
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
@@ -42,7 +41,9 @@ model-profiles:
 "#;
 
 fn selected_path(dir: &Path) -> PathBuf {
-    let state = state::FileSystemStateStore::from_path(dir.to_path_buf()).state_tree();
+    let state = crate::executor::gremlin::materialize_history(
+        &state::FileSystemStateStore::from_path(dir.to_path_buf()),
+    );
     dir.join("definition-revisions").join(format!(
         "{}.json",
         state["definition_revision"].as_str().unwrap()

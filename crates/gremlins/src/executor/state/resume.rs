@@ -288,6 +288,7 @@ pub(super) fn recover_unlocked(dir: &Path) -> Result<CheckpointRecovery, StateEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::gremlin::materialize_history;
     use crate::executor::gremlin::publication::{initialize, resume};
     use crate::executor::state::contracts::StateStore;
     use crate::executor::state::{
@@ -309,7 +310,7 @@ mod tests {
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         let initial = b"{ \"model\" : \"old\" }\n";
         initialize(&store, initial).unwrap();
-        let expected = store.state_tree();
+        let expected = materialize_history(&store);
         let metadata = json!({"requested_selection":{"model":"new"},"resolved_selection":{"model":"provider/new"}});
         resume(
             &store,
@@ -319,7 +320,7 @@ mod tests {
             metadata.as_object().unwrap(),
         )
         .unwrap();
-        let state = store.state_tree();
+        let state = materialize_history(&store);
         let history = state["definition_history"].as_array().unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(
@@ -336,7 +337,7 @@ mod tests {
                 .unwrap(),
             b"new snapshot"
         );
-        let second = store.state_tree();
+        let second = materialize_history(&store);
         resume(
             &store,
             &second,
@@ -345,7 +346,7 @@ mod tests {
             metadata.as_object().unwrap(),
         )
         .unwrap();
-        let state = store.state_tree();
+        let state = materialize_history(&store);
         let history = state["definition_history"].as_array().unwrap();
         assert_eq!(history.len(), 3);
         assert!(history[0]["predecessor"].is_null());
@@ -387,14 +388,21 @@ mod tests {
             fs::write(dir.path().join("finished"), b"original").unwrap();
             resume(
                 &store,
-                &store.state_tree(),
+                &materialize_history(&store),
                 &Map::new(),
                 definition,
                 &Map::new(),
             )
             .unwrap();
             assert!(!store.exists("finished"));
-            resume(&store, &store.state_tree(), &Map::new(), None, &Map::new()).unwrap();
+            resume(
+                &store,
+                &materialize_history(&store),
+                &Map::new(),
+                None,
+                &Map::new(),
+            )
+            .unwrap();
             assert!(!store.exists("finished"));
             assert_eq!(
                 store.recover_checkpoint().unwrap(),
@@ -410,7 +418,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let store = seed(dir.path());
                 fs::write(dir.path().join("finished"), b"original").unwrap();
-                let expected = store.state_tree();
+                let expected = materialize_history(&store);
                 set_resume_write_failure(Some(fault));
                 let result = resume(
                     &store,
@@ -424,14 +432,14 @@ mod tests {
                 assert!(error.contains("committed"), "{error}");
                 assert!(error.contains("terminal marker"), "{error}");
                 assert!(dir.path().join(JOURNAL).exists());
-                assert_eq!(store.state_tree()["status"], "running");
+                assert_eq!(materialize_history(&store)["status"], "running");
                 assert_eq!(store.exists("finished"), fault == "terminal-marker");
                 // Worker patches do not invalidate the journal's commit evidence.
                 super::super::locked_update(&dir.path().join("state.json"), |state| {
                     state.insert("cost".into(), json!(99));
                 })
                 .unwrap();
-                let committed = store.state_tree();
+                let committed = materialize_history(&store);
                 set_resume_write_failure(Some("terminal-marker"));
                 let recovery = store.recover_checkpoint();
                 set_resume_write_failure(None);
@@ -444,7 +452,7 @@ mod tests {
                     CheckpointRecovery::Recovered
                 );
                 assert!(!reopened.exists("finished"));
-                assert_eq!(reopened.state_tree(), committed);
+                assert_eq!(materialize_history(&reopened), committed);
                 assert_eq!(
                     reopened.recover_checkpoint().unwrap(),
                     CheckpointRecovery::Clean
@@ -464,7 +472,7 @@ mod tests {
                 FileSystemStateStore::from_path(dir.path().to_path_buf())
             };
             fs::write(dir.path().join("finished"), b"original").unwrap();
-            let expected = store.state_tree();
+            let expected = materialize_history(&store);
             set_resume_write_failure(Some("commit-sync"));
             let result = if conditional {
                 resume(
@@ -532,7 +540,7 @@ mod tests {
                 CheckpointRecovery::Recovered
             );
             if conditional {
-                assert_eq!(reopened.state_tree()["status"], "running");
+                assert_eq!(materialize_history(&reopened)["status"], "running");
             }
             assert_eq!(fs::read(&checkpoint).unwrap(), successor);
             assert_eq!(
@@ -556,8 +564,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = seed(dir.path());
         fs::create_dir(dir.path().join("finished")).unwrap();
-        let error =
-            resume(&store, &store.state_tree(), &Map::new(), None, &Map::new()).unwrap_err();
+        let error = resume(
+            &store,
+            &materialize_history(&store),
+            &Map::new(),
+            None,
+            &Map::new(),
+        )
+        .unwrap_err();
         assert!(error.contains("committed"));
         assert!(dir.path().join(JOURNAL).exists());
         fs::remove_dir(dir.path().join("finished")).unwrap();
@@ -577,7 +591,7 @@ mod tests {
         fs::create_dir(dir.path().join("definition.json")).unwrap();
         let error = resume(
             &store,
-            &store.state_tree(),
+            &materialize_history(&store),
             &Map::new(),
             Some(b"successor"),
             &Map::new(),
@@ -628,7 +642,7 @@ mod tests {
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         initialize(&store, b"initial").unwrap();
         assert_eq!(
-            store.state_tree()["definition_history"]
+            materialize_history(&store)["definition_history"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -644,7 +658,7 @@ mod tests {
         PUBLICATION_BOUNDARY.with(|hook| {
             *hook.borrow_mut() = Some(|dir, boundary| {
                 let store = FileSystemStateStore::from_path(dir.to_path_buf());
-                let state = store.state_tree();
+                let state = materialize_history(&store);
                 let bytes = crate::executor::gremlin::definition_bytes_from_store(&store).unwrap();
                 // The alias is still old on both sides of the state commit.
                 assert_eq!(
@@ -664,7 +678,7 @@ mod tests {
         });
         let result = resume(
             &store,
-            &store.state_tree(),
+            &materialize_history(&store),
             json!({"status":"running"}).as_object().unwrap(),
             Some(b"new snapshot"),
             &Map::new(),
@@ -684,14 +698,14 @@ mod tests {
         set_resume_write_failure(Some("alias"));
         let result = resume(
             &store,
-            &store.state_tree(),
+            &materialize_history(&store),
             json!({"status":"running"}).as_object().unwrap(),
             Some(b"new snapshot"),
             &Map::new(),
         );
         set_resume_write_failure(None);
         result.unwrap();
-        assert_eq!(store.state_tree()["status"], "running");
+        assert_eq!(materialize_history(&store)["status"], "running");
         assert_eq!(
             fs::read(dir.path().join("definition.json")).unwrap(),
             br#"{"model":"old"}"#
@@ -721,13 +735,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = seed(dir.path());
         initialize(&store, b"revision A").unwrap();
-        let predecessor = store.state_tree()["definition_revision"].clone();
+        let predecessor = materialize_history(&store)["definition_revision"].clone();
         fs::write(dir.path().join("finished"), b"predecessor completion").unwrap();
 
         set_resume_write_failure(Some(fault));
         let result = resume(
             &store,
-            &store.state_tree(),
+            &materialize_history(&store),
             json!({"status":"running"}).as_object().unwrap(),
             Some(b"revision B"),
             &Map::new(),
@@ -742,7 +756,7 @@ mod tests {
             assert!(!store.exists("finished"));
             fs::write(dir.path().join("finished"), b"fresh worker completion\n").unwrap();
         }
-        let committed = store.state_tree();
+        let committed = materialize_history(&store);
         assert_ne!(committed["definition_revision"], predecessor);
         let journal: Value =
             serde_json::from_slice(&fs::read(dir.path().join(JOURNAL)).unwrap()).unwrap();
@@ -776,7 +790,7 @@ mod tests {
                 b"fresh worker completion\n"
             );
         }
-        let recovered = reopened.state_tree();
+        let recovered = materialize_history(&reopened);
         assert_eq!(
             recovered["definition_revision"],
             committed["definition_revision"]
@@ -826,9 +840,9 @@ mod tests {
             store.recover_checkpoint().unwrap(),
             CheckpointRecovery::Recovered
         );
-        assert_eq!(store.state_tree()["cost"], 99);
+        assert_eq!(materialize_history(&store)["cost"], 99);
         assert_eq!(
-            store.state_tree()[PUBLICATION_ID],
+            materialize_history(&store)[PUBLICATION_ID],
             serde_json::from_str::<Value>(&original).unwrap()[PUBLICATION_ID]
         );
         assert_eq!(
@@ -844,14 +858,14 @@ mod tests {
             let store = seed(dir.path());
             resume(
                 &store,
-                &store.state_tree(),
+                &materialize_history(&store),
                 json!({"status":"running"}).as_object().unwrap(),
                 definition,
                 &Map::new(),
             )
             .unwrap();
-            assert_eq!(store.state_tree()["cost"], 7);
-            assert_eq!(store.state_tree()["status"], "running");
+            assert_eq!(materialize_history(&store)["cost"], 7);
+            assert_eq!(materialize_history(&store)["status"], "running");
             assert_eq!(
                 store.recover_checkpoint().unwrap(),
                 CheckpointRecovery::Clean
@@ -869,7 +883,7 @@ mod tests {
             set_resume_write_failure(Some(fault));
             let result = resume(
                 &store,
-                &store.state_tree(),
+                &materialize_history(&store),
                 json!({"status":"running"}).as_object().unwrap(),
                 Some(br#"{"model":"new"}"#),
                 &Map::new(),
@@ -892,13 +906,19 @@ mod tests {
     fn generic_writes_ignore_resume_metadata_fault() {
         let dir = tempfile::tempdir().unwrap();
         let store = seed(dir.path());
-        let mut checkpoint = store.state_tree();
+        let mut checkpoint = materialize_history(&store);
         checkpoint.insert("cost".into(), json!(8));
         let fields = json!({"status":"running"}).as_object().unwrap().clone();
         set_resume_write_failure(Some("metadata"));
         let write = store.write_state(&checkpoint);
         let atomic = super::super::atomic_write_json(&dir.path().join("state.json"), &checkpoint);
-        let publication = resume(&store, &store.state_tree(), &fields, None, &Map::new());
+        let publication = resume(
+            &store,
+            &materialize_history(&store),
+            &fields,
+            None,
+            &Map::new(),
+        );
         set_resume_write_failure(None);
         write.unwrap();
         atomic.unwrap();
