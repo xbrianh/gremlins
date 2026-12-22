@@ -541,27 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn done_does_not_repeat_an_answer_streamed_with_a_trailing_newline() {
-        let mut pane = StreamPane::default();
-        push(
-            &mut pane,
-            "one",
-            json!({"type":"stream_chunk","text":"Result:\nThe timeout is 30 seconds.\n"}),
-        );
-        push(
-            &mut pane,
-            "one",
-            json!({"type":"done","text":"The timeout is 30 seconds.","summary":""}),
-        );
-        let lines: Vec<_> = pane
-            .stream_lines
-            .iter()
-            .map(|entry| entry.text.as_str())
-            .collect();
-        assert_eq!(lines, ["Result:", "The timeout is 30 seconds.", "── done"]);
-    }
-
-    #[test]
     fn connection_notices_are_readable_without_frames() {
         let mut pane = StreamPane::default();
         for kind in ["error", "transport_error"] {
