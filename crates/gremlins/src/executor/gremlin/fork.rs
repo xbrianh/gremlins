@@ -18,10 +18,9 @@ use crate::model_uri::ModelURI;
 impl Gremlin {
     /// Compute the complete child model scope before fork commands can run.
     pub(in crate::executor) fn parallel_child_scope(&self, usage_scope: &str) -> String {
-        crate::executor::stage_boundary::stage_key(
-            &self.state.read_str("model_stage_prefix"),
-            usage_scope,
-        )
+        let checkpoint = super::raw_checkpoint(self.state.as_ref());
+        let prefix = super::scalar_string(checkpoint.get("model_stage_prefix"));
+        crate::executor::stage_boundary::stage_key(&prefix, usage_scope)
     }
 
     pub(super) async fn select_child_inputs(

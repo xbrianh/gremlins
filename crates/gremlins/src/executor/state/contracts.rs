@@ -817,11 +817,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// persistence beyond their lifetime.
     fn delete_blob(&self, name: &str) -> Result<(), StateError>;
 
-    // --- reads ---
-
-    /// Lock-free snapshot read. Falsy values read as `""`.
-    fn read_str(&self, field: &str) -> String;
-
     // --- writes ---
 
     /// Conditionally publish complete companion blobs, then the complete checkpoint.

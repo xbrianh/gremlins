@@ -57,6 +57,7 @@ mod fork;
 mod land;
 mod launch;
 mod progress;
+mod projection;
 #[cfg(test)]
 mod supervisor_fixtures;
 #[cfg(test)]
@@ -137,6 +138,27 @@ fn raw_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
         .read_checkpoint()
         .and_then(|snapshot| snapshot.decode_object())
         .unwrap_or_default()
+}
+
+fn scalar_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) if value.as_f64() != Some(0.0) => value.to_string(),
+        Some(Value::Bool(true)) => "True".into(),
+        _ => String::new(),
+    }
+}
+
+fn recorded_parent_id(store: &dyn StateStore) -> String {
+    scalar_string(raw_checkpoint(store).get("parent_id"))
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn assert_current_projection(store: &dyn StateStore) {
+    let root = store.read_checkpoint().unwrap().decode_object().unwrap();
+    assert_eq!(projection::root_stage(&root), Some("current"));
+    let path = store.read_checkpoint().unwrap().decode_object().unwrap();
+    assert_eq!(projection::model_path(&path).as_deref(), Some("current"));
 }
 
 fn definition_snapshot_from_store(
@@ -731,7 +753,7 @@ pub(in crate::executor) struct TerminalOwner {
 }
 
 fn recorded_model_label(store: &dyn StateStore) -> Option<String> {
-    let model = store.read_str("model");
+    let model = scalar_string(raw_checkpoint(store).get("model"));
     (!model.is_empty()).then_some(model)
 }
 
@@ -1170,7 +1192,7 @@ impl Gremlin {
     ) -> Result<String, String> {
         let id = claim.id();
         let state = state::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
-        let status = state.read_str("status");
+        let status = scalar_string(raw_checkpoint(state.as_ref()).get("status"));
         if status != "done" && status != "stopped" {
             return Err(format!(
                 "gremlin {id}: status is {status:?} — artifact writes require done or stopped"
@@ -1565,7 +1587,10 @@ impl Gremlin {
                 .map(ModelURI::model)
                 .unwrap_or(""),
         );
-        subs.insert("kind".to_string(), self.state.read_str("kind"));
+        subs.insert(
+            "kind".to_string(),
+            scalar_string(raw_checkpoint(self.state.as_ref()).get("kind")),
+        );
         subs
     }
 }
@@ -1837,6 +1862,34 @@ mod tests {
             .unwrap();
         gremlin.admit_relaunch_claimed(&claim).unwrap();
         assert!(!view.is_finished(), "finished checks must not be cached");
+    }
+
+    #[test]
+    fn recorded_model_labels_match_across_backings() {
+        fn scenario(store: &dyn StateStore) {
+            for (value, expected) in [
+                (serde_json::json!(true), Some("True")),
+                (serde_json::json!(-7), Some("-7")),
+                (serde_json::json!(0), None),
+            ] {
+                let snapshot = store.read_checkpoint().unwrap();
+                let mut tree = snapshot.decode_object().unwrap();
+                tree.insert("model".into(), value);
+                assert_eq!(
+                    store
+                        .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&tree).unwrap())
+                        .unwrap(),
+                    CheckpointWrite::Applied,
+                );
+                assert_eq!(recorded_model_label(store).as_deref(), expected);
+            }
+        }
+
+        let _sandbox = Sandbox::new();
+        let filesystem = state::create("gr-model-labels", &Map::new(), false).unwrap();
+        let directoryless = state::directoryless_store();
+        scenario(filesystem.as_ref());
+        scenario(&directoryless);
     }
 
     fn seed_terminal_identity(store: &dyn StateStore) {

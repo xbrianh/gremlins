@@ -43,7 +43,7 @@ impl Gremlin {
         if self.workdir.is_none() || resume_from.is_some() || self.resume_cursor.is_some() {
             return Ok(());
         }
-        let is_fork = !self.state.read_str("parent_id").is_empty();
+        let is_fork = !super::recorded_parent_id(self.state.as_ref()).is_empty();
         let bootstrap = self.definition.bootstrap();
         let has_bootstrap = !bootstrap.cmds.is_empty()
             || (!is_fork

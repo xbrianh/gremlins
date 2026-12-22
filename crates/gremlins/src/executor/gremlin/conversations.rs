@@ -1,4 +1,4 @@
-use super::Gremlin;
+use super::{projection, Gremlin};
 use crate::clients::conversation::{Conversation, RetainedContent};
 use crate::executor::chat_conversation::{
     chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
@@ -74,15 +74,9 @@ impl Gremlin {
         let scope = if Self::checkpoint_is_chat(&checkpoint) {
             Scope::Chat
         } else {
-            let path = match crate::executor::state::projection::borrowed_field(
-                &checkpoint,
-                "model_stage_path",
-            ) {
-                Some(serde_json::Value::String(path)) if !path.is_empty() => {
-                    Some(pipeline_conversation_uri(&self.loop_iter, &path))
-                }
-                _ => None,
-            };
+            let path = projection::model_path(&checkpoint)
+                .filter(|path| !path.is_empty())
+                .map(|path| pipeline_conversation_uri(&self.loop_iter, &path));
             Scope::Pipeline(path)
         };
         if self.resume_cursor.is_none() {

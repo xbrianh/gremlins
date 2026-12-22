@@ -96,7 +96,6 @@ pub(crate) mod memory_store;
 mod parallel_fixture;
 #[cfg(test)]
 mod progress_tests;
-pub(crate) mod projection;
 #[cfg(test)]
 mod publication_tests;
 #[cfg(test)]
@@ -413,15 +412,15 @@ mod tests {
     }
 
     #[test]
-    fn field_reads_after_disk_write() {
+    fn opened_store_reads_replaced_cursor() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
             let store = open("gr-test").unwrap();
             let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
             assert_eq!(
-                projection::borrowed_field(&candidate, "stage"),
-                Some("implement".into())
+                candidate.get("cursor"),
+                Some(&serde_json::json!({"name": "implement", "type": "agent", "done": false}))
             );
             candidate.insert(
                 "cursor".into(),
@@ -437,8 +436,8 @@ mod tests {
             let fresh = store.read_checkpoint().expect("read updated checkpoint");
             let updated = fresh.decode_object().expect("decode updated checkpoint");
             assert_eq!(
-                projection::borrowed_field(&updated, "stage"),
-                Some("review".into())
+                updated.get("cursor"),
+                Some(&serde_json::json!({"name": "review", "type": "agent", "done": false}))
             );
             let _ = sf;
         });
@@ -835,7 +834,15 @@ mod tests {
             )
             .unwrap();
             let store = open("existing").unwrap();
-            assert_eq!(store.read_str("stage"), "done");
+            let checkpoint = store
+                .read_checkpoint()
+                .expect("read existing checkpoint")
+                .decode_object()
+                .expect("decode existing checkpoint");
+            assert_eq!(
+                checkpoint.get("cursor"),
+                Some(&serde_json::json!({"name": "done", "type": "done", "done": true}))
+            );
             assert_eq!(store.state_uri_display(), state_dir.display().to_string());
             let _ = sandbox;
         });
@@ -936,13 +943,7 @@ mod tests {
             store.read_registry_strict().await.unwrap()["artifact://out"],
             "binding"
         );
-        for field in ["stage", "model_stage_path"] {
-            let checkpoint = store.read_checkpoint().unwrap().decode_object().unwrap();
-            assert_eq!(
-                projection::string(projection::field(checkpoint, field)),
-                "current"
-            );
-        }
+        crate::executor::gremlin::assert_current_projection(&store);
         stage_error_record(&store, "other", "measured bail");
         assert_eq!(
             stage_error_current(&store).unwrap()["detail"],
@@ -1838,12 +1839,16 @@ mod tests {
                         forked.state_uri_display().ends_with(&expected),
                         "{name}: next attempt"
                     );
-                    assert_eq!(forked.read_str("stage"), target_stage, "{name}: stage");
                     let child = forked
                         .read_checkpoint()
                         .expect("read published child checkpoint")
                         .decode_object()
                         .expect("decode published child checkpoint");
+                    assert_eq!(
+                        child.get("cursor"),
+                        Some(&serde_json::json!({"name": target_stage, "type": "agent", "done": false})),
+                        "{name}: cursor"
+                    );
                     let parent = store
                         .read_checkpoint()
                         .expect("read original parent checkpoint")

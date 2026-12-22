@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::projection;
+
 use crate::usage::RunUsage;
 
 use crate::executor::{
@@ -132,7 +134,7 @@ impl GremlinStatus {
         status: String,
     ) -> Self {
         let mut projected = tree.clone();
-        state::projection::project(&mut projected);
+        projection::project(&mut projected);
         let tree = &projected;
         let definition = definition_name(tree);
         Self {
@@ -297,8 +299,7 @@ pub fn list_runs() -> Vec<RunListing> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let root_stage =
-            state::projection::string(state::projection::borrowed_field(&tree, "stage"));
+        let root_stage = projection::root_stage(&tree).unwrap_or_default().to_owned();
         runs.push(RunListing {
             view,
             root_stage,

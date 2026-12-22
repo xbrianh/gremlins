@@ -17,7 +17,7 @@ use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
 use super::durable::{blob_fault, BlobFault, BlobOperation};
 use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
-use super::{history, projection, resume};
+use super::{history, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
 use serde_json::{Map, Value};
@@ -457,21 +457,6 @@ impl StateStore for FileSystemStateStore {
             BlobOperation::Delete,
         )?;
         Ok(())
-    }
-
-    fn read_str(&self, field: &str) -> String {
-        let sf = self.state_file();
-        if !sf.exists() {
-            return String::new();
-        }
-        let mut data = read_state_json(Some(&sf));
-        projection::project(&mut data);
-        match data.get(field) {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) if n.as_f64() != Some(0.0) => n.to_string(),
-            Some(Value::Bool(true)) => "True".into(),
-            _ => String::new(),
-        }
     }
 
     async fn replace_checkpoint_with_replacements(

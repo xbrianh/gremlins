@@ -755,16 +755,6 @@ impl StateStore for MemoryStore {
     fn blob_uri_display(&self, name: &str) -> String {
         format!("memory-blob:{:p}/{name}", Arc::as_ptr(&self.0))
     }
-    fn read_str(&self, field: &str) -> String {
-        self.0
-            .lock()
-            .unwrap()
-            .state
-            .get(field)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    }
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
         blob_names::validate_blob_write_name(name)?;
         let mut data = self.0.lock().unwrap();

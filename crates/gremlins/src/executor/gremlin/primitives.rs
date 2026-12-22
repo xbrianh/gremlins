@@ -11,7 +11,7 @@ use crate::executor::exec_runner::{exec_prepare_err, prepare_exec, ExecPrepared}
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 
-use super::Gremlin;
+use super::{projection, Gremlin};
 
 impl Gremlin {
     pub(crate) fn resolve_model_spec(
@@ -26,10 +26,11 @@ impl Gremlin {
                 .read_checkpoint()
                 .and_then(|snapshot| snapshot.decode_object())
                 .unwrap_or_default();
-            let path = crate::executor::state::projection::string(
-                crate::executor::state::projection::field(checkpoint, "model_stage_path"),
-            );
-            let path = if path.is_empty() { stage.name() } else { &path };
+            let path = projection::model_path(&checkpoint);
+            let path = path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+                .unwrap_or(stage.name());
             return ModelURI::parse(selection.model_for_stage(path))
                 .map_err(|error| RunError::stage_failed(stage.name(), error));
         }

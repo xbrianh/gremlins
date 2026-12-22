@@ -483,7 +483,7 @@ impl Gremlin {
 
         let expected_state = history::read_planning_state(gremlin.state.as_ref())
             .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
-        let status = snapshot_str(&expected_state, "status");
+        let status = super::scalar_string(expected_state.get("status"));
         if status == "running" {
             return Err(format!("gremlin {id} is already running — use stop first"));
         }
@@ -522,7 +522,7 @@ impl Gremlin {
             .map_err(|error| format!("gremlin {id}: {error}"))?;
 
         let mut running = serde_json::Map::new();
-        let current_attempt = snapshot_str(&expected_state, "attempt");
+        let current_attempt = super::scalar_string(expected_state.get("attempt"));
         running.extend(serde_json::json!({
             "status": "running", "ended_at": null, "exit_code": null,
             "pid": std::process::id(), "pid_recorded_at": state::now_stamp(),
@@ -602,17 +602,8 @@ impl Gremlin {
         if let Some((model, _)) = replacement {
             gremlin.model_override = Some(model);
         }
-        let definition_name = snapshot_str(&expected_state, "kind");
+        let definition_name = super::scalar_string(expected_state.get("kind"));
         Ok((gremlin, resume_stage, definition_name))
-    }
-}
-
-fn snapshot_str(snapshot: &serde_json::Map<String, Value>, field: &str) -> String {
-    match snapshot.get(field) {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) if n.as_f64() != Some(0.0) => n.to_string(),
-        Some(Value::Bool(true)) => "True".into(),
-        _ => String::new(),
     }
 }
 
@@ -620,7 +611,7 @@ fn snapshot_has_bail(
     store: &dyn state::contracts::StateStore,
     snapshot: &serde_json::Map<String, Value>,
 ) -> Result<bool, String> {
-    let attempt = snapshot_str(snapshot, "attempt");
+    let attempt = super::scalar_string(snapshot.get("attempt"));
     if attempt.is_empty() {
         return Ok(false);
     }
@@ -800,8 +791,8 @@ mod snapshot_tests {
             .install(&serde_json::to_vec(&original).unwrap())
             .unwrap();
         let expected = history::materialize(&store);
-        assert_eq!(snapshot_str(&expected, "status"), "stopped");
-        assert_eq!(snapshot_str(&expected, "stage"), "review");
+        assert_eq!(expected["status"], "stopped");
+        assert_eq!(expected["stage"], "review");
 
         stage_errors::record(&store, "other", "old attempt");
         assert!(snapshot_has_bail(&store, &expected).unwrap());
@@ -825,8 +816,8 @@ mod snapshot_tests {
         // Bail lookup and all planning fields remain tied to the original attempt.
         assert!(snapshot_has_bail(&store, &expected).unwrap());
         assert!(stage_errors::current(&store).is_none());
-        assert_eq!(snapshot_str(&expected, "attempt"), "1");
-        assert_eq!(snapshot_str(&expected, "kind"), "pipeline");
+        assert_eq!(super::super::scalar_string(expected.get("attempt")), "1");
+        assert_eq!(expected["kind"], "pipeline");
         let fields = serde_json::json!({"status": "running"})
             .as_object()
             .unwrap()

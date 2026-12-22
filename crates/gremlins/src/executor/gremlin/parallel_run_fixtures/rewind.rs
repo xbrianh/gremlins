@@ -78,7 +78,8 @@ impl Gremlin {
                 .unwrap(),
             [0x00, 0xff, 0x80, 0x41, 0x0a]
         );
-        assert_eq!(self.state.read_str("id"), id);
+        let checkpoint = super::super::raw_checkpoint(self.state.as_ref());
+        assert_eq!(super::super::scalar_string(checkpoint.get("id")), id);
     }
 
     pub(in crate::executor) async fn mutate_selected_rewind_child(&self) {

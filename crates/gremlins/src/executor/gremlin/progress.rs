@@ -6,7 +6,6 @@ use crate::executor::state::contracts::{
     ArtifactRead, CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointSnapshot,
     DuplicateArtifact, WriterLease,
 };
-use crate::executor::state::projection;
 use crate::executor::state::{merge_outputs, now_stamp, OUTPUTS};
 use futures::future::Either;
 
@@ -685,18 +684,14 @@ fn progress_entry(state: &Map<String, Value>, outputs: Map<String, Value>) -> Va
     serde_json::json!({"cursor": cursor, "outputs": outputs})
 }
 
-fn stage_path(state: &Map<String, Value>) -> Option<Value> {
-    projection::borrowed_field(state, "model_stage_path")
-}
-
-fn update_stage_timestamp(state: &mut Map<String, Value>, previous: Option<Value>) {
-    if stage_path(state) != previous {
+fn update_stage_timestamp(state: &mut Map<String, Value>, previous: Option<String>) {
+    if projection::model_path(state) != previous {
         state.insert("stage_updated_at".into(), now_stamp().into());
     }
 }
 
 fn complete_frame(state: &mut Map<String, Value>, path: &[String]) {
-    let previous = stage_path(state);
+    let previous = projection::model_path(state);
     advance_frame(state, path);
     update_stage_timestamp(state, previous);
 }
@@ -734,7 +729,7 @@ fn plan_entry(
     path: &[String],
     frame: Value,
 ) -> Result<CheckpointAppend, StateError> {
-    let previous = stage_path(state);
+    let previous = projection::model_path(state);
     if let Some((last, parent)) = path.split_last() {
         let parent = frame_mut(state, parent)
             .and_then(Value::as_object_mut)
