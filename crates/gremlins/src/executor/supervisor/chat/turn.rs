@@ -39,7 +39,6 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
 use crate::definition::ChatDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind};
-use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
 #[cfg(test)]
@@ -515,11 +514,7 @@ async fn run_turn(
         })
         .await;
 
-    // Invalidate the per-turn artifact so a stale `conversation/NNNN.json`
-    // from an abandoned branch is not loaded by `run_agent`.
-    if let Some(turn_num) = chat_conversation::chat_turn_from_stage_name(stage.name()) {
-        chat_conversation::clear_chat_turn_artifact(gremlin.state.store_ref(), turn_num).await;
-    }
+    gremlin.invalidate_chat_turn(stage.name()).await;
 
     // Surface unresolved skill names as a non-fatal warning.
     if !unresolved_skills.is_empty() {
@@ -636,6 +631,7 @@ pub(crate) async fn handle_cancel_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::chat_conversation;
 
     fn emit_request(id: &str, request: &str, tokens: u64) {
         let usage = serde_json::from_value(serde_json::json!({

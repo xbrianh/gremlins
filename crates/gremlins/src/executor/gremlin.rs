@@ -79,6 +79,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
+use super::chat_conversation::{
+    chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
+};
 use super::run::RunCompletion;
 use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
@@ -550,6 +553,41 @@ enum TerminalMode {
     },
 }
 
+/// Exact turn cleanup retained outside the stage task when the worker is lost.
+pub(in crate::executor) struct ChatTurnCleanup {
+    turn: Option<usize>,
+    id: GremlinId,
+    store: Arc<dyn StateStore + Send + Sync>,
+    accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
+}
+
+impl ChatTurnCleanup {
+    pub(in crate::executor) async fn flush_accounting(&self) -> Result<(), StateError> {
+        match self.accounting.get() {
+            Some(collector) => collector.flush().await,
+            None => Ok(()),
+        }
+    }
+
+    pub(in crate::executor) fn report_run_error(&self, detail: &str) {
+        Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
+    }
+
+    pub(in crate::executor) async fn finalize_replacement(&self) {
+        if let Some(turn) = self.turn {
+            if let Err(error) = finalize_chat_conversation_turn(self.store.as_ref(), turn).await {
+                log::warn!("chat: failed to reclaim superseded conversation payloads: {error}");
+            }
+        }
+    }
+
+    pub(in crate::executor) async fn discard_artifact(&self) {
+        if let Some(turn) = self.turn {
+            clear_chat_turn_artifact(self.store.as_ref(), turn).await;
+        }
+    }
+}
+
 /// Terminal authority retained by membership even when abort destroys the worker.
 pub(in crate::executor) struct TerminalOwner {
     id: GremlinId,
@@ -663,6 +701,21 @@ impl TerminalOwner {
 }
 
 impl Gremlin {
+    pub(in crate::executor) async fn invalidate_chat_turn(&self, stage_name: &str) {
+        if let Some(turn) = chat_turn_from_stage_name(stage_name) {
+            clear_chat_turn_artifact(self.state.store_ref(), turn).await;
+        }
+    }
+
+    pub(in crate::executor) fn bind_chat_turn_cleanup(&self, stage_name: &str) -> ChatTurnCleanup {
+        ChatTurnCleanup {
+            turn: chat_turn_from_stage_name(stage_name),
+            id: self.id.clone(),
+            store: self.state.store_handle(),
+            accounting: Arc::clone(&self.accounting),
+        }
+    }
+
     /// Decode the launching worker's saved policy; absent or invalid means no override.
     pub(in crate::executor) fn persisted_log_level(&self) -> Option<crate::events::RunLogLevel> {
         let checkpoint = self
@@ -708,11 +761,7 @@ impl Gremlin {
     }
 
     /// Persist the first stage error and emit one correlated line per report.
-    pub(in crate::executor) fn record_run_error(
-        id: &str,
-        store: &Arc<dyn StateStore + Send + Sync>,
-        detail: &str,
-    ) {
+    fn record_run_error(id: &str, store: &Arc<dyn StateStore + Send + Sync>, detail: &str) {
         stage_errors::record(store.as_ref(), "other", detail);
         crate::events::emit_corr_event(
             &crate::events::CorrId::new().with_run(id),

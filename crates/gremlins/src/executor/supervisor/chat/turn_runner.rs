@@ -10,7 +10,6 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::tools::background_commands::NoticeReceipt;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
-use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::run::run_chat_stage_with_client;
 use crate::executor::stage_boundary::StageInvocation;
@@ -131,10 +130,7 @@ impl TurnRunner {
         // Lossless/unbounded bookkeeping, independent of lossy display readers.
         // Subscribe before spawning so neither skills nor Done can be lost.
         let (subscriber, mut rx) = subscribe_run(&self.id);
-        let turn_num = chat_conversation::chat_turn_from_stage_name(stage.name());
-        // Retain these outside the stage task: panic/abort drops its Gremlin.
-        let accounting = Arc::clone(&gremlin.accounting);
-        let store = gremlin.state.store_handle();
+        let cleanup = gremlin.bind_chat_turn_cleanup(stage.name());
         let production = StageProducer {
             invocation: Some(invocation),
             _lifetime: self.producer.as_ref().expect("admitted turn").clone(),
@@ -180,11 +176,7 @@ impl TurnRunner {
 
         // Joining stops every producer before the collector's final cut, even
         // when the stage panicked and cannot return its Gremlin.
-        let accounting_error = if let Some(collector) = accounting.get() {
-            collector.flush().await.err()
-        } else {
-            None
-        };
+        let accounting_error = cleanup.flush_accounting().await.err();
         let (gremlin, mut end) = self.classify_task_result(result, saw_done);
         let lost_worker = gremlin.is_none();
         if lost_worker {
@@ -192,18 +184,11 @@ impl TurnRunner {
         }
         if let Some(error) = accounting_error {
             let message = format!("accounting flush failed: {error}");
-            Gremlin::record_run_error(&self.id, &store, &message);
+            cleanup.report_run_error(&message);
             end = TurnEnd::Failed(message);
         }
         if matches!(end, TurnEnd::Complete) {
-            if let Some(turn_num) = turn_num {
-                if let Err(error) =
-                    chat_conversation::finalize_chat_conversation_turn(store.as_ref(), turn_num)
-                        .await
-                {
-                    log::warn!("chat: failed to reclaim superseded conversation payloads: {error}");
-                }
-            }
+            cleanup.finalize_replacement().await;
         }
         let discard = match &end {
             TurnEnd::Complete => false,
@@ -214,9 +199,7 @@ impl TurnRunner {
         };
         if discard {
             self.restore_notices();
-            if let Some(turn_num) = turn_num {
-                chat_conversation::clear_chat_turn_artifact(store.as_ref(), turn_num).await;
-            }
+            cleanup.discard_artifact().await;
         }
         if let Some(mut gremlin) = gremlin {
             if !matches!(end, TurnEnd::Complete) {
@@ -311,7 +294,7 @@ impl TurnRunner {
             Ok(()) => message.to_string(),
             Err(error) => {
                 let detail = format!("{message}; accounting flush failed: {error}");
-                Gremlin::record_run_error(&self.id, &gremlin.state.store_handle(), &detail);
+                gremlin.report_run_error(&detail);
                 detail
             }
         };
