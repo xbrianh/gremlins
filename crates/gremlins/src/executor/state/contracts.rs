@@ -852,14 +852,15 @@ pub trait StateStore: Send + Sync + Debug {
     /// distinct from `rewind_state`, the rewind target for the new attempt.
     /// `keys` select the artifacts retained in that attempt. Optional `definition`
     /// carries assigned immutable replacement bytes; `None` inherits the selected archive.
-    /// The prepared destination checkpoint is written without edits.
+    /// `rewind_state` must encode a JSON object. The prepared destination
+    /// checkpoint bytes are written without edits or reserialization.
     /// Supporting backends compare the source against `expected` and reject
     /// stale state before publishing the new attempt.
     async fn fork_to_stage_conditional(
         &self,
         _expected: &Map<String, Value>,
         _keys: &[String],
-        _rewind_state: &Map<String, Value>,
+        _rewind_state: &[u8],
         _definition: Option<&DefinitionRevisionPayload>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         Err("conditional stage fork is unsupported by this state store".into())

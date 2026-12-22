@@ -152,15 +152,20 @@ active invocations and inherits the exact source revision/history (including abs
 The same pure revision preparation code appends assigned replacement history and
 mints publication IDs without invoking live publication. An opaque payload pairs
 the assigned revision ID with the original immutable bytes. Preparation failure
-returns the predecessor without staging or writes.
+returns the predecessor without staging or writes. After all edits, Gremlin encodes
+the complete destination object once into owned JSON bytes for storage.
 
 Filesystem rewind prepares a hidden successor while holding the source lock through
 promotion. It validates the whole materialized source and predecessor archive even
 for replacements, carries the archive tree, and persists supplied assigned bytes
 without clobbering. Storage writes the supplied checkpoint without edits or successor
-ID/history generation. Hidden preparation never uses the live recovery journal: it
-durably installs the replacement alias and one final checkpoint before
-registry path rewriting and atomic attempt promotion. Any staging failure removes
+ID/history generation. Storage validates that the supplied bytes encode a JSON
+object after locked source recovery and comparison, without reserialization.
+Hidden preparation never uses the live recovery journal. Registry bindings for the
+final location, archives and aliases are prepared before the final checkpoint.
+Both inherited and replacement checkpoints install the exact supplied bytes with
+file and directory sync barriers before atomic attempt promotion; inheritance
+uses ordinary file mode and replacement uses private mode. Any staging failure removes
 the hidden attempt and prevents dispatch. Inherited rewinds carry committed archive
 bytes, not the editable alias. Visible initialization and resume retain journaled
 publication, including deferred alias repair after a committed live publication.

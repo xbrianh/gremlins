@@ -97,13 +97,7 @@ pub(in crate::executor) fn prepare_rewind_destination(
     expected: &serde_json::Map<String, Value>,
     planned: &serde_json::Map<String, Value>,
     replacement: Option<&[u8]>,
-) -> Result<
-    (
-        serde_json::Map<String, Value>,
-        Option<state::contracts::DefinitionRevisionPayload>,
-    ),
-    String,
-> {
+) -> Result<(Vec<u8>, Option<state::contracts::DefinitionRevisionPayload>), String> {
     let mut destination = planned.clone();
     destination.remove(state::contracts::ACTIVE_INVOCATIONS);
     for field in ["definition_revision", "definition_history"] {
@@ -120,7 +114,8 @@ pub(in crate::executor) fn prepare_rewind_destination(
             Ok::<_, String>(state::contracts::DefinitionRevisionPayload::new(id, bytes))
         })
         .transpose()?;
-    Ok((destination, payload))
+    let checkpoint = serde_json::to_vec(&destination).map_err(|error| error.to_string())?;
+    Ok((checkpoint, payload))
 }
 
 impl Gremlin {

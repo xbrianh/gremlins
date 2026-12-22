@@ -1871,7 +1871,7 @@ mod tests {
         for (name, id, initial_stage, target_stage) in cases {
             with_sandbox(None, |sandbox| {
                 let rt = tokio::runtime::Runtime::new().unwrap();
-                rt.block_on(async {
+                let (store, source, mut prepared, payload) = rt.block_on(async {
                     let mut initial = Map::new();
                     initial.insert("id".into(), Value::String(id.into()));
                     initial.insert(
@@ -1924,6 +1924,55 @@ mod tests {
                         &source, &rewind, None,
                     )
                     .unwrap();
+                    (store, source, prepared, payload)
+                });
+
+                if name == "preserved_keys" {
+                    use super::durable::{with_replace_probe, ReplaceFault};
+
+                    prepared = [b" \n\t".as_slice(), &prepared, b"\r\n "].concat();
+                    let siblings = || {
+                        std::fs::read_dir(store.root_dir().parent().unwrap())
+                            .unwrap()
+                            .map(|entry| entry.unwrap().file_name())
+                            .collect::<std::collections::BTreeSet<_>>()
+                    };
+                    let before = siblings();
+                    let checkpoint = prepared.clone();
+                    let result = with_replace_probe(
+                        Box::new(move |path, point| {
+                            let hidden = path.parent().unwrap().file_name().unwrap();
+                            if path.file_name().unwrap() == "state.json"
+                                && hidden.to_string_lossy().starts_with(".fork-to-stage-")
+                                && point == ReplaceFault::BeforeDirectorySync
+                            {
+                                assert_eq!(std::fs::read(path).unwrap(), checkpoint);
+                                return Err(StateError::Other(
+                                    "injected hidden checkpoint directory sync failure".into(),
+                                ));
+                            }
+                            Ok(())
+                        }),
+                        || {
+                            rt.block_on(store.fork_to_stage_conditional(
+                                &source,
+                                &["artifact://a".to_string()],
+                                &prepared,
+                                payload.as_ref(),
+                            ))
+                        },
+                    );
+                    let error = result.expect_err("hidden checkpoint sync must fail");
+                    assert!(error
+                        .to_string()
+                        .contains("injected hidden checkpoint directory sync failure"));
+                    let reopened = FileSystemStateStore::open(id).unwrap();
+                    assert_eq!(reopened.root_dir(), store.root_dir());
+                    assert_eq!(reopened.state_tree(), source);
+                    assert_eq!(siblings(), before, "no attempt or staging entry leaked");
+                }
+
+                rt.block_on(async {
                     let forked = store
                         .fork_to_stage_conditional(
                             &source,
@@ -1934,6 +1983,9 @@ mod tests {
                         .await
                         .unwrap();
 
+                    if name == "preserved_keys" {
+                        assert_eq!(forked.read_checkpoint().unwrap().bytes(), prepared);
+                    }
                     let expected = format!("{id}-0002");
                     assert!(
                         forked.state_uri_display().ends_with(&expected),

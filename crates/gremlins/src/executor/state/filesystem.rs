@@ -627,7 +627,7 @@ impl StateStore for FileSystemStateStore {
         &self,
         expected: &Map<String, Value>,
         keys: &[String],
-        rewind_state: &Map<String, Value>,
+        rewind_state: &[u8],
         definition: Option<&super::contracts::DefinitionRevisionPayload>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         let _lock = acquire_lock_async(&self.state_file()).await?;
@@ -635,6 +635,7 @@ impl StateStore for FileSystemStateStore {
         if &super::history::read_planning_state(self)? != expected {
             return Err("resume conflict: state changed since planning".into());
         }
+        serde_json::from_slice::<Map<String, Value>>(rewind_state)?;
         if self.root.is_temp() {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -776,12 +777,9 @@ impl StateStore for FileSystemStateStore {
         }
         resume_write_failure("metadata")?;
         if definition.is_some() {
-            durable_replace_private(
-                &tmp_dir.join("state.json"),
-                &serde_json::to_vec(rewind_state)?,
-            )?;
+            durable_replace_private(&tmp_dir.join("state.json"), rewind_state)?;
         } else {
-            child_store.write_state(rewind_state)?;
+            durable_replace(&tmp_dir.join("state.json"), rewind_state)?;
         }
 
         // Atomically publish the fully prepared attempt.
