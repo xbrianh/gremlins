@@ -12,6 +12,7 @@ use crate::clients::format::{apply_chunk, format_tool_call};
 use crate::events::EventKind;
 
 use super::agent_loop::{retry_backoff, LoopOpts, LoopState, StreamTurnOutcome, StreamTurnOutput};
+use super::done_helpers::done_answer;
 use super::event_emit::emit_cancellable;
 use super::stream_diagnostics::stream_diagnostics;
 
@@ -123,6 +124,7 @@ pub(super) async fn consume_stream_events(
                     &tool_calls,
                     &partial,
                     state.confirms_saved_answer(&text, &tool_calls),
+                    tool_calls.iter().any(|call| done_answer(call).is_some()),
                 );
                 diagnostics.report(
                     &partial.raw,

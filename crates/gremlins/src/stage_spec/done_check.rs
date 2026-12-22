@@ -86,8 +86,8 @@ pub enum DoneVerdict {
 }
 
 /// Require nonblank text in the last assistant message of the current run's transcript.
-/// Earlier assistant text does not count as an answer.
-/// Reasoning, tool arguments, and the `Done` summary do not count as an answer.
+/// An answer in `Done.answer` counts when presented as the last assistant text.
+/// Earlier assistant text, reasoning, and `Done.summary` do not count as an answer.
 pub fn require_answer_text() -> DoneCheck {
     DoneCheck::new(|ctx| async move {
         if ctx
@@ -99,7 +99,7 @@ pub fn require_answer_text() -> DoneCheck {
         {
             DoneVerdict::Accept
         } else {
-            DoneVerdict::Retry("No answer text was written in the reply that called Done. In your next reply, write the complete answer as ordinary assistant text and call Done in that same reply, as its only tool call.".into())
+            DoneVerdict::Retry("No answer was given. Call Done again, alone, with the complete answer in its `answer` argument.".into())
         }
     })
 }
@@ -181,7 +181,7 @@ mod tests {
     }
 
     fn retry() -> DoneVerdict {
-        DoneVerdict::Retry("No answer text was written in the reply that called Done. In your next reply, write the complete answer as ordinary assistant text and call Done in that same reply, as its only tool call.".into())
+        DoneVerdict::Retry("No answer was given. Call Done again, alone, with the complete answer in its `answer` argument.".into())
     }
 
     #[tokio::test]

@@ -118,9 +118,10 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Done",
-        description: "End each turn with a tool call. If work remains, call the next work tool. When the assignment is complete, give the answer as ordinary assistant text and immediately call Done once as the sole tool in that turn. Call Done only after the request is fully done. For child agents, the audience is the parent agent, not the end user. When explicitly told your previous answer is saved, do not repeat it; confirm completion with Done alone. Do not put the answer in this call: tool arguments are not the answer. If work remains, continue it instead of calling Done with a progress update.",
+        description: "Ends the assignment. End each turn with a tool call: if work remains, call the next work tool. When the assignment is complete, call Done once as the only tool in that reply and put the complete final answer in `answer`. Call Done only when the request is fully done, never with a progress update. When told your previous answer is saved, do not repeat it; call Done with only `summary`.",
         fields: &[
             FieldSpec { name: "summary", description: "A short internal completion label of a few words describing what was done. The user does not see it as the response. Do not repeat, quote, or paraphrase the answer in it.", ty: "string", required: true, validated: true },
+            FieldSpec { name: "answer", description: "The complete final answer. In chat the operator sees it as your reply; for a child agent it is the result returned to the parent. Markdown is fine.", ty: "string", required: false, validated: true },
         ],
         chat_only: false,
     },

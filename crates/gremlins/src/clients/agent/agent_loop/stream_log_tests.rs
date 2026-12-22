@@ -96,20 +96,36 @@ async fn read_then_reply_done_logs_two_stream_summaries_without_anomaly() {
 }
 
 #[tokio::test]
-async fn textless_done_warns_before_raw_debug() {
-    let run = format!("stream-log-{}", uuid::Uuid::new_v4());
-    let _debug = DebugRun::new(&run);
-    let (_subscription, mut rx) = subscribe_run(&run);
-    let mut fixture = LoopFixture::new().identified(&run);
-    let _result = fixture
-        .run("finish", [finished_turn("done1", "summary fallback")])
-        .await;
-    let lines = log_lines(&mut rx);
-    let diagnostics: Vec<_> = lines
-        .into_iter()
-        .filter(|(_, line)| line.starts_with("stream"))
-        .collect();
-    assert_textless_diagnostics(&diagnostics, 0);
+async fn textless_done_diagnostics_depend_on_delivered_answer() {
+    for answer in [None, Some("The complete answer.")] {
+        let run = format!("stream-log-{}", uuid::Uuid::new_v4());
+        let _debug = DebugRun::new(&run);
+        let (_subscription, mut rx) = subscribe_run(&run);
+        let mut fixture = LoopFixture::new().identified(&run);
+        let mut arguments = serde_json::json!({"summary": "summary fallback"});
+        if let Some(answer) = answer {
+            arguments["answer"] = answer.into();
+        }
+        let _result = fixture
+            .run(
+                "finish",
+                [scripted_turn([MockStreamEvent::tool_call(
+                    "done1", "Done", arguments,
+                )])],
+            )
+            .await;
+        let diagnostics: Vec<_> = log_lines(&mut rx)
+            .into_iter()
+            .filter(|(_, line)| line.starts_with("stream"))
+            .collect();
+        if answer.is_some() {
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            assert_eq!(diagnostics[0].0, LogLevel::Debug);
+            assert!(diagnostics[0].1.starts_with("stream: "));
+        } else {
+            assert_textless_diagnostics(&diagnostics, 0);
+        }
+    }
 }
 
 #[tokio::test]

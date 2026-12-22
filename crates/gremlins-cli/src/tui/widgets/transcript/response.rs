@@ -72,6 +72,9 @@ impl ResponseStream {
         if suffix.is_empty() {
             return false;
         }
+        if !self.accumulator.is_empty() && suffix.len() == text.len() {
+            self.accumulator.push_str("\n\n");
+        }
         self.accumulator.push_str(suffix);
         self.mark_dirty();
         true
@@ -106,9 +109,30 @@ mod tests {
 
     #[test]
     fn overlap_uses_longest_suffix() {
-        assert_eq!(unstreamed_suffix("prior\nsecond tur", "second turn"), "n");
-        assert_eq!(unstreamed_suffix("abab", "ababc"), "c");
-        assert_eq!(unstreamed_suffix("hello", "hello world"), " world");
+        for (streamed, final_text, suffix, reconciled) in [
+            (
+                "prior\nsecond tur",
+                "second turn",
+                "n",
+                "prior\nsecond turn",
+            ),
+            ("abab", "ababc", "c", "ababc"),
+            ("hello", "hello world", " world", "hello world"),
+            ("abc", "abc", "", "abc"),
+            ("abc", "bcd", "d", "abcd"),
+            (
+                "Here's what I found:",
+                "The timeout is 30 seconds.",
+                "The timeout is 30 seconds.",
+                "Here's what I found:\n\nThe timeout is 30 seconds.",
+            ),
+        ] {
+            assert_eq!(unstreamed_suffix(streamed, final_text), suffix);
+            let mut stream = ResponseStream::default();
+            stream.push(streamed);
+            assert_eq!(stream.reconcile(final_text), !suffix.is_empty());
+            assert_eq!(stream.text(), reconciled);
+        }
     }
 
     #[test]

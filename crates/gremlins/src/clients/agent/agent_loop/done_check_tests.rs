@@ -1,6 +1,7 @@
 use super::*;
 use crate::clients::agent::scripted::{
-    done_call, finished_turn, read_call, reply_turn, scripted_turn, LoopFixture,
+    done_call, finished_turn, read_call, reply_turn, request_tool_results, scripted_turn,
+    task_call, LoopFixture,
 };
 use crate::conversation::standard::StandardConversation;
 use crate::definition::{chat::ChatDefinition, ExecutorStage, GremlinDefinition};
@@ -241,6 +242,82 @@ async fn always_retry_budget_zero_accepts_immediately_with_one_warning() {
 }
 
 #[tokio::test]
+async fn generated_chat_stage_delivers_done_answers() {
+    for (case, reply_text, delegated) in [
+        ("answer-only", "", false),
+        ("answer-with-narration", "Here's what I found:", false),
+        ("child-answer", "", true),
+    ] {
+        let run_id = format!("{case}-{}", uuid::Uuid::new_v4());
+        let _debug = super::stream_log_tests::DebugRun::new(&run_id);
+        let (_subscription, mut rx) = subscribe_run(&run_id);
+        let mut fixture = LoopFixture::new().identified(&run_id);
+        let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
+        let mut definition = ChatDefinition::new(
+            "chat".into(),
+            fixture.path.clone(),
+            model.clone(),
+            "system".into(),
+        );
+        definition.set_pending("What is the timeout?", &model, "system", None);
+        let ExecutorStage::Agent { stage, .. } = definition.next_stage().await.unwrap() else {
+            panic!("expected generated chat agent");
+        };
+        fixture.assess(1, assessment(stage.done_check.expect("chat answer check")));
+        let answer = "The timeout is 30 seconds, set in config.rs:42.";
+        let mut completion = Vec::new();
+        if !reply_text.is_empty() {
+            completion.push(MockStreamEvent::text(reply_text));
+        }
+        completion.push(MockStreamEvent::tool_call(
+            "answer-done",
+            "Done",
+            serde_json::json!({"summary": "Configuration inspected", "answer": answer}),
+        ));
+        let mut turns = Vec::new();
+        if delegated {
+            turns.push(scripted_turn([task_call(
+                "inspect",
+                "Scout",
+                "Find the timeout",
+            )]));
+        }
+        turns.push(scripted_turn(completion));
+        if delegated {
+            turns.push(reply_turn(answer, "Configuration inspected"));
+        }
+        let run = fixture.run(&stage.prompts[0], turns).await;
+        assert_eq!(run.text_result.as_deref(), Some(answer), "{case}");
+        fixture.assert_request_count(
+            if delegated { 3 } else { 1 },
+            "Done.answer completes without a retry",
+        );
+        let events = drain_events(&mut rx);
+        let done_texts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event.kind() {
+                EventKind::Done { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(done_texts, [answer], "{case}");
+        assert!(
+            events.iter().all(|event| !matches!(
+                event.kind(),
+                EventKind::LogLine { line, .. } if line.contains("done_without_text")
+            )),
+            "a delivered answer is not missing: {case}"
+        );
+        if delegated {
+            let requests = fixture.model.requests();
+            let results = request_tool_results(requests.last().unwrap());
+            assert_eq!(results.len(), 1, "the parent receives one Task result");
+            assert!(results[0].contains(answer), "{}", results[0]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn generated_chat_stage_recovers_saved_answer_with_textless_done() {
     use crate::events::{subscribe_run, LogLevel};
     use crate::test_support::drain_events;
@@ -396,7 +473,7 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
         3,
         "earlier answers, reasoning and summary cannot satisfy chat check",
     );
-    fixture.assert_request_text(2, "No answer text was written in the reply that called Done. In your next reply, write the complete answer as ordinary assistant text and call Done in that same reply, as its only tool call.");
+    fixture.assert_request_text(2, "No answer was given. Call Done again, alone, with the complete answer in its `answer` argument.");
     let requests = fixture.model.requests();
     let Message::User { content } = requests[1]
         .chat_history
