@@ -50,7 +50,12 @@ static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
     ),
     command!(
         "bg",
-        ("", "list this session's background commands", Always),
+        (
+            "",
+            "list this session's running background commands",
+            Always
+        ),
+        ("all", "list finished background commands too", Always),
         (
             "<id>",
             "show captured output (full ID or unique prefix)",
@@ -335,10 +340,16 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                 action: "list".to_string(),
                 id: None,
             },
-            [id] if !id.trim().is_empty() && *id != "stop" => CommandResult::Background {
-                action: "output".to_string(),
-                id: Some((*id).to_string()),
+            ["all"] => CommandResult::Background {
+                action: "list_all".to_string(),
+                id: None,
             },
+            [id] if !id.trim().is_empty() && !matches!(*id, "stop" | "all") => {
+                CommandResult::Background {
+                    action: "output".to_string(),
+                    id: Some((*id).to_string()),
+                }
+            }
             ["stop", id] if !id.trim().is_empty() => CommandResult::Background {
                 action: "stop".to_string(),
                 id: Some((*id).to_string()),
@@ -606,6 +617,10 @@ mod tests {
         assert!(matches!(
             dispatch("/bg"),
             Some(CommandResult::Background { action, id: None }) if action == "list"
+        ));
+        assert!(matches!(
+            dispatch("/bg all"),
+            Some(CommandResult::Background { action, id: None }) if action == "list_all"
         ));
         for (input, action) in [("/bg abc-12", "output"), ("/bg stop abc-12", "stop")] {
             assert!(matches!(

@@ -108,7 +108,8 @@ Reset is allowed only on the session-chat aggregate, not an invocation of that r
 
 ### Session background commands
 
-`/bg` lists session-chat commands; `/bg <id>` reads output; `/bg stop <id>`
+`/bg` lists running session-chat commands plus a count of finished ones;
+`/bg all` lists every command. `/bg <id>` reads output; `/bg stop <id>`
 stops a command. IDs may be full or unique prefixes, not `bash://` URIs.
 These commands always address session chat, not the selected run. `background.rs`
 uses the session-only `background` op with `action: list/output/stop` through

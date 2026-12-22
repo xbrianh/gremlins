@@ -114,11 +114,18 @@ fn build_request(
     id: Option<String>,
     visible: bool,
 ) -> (Value, SessionRequest) {
+    let show_finished = action == "list_all";
+    let action = if show_finished {
+        "list".to_owned()
+    } else {
+        action
+    };
     if action == "list" {
         app.background.begin_list();
     }
     let tag = json!({"kind":"background", "run_id":app.chat_run_id,
-        "generation":app.background.generation, "action":action, "visible":visible});
+        "generation":app.background.generation, "action":action, "visible":visible,
+        "show_finished":show_finished});
     (tag, SessionRequest::Background { action, id })
 }
 
@@ -153,22 +160,7 @@ pub(super) fn reply<B: ratatui::backend::Backend>(
                 if !visible {
                     return;
                 }
-                if commands.is_empty() {
-                    vec!["no background commands".to_owned()]
-                } else {
-                    commands
-                        .iter()
-                        .map(|c| {
-                            format!(
-                                "{}  {}  {:.1}s  {}",
-                                c["id"].as_str().unwrap_or("?"),
-                                c["state"].as_str().unwrap_or("?"),
-                                c["duration_secs"].as_f64().unwrap_or(0.0),
-                                c["command"].as_str().unwrap_or("")
-                            )
-                        })
-                        .collect()
-                }
+                list_lines(commands, tag["show_finished"] == true)
             } else {
                 vec![value["output"]
                     .as_str()
@@ -189,6 +181,35 @@ pub(super) fn reply<B: ratatui::backend::Backend>(
             transcript.push_transcript_line(line);
         }
     });
+}
+
+fn list_lines(commands: &[Value], show_finished: bool) -> Vec<String> {
+    if commands.is_empty() {
+        return vec!["no background commands".to_owned()];
+    }
+    let mut lines: Vec<_> = commands
+        .iter()
+        .filter(|c| show_finished || c["state"] == "running")
+        .map(|c| {
+            format!(
+                "{}  {}  {:.1}s  {}",
+                c["id"].as_str().unwrap_or("?"),
+                c["state"].as_str().unwrap_or("?"),
+                c["duration_secs"].as_f64().unwrap_or(0.0),
+                c["command"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    if !show_finished {
+        let finished = commands.len() - lines.len();
+        if lines.is_empty() {
+            lines.push("no running background commands".to_owned());
+        }
+        if finished > 0 {
+            lines.push(format!("{finished} finished; /bg all lists them"));
+        }
+    }
+    lines
 }
 
 pub(super) fn event<B: ratatui::backend::Backend>(
@@ -306,7 +327,43 @@ mod tests {
         reply(&mut app, &mut live, &tag, Ok(commands()));
         let text = rendered(&app, &mut live);
         assert!(text.contains("one  running  1.2s  sleep 10"), "{text}");
-        assert!(text.contains("two  exit 0  2.5s  done"), "{text}");
+        assert!(text.contains("three  running  3.0s  sleep 20"), "{text}");
+        assert!(!text.contains("two  exit 0  2.5s  done"), "{text}");
+        assert!(text.contains("1 finished; /bg all lists them"), "{text}");
+        assert_eq!(app.background.count(), 2);
+
+        let (mut app, mut live) = fixture();
+        let (tag, request) = build_request(&mut app, "list_all".into(), None, true);
+        assert!(matches!(
+            request,
+            SessionRequest::Background { action, id: None } if action == "list"
+        ));
+        reply(&mut app, &mut live, &tag, Ok(commands()));
+        let text = rendered(&app, &mut live);
+        let one = text.find("one  running  1.2s  sleep 10").unwrap();
+        let two = text.find("two  exit 0  2.5s  done").unwrap();
+        let three = text.find("three  running  3.0s  sleep 20").unwrap();
+        assert!(one < two && two < three, "{text}");
+        assert!(!text.contains("finished; /bg all lists them"), "{text}");
+        assert_eq!(app.background.count(), 2);
+
+        let (mut app, mut live) = fixture();
+        let (tag, _) = build_request(&mut app, "list".into(), None, true);
+        let mut finished = commands();
+        for command in finished["commands"].as_array_mut().unwrap() {
+            command["state"] = json!("exit 0");
+        }
+        reply(&mut app, &mut live, &tag, Ok(finished));
+        let text = rendered(&app, &mut live);
+        assert!(text.contains("no running background commands"), "{text}");
+        assert!(text.contains("3 finished; /bg all lists them"), "{text}");
+        assert!(!text.contains("no background commands"), "{text}");
+        assert!(
+            !text.contains("sleep 10") && !text.contains("done"),
+            "{text}"
+        );
+        assert_eq!(app.background.count(), 0);
+
         let (tag, _) = build_request(&mut app, "list".into(), None, true);
         reply(
             &mut app,
