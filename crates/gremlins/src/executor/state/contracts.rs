@@ -730,9 +730,6 @@ pub trait StateStore: Send + Sync + Debug {
         destination: &Path,
     ) -> Result<bool, Box<dyn std::error::Error>>;
 
-    /// Compute the canonical filesystem path for `uri` without touching the registry.
-    async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>;
-
     /// Bind `key` to opaque `path` and persist. Identical rebinding is allowed;
     /// a different effective binding is a conflict, even for local inline payloads.
     async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>;

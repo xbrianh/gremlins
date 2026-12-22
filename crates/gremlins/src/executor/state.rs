@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::artifacts::uri::Uri;
 use crate::config;
 
 mod backend;
@@ -325,8 +324,6 @@ impl StateData {
     ) -> Result<String, Box<dyn std::error::Error>> {
         contracts::ArtifactRead::content(self.store.as_ref(), uri_str, json_path).await
     }
-    delegate!(pub store, async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>);
-    delegate!(pub store, async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>);
     delegate!(pub store, async fn keys(&self) -> Vec<String>);
     delegate!(pub store, async fn fork(&self, child_gremlin_id: &str) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>);
 
@@ -504,6 +501,7 @@ mod tests {
     use super::contracts::{CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS};
     use super::fields::as_i64;
     use super::*;
+    use crate::artifacts::uri::Uri;
     use crate::test_support::with_sandbox;
 
     fn seeded_attempt(sandbox: &crate::test_support::Sandbox) -> (PathBuf, StateData) {
@@ -1245,17 +1243,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_path_for_uri_does_not_register() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let uri = Uri::parse("artifact://later.txt").unwrap();
-        let path = store.path_for_uri(&uri).await.unwrap();
-        assert!(path.ends_with("later.txt"));
-        assert!(store.data_uri("artifact://later.txt").await.is_err());
-    }
-
-    #[tokio::test]
     async fn test_commit_idempotent_same_path() {
         async fn scenario(store: &dyn StateStore) {
             store.write_state(&Map::new()).unwrap();
@@ -1492,7 +1479,7 @@ mod tests {
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
         let store = FileSystemStateStore::from_path(state_dir);
         let uri = Uri::new("artifact".to_string(), "../bad.txt".to_string());
-        assert!(store.path_for_uri(&uri).await.is_err());
+        assert!(store.write_bound_bytes(&uri, b"payload").await.is_err());
     }
 
     #[tokio::test]
@@ -2561,6 +2548,8 @@ mod replacement_tests;
 
 #[cfg(test)]
 mod native_storage_tests {
+    use crate::artifacts::uri::Uri;
+
     use super::contracts::{CheckpointReplacement, ReservedBlob};
     use super::*;
 

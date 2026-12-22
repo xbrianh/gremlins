@@ -518,12 +518,15 @@ The store has two consumers with different needs:
 - **Exec stages** also use a checkout. They run shell commands and need
   filesystem access to artifacts. The checkout gives them a scoped directory
   containing only their declared inputs.
-- **Everything else** — header `bind.<argument>` declarations, bootstrap,
-  and bootstrap `outputs.<name>` registration — populates the main store directly.
-  Outputs are declared in the bootstrap block's `config` fence and registered
-  after its commands, only where launch commands run. These are deterministic
-  mechanical operations, not agentic stages. There is no context to
-  constrain.
+- **Bootstrap and header bindings** populate the main store without stage
+  publication. Header `bind.<argument>` declarations bind source artifacts.
+  Bootstrap `outputs.<name>` declarations in its `config` fence substitute
+  private temporary checkout slots, not persistent registry paths. The checkout
+  stays alive through `launch` and `cmds`; only after both succeed are produced
+  regular files imported into the main store, only where launch commands run,
+  not in parallel children. Missing required outputs fail; absent optional outputs
+  remain unregistered. Later consumers use artifact bindings, not saved slot
+  paths. These are deterministic mechanical operations, not agentic stages.
 
 ### 4.2 Checkout as the canonical entry point for stages
 

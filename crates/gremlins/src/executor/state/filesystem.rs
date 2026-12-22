@@ -548,10 +548,6 @@ impl StateStore for FileSystemStateStore {
         self.read_bound_bytes(key).await
     }
 
-    async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
-        self.path_for_uri(uri).await
-    }
-
     async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
         self.commit(key, path).await
     }

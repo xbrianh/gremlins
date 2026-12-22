@@ -335,7 +335,14 @@ values do nothing; existing absolute files or relative files under `project_root
 are copied; other values are inline UTF-8 bytes. It never resolves relative values
 against the daemon cwd. `bootstrap::run_definition_bootstrap` owns launch-only
 binding timing before launch commands and source-default merging, with supplied
-stage inputs taking precedence. Storage only places bytes or copies files.
+stage inputs taking precedence. Bootstrap output substitutions name private
+temporary checkout slots, not persistent registry paths. Keep the checkout alive
+through both launch commands and per-worktree commands; only after both succeed,
+import produced regular files into the main store, on launch only, not in parallel
+children. Missing required outputs fail with their names; absent optional outputs
+remain unregistered. Preserve launch-only substitution, shell quoting, pre-created
+parents and normalized-name conflict checks. Later consumers use artifact bindings,
+never saved slot paths. Storage only places bytes or copies files.
 
 Every `state.json` mutation goes through `write_state` or `locked_update`
 under an advisory flock; reads are lock-free snapshot reads because every

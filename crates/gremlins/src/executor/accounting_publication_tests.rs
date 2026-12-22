@@ -145,9 +145,6 @@ impl StateStore for PublicationStore {
     ) -> Result<bool, Box<dyn std::error::Error>> {
         self.inner.copy_bound_to(key, destination).await
     }
-    async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
-        self.inner.path_for_uri(uri).await
-    }
     async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
         self.inner.commit(key, path).await
     }

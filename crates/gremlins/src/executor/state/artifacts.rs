@@ -147,7 +147,7 @@ impl FileSystemStateStore {
     }
 
     /// Compute the canonical filesystem path for `uri` without touching the registry.
-    pub async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
+    async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         let key = uri.to_string();
         if uri.scheme != "artifact" {
             log::warn!(

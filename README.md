@@ -814,16 +814,20 @@ export PATH="${GREMLINS_BIN}:${PATH}"
 ```
 ````
 
-In `launch`, `{base_sha}` is the absolute output path, shell-quoted just like
-an argument value; do not add quotes around the token. Its parent directory
-exists before the command runs. Hyphens and underscores in binding names are
+In `launch`, `{base_sha}` is an absolute path in a private temporary artifact
+checkout, shell-quoted just like an argument value; do not add quotes around the
+token. Its parent directory exists before the command runs.
+Hyphens and underscores in binding names are
 equivalent, so `outputs.base-sha` also supplies `{base_sha}`. An output name
 cannot repeat a declared argument name under that normalization; definitions
 with a conflict fail to load.
 
-Outputs are registered after `launch` and `cmds`, only in the worktree where
-`launch` runs, not in parallel children. A missing required output fails
-bootstrap and names the output. A trailing `?` makes an output optional:
+The checkout stays alive through `launch` and `cmds`. Only after both succeed
+are produced regular files imported into the artifact store, only in the worktree
+where `launch` runs, not in parallel children. These paths have no persistence
+guarantee; later stages must use artifact bindings, not saved output paths.
+A missing required output fails bootstrap and names the output.
+A trailing `?` makes an output optional:
 `outputs.report?` supplies `{report}`, and is left unregistered if no file is
 written. Declarations do not write files themselves. `cmds` and `env` fences
 receive no argument or output-token substitution.

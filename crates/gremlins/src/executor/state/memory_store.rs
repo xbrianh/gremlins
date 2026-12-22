@@ -10,6 +10,7 @@ use super::contracts::{
     StreamChunk, StreamWriter, WriterLease, STREAM_PART_SIZE,
 };
 use super::*;
+use crate::artifacts::uri::Uri;
 use std::sync::{Mutex, MutexGuard};
 
 pub(super) fn read_map_checkpoint(
@@ -561,9 +562,6 @@ impl StateStore for MemoryStore {
             return Ok(decode_binary_data_uri(payload)?);
         }
         super::artifacts::read_bound_path_bytes(key, &binding).await
-    }
-    async fn path_for_uri(&self, _: &Uri) -> Result<String, Box<dyn std::error::Error>> {
-        Err("unsupported".into())
     }
     async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
         let key = key.to_owned();
