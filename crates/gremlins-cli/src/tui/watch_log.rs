@@ -786,7 +786,7 @@ mod tests {
     fn sandbox_done_fallback_waits_for_older_stream_state() {
         sandbox("sandbox_done_fallback_waits_for_older_stream_state", || {
             let done = json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
-                "event":{"type":"done","text":"duplicate\ntext\nrows","summary":""}})
+                "event":{"type":"done","text":"actual\nstreamed\noutput\n","summary":""}})
             .to_string();
             assert!(!enough_watch_rows(std::slice::from_ref(&done), 2));
             let wrong = record("R", "publish", &"padding".repeat(3000));
