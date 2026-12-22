@@ -1,5 +1,5 @@
 //! Persisted progress is observable independently of the live executor task.
-use super::{run::run_stage, test_harness::GremlinBuilder};
+use super::{gremlin::GremlinView, run::run_stage, test_harness::GremlinBuilder};
 use crate::{
     artifacts::uri::Uri,
     builders::{
@@ -10,12 +10,7 @@ use crate::{
     model_uri::ModelURI,
     test_support::ClosureBackend,
 };
-use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Duration};
-
-fn snapshot(dir: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap()
-}
 
 async fn wait_for(path: &Path) {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -115,8 +110,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let store = gremlin.state.store_handle();
-    let dir = gremlin.state.state_dir();
+    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
     {
         let execution = run_stage(&stage, &mut gremlin);
         tokio::pin!(execution);
@@ -124,14 +118,12 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
             result = &mut execution => panic!("primitive completed before barrier: {result:?}"),
             () = wait_for(&ready) => {}
         }
-        let pending = snapshot(&dir);
-        assert_eq!(pending["cursor"]["name"], "writer");
-        assert_eq!(
-            pending["cursor"]["type"],
-            if agent { "agent" } else { "exec" }
-        );
-        assert!(store.data_uri("artifact://one.txt").await.is_err());
-        assert!(store.data_uri("artifact://two.txt").await.is_err());
+        let pending = view.saved_cursor();
+        assert_eq!(pending["name"], "writer");
+        assert_eq!(pending["type"], if agent { "agent" } else { "exec" });
+        let keys = view.artifact_keys().await;
+        assert!(!keys.contains(&"artifact://one.txt".to_owned()));
+        assert!(!keys.contains(&"artifact://two.txt".to_owned()));
         if !interrupt {
             std::fs::write(&release, "").unwrap();
             tokio::time::timeout(Duration::from_secs(15), execution)
@@ -141,18 +133,20 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
         }
     }
     if interrupt {
-        assert_eq!(snapshot(&dir)["cursor"]["name"], "writer");
-        assert!(store.data_uri("artifact://one.txt").await.is_err());
-        assert!(store.data_uri("artifact://two.txt").await.is_err());
+        assert_eq!(view.saved_cursor()["name"], "writer");
+        let keys = view.artifact_keys().await;
+        assert!(!keys.contains(&"artifact://one.txt".to_owned()));
+        assert!(!keys.contains(&"artifact://two.txt".to_owned()));
         // Release the backend or command still running after the future was dropped.
         std::fs::write(&release, "").unwrap();
         if agent {
             wait_for(&ready.with_extension("finished")).await;
         }
     } else {
-        assert_eq!(snapshot(&dir)["cursor"]["done"], true);
-        assert!(store.data_uri("artifact://one.txt").await.is_ok());
-        assert!(store.data_uri("artifact://two.txt").await.is_ok());
+        assert_eq!(view.saved_cursor()["done"], true);
+        let keys = view.artifact_keys().await;
+        assert!(keys.contains(&"artifact://one.txt".to_owned()));
+        assert!(keys.contains(&"artifact://two.txt".to_owned()));
     }
 }
 
@@ -198,16 +192,16 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let store = gremlin.state.store_handle();
-    let dir = gremlin.state.state_dir();
+    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
     let execution = run_stage(&stage, &mut gremlin);
     tokio::pin!(execution);
     tokio::select! {
         result = &mut execution => panic!("primitive completed before barrier: {result:?}"),
         () = wait_for(&ready) => {}
     }
-    assert!(store.data_uri("artifact://one.txt").await.is_err());
-    assert!(store.data_uri("artifact://two.txt").await.is_err());
+    let keys = view.artifact_keys().await;
+    assert!(!keys.contains(&"artifact://one.txt".to_owned()));
+    assert!(!keys.contains(&"artifact://two.txt".to_owned()));
     if cancel {
         // Cancel the live execution; do not simulate cancellation by dropping it.
         token.cancel();
@@ -219,14 +213,12 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
             .expect("failed writer must finish after release")
             .is_err()
     );
-    let pending = snapshot(&dir);
-    assert_eq!(pending["cursor"]["name"], "writer");
-    assert_eq!(
-        pending["cursor"]["type"],
-        if agent { "agent" } else { "exec" }
-    );
-    assert!(store.data_uri("artifact://one.txt").await.is_err());
-    assert!(store.data_uri("artifact://two.txt").await.is_err());
+    let pending = view.saved_cursor();
+    assert_eq!(pending["name"], "writer");
+    assert_eq!(pending["type"], if agent { "agent" } else { "exec" });
+    let keys = view.artifact_keys().await;
+    assert!(!keys.contains(&"artifact://one.txt".to_owned()));
+    assert!(!keys.contains(&"artifact://two.txt".to_owned()));
 }
 
 #[tokio::test]
@@ -279,7 +271,7 @@ async fn nested_repeat_cursor_records_iteration_and_zero_based_child() {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let dir = gremlin.state.state_dir();
+    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
     {
         let execution = run_stage(&stage, &mut gremlin);
         tokio::pin!(execution);
@@ -287,8 +279,7 @@ async fn nested_repeat_cursor_records_iteration_and_zero_based_child() {
             result = &mut execution => panic!("repeat completed before barrier: {result:?}"),
             () = wait_for(&ready) => {}
         }
-        let state = snapshot(&dir);
-        let cursor = &state["cursor"];
+        let cursor = view.saved_cursor();
         assert_eq!(cursor["name"], "outer");
         assert_eq!(cursor["child_index"], 0);
         assert_eq!(cursor["iteration"], 1);
@@ -303,7 +294,7 @@ async fn nested_repeat_cursor_records_iteration_and_zero_based_child() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(snapshot(&dir)["cursor"]["done"], true);
+    assert_eq!(view.saved_cursor()["done"], true);
 }
 
 async fn duplicate_publication(agent: bool) {
@@ -328,12 +319,11 @@ async fn duplicate_publication(agent: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
+    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
     assert!(run_stage(&stage, &mut gremlin).await.is_err());
-    assert!(gremlin.state.data_uri("artifact://one.txt").await.is_err());
-    assert_eq!(
-        snapshot(&gremlin.state.state_dir())["cursor"]["name"],
-        "writer"
-    );
+    let keys = view.artifact_keys().await;
+    assert!(!keys.contains(&"artifact://one.txt".to_owned()));
+    assert_eq!(view.saved_cursor()["name"], "writer");
 }
 
 async fn missing_required_output_does_not_publish_sibling(agent: bool) {
@@ -374,20 +364,19 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
+    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(15), run_stage(&stage, &mut gremlin))
             .await
             .expect("writer with a missing output must finish")
             .is_err()
     );
-    assert!(gremlin.state.data_uri("artifact://one.txt").await.is_err());
-    assert!(gremlin.state.data_uri("artifact://two.txt").await.is_err());
-    let pending = snapshot(&gremlin.state.state_dir());
-    assert_eq!(pending["cursor"]["name"], "writer");
-    assert_eq!(
-        pending["cursor"]["type"],
-        if agent { "agent" } else { "exec" }
-    );
+    let keys = view.artifact_keys().await;
+    assert!(!keys.contains(&"artifact://one.txt".to_owned()));
+    assert!(!keys.contains(&"artifact://two.txt".to_owned()));
+    let pending = view.saved_cursor();
+    assert_eq!(pending["name"], "writer");
+    assert_eq!(pending["type"], if agent { "agent" } else { "exec" });
 }
 
 #[tokio::test]
@@ -448,15 +437,17 @@ async fn retrying_failed_agent_publishes_outputs_and_completes_cursor() {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
+    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
     let result = run_stage(&stage, &mut gremlin).await;
     assert!(
         matches!(result, Err(super::RunError::StageFailed { .. })),
         "{result:?}"
     );
     run_stage(&stage, &mut gremlin).await.unwrap();
-    assert!(gremlin.state.data_uri("artifact://one.txt").await.is_ok());
-    assert!(gremlin.state.data_uri("artifact://two.txt").await.is_ok());
-    assert_eq!(snapshot(&gremlin.state.state_dir())["cursor"]["done"], true);
+    let keys = view.artifact_keys().await;
+    assert!(keys.contains(&"artifact://one.txt".to_owned()));
+    assert!(keys.contains(&"artifact://two.txt".to_owned()));
+    assert_eq!(view.saved_cursor()["done"], true);
 }
 
 #[tokio::test]

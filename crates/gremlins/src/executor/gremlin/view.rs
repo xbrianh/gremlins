@@ -124,6 +124,19 @@ impl<S> GremlinView<S> {
         self.state.read_field("parallel_tries")
     }
 
+    #[cfg(test)]
+    pub(in crate::executor) fn saved_cursor(&self) -> Value {
+        self.state
+            .store_ref()
+            .read_checkpoint()
+            .expect("fixture checkpoint must be readable")
+            .decode_object()
+            .expect("fixture checkpoint must be an object")
+            .remove("cursor")
+            .filter(|cursor| !cursor.is_null())
+            .expect("fixture checkpoint must contain a non-null cursor")
+    }
+
     /// Read currently registered produced artifact keys.
     pub(in crate::executor) async fn artifact_keys(&self) -> Vec<String> {
         self.state.store_ref().keys().await
