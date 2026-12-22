@@ -73,7 +73,14 @@ impl ResponseStream {
             return false;
         }
         if !self.accumulator.is_empty() && suffix.len() == text.len() {
-            self.accumulator.push_str("\n\n");
+            let separator = if self.accumulator.ends_with("\n\n") || suffix.starts_with("\n\n") {
+                ""
+            } else if self.accumulator.ends_with('\n') || suffix.starts_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            self.accumulator.push_str(separator);
         }
         self.accumulator.push_str(suffix);
         self.mark_dirty();
@@ -120,6 +127,8 @@ mod tests {
             ("hello", "hello world", " world", "hello world"),
             ("abc", "abc", "", "abc"),
             ("abc", "bcd", "d", "abcd"),
+            ("Result:\n", "Ready.", "Ready.", "Result:\n\nReady."),
+            ("Result:", "\n\nReady.", "\n\nReady.", "Result:\n\nReady."),
             (
                 "Here's what I found:",
                 "The timeout is 30 seconds.",

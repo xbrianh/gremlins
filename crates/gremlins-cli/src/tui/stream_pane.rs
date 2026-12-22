@@ -354,7 +354,12 @@ impl StreamPane {
         } else {
             done_text
         };
-        if !fallback.is_empty() && !self.streamed_agent_text.ends_with(fallback) {
+        if !fallback.is_empty()
+            && !self
+                .streamed_agent_text
+                .trim_end()
+                .ends_with(fallback.trim_end())
+        {
             self.emit_text_lines(StreamKind::Text, fallback, false);
         }
         if !summary.is_empty() && summary != fallback {
@@ -533,6 +538,27 @@ mod tests {
         assert_completed_tool(&rendered[8], "Bash final output");
         assert_completed_tool(&rendered[11], "Bash(command=\"pwd\", timeout=120)");
         assert_completed_tool(&rendered[12], "Read(file_path=\"README.md\", limit=50)");
+    }
+
+    #[test]
+    fn done_does_not_repeat_an_answer_streamed_with_a_trailing_newline() {
+        let mut pane = StreamPane::default();
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"stream_chunk","text":"Result:\nThe timeout is 30 seconds.\n"}),
+        );
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"done","text":"The timeout is 30 seconds.","summary":""}),
+        );
+        let lines: Vec<_> = pane
+            .stream_lines
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(lines, ["Result:", "The timeout is 30 seconds.", "── done"]);
     }
 
     #[test]

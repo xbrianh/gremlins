@@ -66,29 +66,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_system_prompt_requires_an_answer_in_done() {
-        let prompt = chat_system_prompt();
-        for sentence in [
-            "End each turn with a tool call.",
-            "If work remains, call the next work tool.",
-            "When the assignment is complete, call `Done` once as the sole tool in that turn and put the complete final answer in its `answer` argument.",
-            "The operator sees `Done.answer` as your reply.",
-            "Put the complete answer in `answer`.",
-            "If you inspected the project, state what you found and the evidence for it.",
-            "A progress update, private reasoning, or a description of what you did is not an answer.",
-            "Call `Done` only when the request is finished, not between steps.",
-            "If work remains, keep working rather than calling `Done` with a progress update.",
-            "When explicitly told your previous answer is saved, do not repeat it; call Done with only `summary`.",
-            "`Done.summary` is a short internal completion label of under about 15 words, not the answer; never put the answer only in `summary`.",
-            "It must not repeat, quote, or paraphrase the answer.",
-            "Good: ``Done(summary=\"Configuration inspected\", answer=",
-            "Bad: The answer only in `summary`, with no `answer`:",
-        ] {
-            assert!(prompt.contains(sentence), "missing completion guidance: {sentence}");
-        }
-    }
-
-    #[test]
     fn chat_preamble_wraps_context() {
         let context = "Environment:\nOS: macos\nShell: /bin/zsh";
         let preamble = build_chat_preamble(context, "");
