@@ -535,6 +535,18 @@ impl StateStore for FileSystemStateStore {
         self.data_uri(key).await
     }
 
+    async fn copy_bound_to(
+        &self,
+        key: &str,
+        destination: &Path,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Ok(binding) = self.data_uri(key).await else {
+            return Ok(false);
+        };
+        tokio::fs::copy(&binding, destination).await?;
+        Ok(true)
+    }
+
     async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         self.read_bound_bytes(key).await
     }

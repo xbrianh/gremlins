@@ -370,8 +370,22 @@ registered, guarded map edit as commit, without a separate payload map or pre-re
 preserving permissions. Scoped stores check the destination key before any write
 or copy source I/O, then delegate the exact operation to their inner store;
 publication and counting wrappers likewise forward both operations unchanged.
-Checkout localization preserves direct file copying and encodes non-file text
-content at the call site before byte placement.
+`StateStore::copy_bound_to` exports an exact bound payload to a caller-owned private
+path with an existing parent, distinct from the source. Storage looks up the effective
+binding once on its exact backing; only an unbound key returns false without touching
+the destination. Missing sources, invalid inline data and I/O failures are errors.
+Filesystem and memory copy local bindings directly with `tokio::fs::copy`, retaining
+relative-path interpretation and permissions; memory alone decodes its inline binary
+format and writes those bytes, without a memory guard across I/O. No remote fetching,
+text conversion, payload URI following or source registry mutation occurs. Scoped
+stores reject forbidden keys before lookup or I/O; publication and counting wrappers
+forward unchanged. There is no StateData export adapter.
+
+Checkout localization parses each requested key and prepares its canonical private
+destination through the new store's `path_for_uri`, then exports once through the
+source's `copy_bound_to`. It commits only successful exports. Unbound slots remain
+allowed but unregistered. The checkout retains its private root and shared writer
+group; errors propagate and drop the incomplete workspace.
 
 Private `state/bindings.rs` owns backend-independent effective binding reads,
 explicit single-key edits, existing-override reconciliation and publication planning

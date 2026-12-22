@@ -165,6 +165,15 @@ impl StateStore for ScopedFileSystemStateStore {
         })?;
         self.inner.data_uri(key).await
     }
+    async fn copy_bound_to(
+        &self,
+        key: &str,
+        destination: &std::path::Path,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.check_key(key)?;
+        self.inner.copy_bound_to(key, destination).await
+    }
+
     async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         self.check_key(key)?;
         self.inner.read_bound_bytes(key).await

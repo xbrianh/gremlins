@@ -732,6 +732,19 @@ pub trait StateStore: Send + Sync + Debug {
     /// other failures are propagated unchanged.
     async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
 
+    /// Export the exact bound payload to a caller-owned private path whose parent
+    /// exists and which is distinct from the source. Look up the effective binding
+    /// once on this backing. Only an unbound key returns false without touching the
+    /// destination; missing sources, invalid inline data and I/O failures are errors.
+    /// Copy local files with their permissions; only memory decodes its inline bytes.
+    /// Do not fetch remote URIs, interpret payload contents or mutate the registry.
+    /// Scoped stores reject forbidden keys before lookup or destination I/O.
+    async fn copy_bound_to(
+        &self,
+        key: &str,
+        destination: &Path,
+    ) -> Result<bool, Box<dyn std::error::Error>>;
+
     /// Compute the canonical filesystem path for `uri` without touching the registry.
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>;
 

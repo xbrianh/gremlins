@@ -215,6 +215,13 @@ impl StateStore for CountingStore {
     async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         self.inner.read_bound_bytes(key).await
     }
+    async fn copy_bound_to(
+        &self,
+        key: &str,
+        destination: &Path,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.inner.copy_bound_to(key, destination).await
+    }
     async fn path_for_uri(
         &self,
         uri: &crate::artifacts::uri::Uri,

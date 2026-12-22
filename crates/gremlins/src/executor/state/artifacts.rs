@@ -2,7 +2,7 @@
 use super::bindings;
 use super::contracts::check_writer;
 use super::contracts::is_file_artifact;
-use super::contracts::{ArtifactRead, Checkout, MissingArtifact, StateError, StateStore};
+use super::contracts::{Checkout, MissingArtifact, StateError, StateStore};
 use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
 use super::filesystem::{FileSystemStateStore, StateRoot};
 use super::scoping::ScopedFileSystemStateStore;
@@ -286,41 +286,15 @@ impl FileSystemStateStore {
         let mut allowed = HashSet::new();
 
         for key in keys {
-            if let Ok(data_uri) = self.data_uri(key).await {
-                let uri = Uri::parse(key).map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid key URI {key:?}: {e}"),
-                    ))
-                })?;
-
-                if is_file_artifact(&data_uri) {
-                    // Copy the file directly (handles binary artifacts).
-                    let src_path = PathBuf::from(&data_uri);
-                    new_store.copy_into_registry(&uri, &src_path).await?;
-                } else {
-                    // Non-file artifact: localize the encoded text content.
-                    let content = ArtifactRead::content(self, key, None).await?;
-                    new_store
-                        .write_bound_bytes(&uri, content.as_bytes())
-                        .await?;
-                }
-            } else {
-                // Key is not yet registered — pre-create the path so that
-                // path_for_uri works and the agent/exec can write to it.
-                // Do NOT commit — the stage's commit_agent/commit_exec will
-                // do that after the file is produced.
-                let uri = Uri::parse(key).map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid key URI {key:?}: {e}"),
-                    ))
-                })?;
-                let path = new_store.path_for_uri(&uri).await?;
-                // Create parent dirs so the agent/exec can write the file.
-                if let Some(parent) = Path::new(&path).parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
+            let uri = Uri::parse(key).map_err(|e| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid key URI {key:?}: {e}"),
+                ))
+            })?;
+            let path = new_store.path_for_uri(&uri).await?;
+            if self.copy_bound_to(key, Path::new(&path)).await? {
+                new_store.commit(key, &path).await?;
             }
             allowed.insert(key.clone());
         }

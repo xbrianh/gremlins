@@ -538,6 +538,23 @@ impl StateStore for MemoryStore {
             .cloned()
             .ok_or_else(|| MissingArtifact { key: key.into() })
     }
+    async fn copy_bound_to(
+        &self,
+        key: &str,
+        destination: &Path,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Ok(binding) = StateStore::data_uri(self, key).await else {
+            return Ok(false);
+        };
+        if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
+            let bytes = decode_binary_data_uri(payload)?;
+            tokio::fs::write(destination, bytes).await?;
+        } else {
+            tokio::fs::copy(&binding, destination).await?;
+        }
+        Ok(true)
+    }
+
     async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let binding = StateStore::data_uri(self, key).await?;
         if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {

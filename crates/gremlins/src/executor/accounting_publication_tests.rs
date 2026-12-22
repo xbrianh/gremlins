@@ -138,6 +138,13 @@ impl StateStore for PublicationStore {
     async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         self.inner.read_bound_bytes(key).await
     }
+    async fn copy_bound_to(
+        &self,
+        key: &str,
+        destination: &std::path::Path,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.inner.copy_bound_to(key, destination).await
+    }
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         self.inner.path_for_uri(uri).await
     }

@@ -1440,12 +1440,38 @@ mod tests {
         let bytes = [0x00, 0xFF, 0x41, 0x25];
         let uri = Uri::parse("artifact://dst.bin").unwrap();
         let key = "artifact://dst.bin";
-        for store in [&filesystem as &dyn StateStore, &memory] {
+        for (store, _is_filesystem) in [
+            (&filesystem as &dyn StateStore, true),
+            (&memory as &dyn StateStore, false),
+        ] {
+            let output = tempfile::tempdir().unwrap();
+            let destination = output.path().join("export.bin");
+            assert!(!store.copy_bound_to(key, &destination).await.unwrap());
+            assert!(!destination.exists());
             std::fs::write(&src, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             let binding = store.copy_into_registry(&uri, &src).await.unwrap();
             std::fs::remove_file(&src).unwrap();
             assert_eq!(store.data_uri(key).await.unwrap(), binding);
             assert_eq!(store.read_bound_bytes(key).await.unwrap(), bytes);
+            assert!(store.copy_bound_to(key, &destination).await.unwrap());
+            assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+            #[cfg(unix)]
+            if _is_filesystem {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&destination)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o111,
+                    0o111
+                );
+            }
         }
         let path = filesystem.data_uri(key).await.unwrap();
         assert!(path.contains("dst.bin"));
