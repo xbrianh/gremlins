@@ -8,7 +8,7 @@ use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Decode the base bindings under the destination's registry writer lock.
 pub(super) fn read_base_registry(path: &Path) -> Result<HashMap<String, String>, StateError> {
@@ -284,24 +284,56 @@ impl FileSystemStateStore {
         if parent_registry.is_empty() && !clear_first {
             return Ok(());
         }
-        let parent_ad_str = parent_ad.to_string_lossy().to_string();
-        let child_ad = child_ad.to_path_buf();
+        let canonical_parent = match tokio::fs::canonicalize(parent_ad).await {
+            Ok(path) => Some(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match tokio::fs::symlink_metadata(parent_ad).await {
+                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(other) => return Err(Box::new(other)),
+                    Ok(_) => return Err(Box::new(error)),
+                }
+            }
+            Err(error) => return Err(Box::new(error)),
+        };
+        let parent_ad = parent_ad.to_path_buf();
+        let child_ad = tokio::fs::canonicalize(child_ad).await?;
         child
             .locked_write(move |data| {
                 if clear_first {
                     data.clear();
                 }
-                for (key, path) in &parent_registry {
-                    if is_file_artifact(path) && path.starts_with(&parent_ad_str) {
-                        let rel = path.strip_prefix(&parent_ad_str).unwrap_or(path);
-                        let rel = rel.trim_start_matches('/');
-                        data.insert(
-                            key.clone(),
-                            child_ad.join(rel).to_string_lossy().to_string(),
-                        );
-                    } else {
-                        data.insert(key.clone(), path.clone());
-                    }
+                for (key, binding) in &parent_registry {
+                    let path = Path::new(binding);
+                    let suffix = is_file_artifact(binding)
+                        .then(|| {
+                            path.strip_prefix(&parent_ad).ok().or_else(|| {
+                                canonical_parent
+                                    .as_ref()
+                                    .and_then(|base| path.strip_prefix(base).ok())
+                            })
+                        })
+                        .flatten();
+                    let relocated = match suffix {
+                        Some(suffix) => {
+                            let mut relocated = child_ad.clone();
+                            for part in suffix.components() {
+                                match part {
+                                    Component::Normal(name) => relocated.push(name),
+                                    Component::CurDir => (),
+                                    _ => {
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidInput,
+                                            format!("path escapes artifact directory: {binding}"),
+                                        )
+                                        .into());
+                                    }
+                                }
+                            }
+                            relocated.to_string_lossy().to_string()
+                        }
+                        None => binding.clone(),
+                    };
+                    data.insert(key.clone(), relocated);
                 }
                 Ok(())
             })

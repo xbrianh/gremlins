@@ -1643,6 +1643,55 @@ mod tests {
     // --- artifact_dir tests ---
 
     #[test]
+    fn ordinary_fork_keeps_aliased_bindings_with_copied_payloads() {
+        with_sandbox(None, |sandbox| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let parent_state = seed(sandbox, "gr-aliased-parent");
+                let alias = sandbox.path().join("parent-alias");
+                std::os::unix::fs::symlink(parent_state.parent().unwrap(), &alias).unwrap();
+                let parent = FileSystemStateStore::from_path(alias.clone());
+                let uri = Uri::parse("artifact://nested/payload.bin").unwrap();
+                let original = b"\0\xffinherited\x80bytes";
+                parent.write_bound_bytes(&uri, original).await.unwrap();
+                let configured = alias.join("artifacts/nested/.//payload.bin");
+                parent
+                    .commit("artifact://alias", configured.to_str().unwrap())
+                    .await
+                    .unwrap();
+                let external = alias.join("artifacts-sibling/external.bin");
+                std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+                let external_bytes = b"external\0\xfe";
+                std::fs::write(&external, external_bytes).unwrap();
+                parent
+                    .commit("artifact://external", external.to_str().unwrap())
+                    .await
+                    .unwrap();
+
+                let child = parent.fork("gr-aliased-child").await.unwrap();
+                parent
+                    .write_bound_bytes(&uri, b"changed parent")
+                    .await
+                    .unwrap();
+                for key in [uri.to_string(), "artifact://alias".into()] {
+                    assert_eq!(child.read_bound_bytes(&key).await.unwrap(), original);
+                }
+                assert_eq!(
+                    child.data_uri(&uri.to_string()).await.unwrap(),
+                    child.data_uri("artifact://alias").await.unwrap()
+                );
+                assert_eq!(
+                    child.read_bound_bytes("artifact://external").await.unwrap(),
+                    external_bytes
+                );
+                assert_eq!(
+                    child.data_uri("artifact://external").await.unwrap(),
+                    external.to_str().unwrap()
+                );
+            });
+        });
+    }
+
+    #[test]
     fn failed_self_fork_preserves_source_through_state_store() {
         with_sandbox(None, |_| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
