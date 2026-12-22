@@ -785,7 +785,7 @@ impl<B: Backend> LiveArea<B> {
         let layout = layout_widgets(&mut [&mut view, &mut info], self.cols, self.rows, ctx);
         let area = Rect::new(0, 0, self.cols, layout.heights[0]);
         let (area, _) = view.split_legend_layout(area, ctx, id);
-        let Some((_, stream_area)) = watch_panes(area) else {
+        let Some((_, _, stream_area)) = watch_panes(area) else {
             return 0;
         };
         view.stream_layout(stream_area, ctx, id).body.height as usize
@@ -1317,7 +1317,7 @@ impl RunsView {
         if !self.legend_open {
             return (area, Vec::new());
         }
-        let Some((_, stream)) = watch_panes(area) else {
+        let Some((_, _, stream)) = watch_panes(area) else {
             return (area, Vec::new());
         };
         let layout = self.stream_layout(stream, ctx, id);
@@ -1651,17 +1651,19 @@ impl RunsView {
     }
 }
 
-fn watch_panes(area: Rect) -> Option<(Rect, Rect)> {
-    if area.width < 2 || area.height == 0 {
+fn watch_panes(area: Rect) -> Option<(Rect, Rect, Rect)> {
+    if area.width < 5 || area.height == 0 {
         return None;
     }
-    let tree_width = area.width / 2;
+    let pane_width = area.width - 3;
+    let tree_width = pane_width / 2;
     Some((
         Rect::new(area.x, area.y, tree_width, area.height),
+        Rect::new(area.x + tree_width + 1, area.y, 1, area.height),
         Rect::new(
-            area.x + tree_width,
+            area.x + tree_width + 3,
             area.y,
-            area.width - tree_width,
+            pane_width - tree_width,
             area.height,
         ),
     ))
@@ -1718,9 +1720,14 @@ impl LiveAreaWidget for RunsView {
             area
         };
         match (ctx.watch_following, watch_panes(area)) {
-            (Some(following), Some((tree_area, stream_area))) => {
+            (Some(following), Some((tree_area, divider_area, stream_area))) => {
                 self.render_stage_tree(tree_area, buf, ctx);
                 self.render_stream(stream_area, buf, ctx, following);
+                for y in divider_area.y..divider_area.bottom() {
+                    buf[(divider_area.x, y)]
+                        .set_symbol(motif::glyph::COLUMN)
+                        .set_fg(DEFAULT_THEME.code_border);
+                }
             }
             (Some(_), None) => self.render_stage_tree(area, buf, ctx),
             (None, _) => self.render_table(area, buf, ctx),
@@ -2220,12 +2227,7 @@ mod tests {
             );
             assert_eq!(
                 view.viewport.borrow().area,
-                Some(Rect::new(
-                    0,
-                    0,
-                    if width >= 2 { width / 2 } else { width },
-                    6
-                ))
+                Some(watch_panes(area).map_or(area, |(tree, _, _)| tree))
             );
             for (key, index) in [('H', 0), ('M', 2), ('L', 4)] {
                 let target = view.jump_target(key).unwrap();
@@ -2266,6 +2268,48 @@ mod tests {
         let text = dump_buffer(&buf);
         assert!(!text.contains("g r e m l i n s"));
         assert!(!text.contains("DEF"));
+        for y in 0..area.height {
+            assert_eq!(buf[(19, y)].symbol(), "│");
+            assert_eq!(buf[(19, y)].fg, DEFAULT_THEME.code_border);
+            assert_eq!(buf[(18, y)].symbol(), " ");
+            assert_eq!(buf[(20, y)].symbol(), " ");
+        }
+
+        let area = Rect::new(0, 0, 120, 24);
+        let mut buf = Buffer::empty(area);
+        let mut view = RunsView::new();
+        view.legend_open = true;
+        let (content, legend) = view.split_legend_layout(area, &ctx, "root");
+        assert!(!legend.is_empty());
+        let (_, divider, _) = watch_panes(content).unwrap();
+        view.render(area, &mut buf, &ctx);
+        for y in divider.y..divider.bottom() {
+            assert_eq!(buf[(divider.x, y)].symbol(), "│");
+            assert_eq!(buf[(divider.x, y)].fg, DEFAULT_THEME.code_border);
+        }
+        for y in content.bottom()..area.bottom() {
+            assert_ne!(buf[(divider.x, y)].symbol(), "│");
+        }
+    }
+
+    #[test]
+    fn watch_panes_reserves_gutters_and_divider() {
+        for (width, expected) in [
+            (40, Some((18, 19, 21, 19))),
+            (41, Some((19, 20, 22, 19))),
+            (5, Some((1, 2, 4, 1))),
+            (4, None),
+        ] {
+            let area = Rect::new(3, 2, width, 8);
+            let expected = expected.map(|(left_width, divider_x, stream_x, stream_width)| {
+                (
+                    Rect::new(3, 2, left_width, 8),
+                    Rect::new(3 + divider_x, 2, 1, 8),
+                    Rect::new(3 + stream_x, 2, stream_width, 8),
+                )
+            });
+            assert_eq!(watch_panes(area), expected, "width={width}");
+        }
     }
 
     fn scrolling_tree() -> crate::tui::stage_tree::StageTree {
@@ -2315,8 +2359,13 @@ mod tests {
                     assert_eq!(buf, before);
                     continue;
                 }
+                let tree_area = if split {
+                    watch_panes(area).unwrap().0
+                } else {
+                    area
+                };
                 let row = |y| {
-                    (area.x..area.x + pane_width)
+                    (tree_area.x..tree_area.right())
                         .map(|x| buf[(x, y)].symbol())
                         .collect::<String>()
                 };
@@ -2454,15 +2503,11 @@ mod tests {
         let mut ctx = render_context(&app, "0");
         ctx.watch_tree = Some(&tree);
         ctx.watch_following = Some("root");
-        for split in [false, true] {
-            for (pane_width, expected) in [(28, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"), (11, "Run / stage")]
-            {
-                let area = Rect::new(5, 2, pane_width * 2, 4);
-                let pane = if split {
-                    watch_panes(area).unwrap().0
-                } else {
-                    Rect::new(area.x, area.y, pane_width, area.height)
-                };
+        for (width, expected) in [(60, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"), (26, "Run / stage")]
+        {
+            let area = Rect::new(5, 2, width, 4);
+            let pane = watch_panes(area).unwrap().0;
+            for split in [false, true] {
                 let mut buf = Buffer::empty(Rect::new(0, 0, 240, 8));
                 paint_tree_layout(split, if split { area } else { pane }, &mut buf, &ctx);
                 let row = |y| {
@@ -2474,10 +2519,11 @@ mod tests {
                 assert_eq!(
                     header.split_whitespace().collect::<Vec<_>>().join(" "),
                     expected,
-                    "split={split}, pane width={pane_width}"
+                    "split={split}, pane width={}",
+                    pane.width
                 );
                 let selected = row(pane.bottom() - 1);
-                if pane_width >= 12 {
+                if pane.width >= 12 {
                     assert!(selected.contains("stage9"), "{selected}");
                 } else {
                     assert!(selected.contains("sta"), "{selected}");
