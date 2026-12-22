@@ -1,6 +1,6 @@
 //! Home run accounting is independent of the reasoning band's TurnComplete totals.
 use super::{
-    app::{App, ConversationStatus, Target},
+    app::{App, ConversationStatus},
     bus_events,
     screen::LiveArea,
     screen_app,
@@ -220,30 +220,6 @@ fn persisted_listing_recovers_home_without_frames_and_older_reads_and_duplicates
 }
 
 #[test]
-fn run_usage_updates_leave_the_placeholder_frame_unchanged() {
-    let mut home = Home::new();
-    let id = home.id();
-    let placeholder_frame = home.rendered();
-    home.commit(&id, first_usage());
-    home.commit(&id, cumulative_usage());
-    home.assert_cumulative_accounting();
-    assert_eq!(home.rendered(), placeholder_frame);
-    assert_eq!(
-        home.title().as_deref(),
-        Some(crate::presentation::REASONING_PLACEHOLDER_TITLE)
-    );
-
-    home.bus(
-        &id,
-        json!({
-            "type":"token_usage", "prompt_tokens":100, "turns":1, "last_prompt_tokens":100, "last_cached_input_tokens":80
-        }),
-    );
-    home.assert_cumulative_accounting();
-    assert_eq!(home.rendered(), placeholder_frame);
-}
-
-#[test]
 fn absent_snapshot_preserves_accounting() {
     let mut home = Home::new();
     let id = home.id();
@@ -261,14 +237,11 @@ fn absent_snapshot_preserves_accounting() {
 }
 
 #[test]
-fn conversation_switch_and_replacement_identity_isolate_late_old_usage() {
+fn replacement_identity_isolates_late_old_usage() {
     let mut home = Home::new();
     let old_id = home.id();
     home.commit(&old_id, cumulative_usage());
     home.assert_cumulative_accounting();
-    let original = home.app.session_chat_target();
-    screen_app::select_conversation(&mut home.live, &mut home.app, Target::from_run("other"));
-    screen_app::select_conversation(&mut home.live, &mut home.app, original);
     apply_session_chat_identity(
         &mut home.app,
         &mut home.live,

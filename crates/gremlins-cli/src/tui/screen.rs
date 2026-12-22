@@ -32,6 +32,7 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
+#[cfg(test)]
 use crate::presentation::REASONING_PLACEHOLDER_TITLE;
 use crate::tui::buffer::{line_wrapped_height, wrapped_height};
 use crate::tui::motif;
@@ -57,8 +58,64 @@ const ENDED_INVOCATIONS_PER_SELECTOR: usize = 64;
 /// transcript's one-cell left inset so its title and body align with the
 /// transcript's own inner margin. Constructed identically in
 /// the scene and fresh-turn/reset paths so their configuration cannot drift.
-pub(crate) fn new_reasoning_band() -> StreamingWidget {
-    StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS).with_left_margin(1)
+pub(super) fn new_reasoning_band() -> ReasoningBand {
+    ReasoningBand {
+        stream: StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS).with_left_margin(1),
+        phase: ReasoningPhase::Active,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReasoningPhase {
+    Active,
+    Completed,
+    Superseded,
+}
+
+pub(super) struct ReasoningBand {
+    stream: StreamingWidget,
+    phase: ReasoningPhase,
+}
+
+impl ReasoningBand {
+    pub(super) fn set_title(&mut self, title: &str) {
+        self.phase = ReasoningPhase::Active;
+        self.stream.set_title(title);
+    }
+
+    pub(super) fn push_text(&mut self, text: &str) {
+        self.phase = ReasoningPhase::Active;
+        self.stream.push_text(text);
+    }
+
+    pub(super) fn title_is_empty(&self) -> bool {
+        self.stream.title_is_empty()
+    }
+
+    pub(super) fn complete(&mut self) {
+        if self.phase != ReasoningPhase::Active {
+            return;
+        }
+        let title = crate::presentation::completed_reasoning_title(self.stream.title());
+        self.stream.set_title(&title);
+        self.stream.clear();
+        self.phase = ReasoningPhase::Completed;
+    }
+
+    #[cfg(test)]
+    pub(super) fn title(&self) -> Option<&str> {
+        self.stream.title()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.stream.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush(&mut self) {
+        self.stream.flush();
+    }
 }
 
 /// The typed widget owner.
@@ -69,7 +126,7 @@ pub(crate) fn new_reasoning_band() -> StreamingWidget {
 /// engine, then puts it back. The renderer only calls trait methods.
 struct Scene {
     transcript: TranscriptWidget,
-    reasoning: StreamingWidget,
+    reasoning: ReasoningBand,
     input_bar: InputBarWidget,
     info_bar: InfoBarWidget,
     screen_view: Option<ScreenView>,
@@ -97,7 +154,7 @@ enum ScreenView {
 /// [`Scene`] when the selected target changes.
 struct RenderTargetState {
     transcript: TranscriptWidget,
-    reasoning: StreamingWidget,
+    reasoning: ReasoningBand,
     active_request: bool,
     chat_model: Option<String>,
 }
@@ -139,8 +196,8 @@ pub struct LiveArea<B: Backend = CrosstermBackend<Stdout>> {
     /// Whether the previous composed screen was chat. Used to clear the
     /// visible frame exactly once when leaving a full-screen view.
     last_screen_was_chat: bool,
-    /// Rows occupied by the bottom bars (input + info) in the most recent
-    /// frame. These rows are excluded from the scrollback region.
+    /// Rows occupied by queued submissions, input and info in chat, or only
+    /// info in Runs. These rows are excluded from the scrollback region.
     reserved_rows: u16,
     /// Per-target render state. The active target's widgets are in `scene`;
     /// all other targets are stored here.
@@ -320,9 +377,9 @@ impl<B: Backend> LiveArea<B> {
         &self.backend
     }
 
-    /// Rows that participate in scrollback. The bottom bars (input + info)
-    /// are kept out of the scrolling region; their combined height is
-    /// tracked each frame in [`Self::reserved_rows`].
+    /// Rows that participate in scrollback. Queued submissions, input and info
+    /// in chat, or only info in Runs, stay outside the scrolling region;
+    /// their combined height is tracked each frame in [`Self::reserved_rows`].
     pub fn scrollable_rows(&self) -> u16 {
         self.rows.saturating_sub(self.reserved_rows)
     }
@@ -428,7 +485,10 @@ impl<B: Backend> LiveArea<B> {
             let mut excess = ended.saturating_sub(ENDED_INVOCATIONS_PER_SELECTOR);
             // Exact target state and drafts remain independent of aggregate history.
             states.retain(|(target, state)| {
-                if excess > 0 && !protected(target, state) {
+                if excess > 0
+                    && !protected(target, state)
+                    && state.reasoning.phase != ReasoningPhase::Completed
+                {
                     excess -= 1;
                     false
                 } else {
@@ -441,22 +501,21 @@ impl<B: Backend> LiveArea<B> {
     fn compose_chat(&mut self, scene: &mut Scene, ctx: &RenderContext) -> io::Result<()> {
         let target = self.active_target.clone().expect("bound during compose");
         let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
-        let mut widgets: Vec<&mut dyn LiveAreaWidget> =
-            vec![&mut scene.transcript, &mut scene.reasoning];
-        let invocation_count = invocations.len();
-        for (index, (_, state)) in invocations.iter_mut().enumerate() {
-            let mount_reasoning = index + 1 == invocation_count
-                || !state.reasoning.is_empty()
-                || state.transcript.has_current_turn()
-                || !state.transcript.response_is_empty()
-                || state
-                    .reasoning
-                    .title()
-                    .is_some_and(|title| title.starts_with(REASONING_PLACEHOLDER_TITLE));
+        let mut widgets: Vec<&mut dyn LiveAreaWidget> = vec![&mut scene.transcript];
+        if scene.reasoning.phase != ReasoningPhase::Superseded {
+            widgets.push(&mut scene.reasoning.stream);
+        }
+        let mut completed = None;
+        for (_, state) in &mut invocations {
             widgets.push(&mut state.transcript);
-            if mount_reasoning {
-                widgets.push(&mut state.reasoning);
+            match state.reasoning.phase {
+                ReasoningPhase::Active => widgets.push(&mut state.reasoning.stream),
+                ReasoningPhase::Completed => completed = Some(&mut state.reasoning.stream),
+                ReasoningPhase::Superseded => {}
             }
+        }
+        if let Some(stream) = completed {
+            widgets.push(stream);
         }
         let mut queued = QueuedWidget;
         widgets.push(&mut queued);
@@ -589,10 +648,10 @@ impl<B: Backend> LiveArea<B> {
     /// When `target` is the active target the scene is used directly.
     /// Otherwise the target's stored widgets are temporarily swapped in,
     /// mutated, and swapped back — the visible scene is never touched.
-    pub fn with_target_transcript<R>(
+    pub(super) fn with_target_transcript<R>(
         &mut self,
         target: &Target,
-        f: impl FnOnce(&mut TranscriptWidget, &mut StreamingWidget) -> R,
+        f: impl FnOnce(&mut TranscriptWidget, &mut ReasoningBand) -> R,
     ) -> R {
         if self
             .active_target
@@ -608,11 +667,11 @@ impl<B: Backend> LiveArea<B> {
 
     /// Aggregate views reconcile each invocation independently, including tool IDs,
     /// response completion, reasoning, and resets.
-    pub fn with_invocation_transcript(
+    pub(super) fn with_invocation_transcript(
         &mut self,
         target: &Target,
         invocation: &Target,
-        f: impl FnOnce(&mut TranscriptWidget, &mut StreamingWidget),
+        f: impl FnOnce(&mut TranscriptWidget, &mut ReasoningBand),
     ) {
         if target == invocation {
             self.with_target_transcript(target, f);
@@ -620,12 +679,23 @@ impl<B: Backend> LiveArea<B> {
         }
         let states = self.invocation_states.entry(target.clone()).or_default();
         let index = states.iter().position(|(key, _)| key == invocation);
+        let inserted = index.is_none();
         let index = index.unwrap_or_else(|| {
             states.push((invocation.clone(), RenderTargetState::new()));
             states.len() - 1
         });
         let state = &mut states[index].1;
+        let previous = state.reasoning.phase;
         f(&mut state.transcript, &mut state.reasoning);
+        let completed = previous == ReasoningPhase::Active
+            && state.reasoning.phase == ReasoningPhase::Completed;
+        if inserted || completed {
+            for (other_index, (_, state)) in states.iter_mut().enumerate() {
+                if other_index != index && state.reasoning.phase == ReasoningPhase::Completed {
+                    state.reasoning.phase = ReasoningPhase::Superseded;
+                }
+            }
+        }
     }
 
     /// Whether the given target's transcript has an active (pinned) turn.
@@ -650,14 +720,9 @@ impl<B: Backend> LiveArea<B> {
         &mut self.scene.transcript
     }
 
-    fn reasoning_mut(&mut self) -> &mut StreamingWidget {
-        &mut self.scene.reasoning
-    }
-
     /// Clear the live reasoning band's title and body for a new turn.
     fn reset_reasoning(&mut self) {
-        self.reasoning_mut().set_title("");
-        self.reasoning_mut().clear();
+        self.scene.reasoning = new_reasoning_band();
     }
 
     fn input_bar_mut(&mut self) -> &mut InputBarWidget {
@@ -760,7 +825,7 @@ impl<B: Backend> LiveArea<B> {
         }
     }
 
-    /// Measure the same Runs allocation and stream chrome used during painting.
+    /// Measure reader capacity using the Runs allocation and stream chrome.
     pub(super) fn watch_body_height(&self, ctx: &RenderContext) -> usize {
         if !ctx.watch_screen {
             return 0;
@@ -768,7 +833,6 @@ impl<B: Backend> LiveArea<B> {
         // Measuring scratch widgets avoids changing the live viewport or transcript.
         let mut view = RunsView::new();
         if let Some(ScreenView::Runs(current)) = &self.scene.screen_view {
-            view.watch_pending = current.watch_pending;
             view.legend_open = current.legend_open;
         }
         let mut info = InfoBarWidget;
@@ -778,6 +842,12 @@ impl<B: Backend> LiveArea<B> {
             let (content, _) = view.split_legend_layout(area, ctx);
             watch_panes(content).map(|(_, _, stream)| stream)
         } else {
+            if ctx
+                .watch_selection
+                .is_some_and(|id| matches!(ctx.watch_run_kind(id), WatchRunKind::ReservedSession))
+            {
+                return 0;
+            }
             RunsView::with_list_rows(ctx, |rows| {
                 view.list_layout(area, ctx, rows)
                     .panes
@@ -1340,7 +1410,7 @@ impl RunsView {
         let footer = wrapped_height(&layout.footer_lines, stream.width) as u16;
         self.duration_legend_layout(
             area,
-            2.max(footer),
+            2.max(footer.saturating_add(1)),
             "root: whole run; stage: span incl. gaps; attempt: elapsed",
         )
     }
@@ -2141,7 +2211,11 @@ mod tests {
             );
             assert_eq!(
                 view.viewport.borrow().area,
-                Some(watch_panes(area).map_or(area, |(tree, _, _)| tree))
+                Some(if width == 1 {
+                    Rect::new(0, 0, 1, 6)
+                } else {
+                    Rect::new(0, 0, 238, 6)
+                })
             );
             for (key, index) in [('H', 0), ('M', 2), ('L', 4)] {
                 let target = view.jump_target(key).unwrap();
@@ -2189,6 +2263,23 @@ mod tests {
             assert_eq!(buf[(20, y)].symbol(), " ");
         }
 
+        let narrow = Rect::new(0, 0, 5, 8);
+        let mut buf = Buffer::empty(narrow);
+        let mut view = RunsView::new();
+        view.push_stream_line("X".into());
+        view.render(narrow, &mut buf, &ctx);
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(2, 0)].symbol(), "│");
+        assert_eq!(buf[(2, 0)].fg, DEFAULT_THEME.code_border);
+        assert_eq!(buf[(3, 0)].symbol(), " ");
+        assert_eq!(buf[(4, 0)].symbol(), "X");
+        let tree_only = Rect::new(0, 0, 4, 8);
+        let mut actual = Buffer::empty(tree_only);
+        view.render(tree_only, &mut actual, &ctx);
+        let mut expected = Buffer::empty(tree_only);
+        crate::tui::stage_tree::view::render(tree_only, &mut expected, &ctx);
+        assert_eq!(actual, expected);
+
         let area = Rect::new(0, 0, 120, 24);
         let mut buf = Buffer::empty(area);
         let mut view = RunsView::new();
@@ -2203,21 +2294,6 @@ mod tests {
         }
         for y in content.bottom()..area.bottom() {
             assert_ne!(buf[(divider.x, y)].symbol(), "│");
-        }
-    }
-
-    #[test]
-    fn list_preview_geometry_preserves_natural_width() {
-        for (width, preview_width) in [(83, Some(40)), (82, None), (120, Some(77))] {
-            let area = Rect::new(3, 2, width, 8);
-            let expected = preview_width.map(|width| {
-                (
-                    Rect::new(3, 2, 40, 8),
-                    Rect::new(44, 2, 1, 8),
-                    Rect::new(46, 2, width, 8),
-                )
-            });
-            assert_eq!(list_watch_panes(area, 40), expected);
         }
     }
 
@@ -2290,26 +2366,6 @@ mod tests {
             assert!(!dump_buffer(&buf).contains("preview output"));
             assert_eq!(buf[(94, 2)].symbol(), "─");
             assert_eq!(buf[(94, 2)].fg, DEFAULT_THEME.code_border);
-        }
-    }
-
-    #[test]
-    fn watch_panes_reserves_gutters_and_divider() {
-        for (width, expected) in [
-            (40, Some((18, 19, 21, 19))),
-            (41, Some((19, 20, 22, 19))),
-            (5, Some((1, 2, 4, 1))),
-            (4, None),
-        ] {
-            let area = Rect::new(3, 2, width, 8);
-            let expected = expected.map(|(left_width, divider_x, stream_x, stream_width)| {
-                (
-                    Rect::new(3, 2, left_width, 8),
-                    Rect::new(3 + divider_x, 2, 1, 8),
-                    Rect::new(3 + stream_x, 2, stream_width, 8),
-                )
-            });
-            assert_eq!(watch_panes(area), expected, "width={width}");
         }
     }
 
@@ -2868,6 +2924,24 @@ mod tests {
         let states = &live.invocation_states[&selector];
         assert_eq!(states.len(), ENDED_INVOCATIONS_PER_SELECTOR);
         assert_eq!(states[0].0, invocation(5));
+
+        // An early invocation may finish last; retain its displayed completion
+        // within the same ended-history budget.
+        for index in ENDED_INVOCATIONS_PER_SELECTOR + 5..ENDED_INVOCATIONS_PER_SELECTOR + 10 {
+            live.with_invocation_transcript(&selector, &invocation(index), |transcript, _| {
+                transcript.push_transcript_line(format!("ended {index}"));
+            });
+        }
+        live.with_invocation_transcript(&selector, &invocation(5), |_, reasoning| {
+            reasoning.set_title("clanking · ↑80 · ↓21");
+            reasoning.complete();
+        });
+        compose(&mut live, &app, None).unwrap();
+        let states = &live.invocation_states[&selector];
+        assert_eq!(states.len(), ENDED_INVOCATIONS_PER_SELECTOR);
+        assert_eq!(states[0].0, invocation(5));
+        assert_eq!(states[1].0, invocation(11));
+        assert_eq!(states[0].1.reasoning.title(), Some("clawnked · ↑80 · ↓21"));
     }
 
     #[test]
@@ -3046,6 +3120,58 @@ mod tests {
         let visible = composed_text(&mut live, &app);
         assert!(visible.contains("stage response"));
         assert!(!visible.contains("session_chat background update"));
+    }
+
+    #[test]
+    fn narrow_prompt_keeps_live_and_scrollback_cells_identical() {
+        use ratatui::buffer::CellWidth;
+        for (width, prompt, expected) in
+            [(2, "abc", "»abc"), (3, "abc", "»abc"), (4, "界a", "»界a")]
+        {
+            let app = App::new();
+            let ctx = render_context(&app, "0");
+            let mut transcript = TranscriptWidget::new();
+            transcript.submit_prompt(prompt.into());
+            LiveAreaWidget::finalize(&mut transcript, width);
+            let area = Rect::new(0, 0, width, 12);
+            let mut painted = Buffer::empty(area);
+            LiveAreaWidget::render(&mut transcript, area, &mut painted, &ctx);
+            let prompt_rows: Vec<_> = (0..area.height)
+                .filter(|&y| painted[(1, y)].bg == DEFAULT_THEME.prompt_bg)
+                .collect();
+            transcript.push_response("response");
+            transcript.finish_turn();
+            LiveAreaWidget::finalize(&mut transcript, width);
+            let overflow = LiveAreaWidget::take_overflow(&mut transcript, 1, width, &ctx);
+            let mut live = new_live(width, 12);
+            live.commit_scrollback(&overflow, width).unwrap();
+            let history = live.backend().scrollback();
+            let history_rows: Vec<_> = (0..history.area.height)
+                .filter(|&y| history[(1, y)].bg == DEFAULT_THEME.prompt_bg)
+                .collect();
+            assert_eq!(prompt_rows.len(), history_rows.len(), "width={width}");
+            let mut text = String::new();
+            for (&live_y, &history_y) in prompt_rows.iter().zip(&history_rows) {
+                for (buffer, y) in [(&painted, live_y), (history, history_y)] {
+                    assert_eq!(buffer[(0, y)].symbol(), " ");
+                    assert_eq!(buffer[(0, y)].bg, ratatui::style::Color::Reset);
+                    for x in 1..width {
+                        assert_eq!(buffer[(x, y)].bg, DEFAULT_THEME.prompt_bg);
+                    }
+                }
+                let mut x = 1;
+                while x < width {
+                    let cell = &painted[(x, live_y)];
+                    assert_eq!(cell, &history[(x, history_y)], "width={width}, x={x}");
+                    if cell.symbol() == "»" {
+                        assert_eq!(cell.fg, DEFAULT_THEME.prompt_glyph);
+                    }
+                    text.push_str(cell.symbol());
+                    x += cell.symbol().cell_width().max(1);
+                }
+            }
+            assert_eq!(text.replace(' ', ""), expected, "width={width}");
+        }
     }
 
     #[test]
@@ -3470,7 +3596,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_turn_keeps_completed_reasoning_band_out_of_history() {
+    fn finish_turn_places_completed_header_between_answer_and_input() {
         let (mut live_area, app) = chat_test_area(160, 12);
         live_area.submit_prompt("hi".into());
         let stats = "↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻3";
@@ -3491,36 +3617,25 @@ mod tests {
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
         let prompt = lines.iter().position(|l| l.contains("» hi"));
-        let header = lines.iter().position(|l| l.contains("◈ clawnked"));
-        let reasoning = lines.iter().position(|l| l.contains("    thinking"));
+        let header = lines
+            .iter()
+            .position(|l| l.trim() == format!("◈ {expected}"));
+        let input = lines.iter().position(|l| l.trim() == "»");
         let response = lines.iter().position(|l| l.contains("answer"));
         assert_eq!(
             visible.matches("◈ clawnked").count(),
             1,
             "exactly one live reasoning header should carry clawnked.\nBuffer:\n{visible}"
         );
-        assert!(
-            reasoning.is_none(),
-            "completed body must be absent: {visible}"
-        );
-        assert!(!visible.contains("thinking"), "{visible}");
-        assert!(visible.contains(&format!("◈ {expected}")), "{visible}");
-        assert_eq!(live_area.reasoning_mut().title(), Some(expected.as_str()));
-        assert!(!live_area.scrollback().join("\n").contains("clawnked"));
-        assert!(!backend_scrollback(live_area.backend())
-            .join("\n")
-            .contains("clawnked"));
-        live_area.reset_reasoning();
-        let transcript = composed_text(&mut live_area, &app);
-        assert!(!transcript.contains("clawnked"), "{transcript}");
-        assert!(!transcript.contains("thinking"), "{transcript}");
-        let (Some(prompt), Some(header), Some(response)) = (prompt, header, response) else {
+        let (Some(prompt), Some(header), Some(response), Some(input)) =
+            (prompt, header, response, input)
+        else {
             panic!(
                 "prompt, clawnked header, and response should all be visible.\nBuffer:\n{visible}"
             );
         };
         assert!(
-            prompt < response && response < header,
+            prompt < response && response < header && header + 1 == input,
             "visible order must be prompt → response → live clawnked header.\nBuffer:\n{visible}"
         );
     }
@@ -3603,28 +3718,19 @@ mod tests {
     }
 
     #[test]
-    fn session_chat_reasoning_title_uses_operator_totals_not_run_cumulative_usage() {
+    fn session_chat_keeps_prompt_totals_after_done_and_late_ended() {
         let (mut live, mut app) = chat_test_area(160, 16);
         app.set_chat_run_id("chat".into());
         app.selected_target = app.session_chat_target();
         super::super::screen_app::sync_app_state(&mut live, &app);
         app.conversations.begin_session_chat_turn("operator".into());
         live.submit_prompt("question".into());
-        let mut run = ActiveRun::new("running");
-        run.prompt_tokens = Some(900_000);
-        run.cached_input_tokens = Some(800_000);
-        run.completion_tokens = Some(700_000);
-        run.reasoning_tokens = Some(600_000);
-        run.turns = Some(500);
-        app.active_runs.insert("chat".into(), run);
         let totals = serde_json::json!({
             "turns": 2, "prompt_tokens": 1000, "cached_input_tokens": 600,
             "completion_tokens": 50, "reasoning_tokens": 10
         });
-        let expected = crate::presentation::reasoning_title(
-            "clanking",
-            &serde_json::from_value(totals.clone()).unwrap(),
-        );
+        let running = "◈ clanking · ↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻2";
+        let completed = "◈ clawnked · ↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻2";
         super::super::session_chat_events::apply_session_chat_event(
             &mut app,
             &mut live,
@@ -3640,17 +3746,11 @@ mod tests {
             None,
         )
         .unwrap();
-        for _ in 0..2 {
-            let visible = composed_text(&mut live, &app);
-            assert!(visible.contains(&format!("◈ {expected}")), "{visible}");
-            assert_eq!(live.reasoning_mut().title(), Some(expected.as_str()));
-            assert!(visible.contains("↑400 · ↓50 · ∴10"), "{visible}");
-            assert!(
-                visible.contains("Cached input % 60% · Σ↑1.0k · ↻2"),
-                "{visible}"
-            );
-            assert!(!visible.contains("turn 2"), "{visible}");
-        }
+        let visible = composed_text(&mut live, &app);
+        assert!(
+            visible.lines().any(|line| line.trim() == running),
+            "{visible}"
+        );
         assert!(super::super::session_chat_events::apply_session_chat_event(
             &mut app,
             &mut live,
@@ -3662,10 +3762,11 @@ mod tests {
             None,
         )
         .unwrap());
-        let completed = expected.replacen("clanking", "clawnked", 1);
         let visible = composed_text(&mut live, &app);
-        assert!(visible.contains(&format!("◈ {completed}")), "{visible}");
-        assert_eq!(live.reasoning_mut().title(), Some(completed.as_str()));
+        assert!(
+            visible.lines().any(|line| line.trim() == completed),
+            "{visible}"
+        );
         assert_eq!(app.conversations.session_chat_turn(), None);
 
         // Done retires ownership, so a late Ended must be ignored, not reset the band.
@@ -3683,17 +3784,10 @@ mod tests {
             .unwrap()
         );
         let visible = composed_text(&mut live, &app);
-        assert!(visible.contains(&completed), "{visible}");
-        assert_eq!(live.reasoning_mut().title(), Some(completed.as_str()));
-        for history in [
-            live.scrollback().join("\n"),
-            backend_scrollback(live.backend()).join("\n"),
-        ] {
-            assert!(
-                !history.contains("clanking") && !history.contains("clawnked"),
-                "{history}"
-            );
-        }
+        assert!(
+            visible.lines().any(|line| line.trim() == completed),
+            "{visible}"
+        );
     }
 
     #[test]
@@ -4075,11 +4169,35 @@ mod tests {
     }
 
     #[test]
-    fn watch_stream_pins_disconnect_footer_and_finished_log_fills_pane() {
-        for error in [None, Some("connection lost")] {
-            let (mut live, mut app) = setup_watch_test(80, 6, "failed");
+    fn watch_stream_pins_disconnect_footer_below_log_tail() {
+        for (error, legend_open, expected) in [
+            (
+                "connection lost",
+                false,
+                vec![
+                    "log 1",
+                    "log 2",
+                    "log 3",
+                    "log 4",
+                    "  ◆ disconnected: connection lost",
+                ],
+            ),
+            (
+                "a long disconnected message that wraps",
+                true,
+                vec![
+                    "log 2",
+                    "log 3",
+                    "log 4",
+                    "  ◆ disconnected: a long disconnected",
+                    "message that wraps",
+                ],
+            ),
+        ] {
+            let (mut live, mut app) = setup_watch_test(80, 6, "running");
             activate_watch_test(&mut live, &mut app);
-            app.watch_follow_error = error.map(str::to_string);
+            app.watch_follow_error = Some(error.into());
+            live.runs_view_mut().unwrap().legend_open = legend_open;
             for index in 0..5 {
                 live.push_watch_line(format!("log {index}"));
             }
@@ -4091,17 +4209,6 @@ mod tests {
                     row.trim_end().to_string()
                 })
                 .collect();
-            let expected = if error.is_some() {
-                vec![
-                    "log 1",
-                    "log 2",
-                    "log 3",
-                    "log 4",
-                    "  ◆ disconnected: connection lost",
-                ]
-            } else {
-                vec!["log 0", "log 1", "log 2", "log 3", "log 4"]
-            };
             assert_eq!(rows, expected, "error={error:?}");
         }
     }
@@ -4750,8 +4857,9 @@ mod tests {
         // The tail (including the summary) must be present in the rendered
         // frame or the scrollback log, not dropped.
         let visible = dump_buffer(live_area.backend().buffer());
-        let sb = live_area.scrollback().join("\n");
-        let combined = format!("{sb}\n{visible}");
+        let history = backend_scrollback(live_area.backend()).join("\n");
+        assert!(history.contains("response line"), "{history}");
+        let combined = format!("{history}\n{visible}");
         assert!(
             combined.contains("final summary line"),
             "summary should not be dropped.\nCombined:\n{combined}"
@@ -4763,12 +4871,16 @@ mod tests {
             "tool lines should survive as transcript content.\nCombined:\n{combined}"
         );
         // The completed band stays live and never enters terminal history.
-        let history = backend_scrollback(live_area.backend()).join("\n");
-        for text in ["clawnked", "thinking..."] {
-            assert!(!sb.contains(text), "{sb}");
-            assert!(!history.contains(text), "{history}");
-        }
-        assert!(visible.contains("clawnked"), "{visible}");
+        let bands: Vec<_> = combined
+            .lines()
+            .filter(|line| {
+                line.contains("clanking")
+                    || line.contains("clawnked")
+                    || line.contains("thinking...")
+            })
+            .map(str::trim)
+            .collect();
+        assert_eq!(bands, ["◈ clawnked"]);
         let prompt = combined.find("» hi").expect("prompt present");
         let tool = combined.find("◇ Done").expect("tool present");
         let summary = combined

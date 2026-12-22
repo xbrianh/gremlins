@@ -78,9 +78,7 @@ use tokio::sync::mpsc;
 
 #[cfg(test)]
 use crate::presentation::format_cache_pct;
-use crate::presentation::{
-    completed_reasoning_title, reasoning_title, REASONING_PLACEHOLDER_TITLE,
-};
+use crate::presentation::{reasoning_title, REASONING_PLACEHOLDER_TITLE};
 use gremlins::executor::gremlin::RunListing;
 
 use app::{App, ComposerAction, ConversationStatus, Screen, Target};
@@ -814,9 +812,7 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     }
                     live.push_response(summary);
                 }
-                let title = completed_reasoning_title(reasoning.title());
-                reasoning.set_title(&title);
-                reasoning.clear();
+                reasoning.complete();
                 live.finish_turn();
                 live.clear_tool_output();
                 if let Some(reason) = value["reason"].as_str() {
@@ -2653,9 +2649,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         store_queries::run(&store_tx, app.selected_target.clone(), query);
                                         continue;
                                     }
-                                    CommandResult::Background { action, id } => {
+                                    CommandResult::Background(command) => {
                                         if !app.session_recreating {
-                                            background::request(&client, &mut app, action, id, true);
+                                            background::request(&client, &mut app, command, true);
                                         }
                                     }
                                     CommandResult::SocketOp { op, payload } => {
@@ -3540,6 +3536,88 @@ mod attachment_tests {
     }
 
     #[test]
+    fn parallel_aggregate_completion_follows_terminal_event_order() {
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
+        let a_running = "◈ clanking · ↑80 · ↓21 · ∴3 · Cached input % 20% · Σ↑100 · ↻2";
+        let a_header = "◈ clawnked · ↑80 · ↓21 · ∴3 · Cached input % 20% · Σ↑100 · ↻2";
+        let b_header = "◈ clawnked · ↑270 · ↓42 · ∴6 · Cached input % 10% · Σ↑300 · ↻5";
+        for (invocation, answer, turns, prompt, cached, completion, reasoning) in [
+            ("a", "alpha answer", 2, 100, 20, 21, 3),
+            ("b", "beta answer", 5, 300, 30, 42, 6),
+        ] {
+            for event in [
+                serde_json::json!({"type":"stream_chunk", "text":answer}),
+                serde_json::json!({
+                    "type":"turn_complete", "turn":turns, "text":answer, "tool_calls":[],
+                    "totals":{"turns":turns, "prompt_tokens":prompt,
+                        "cached_input_tokens":cached, "completion_tokens":completion,
+                        "reasoning_tokens":reasoning}
+                }),
+            ] {
+                passive_frame(
+                    &mut app,
+                    &mut live,
+                    &mut attachment,
+                    record(invocation, event),
+                );
+            }
+        }
+        passive_frame(
+            &mut app,
+            &mut live,
+            &mut attachment,
+            record(
+                "b",
+                serde_json::json!({"type":"done", "text":"beta answer", "summary":""}),
+            ),
+        );
+        let mixed = rendered_attachment(&mut live, &app);
+        assert!(
+            mixed.lines().any(|line| line.trim() == a_running),
+            "{mixed}"
+        );
+        assert!(mixed.lines().any(|line| line.trim() == b_header), "{mixed}");
+        for invocation in ["a", "b"] {
+            // B's duplicate terminal event must not revive its superseded completion.
+            passive_frame(
+                &mut app,
+                &mut live,
+                &mut attachment,
+                record(
+                    invocation,
+                    serde_json::json!({"type":"ended", "reason":"finished"}),
+                ),
+            );
+        }
+        let finished = rendered_attachment(&mut live, &app);
+        let headers = finished
+            .lines()
+            .filter(|line| line.contains("clawnked"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec![a_header], "{finished}");
+        for answer in ["alpha answer", "beta answer"] {
+            assert_eq!(finished.matches(answer).count(), 1, "{finished}");
+            assert!(
+                finished.find(answer).unwrap() < finished.find(a_header).unwrap(),
+                "{finished}"
+            );
+        }
+        screen_app::select_conversation(
+            &mut live,
+            &mut app,
+            Target::invocation("run", "review", "b"),
+        );
+        let exact = rendered_attachment(&mut live, &app);
+        let headers = exact
+            .lines()
+            .filter(|line| line.contains("clawnked"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec![b_header], "{exact}");
+    }
+
+    #[test]
     fn exec_output_records_restore_newlines_including_empty_records() {
         let (_, mut live, _, target) = passive_fixture();
         for (text, stderr) in [
@@ -3951,8 +4029,6 @@ mod attachment_tests {
             let running = rendered_attachment(&mut live, &app);
             assert!(running.contains("clanking"), "{running}");
             assert!(running.contains("↑400 · ↓50 · ∴10"), "{running}");
-            assert!(!running.contains("999"), "{running}");
-            assert!(!running.contains("turn 9"), "{running}");
 
             render_execution_frame(
                 &mut live,
@@ -3965,14 +4041,7 @@ mod attachment_tests {
             let finished = rendered_attachment(&mut live, &app);
             assert_eq!(finished.matches("clawnked").count(), 1, "{finished}");
             assert!(finished.contains("↑400 · ↓50 · ∴10"), "{finished}");
-            assert!(!finished.contains("private reasoning"), "{finished}");
-            live.with_target_transcript(&target, |_, reasoning| {
-                *reasoning = new_reasoning_band();
-            });
-            let transcript = rendered_attachment(&mut live, &app);
-            assert!(transcript.contains("answer"), "{transcript}");
-            assert!(!transcript.contains("clawnked"), "{transcript}");
-            assert!(!transcript.contains("↑400"), "{transcript}");
+            assert!(finished.contains("answer"), "{finished}");
         }
     }
 

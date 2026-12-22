@@ -256,13 +256,18 @@ fn clear_current_turn_restores_styled_fifo_exactly() {
     assert_eq!(lines[finished.len()].to_string(), "");
     assert_eq!(lines[finished.len() + 1].to_string(), "» second");
     transcript.push_response("second answer");
+    transcript.push_transcript_block(vec!["block one".into(), "block two".into()]);
     transcript.clear_current_turn();
 
     assert!(!transcript.has_current_turn());
     assert_eq!(
-        transcript.scrollable.visible_lines(),
+        &transcript.scrollable.visible_lines()[..finished.len()],
         finished.as_slice(),
         "styles and content must survive exactly"
+    );
+    assert_eq!(
+        transcript_rows(&transcript)[finished.len()..],
+        ["", "block one", "block two"]
     );
 }
 
@@ -479,13 +484,6 @@ fn transcript_insertion_cases() {
             assert_eq!(text, transcript_rows(&single), "{name}");
         }
         assert_eq!(text, expected, "{name}");
-        if prior && active {
-            transcript.clear_current_turn();
-            assert!(!transcript.has_current_turn(), "{name}");
-            let mut retained = vec!["prior", ""];
-            retained.extend(block);
-            assert_eq!(transcript_rows(&transcript), retained, "{name}");
-        }
     }
 }
 

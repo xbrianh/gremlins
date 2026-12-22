@@ -8,9 +8,7 @@ use super::{
     screen::LiveArea,
     screen_app,
 };
-use crate::presentation::{
-    completed_reasoning_title, reasoning_title, REASONING_PLACEHOLDER_TITLE,
-};
+use crate::presentation::{reasoning_title, REASONING_PLACEHOLDER_TITLE};
 
 /// Ctrl+C is treated as a reset key (exactly like Esc). A second press
 /// within this window quits the TUI; a later press becomes a fresh first
@@ -270,9 +268,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                         transcript.push_response(&summary);
                     }
                 }
-                let title = completed_reasoning_title(reasoning.title());
-                reasoning.set_title(&title);
-                reasoning.clear();
+                reasoning.complete();
                 transcript.finish_turn();
                 transcript.clear_tool_output();
             });
@@ -289,9 +285,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             let msg = format!("chat ended: {reason}");
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                let title = completed_reasoning_title(reasoning.title());
-                reasoning.set_title(&title);
-                reasoning.clear();
+                reasoning.complete();
                 transcript.finish_turn();
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(msg);
@@ -309,9 +303,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             let full = format!("chat error: {msg}");
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                let title = completed_reasoning_title(reasoning.title());
-                reasoning.set_title(&title);
-                reasoning.clear();
+                reasoning.complete();
                 transcript.finish_turn();
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(full);

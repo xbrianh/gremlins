@@ -1,4 +1,4 @@
-use super::{app::App, screen::LiveArea};
+use super::{app::App, commands::BackgroundCommand, screen::LiveArea};
 use crate::daemon_client::{DaemonSession, SessionRequest};
 use serde_json::{json, Value};
 
@@ -94,31 +94,29 @@ pub(super) fn take_refresh_request(app: &mut App) -> Option<(Value, SessionReque
     if !app.background.refresh || app.session_recreating {
         return None;
     }
-    Some(build_request(app, "list".into(), None, false))
+    Some(build_request(app, BackgroundCommand::ListRunning, false))
 }
 
 pub(super) fn request(
     client: &std::sync::Arc<DaemonSession>,
     app: &mut App,
-    action: String,
-    id: Option<String>,
+    command: BackgroundCommand,
     visible: bool,
 ) {
-    let (tag, request) = build_request(app, action, id, visible);
+    let (tag, request) = build_request(app, command, visible);
     client.request_async(tag, request);
 }
 
 fn build_request(
     app: &mut App,
-    action: String,
-    id: Option<String>,
+    command: BackgroundCommand,
     visible: bool,
 ) -> (Value, SessionRequest) {
-    let show_finished = action == "list_all";
-    let action = if show_finished {
-        "list".to_owned()
-    } else {
-        action
+    let (action, id, show_finished) = match command {
+        BackgroundCommand::ListRunning => ("list", None, false),
+        BackgroundCommand::ListAll => ("list", None, true),
+        BackgroundCommand::Output(id) => ("output", Some(id), false),
+        BackgroundCommand::Stop(id) => ("stop", Some(id), false),
     };
     if action == "list" {
         app.background.begin_list();
@@ -126,7 +124,13 @@ fn build_request(
     let tag = json!({"kind":"background", "run_id":app.chat_run_id,
         "generation":app.background.generation, "action":action, "visible":visible,
         "show_finished":show_finished});
-    (tag, SessionRequest::Background { action, id })
+    (
+        tag,
+        SessionRequest::Background {
+            action: action.into(),
+            id,
+        },
+    )
 }
 
 pub(super) fn reply<B: ratatui::backend::Backend>(
@@ -323,7 +327,7 @@ mod tests {
         reply(&mut app, &mut live, &tag, Ok(commands()));
         assert_eq!(app.background.count(), 2);
         assert!(!rendered(&app, &mut live).contains("sleep 10"));
-        let (tag, _) = build_request(&mut app, "list".into(), None, true);
+        let (tag, _) = build_request(&mut app, BackgroundCommand::ListRunning, true);
         reply(&mut app, &mut live, &tag, Ok(commands()));
         let text = rendered(&app, &mut live);
         assert!(text.contains("one  running  1.2s  sleep 10"), "{text}");
@@ -333,7 +337,7 @@ mod tests {
         assert_eq!(app.background.count(), 2);
 
         let (mut app, mut live) = fixture();
-        let (tag, request) = build_request(&mut app, "list_all".into(), None, true);
+        let (tag, request) = build_request(&mut app, BackgroundCommand::ListAll, true);
         assert!(matches!(
             request,
             SessionRequest::Background { action, id: None } if action == "list"
@@ -348,7 +352,7 @@ mod tests {
         assert_eq!(app.background.count(), 2);
 
         let (mut app, mut live) = fixture();
-        let (tag, _) = build_request(&mut app, "list".into(), None, true);
+        let (tag, _) = build_request(&mut app, BackgroundCommand::ListRunning, true);
         let mut finished = commands();
         for command in finished["commands"].as_array_mut().unwrap() {
             command["state"] = json!("exit 0");
@@ -364,7 +368,7 @@ mod tests {
         );
         assert_eq!(app.background.count(), 0);
 
-        let (tag, _) = build_request(&mut app, "list".into(), None, true);
+        let (tag, _) = build_request(&mut app, BackgroundCommand::ListRunning, true);
         reply(
             &mut app,
             &mut live,
@@ -378,7 +382,7 @@ mod tests {
     #[test]
     fn background_older_list_cannot_overwrite_newer_count() {
         let (mut app, mut live) = fixture();
-        let (older, _) = build_request(&mut app, "list".into(), None, true);
+        let (older, _) = build_request(&mut app, BackgroundCommand::ListRunning, true);
         app.background.invalidate();
         let (newer, _) = take_refresh_request(&mut app).unwrap();
         reply(&mut app, &mut live, &newer, Ok(commands()));
@@ -400,7 +404,7 @@ mod tests {
         live.select_conversation(&mut app, other.clone());
         let initial = take_refresh_request(&mut app).unwrap().0;
         reply(&mut app, &mut live, &initial, Ok(commands()));
-        let (output, _) = build_request(&mut app, "output".into(), Some("one".into()), true);
+        let (output, _) = build_request(&mut app, BackgroundCommand::Output("one".into()), true);
         reply(
             &mut app,
             &mut live,
@@ -411,7 +415,7 @@ mod tests {
         app.background.invalidate();
         let (silent, _) = take_refresh_request(&mut app).unwrap();
         reply(&mut app, &mut live, &silent, Err("silent-failure".into()));
-        let (stop, _) = build_request(&mut app, "stop".into(), Some("one".into()), true);
+        let (stop, _) = build_request(&mut app, BackgroundCommand::Stop("one".into()), true);
         reply(
             &mut app,
             &mut live,

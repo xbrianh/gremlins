@@ -11,7 +11,7 @@ use crate::tui::markdown;
 use crate::tui::theme::DEFAULT_THEME;
 use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
 use ratatui::{
-    buffer::Buffer,
+    buffer::{Buffer, CellWidth},
     layout::Rect,
     style::{Color, Style},
     text::{Line, Span},
@@ -1031,8 +1031,17 @@ fn is_prompt_band(line: &Line<'_>) -> bool {
 
 /// Project logical prompt lines at the current width without changing the FIFO.
 fn transcript_display_lines<'a>(line: &'a Line<'static>, width: u16) -> Cow<'a, [Line<'static>]> {
-    if width <= 2 || line.width() <= width as usize || !is_prompt_band(line) {
+    if width == 0 || line.width() <= width as usize || !is_prompt_band(line) {
         return Cow::Borrowed(std::slice::from_ref(line));
+    }
+    if width <= 2
+        || (width == 3
+            && line.spans.iter().skip(1).any(|span| {
+                span.styled_graphemes(Style::default())
+                    .any(|grapheme| grapheme.symbol.cell_width() > 1)
+            }))
+    {
+        return Cow::Owned(wrapped_line_rows(line, width));
     }
     let mut body = line.clone();
     let prefix = body.spans.remove(0);
@@ -1160,7 +1169,7 @@ impl LiveAreaWidget for TranscriptWidget {
         self.take_overflow(available_rows, width, ctx)
             .into_iter()
             .map(|mut line| {
-                if is_prompt_band(&line) {
+                if line.style.bg == Some(DEFAULT_THEME.prompt_bg) {
                     line.spans.insert(0, Span::styled(" ", Style::reset()));
                 }
                 line

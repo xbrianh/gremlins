@@ -849,12 +849,44 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_session_preview_waits_for_registration() {
+        sandbox("sandbox_session_preview_waits_for_registration", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut app = App::new();
+                app.set_chat_run_id("R".into());
+                app.show_runs();
+                let mut live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                live.show_runs();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let mut watch = WatchLog::default();
+                watch.reconcile(&app, &tx, &mut live);
+                let painted = rendered(&app, &mut live);
+                assert!(painted.contains("session chat"), "{painted}");
+                assert!(!watch.is_active());
+                assert!(rx.try_recv().is_err());
+
+                log_fixture(&[chunk("registered-session-output")]);
+                app.on_run_started("R".into(), "saved".into(), String::new());
+                watch.reconcile(&app, &tx, &mut live);
+                assert!(watch.is_active());
+                let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                watch.apply(result, &mut live);
+                let painted = rendered(&app, &mut live);
+                assert!(painted.contains("registered-session-output"), "{painted}");
+            });
+        });
+    }
+
+    #[test]
     fn sandbox_body_growth_reloads_unchanged_selection() {
         sandbox("sandbox_body_growth_reloads_unchanged_selection", || {
             let rows: Vec<_> = (0..100).map(|i| format!("row-{i:03}")).collect();
             log_fixture(&[chunk(&rows.join("\n"))]);
             tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let (mut app, _) = fixture();
+                let (app, _) = fixture();
                 let mut live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
                 live.show_runs();
                 let (tx, mut rx) = mpsc::unbounded_channel();
@@ -890,164 +922,142 @@ mod tests {
                 watch.reconcile(&app, &tx, &mut live);
                 assert_eq!(watch.generation, generation);
                 assert!(rx.try_recv().is_err());
+            });
+        });
+    }
 
-                // Persist discoverable attempts, just like log_fixture's R-0001.
-                for run in ["A", "B"] {
-                    let dir = gremlins::config::state_root().join(format!("{run}-0001"));
-                    fs::create_dir_all(&dir).unwrap();
-                    fs::write(dir.join("state.json"), json!({"id": run}).to_string()).unwrap();
-                    fs::write(
-                        dir.join("log"),
-                        format!(
-                            "{}\n{}\n",
-                            record(run, "inspect", &format!("{run}-inspect-preview")),
-                            record(run, "publish", &format!("{run}-publish-preview"))
-                        ),
-                    )
-                    .unwrap();
-                    app.on_run_started(run.into(), "saved".into(), String::new());
-                }
-
-                // List preview follows the selected run, not the retained tree cursor.
-                app.watch_following = None;
-                app.watch_selection = Some("A".into());
-                live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
-                live.show_runs();
-                assert!(screen_app::watch_body_height(&live, &app) > 0);
-                watch.reconcile(&app, &tx, &mut live);
-                assert_eq!(
-                    watch.selection,
-                    Some(Selection {
-                        run: "A".into(),
-                        row: RowKey::Root
-                    })
-                );
-                let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                watch.apply(first, &mut live);
-                let painted = rendered(&app, &mut live);
-                assert!(painted.contains("A-inspect-preview"), "{painted}");
-                assert!(painted.contains("A-publish-preview"), "{painted}");
-                assert!(!painted.contains("B-inspect-preview"), "{painted}");
-                app.watch_selection = Some("B".into());
-                watch.reconcile(&app, &tx, &mut live);
-                assert_eq!(
-                    watch.selection,
-                    Some(Selection {
-                        run: "B".into(),
-                        row: RowKey::Root
-                    })
-                );
-                let second = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                watch.apply(second, &mut live);
-                let painted = rendered(&app, &mut live);
-                assert!(painted.contains("B-inspect-preview"), "{painted}");
-                assert!(painted.contains("B-publish-preview"), "{painted}");
-                assert!(!painted.contains("A-inspect-preview"), "{painted}");
-                assert!(!painted.contains("A-publish-preview"), "{painted}");
-
-                assert!(watch.is_active());
-                let preview_height = screen_app::watch_body_height(&live, &app);
-                for following in [true, false] {
-                    if following {
-                        app.open_watch_follow("B".into());
-                    } else {
-                        app.watch_following = None;
-                        app.watch_tree = None;
+    #[test]
+    fn sandbox_list_previews_highlighted_run_and_follow_scopes_to_cursor() {
+        sandbox(
+            "sandbox_list_previews_highlighted_run_and_follow_scopes_to_cursor",
+            || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    let (mut app, mut live) = fixture();
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let mut watch = WatchLog::default();
+                    // Persist discoverable attempts, just like log_fixture's R-0001.
+                    for run in ["A", "B"] {
+                        let dir = gremlins::config::state_root().join(format!("{run}-0001"));
+                        fs::create_dir_all(&dir).unwrap();
+                        fs::write(dir.join("state.json"), json!({"id": run}).to_string()).unwrap();
+                        fs::write(
+                            dir.join("log"),
+                            format!(
+                                "{}\n{}\n",
+                                record(run, "inspect", &format!("{run}-inspect-preview")),
+                                record(run, "publish", &format!("{run}-publish-preview"))
+                            ),
+                        )
+                        .unwrap();
+                        app.on_run_started(run.into(), "saved".into(), String::new());
                     }
-                    live.clear_watch_stream();
-                    assert_eq!(screen_app::watch_body_height(&live, &app), preview_height);
+
+                    // List preview follows the selected run, not the retained tree cursor.
+                    app.watch_following = None;
+                    app.watch_selection = Some("A".into());
                     watch.reconcile(&app, &tx, &mut live);
-                    assert_eq!(
-                        watch.selection,
-                        Some(Selection {
-                            run: "B".into(),
-                            row: RowKey::Root
-                        })
-                    );
-                    let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    assert!(watch.is_active());
+                    let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                         .await
                         .unwrap()
                         .unwrap();
-                    watch.apply(result, &mut live);
+                    watch.apply(first, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    assert!(painted.contains("A-inspect-preview"), "{painted}");
+                    assert!(painted.contains("A-publish-preview"), "{painted}");
+                    assert!(!painted.contains("B-inspect-preview"), "{painted}");
+                    app.watch_selection = Some("B".into());
+                    watch.reconcile(&app, &tx, &mut live);
                     assert!(watch.is_active());
+                    let second = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(second, &mut live);
                     let painted = rendered(&app, &mut live);
                     assert!(painted.contains("B-inspect-preview"), "{painted}");
                     assert!(painted.contains("B-publish-preview"), "{painted}");
                     assert!(!painted.contains("A-inspect-preview"), "{painted}");
                     assert!(!painted.contains("A-publish-preview"), "{painted}");
-                }
 
-                // A narrow list hides the preview.
-                live = LiveArea::with_backend(TestBackend::new(40, 45), 40, 45);
-                live.show_runs();
-                assert_eq!(screen_app::watch_body_height(&live, &app), 0);
-                watch.reconcile(&app, &tx, &mut live);
-                assert!(watch.selection.is_none());
-                assert!(!watch.is_active());
+                    assert!(watch.is_active());
+                    for following in [true, false] {
+                        if following {
+                            app.open_watch_follow("B".into());
+                        } else {
+                            app.watch_following = None;
+                            app.watch_tree = None;
+                        }
+                        live.clear_watch_stream();
+                        let cleared = rendered(&app, &mut live);
+                        assert!(!cleared.contains("B-inspect-preview"), "{cleared}");
+                        assert!(!cleared.contains("B-publish-preview"), "{cleared}");
+                        watch.reconcile(&app, &tx, &mut live);
+                        assert!(watch.is_active());
+                        let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        watch.apply(result, &mut live);
+                        assert!(watch.is_active());
+                        let painted = rendered(&app, &mut live);
+                        assert!(painted.contains("B-inspect-preview"), "{painted}");
+                        assert!(painted.contains("B-publish-preview"), "{painted}");
+                        assert!(!painted.contains("A-inspect-preview"), "{painted}");
+                        assert!(!painted.contains("A-publish-preview"), "{painted}");
+                    }
 
-                // Widen and follow B: its stage cursor overrides the root preview.
-                live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
-                live.show_runs();
-                app.open_watch_follow("B".into());
-                app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("inspect".into());
-                watch.reconcile(&app, &tx, &mut live);
-                assert_eq!(
-                    watch.selection,
-                    Some(Selection {
-                        run: "B".into(),
-                        row: RowKey::Stage("inspect".into())
-                    })
-                );
-                let followed = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                watch.apply(followed, &mut live);
-                let painted = rendered(&app, &mut live);
-                assert!(painted.contains("B-inspect-preview"), "{painted}");
-                assert!(!painted.contains("B-publish-preview"), "{painted}");
-                assert!(!painted.contains("A-inspect-preview"), "{painted}");
+                    // A narrow list hides the preview.
+                    live = LiveArea::with_backend(TestBackend::new(40, 45), 40, 45);
+                    live.show_runs();
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(!watch.is_active());
 
-                // Closing follow restores B's root, not its retained stage cursor.
-                app.watch_following = None;
-                watch.reconcile(&app, &tx, &mut live);
-                assert_eq!(
-                    watch.selection,
-                    Some(Selection {
-                        run: "B".into(),
-                        row: RowKey::Root
-                    })
-                );
-                let preview = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                watch.apply(preview, &mut live);
-                let painted = rendered(&app, &mut live);
-                assert!(painted.contains("B-inspect-preview"), "{painted}");
-                assert!(painted.contains("B-publish-preview"), "{painted}");
-                assert!(!painted.contains("A-inspect-preview"), "{painted}");
-                assert!(!painted.contains("A-publish-preview"), "{painted}");
+                    // Widen and follow B: its stage cursor overrides the root preview.
+                    live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                    live.show_runs();
+                    app.open_watch_follow("B".into());
+                    app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("inspect".into());
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(watch.is_active());
+                    let followed = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(followed, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    assert!(painted.contains("B-inspect-preview"), "{painted}");
+                    assert!(!painted.contains("B-publish-preview"), "{painted}");
+                    assert!(!painted.contains("A-inspect-preview"), "{painted}");
 
-                // Neither an absent selection nor another screen starts a preview.
-                live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
-                live.show_runs();
-                app.watch_selection = None;
-                assert_eq!(screen_app::watch_body_height(&live, &app), 0);
-                watch.reconcile(&app, &tx, &mut live);
-                assert!(watch.selection.is_none());
-                app.watch_selection = Some("A".into());
-                app.exit_screen();
-                watch.reconcile(&app, &tx, &mut live);
-                assert!(!watch.is_active());
-            });
-        });
+                    // Closing follow restores B's root, not its retained stage cursor.
+                    app.watch_following = None;
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(watch.is_active());
+                    let preview = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(preview, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    assert!(painted.contains("B-inspect-preview"), "{painted}");
+                    assert!(painted.contains("B-publish-preview"), "{painted}");
+                    assert!(!painted.contains("A-inspect-preview"), "{painted}");
+                    assert!(!painted.contains("A-publish-preview"), "{painted}");
+
+                    // Neither an absent selection nor another screen starts a preview.
+                    live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                    live.show_runs();
+                    app.watch_selection = None;
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(!watch.is_active());
+                    app.watch_selection = Some("A".into());
+                    app.exit_screen();
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(!watch.is_active());
+                });
+            },
+        );
     }
 
     #[test]

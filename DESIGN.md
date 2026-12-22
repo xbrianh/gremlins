@@ -445,8 +445,10 @@ chat `run_id`, including an empty list before the first command.
 `BackgroundStarted` and `BackgroundExited` are run-level, turnless bus events,
 not output for the invocation that launched the command. They describe start
 metadata or final state/duration; they do not wake the model. The TUI exposes
-`/bg` (list), `/bg <id>` (output), and `/bg stop <id>` (stop), always for session
-chat, regardless of selection. Its running-command count comes only from an
+`/bg` (running commands only), `/bg all` (all commands), `/bg <id>`
+(output), and `/bg stop <id>` (stop), always for session chat, regardless of
+selection. When finished commands exist, `/bg` includes
+`N finished; /bg all lists them`. Its running-command count comes only from an
 authoritative list, not event arithmetic. Startup, lifecycle events, and
 clear/replacement trigger list refreshes. Clear resets the count; retired-run
 events and replies are ignored. Superseded list replies
@@ -828,19 +830,26 @@ inner width to children in every width-taking method.
 `LiveArea` owns a concrete `Scene` with typed fields:
 
 - `transcript: TranscriptWidget`
+- `reasoning: ReasoningBand` — owns the reasoning stream and its completion phase.
 - `input_bar: InputBarWidget`
 - `info_bar: InfoBarWidget`
 - `screen_view: Option<ScreenView>` — the full-screen `Runs` watch body.
   Selected stage conversations use the shared chat scene, not another screen.
 
 On each frame `compose` takes the scene out temporarily, builds an ordered
-`Vec<&mut dyn LiveAreaWidget>` by borrowing the concrete fields (chat =
-transcript, input, info; otherwise the single active `ScreenView` body), runs
-the shared recursive layout engine, paints, and puts the scene back. The
-renderer only calls trait methods.
+`Vec<&mut dyn LiveAreaWidget>` by borrowing the concrete fields, runs the shared
+recursive layout engine, paints, and puts the scene back. Chat mounts the
+transcript and reasoning band's private stream, followed by any selected
+aggregate invocation transcripts and active reasoning streams. The single
+retained aggregate completion follows all invocation transcripts. A per-frame
+`QueuedWidget`, input bar, and info bar finish the slice. Runs instead mounts
+its active `ScreenView` body and info bar. The renderer only calls trait methods.
 
-The input and info bars are the last two chat widgets and are excluded from
-the terminal scroll region. Everything above them is the content region.
+The queued submissions, input and info bars are excluded from the chat terminal
+scroll region; only info is reserved in Runs. The queued widget paints one dim
+`queued: <first line>` row per pending submission for the selected conversation,
+until consumed. These rows are pinned above input and info, never transcript
+history or terminal scrollback.
 
 **Nested transcript.** `TranscriptWidget` is a composite: one styled FIFO
 (the only overflow producer) plus an embedded `StreamingWidget` child for
@@ -848,23 +857,24 @@ live tool output. The top-level reasoning band is a separate scene widget
 positioned below the transcript, not a transcript child. The transcript
 paints top-to-bottom the pre-tool FIFO head, FIFO tool-call events, live tool
 output, then the streaming-response tail; the scene then places the live
-reasoning band directly above the input bar.
+reasoning band above the queued submissions and input bar.
 
 **Streaming widgets.** `StreamingWidget` owns a `LineBuffer` of completed
 styled lines plus a trailing partial, an optional title row supplied as a
 function of `RenderContext`, a scroll anchor (`scrolled`/`last_width`), a
 per-line styler, and a row cap. It tail-anchors, trims its own head, collapses
-to zero when idle, and never returns overflow. The reasoning instance uses a
-four-space indent plus nickel italic text; the tool instance uses a `◆`
+to zero when idle, and never returns overflow. The reasoning band owns a
+configured stream with a four-space indent plus nickel italic text; the tool instance uses a `◆`
 chrome title and four-space-indented, nickel italic, ANSI-stripped text. Tool
 streams retain a sliding commit tail capped at the shared stream row count so
 tool-result commits never depend on how short the live band was painted;
 reasoning is display-only — neither its title nor its body ever enters the
-transcript FIFO or terminal scrollback. Event handlers use `clear()` to
-clear its tail while preserving the live title; explicit reset or retirement
-also clears the title. Per-turn `UsageStats` labels show `clanking` while
-running and `clawnked` on completion, retaining their counters in the live
-band until the next turn.
+transcript FIFO or terminal scrollback. The reasoning-specific band owns
+completion: it converts the title once, clears only the reasoning body, and
+retains the completed title and per-prompt counters until reset or a new turn.
+Its labels show `clanking` while running and `clawnked` on completion; `↻N`
+counts model turns in this prompt. The shared tool stream has no reasoning
+lifecycle policy. Neither stream is the per-frame queued-submission widget.
 
 ### 8.3 Layout and rendering model
 
@@ -889,153 +899,180 @@ commit scrollback.
 
 Each diagram shows the terminal's main screen — the `╔═══╗` box is the
 **viewport** (what's visible on screen). Content above the `─── viewport top ───`
-marker has scrolled off into the terminal's scrollback buffer (accessible via
-tmux copy-mode, terminal scrollback, etc.). The input and info bars are always
-pinned at the viewport bottom.
+marker has scrolled off into terminal scrollback (accessible via tmux copy-mode,
+terminal scrollback, etc.). The reasoning band is separate from the transcript's
+embedded live tool stream. Queued submissions are per-frame rows, not either
+stream: they sit below the active band and above the composer. Queued rows,
+input and info are pinned outside scrolling at the viewport bottom.
 
 #### 8.4.1 Idle — several finished turns
 
 ```
                         ~~~ terminal scrollback ~~~
-                        (older turns visible in
-                        tmux copy-mode, etc.)
   » optimize query performance
-    4 tools · 3.2K tokens · 64% cache
+  Added an index for the slow query.
+
   » refactor middleware chain
-    2 tools · 550 tokens · 91% cache
+  Extracted the shared handler.
                      ─── viewport top ───
-╔══════════════════════════════════════════════════════════════╗
-║  » plan implement review                                   ║
-║    3 tools · 1.2K tokens · 85% cache                       ║
-║                                                              ║
-║  » fix the login bug                                       ║
-║    1 tool · 850 tokens · 92% cache                         ║
-║                                                              ║
-║  » add rate limiting                                       ║
-║    5 tools · 2.1K tokens · 78% cache                       ║
-║                                                              ║
-║                                                              ║
-║                                                              ║
-║  > ▌                                                         ║
-║  gremlins tui · 0 gremlins · project: gremlins              ║
-╚══════════════════════════════════════════════════════════════╝
+╔════════════════════════════════════════════════════════════════════════════╗
+║  » plan implement review                                                   ║
+║  The implementation is ready.                                              ║
+║                                                                            ║
+║  » fix the login bug                                                       ║
+║  ◇ Read auth.rs                                                            ║
+║  Login now handles expired sessions.                                       ║
+║                                                                            ║
+║  » add rate limiting                                                       ║
+║  Added a token bucket in the middleware layer.                             ║
+║                                                                            ║
+║  ◈ clawnked · ↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻2          ║
+║  > ▌                                                                       ║
+║  gremlins tui · 0 gremlins · project: gremlins                             ║
+╚════════════════════════════════════════════════════════════════════════════╝
                      ─── viewport bottom ───
 ```
 
 Each finished turn retains its prompt, completed tools, and response, never
-the reasoning band's title or body. Transcript prompts use a gold `» ` glyph and regular-weight prompt
-text on a warm tinted background band; later prompt lines have a two-cell
-indent without repeating the glyph or adding a left-edge bar. Markdown
-retains its own styling. The band
-fills the row and survives wrapping and terminal scrollback. There are no
-decorative turn-start or turn-finish rules. Content blocks use one blank
-boundary row, while adjacent completed title-only tools remain compact;
-Markdown thematic breaks are unchanged. Older turns scroll off the top into
-terminal scrollback. The input bar waits for the next message.
+the reasoning band's title or body. Only the current completed reasoning header
+remains live above the composer; old prompts and scrollback carry no usage rows.
+Transcript prompts use a gold `» ` glyph and regular-weight prompt text on a
+warm tinted background band; later prompt lines normally have a two-cell indent
+without repeating the glyph or adding a left-edge bar. Markdown retains its
+own styling. The band fills the row and survives wrapping and terminal
+scrollback. There are no decorative turn-start or turn-finish rules. Content
+blocks use one blank boundary row, while adjacent completed title-only tools
+remain compact; Markdown thematic breaks are unchanged. Older turns scroll off
+the top into terminal scrollback. The input bar waits for the next message.
 
 #### 8.4.2 Active turn — streaming
 
 ```
                         ~~~ terminal scrollback ~~~
-                        (older turns visible in
-                        tmux copy-mode, etc.)
   » optimize query performance
-    4 tools · 3.2K tokens · 64% cache
+  Added an index for the slow query.
                      ─── viewport top ───
-╔══════════════════════════════════════════════════════════════╗
-║  » plan implement review                                   ║
-║    3 tools · 1.2K tokens · 85% cache                       ║
-║                                                              ║
-║  » fix the login bug                                       ║
-║    1 tool · 850 tokens · 92% cache                         ║
-║                                                              ║
-║  » add rate limiting                                       ║
-║  ┌────────────────────────────────────────────────────────┐ ║
-║  │  reading auth.rs...                                    │ ║
-║  │  running cargo test...                                 │ ║
-║  │────────────────────────────────────────────────────────│ ║
-║  │ Here's the rate limiting implementation:               │ ║
-║  │                                                        │ ║
-║  │ We'll add a token bucket in the middleware layer...    │ ║
-║  └────────────────────────────────────────────────────────┘ ║
-║  > ▌                                                         ║
-║  gremlins tui · 0 gremlins · project: gremlins              ║
-╚══════════════════════════════════════════════════════════════╝
+╔════════════════════════════════════════════════════════════════════════════╗
+║  » fix the login bug                                                       ║
+║  Login now handles expired sessions.                                       ║
+║                                                                            ║
+║  » add rate limiting                                                       ║
+║  ◇ Read auth.rs                                                            ║
+║  ◇ Bash cargo test                                                         ║
+║    running 42 tests…                                                       ║
+║  Here is the rate limiting implementation:                                 ║
+║  We will add a token bucket in the middleware layer.                       ║
+║                                                                            ║
+║  ◈ clanking · ↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻2          ║
+║    Checking the remaining edge cases…                                      ║
+║  queued: also cover burst traffic                                          ║
+║  > ▌                                                                       ║
+║  gremlins tui · 0 gremlins · project: gremlins                             ║
+╚════════════════════════════════════════════════════════════════════════════╝
                      ─── viewport bottom ───
 ```
 
-The active turn sits at the bottom of the transcript area, just above the
-input bar. It renders the prompt, tool-call lines between the prompt and the
-response, a capped reasoning tail, and the accumulating response. The
-widget grows as content arrives; older finished turns scroll off the top of
-the viewport into terminal scrollback.
+The transcript renders the prompt, tool-call lines, bounded live tool output,
+and accumulating response in that order. Below it, the separate reasoning band
+shows its current `◈ clanking` title and capped reasoning tail. As the transcript
+grows, older finished turns overflow into terminal scrollback; the reasoning
+band never does. Each dim queued row shows only the first line of a pending
+submission for this conversation until consumed, below the reasoning band and
+above input and info.
 
-#### 8.4.3 Finished turn with stats footer
+#### 8.4.3 Finished turn — retained live completion
 
 ```
                         ~~~ terminal scrollback ~~~
-                        (older turns visible in
-                        tmux copy-mode, etc.)
   » optimize query performance
-    4 tools · 3.2K tokens · 64% cache
+  Added an index for the slow query.
+
   » update dependencies
-    1 tool · 320 tokens · 95% cache
+  Updated the workspace dependencies.
                      ─── viewport top ───
-╔══════════════════════════════════════════════════════════════╗
-║  » plan implement review                                   ║
-║    3 tools · 1.2K tokens · 85% cache                       ║
-║                                                              ║
-║  » fix the login bug                                       ║
-║    1 tool · 850 tokens · 92% cache                         ║
-║                                                              ║
-║  » add rate limiting                                       ║
-║    5 tools · 2.1K tokens · 78% cache                       ║
-║  ┌────────────────────────────────────────────────────────┐ ║
-║  │  reading auth.rs...                                    │ ║
-║  │  running cargo test...                                 │ ║
-║  │────────────────────────────────────────────────────────│ ║
-║  │ Here's the rate limiting implementation:               │ ║
-║  │                                                        │ ║
-║  │ We'll add a token bucket in the middleware layer.      │ ║
-║  │ The implementation lives in src/middleware/rate.rs     │ ║
-║  │                                                        │ ║
-║  └────────────────────────────────────────────────────────┘ ║
-║                                                              ║
-║  > ▌                                                         ║
-║  gremlins tui · 0 gremlins · project: gremlins              ║
-╚══════════════════════════════════════════════════════════════╝
+╔════════════════════════════════════════════════════════════════════════════╗
+║  » fix the login bug                                                       ║
+║  Login now handles expired sessions.                                       ║
+║                                                                            ║
+║  » add rate limiting                                                       ║
+║  ◇ Read auth.rs                                                            ║
+║  ◇ Bash cargo test                                                         ║
+║  Here is the rate limiting implementation:                                 ║
+║  Added a token bucket in src/middleware/rate.rs.                           ║
+║                                                                            ║
+║  ◈ clawnked · ↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻2          ║
+║  queued: also cover burst traffic                                          ║
+║  > ▌                                                                       ║
+║  gremlins tui · 0 gremlins · project: gremlins                             ║
+╚════════════════════════════════════════════════════════════════════════════╝
                      ─── viewport bottom ───
 ```
 
 When the turn finishes, only prompt, completed tools, and response remain in
-the transcript FIFO. The reasoning band is display-only throughout its
-lifecycle: neither title nor body ever enters the FIFO or terminal scrollback.
-Clearing the body preserves the live title; reset, retirement, clear, and
-new-chat paths discard the band without committing it.
+the transcript FIFO. Completion clears only the reasoning body and retains the
+`◈ clawnked` title with the same per-prompt counters (`↻N` is the number of model
+turns in this prompt). Neither title nor body enters history or terminal
+scrollback. Reset or a new turn clears the retained band; retirement, clear,
+and new-chat paths discard it without committing it. Pending submissions remain
+pinned until consumed, not appended to the completed turn.
 
 #### 8.4.4 Gremlins watch (Runs screen)
 
 `/watch` switches to the full-screen **Runs** view, replacing the chat scene
-entirely — the transcript and input bar are occluded, not overlaid. The table
-lists every tracked gremlin with its status glyph (`▲` running, `◆` done, `✖`
-failed, `■` stopped), running runs first and each group sorted by id. `Up`/
-`Down` move the selection; `Ctrl+O` or `Ctrl+W` opens a tail-anchored
-inline log pane for the selected run; pressing the same chord again closes
-it, and `Esc` closes the pane and then returns to chat. `Ctrl+W` also
-enters the Runs screen from chat and exits back to chat when there is no
-selection left to follow.
+entirely — the transcript, reasoning band, queued rows and input bar are
+occluded, not overlaid. The table has a selection marker separate from its
+status glyph (`▲` running, `◆` done, `✖` failed, `■` stopped), followed by ID,
+STAGE, DEF and the duration/usage columns. Running runs come first and each
+group is sorted by ID; there are no inline status words.
 
 ```
-╔══════════════════════════════════════════════════════════════╗
-║  g r e m l i n s                                             ║
-║  ──────────────────────────────────────────────────────────  ║
-║  ▶ abc123  ▲ running  implement     gremlins                 ║
-║    def456  ▲ running  review-code   gremlins                 ║
-║    ghi789  ◆ done     —             other-project            ║
-║                                                              ║
-║  2 running · 3 total                                         ║
-╚══════════════════════════════════════════════════════════════╝
+╔════════════════════════════════════════════════════════════════════════════╗
+║  g r e m l i n s                                                           ║
+║      ID      STAGE       DEF     ◷      ↑    ↓   ∴   %    Σ↑    ↻          ║
+║  ────────────────────────────────────────────────────────────────────────  ║
+║  ▶ ▲ abc123  implement   local   1m12s  400  50  10  60%  1.0k  2          ║
+║    ▲ def456  review-code local   42s    200  30  0   50%  400   1          ║
+║    ◆ ghi789  —           other   3m4s   800  90  20  70%  2.7k  3          ║
+║                                                                            ║
+║  2 running · 3 total                                              ? legend ║
+║  gremlins tui · 2 gremlins · project: gremlins                             ║
+╚════════════════════════════════════════════════════════════════════════════╝
 ```
+
+`Up`/`Down` move the highlight. A selected whole-run log preview appears beside
+the list only when terminal width is at least twice the natural list width plus
+three cells. The table keeps that natural width and the preview uses the rest;
+at narrower widths only the list is shown. This passive preview does not open
+tree follow or select a conversation. The session-chat row exists even before
+registration, but its preview reader waits until the run is registered.
+
+`Ctrl+O` or `Ctrl+W` opens **tree follow** for the highlighted run. The left pane
+is now its execution tree, with `◷` heading its duration column; the right pane
+shows cursor-scoped output: root means the whole run, while stage/invocation
+rows restrict output to that scope. Both list preview and tree follow use a
+brass `code_border` divider ` │ ` (one blank gutter on each side). Logs start
+at row one of the pane without a heading, with only a pinned disconnect/error
+footer when applicable.
+
+```
+╔════════════════════════════════════════════════════════════════════════════╗
+║  Run / stage        ◷       │ log output begins here                       ║
+║    ◈ abc123         1m12s   │ reading auth.rs…                             ║
+║  ├─  ◇ plan         20s     │ running cargo test…                          ║
+║  └─▶ ◇ implement    52s     │                                              ║
+║                            │   ◆ disconnected: connection closed           ║
+║  gremlins tui · 2 gremlins · project: gremlins                             ║
+╚════════════════════════════════════════════════════════════════════════════╝
+```
+
+Tree rows use kind glyphs (`◈` run, `◇` agent) and branch connectors; status
+is conveyed by styling, not the list's status glyphs. `▶` marks the selected
+conversation's execution, while the log cursor is reverse-highlighted.
+
+Pressing the same follow chord closes tree follow; `Esc` closes it and then
+returns to chat. `Ctrl+W` also enters Runs from chat and exits back to chat when
+there is no selection left to follow. Highlighting a row, previewing logs and
+moving the tree cursor do not change the selected conversation; `Enter` does.
 
 #### 8.4.5 Selected conversation
 
@@ -1144,14 +1181,17 @@ repeated `Ctrl+C` within one second exits the TUI.
 ### 8.7 Summary
 
 The TUI has two layout modes: the selected chat scene, and the full-screen
-watch view (`Runs`) that wholly replaces it while active. Within chat, widgets are laid
-out top-to-bottom — the transcript is the one elastic, overflow-producing
-widget; reasoning and live tool output are bounded, transient `StreamingWidget`
-children that appear only during a streaming turn; the input and info bars are
-fixed and always pinned. The user never scrolls within the TUI — tmux and
-terminal features handle that. Widgets describe their own content and
-lifecycle; `LiveArea` just lays them out, commits overflow to scrollback, and
-diffs the result to the terminal.
+watch view (`Runs`) that wholly replaces it while active. Within chat, the
+transcript is the elastic, overflow-producing widget and owns its bounded live
+tool stream. The separate scene-owned reasoning band owns its private stream:
+its body is transient, but completion retains the per-prompt counters in a live
+`◈ clawnked` header until reset or a new turn. Neither reasoning title nor body
+enters history. A per-frame queued widget paints one dim `queued: <first line>`
+row per pending submission for the selected conversation until consumed, pinned
+above input and info outside scrolling. The user never scrolls within the TUI —
+tmux and terminal features handle that. Widgets describe their own content and
+lifecycle; `LiveArea` lays them out, commits transcript overflow to scrollback,
+and diffs the result to the terminal.
 
 ## 9. Magic bus — runtime event routing
 

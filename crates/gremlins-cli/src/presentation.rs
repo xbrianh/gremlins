@@ -280,7 +280,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn reasoning_titles_full_and_missing_for_both_labels() {
+    fn reasoning_title_formats_full_and_missing_usage() {
         for (usage, expected) in [
             (
                 UsageStats {
@@ -291,19 +291,17 @@ mod tests {
                     turns: 4,
                     ..UsageStats::default()
                 },
-                "↑7.5k · ↓1.2k · ∴300 · Cached input % 25% · Σ↑10.0k · ↻4",
+                "clanking · ↑7.5k · ↓1.2k · ∴300 · Cached input % 25% · Σ↑10.0k · ↻4",
             ),
             (
                 UsageStats::default(),
-                "↑- · ↓- · ∴- · Cached input % - · Σ↑- · ↻0",
+                "clanking · ↑- · ↓- · ∴- · Cached input % - · Σ↑- · ↻0",
             ),
         ] {
-            for label in [REASONING_PLACEHOLDER_TITLE, REASONING_COMPLETED_TITLE] {
-                assert_eq!(
-                    reasoning_title(label, &usage),
-                    format!("{label} · {expected}")
-                );
-            }
+            assert_eq!(
+                reasoning_title(REASONING_PLACEHOLDER_TITLE, &usage),
+                expected
+            );
         }
     }
 
