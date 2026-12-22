@@ -128,7 +128,7 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
     // The retained checkout has been dropped when preparation returns.
-    assert_eq!(child.state.keys().await, vec![keep.to_owned()]);
+    child.assert_registered_inputs(&[keep]).await;
     assert_eq!(
         child
             .state
@@ -263,9 +263,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
     assert_ne!(AttemptPin::select(&child_id), child_attempt);
-    let mut child_keys = child.state.keys().await;
-    child_keys.sort();
-    assert_eq!(child_keys, vec![inline.to_owned(), keep.to_owned()]);
+    child.assert_registered_inputs(&[inline, keep]).await;
     assert_eq!(
         child
             .state

@@ -9,12 +9,37 @@ use super::{
 use crate::clients::client::Client;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::state::contracts::{CheckpointWrite, StateError, FINISHED_MARKER};
+use crate::executor::state::contracts::{CheckpointWrite, StateError, StateStore, FINISHED_MARKER};
 use crate::executor::state::{self, StateData};
 use crate::executor::{str_field, RunError};
 use crate::model_uri::ModelURI;
 
 impl Gremlin {
+    pub(super) async fn select_child_inputs(
+        store: &dyn StateStore,
+        requested: &[String],
+    ) -> Result<Vec<String>, RunError> {
+        let registered = store.keys().await;
+        if requested.is_empty() {
+            return Ok(registered);
+        }
+        for key in requested {
+            if !registered.contains(key) {
+                return Err(RunError::Message(format!(
+                    "rewind seed artifact is not registered: {key}"
+                )));
+            }
+        }
+        Ok(requested.to_vec())
+    }
+
+    #[cfg(test)]
+    pub(in crate::executor) async fn assert_registered_inputs(&self, expected: &[&str]) {
+        let mut actual = self.state.store_ref().keys().await;
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
     /// Admit a fresh, unregistered child on its retained backing under its claim.
     pub(in crate::executor) fn admit_fresh_child_claimed(
         &mut self,
@@ -394,7 +419,8 @@ impl Gremlin {
             })?;
             let mut expanded: Value =
                 serde_json::from_slice(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
-            let mut inherited_inputs = child_state.keys().await;
+            let mut inherited_inputs =
+                Self::select_child_inputs(child_state.store_ref(), &[]).await?;
             inherited_inputs.sort();
             expanded["inherited_artifact_inputs"] = serde_json::to_value(inherited_inputs)
                 .map_err(|e| RunError::Message(e.to_string()))?;

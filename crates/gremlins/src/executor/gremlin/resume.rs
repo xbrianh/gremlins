@@ -363,16 +363,9 @@ impl Gremlin {
         let RewindSeed(seed) = seed;
         // Keep a nonhistorical checkout alive until import has completed.
         let retained = if seed.source_snapshot.is_none() {
-            let registered = self.state.keys().await;
-            let keys = if seed.keys.is_empty() {
-                registered
-            } else {
-                if let Some(key) = seed.keys.iter().find(|key| !registered.contains(key)) {
-                    let error =
-                        RunError::Message(format!("rewind seed artifact is not registered: {key}"));
-                    return Err((Box::new(self), error));
-                }
-                seed.keys.clone()
+            let keys = match Self::select_child_inputs(self.state.store_ref(), &seed.keys).await {
+                Ok(keys) => keys,
+                Err(error) => return Err((Box::new(self), error)),
             };
             match Checkout::new(self.state.store_ref(), &keys).await {
                 Ok(checkout) => Some(checkout),

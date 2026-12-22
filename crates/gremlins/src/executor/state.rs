@@ -276,7 +276,6 @@ impl StateData {
     ) -> Result<String, Box<dyn std::error::Error>> {
         contracts::ArtifactRead::content(self.store.as_ref(), uri_str, json_path).await
     }
-    delegate!(pub store, async fn keys(&self) -> Vec<String>);
 
     // --- methods with guards that stay on StateData ---
 
