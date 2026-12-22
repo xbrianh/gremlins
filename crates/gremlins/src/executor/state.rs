@@ -79,7 +79,9 @@ macro_rules! delegate {
 }
 mod history;
 pub(in crate::executor) use history::prepare as prepare_history_append;
-pub(in crate::executor) use history::{planning_projection, read_planning_state};
+pub(in crate::executor) use history::{
+    locked_planning_projection, planning_projection, read_planning_state,
+};
 #[cfg(test)]
 pub(crate) mod memory_store;
 #[cfg(test)]
@@ -1834,7 +1836,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_to_stage_success_cases() {
+    fn successor_success_cases() {
         let cases = [
             ("preserved_keys", "gr-fork", "build", "review"),
             ("non_hyphenated_id", "mygremlin", "first", "second"),
@@ -1926,7 +1928,8 @@ mod tests {
                             Ok(())
                         }),
                         || {
-                            rt.block_on(store.fork_to_stage_conditional(
+                            rt.block_on(crate::executor::gremlin::publish_rewind(
+                                &store,
                                 &source,
                                 &["artifact://a".to_string()],
                                 &prepared,
@@ -1945,15 +1948,15 @@ mod tests {
                 }
 
                 rt.block_on(async {
-                    let forked = store
-                        .fork_to_stage_conditional(
-                            &source,
-                            &["artifact://a".to_string()],
-                            &prepared,
-                            &companions,
-                        )
-                        .await
-                        .unwrap();
+                    let forked = crate::executor::gremlin::publish_rewind(
+                        &store,
+                        &source,
+                        &["artifact://a".to_string()],
+                        &prepared,
+                        &companions,
+                    )
+                    .await
+                    .unwrap();
 
                     if name == "preserved_keys" {
                         assert_eq!(forked.read_checkpoint().unwrap().bytes(), prepared);
@@ -2007,7 +2010,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_to_stage_replaces_definition_without_changing_parent() {
+    fn successor_replaces_definition_without_changing_parent() {
         with_sandbox(None, |_| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let mut initial = Map::new();
@@ -2037,15 +2040,15 @@ mod tests {
                     Some(replacement),
                 )
                 .unwrap();
-                let forked = store
-                    .fork_to_stage_conditional(
-                        &source,
-                        &["artifact://kept".to_string()],
-                        &prepared,
-                        &companions,
-                    )
-                    .await
-                    .unwrap();
+                let forked = crate::executor::gremlin::publish_rewind(
+                    &store,
+                    &source,
+                    &["artifact://kept".to_string()],
+                    &prepared,
+                    &companions,
+                )
+                .await
+                .unwrap();
                 let bytes = forked.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
                 for (name, bytes) in companion_bytes {
@@ -2098,10 +2101,15 @@ mod tests {
                     None,
                 )
                 .unwrap();
-                let copied = forked
-                    .fork_to_stage_conditional(&successor_source, &[], &prepared, &companions)
-                    .await
-                    .unwrap();
+                let copied = crate::executor::gremlin::publish_rewind(
+                    forked.as_ref(),
+                    &successor_source,
+                    &[],
+                    &prepared,
+                    &companions,
+                )
+                .await
+                .unwrap();
                 let bytes = copied.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
                 for (name, bytes) in companion_bytes {
@@ -2129,7 +2137,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_to_stage_discovery_ignores_populated_staging_metadata() {
+    fn successor_discovery_ignores_populated_staging_metadata() {
         with_sandbox(None, |_| {
             let id = "-demo";
             let mut initial = Map::new();
@@ -2156,7 +2164,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_to_stage_definition_write_failure_preserves_loadable_parent() {
+    fn successor_definition_write_failure_preserves_loadable_parent() {
         with_sandbox(None, |_| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let id = "gr-definition-failure";
@@ -2185,14 +2193,14 @@ mod tests {
                         )
                         .unwrap();
                     set_resume_write_failure(Some(fault));
-                    let result = store
-                        .fork_to_stage_conditional(
-                            &source,
-                            &["artifact://kept".to_string()],
-                            &prepared,
-                            &companions,
-                        )
-                        .await;
+                    let result = crate::executor::gremlin::publish_rewind(
+                        &store,
+                        &source,
+                        &["artifact://kept".to_string()],
+                        &prepared,
+                        &companions,
+                    )
+                    .await;
                     set_resume_write_failure(None);
                     assert!(
                         result
@@ -2239,7 +2247,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_to_stage_failure_leaves_no_visible_attempt_or_temporary_directory() {
+    fn successor_failure_leaves_no_visible_attempt_or_temporary_directory() {
         with_sandbox(None, |_| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let mut initial = Map::new();
@@ -2258,10 +2266,15 @@ mod tests {
                     Some(b"replacement"),
                 )
                 .unwrap();
-                assert!(store
-                    .fork_to_stage_conditional(&source, &[], &prepared, &companions)
-                    .await
-                    .is_err());
+                assert!(crate::executor::gremlin::publish_rewind(
+                    &store,
+                    &source,
+                    &[],
+                    &prepared,
+                    &companions
+                )
+                .await
+                .is_err());
                 assert!(!attempt_dir_path("gr-failure", 2).exists());
                 assert_eq!(entries(), before);
                 assert!(!store.root_dir().join("definition.json").exists());
@@ -2274,7 +2287,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_to_stage_rejects_exhausted_attempts_without_changing_parent() {
+    fn successor_rejects_exhausted_attempts_without_changing_parent() {
         with_sandbox(None, |_| {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let id = "gr-exhausted";
@@ -2307,9 +2320,14 @@ mod tests {
                             &source, &rewind, definition,
                         )
                         .unwrap();
-                    let result = store
-                        .fork_to_stage_conditional(&source, &keys, &prepared, &companions)
-                        .await;
+                    let result = crate::executor::gremlin::publish_rewind(
+                        &store,
+                        &source,
+                        &keys,
+                        &prepared,
+                        &companions,
+                    )
+                    .await;
                     let error = result.unwrap_err();
                     let error = error.downcast_ref::<std::io::Error>().unwrap();
                     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");

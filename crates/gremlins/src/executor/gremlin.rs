@@ -45,7 +45,7 @@ mod publication;
 pub(in crate::executor) mod publication;
 mod resume;
 #[cfg(test)]
-pub(in crate::executor) use resume::prepare_rewind_destination;
+pub(in crate::executor) use resume::{prepare_rewind_destination, publish_rewind};
 mod runtime;
 mod scratchpad;
 #[cfg(test)]

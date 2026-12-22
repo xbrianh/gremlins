@@ -131,6 +131,21 @@ pub(in crate::executor) fn prepare_rewind_destination(
     Ok((checkpoint, companions))
 }
 
+pub(in crate::executor) async fn publish_rewind(
+    source: &dyn state::contracts::StateStore,
+    expected: &serde_json::Map<String, Value>,
+    keys: &[String],
+    checkpoint: &[u8],
+    companions: &state::contracts::NamespaceCompanions,
+) -> Result<Box<dyn state::contracts::StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+    let mut namespace = source.lock_namespace().await?;
+    let observed = state::locked_planning_projection(namespace.as_mut())?;
+    if &observed != expected {
+        return Err("resume conflict: state changed since planning".into());
+    }
+    namespace.publish(keys, checkpoint, companions).await
+}
+
 impl Gremlin {
     /// Select a recorded child's backing once and capture its read-only rewind seed.
     pub(in crate::executor) async fn plan_recorded_child(
@@ -260,11 +275,14 @@ impl Gremlin {
                 Ok(prepared) => prepared,
                 Err(error) => return Err((Box::new(self), error)),
             };
-        let backing = match self
-            .state
-            .store_ref()
-            .fork_to_stage_conditional(expected, keys, &destination, &companions)
-            .await
+        let backing = match publish_rewind(
+            self.state.store_ref(),
+            expected,
+            keys,
+            &destination,
+            &companions,
+        )
+        .await
         {
             Ok(backing) => backing,
             Err(error) => return Err((Box::new(self), error.to_string())),
@@ -805,11 +823,13 @@ mod snapshot_tests {
         .is_err());
         let (destination, companions) =
             prepare_rewind_destination(&expected, &expected, None).unwrap();
-        assert!(data
-            .store_ref()
-            .fork_to_stage_conditional(&expected, &[], &destination, &companions)
+        let error = publish_rewind(data.store_ref(), &expected, &[], &destination, &companions)
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "resume conflict: state changed since planning"
+        );
         assert_eq!(data.state_tree(), changed);
     }
 }

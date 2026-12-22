@@ -309,6 +309,13 @@ pub(super) fn latest_attempt_dir(gremlin_id: &str) -> Result<PathBuf, StateError
         .ok_or_else(|| StateError::Other(format!("no state directory for {gremlin_id:?}")))
 }
 
+pub(super) fn recorded_attempt_id(directory: &Path) -> Option<String> {
+    read_state_json(Some(&directory.join("state.json")))
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 pub(super) fn existing_attempt_dir(gremlin_id: &str) -> Result<Option<PathBuf>, StateError> {
     let root = config::state_root();
 
@@ -342,10 +349,7 @@ pub(super) fn existing_attempt_dir(gremlin_id: &str) -> Result<Option<PathBuf>, 
             // stale or mis-planted directory is never selected, and so
             // that gremlin ids that themselves end in four digits are not
             // mistaken for attempt directories of a different gremlin.
-            let recorded_id = read_state_json(Some(&state_json))
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            let recorded_id = recorded_attempt_id(&path);
             if recorded_id.as_deref() != Some(gremlin_id) {
                 continue;
             }

@@ -88,11 +88,19 @@ Resume uses `RunRegistry::resume_run`: acquire one exact-ID `InactiveRunClaim`,
 reject live membership before config/storage access, then lend it to
 `Gremlin::prepare_resume_claimed`. Gremlin owns config, recovery, one full
 expected-state snapshot, eligibility, committed definition/model interpretation,
-cursor validation and rewind planning. Ordinary resume uses
-the private Gremlin definition publisher; explicit-stage rewind awaits
-`fork_to_stage_conditional`. Both compare the whole snapshot and fail without
-retry. The registry retains the same claim through awaited `launch_run`
-registration, with no detached wrapper or lock reacquisition. The handler only
+cursor validation and rewind planning. Ordinary resume uses the private Gremlin
+definition publisher on its retained backing. Explicit-stage rewind acquires
+`StateStore::lock_namespace` on the exact borrowed predecessor. Gremlin compares
+the entire checked planning projection, replaying only the committed prefix, then
+consumes that same storage capability to publish a complete successor. Read errors
+and conflicts fail without retry or a release/relock gap; storage compares no plans.
+Filesystem protection holds physical exclusion through recovery, reads and promotion;
+memory protection pins identity, checkpoint and observed prefixes behind a shared
+publication gate and atomically revalidates them at selection despite ordinary edits.
+Gremlin hands resources directly to the worker built from the returned backing,
+without reopening or awaiting after selection. The registry retains the unchanged
+claim through preparation, handoff and awaited `launch_run` registration, with no
+detached wrapper or lock reacquisition. The handler only
 validates/decodes wire fields (including typed `ResumeModelInput`) and formats
 the returned stage or owned error; no writable Gremlin, store or claim returns.
 

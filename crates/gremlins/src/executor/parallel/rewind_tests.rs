@@ -216,12 +216,15 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     // planning. Dispatch must still use the original pinned bindings.
     let (prepared, companions) =
         crate::executor::gremlin::prepare_rewind_destination(&before, &before, None).unwrap();
-    let newer = source
-        .state
-        .store_ref()
-        .fork_to_stage_conditional(&before, &[], &prepared, &companions)
-        .await
-        .unwrap();
+    let newer = crate::executor::gremlin::publish_rewind(
+        source.state.store_ref(),
+        &before,
+        &[],
+        &prepared,
+        &companions,
+    )
+    .await
+    .unwrap();
     newer
         .write_bound_bytes(
             &crate::artifacts::uri::Uri::parse(keep).unwrap(),

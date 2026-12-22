@@ -60,10 +60,17 @@ before config/storage access. `Gremlin::prepare_resume_claimed` borrows it to ow
 config, recovery, one full expected-state snapshot, persisted eligibility,
 committed definition/model semantics, cursor validation and rewind planning.
 Invalid model input is rejected after eligibility; rewinds also validate the saved
-cursor. Ordinary resume calls the private Gremlin definition publisher;
-explicit-stage rewind awaits `fork_to_stage_conditional`. Both compare the whole snapshot and fail
-without retry. The registry retains the same claim through awaited `launch_run`
-registration, never a detached wrapper or lock reacquisition.
+cursor. Ordinary resume calls the private Gremlin definition publisher on its
+retained backing. Explicit-stage rewind locks the exact borrowed predecessor with
+`StateStore::lock_namespace`; Gremlin compares the whole checked planning projection
+and consumes that very capability to publish the complete successor. Read errors
+and conflicts fail without retry, replanning or a release/relock gap. Storage owns
+physical exclusion on disk, or a pinned memory observation with a shared publication
+gate and atomic identity, checkpoint and observed-prefix validation; neither store
+compares plans. Gremlin transfers resources directly to the returned backing's
+worker without reopening or awaiting after selection. The registry retains the
+unchanged claim through preparation, handoff and awaited `launch_run` registration,
+never a detached wrapper or lock reacquisition.
 
 ### Removal flow
 

@@ -6,13 +6,14 @@ use super::contracts::{
     check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BlockingWriters,
     CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointRecovery,
     CheckpointReplacement, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
-    DurableCheckpointReplacement, LockedCheckpoint, MissingArtifact, RegisteredCheckpointWriter,
-    StateError, StateStore, StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX,
-    STREAM_PART_SIZE,
+    DurableCheckpointReplacement, LockedCheckpoint, LockedNamespace, MissingArtifact,
+    RegisteredCheckpointWriter, ReservedStream, StateError, StateStore, StreamChunk, StreamWriter,
+    WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
 };
 use super::*;
 use crate::artifacts::uri::Uri;
 use std::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex as PublicationGate, OwnedMutexGuard};
 
 #[derive(Debug, Default)]
 struct MemoryData {
@@ -225,6 +226,7 @@ pub(crate) struct MemoryStore(
     Arc<Mutex<MemoryData>>,
     BlockingWriters,
     Arc<Mutex<MemoryBacking>>,
+    Arc<PublicationGate<()>>,
 );
 
 impl Default for MemoryStore {
@@ -237,7 +239,113 @@ impl Default for MemoryStore {
             backing.data.clone(),
             backing.writers.clone(),
             Arc::new(Mutex::new(backing)),
+            Arc::new(PublicationGate::new(())),
         )
+    }
+}
+
+fn namespace_conflict() -> StateError {
+    StateError::Other("resume conflict: namespace changed while protected".into())
+}
+
+struct ObservedPrefix {
+    slot: ReservedStream,
+    end: u64,
+    bytes: Vec<u8>,
+}
+
+fn bounded_prefix(data: &MemoryData, slot: ReservedStream, end: u64) -> Result<&[u8], StateError> {
+    let name = history::journal_name(slot)?;
+    let bytes = data
+        .blobs
+        .get(name)
+        .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+    let end = usize::try_from(end).unwrap_or(usize::MAX).min(bytes.len());
+    Ok(&bytes[..end])
+}
+
+struct MemoryNamespace<'a> {
+    store: &'a MemoryStore,
+    checkpoint: CheckpointSnapshot,
+    prefixes: Vec<ObservedPrefix>,
+    _gate: OwnedMutexGuard<()>,
+}
+
+impl MemoryNamespace<'_> {
+    fn validate(&self, selection: &MemoryBacking, data: &MemoryData) -> Result<(), StateError> {
+        if !Arc::ptr_eq(&selection.data, &self.store.0)
+            || !self
+                .checkpoint
+                .version()
+                .matches(data.checkpoint()?.bytes())
+        {
+            return Err(namespace_conflict());
+        }
+        for prefix in &self.prefixes {
+            if !matches!(
+                bounded_prefix(data, prefix.slot, prefix.end),
+                Ok(bytes) if bytes == prefix.bytes
+            ) {
+                return Err(namespace_conflict());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl LockedNamespace for MemoryNamespace<'_> {
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        Ok(self.checkpoint.clone())
+    }
+
+    fn read_prefix(&mut self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError> {
+        history::journal_name(slot)?;
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        let selection = self.store.2.lock().unwrap();
+        let data = self.store.0.lock().unwrap();
+        self.validate(&selection, &data)?;
+        let bytes = bounded_prefix(&data, slot, end)?.to_vec();
+        if let Some(prior) = self.prefixes.iter_mut().find(|prefix| prefix.slot == slot) {
+            if end > prior.end {
+                prior.end = end;
+                prior.bytes = bytes.clone();
+            }
+        } else {
+            self.prefixes.push(ObservedPrefix {
+                slot,
+                end,
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(bytes)
+    }
+
+    async fn publish(
+        self: Box<Self>,
+        keys: &[String],
+        checkpoint: &[u8],
+        companions: &super::contracts::NamespaceCompanions,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        let mut selection = self.store.2.lock().unwrap();
+        let source = self.store.0.lock().unwrap();
+        self.validate(&selection, &source)?;
+        let state = serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
+        let data = prepare_memory_fork(&source, keys, state, checkpoint, companions)?;
+        let backing = MemoryBacking {
+            data: Arc::new(Mutex::new(data)),
+            writers: BlockingWriters::default(),
+        };
+        let successor = Box::new(MemoryStore(
+            backing.data.clone(),
+            backing.writers.clone(),
+            self.store.2.clone(),
+            self.store.3.clone(),
+        ));
+        *selection = backing;
+        Ok(successor)
     }
 }
 
@@ -372,9 +480,15 @@ impl StreamWriter for MemoryStreamWriter {
 impl MemoryStore {
     pub(super) fn fresh_opener(&self) -> impl Fn() -> Self + Send + Sync + 'static {
         let selection = self.2.clone();
+        let gate = self.3.clone();
         move || {
             let backing = selection.lock().unwrap().clone();
-            Self(backing.data, backing.writers, selection.clone())
+            Self(
+                backing.data,
+                backing.writers,
+                selection.clone(),
+                gate.clone(),
+            )
         }
     }
 
@@ -724,36 +838,21 @@ impl StateStore for MemoryStore {
         let data = self.0.lock().unwrap();
         effective_registry(&data).into_keys().collect()
     }
-    async fn fork_to_stage_conditional(
-        &self,
-        expected: &Map<String, Value>,
-        keys: &[String],
-        rewind_state: &[u8],
-        companions: &super::contracts::NamespaceCompanions,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let mut selection = self.2.lock().unwrap();
-        if !Arc::ptr_eq(&selection.data, &self.0) {
-            return Err("resume conflict: a newer backing exists".into());
-        }
-        let source = self.0.lock().unwrap();
-        let mut checked = source.state.clone();
-        materialize_memory(&source, &mut checked)?;
-        if &checked != expected {
-            return Err("resume conflict: state changed since planning".into());
-        }
-        let state = serde_json::from_slice::<Map<String, Value>>(rewind_state)?;
-        let data = prepare_memory_fork(&source, keys, state, rewind_state, companions)?;
-        let backing = MemoryBacking {
-            data: Arc::new(Mutex::new(data)),
-            writers: BlockingWriters::default(),
+    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+        let gate = self.3.clone().lock_owned().await;
+        let checkpoint = {
+            let selection = self.2.lock().unwrap();
+            if !Arc::ptr_eq(&selection.data, &self.0) {
+                return Err(namespace_conflict());
+            }
+            self.0.lock().unwrap().checkpoint()?
         };
-        let successor = Box::new(Self(
-            backing.data.clone(),
-            backing.writers.clone(),
-            self.2.clone(),
-        ));
-        *selection = backing;
-        Ok(successor)
+        Ok(Box::new(MemoryNamespace {
+            store: self,
+            checkpoint,
+            prefixes: Vec::new(),
+            _gate: gate,
+        }))
     }
 
     async fn prepare_binding_namespace(

@@ -3,13 +3,14 @@ use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob
 use super::contracts::{check_writer, BlockingWriters, WriterLease};
 use super::contracts::{
     validate_replacements, CheckpointAppend, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact,
-    RegisteredCheckpointWriter, StateError, StateStore, StreamChunk, StreamWriter,
+    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, LockedNamespace,
+    MissingArtifact, NamespaceCompanions, RegisteredCheckpointWriter, ReservedStream, StateError,
+    StateStore, StreamChunk, StreamWriter,
 };
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
-    existing_attempt_dir, latest_attempt_dir, read_state_json, strip_attempt_suffix, write_state,
-    RemoveOnDrop,
+    existing_attempt_dir, latest_attempt_dir, read_state_json, recorded_attempt_id,
+    strip_attempt_suffix, write_state, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -622,172 +623,14 @@ impl StateStore for FileSystemStateStore {
         Ok(Box::new(child))
     }
 
-    async fn fork_to_stage_conditional(
-        &self,
-        expected: &Map<String, Value>,
-        keys: &[String],
-        rewind_state: &[u8],
-        companions: &super::contracts::NamespaceCompanions,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let _lock = acquire_lock_async(&self.state_file()).await?;
+    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+        let lock = acquire_lock_async(&self.state_file()).await?;
         resume::recover_unlocked(self.root.path())?;
-        if &super::history::read_planning_state(self)? != expected {
-            return Err("resume conflict: state changed since planning".into());
-        }
-        serde_json::from_slice::<Map<String, Value>>(rewind_state)?;
-        if self.root.is_temp() {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "fork_to_stage requires a persisted state directory",
-            )));
-        }
-
-        let dir_name = self
-            .root
-            .path()
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "state directory has no name",
-                )
-            })?
-            .to_string();
-        let (gremlin_id, current) = {
-            let dir_base = strip_attempt_suffix(&dir_name).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("directory {dir_name:?} does not use padded attempt naming",),
-                )
-            })?;
-            let gremlin_id = dir_base;
-            // Verify the gremlin id embedded in the directory matches the
-            // recorded id in state.json so that a gremlin id that itself ends
-            // in four decimal digits (e.g. `demo-1234`) is never mistaken for
-            // an attempt directory of `demo`.
-            let recorded_id = read_state_json(Some(&self.state_file()))
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            if recorded_id.as_deref() != Some(&gremlin_id) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "directory {dir_name:?} appears to be attempt {gremlin_id:?}-* but the \
-                         recorded gremlin id is {recorded_id:?}",
-                    ),
-                )));
-            }
-            let current = self.attempt_number().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "fork_to_stage requires a padded attempt directory name",
-                )
-            })?;
-            (gremlin_id, current)
-        };
-        // Attempt discovery and strip_attempt_suffix require exactly four digits,
-        // and latest_attempt_dir orders those names lexicographically. Publishing
-        // 10000 would create an invisible attempt, not extend the usable range.
-        // Keep this guard until the naming/discovery contract is migrated together.
-        let next = current
-            .checked_add(1)
-            .filter(|next| *next <= 9999)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "stage fork attempt numbering exhausted at 9999",
-                )
-            })?;
-
-        let child_dir = attempt_dir_path(&gremlin_id, next);
-        if latest_attempt_dir(&gremlin_id)?.as_path() != self.root.path() {
-            return Err("resume conflict: a newer attempt exists".into());
-        }
-
-        // Prepare everything out of view, with automatic cleanup on error or
-        // cancellation. Keep it on the same filesystem for atomic publication.
-        let child_store = self.hidden_fork(&child_dir)?;
-        let tmp_dir = child_store.root.path().to_path_buf();
-        let root = child_store.root.clone();
-        let child_ad = child_store.artifact_dir();
-        self.writers
-            .run(move |lease| {
-                let _root = root;
-                check_writer(lease)?;
-                std::fs::create_dir_all(&child_ad)?;
-                Ok(())
-            })
-            .await?;
-
-        // Build final bindings without creating the visible destination.
-        let child_ad_final = tokio::fs::canonicalize(tmp_dir.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
-        })?)
-        .await?
-        .join(child_dir.file_name().expect("attempt has a file name"))
-        .join("artifacts");
-        self.seed_fork_registry_keys(&child_store, &child_ad_final, keys)
-            .await?;
-
-        for name in self.list_blobs("bin/")? {
-            child_store.publish_blob_if_absent(&name, &self.read_blob(&name)?)?;
-        }
-
-        // Carry the hermetic definition snapshot into the new attempt so
-        // `init_runtime`, `land`, and teardown can keep reading it through
-        // the store even when the original source file has since moved.
-        let definition = companions.assigned.as_ref();
-        if definition.is_some() {
-            resume_write_failure("fork-definition")?;
-        }
-        let selected = match companions.predecessor.as_deref() {
-            Some(revision) => Some(super::read_definition_archive(self, revision)?),
-            None if self.root.path().join("definition.json").try_exists()? => {
-                return Err("saved definition has no committed revision".into());
-            }
-            None => None,
-        };
-        for slot in &companions.copies {
-            let name = slot.blob_name();
-            let source_path = self.root.path().join(name);
-            if source_path.try_exists()? {
-                let mut source = std::fs::File::open(source_path)?;
-                let mut destination = std::fs::File::create(tmp_dir.join(name))?;
-                std::io::copy(&mut source, &mut destination)?;
-            }
-        }
-
-        if self.root.path().join("definition-revisions").exists() {
-            copy_dir_sync(
-                &self.root.path().join("definition-revisions"),
-                &tmp_dir.join("definition-revisions"),
-            )?;
-        }
-        if let Some(bytes) = selected.filter(|_| definition.is_none()) {
-            durable_replace_private(&tmp_dir.join("definition.json"), &bytes)?;
-        }
-        if let Some(payload) = definition {
-            let (id, bytes) = payload.contents();
-            super::revision::archive(&tmp_dir, id, bytes)?;
-            resume_write_failure("snapshot")?;
-            resume_write_failure("alias")?;
-            durable_replace_private(&tmp_dir.join("definition.json"), bytes)?;
-        }
-        resume_write_failure("metadata")?;
-        if definition.is_some() {
-            durable_replace_private(&tmp_dir.join("state.json"), rewind_state)?;
-        } else {
-            durable_replace(&tmp_dir.join("state.json"), rewind_state)?;
-        }
-
-        // Atomically publish the fully prepared attempt.
-        std::fs::rename(&tmp_dir, &child_dir)?;
-
-        Ok(Box::new(FileSystemStateStore {
-            writers: Default::default(),
-            root: StateRoot::Path(child_dir),
+        let checkpoint = self.read_checkpoint()?;
+        Ok(Box::new(FileSystemNamespace {
+            source: self,
+            _lock: lock,
+            checkpoint,
         }))
     }
 
@@ -885,6 +728,192 @@ impl StateStore for FileSystemStateStore {
 
     fn blob_uri_display(&self, name: &str) -> String {
         self.root.path().join(name).display().to_string()
+    }
+}
+
+/// One source's physical exclusion, retained through staging and final selection.
+struct FileSystemNamespace<'a> {
+    source: &'a FileSystemStateStore,
+    _lock: std::fs::File,
+    checkpoint: CheckpointSnapshot,
+}
+
+#[async_trait::async_trait]
+impl LockedNamespace for FileSystemNamespace<'_> {
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        Ok(self.checkpoint.clone())
+    }
+
+    fn read_prefix(&mut self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError> {
+        let name = history::journal_name(slot)?;
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self.source.read_stream(name, 0..end)?.bytes)
+    }
+
+    async fn publish(
+        self: Box<Self>,
+        keys: &[String],
+        checkpoint: &[u8],
+        companions: &NamespaceCompanions,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        let source = self.source;
+        let _protection = self;
+        serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
+        if source.root.is_temp() {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "namespace source must be a persisted state directory",
+            )));
+        }
+
+        let dir_name = source
+            .root
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "state directory has no name",
+                )
+            })?
+            .to_string();
+        let (gremlin_id, current) = {
+            let dir_base = strip_attempt_suffix(&dir_name).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("directory {dir_name:?} does not use padded attempt naming",),
+                )
+            })?;
+            let gremlin_id = dir_base;
+            // Verify the gremlin id embedded in the directory matches the
+            // recorded id in state.json so that a gremlin id that itself ends
+            // in four decimal digits (e.g. `demo-1234`) is never mistaken for
+            // an attempt directory of `demo`.
+            let recorded_id = recorded_attempt_id(source.root.path());
+            if recorded_id.as_deref() != Some(&gremlin_id) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "directory {dir_name:?} appears to be attempt {gremlin_id:?}-* but the \
+                         recorded gremlin id is {recorded_id:?}",
+                    ),
+                )));
+            }
+            let current = source.attempt_number().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "namespace source must use a padded attempt directory name",
+                )
+            })?;
+            (gremlin_id, current)
+        };
+        // Attempt discovery and strip_attempt_suffix require exactly four digits,
+        // and latest_attempt_dir orders those names lexicographically. Publishing
+        // 10000 would create an invisible attempt, not extend the usable range.
+        // Keep this guard until the naming/discovery contract is migrated together.
+        let next = current
+            .checked_add(1)
+            .filter(|next| *next <= 9999)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "namespace attempt numbering exhausted at 9999",
+                )
+            })?;
+
+        let child_dir = attempt_dir_path(&gremlin_id, next);
+        if latest_attempt_dir(&gremlin_id)?.as_path() != source.root.path() {
+            return Err("resume conflict: a newer attempt exists".into());
+        }
+
+        // Prepare everything out of view, with automatic cleanup on error or
+        // cancellation. Keep it on the same filesystem for atomic publication.
+        let child_store = source.hidden_fork(&child_dir)?;
+        let tmp_dir = child_store.root.path().to_path_buf();
+        let root = child_store.root.clone();
+        let child_ad = child_store.artifact_dir();
+        source
+            .writers
+            .run(move |lease| {
+                let _root = root;
+                check_writer(lease)?;
+                std::fs::create_dir_all(&child_ad)?;
+                Ok(())
+            })
+            .await?;
+
+        // Build final bindings without creating the visible destination.
+        let child_ad_final = tokio::fs::canonicalize(tmp_dir.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
+        })?)
+        .await?
+        .join(child_dir.file_name().expect("attempt has a file name"))
+        .join("artifacts");
+        source
+            .seed_fork_registry_keys(&child_store, &child_ad_final, keys)
+            .await?;
+
+        for name in source.list_blobs("bin/")? {
+            child_store.publish_blob_if_absent(&name, &source.read_blob(&name)?)?;
+        }
+
+        // Carry the hermetic definition snapshot into the new attempt so
+        // `init_runtime`, `land`, and teardown can keep reading it through
+        // the store even when the original source file has since moved.
+        let definition = companions.assigned.as_ref();
+        if definition.is_some() {
+            resume_write_failure("fork-definition")?;
+        }
+        let selected = match companions.predecessor.as_deref() {
+            Some(revision) => Some(super::read_definition_archive(source, revision)?),
+            None if source.root.path().join("definition.json").try_exists()? => {
+                return Err("saved definition has no committed revision".into());
+            }
+            None => None,
+        };
+        for slot in &companions.copies {
+            let name = slot.blob_name();
+            let source_path = source.root.path().join(name);
+            if source_path.try_exists()? {
+                let mut source = std::fs::File::open(source_path)?;
+                let mut destination = std::fs::File::create(tmp_dir.join(name))?;
+                std::io::copy(&mut source, &mut destination)?;
+            }
+        }
+
+        if source.root.path().join("definition-revisions").exists() {
+            copy_dir_sync(
+                &source.root.path().join("definition-revisions"),
+                &tmp_dir.join("definition-revisions"),
+            )?;
+        }
+        if let Some(bytes) = selected.filter(|_| definition.is_none()) {
+            durable_replace_private(&tmp_dir.join("definition.json"), &bytes)?;
+        }
+        if let Some(payload) = definition {
+            let (id, bytes) = payload.contents();
+            super::revision::archive(&tmp_dir, id, bytes)?;
+            resume_write_failure("snapshot")?;
+            resume_write_failure("alias")?;
+            durable_replace_private(&tmp_dir.join("definition.json"), bytes)?;
+        }
+        resume_write_failure("metadata")?;
+        if definition.is_some() {
+            durable_replace_private(&tmp_dir.join("state.json"), checkpoint)?;
+        } else {
+            durable_replace(&tmp_dir.join("state.json"), checkpoint)?;
+        }
+
+        let successor: Box<dyn StateStore + Send + Sync> = Box::new(FileSystemStateStore {
+            writers: Default::default(),
+            root: StateRoot::Path(child_dir.clone()),
+        });
+        // Selection is the final operation: no suspension or fallible work follows.
+        std::fs::rename(&tmp_dir, &child_dir)?;
+        Ok(successor)
     }
 }
 

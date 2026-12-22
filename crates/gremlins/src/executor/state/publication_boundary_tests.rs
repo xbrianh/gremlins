@@ -499,15 +499,15 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     prepare_rewind_destination(&expected, &expected, None).unwrap();
                 let mut changed_entry = expected.clone();
                 changed_entry["progress_history"][0]["outputs"][output] = json!("changed binding");
-                let conflict = source
-                    .fork_to_stage_conditional(
-                        &changed_entry,
-                        &[input.into()],
-                        &destination,
-                        &requested,
-                    )
-                    .await
-                    .unwrap_err();
+                let conflict = crate::executor::gremlin::publish_rewind(
+                    source,
+                    &changed_entry,
+                    &[input.into()],
+                    &destination,
+                    &requested,
+                )
+                .await
+                .unwrap_err();
                 assert!(conflict.to_string().contains("conflict"));
                 assert_eq!(
                     StateData::open(&id)
@@ -619,10 +619,15 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 ));
                 drop(reservation);
                 old_drain.await;
-                let conflict = source
-                    .fork_to_stage_conditional(&expected, &[input.into()], &destination, &requested)
-                    .await
-                    .unwrap_err();
+                let conflict = crate::executor::gremlin::publish_rewind(
+                    source,
+                    &expected,
+                    &[input.into()],
+                    &destination,
+                    &requested,
+                )
+                .await
+                .unwrap_err();
                 assert!(conflict.to_string().contains("conflict"));
                 assert_eq!(
                     StateData::open(&id)
@@ -639,10 +644,15 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 let mut padded = b" \n\t".to_vec();
                 padded.extend_from_slice(&encoded);
                 padded.extend_from_slice(b"\n \t");
-                let next = successor
-                    .fork_to_stage_conditional(&selected, &[input.into()], &padded, &inherited)
-                    .await
-                    .unwrap();
+                let next = crate::executor::gremlin::publish_rewind(
+                    successor,
+                    &selected,
+                    &[input.into()],
+                    &padded,
+                    &inherited,
+                )
+                .await
+                .unwrap();
                 let fresh = StateData::open(&id).unwrap();
                 let exact = fresh.store_ref().read_checkpoint().unwrap();
                 assert_eq!(exact.bytes(), padded);

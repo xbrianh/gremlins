@@ -408,6 +408,32 @@ pub trait LockedCheckpoint {
     fn install(self: Box<Self>, append: &CheckpointAppend, bytes: &[u8]) -> Result<(), StateError>;
 }
 
+/// Single-use storage authority over an immutable recovered source observation.
+/// Backends retain physical exclusion or pin the observation and atomically validate
+/// every observed byte and the source identity before selecting a successor.
+/// Dropping this authority or cancelling before selection publishes nothing.
+#[async_trait::async_trait]
+pub trait LockedNamespace: Send {
+    /// Synchronously return the exact immutable checkpoint observed after recovery.
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
+
+    /// Synchronously read at most `[0, end)` of a known reserved stream from this observation,
+    /// never its tail. Reject unknown slots; zero on a known slot performs no I/O.
+    /// Propagate failures and preserve short reads for the caller to detect.
+    fn read_prefix(&mut self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError>;
+
+    /// Validate a complete object and install the supplied checkpoint bytes exactly.
+    /// Select once from the still-current source and return precisely the complete,
+    /// independent successor backing. No suspension or fallible work is permitted
+    /// between selection and return. Failure before selection leaves it unchanged.
+    async fn publish(
+        self: Box<Self>,
+        keys: &[String],
+        checkpoint: &[u8],
+        companions: &NamespaceCompanions,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
+}
+
 /// Whether `data_uri` points to a filesystem path that can be copied.
 ///
 /// Returns `true` for absolute paths (`/…`).
@@ -887,28 +913,9 @@ pub trait StateStore: Send + Sync + Debug {
         remove_blob: &str,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
 
-    /// Fork into a new attempt, comparing source state before publication.
-    ///
-    /// `expected` is the full materialized source state used in planning,
-    /// distinct from `rewind_state`, the rewind target for the new attempt.
-    /// `keys` select the artifacts retained in that attempt. `companions` supplies
-    /// the predecessor archive, optional assigned replacement and ordered copy
-    /// selection for the same `expected` snapshot. An absent predecessor requires
-    /// an absent definition alias; selected files are copied if present.
-    /// Without an assigned replacement, inherit the selected archive.
-    /// `rewind_state` must encode a JSON object. The prepared destination
-    /// checkpoint bytes are written without edits or reserialization.
-    /// Supporting backends compare the source against `expected` and reject
-    /// stale state before publishing the new attempt.
-    async fn fork_to_stage_conditional(
-        &self,
-        _expected: &Map<String, Value>,
-        _keys: &[String],
-        _rewind_state: &[u8],
-        _companions: &NamespaceCompanions,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        Err("conditional stage fork is unsupported by this state store".into())
-    }
+    /// Protect this exact namespace observation after recovery until consumed or dropped.
+    /// Acquisition must not select a different source backing.
+    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError>;
 
     /// Remove the store's private state directory. Best-effort: a failed
     /// removal logs a warning and never aborts teardown.

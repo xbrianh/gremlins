@@ -567,7 +567,7 @@ async fn resume_ineligible_states_do_not_change_model_or_publish_attempt() {
 async fn resume_model_state_write_failure_does_not_replace_snapshot_or_start_worker() {
     let (sandbox, dir) = seeded_attempt();
     reject_models(&sandbox, &dir, "openai/new", Some("metadata")).await;
-    // Journal cleanup happens after the conditional publication commit point.
+    // Ordinary resume journal cleanup happens after durable checkpoint publication.
     let (registry, _shutdown) = spawn_test_actor().await;
     state::set_resume_write_failure(Some("journal-removal"));
     resume_with(&registry, request("openai/new", None)).await;

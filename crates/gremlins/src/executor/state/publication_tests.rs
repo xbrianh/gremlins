@@ -1,6 +1,6 @@
 use super::memory_store::MemoryStore;
 use super::*;
-use crate::executor::gremlin::prepare_rewind_destination;
+use crate::executor::gremlin::{prepare_rewind_destination, publish_rewind};
 use crate::executor::state::contracts::{CheckpointRecovery, StateStore};
 
 #[path = "publication_boundary_tests.rs"]
@@ -375,8 +375,7 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                     prepare_rewind_destination(&expected, &child_fields, Some(b"B")).unwrap();
                 if rewind_first {
                     std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
-                    let child = store
-                        .fork_to_stage_conditional(&expected, &[], &destination, &companions)
+                    let child = publish_rewind(&store, &expected, &[], &destination, &companions)
                         .await
                         .unwrap();
                     assert_eq!(store.state_tree(), expected);
@@ -440,9 +439,8 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                     )
                     .unwrap();
                     let committed = store.state_tree();
-                    let result = store
-                        .fork_to_stage_conditional(&expected, &[], &destination, &companions)
-                        .await;
+                    let result =
+                        publish_rewind(&store, &expected, &[], &destination, &companions).await;
                     assert!(result.unwrap_err().to_string().contains("conflict"));
                     assert_eq!(store.state_tree(), committed);
                     assert!(!attempt_dir_path(&id, 2).exists());
@@ -495,8 +493,7 @@ fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() 
             let (destination, companions) =
                 prepare_rewind_destination(&expected, &child_fields, None).unwrap();
             let keys = vec![key.clone(), alias_key.into(), external_key.into()];
-            let child = store
-                .fork_to_stage_conditional(&expected, &keys, &destination, &companions)
+            let child = publish_rewind(&store, &expected, &keys, &destination, &companions)
                 .await
                 .unwrap();
 
@@ -525,61 +522,196 @@ fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() 
     });
 }
 
+fn install_history_bytes(store: &dyn StateStore, checkpoint: &[u8], offset: u64, bytes: &[u8]) {
+    use super::contracts::CheckpointAppend;
+
+    let current = store.read_checkpoint().unwrap();
+    let append = CheckpointAppend::new(history::JOURNAL_SLOT, offset, bytes.to_vec());
+    store
+        .replace_checkpoint_with_append(current.version(), checkpoint, &append)
+        .unwrap();
+}
+
+async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Value> {
+    crate::executor::gremlin::publication::initialize(store, b"committed").unwrap();
+    let expected = read_planning_state(store).unwrap();
+    let mut unreadable = expected.clone();
+    unreadable.insert("progress_history_bytes".into(), Value::from(10));
+    store.write_state(&unreadable).unwrap();
+    let before = store.read_checkpoint().unwrap();
+    let suppressed = store.state_tree();
+    assert!(!suppressed.contains_key("progress_history"));
+    let planning_error = read_planning_state(store).unwrap_err();
+    let (destination, companions) =
+        prepare_rewind_destination(&suppressed, &suppressed, None).unwrap();
+    let error = publish_rewind(store, &suppressed, &[], &destination, &companions)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), planning_error.to_string());
+    assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+    store.write_state(&expected).unwrap();
+    expected
+}
+
+struct CommittedHistory {
+    raw: Vec<u8>,
+    original: Vec<u8>,
+    changed: Vec<u8>,
+    changed_entry: Value,
+    end: u64,
+    expected: Map<String, Value>,
+    padded: Vec<u8>,
+}
+
+impl CommittedHistory {
+    const IGNORED: &[u8] = b"ignored incomplete suffix";
+
+    async fn setup(store: &dyn StateStore, starting: Map<String, Value>) -> Self {
+        use serde_json::json;
+
+        let entry = json!({"cursor":{"name":"work", "type":"exec", "done":true},
+            "outputs":{"artifact://result":"original"}});
+        let mut changed_entry = entry.clone();
+        changed_entry["outputs"]["artifact://result"] = json!("modified");
+        let mut changed_map = starting.clone();
+        let mut recorded = starting;
+        let append = history::prepare(&mut recorded, &entry).unwrap();
+        let changed_append = history::prepare(&mut changed_map, &changed_entry).unwrap();
+        assert_eq!(append.committed_bytes(), 0);
+        assert_eq!(changed_append.committed_bytes(), 0);
+        assert_eq!(append.suffix().len(), changed_append.suffix().len());
+        let raw = serde_json::to_vec(&recorded).unwrap();
+        let end = append.checked_end().unwrap();
+        install_history_bytes(store, &raw, 0, append.suffix());
+        install_history_bytes(store, &raw, end, Self::IGNORED);
+        let expected = read_planning_state(store).unwrap();
+        assert_eq!(expected["progress_history"], json!([entry]));
+        assert!(!expected.contains_key("progress_history_bytes"));
+        let (destination, _) = prepare_rewind_destination(&expected, &expected, None).unwrap();
+        let mut padded = b" \n\t".to_vec();
+        padded.extend_from_slice(&destination);
+        padded.extend_from_slice(b"\n \t");
+        let fixture = Self {
+            raw,
+            original: append.suffix().to_vec(),
+            changed: changed_append.suffix().to_vec(),
+            changed_entry,
+            end,
+            expected,
+            padded,
+        };
+        fixture.verify_original(store).await;
+        fixture
+    }
+
+    fn assert_observation(&self, locked: &mut dyn contracts::LockedNamespace, prefix: &[u8]) {
+        assert_eq!(locked.read_checkpoint().unwrap().bytes(), self.raw);
+        assert_eq!(
+            locked.read_prefix(history::JOURNAL_SLOT, self.end).unwrap(),
+            prefix
+        );
+    }
+
+    async fn verify_original(&self, store: &dyn StateStore) {
+        let mut locked = store.lock_namespace().await.unwrap();
+        self.assert_observation(locked.as_mut(), &self.original);
+        let mut full = self.original.clone();
+        full.extend_from_slice(Self::IGNORED);
+        assert_eq!(
+            locked
+                .read_prefix(history::JOURNAL_SLOT, self.end + Self::IGNORED.len() as u64)
+                .unwrap(),
+            full
+        );
+    }
+
+    async fn verify_changed(&self, store: &dyn StateStore) {
+        let mut locked = store.lock_namespace().await.unwrap();
+        self.assert_observation(locked.as_mut(), &self.changed);
+    }
+
+    async fn reject_stale_plan(&self, store: &dyn StateStore) {
+        let (_, companions) =
+            prepare_rewind_destination(&self.expected, &self.expected, None).unwrap();
+        let error = publish_rewind(store, &self.expected, &[], &self.padded, &companions)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("conflict"));
+        assert_eq!(store.read_checkpoint().unwrap().bytes(), self.raw);
+    }
+
+    async fn restore_and_publish(&self, store: &dyn StateStore) {
+        install_history_bytes(store, &self.raw, 0, &self.original);
+        install_history_bytes(store, &self.raw, self.end, Self::IGNORED);
+        self.verify_original(store).await;
+        let (_, companions) =
+            prepare_rewind_destination(&self.expected, &self.expected, None).unwrap();
+        let successor = publish_rewind(store, &self.expected, &[], &self.padded, &companions)
+            .await
+            .unwrap();
+        assert_eq!(successor.read_checkpoint().unwrap().bytes(), self.padded);
+        assert_eq!(store.read_checkpoint().unwrap().bytes(), self.raw);
+        self.reject_stale_plan(store).await;
+        assert_eq!(successor.read_checkpoint().unwrap().bytes(), self.padded);
+    }
+}
+
 #[test]
-fn filesystem_stage_fork_rejects_stale_plans() {
+fn committed_history_publication_rejects_stale_observations() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let id = "publication-stale-fork";
-            let mut initial = Map::new();
-            initial.insert("id".into(), Value::String(id.into()));
-            let store = FileSystemStateStore::create(id, &initial, false).unwrap();
-            crate::executor::gremlin::publication::initialize(&store, b"committed").unwrap();
-            let expected = read_planning_state(&store).unwrap();
-            let mut changed = expected.clone();
-            changed.insert("status".into(), Value::String("changed".into()));
-            store.write_state(&changed).unwrap();
-            let (destination, companions) =
-                prepare_rewind_destination(&expected, &expected, None).unwrap();
-            let result = store
-                .fork_to_stage_conditional(&expected, &[], &destination, &companions)
-                .await;
-            assert!(result.unwrap_err().to_string().contains("conflict"));
-            assert_eq!(store.state_tree(), changed);
-            assert!(!attempt_dir_path(id, 2).exists());
-
-            let mut unreadable = changed.clone();
-            unreadable.insert("progress_history_bytes".into(), Value::from(10));
-            store.write_state(&unreadable).unwrap();
-            let before = store.read_checkpoint().unwrap();
-            let suppressed = store.state_tree();
-            assert!(!suppressed.contains_key("progress_history"));
-            let planning_error = read_planning_state(&store).unwrap_err();
-            let (destination, companions) =
-                prepare_rewind_destination(&suppressed, &suppressed, None).unwrap();
-            let error = store
-                .fork_to_stage_conditional(&suppressed, &[], &destination, &companions)
-                .await
-                .unwrap_err();
-            assert_eq!(error.to_string(), planning_error.to_string());
-            assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+            let initial = serde_json::json!({"id": id});
+            let filesystem =
+                FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+            let clean = initialize_readable_history(&filesystem).await;
             assert_eq!(
                 FileSystemStateStore::open(id).unwrap().root_dir(),
-                store.root_dir()
+                attempt_dir_path(id, 1)
             );
             assert!(!attempt_dir_path(id, 2).exists());
-
-            store.write_state(&changed).unwrap();
-            let (destination, companions) =
-                prepare_rewind_destination(&changed, &changed, None).unwrap();
-            store
-                .fork_to_stage_conditional(&changed, &[], &destination, &companions)
+            let fixture = CommittedHistory::setup(&filesystem, clean).await;
+            let mut locked = filesystem.lock_namespace().await.unwrap();
+            fixture.assert_observation(locked.as_mut(), &fixture.original);
+            drop(locked);
+            install_history_bytes(&filesystem, &fixture.raw, 0, &fixture.changed);
+            fixture.verify_changed(&filesystem).await;
+            fixture.reject_stale_plan(&filesystem).await;
+            assert!(!attempt_dir_path(id, 2).exists());
+            fixture.restore_and_publish(&filesystem).await;
+            assert_eq!(
+                FileSystemStateStore::open(id).unwrap().root_dir(),
+                attempt_dir_path(id, 2)
+            );
+            let memory = MemoryStore::default();
+            memory.write_state(initial.as_object().unwrap()).unwrap();
+            register_memory(id, &memory);
+            let _registration = Registration(id.into());
+            let clean = initialize_readable_history(&memory).await;
+            let fixture = CommittedHistory::setup(&memory, clean).await;
+            let (_, companions) =
+                prepare_rewind_destination(&fixture.expected, &fixture.expected, None).unwrap();
+            let mut locked = memory.lock_namespace().await.unwrap();
+            fixture.assert_observation(locked.as_mut(), &fixture.original);
+            install_history_bytes(&memory, &fixture.raw, 0, &fixture.changed);
+            assert_eq!(memory.read_checkpoint().unwrap().bytes(), fixture.raw);
+            let error = locked
+                .publish(&[], &fixture.padded, &companions)
                 .await
-                .unwrap();
-            // Even unchanged parent state cannot publish a second successor.
-            let result = store
-                .fork_to_stage_conditional(&changed, &[], &destination, &companions)
-                .await;
-            assert!(result.unwrap_err().to_string().contains("conflict"));
+                .unwrap_err();
+            assert!(error.to_string().contains("conflict"));
+            fixture.verify_changed(&memory).await;
+            let fresh = StateData::open(id).unwrap();
+            assert_eq!(
+                fresh.store_ref().read_checkpoint().unwrap().bytes(),
+                fixture.raw
+            );
+            assert_eq!(
+                read_planning_state(fresh.store_ref()).unwrap()["progress_history"][0],
+                fixture.changed_entry
+            );
+            fixture.reject_stale_plan(&memory).await;
+            fixture.restore_and_publish(&memory).await;
         });
     });
 }
@@ -613,10 +745,11 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 .is_err());
                 let (destination, companions) =
                     prepare_rewind_destination(&expected, &expected, replacement).unwrap();
-                assert!(store
-                    .fork_to_stage_conditional(&expected, &[], &destination, &companions)
-                    .await
-                    .is_err());
+                assert!(
+                    publish_rewind(&store, &expected, &[], &destination, &companions)
+                        .await
+                        .is_err()
+                );
                 assert_eq!(entries(), before);
                 assert_eq!(std::fs::read(store.state_file()).unwrap(), state_before);
                 assert_eq!(
@@ -640,10 +773,11 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 let prepared = prepare_rewind_destination(&invalid, &invalid, Some(b"replacement"));
                 if invalid["definition_revision"].is_string() {
                     let (destination, companions) = prepared.unwrap();
-                    assert!(store
-                        .fork_to_stage_conditional(&invalid, &[], &destination, &companions)
-                        .await
-                        .is_err());
+                    assert!(
+                        publish_rewind(&store, &invalid, &[], &destination, &companions)
+                            .await
+                            .is_err()
+                    );
                 } else {
                     assert_eq!(
                         prepared.unwrap_err(),

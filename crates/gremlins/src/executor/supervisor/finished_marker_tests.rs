@@ -15,8 +15,8 @@ use crate::{
     executor::state::{
         contracts::{
             CheckpointAppend, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
-            CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact,
-            StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
+            CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, LockedNamespace,
+            MissingArtifact, StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
         },
         StateData,
     },
@@ -146,6 +146,10 @@ impl StateStore for CountingStore {
         }
         self.inner.drain_writers().await;
     }
+    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+        self.inner.lock_namespace().await
+    }
+
     async fn reserve_checkpoint_writer(
         &self,
     ) -> Result<crate::executor::state::contracts::RegisteredCheckpointWriter, StateError> {

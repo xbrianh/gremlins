@@ -1,10 +1,10 @@
-//! Test-local storage seam: inject at the actual conditional publication call.
+//! Test-local storage seam for durable publication faults; namespace protection forwards unchanged.
 use super::*;
 use crate::artifacts::uri::Uri;
 use crate::executor::state::contracts::{
     CheckpointAppend, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, MissingArtifact, StreamChunk,
-    StreamWriter,
+    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, LockedNamespace,
+    MissingArtifact, StreamChunk, StreamWriter,
 };
 use serde_json::Map;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,6 +126,10 @@ impl StateStore for PublicationStore {
     async fn drain_writers(&self) {
         self.inner.drain_writers().await;
     }
+    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+        self.inner.lock_namespace().await
+    }
+
     async fn reserve_checkpoint_writer(
         &self,
     ) -> Result<crate::executor::state::contracts::RegisteredCheckpointWriter, StateError> {

@@ -21,7 +21,7 @@ semantics. Keep those seams intact.
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
 | `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
 | `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
-| `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, and conditional publication or rewind fork. |
+| `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, ordinary resume publication, and protected successor publication. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition and combined output planning, checked worker publication and exact-path completion predicate. |
@@ -123,15 +123,22 @@ snapshot. Running runs are rejected; done requires an explicit stage; otherwise
 stopped or a recorded bail is required. Invalid model input is rejected after
 eligibility; valid selections resolve against overlay config and replace the
 committed definition's model selection. Validate the saved cursor even for rewinds.
-Ordinary resume uses the private Gremlin definition publisher; explicit-stage
-rewind plans cursor/history/artifact retention and uses awaited `fork_to_stage_conditional`.
-Both compare the whole expected state; conflicts fail without retry. Ordinary
-resume retains its worker and backing. Explicit rewind consumes an unstarted
-worker under the borrowed exact-ID claim and constructs a distinct worker only
-around the backing returned by successful conditional publication. It moves
+Ordinary resume uses the private Gremlin definition publisher and retains its
+worker and backing. Explicit-stage rewind plans cursor/history/artifact retention,
+then `publish_rewind` acquires `StateStore::lock_namespace` on that exact borrowed
+backing. Gremlin decodes the protected checkpoint once and replays only its
+committed prefix through `locked_planning_projection`, comparing the entire map
+to the expected projection. Read errors propagate; inequality fails without retry,
+replanning or a release/relock gap. Only equality authorizes consuming that same
+`LockedNamespace` to publish the prepared bytes and companions. Storage never
+compares plans. Explicit rewind consumes an unstarted worker under the borrowed
+exact-ID claim and constructs a distinct worker only around the backing returned
+by successful successor publication. Without an intervening await, it moves
 runtime resources without reopening by ID, releases predecessor state, and starts
 with empty accounting, no log, no transferred completion and no cached cursor.
 The same private transition owns child seeding; no worker can swap backing.
+The original claim remains unchanged through preparation, successor handoff and
+registration.
 Only the registry receives the prepared writable Gremlin; handlers receive a stage or
 owned error, never a claim, store or writable handle.
 
@@ -159,25 +166,43 @@ the assigned revision ID with the original immutable bytes. Preparation failure
 returns the predecessor without staging or writes. After all edits, Gremlin encodes
 the complete destination object once into owned JSON bytes for storage.
 
-Filesystem rewind prepares a hidden successor while holding the source lock through
-promotion. After recovery and whole-source comparison it checks the supplied predecessor
-ID physically and reads its archive even for replacements; no predecessor requires an
+Filesystem namespace protection binds the exact borrowed store to its acquired
+source file lock, recovering before capturing the immutable checkpoint. It retains
+physical exclusion through bounded prefix reads, every staging await and synchronous
+promotion. After Gremlin's comparison, publication checks the physical source's
+recorded identity, persistent padded namespace and latest selection before staging;
+temporary roots have no selected lineage. It checks the supplied predecessor ID
+physically and reads its archive even for replacements; no predecessor requires an
 absent alias. Storage never chooses from run fields or reads alias contents as input.
 It maps only the supplied copy slots to files and copies each present source unchanged
 in order, propagating lookup and copy errors. It carries the archive tree and persists
 supplied assigned bytes without clobbering. Storage writes the supplied checkpoint
 without edits or successor
 ID/history generation. Storage validates that the supplied bytes encode a JSON
-object after locked source recovery and comparison, without reserialization.
+object under retained source protection, without reserialization.
 Hidden preparation never uses the live recovery journal. Registry bindings for the
 final location, archives and aliases are prepared before the final checkpoint.
 Both inherited and replacement checkpoints install the exact supplied bytes with
 file and directory sync barriers before atomic attempt promotion; inheritance
 uses ordinary file mode and replacement uses private mode. Any staging failure removes
-the hidden attempt and prevents dispatch. Inherited rewinds carry committed archive
-bytes, not the editable alias. Visible initialization and resume retain journaled
+the hidden attempt and prevents dispatch. Cancellation publishes nothing before
+selection; queued work retains temporary storage until it drains. Inherited rewinds
+carry committed archive bytes, not the editable alias.
+
+Memory namespace protection holds a per-lineage asynchronous publication gate,
+shared by clones, fresh openers and successors, but not independent or child
+namespaces. It pins the selected data identity and exact checkpoint version under
+selection-then-data locks. Bounded reads remember only observed prefixes, including
+short-read evidence, never the uncommitted suffix. Ordinary edits remain possible;
+publication revalidates identity, checkpoint version and every observed range under
+the same synchronous lock order before one selection swap. Any race is a conflict,
+not permission to choose a new source. The complete independent data/writer pair
+and exact pinned successor exist before selection; no await or fallible work follows
+selection. Neither backend interprets history or receives a planning expectation.
+
+Visible initialization and ordinary resume retain journaled
 publication, including deferred alias repair after a committed live publication.
-Conditional publication has a mandatory dispatch barrier under the existing writer
+Ordinary resume publication has a mandatory dispatch barrier under the existing writer
 lock: after checkpoint durability, remove the finished marker and sync its directory
 (even if already absent), then durably replace the committed journal with its marker
 obligation retired. Failure at either barrier is committed, recovery-required and
@@ -755,7 +780,7 @@ parallel carries them without interpreting source bindings or history. Dispatch
 imports saved values alone and never resolves the historical source again. Child
 seeding checks the borrowed child claim before any backing access and forks the
 new child's attempt, never the pinned historical source. Setup failure returns
-exactly one worker: the predecessor before successful conditional publication,
+exactly one worker: the predecessor before successful successor selection,
 the successor afterward (including import failures). Parallel publishes exit 1
 on that worker and awaits cleanup before returning the combined diagnostics;
 it records parent branch admission only after successful seeding. The child claim

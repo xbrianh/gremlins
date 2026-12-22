@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::contracts::{CheckpointAppend, ReservedStream, StateError, StateStore};
+use super::contracts::{CheckpointAppend, LockedNamespace, ReservedStream, StateError, StateStore};
 
 const CHECKPOINT: &str = "progress_history_bytes";
 const JOURNAL: &str = "progress-history.jsonl";
@@ -73,6 +73,23 @@ pub(in crate::executor) fn planning_projection(
             Vec::new()
         } else {
             store.read_stream(JOURNAL, 0..committed)?.bytes
+        };
+        materialize_bytes(&mut state, &bytes)?;
+    }
+    Ok(state)
+}
+
+/// Materialize only the committed prefix of one protected source observation.
+pub(in crate::executor) fn locked_planning_projection(
+    namespace: &mut dyn LockedNamespace,
+) -> Result<Map<String, Value>, StateError> {
+    let snapshot = namespace.read_checkpoint()?;
+    let mut state = snapshot.decode_object()?;
+    if let Some(committed) = boundary(&state)? {
+        let bytes = if committed == 0 {
+            Vec::new()
+        } else {
+            namespace.read_prefix(JOURNAL_SLOT, committed)?
         };
         materialize_bytes(&mut state, &bytes)?;
     }
