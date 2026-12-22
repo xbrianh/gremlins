@@ -123,11 +123,6 @@ impl LineBuffer {
         &self.lines
     }
 
-    /// Wrapped height of the currently-held lines at `width`.
-    pub fn wrapped_height(&self, width: u16) -> usize {
-        wrapped_height(&self.lines, width)
-    }
-
     /// Drop all lines, resetting to an empty buffer.
     pub fn clear(&mut self) {
         self.lines.clear();
@@ -161,14 +156,14 @@ mod tests {
         buf.push(plain("two"));
         assert_eq!(buf.len(), 2);
         assert_eq!(buf.visible_lines()[0].to_string(), "one");
-        assert_eq!(buf.wrapped_height(80), 2);
+        assert_eq!(wrapped_height(buf.visible_lines(), 80), 2);
     }
 
     #[test]
     fn line_buffer_wrapping_uses_wrapped_rows() {
         let mut buf = LineBuffer::new();
         buf.push(plain("abcdefghijklmnopqrstuvwxyz")); // 26 chars → 3 rows at width 10
-        assert_eq!(buf.wrapped_height(10), 3);
+        assert_eq!(wrapped_height(buf.visible_lines(), 10), 3);
         assert_eq!(buf.visible_lines().len(), 1);
     }
 

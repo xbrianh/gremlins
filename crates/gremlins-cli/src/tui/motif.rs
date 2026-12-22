@@ -14,9 +14,9 @@ use crate::tui::theme::DEFAULT_THEME;
 
 /// Single-width glyphs shared across the TUI.
 pub mod glyph {
-    /// Radiator-red / gold chevron used as the prompt marker.
+    /// Gold chevron used as the transcript prompt glyph.
     pub const CHEVRON: &str = "»";
-    /// Gold center diamond for glint rules.
+    /// Diamond for headings and live tool titles.
     pub const DIAMOND: &str = "◆";
     /// Art-deco double diamond (nested) used for the reasoning-stream
     /// header.
@@ -93,32 +93,6 @@ pub fn deco_rule(width: u16, pattern: &str, center: Option<&str>, style: Style) 
         }
     }
     Line::from(Span::styled(body, style))
-}
-
-/// The turn separator: a glint rule, nickel with a gold center diamond.
-pub fn glint_rule(width: u16) -> Line<'static> {
-    let w = width as usize;
-    if w == 0 {
-        return Line::from("");
-    }
-    let nickel = Style::default().fg(DEFAULT_THEME.separator);
-    let gold = Style::default().fg(DEFAULT_THEME.heading_primary);
-    let center = glyph::DIAMOND;
-    let cw = center.chars().count();
-    if cw >= w {
-        // Too narrow for a flanked center: just the gold diamond.
-        return Line::from(Span::styled(
-            center.chars().take(w).collect::<String>(),
-            gold,
-        ));
-    }
-    let left = (w - cw) / 2;
-    let right = w - cw - left;
-    Line::from(vec![
-        Span::styled(fill("──", left as u16), nickel),
-        Span::styled(center.to_string(), gold),
-        Span::styled(fill("──", right as u16), nickel),
-    ])
 }
 
 /// The thematic break (`---`): a streamline rule in nickel.

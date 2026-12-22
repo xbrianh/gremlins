@@ -895,19 +895,19 @@ pinned at the viewport bottom.
                         ~~~ terminal scrollback ~~~
                         (older turns visible in
                         tmux copy-mode, etc.)
-  > optimize query performance
+  » optimize query performance
     4 tools · 3.2K tokens · 64% cache
-  > refactor middleware chain
+  » refactor middleware chain
     2 tools · 550 tokens · 91% cache
                      ─── viewport top ───
 ╔══════════════════════════════════════════════════════════════╗
-║  > plan implement review                                   ║
+║  » plan implement review                                   ║
 ║    3 tools · 1.2K tokens · 85% cache                       ║
 ║                                                              ║
-║  > fix the login bug                                       ║
+║  » fix the login bug                                       ║
 ║    1 tool · 850 tokens · 92% cache                         ║
 ║                                                              ║
-║  > add rate limiting                                       ║
+║  » add rate limiting                                       ║
 ║    5 tools · 2.1K tokens · 78% cache                       ║
 ║                                                              ║
 ║                                                              ║
@@ -918,10 +918,16 @@ pinned at the viewport bottom.
                      ─── viewport bottom ───
 ```
 
-Each finished turn renders its full layout (prompt, tool list, response,
-reasoning title) plus the stats footer. Two blank lines separate adjacent
-widgets. Older turns scroll off the top into terminal scrollback. The input
-bar waits for the next message.
+Each finished turn retains its prompt, completed tools, response, reasoning
+title, and stats. Transcript prompts use a gold `» ` glyph and regular-weight prompt
+text on a warm tinted background band; later prompt lines have a two-cell
+indent without repeating the glyph or adding a left-edge bar. Markdown
+retains its own styling. The band
+fills the row and survives wrapping and terminal scrollback. There are no
+decorative turn-start or turn-finish rules. Content blocks use one blank
+boundary row, while adjacent completed title-only tools remain compact;
+Markdown thematic breaks are unchanged. Older turns scroll off the top into
+terminal scrollback. The input bar waits for the next message.
 
 #### 8.4.2 Active turn — streaming
 
@@ -929,17 +935,17 @@ bar waits for the next message.
                         ~~~ terminal scrollback ~~~
                         (older turns visible in
                         tmux copy-mode, etc.)
-  > optimize query performance
+  » optimize query performance
     4 tools · 3.2K tokens · 64% cache
                      ─── viewport top ───
 ╔══════════════════════════════════════════════════════════════╗
-║  > plan implement review                                   ║
+║  » plan implement review                                   ║
 ║    3 tools · 1.2K tokens · 85% cache                       ║
 ║                                                              ║
-║  > fix the login bug                                       ║
+║  » fix the login bug                                       ║
 ║    1 tool · 850 tokens · 92% cache                         ║
 ║                                                              ║
-║  > add rate limiting                                       ║
+║  » add rate limiting                                       ║
 ║  ┌────────────────────────────────────────────────────────┐ ║
 ║  │  reading auth.rs...                                    │ ║
 ║  │  running cargo test...                                 │ ║
@@ -966,19 +972,19 @@ the viewport into terminal scrollback.
                         ~~~ terminal scrollback ~~~
                         (older turns visible in
                         tmux copy-mode, etc.)
-  > optimize query performance
+  » optimize query performance
     4 tools · 3.2K tokens · 64% cache
-  > update dependencies
+  » update dependencies
     1 tool · 320 tokens · 95% cache
                      ─── viewport top ───
 ╔══════════════════════════════════════════════════════════════╗
-║  > plan implement review                                   ║
+║  » plan implement review                                   ║
 ║    3 tools · 1.2K tokens · 85% cache                       ║
 ║                                                              ║
-║  > fix the login bug                                       ║
+║  » fix the login bug                                       ║
 ║    1 tool · 850 tokens · 92% cache                         ║
 ║                                                              ║
-║  > add rate limiting                                       ║
+║  » add rate limiting                                       ║
 ║    5 tools · 2.1K tokens · 78% cache                       ║
 ║  ┌────────────────────────────────────────────────────────┐ ║
 ║  │  reading auth.rs...                                    │ ║

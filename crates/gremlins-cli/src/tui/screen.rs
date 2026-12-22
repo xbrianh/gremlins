@@ -214,6 +214,7 @@ impl<B: Backend> LiveArea<B> {
             }
             if height <= usize::from(page_rows) {
                 Paragraph::new(line.clone())
+                    .style(line.style)
                     .wrap(Wrap { trim: false })
                     .render(Rect::new(0, populated, width, height as u16), &mut page);
                 populated += height as u16;
@@ -224,7 +225,10 @@ impl<B: Backend> LiveArea<B> {
                         committed += usize::from(populated);
                         populated = 0;
                     }
-                    Paragraph::new(row).render(Rect::new(0, populated, width, 1), &mut page);
+                    let style = row.style;
+                    Paragraph::new(row)
+                        .style(style)
+                        .render(Rect::new(0, populated, width, 1), &mut page);
                     populated += 1;
                 }
             }
@@ -681,8 +685,9 @@ impl<B: Backend> LiveArea<B> {
 
     // ── Widget mutation (moved from `App`) ───────────────────────
 
-    /// Start a new turn with the given prompt: push a separator and the
-    /// markdown-rendered prompt, then pin the turn start. The live reasoning
+    /// Start a new turn with the given prompt: push a blank boundary and the
+    /// markdown-rendered prompt with a `» ` marker and full-width background,
+    /// then pin the turn start. The live reasoning
     /// band and the transcript's tool slots are cleared with the new prompt.
     pub fn submit_prompt(&mut self, prompt: String) {
         self.reset_reasoning();
@@ -2986,7 +2991,7 @@ mod tests {
     #[test]
     fn compose_in_progress_tall_response_overflows_and_tail_visible() {
         let (mut live_area, app) = chat_test_area(40, 8);
-        live_area.submit_prompt("question".to_string());
+        live_area.submit_prompt("question alpha beta gamma delta epsilon zeta".to_string());
 
         let assert_words = |live: &LiveArea<TestBackend>, expected: &[String], stage: &str| {
             let history = backend_scrollback(live.backend()).join("\n");
@@ -3015,6 +3020,41 @@ mod tests {
             compose(&mut live_area, &app, None).unwrap();
         }
         assert_words(&live_area, &words, "streamed response before completion");
+        let scrollback = live_area.backend().scrollback();
+        let prompt_row = (0..scrollback.area.height)
+            .find(|&y| {
+                let text: String = (0..scrollback.area.width)
+                    .map(|x| scrollback[(x, y)].symbol())
+                    .collect();
+                text.contains("» question")
+            })
+            .expect("prompt must reach terminal history");
+        assert_eq!(scrollback[(0, prompt_row)].symbol(), " ");
+        assert_ne!(scrollback[(0, prompt_row)].bg, DEFAULT_THEME.prompt_bg);
+        assert_eq!(scrollback[(1, prompt_row)].symbol(), "»");
+        assert_eq!(scrollback[(1, prompt_row)].fg, DEFAULT_THEME.prompt_glyph);
+        let continuation_row = prompt_row + 1;
+        assert_eq!(scrollback[(0, continuation_row)].symbol(), " ");
+        assert_ne!(
+            scrollback[(0, continuation_row)].bg,
+            DEFAULT_THEME.prompt_bg
+        );
+        for x in 1..3 {
+            assert_eq!(scrollback[(x, continuation_row)].symbol(), " ");
+        }
+        let continuation: String = (3..scrollback.area.width)
+            .map(|x| scrollback[(x, continuation_row)].symbol())
+            .collect();
+        assert_eq!(continuation.trim_end(), "epsilon zeta");
+        for y in [prompt_row, continuation_row] {
+            for x in 1..scrollback.area.width {
+                assert_eq!(
+                    scrollback[(x, y)].bg,
+                    DEFAULT_THEME.prompt_bg,
+                    "prompt background must fill scrollback cell ({x}, {y})"
+                );
+            }
+        }
         let history = backend_scrollback(live_area.backend()).join("\n");
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3190,7 +3230,7 @@ mod tests {
             "Response should be visible after Done.\nBuffer:\n{visible}"
         );
         assert!(
-            visible.contains("▍» hi"),
+            visible.contains("» hi"),
             "Prompt should be visible.\nBuffer:\n{visible}"
         );
     }
@@ -3210,7 +3250,7 @@ mod tests {
 
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
-        let prompt = lines.iter().position(|l| l.contains("▍» hi"));
+        let prompt = lines.iter().position(|l| l.contains("» hi"));
         let reasoning = lines.iter().position(|l| l.contains("thinking"));
         let tool = lines.iter().position(|l| l.contains("    running a tool"));
         let response = lines.iter().position(|l| l.contains("answer"));
@@ -3253,7 +3293,7 @@ mod tests {
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
-        let prompt = lines.iter().position(|l| l.contains("▍» hi"));
+        let prompt = lines.iter().position(|l| l.contains("» hi"));
         let header = lines.iter().position(|l| l.contains("◈ clawnked"));
         let reasoning = lines.iter().position(|l| l.contains("    thinking"));
         let response = lines.iter().position(|l| l.contains("answer"));
@@ -3480,7 +3520,7 @@ mod tests {
             "reasoning must vanish when the current turn is cancelled.\nBuffer:\n{visible}"
         );
         assert!(
-            !visible.contains("▍» hi") && !visible.contains("partial answer"),
+            !visible.contains("» hi") && !visible.contains("partial answer"),
             "clearing the current turn must truncate the prompt and draft response.\nBuffer:\n{visible}"
         );
     }
@@ -3510,7 +3550,7 @@ mod tests {
 
         let scrollback = live_area.scrollback().join("\n");
         assert!(
-            scrollback.contains("completed line") || scrollback.contains("▍» hi"),
+            scrollback.contains("completed line") || scrollback.contains("» hi"),
             "transcript FIFO head lines should be committed to scrollback.\nScrollback:\n{scrollback}"
         );
         assert!(
@@ -4349,12 +4389,12 @@ mod tests {
         let visible = dump_buffer(live_area.backend().buffer());
         // The transcript content sits directly above the input/info bars with
         // no rows consumed by the empty reasoning widget.
-        assert!(visible.contains("▍» hi"));
+        assert!(visible.contains("» hi"));
         assert!(visible.contains("answer"));
         let lines: Vec<&str> = visible.lines().collect();
         let prompt_idx = lines
             .iter()
-            .position(|l| l.contains("▍» hi"))
+            .position(|l| l.contains("» hi"))
             .expect("prompt row present");
         assert!(
             lines[prompt_idx + 1].trim().is_empty() && lines[prompt_idx + 2].contains("answer"),
@@ -4423,7 +4463,7 @@ mod tests {
             !combined.contains("    thinking..."),
             "reasoning body must be cleared, not committed.\nCombined:\n{combined}"
         );
-        let prompt = combined.find("▍» hi").expect("prompt present");
+        let prompt = combined.find("» hi").expect("prompt present");
         let tool = combined.find("◇ Done").expect("tool present");
         let summary = combined
             .find("final summary line")

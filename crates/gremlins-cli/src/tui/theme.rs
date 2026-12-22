@@ -25,17 +25,17 @@ pub struct Theme {
     pub heading_secondary: Color,
     /// Links and images.
     pub link: Color,
-    /// Turn prompt `» ` marker (also the info-bar project accent).
+    /// Input-bar `» ` marker and info-bar project accent (radiator red).
     pub prompt_marker: Color,
     /// Subtle background tint for the prompt line.
     pub prompt_bg: Color,
-    /// Bold prompt text on the prompt line.
+    /// Regular-weight body text on the transcript prompt band.
     pub prompt_text: Color,
     /// Blockquote `│ ` prefix.
     pub blockquote_bar: Color,
     /// List bullets and task-list checkboxes.
     pub list_bullet: Color,
-    /// Turn separator and thematic-break rule.
+    /// Markdown thematic-break rule.
     pub separator: Color,
     /// Cyan accents (input prompt, info-bar title, watch header, debug label).
     pub accent_primary: Color,
@@ -47,8 +47,8 @@ pub struct Theme {
     pub danger: Color,
     /// Input cursor block background.
     pub cursor: Color,
-    /// Prompt-line margin bar (a fixed left-edge accent for prompt blocks).
-    pub prompt_margin: Color,
+    /// Gold `» ` glyph on transcript prompt bands.
+    pub prompt_glyph: Color,
     /// Near-white for rules and titles.
     pub chrome: Color,
     /// Deep band background.
@@ -82,7 +82,7 @@ pub const DEFAULT_THEME: Theme = Theme {
     success: Color::Rgb(0, 155, 130),
     danger: Color::Rgb(196, 30, 58),
     cursor: Color::Rgb(212, 175, 55),
-    prompt_margin: Color::Rgb(212, 175, 55),
+    prompt_glyph: Color::Rgb(212, 175, 55),
     chrome: Color::Rgb(224, 224, 228),
     midnight: Color::Rgb(12, 14, 20),
     ivory: Color::Rgb(245, 240, 225),
