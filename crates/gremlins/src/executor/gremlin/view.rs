@@ -63,7 +63,7 @@ impl RegisteredObservation {
                 state.store_ref().state_uri_display().into(),
                 state.store_ref().artifact_uri_display().into(),
                 state.store_ref().blob_uri_display(RUN_LOG_BLOB).into(),
-                state.stage_error(),
+                super::stage_errors::current(state.store_ref()),
             ))
         };
         GremlinView { id, state, status }
@@ -205,7 +205,7 @@ pub(super) fn persisted_status(
 ) -> GremlinStatus {
     let mut status = GremlinStatus::persisted(id, tree, state.store_ref());
     status.project_root = project_root_from_tree(tree);
-    status.bail_info = state.stage_error();
+    status.bail_info = super::stage_errors::current(state.store_ref());
     status
 }
 

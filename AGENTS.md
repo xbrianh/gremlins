@@ -78,7 +78,6 @@ inserts their stages in place. Recipe headers declare typed options. See
 ## State and bail bookkeeping
 
 Stage info in `state.json` is projected from the execution cursor rather than written through a separate stage setter.
-`StateData::write_bail_file` writes `bail_{attempt}.json` to the state dir. When a stage
-detects a recorded bail (via `StateData::read_bail_info`), it returns a bail error.
-Both helpers no-op when the state file is absent and never panic —
-stage / bail bookkeeping must not crash a running gremlin.
+Gremlin owns stage-error record policy in private `gremlin/stage_errors.rs`; state supplies physical storage operations only. Records keep the `bail_{attempt}.json` convention and first-writer-wins publication of `class`, `detail` and `ts`. The returned error controls dispatch; recording does not halt execution.
+Current-attempt selection checks `state.json` presence, then reads a fresh checkpoint: a literal nonempty string or any JSON number (including `0`) is a suffix; other values select nothing. Recording and status reads are best-effort and must not crash a running gremlin. Resume uses strict reads with the explicit suffix from its planning snapshot: absence is allowed, but storage and decode errors propagate.
+Only a confirmed reused-attempt transition authorizes clearing that exact bail; state does not select attempts or own bail policy.

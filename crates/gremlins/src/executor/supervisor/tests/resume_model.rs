@@ -700,7 +700,7 @@ async fn resume_bailed_run_can_replace_default_model() {
     let (registry, _shutdown) = spawn_test_actor().await;
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let worker = Gremlin::open_claimed(&claim).unwrap();
-    worker.state.record_stage_error("other", "acceptance bail");
+    worker.record_stage_error("other", "acceptance bail");
     drop(worker);
     drop(claim);
     resume_with(&registry, request("openai/recovered", None)).await;

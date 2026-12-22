@@ -667,7 +667,7 @@ impl Gremlin {
         {
             if let Err(error) = run_definition_bootstrap(self, is_fork).await {
                 emit_corr_event(&self.run_corr_id(), EventKind::info("bootstrap failed"));
-                self.state.record_stage_error(
+                self.record_stage_error(
                     "other",
                     &truncate(&format!("bootstrap failed: {error}"), 200),
                 );
@@ -679,7 +679,7 @@ impl Gremlin {
             let stage = match self.definition.next_stage().await {
                 Ok(stage) => stage,
                 Err(error) => {
-                    self.state.record_stage_error(
+                    self.record_stage_error(
                         "other",
                         &truncate(&format!("definition error: {error}"), 200),
                     );
@@ -701,12 +701,11 @@ impl Gremlin {
             match self.run_announced_stage(&stage).await {
                 Ok(()) => {}
                 Err(RunError::Bail { reason }) => {
-                    self.state
-                        .record_stage_error("other", &truncate(&reason, 200));
+                    self.record_stage_error("other", &truncate(&reason, 200));
                     return Ok(RunCompletion::Bail);
                 }
                 Err(error) => {
-                    self.state.record_stage_error(
+                    self.record_stage_error(
                         "other",
                         &truncate(&format!("unexpected error: {error}"), 200),
                     );
@@ -748,8 +747,7 @@ impl Gremlin {
         let corr = self.run_corr_id();
         let accounting_result = self.flush_accounting().await;
         let exit_code = if let Err(error) = &accounting_result {
-            self.state
-                .record_stage_error("other", &format!("accounting flush failed: {error}"));
+            self.record_stage_error("other", &format!("accounting flush failed: {error}"));
             1
         } else {
             exit_code

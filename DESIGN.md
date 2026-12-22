@@ -105,9 +105,10 @@ allow agency and where we refuse to.
   authorship, PR opening — these are deterministic helpers. The model writes
   *content* (a commit message, a plan, a code change) but does not run `git`
   itself.
-- Bookkeeping. `StateData::set_stage` and `StateData::record_stage_error` write atomically
-  and never panic. A gremlin that crashes mid-stage must leave behind a state
-  file the rescue protocol can interpret.
+- Bookkeeping. Stage info is projected from the execution cursor. Gremlin owns
+  stage-error record policy in private `gremlin/stage_errors.rs`; state supplies
+  physical storage operations only. Best-effort stage/bail bookkeeping must not
+  crash a running gremlin; persisted records remain interpretable by rescue.
 
 **Delegate to a model for:**
 
@@ -183,18 +184,18 @@ we don't expect a third.
 
 ### 2.3 Bail as a control-flow channel
 
-A stage can halt the definition by returning a bail error or by calling
-`StateData::record_stage_error`, which writes a `class` (and optional
-`detail`) to `bail_{attempt}.json`.
+A stage halts the definition by returning a bail error. Gremlin separately owns
+persistent stage-error recording in private `gremlin/stage_errors.rs`, using
+`bail_{attempt}.json` with `class`, `detail` and `ts`.
 
-The two routes serve different jobs:
+Detection and persistence serve different jobs:
 
 - **Agent bail** is detected when the agent loop's output contains a
   `BAIL: <class>: <detail>` marker. The agent stage in
   `stages/agent.rs` parses this marker, extracts the `bail_class` (one of
   `reviewer_requested_changes`, `security`, `secrets`, `other`), and
   propagates the error up to halt the definition.
-- **`record_stage_error`** records a *structured*, *persistent* halt reason
+- **Gremlin's record policy** records a *structured*, *persistent* halt reason
   in `bail_{attempt}.json`. Both `class` and `detail` (a one-line human note)
   live in that file after the process exits. Exec stages can also trigger
   bail by writing to `artifact://bail`.
@@ -202,21 +203,26 @@ The two routes serve different jobs:
 The persistence is the point. `bail_class` is read by the rescue
 protocol (§5.3), the fleet manager, the boss recovery table, and shell
 hooks — exactly the cross-process consumers §2 says we serve with
-byte-stable strings rather than prose. A stage that only returns an error
-tells a human; a stage that calls `record_stage_error` first also tells a
-*script*.
+byte-stable strings rather than prose. A returned error tells a human; a
+persisted structured record also tells a *script*. Recording does not itself
+halt execution; the error does. The record outlives the error.
 
-`record_stage_error` does not itself halt the definition. It writes the marker
-and returns; the caller returns an error immediately afterward. The
-pairing — write the marker, then return the error — is the pattern. The
-marker outlives the error.
+Current-attempt recording and status lookup check `state.json` presence, then
+read a fresh checkpoint. A literal nonempty string or any JSON number (including
+`0`) selects the suffix; missing, null, empty strings and other types select
+nothing. Recording is best-effort, requires a nonempty class, and publishes only
+if absent (first writer wins). Status reads are best-effort, treating storage or
+decode failures as no record. Resume instead uses a strict read with the explicit
+suffix selected from its planning snapshot: a missing record is allowed, while
+storage and decode errors propagate. Records retain their JSON values without
+coercing fields to strings.
 
-A bail error is returned when a structured bail condition is detected (e.g.,
-when calling `StateData::stage_error` in stages that follow
-soft-failure points like `github-reply-to-reviews`, or in the self-healing stages (§2.2) after
-each fixer agent runs). This allows a stage to halt cleanly when an agent
-has already bailed via the `BAIL:` marker without the stage having to
-inspect agent output.
+Only confirmed publication of a reused stage-attempt transition authorizes
+clearing that exact bail, once and before dispatch. Fresh attempts never clear
+bails. Replacement and deletion are separate operations; cleanup remains
+best-effort. Gremlin owns selection, record meaning and retirement policy;
+state provides physical checkpoint/blob reads, first-writer publication and
+idempotent deletion, not stage-error operations.
 
 The run loop does not explicitly catch bail errors; any unhandled error ends
 the run and is logged. Bail errors are caught in specific contexts (e.g.,

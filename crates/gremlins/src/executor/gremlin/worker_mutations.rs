@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use super::Gremlin;
+use super::{stage_errors, Gremlin};
 use crate::events::RunLogLevel;
 use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointSnapshot, CheckpointWrite, StateError};
@@ -130,7 +130,7 @@ impl Gremlin {
         // The top-level stage turn is serialized, but replacement and deletion are
         // separate writes. Only confirmed publication authorizes this exact cleanup.
         if reuse {
-            if let Err(error) = self.state.clear_stage_error(&selected) {
+            if let Err(error) = stage_errors::clear(self.state.store_ref(), &selected) {
                 self.warn_worker_operation("clear previous stage bail", &error);
             }
         }
@@ -241,26 +241,18 @@ mod tests {
         let first = "build-12345678-resume-1";
         let winning = "build-abcdef01-resume-2";
         replace(&store.read_checkpoint().unwrap(), "attempt", json!(first));
-        worker.state.record_stage_error("other", "first failure");
+        worker.record_stage_error("other", "first failure");
         let stale = store.read_checkpoint().unwrap();
         replace(&stale, "attempt", json!(winning));
-        worker.state.record_stage_error("other", "winning failure");
+        worker.record_stage_error("other", "winning failure");
         let winner = store.read_checkpoint().unwrap();
         let error = worker
             .prepare_stage_attempt_from("build", stale)
             .unwrap_err();
         assert!(error.to_string().contains("conflict"));
         assert_eq!(store.read_checkpoint().unwrap().bytes(), winner.bytes());
-        assert!(worker
-            .state
-            .stage_error_for_attempt(first)
-            .unwrap()
-            .is_some());
-        assert!(worker
-            .state
-            .stage_error_for_attempt(winning)
-            .unwrap()
-            .is_some());
+        assert!(stage_errors::read(store, first).unwrap().is_some());
+        assert!(stage_errors::read(store, winning).unwrap().is_some());
 
         let fresh = store.read_checkpoint().unwrap();
         replace(&fresh, "sibling", json!({"progress": 3}));
@@ -268,32 +260,16 @@ mod tests {
         let saved = store.read_checkpoint().unwrap().decode_object().unwrap();
         assert_eq!(saved["attempt"], winning);
         assert_eq!(saved["sibling"], json!({"progress": 3}));
-        assert!(worker
-            .state
-            .stage_error_for_attempt(first)
-            .unwrap()
-            .is_some());
-        assert!(worker
-            .state
-            .stage_error_for_attempt(winning)
-            .unwrap()
-            .is_none());
+        assert!(stage_errors::read(store, first).unwrap().is_some());
+        assert!(stage_errors::read(store, winning).unwrap().is_none());
 
-        worker.state.record_stage_error("other", "retry failure");
+        worker.record_stage_error("other", "retry failure");
         worker.prepare_stage_attempt("review");
         let saved = store.read_checkpoint().unwrap().decode_object().unwrap();
         assert!(saved["attempt"].as_str().unwrap().starts_with("review-"));
         assert_eq!(saved["sibling"], json!({"progress": 3}));
-        assert!(worker
-            .state
-            .stage_error_for_attempt(first)
-            .unwrap()
-            .is_some());
-        assert!(worker
-            .state
-            .stage_error_for_attempt(winning)
-            .unwrap()
-            .is_some());
+        assert!(stage_errors::read(store, first).unwrap().is_some());
+        assert!(stage_errors::read(store, winning).unwrap().is_some());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{validate_gremlin_id, Gremlin, InactiveRunClaim};
+use super::{stage_errors, validate_gremlin_id, Gremlin, InactiveRunClaim};
 use crate::config;
 use crate::definition::{ResolvedModelSelection, StaticDefinition};
 use crate::executor::checkout::Checkout;
@@ -631,9 +631,7 @@ fn snapshot_has_bail(
     if attempt.is_empty() {
         return Ok(false);
     }
-    state
-        .stage_error_for_attempt(&attempt)
-        .map(|error| error.is_some())
+    stage_errors::read(state.store_ref(), &attempt).map(|error| error.is_some())
 }
 
 fn load_definition_snapshot(
@@ -758,23 +756,29 @@ mod snapshot_tests {
         let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
         store.write_state(&snapshot).unwrap();
         let data = state::StateData::from_store(None, Box::new(store));
-        data.record_stage_error("other", "A detail");
+        stage_errors::record(data.store_ref(), "other", "A detail");
         data.write_state(&serde_json::Map::from_iter([(
             "attempt".into(),
             Value::from("B"),
         )]))
         .unwrap();
-        data.record_stage_error("security", "B detail");
-        assert_eq!(data.stage_error().unwrap()["detail"], "B detail");
+        stage_errors::record(data.store_ref(), "security", "B detail");
+        assert_eq!(
+            stage_errors::current(data.store_ref()).unwrap()["detail"],
+            "B detail"
+        );
         assert!(snapshot_has_bail(&data, &snapshot).unwrap());
         assert_eq!(
-            data.stage_error_for_attempt("A").unwrap().unwrap()["detail"],
+            stage_errors::read(data.store_ref(), "A").unwrap().unwrap()["detail"],
             "A detail"
         );
-        data.clear_stage_error("A").unwrap();
-        data.clear_stage_error("A").unwrap();
+        stage_errors::clear(data.store_ref(), "A").unwrap();
+        stage_errors::clear(data.store_ref(), "A").unwrap();
         assert!(!snapshot_has_bail(&data, &snapshot).unwrap());
-        assert_eq!(data.stage_error().unwrap()["detail"], "B detail");
+        assert_eq!(
+            stage_errors::current(data.store_ref()).unwrap()["detail"],
+            "B detail"
+        );
         assert!(!snapshot_has_bail(&data, &serde_json::Map::new()).unwrap());
     }
 
@@ -794,7 +798,7 @@ mod snapshot_tests {
         assert_eq!(snapshot_str(&expected, "status"), "stopped");
         assert_eq!(snapshot_str(&expected, "stage"), "review");
 
-        data.record_stage_error("other", "old attempt");
+        stage_errors::record(data.store_ref(), "other", "old attempt");
         assert!(snapshot_has_bail(&data, &expected).unwrap());
         let changed = serde_json::json!({
             "status": "running", "stage": "implement", "attempt": 2, "kind": "changed"
@@ -806,7 +810,7 @@ mod snapshot_tests {
 
         // Bail lookup and all planning fields remain tied to the original attempt.
         assert!(snapshot_has_bail(&data, &expected).unwrap());
-        assert!(data.stage_error().is_none());
+        assert!(stage_errors::current(data.store_ref()).is_none());
         assert_eq!(snapshot_str(&expected, "attempt"), "1");
         assert_eq!(snapshot_str(&expected, "kind"), "pipeline");
         let fields = serde_json::json!({"status": "running"})

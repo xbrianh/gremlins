@@ -3,6 +3,36 @@ use std::path::Path;
 
 pub(super) const REGISTRY: &str = "registry.json";
 
+pub(in crate::executor) fn checkpoint_entry_present(store: &dyn StateStore) -> bool {
+    store.exists("state.json")
+}
+
+fn stage_error_name(suffix: &str) -> String {
+    format!("bail_{suffix}.json")
+}
+
+pub(in crate::executor) fn read_stage_error_bytes(
+    store: &dyn StateStore,
+    suffix: &str,
+) -> Result<Vec<u8>, StateError> {
+    store.read_blob(&stage_error_name(suffix))
+}
+
+pub(in crate::executor) fn publish_stage_error_bytes(
+    store: &dyn StateStore,
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<bool, StateError> {
+    store.publish_blob_if_absent(&stage_error_name(suffix), bytes)
+}
+
+pub(in crate::executor) fn delete_stage_error_bytes(
+    store: &dyn StateStore,
+    suffix: &str,
+) -> Result<(), StateError> {
+    store.delete_blob(&stage_error_name(suffix))
+}
+
 /// Check the editable alias is readable without using it as a definition.
 pub(in crate::executor) fn definition_alias_present(
     store: &dyn StateStore,

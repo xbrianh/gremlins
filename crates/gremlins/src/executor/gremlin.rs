@@ -52,6 +52,12 @@ mod scratchpad;
 #[path = "script_tests.rs"]
 mod script_tests;
 mod scripts;
+mod stage_errors;
+#[cfg(test)]
+pub(in crate::executor) use stage_errors::{
+    clear as stage_error_clear, current as stage_error_current, read as stage_error_read,
+    record as stage_error_record,
+};
 mod status;
 mod view;
 mod worker_mutations;
@@ -588,7 +594,7 @@ impl TerminalOwner {
             } => {
                 if let Err(error) = &close_result {
                     if accounting_result.is_ok() {
-                        state::record_stage_error(
+                        stage_errors::record(
                             self.store.as_ref(),
                             "other",
                             &format!("run log close failed: {error}"),
@@ -650,13 +656,17 @@ impl Gremlin {
         }
     }
 
+    pub(in crate::executor) fn record_stage_error(&self, class: &str, detail: &str) {
+        stage_errors::record(self.state.store_ref(), class, detail);
+    }
+
     /// Persist the first stage error and emit one correlated line per report.
     pub(in crate::executor) fn record_run_error(
         id: &str,
         store: &Arc<dyn StateStore + Send + Sync>,
         detail: &str,
     ) {
-        state::record_stage_error(store.as_ref(), "other", detail);
+        stage_errors::record(store.as_ref(), "other", detail);
         crate::events::emit_corr_event(
             &crate::events::CorrId::new().with_run(id),
             crate::events::EventKind::log_line(
@@ -1010,7 +1020,7 @@ impl Gremlin {
             .as_ref()
             .map(|w| w.path().to_path_buf())
             .unwrap_or_default();
-        view.bail_info = self.state.stage_error();
+        view.bail_info = stage_errors::current(self.state.store_ref());
         view
     }
 

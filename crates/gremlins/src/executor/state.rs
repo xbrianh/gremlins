@@ -26,7 +26,10 @@ use serde_json::{Map, Value};
 
 mod backend;
 mod blob_names;
-pub(super) use blob_names::{definition_alias_present, read_definition_archive};
+pub(super) use blob_names::{
+    checkpoint_entry_present, definition_alias_present, delete_stage_error_bytes,
+    publish_stage_error_bytes, read_definition_archive, read_stage_error_bytes,
+};
 pub mod contracts;
 use contracts::{MissingArtifact, StateError, StateStore};
 
@@ -251,29 +254,13 @@ impl StateData {
             self.store.read_str(field)
         }
     }
-    pub fn stage_error(&self) -> Option<Map<String, Value>> {
-        stage_error(self.store.as_ref())
-    }
-
-    pub fn stage_error_for_attempt(
-        &self,
-        attempt: &str,
-    ) -> Result<Option<Map<String, Value>>, String> {
-        stage_error_for_attempt(self.store.as_ref(), attempt)
-    }
 
     // --- delegating writes ---
 
-    pub fn record_stage_error(&self, class: &str, detail: &str) {
-        record_stage_error(self.store.as_ref(), class, detail);
-    }
     delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);
     delegate!(pub store, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
     #[cfg(test)]
     delegate!(pub(crate) store, fn exists(&self, name: &str) -> bool);
-    pub fn clear_stage_error(&self, attempt: &str) -> Result<(), StateError> {
-        clear_stage_error(self.store.as_ref(), attempt)
-    }
 
     // --- locality ---
 
@@ -396,76 +383,15 @@ pub fn now_iso() -> String {
     )
 }
 
-fn attempt_of(data: &Map<String, Value>) -> String {
-    match data.get("attempt") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
-    }
-}
-
-pub(crate) fn record_stage_error(store: &dyn StateStore, class: &str, detail: &str) {
-    if class.is_empty() || !store.exists("state.json") {
-        return;
-    }
-    let attempt = attempt_of(
-        &store
-            .read_checkpoint()
-            .and_then(|s| s.decode_object())
-            .unwrap_or_default(),
-    );
-    if attempt.is_empty() {
-        return;
-    }
-    let payload = serde_json::json!({"class": class, "detail": detail, "ts": now_iso()});
-    let _ = store.publish_blob_if_absent(
-        &format!("bail_{attempt}.json"),
-        payload.to_string().as_bytes(),
-    );
-}
-
-pub(crate) fn stage_error(store: &dyn StateStore) -> Option<Map<String, Value>> {
-    if !store.exists("state.json") {
-        return None;
-    }
-    let attempt = attempt_of(
-        &store
-            .read_checkpoint()
-            .and_then(|s| s.decode_object())
-            .unwrap_or_default(),
-    );
-    if attempt.is_empty() {
-        return None;
-    }
-    stage_error_for_attempt(store, &attempt).ok().flatten()
-}
-
-pub(crate) fn stage_error_for_attempt(
-    store: &dyn StateStore,
-    attempt: &str,
-) -> Result<Option<Map<String, Value>>, String> {
-    let blob = match store.read_blob(&format!("bail_{attempt}.json")) {
-        Ok(blob) => blob,
-        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None)
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    serde_json::from_slice(&blob)
-        .map(Some)
-        .map_err(|error| error.to_string())
-}
-
-pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) -> Result<(), StateError> {
-    store.delete_blob(&format!("bail_{attempt}.json"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::contracts::{CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS};
     use super::fields::as_i64;
     use super::*;
     use crate::artifacts::uri::Uri;
+    use crate::executor::gremlin::{
+        stage_error_clear, stage_error_current, stage_error_read, stage_error_record,
+    };
     use crate::test_support::with_sandbox;
 
     fn seeded_attempt(sandbox: &crate::test_support::Sandbox) -> (PathBuf, StateData) {
@@ -589,7 +515,7 @@ mod tests {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
             let d = StateData::open("gr-test").unwrap();
-            d.record_stage_error("other", "no attempt yet");
+            stage_error_record(d.store_ref(), "other", "no attempt yet");
             let state_dir = sf.parent().unwrap();
             assert!(std::fs::read_dir(state_dir).unwrap().all(|e| {
                 !e.unwrap()
@@ -609,18 +535,18 @@ mod tests {
                     .expect("seed fixture checkpoint"),
                 CheckpointWrite::Applied
             );
-            d.record_stage_error("other", "boom");
+            stage_error_record(d.store_ref(), "other", "boom");
             let bail = state_dir.join("bail_a1.json");
             assert!(bail.exists());
-            let info = d.stage_error().unwrap();
+            let info = stage_error_current(d.store_ref()).unwrap();
             assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
             assert_eq!(info.get("detail").unwrap().as_str(), Some("boom"));
             assert!(info.get("ts").unwrap().as_str().unwrap().len() > 20);
 
             // Second write must not clobber the existing bail file.
-            d.record_stage_error("security", "second");
+            stage_error_record(d.store_ref(), "security", "second");
             assert_eq!(
-                d.stage_error().unwrap().get("class"),
+                stage_error_current(d.store_ref()).unwrap().get("class"),
                 Some(&Value::String("other".into()))
             );
         });
@@ -638,7 +564,7 @@ mod tests {
                     let _state_dir = sandbox.path().join("state").join("gr-test-0001");
                     std::thread::spawn(move || {
                         let data = StateData::open("gr-test").unwrap();
-                        data.record_stage_error("other", &format!("writer-{i}"));
+                        stage_error_record(data.store_ref(), "other", &format!("writer-{i}"));
                     })
                 })
                 .collect();
@@ -650,7 +576,7 @@ mod tests {
             let bail = state_dir.join("bail_a1.json");
             assert!(bail.exists());
             // The file is valid JSON with a single winner's detail.
-            let info = d.stage_error().unwrap();
+            let info = stage_error_current(d.store_ref()).unwrap();
             assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
             let detail = info.get("detail").unwrap().as_str().unwrap();
             assert!(
@@ -867,44 +793,42 @@ mod tests {
                 .unwrap();
         };
         select("A");
-        record_stage_error(&store, "other", "A detail");
+        stage_error_record(&store, "other", "A detail");
         select("B");
-        assert!(stage_error(&store).is_none());
-        record_stage_error(&store, "other", "B detail");
-        assert_eq!(stage_error(&store).unwrap()["detail"], "B detail");
+        assert!(stage_error_current(&store).is_none());
+        stage_error_record(&store, "other", "B detail");
+        assert_eq!(stage_error_current(&store).unwrap()["detail"], "B detail");
         assert_eq!(
-            stage_error_for_attempt(&store, "A").unwrap().unwrap()["detail"],
+            stage_error_read(&store, "A").unwrap().unwrap()["detail"],
             "A detail"
         );
-        clear_stage_error(&store, "A").unwrap();
-        clear_stage_error(&store, "A").unwrap();
-        assert!(stage_error_for_attempt(&store, "A").unwrap().is_none());
-        assert!(stage_error(&store).is_some());
+        stage_error_clear(&store, "A").unwrap();
+        stage_error_clear(&store, "A").unwrap();
+        assert!(stage_error_read(&store, "A").unwrap().is_none());
+        assert!(stage_error_current(&store).is_some());
         for corrupt in ["not json", "[]", "null", "42"] {
             std::fs::write(dir.path().join("bail_B.json"), corrupt).unwrap();
-            assert!(stage_error_for_attempt(&store, "B").is_err());
-            assert!(stage_error(&store).is_none());
+            assert!(stage_error_read(&store, "B").is_err());
+            assert!(stage_error_current(&store).is_none());
         }
         store.delete_blob("bail_B.json").unwrap();
         std::fs::create_dir(dir.path().join("bail_B.json")).unwrap();
-        assert!(stage_error_for_attempt(&store, "B").is_err());
-        assert!(stage_error_for_attempt(&store, "../invalid").is_err());
+        assert!(stage_error_read(&store, "B").is_err());
+        assert!(stage_error_read(&store, "../invalid").is_err());
         store
             .publish_blob_if_absent("bail_old.json", br#"{"detail":"historical"}"#)
             .unwrap();
         store.delete_blob("state.json").unwrap();
         assert_eq!(
-            stage_error_for_attempt(&store, "old").unwrap().unwrap()["detail"],
+            stage_error_read(&store, "old").unwrap().unwrap()["detail"],
             "historical"
         );
         let entries_before = directory_entries(dir.path());
-        record_stage_error(&store, "other", "no state");
+        stage_error_record(&store, "other", "no state");
         assert_eq!(directory_entries(dir.path()), entries_before);
-        assert!(stage_error(&store).is_none());
-        assert!(stage_error_for_attempt(&store, "B").is_err());
-        assert!(stage_error_for_attempt(&store, "missing")
-            .unwrap()
-            .is_none());
+        assert!(stage_error_current(&store).is_none());
+        assert!(stage_error_read(&store, "B").is_err());
+        assert!(stage_error_read(&store, "missing").unwrap().is_none());
     }
 
     #[test]
@@ -917,7 +841,7 @@ mod tests {
                 r#"{"class": "other", "detail": "boom", "count": 3, "nested": {"k": [1, null]}}"#,
             )
             .unwrap();
-            let info = d.stage_error().unwrap();
+            let info = stage_error_current(d.store_ref()).unwrap();
             assert_eq!(info.get("count"), Some(&Value::from(3)));
             assert_eq!(
                 info.get("nested"),
@@ -925,7 +849,7 @@ mod tests {
             );
 
             std::fs::write(state_dir.join("bail_a1.json"), "[1, 2]").unwrap();
-            assert!(d.stage_error().is_none());
+            assert!(stage_error_current(d.store_ref()).is_none());
         });
     }
 
@@ -982,10 +906,10 @@ mod tests {
     fn clear_stage_error_removes_bail_file() {
         with_sandbox(None, |sandbox| {
             let (sf, d) = seeded_attempt(sandbox);
-            d.record_stage_error("other", "boom");
+            stage_error_record(d.store_ref(), "other", "boom");
             let state_dir = sf.parent().unwrap();
             assert!(state_dir.join("bail_a1.json").exists());
-            d.clear_stage_error("a1").unwrap();
+            stage_error_clear(d.store_ref(), "a1").unwrap();
             assert!(!state_dir.join("bail_a1.json").exists());
         });
     }
@@ -1072,8 +996,11 @@ mod tests {
         let data = StateData::from_store(None, Box::new(store));
         assert_eq!(data.read_field("stage"), Some("current".into()));
         assert_eq!(data.read_str("model_stage_path"), "current");
-        data.record_stage_error("other", "measured bail");
-        assert_eq!(data.stage_error().unwrap()["detail"], "measured bail");
+        stage_error_record(data.store_ref(), "other", "measured bail");
+        assert_eq!(
+            stage_error_current(data.store_ref()).unwrap()["detail"],
+            "measured bail"
+        );
         assert_eq!(history::REPLAYS.get(), before);
         assert_eq!(
             data.state_tree()["progress_history"],
@@ -2692,33 +2619,30 @@ mod tests {
                 .expect("seed bail checkpoint"),
             CheckpointWrite::Applied
         );
-        record_stage_error(&store, "other", "structured bail");
-        assert_eq!(stage_error(&store).unwrap()["detail"], "structured bail");
+        stage_error_record(&store, "other", "structured bail");
         assert_eq!(
-            stage_error_for_attempt(&store, "current").unwrap().unwrap()["detail"],
+            stage_error_current(&store).unwrap()["detail"],
             "structured bail"
         );
-        assert!(stage_error_for_attempt(&store, "historical")
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            stage_error_read(&store, "current").unwrap().unwrap()["detail"],
+            "structured bail"
+        );
+        assert!(stage_error_read(&store, "historical").unwrap().is_none());
         store
             .publish_blob_if_absent("bail_historical.json", br#"{"detail":"old"}"#)
             .unwrap();
         assert_eq!(
-            stage_error_for_attempt(&store, "historical")
-                .unwrap()
-                .unwrap()["detail"],
+            stage_error_read(&store, "historical").unwrap().unwrap()["detail"],
             "old"
         );
-        clear_stage_error(&store, "historical").unwrap();
-        clear_stage_error(&store, "historical").unwrap();
-        assert!(stage_error_for_attempt(&store, "historical")
-            .unwrap()
-            .is_none());
+        stage_error_clear(&store, "historical").unwrap();
+        stage_error_clear(&store, "historical").unwrap();
+        assert!(stage_error_read(&store, "historical").unwrap().is_none());
         let opened = StateData::open_with("virtual-only", |_| Ok(Box::new(store))).unwrap();
         assert_eq!(opened.gremlin_id.as_deref(), Some("virtual-only"));
         assert_eq!(
-            stage_error(opened.store_ref()).unwrap()["detail"],
+            stage_error_current(opened.store_ref()).unwrap()["detail"],
             "structured bail"
         );
     }

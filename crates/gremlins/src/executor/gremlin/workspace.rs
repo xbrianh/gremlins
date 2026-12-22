@@ -91,7 +91,7 @@ impl ChildResult {
         } else {
             Err(child_failure_reason(
                 &self.teardown.state.state_tree(),
-                self.teardown.state.stage_error().as_ref(),
+                super::stage_errors::current(self.teardown.state.store_ref()).as_ref(),
                 code,
             ))
         }

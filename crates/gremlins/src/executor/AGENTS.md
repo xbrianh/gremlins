@@ -24,6 +24,7 @@ semantics. Keep those seams intact.
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, ordinary resume publication, and protected successor publication. |
 | `gremlin/fork.rs` | Child identity, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
+| `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store. Re-exports the public storage types from `state/` and the executor-scoped effective binding merge and checkpoint key. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective reads, explicit single-key edits and reconciliation), private `history` (append encoding, checked boundaries and replay), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
@@ -318,13 +319,33 @@ Read, decode, serialization and storage errors never retry or restart selection.
 
 After `Applied` only, reuse synchronously clears exactly the selected attempt's
 bail once, outside the retry loop and before dispatch. Fresh selection never
-clears a bail. State owns the existing bail name and checked idempotent deletion.
+clears a bail. Private `gremlin/stage_errors.rs` owns retirement policy;
+state owns physical bail names and supplies checked idempotent deletion only.
 Replacement and deletion are separate writes, not an atomic backend transaction;
 they rely on the existing single-worker serialized stage turn. Attempt setup and
 cleanup failures warn externally with operation, worker ID and cause, without
 checkpoint contents. Both remain best-effort: no fallback, rollback, repeated
 delete, synthetic bail, run-log write or dispatch failure. Actual stage errors,
 Bail events and first-writer error recording remain authoritative.
+
+### Stage-error record ownership
+
+Gremlin owns record policy in private `gremlin/stage_errors.rs`, not `StateData`
+or state-level stage-error operations. Current-attempt recording and status lookup
+first check `state.json` presence, then read a fresh checkpoint on the exact
+backing. A literal nonempty string or any JSON number (including `0`) selects the
+attempt suffix; missing, null, empty strings and other types select nothing.
+Strings are not trimmed or normalized.
+
+Recording requires a nonempty class and best-effort first-writer-wins publication
+of `class`, `detail` and `ts` to `bail_{attempt}.json`. Current status is also
+best-effort: storage or decode errors yield no record. Decoded record values are
+preserved, not coerced to strings. Resume uses the explicit suffix from its
+planning snapshot, without reselecting from current state, and reads strictly:
+absence is allowed, but storage and decode errors propagate. Only the confirmed
+reused-attempt transition described above authorizes clearing its exact record.
+State supplies physical checkpoint/blob reads, publish-if-absent and idempotent
+deletion; it owns neither record meaning nor attempt selection or retirement.
 
 ### Active invocation ownership
 
@@ -885,7 +906,7 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
   bindings for file exchange and the worktree for disposable installs.
 - **Bootstrap/exec failures must not crash the daemon.** They surface as
   `RunError::BootstrapFailed` / `RunError::StageFailed`, recorded via
-  `record_stage_error`; terminal-state publication is attempted and its failures
+  Gremlin's private stage-error record policy; terminal-state publication is attempted and its failures
   must surface too.
 - **Worker and terminal cuts are distinct.** Preparation failures and failures to
   mark the root cursor complete bypass the common worker cut in both drivers.
