@@ -4,7 +4,7 @@
 use super::{spawn_test_actor, TestRegistry};
 use crate::config;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state;
+use crate::executor::state::{self, AttemptPin};
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
@@ -86,6 +86,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     let sandbox = Sandbox::with_config(Some("default-model: openai/true\n"));
     let settings = config::init_global().unwrap();
     let parent = seed(&sandbox);
+    let parent_pin = AttemptPin::select(ID);
     assert!(read_json(parent.join("definition.json"))
         .get("default_model")
         .is_none());
@@ -129,12 +130,10 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
 
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
-    let resumed = worker.state.state_dir();
-    let persisted = read_json(resumed.join("state.json"));
-    assert_eq!(persisted["model"], REPLACEMENT);
-    assert_eq!(persisted["model_override"], REPLACEMENT);
-    assert_eq!(persisted["status"], "done");
-    assert_eq!(persisted["metadata"]["acceptance"], "keep");
+    let pin = AttemptPin::select(ID);
+    pin.assert_worker_backing(&worker.state);
+    pin.assert_model_selection(REPLACEMENT, REPLACEMENT, &json!({"acceptance":"keep"}));
+    pin.assert_done();
     let mut expected: Value = serde_json::from_slice(&parent_definition).unwrap();
     expected["default_model"] = json!(REPLACEMENT);
     expected["resolved_model_selection"] = json!({
@@ -144,7 +143,10 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         "stage_models_prefix": {},
         "task_models": null
     });
-    assert_eq!(read_json(resumed.join("definition.json")), expected);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&pin.definition_mirror()).unwrap(),
+        expected
+    );
     assert_eq!(worker.model_override.as_deref(), Some(REPLACEMENT));
     worker.init_runtime(None).await.unwrap();
     assert_eq!(
@@ -171,7 +173,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
 
     let attempts = fs::read_dir(sandbox.join("state")).unwrap().count();
     if stage.is_some() {
-        assert_ne!(resumed, parent);
+        assert_ne!(pin, parent_pin);
         assert_eq!(attempts, 2);
         assert_eq!(fs::read(parent.join("state.json")).unwrap(), parent_state);
         assert_eq!(
@@ -183,7 +185,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
             "original"
         );
     } else {
-        assert_eq!(resumed, parent);
+        assert_eq!(pin, parent_pin);
         assert_eq!(attempts, 1, "ordinary resume must not fork");
     }
     drop(worker);

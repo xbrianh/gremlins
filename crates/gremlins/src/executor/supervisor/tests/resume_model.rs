@@ -267,6 +267,7 @@ async fn reject_models(sandbox: &Sandbox, dir: &Path, model: &str, failure: Writ
 }
 
 async fn reject_attempt(sandbox: &Sandbox, dir: &Path, request: Value, failure: WriteFailure) {
+    let original = failure.map(|_| AttemptPin::select(ID));
     let snapshot = dir.join("definition.json");
     let before_state = bytes(dir, "state.json");
     let before_definition = fs::read(&snapshot).ok();
@@ -290,7 +291,9 @@ async fn reject_attempt(sandbox: &Sandbox, dir: &Path, request: Value, failure: 
         let claim = registry.claim_inactive_run(ID).await.unwrap();
         let mut worker = Gremlin::open_claimed(&claim).unwrap();
         initialize_worker(&mut worker, "openai/true").await;
-        assert_eq!(worker.state.state_dir(), dir, "original must remain latest");
+        let selected = AttemptPin::select(ID);
+        assert_eq!(selected, original.unwrap(), "original must remain latest");
+        selected.assert_worker_backing(&worker.state);
         assert_eq!(worker.state.read_str("status"), "stopped");
         assert_selection_resolves(&mut worker, "openai/true").await;
     }
@@ -417,27 +420,30 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
     corrupt_source(&sandbox);
     let original = AttemptBytes::read(&parent);
     let expected = selected_definition(before, REPLACEMENT, REPLACEMENT);
+    let parent_pin = AttemptPin::select(ID);
 
     let registry = resumed(request(REPLACEMENT, stage)).await;
 
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
-    let resumed = worker.state.state_dir();
-    assert_state_field(&resumed, "model", REPLACEMENT);
-    assert_state_field(&resumed, "model_override", REPLACEMENT);
-    assert_state_field(&resumed, "metadata", json!({"acceptance": "keep"}));
-    assert_eq!(definition(&resumed), expected);
+    let resumed = AttemptPin::select(ID);
+    resumed.assert_worker_backing(&worker.state);
+    resumed.assert_model_selection(REPLACEMENT, REPLACEMENT, &json!({"acceptance": "keep"}));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resumed.definition_mirror()).unwrap(),
+        expected
+    );
     assert!(
         worker.init_runtime(None).await.is_err(),
         "bootstrap.env must prevent successful runtime initialization"
     );
     if stage.is_some() {
-        assert_ne!(resumed, parent);
+        assert_ne!(resumed, parent_pin);
         assert_eq!(entries(&sandbox).len(), 2);
         original.assert_unchanged(&parent);
         assert_eq!(bytes(&parent, "finished"), b"original");
     } else {
-        assert_eq!(resumed, parent);
+        assert_eq!(resumed, parent_pin);
         assert_eq!(entries(&sandbox).len(), 1);
     }
 }
@@ -496,15 +502,21 @@ async fn resume_profile_persists_options_and_full_task_and_stage_mappings() {
 async fn resume_stage_model_changes_only_fork_and_preserves_parent_bytes() {
     let (sandbox, parent) = seeded_attempt();
     let original = AttemptBytes::read(&parent);
+    let parent_pin = AttemptPin::select(ID);
     let registry = resumed(request("openai/fork", Some("run"))).await;
     original.assert_unchanged(&parent);
     assert!(parent.join("finished").exists());
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     initialize_worker(&mut worker, "openai/fork").await;
-    assert_ne!(worker.state.state_dir(), parent);
+    let resumed = AttemptPin::select(ID);
+    resumed.assert_worker_backing(&worker.state);
+    assert_ne!(resumed, parent_pin);
     let expected = selected_definition(definition(&parent), "openai/fork", "openai/fork");
-    assert_eq!(definition(&worker.state.state_dir()), expected);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resumed.definition_mirror()).unwrap(),
+        expected
+    );
 
     assert_eq!(entries(&sandbox).len(), 2);
 }
@@ -761,8 +773,9 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     let (registry, child_id) = launched_inherited_branch(&sandbox).await;
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
     let mut child = Gremlin::open_claimed(&claim).unwrap();
-    let dir = child.state.state_dir();
-    let snapshot = definition(&dir);
+    let original = AttemptPin::select(&child_id);
+    original.assert_worker_backing(&child.state);
+    let snapshot: Value = serde_json::from_slice(&original.definition_mirror()).unwrap();
     assert_eq!(snapshot["stages"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["stages"][0]["name"], "branch");
     let inputs = snapshot["inherited_artifact_inputs"]
@@ -778,26 +791,14 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     drop(child);
     drop(claim);
 
-    // Repair the runtime prerequisite, not the revision-backed definition.
-    // The inherited consumer must remain intact on reload.
-    patch(&dir, |data| {
-        data["status"] = json!("stopped");
-        // The completed parent's teardown removes its non-git branch workspace.
-        let workdir = Path::new(data["workdir"].as_str().unwrap());
-        fs::create_dir_all(workdir).unwrap();
-        fs::write(workdir.join("resume-ready"), "ready").unwrap();
-    });
+    original.arrange_branch_resume_ready();
     resume_with(&registry, json!({"id": child_id, "model": REPLACEMENT})).await;
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
     let mut reopened = Gremlin::open_claimed(&claim).unwrap();
-    assert_eq!(reopened.state.state_dir(), dir);
-    assert_eq!(
-        reopened.state.read_str("status"),
-        "done",
-        "state: {:?}; log: {:?}",
-        read_json(dir.join("state.json")),
-        fs::read_to_string(dir.join("log"))
-    );
+    let selected = AttemptPin::select(&child_id);
+    assert_eq!(selected, original);
+    selected.assert_worker_backing(&reopened.state);
+    assert_eq!(reopened.state.read_str("status"), "done");
     reopened.init_runtime(None).await.unwrap();
     assert_default_model(&reopened, REPLACEMENT);
     assert_inherited_diff(&reopened).await;

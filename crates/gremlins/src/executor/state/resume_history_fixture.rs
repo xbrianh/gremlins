@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -73,6 +74,55 @@ impl AttemptPin {
         let record = strict_record(&directory);
         assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
         Self { directory }
+    }
+
+    pub(in crate::executor) fn assert_worker_backing(&self, state: &super::StateData) {
+        let mut probe =
+            tempfile::NamedTempFile::new_in(&self.directory).expect("create attempt backing probe");
+        let payload = b"claimed attempt backing\n";
+        probe.write_all(payload).expect("write backing probe");
+        probe.flush().expect("flush backing probe");
+        let basename = probe
+            .path()
+            .file_name()
+            .expect("probe basename")
+            .to_str()
+            .expect("probe basename is UTF-8");
+        let read = state.store_ref().read_blob(basename);
+        probe.close().expect("close and remove backing probe");
+        assert_eq!(read.expect("read worker backing probe"), payload);
+    }
+
+    pub(in crate::executor) fn assert_model_selection(
+        &self,
+        model: &str,
+        model_override: &str,
+        metadata: &Value,
+    ) {
+        let record = strict_record(&self.directory);
+        assert_eq!(record.get("model"), Some(&json!(model)));
+        assert_eq!(record.get("model_override"), Some(&json!(model_override)));
+        assert_eq!(record.get("metadata"), Some(metadata));
+    }
+
+    pub(in crate::executor) fn assert_done(&self) {
+        assert_eq!(
+            strict_record(&self.directory).get("status"),
+            Some(&json!("done"))
+        );
+    }
+
+    pub(in crate::executor) fn arrange_branch_resume_ready(&self) {
+        let record = strict_record(&self.directory);
+        let workspace = record
+            .get("workdir")
+            .and_then(Value::as_str)
+            .filter(|workspace| !workspace.is_empty())
+            .expect("recorded branch workspace is nonempty");
+        fs::create_dir_all(workspace).expect("recreate branch workspace");
+        fs::write(Path::new(workspace).join("resume-ready"), "ready")
+            .expect("write branch resume prerequisite");
+        self.set_stopped();
     }
 
     pub(in crate::executor) fn assert_finished_file(&self) {
