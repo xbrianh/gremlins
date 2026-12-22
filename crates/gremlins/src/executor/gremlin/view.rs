@@ -121,7 +121,13 @@ impl<S> GremlinView<S> {
 
     /// Read current persisted parallel-group tries keyed by structural path.
     pub fn parallel_tries(&self) -> Option<Value> {
-        self.state.read_field("parallel_tries")
+        self.state
+            .store_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .ok()?
+            .remove("parallel_tries")
+            .filter(|tries| !tries.is_null())
     }
 
     #[cfg(test)]

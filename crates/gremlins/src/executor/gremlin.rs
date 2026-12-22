@@ -943,11 +943,17 @@ fn is_finished(state: &StateData) -> bool {
     state.store_ref().exists(FINISHED_MARKER)
 }
 
+fn stored_exit_code(state: &StateData) -> Option<i64> {
+    let checkpoint = state
+        .store_ref()
+        .read_checkpoint()
+        .and_then(|snapshot| snapshot.decode_object())
+        .ok()?;
+    checkpoint.get("exit_code").and_then(Value::as_i64)
+}
+
 fn exit_code(state: &StateData) -> Option<i32> {
-    state
-        .read_field("exit_code")
-        .and_then(|value| value.as_i64())
-        .and_then(|code| i32::try_from(code).ok())
+    stored_exit_code(state).and_then(|code| i32::try_from(code).ok())
 }
 
 fn usage_ledger(state: &StateData) -> Result<UsageLedger, StateError> {

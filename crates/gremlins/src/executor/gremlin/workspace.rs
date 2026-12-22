@@ -59,8 +59,16 @@ pub(in crate::executor) trait TerminalCursorObservation {
 
 fn terminal_cursor_done(state: &StateData) -> bool {
     state
-        .read_field("cursor")
-        .is_some_and(|cursor| cursor["done"] == true)
+        .store_ref()
+        .read_checkpoint()
+        .and_then(|snapshot| snapshot.decode_object())
+        .is_ok_and(|checkpoint| {
+            checkpoint
+                .get("cursor")
+                .and_then(|cursor| cursor.get("done"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
 }
 
 impl TerminalCursorObservation for Gremlin {
@@ -77,12 +85,7 @@ impl TerminalCursorObservation for ChildResult {
 
 impl ChildResult {
     pub(in crate::executor) fn assessment(&self) -> Result<(), String> {
-        let code = self
-            .teardown
-            .state
-            .read_field("exit_code")
-            .and_then(|value| value.as_i64())
-            .unwrap_or(1);
+        let code = super::stored_exit_code(&self.teardown.state).unwrap_or(1);
         if code == 0 {
             Ok(())
         } else {
