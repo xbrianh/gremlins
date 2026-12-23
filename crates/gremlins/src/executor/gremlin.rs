@@ -200,10 +200,18 @@ fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
         };
         match confirmed_checkpoint(id, candidate.checkpoint()) {
             Ok(raw) => {
-                let store = candidate.into_store().map_err(|error| {
+                let selection_changed = |error| {
                     log::warn!("gremlin {id}: purge selection changed before handoff: {error}");
                     RunError::from(error)
-                })?;
+                };
+                let store = match candidate.prepare_handoff().map_err(selection_changed)? {
+                    state::OpeningHandoff::Capture(mut base, capture) => {
+                        state::merge_outputs(&raw, &mut base);
+                        capture.finish(base).map_err(selection_changed)?
+                    }
+                    #[cfg(test)]
+                    state::OpeningHandoff::Ready(store) => store,
+                };
                 return Ok((store, raw));
             }
             Err(error) => log::warn!("gremlin {id}: retained ambiguous namespace: {error}"),
@@ -214,6 +222,14 @@ fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
         "no state directory for {:?}",
         id.as_str()
     )))
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn confirmed_store_for_fixture(
+    id: &str,
+) -> Result<Box<dyn StateStore + Send + Sync>, RunError> {
+    let id = validate_gremlin_id(id).map_err(RunError::Message)?;
+    confirmed_store(&id).map(|(store, _)| store)
 }
 
 fn scalar_string(value: Option<&Value>) -> String {

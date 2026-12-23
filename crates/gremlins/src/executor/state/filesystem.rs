@@ -25,6 +25,7 @@ pub(super) mod pinned;
 use super::contracts::DeletionCandidate;
 use pinned::{Pin, TemporaryRoot};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -672,57 +673,28 @@ impl StateStore for FileSystemStateStore {
         Ok(present)
     }
 
-    async fn stage_binding_namespace(
+    async fn observe_binding_source(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<super::contracts::StagedBindingNamespace, Box<dyn std::error::Error>> {
+    ) -> Result<super::contracts::BindingSource, Box<dyn std::error::Error>> {
         validate_gremlin_id_format(name)?;
         validate_blob_write_name(remove_blob)?;
-        let registry = self.read_namespace_registry().await?;
+        let (base, checkpoint) = self.read_binding_source().await?;
         let source = Self {
             root: self.root.clone(),
             authority: self.authority.clone(),
             io: self.io.clone(),
             writers: self.writers.clone(),
         };
-        let name = name.to_owned();
-        let remove_blob = remove_blob.to_owned();
-        let mut child = self
-            .writers
-            .run(move |lease| {
-                let root = if source.root.is_temp() {
-                    StateRoot::Temp(Arc::new(TemporaryRoot::new(tempfile::TempDir::new()?)?))
-                } else {
-                    let destination = attempt_dir_path(&name, 1);
-                    reject_source_alias(source.root.path(), &destination)?;
-                    StateRoot::Path(destination)
-                };
-                check_writer(lease)?;
-                std::fs::create_dir_all(root.path())?;
-                let child = Self {
-                    writers: source.writers.clone(),
-                    authority: capture(&root, (!root.is_temp()).then(|| name.clone())),
-                    root,
-                    io: None,
-                };
-                child.delete_blob(&remove_blob)?;
-                let parent_ad = source.artifact_dir();
-                let child_ad = child.artifact_dir();
-                std::fs::create_dir_all(&child_ad)?;
-                if parent_ad.is_dir() {
-                    copy_dir_sync(&parent_ad, &child_ad)?;
-                }
-                Ok(child)
-            })
-            .await?;
-        let registry = self.seed_binding_registry(&child, registry)?;
-        let writer = child.reserve_checkpoint_writer().await?;
-        child.writers = Default::default();
-        Ok(super::contracts::StagedBindingNamespace::new(
-            registry,
-            writer,
-            Box::new(child),
+        Ok(super::contracts::BindingSource::new(
+            base,
+            checkpoint,
+            Box::new(FileSystemBindingStage {
+                source,
+                name: name.to_owned(),
+                remove_blob: remove_blob.to_owned(),
+            }),
         ))
     }
 
@@ -753,6 +725,62 @@ impl StateStore for FileSystemStateStore {
 
     fn blob_uri_display(&self, name: &str) -> String {
         self.root.path().join(name).display().to_string()
+    }
+}
+
+struct FileSystemBindingStage {
+    source: FileSystemStateStore,
+    name: String,
+    remove_blob: String,
+}
+
+#[async_trait::async_trait]
+impl super::contracts::BindingStage for FileSystemBindingStage {
+    async fn stage(
+        self: Box<Self>,
+        bindings: std::collections::HashMap<String, String>,
+    ) -> Result<super::contracts::StagedBindingNamespace, Box<dyn std::error::Error>> {
+        let Self {
+            source,
+            name,
+            remove_blob,
+        } = *self;
+        let writers = source.writers.clone();
+        let (source, mut child) = writers
+            .run(move |lease| {
+                let root = if source.root.is_temp() {
+                    StateRoot::Temp(Arc::new(TemporaryRoot::new(tempfile::TempDir::new()?)?))
+                } else {
+                    let destination = attempt_dir_path(&name, 1);
+                    reject_source_alias(source.root.path(), &destination)?;
+                    StateRoot::Path(destination)
+                };
+                check_writer(lease)?;
+                std::fs::create_dir_all(root.path())?;
+                let child = FileSystemStateStore {
+                    writers: source.writers.clone(),
+                    authority: capture(&root, (!root.is_temp()).then(|| name.clone())),
+                    root,
+                    io: None,
+                };
+                child.delete_blob(&remove_blob)?;
+                let parent_ad = source.artifact_dir();
+                let child_ad = child.artifact_dir();
+                std::fs::create_dir_all(&child_ad)?;
+                if parent_ad.is_dir() {
+                    copy_dir_sync(&parent_ad, &child_ad)?;
+                }
+                Ok((source, child))
+            })
+            .await?;
+        let bindings = source.seed_binding_registry(&child, bindings)?;
+        let writer = child.reserve_checkpoint_writer().await?;
+        child.writers = Default::default();
+        Ok(super::contracts::StagedBindingNamespace::new(
+            bindings,
+            writer,
+            Box::new(child),
+        ))
     }
 }
 
@@ -1453,7 +1481,9 @@ impl OpeningCandidate {
     pub(super) fn checkpoint(&self) -> &CheckpointSnapshot {
         &self.observation.checkpoint
     }
-    pub(super) fn into_store(mut self) -> Result<Box<dyn StateStore + Send + Sync>, StateError> {
+    pub(super) fn prepare_handoff(
+        self,
+    ) -> Result<(HashMap<String, String>, PendingRootCapture), StateError> {
         self.observation.revalidate()?;
         let registry = self
             .observation
@@ -1462,22 +1492,30 @@ impl OpeningCandidate {
             .ok()
             .flatten();
         let base = super::artifacts::decode_base_registry(registry.as_deref()).unwrap_or_default();
-        let bindings = super::artifacts::decode_namespace_registry(
-            base,
-            Some(self.observation.checkpoint.bytes()),
-        )
-        .unwrap_or_default()
-        .into_values()
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
-        let pin = self
+        Ok((base, PendingRootCapture(self)))
+    }
+}
+
+pub(super) struct PendingRootCapture(OpeningCandidate);
+
+impl PendingRootCapture {
+    pub(super) fn finish(
+        self,
+        bindings: HashMap<String, String>,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, StateError> {
+        let mut candidate = self.0;
+        let bindings = bindings
+            .into_values()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        let pin = candidate
             .observation
             .pin
             .capture_binding_roots(&bindings)
             .map_err(|error| physical_error("capture artifact root identities", error))?;
-        self.observation.revalidate()?;
-        self.store.io = Some(Arc::new(pin));
-        Ok(Box::new(self.store))
+        candidate.observation.revalidate()?;
+        candidate.store.io = Some(Arc::new(pin));
+        Ok(Box::new(candidate.store))
     }
 }
 
@@ -1583,12 +1621,7 @@ mod namespace_deletion_tests {
         relative.push(relative_target.strip_prefix("/").unwrap());
         relative.push("..");
         unsafe { std::env::set_var("GREMLINS_SANDBOX_ROOT", relative) };
-        let selected = open_candidates(id)
-            .next()
-            .unwrap()
-            .unwrap()
-            .into_store()
-            .unwrap();
+        let selected = crate::executor::gremlin::confirmed_store_for_fixture(id).unwrap();
         assert_eq!(selected.deletion_candidates().count(), 1);
         let observed = selected.deletion_candidates().next().unwrap().unwrap();
         std::fs::remove_dir(&subdir).unwrap();
@@ -1640,6 +1673,7 @@ mod namespace_deletion_tests {
         let parent = tempfile::tempdir_in("/private/tmp").unwrap();
         #[cfg(not(target_os = "macos"))]
         let parent = tempfile::tempdir().unwrap();
+        let id = format!("fixture{}", super::super::secure_token_hex(8).unwrap());
         std::fs::create_dir(parent.path().join("subdir")).unwrap();
         let cwd = std::env::current_dir().unwrap();
         let mut relative = PathBuf::new();
@@ -1665,7 +1699,11 @@ mod namespace_deletion_tests {
             std::fs::create_dir_all(root.join("bin")).unwrap();
             std::fs::write(
                 root.join("state.json"),
-                br#"{"id":"worker","definition_revision":"same"}"#,
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id,
+                    "definition_revision": "same"
+                }))
+                .unwrap(),
             )
             .unwrap();
         }
@@ -1764,7 +1802,7 @@ mod namespace_deletion_tests {
         )
         .unwrap();
         let mut checkpoint = serde_json::json!({
-            "id": "worker",
+            "id": id,
             "definition_revision": "same",
             "published_outputs": {"artifact://mixed": mixed.join("artifacts/input")}
         });
@@ -1773,11 +1811,22 @@ mod namespace_deletion_tests {
             serde_json::to_vec(&checkpoint).unwrap(),
         )
         .unwrap();
-        let store = FileSystemStateStore::from_path(original.clone())
-            .opening_candidate()
-            .unwrap()
-            .into_store()
-            .unwrap();
+        let slot = std::sync::Mutex::new(Some(FileSystemStateStore::from_path(original.clone())));
+        let registered_id = id.clone();
+        let _registration = super::super::backend::register(&id, move |candidate| {
+            if candidate != registered_id {
+                return None;
+            }
+            Some(slot.lock().unwrap().take().map_or_else(
+                || Err(StateError::Other("fixture backing already opened".into())),
+                |store| {
+                    Ok(Some(super::super::backend::RegisteredStore::Filesystem(
+                        store,
+                    )))
+                },
+            ))
+        });
+        let store = crate::executor::gremlin::confirmed_store_for_fixture(&id).unwrap();
         assert_eq!(
             store.read_bound_bytes("artifact://input").await.unwrap(),
             b"original"

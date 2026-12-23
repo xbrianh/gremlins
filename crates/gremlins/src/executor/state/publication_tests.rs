@@ -983,11 +983,29 @@ fn namespace_deletion_requires_fresh_evidence_for_both_stores() {
             assert!(open_existing(&id).unwrap().is_some());
             let stale = store.deletion_candidates().next().unwrap().unwrap();
             let opening = open_candidates(&id).next().unwrap().unwrap();
+            let pending = filesystem.then(|| {
+                match open_candidates(&id)
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .prepare_handoff()
+                    .unwrap()
+                {
+                    super::OpeningHandoff::Capture(base, capture) => {
+                        assert!(base.is_empty());
+                        (base, capture)
+                    }
+                    super::OpeningHandoff::Ready(_) => panic!("disk opening must capture roots"),
+                }
+            });
             let before = store.read_checkpoint().unwrap();
             let changed = serde_json::json!({"id":id,"changed":true});
             assert_checkpoint_replaced(store, before.version(), changed.as_object().unwrap());
             assert!(stale.remove().is_err());
-            assert!(opening.into_store().is_err());
+            assert!(opening.prepare_handoff().is_err());
+            if let Some((base, capture)) = pending {
+                assert!(capture.finish(base).is_err());
+            }
             assert!(open_existing(&id).unwrap().is_some());
             let fresh = store.deletion_candidates().next().unwrap().unwrap();
             fresh.remove().unwrap();

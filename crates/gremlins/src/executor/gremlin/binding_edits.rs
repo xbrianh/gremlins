@@ -67,7 +67,12 @@ pub(in crate::executor) async fn prepare_binding_namespace(
     name: &str,
     remove_blob: &str,
 ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>> {
-    let staged = source.stage_binding_namespace(name, remove_blob).await?;
+    let (mut bindings, checkpoint, stage) = source
+        .observe_binding_source(name, remove_blob)
+        .await?
+        .into_parts();
+    merge_outputs(&checkpoint, &mut bindings);
+    let staged = stage.stage(bindings).await?;
     Ok(staged
         .submit(move |bindings, destination, lease| {
             let (_base, checkpoint, guard) = destination.lock_registry(lease)?;

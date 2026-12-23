@@ -385,6 +385,47 @@ pub trait PreparedNamespace: StateStore {
     fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError>;
 }
 
+/// Checked source inputs paired with their single-use physical continuation.
+/// Observation performs no destination work and exposes no public staging authority.
+pub struct BindingSource {
+    base: HashMap<String, String>,
+    checkpoint: Map<String, Value>,
+    stage: Box<dyn BindingStage>,
+}
+
+impl BindingSource {
+    pub(super) fn new(
+        base: HashMap<String, String>,
+        checkpoint: Map<String, Value>,
+        stage: Box<dyn BindingStage>,
+    ) -> Self {
+        Self {
+            base,
+            checkpoint,
+            stage,
+        }
+    }
+
+    pub(in crate::executor) fn into_parts(
+        self,
+    ) -> (
+        HashMap<String, String>,
+        Map<String, Value>,
+        Box<dyn BindingStage>,
+    ) {
+        (self.base, self.checkpoint, self.stage)
+    }
+}
+
+/// Physical placement and reservation using arguments validated at observation.
+#[async_trait::async_trait]
+pub(in crate::executor) trait BindingStage: Send {
+    async fn stage(
+        self: Box<Self>,
+        bindings: HashMap<String, String>,
+    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>>;
+}
+
 /// Opaque staging result, not initialization authority. Storage retains the relocated
 /// source bindings, reserved destination edit and exact prepared box privately until
 /// the owner's job succeeds. Dropping without submission releases the reservation
@@ -1040,26 +1081,17 @@ pub trait StateStore: Send + Sync + Debug {
         keys: &[String],
     ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>>;
 
-    /// Stage an independent binding namespace without initializing a checkpoint,
-    /// stamping an ID or copying unrelated source blobs. Validate `name` then
-    /// `remove_blob` before effects; read one strict effective source image without
-    /// retaining source locks across awaits. Reject source aliases. Delete the
-    /// destination marker even if absent before copying and relocating payloads.
-    /// Preserve canonical suffixes, aliases, external strings and inline independence.
-    /// Existing destination storage and checkpoint may be reused. Return an opaque
-    /// staging result, not initialization authority or its component parts. Gremlin
-    /// immediately supplies the strict protected replacement and reconciliation job;
-    /// storage schedules it on the retained reservation and releases the exact prepared
-    /// box only after success. Disk reserves while sharing source writers, retaining
-    /// the exact root through the edit and source drain, then gives the private child's
-    /// future operations an independent group. Memory reserves on its fresh
-    /// destination's own group. Errors or abandonment never release initialization
-    /// authority and do not retry or roll back admitted writes.
-    async fn stage_binding_namespace(
+    /// Observe one checked base and raw checkpoint for ordinary child seeding.
+    /// Validate `name` then `remove_blob` before reads or effects; retain validated
+    /// arguments and exact backing in an opaque single-use continuation. Source
+    /// locks never span awaits. Dropping the observation does no destination work.
+    /// Only the executor can select effective bindings and consume the continuation;
+    /// staging neither initializes a checkpoint nor grants initialization authority.
+    async fn observe_binding_source(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>>;
+    ) -> Result<BindingSource, Box<dyn std::error::Error>>;
 
     /// Protect this exact namespace observation after recovery until consumed or dropped.
     /// Acquisition must not select a different source backing.

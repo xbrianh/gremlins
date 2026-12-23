@@ -23,9 +23,16 @@
 //! Payload placement returns an opaque binding without registry access. Gremlin
 //! reserves the exact destination only after placement and supplies final binding
 //! and checkpoint images under one synchronous registry observation. Ordinary
-//! namespace staging reserves its destination edit before returning privately to
-//! Gremlin; disk copies retain source drain registration until seeding completes,
+//! source observation transfers checked base and raw checkpoint inputs with a
+//! single-use physical continuation. Gremlin selects effective bindings before
+//! staging; the opaque staged destination then reserves its strict edit before
+//! submission. Disk copies retain source drain registration until seeding completes,
 //! while subsequent child operations use an independent writer group.
+//! Confirmed opening similarly separates identity confirmation from root capture:
+//! Gremlin merges the accepted raw object with the observed base, and storage
+//! captures only those effective roots before revalidating original evidence.
+//! This evidence protects identity, not a frozen payload or registry snapshot;
+//! later lookups remain live reads through the installed pin.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,7 +42,9 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 mod backend;
-pub(in crate::executor) use backend::{create, open, open_candidates, open_existing};
+pub(in crate::executor) use backend::{
+    create, open, open_candidates, open_existing, OpeningHandoff,
+};
 mod blob_names;
 pub(super) use blob_names::{
     checkpoint_entry_present, definition_alias_present, delete_stage_error_bytes,

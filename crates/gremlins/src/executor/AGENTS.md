@@ -480,9 +480,15 @@ parents and normalized-name conflict checks. Later consumers use artifact bindin
 never saved slot paths. Storage only places bytes or copies files.
 
 Ordinary child seeding belongs to private `gremlin/binding_edits.rs`. Storage's
-required `StateStore::stage_binding_namespace` validates the child name and removal
-blob name before effects, reads one strict effective source image, retires the
-marker only on the destination (even when absent), and copies/relocates payloads.
+required `StateStore::observe_binding_source` validates the child name then removal
+blob name before reads or effects. Its opaque `BindingSource` owns one strict base
+and raw checkpoint pair with a single-use physical continuation. Disk reads the
+strict base before the optional checkpoint; memory captures both under one guard.
+Dropping this observation does no destination work. Gremlin immediately consumes
+its executor-only parts, applies `state::merge_outputs` once, then consumes the
+paired continuation with the complete effective map, including when empty. Storage
+never receives the raw object back. The continuation retires the marker only on
+the destination (even when absent), and copies/relocates only the selected bindings.
 It preserves aliases, canonical suffixes, external strings and inline independence;
 source locks never span awaits. Disk rejects source aliases and may reuse a
 persisted destination; temporary sources get temporary children. Memory gets a
@@ -618,8 +624,10 @@ checkout and must stay alive through shell completion; dropping it removes files
 
 Private `state/bindings.rs` contains only the backend-independent effective-read
 merge and its key, re-exported as `state::{merge_outputs, OUTPUTS}` within the
-executor. Strings (including empty) override, null removes, other cells do nothing;
-missing/non-object outputs contribute nothing. Ordinary read policies are unchanged.
+executor. Gremlin uses this same rule for ordinary child selection, explicit edits,
+progress planning and confirmed opening root selection. Strings (including empty)
+override, null removes, other cells do nothing; missing/non-object outputs contribute
+nothing. Ordinary read policies are unchanged.
 
 Private `gremlin/binding_edits.rs` owns conflict and reconciliation policy, separate
 from output-batch collisions. For a single binding it merges the protected raw
@@ -987,9 +995,19 @@ operation, including recovery reloads under the same claim. Snapshot, removal,
 artifact publication and resume retain authority through publication, teardown
 notification or awaited registration. Claimed purge alone selects through
 `state::open_candidates`: Gremlin confirms an unambiguous, nonempty string `id`
-matching the claim in each raw checkpoint, then consumes a revalidated opaque
-candidate. It reconstructs from that accepted object without another selection
-or lossy history materialization. Definition revision and cleanup inputs are read
+matching the claim in each raw checkpoint, then requests a consuming handoff.
+Disk revalidates the original observation before reading its base once through the
+retained pin; absent, unreadable or malformed base is empty only for this opening.
+Gremlin merges that base with the already accepted raw object once and immediately
+finishes the paired opaque root capture. Only effective values contribute identity
+evidence, never removed or superseded base paths. Storage captures even an empty
+map, revalidates the original physical and checkpoint evidence again, and installs
+the pin on that same backing. Memory validates selected identity and checkpoint
+under its existing locks and returns the ready store without artificial capture.
+Either handoff failure aborts rather than selecting another candidate. Identity
+evidence is not a payload snapshot: later binding and payload lookups remain live
+under the pin. It reconstructs from the untouched accepted object without another
+selection or lossy history materialization. Definition revision and cleanup inputs are read
 through the handed-off pinned store; unsafe archive or script ancestry reads warn
 and suppress commands, without initializing the runtime. Ordinary claimed opens
 retain their existing selection and history reads.

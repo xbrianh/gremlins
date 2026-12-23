@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 use super::contracts::{StateError, StateStore};
 use super::filesystem::FileSystemStateStore;
@@ -118,12 +119,34 @@ impl OpeningCandidate {
         }
     }
 
-    pub(in crate::executor) fn into_store(self) -> Result<Store, StateError> {
+    pub(in crate::executor) fn prepare_handoff(self) -> Result<OpeningHandoff, StateError> {
         match self.0 {
-            OpeningBacking::Filesystem(candidate) => candidate.into_store(),
+            OpeningBacking::Filesystem(candidate) => {
+                let (base, pending) = candidate.prepare_handoff()?;
+                Ok(OpeningHandoff::Capture(base, RootCapture(pending)))
+            }
             #[cfg(test)]
-            OpeningBacking::Memory(candidate) => candidate.into_store(),
+            OpeningBacking::Memory(candidate) => candidate.into_store().map(OpeningHandoff::Ready),
         }
+    }
+}
+
+/// Physical handoff after the executor has confirmed the observed identity.
+pub(in crate::executor) enum OpeningHandoff {
+    #[cfg(test)]
+    Ready(Store),
+    Capture(HashMap<String, String>, RootCapture),
+}
+
+/// Single-use authority to capture roots on the original observed backing.
+pub(in crate::executor) struct RootCapture(super::filesystem::PendingRootCapture);
+
+impl RootCapture {
+    pub(in crate::executor) fn finish(
+        self,
+        bindings: HashMap<String, String>,
+    ) -> Result<Store, StateError> {
+        self.0.finish(bindings)
     }
 }
 

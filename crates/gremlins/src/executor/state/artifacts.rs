@@ -28,18 +28,6 @@ pub(super) fn decode_base_registry(
         .unwrap_or_default())
 }
 
-pub(super) fn decode_namespace_registry(
-    mut registry: HashMap<String, String>,
-    checkpoint: Option<&[u8]>,
-) -> Result<HashMap<String, String>, StateError> {
-    let checkpoint = checkpoint
-        .map(serde_json::from_slice)
-        .transpose()?
-        .unwrap_or_default();
-    bindings::merge_outputs(&checkpoint, &mut registry);
-    Ok(registry)
-}
-
 fn read_optional_checkpoint(path: &Path) -> Result<Map<String, Value>, StateError> {
     match read_optional_bytes(path)? {
         Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -360,10 +348,21 @@ impl FileSystemStateStore {
     pub(super) async fn read_namespace_registry(
         &self,
     ) -> Result<HashMap<String, String>, StateError> {
-        decode_namespace_registry(
-            self.read_base_registry_strict().await?,
-            self.optional_checkpoint()?.as_deref(),
-        )
+        let (mut registry, checkpoint) = self.read_binding_source().await?;
+        bindings::merge_outputs(&checkpoint, &mut registry);
+        Ok(registry)
+    }
+
+    pub(super) async fn read_binding_source(
+        &self,
+    ) -> Result<(HashMap<String, String>, Map<String, Value>), StateError> {
+        let base = self.read_base_registry_strict().await?;
+        let checkpoint = self
+            .optional_checkpoint()?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        Ok((base, checkpoint))
     }
 
     async fn read_base_registry_strict(&self) -> std::io::Result<HashMap<String, String>> {

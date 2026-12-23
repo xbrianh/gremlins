@@ -986,19 +986,42 @@ impl StateStore for MemoryStore {
         }))
     }
 
-    async fn stage_binding_namespace(
+    async fn observe_binding_source(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>> {
+    ) -> Result<super::contracts::BindingSource, Box<dyn std::error::Error>> {
         super::validate_gremlin_id_format(name)?;
         blob_names::validate_blob_write_name(remove_blob)?;
-        let registry = read_namespace_registry(&self.0.lock().unwrap())?;
-        let destination = Self::default();
-        destination.delete_blob(remove_blob)?;
+        let (base, checkpoint) = {
+            let data = self.0.lock().unwrap();
+            (read_base_registry(&data)?, data.state.clone())
+        };
+        Ok(super::contracts::BindingSource::new(
+            base,
+            checkpoint,
+            Box::new(MemoryBindingStage {
+                remove_blob: remove_blob.to_owned(),
+            }),
+        ))
+    }
+}
+
+struct MemoryBindingStage {
+    remove_blob: String,
+}
+
+#[async_trait::async_trait]
+impl super::contracts::BindingStage for MemoryBindingStage {
+    async fn stage(
+        self: Box<Self>,
+        bindings: HashMap<String, String>,
+    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>> {
+        let destination = MemoryStore::default();
+        destination.delete_blob(&self.remove_blob)?;
         let writer = destination.reserve_checkpoint_writer().await?;
         Ok(StagedBindingNamespace::new(
-            registry,
+            bindings,
             writer,
             Box::new(destination),
         ))
