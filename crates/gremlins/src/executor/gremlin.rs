@@ -11,7 +11,9 @@
 //! reopen a writable worker through `Gremlin::open_claimed(&claim)`, holding a
 //! registry-issued `InactiveRunClaim` for that exact inactive run; the claim
 //! supplies the ID. Reopening does not set up the runtime or change recovery
-//! semantics. Internal child creation uses [`Gremlin::fork`].
+//! semantics. Internal child construction borrows a registry-issued destination
+//! claim and derives all setup identity from it. The caller retains that claim
+//! through preparation and hands it with the worker to the issuing registry.
 //!
 //! Definition loading, registry construction, and environment resolution are
 //! deferred to [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before
@@ -2464,20 +2466,33 @@ mod tests {
         init_definition(fx, "gr-test", &load_definition(fx), ephemeral).unwrap()
     }
 
-    async fn fork_child(parent: &Gremlin, id: &str, definition: StaticDefinition) -> Gremlin {
-        fork_grouped_child(parent, id, "", "", "", definition).await
+    async fn fork_child(
+        parent: &Gremlin,
+        claim: &InactiveRunClaim,
+        definition: StaticDefinition,
+    ) -> Gremlin {
+        fork_grouped_child(parent, claim, "", "", "", definition).await
     }
 
     async fn fork_grouped_child(
         parent: &Gremlin,
-        id: &str,
+        claim: &InactiveRunClaim,
         parent_id: &str,
         group: &str,
         key: &str,
         definition: StaticDefinition,
     ) -> Gremlin {
         parent
-            .fork(id, parent_id, group, key, None, Box::new(definition), None)
+            .fork_with_context(
+                claim,
+                parent_id,
+                group,
+                key,
+                None,
+                Box::new(definition),
+                None,
+                parent.enclosing_task_models.as_ref(),
+            )
             .await
             .unwrap()
     }
@@ -2719,23 +2734,17 @@ mod tests {
         let parent = init_definition(&fx, "gr-clean-parent", &definition, false).unwrap();
         let branch = definition.clone_with_stages(Vec::new());
         assert!(branch.land.is_none());
-        let child = fork_grouped_child(
-            &parent,
-            "gr-clean-child",
-            parent.id.as_str(),
-            "",
-            "",
-            branch,
-        )
-        .await;
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim = registry.claim_inactive_run("gr-clean-child").await.unwrap();
+        let child = fork_grouped_child(&parent, &claim, parent.id.as_str(), "", "", branch).await;
         let snapshot = definition_snapshot(&child);
         assert!(snapshot["land"].get("land_cmds").is_none());
         assert_eq!(snapshot["land"]["clean_cmds"].as_array().unwrap().len(), 1);
         let id = child.id.to_string();
         drop(child);
+        drop(claim);
 
-        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown_tx));
         registry.remove_run(&id, true).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(fx.repo_path().join("child-clean-ran")).unwrap(),
@@ -2775,9 +2784,12 @@ mod tests {
         let child_provider: Box<dyn GremlinDefinition> = Box::new(load_definition(&fx));
         let model = ModelURI::parse("openai/true").unwrap();
         let task_models = IndexMap::from([("review".to_string(), "openai/true".to_string())]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim = registry.claim_inactive_run("gr-child").await.unwrap();
         let child = parent
             .fork_with_context(
-                "gr-child",
+                &claim,
                 "",
                 "",
                 "",
@@ -2837,10 +2849,14 @@ mod tests {
         // Mirrors the reference implementation: an empty argument falls
         // back to whatever the parent state carries (usually the parent's
         // own parent, or nothing at all), never to the parent's own id.
-        fork_child(&parent, "gr-a", load_definition(&fx)).await;
-        fork_grouped_child(
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim_a = registry.claim_inactive_run("gr-a").await.unwrap();
+        let claim_b = registry.claim_inactive_run("gr-b").await.unwrap();
+        let _child_a = fork_child(&parent, &claim_a, load_definition(&fx)).await;
+        let _child_b = fork_grouped_child(
             &parent,
-            "gr-b",
+            &claim_b,
             "gr-root",
             "group",
             "key",
@@ -3253,9 +3269,15 @@ mod tests {
         let mut parent =
             init_definition(&fx, "gr-native-parent", &nested_definition(true), true).unwrap();
         parent.init_runtime(None).await.unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim = registry
+            .claim_inactive_run("gr-native-child")
+            .await
+            .unwrap();
         let mut child = fork_grouped_child(
             &parent,
-            "gr-native-child",
+            &claim,
             "gr-native-parent",
             "group",
             "key",
@@ -3281,7 +3303,10 @@ mod tests {
     async fn ephemeral_fork_propagates_temp_backing() {
         let (fx, parent) = git_fixture!(true);
 
-        let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let claim = registry.claim_inactive_run("gr-child").await.unwrap();
+        let child = fork_child(&parent, &claim, load_definition(&fx)).await;
 
         // Child state dir is temp-backed (not under config::state_root).
         let child_state_display = child.status_view().state_dir.display().to_string();

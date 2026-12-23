@@ -105,24 +105,22 @@ async fn regression(nested: bool) {
     let definition = GremlinBuilder::new([program, counted(root, "top_tail")]).into_definition();
     // Fork gives the parent the same durable definition/context snapshot as its children.
     let id = format!("{}.program", seed.id);
+    let registry = seed.runtime_config.registry.clone().unwrap();
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
     let mut parent = seed
-        .fork(
-            &id,
+        .fork_with_context(
+            &claim,
             seed.id.as_str(),
             "fixture",
             "program",
             None,
             definition,
             None,
+            seed.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
     parent.cancel_token = Some(crate::clients::CancelToken::new());
-    let registry = seed.runtime_config.registry.clone().unwrap();
-    let claim = registry
-        .claim_inactive_run(parent.id.as_str())
-        .await
-        .unwrap();
     let launched = registry.launch_claimed_child(claim, parent).await.unwrap();
     until(|| {
         assert_eq!(launched.current_status().status, "running");
@@ -393,15 +391,18 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
         .model("openai/parallel-resume-rejected")
         .into_definition();
     let id = format!("{}.program", seed.id);
+    let registry = seed.runtime_config.registry.clone().unwrap();
+    let initial_claim = registry.claim_inactive_run(&id).await.unwrap();
     let mut parent = seed
-        .fork(
-            &id,
+        .fork_with_context(
+            &initial_claim,
             seed.id.as_str(),
             "fixture",
             "program",
             None,
             definition,
             None,
+            seed.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
@@ -441,7 +442,7 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     .unwrap();
     let resume_settings = config::init_global().unwrap();
     drop(parent);
-    let registry = seed.runtime_config.registry.clone().unwrap();
+    drop(initial_claim);
     let claim = registry.claim_inactive_run(&id).await.unwrap();
     let mut resumed = Gremlin::open_claimed(&claim).unwrap();
     resumed.install_config(resume_settings);

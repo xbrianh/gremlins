@@ -1,8 +1,9 @@
 //! The parallel fan-out / fan-in executor.
 //!
 //! [`run_parallel`] destructures a [`StageSpec::Parallel`], guards against
-//! already-completed groups, forks one child gremlin per stage via
-//! [`Gremlin::fork`], launches each through [`supervisor::run_registry::RunRegistry::launch_claimed_child`] so
+//! already-completed groups, constructs each child under a registry-issued
+//! destination claim, and transfers that same claim and prepared worker through
+//! the issuing registry's awaited child launch so
 //! they appear in `gremlins ls` with live status, awaits completion via
 //! [`LaunchResult::wait`], applies the group's
 //! [`ErrorPolicy`], merges artifacts from successful children into the parent
@@ -370,7 +371,7 @@ impl<'a> ParallelGroup<'a> {
         let branch_path = branch_cursor_path(self.cursor_path, child_name);
         let mut child = gremlin
             .fork_with_context(
-                child_id,
+                claim,
                 gremlin.id.as_str(),
                 group_name,
                 child_name,

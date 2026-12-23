@@ -94,8 +94,10 @@ impl Gremlin {
         }
     }
 
-    /// Fork a child gremlin: copy artifacts, create a workspace, and seed a
-    /// fresh `state.json` carrying the child's identity.
+    /// Construct a child under its registry-issued destination claim: copy
+    /// artifacts, create a workspace, and seed a fresh `state.json` carrying
+    /// only the claim's identity. The caller retains the claim through setup
+    /// and transfers it with the prepared worker to the issuing registry.
     ///
     /// `child_definition_path` is the branch's hermetic `definition.json`; pass
     /// `None` to inherit the parent's persisted `definition_path`.
@@ -106,37 +108,18 @@ impl Gremlin {
     /// `enclosing_model` so it is consulted before profile
     /// `model-by-stage` resolution during dispatch.
     ///
-    /// Fork creates the child state directory, copies artifacts, seeds the
-    /// registry, and writes an initial state.json. It does **not** populate
-    /// the child workspace — call [`run_fork_cmds`] afterwards.
+    /// Resolved model selection takes precedence over `effective_model`.
+    /// The supplied enclosing task map is retained exactly, including `None`.
+    ///
+    /// Construction creates the child state directory, copies artifacts, seeds
+    /// artifact bindings, and writes initial state and the definition snapshot.
+    /// It does **not** populate the child workspace; the caller runs fork
+    /// commands afterwards, then admits and optionally seeds a rewind under
+    /// the same claim before registration.
     #[allow(clippy::too_many_arguments)]
-    pub async fn fork(
+    pub(in crate::executor) async fn fork_with_context(
         &self,
-        child_id: &str,
-        parent_id: &str,
-        group_name: &str,
-        child_key: &str,
-        child_definition_path: Option<&Path>,
-        child_provider: Box<dyn GremlinDefinition>,
-        effective_model: Option<&ModelURI>,
-    ) -> Result<Gremlin, RunError> {
-        self.fork_with_context(
-            child_id,
-            parent_id,
-            group_name,
-            child_key,
-            child_definition_path,
-            child_provider,
-            effective_model,
-            self.enclosing_task_models.as_ref(),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn fork_with_context(
-        &self,
-        child_id: &str,
+        claim: &InactiveRunClaim,
         parent_id: &str,
         group_name: &str,
         child_key: &str,
@@ -145,6 +128,7 @@ impl Gremlin {
         effective_model: Option<&ModelURI>,
         enclosing_task_models: Option<&IndexMap<String, String>>,
     ) -> Result<Gremlin, RunError> {
+        let child_id = claim.id();
         log::debug!(
             "fork: child_id={child_id}, parent_id={parent_id}, group_name={group_name}, child_key={child_key}"
         );

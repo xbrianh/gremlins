@@ -2,8 +2,10 @@
 //!
 //! [`state`] owns backing creation and `state.json` I/O; [`gremlin`] owns
 //! the [`gremlin::Gremlin`] handle — id validation, environment resolution,
-//! and the `launch`/`open`/`fork` constructors the run loop builds on; [`run`]
-//! owns the sequential run loop that walks a definition's stages and drives each
+//! fresh launch, claimed reopening, and claimed child construction. Parallel
+//! retains the destination claim through setup and hands it with the prepared
+//! worker to the issuing registry for registration. [`run`] owns the sequential
+//! run loop that walks a definition's stages and drives each
 //! one through its guard, scope, and bail bookkeeping.
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ inputs for interpolation and output verification.
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open_claimed`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing), runtime configuration, and private checkpoint scalar interpretation. Deferred runtime operations live in `gremlin/runtime.rs`. |
+| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open_claimed`/`fork_with_context` constructors. Also `GremlinConfig` (ephemeral vs persistent backing), runtime configuration, and private checkpoint scalar interpretation. Deferred runtime operations live in `gremlin/runtime.rs`. |
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
 | `gremlin/launch.rs` | Fresh pipeline validation, ID reservation, workspace creation and definition snapshot; `Gremlin::init_chat` constructs reserved chats from resolved inputs without a worktree or serialized definition. Both own initial state and progress. |
 | `gremlin/runtime.rs` | `prepare_run`, deferred resume position, definition/environment loading and runtime installation; worker-owned bootstrap eligibility and skip guards. |
@@ -30,7 +30,7 @@ inputs for interpolation and output verification.
 | `gremlin/conversations.rs` | Worker-owned chat/pipeline conversation scope, fresh-slot reset, restore, delta/replacement persistence and cancellation policy. |
 | `gremlin/bootstrap_outputs.rs` | Private bootstrap output checkout preparation, substitution aliases, regular-file validation and import on the worker's backing. |
 | `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, ordinary resume publication, and protected successor publication. |
-| `gremlin/fork.rs` | Child identity, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
+| `gremlin/fork.rs` | Claimed child construction deriving destination identity from registry authority, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
@@ -104,8 +104,11 @@ selection are separate and unchanged. The TUI owns matching and presentation.
   supplies the ID. Read-only `GremlinView::from(id)` needs no claim; external
   land checkouts use `LandPreparation::open`. External writable construction
   starts a fresh run with `Gremlin::init`.
-- `Gremlin::fork` spins off a parallel child that inherits the parent's
-  artifacts, environment, and optionally a fresh workspace. After fork commands,
+- Executor-only claimed child construction borrows the destination's
+  registry-issued `InactiveRunClaim` before any setup and derives its sole child
+  identity from that claim. The child inherits the parent's artifacts and
+  environment and receives a fresh workspace, with explicit model/task context.
+  After fork commands,
   parallel passes the existing claim, derived model prefix and optional rewind
   seed to `Gremlin::admit_fresh_child_claimed`. Gremlin validates claim identity
   before backing access, recovers deferred initialization cleanup once, and checks
@@ -114,7 +117,10 @@ selection are separate and unchanged. The TUI owns matching and presentation.
   preserving all other fields. Conflicts and errors fail without retry, seeding,
   parent cursor entry or registration. This fresh admission creates no journal or
   marker edit; it is distinct from recovered-child relaunch admission below.
-  The claim remains held through rewind handoff and registration.
+  The same claim remains held through commands, admission, rewind handoff and
+  parent branch entry. Parallel transfers the prepared worker or rewind successor
+  and original owned claim directly to the issuing registry's awaited child launch;
+  registration hands exclusion to live membership before completion is awaited.
 
 Construction is cheap on purpose: `init`/`open_claimed` only populate identity
 and paths. Definition loading, input registration and environment resolution

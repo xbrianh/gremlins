@@ -228,11 +228,8 @@ impl Gremlin {
         Ok(())
     }
 
-    /// Run fork commands against a child workspace that was already created
-    /// (by [`fork`]) but not yet populated.
-    ///
-    /// The child workspace directory must already exist (empty); that is the
-    /// harness's responsibility.
+    /// Populate an existing empty child workspace supplied by the caller;
+    /// parallel execution obtains it during claimed child construction by Gremlin.
     ///
     /// `fork_cmds` controls how the workspace is populated:
     /// - `None` (default): `cp -r` the parent's workspace into the child's.

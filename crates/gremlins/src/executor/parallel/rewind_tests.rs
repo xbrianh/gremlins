@@ -73,14 +73,15 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
     let mut child = parent
-        .fork(
-            &child_id,
+        .fork_with_context(
+            &claim,
             parent.id.as_str(),
             "group",
             "target",
             None,
             parent.definition.clone_box(),
             None,
+            parent.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
@@ -108,21 +109,28 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
     child.assert_registered_inputs(&[keep]).await;
     child.assert_rewind_binary_checkout_retained().await;
     assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
+    drop(child);
     std::mem::drop(claim);
 }
 
 #[tokio::test]
 async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
+    let registry = parent.runtime_config.registry.as_ref().unwrap();
+    let source_claim = registry
+        .claim_inactive_run(&format!("{}.old", parent.id))
+        .await
+        .unwrap();
     let source = parent
-        .fork(
-            &format!("{}.old", parent.id),
+        .fork_with_context(
+            &source_claim,
             parent.id.as_str(),
             "group",
             "target",
             None,
             parent.definition.clone_box(),
             None,
+            parent.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
@@ -140,17 +148,17 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     .unwrap();
     let competing_rewind = source.competing_rewind(keep);
     let child_id = format!("{}.new", parent.id);
-    let registry = parent.runtime_config.registry.as_ref().unwrap();
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
     let mut child = parent
-        .fork(
-            &child_id,
+        .fork_with_context(
+            &claim,
             parent.id.as_str(),
             "group",
             "target",
             None,
             parent.definition.clone_box(),
             None,
+            parent.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
@@ -210,5 +218,8 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     source.assert_artifact_text(keep, "source").await;
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     assert_source_unchanged(&source);
+    drop(child);
     std::mem::drop(claim);
+    drop(source);
+    drop(source_claim);
 }
