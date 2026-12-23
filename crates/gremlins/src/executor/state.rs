@@ -129,7 +129,9 @@ use crate::executor::gremlin::{merge_outputs, OUTPUTS};
 use contracts::ArtifactRead;
 mod durable;
 #[cfg(test)]
-pub(in crate::executor) use durable::log_policy_fixture;
+pub(in crate::executor::ownership) use durable::log_fixture::LogDirectory;
+#[cfg(test)]
+pub(in crate::executor) use durable::log_fixture::{FailedLaunchObservation, LevelWriteFault};
 #[cfg(test)]
 pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod fields;
@@ -230,8 +232,6 @@ mod progress_tests;
 #[cfg(test)]
 mod publication_tests;
 #[cfg(test)]
-pub(in crate::executor::ownership) use parallel_fixture::fixture_family_observations;
-#[cfg(test)]
 pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
 mod resume;
 #[cfg(test)]
@@ -265,31 +265,35 @@ fn encode_registry(registry: HashMap<String, String>) -> Result<Vec<u8>, contrac
 }
 
 #[cfg(any(test, feature = "store-test-support"))]
-fn fixture_family_location(id: &str) -> FamilyLocation {
-    crate::executor::gremlin::discovery::disk_winner(
-        id,
-        backend::family_observations(id).expect("enumerate persisted fixture attempts"),
-    )
-    .expect("select persisted fixture attempt")
+pub(in crate::executor::ownership) fn fixture_family_observations(
+    id: &str,
+) -> Box<dyn Iterator<Item = FamilyObservation>> {
+    backend::family_observations(id).expect("enumerate persisted fixture attempts")
 }
 
 #[cfg(test)]
-fn fixture_disk_store(id: &str) -> Result<FileSystemStateStore, contracts::StateError> {
-    Ok(fixture_family_location(id).into_managed_store())
+mod unit_fixture {
+    use super::{contracts::StateError, FileSystemStateStore};
+
+    pub(super) fn fixture_disk_store(id: &str) -> Result<FileSystemStateStore, StateError> {
+        Ok(crate::executor::gremlin::discovery::fixture_attempt_location(id).into_managed_store())
+    }
+}
+
+#[cfg(test)]
+impl FamilyLocation {
+    pub(in crate::executor::ownership) fn corrupt_registry(self) {
+        let store = self.into_managed_store();
+        std::fs::write(store.registry_path(), b"invalid registry").unwrap();
+    }
 }
 
 #[cfg(feature = "store-test-support")]
-pub(crate) fn assert_info_active_entries_saved(expected: &Value) {
-    let location = fixture_family_location("gr-info-active");
-    let record = durable::read_json_map(&location.into_path().join("state.json"))
-        .expect("read info fixture record strictly");
-    assert_eq!(record.get("active_invocations"), Some(expected));
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn corrupt_base_registry(id: &str) {
-    let store = fixture_disk_store(id).unwrap();
-    std::fs::write(store.registry_path(), b"invalid registry").unwrap();
+impl FamilyLocation {
+    pub(in crate::executor::ownership) fn read_info_checkpoint(self) -> Map<String, Value> {
+        durable::read_json_map(&self.into_path().join("state.json"))
+            .expect("read info fixture record strictly")
+    }
 }
 
 #[cfg(test)]
@@ -2013,7 +2017,7 @@ mod tests {
                     "preserved"
                 );
                 let reopened: Box<dyn StateStore + Send + Sync> =
-                    Box::new(fixture_disk_store(id).unwrap());
+                    Box::new(unit_fixture::fixture_disk_store(id).unwrap());
                 assert_eq!(materialize_history(reopened.as_ref()), before);
                 assert_eq!(
                     contracts::ArtifactRead::content(
@@ -2143,7 +2147,7 @@ mod tests {
                     assert!(error
                         .to_string()
                         .contains("injected hidden checkpoint directory sync failure"));
-                    let reopened = fixture_disk_store(id).unwrap();
+                    let reopened = unit_fixture::fixture_disk_store(id).unwrap();
                     assert_eq!(reopened.root_dir(), store.root_dir());
                     assert_eq!(materialize_history(&reopened), source);
                     assert_eq!(siblings(), before, "no attempt or staging entry leaked");
@@ -2218,7 +2222,7 @@ mod tests {
                         ArtifactReader::new(forked.as_ref()).data_uri("artifact://b").await.is_err(),
                         "{name}: excluded key"
                     );
-                    let reopened = fixture_disk_store(id).unwrap();
+                    let reopened = unit_fixture::fixture_disk_store(id).unwrap();
                     assert!(
                         reopened.root_dir().to_string_lossy().ends_with(&expected),
                         "{name}: latest attempt"
@@ -2393,7 +2397,10 @@ mod tests {
             assert_eq!(selected.len(), 1);
             assert_eq!(selected[0].0, id);
             assert_eq!(selected[0].1, materialize_history(&store));
-            assert_eq!(fixture_disk_store(id).unwrap().root_dir(), store.root_dir());
+            assert_eq!(
+                unit_fixture::fixture_disk_store(id).unwrap().root_dir(),
+                store.root_dir()
+            );
         });
     }
 
@@ -2451,7 +2458,7 @@ mod tests {
                     assert_eq!(selected.len(), 1);
                     assert_eq!(selected[0].0, id);
                     assert_eq!(selected[0].1, source);
-                    let reopened = fixture_disk_store(id).unwrap();
+                    let reopened = unit_fixture::fixture_disk_store(id).unwrap();
                     assert_eq!(reopened.root_dir(), store.root_dir());
                     assert_eq!(std::fs::read(reopened.state_file()).unwrap(), state_before);
                     assert_eq!(
@@ -2519,7 +2526,9 @@ mod tests {
                 assert_eq!(entries(), before);
                 assert!(!store.root_dir().join("definition.json").exists());
                 assert_eq!(
-                    fixture_disk_store("gr-failure").unwrap().root_dir(),
+                    unit_fixture::fixture_disk_store("gr-failure")
+                        .unwrap()
+                        .root_dir(),
                     store.root_dir()
                 );
             });
@@ -2607,7 +2616,7 @@ mod tests {
                         "{name}"
                     );
                     assert_eq!(
-                        fixture_disk_store(id).unwrap().root_dir(),
+                        unit_fixture::fixture_disk_store(id).unwrap().root_dir(),
                         parent_dir,
                         "{name}"
                     );

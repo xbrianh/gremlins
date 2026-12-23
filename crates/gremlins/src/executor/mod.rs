@@ -16,8 +16,7 @@
 //! one through its guard, scope, and bail bookkeeping.
 
 #[cfg(test)]
-#[path = "accounting_support_tests.rs"]
-pub(crate) mod accounting_test_support;
+pub(crate) use gremlin::accounting_test_support;
 
 use serde_json::{Map, Value};
 use thiserror::Error;

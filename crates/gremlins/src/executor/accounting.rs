@@ -207,5 +207,8 @@ async fn capture(
 }
 
 #[cfg(test)]
+pub(super) mod event_fixture;
+
+#[cfg(test)]
 #[path = "accounting_tests.rs"]
 mod tests;

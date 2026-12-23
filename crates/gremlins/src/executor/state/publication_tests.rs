@@ -966,7 +966,7 @@ fn committed_history_publication_rejects_stale_observations() {
                     .unwrap();
             let clean = initialize_readable_history(&filesystem).await;
             assert_eq!(
-                fixture_disk_store(id).unwrap().root_dir(),
+                unit_fixture::fixture_disk_store(id).unwrap().root_dir(),
                 attempt_dir_path(id, 1)
             );
             assert!(!attempt_dir_path(id, 2).exists());
@@ -980,7 +980,7 @@ fn committed_history_publication_rejects_stale_observations() {
             assert!(!attempt_dir_path(id, 2).exists());
             fixture.restore_and_publish(&filesystem).await;
             assert_eq!(
-                fixture_disk_store(id).unwrap().root_dir(),
+                unit_fixture::fixture_disk_store(id).unwrap().root_dir(),
                 attempt_dir_path(id, 2)
             );
             let memory = MemoryStore::default();

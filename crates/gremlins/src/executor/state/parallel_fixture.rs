@@ -1,6 +1,6 @@
-//! Physical fixture enumeration, interventions, and copy synchronization.
+//! Physical fixture interventions, and copy synchronization.
 use super::contracts::StateStore;
-use super::{blob_names, durable, FamilyLocation, FamilyObservation};
+use super::{blob_names, durable, FamilyLocation};
 use serde_json::{Map, Value};
 
 impl dyn super::contracts::StateStore + Send + Sync {
@@ -98,12 +98,6 @@ impl super::FileSystemStateStore {
         }
         std::fs::create_dir(&log).expect("obstruct parent accounting log");
     }
-}
-
-pub(in crate::executor::ownership) fn fixture_family_observations(
-    id: &str,
-) -> Box<dyn Iterator<Item = FamilyObservation>> {
-    super::backend::family_observations(id).expect("enumerate persisted fixture attempts")
 }
 
 impl FamilyLocation {

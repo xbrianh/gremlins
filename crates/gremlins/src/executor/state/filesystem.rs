@@ -1764,9 +1764,9 @@ mod namespace_deletion_tests {
         let retained = sandbox.join("retained-state");
         std::fs::rename(&configured, &retained).unwrap();
         symlink(&other, &configured).unwrap();
-        assert!(super::super::fixture_disk_store(id).is_ok());
+        assert!(super::super::unit_fixture::fixture_disk_store(id).is_ok());
         assert!(store.deletion_candidates().next().unwrap().is_err());
-        let ordinary = super::super::fixture_disk_store(id).unwrap();
+        let ordinary = super::super::unit_fixture::fixture_disk_store(id).unwrap();
         assert!(ordinary.deletion_candidates().next().unwrap().is_err());
         assert!(open_candidates(id).all(|entry| entry.is_err()));
         assert!(outside.join("state.json").exists());

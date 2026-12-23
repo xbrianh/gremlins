@@ -1,13 +1,12 @@
+use super::event_fixture::{fixture_block_on, log_line, AccountingEventFixture};
 use super::*;
 use crate::events::emit_corr_event;
 use crate::executor::accounting::journal::NativeJournal;
 use crate::executor::accounting::projection::projection_path;
-use crate::executor::accounting_test_support::read_summary;
-use crate::executor::gremlin::GremlinView;
+use crate::executor::accounting_test_support::{read_summary, with_ledger_seed};
 use crate::executor::run_log::RunLog;
 use crate::executor::state::accounting_fixture as physical;
 use crate::executor::state::contracts::{AppendSlot, CheckpointWrite, ReservedBlob, StateStore};
-use crate::executor::test_harness::GremlinBuilder;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -72,160 +71,6 @@ fn record(run: &str, execution: &str, request: &str, tokens: u64) -> UsageRecord
     }
 }
 
-fn fixture_block_on<T: Send>(future: impl std::future::Future<Output = T> + Send) -> T {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| tokio::runtime::Runtime::new().unwrap().block_on(future))
-            .join()
-            .unwrap()
-    })
-}
-
-trait AccountingEventFixture {
-    fn account_event(&self, entry: &UsageRecord)
-        -> Result<crate::usage::RunUsage, AccountingError>;
-    fn account_line(
-        &self,
-        entry: &UsageRecord,
-        line: &[u8],
-    ) -> Result<crate::usage::RunUsage, AccountingError>;
-    fn recover_usage(&self) -> Result<crate::usage::RunUsage, AccountingError>;
-}
-
-impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
-    fn account_event(
-        &self,
-        entry: &UsageRecord,
-    ) -> Result<crate::usage::RunUsage, AccountingError> {
-        self.account_line(entry, &log_line(entry))
-    }
-
-    fn account_line(
-        &self,
-        entry: &UsageRecord,
-        line: &[u8],
-    ) -> Result<crate::usage::RunUsage, AccountingError> {
-        fixture_block_on(async {
-            let mut journal = NativeJournal::load(self.clone()).await?;
-            let accepted = journal.prepare(self.clone(), entry, line).await?;
-            if accepted {
-                let log = RunLog::start(self.clone(), entry.corr_id.run().unwrap().into(), None);
-                let appended = log.durable_append(line.to_vec()).await;
-                let closed = log.close().await;
-                appended?;
-                closed?;
-            }
-            journal
-                .project(
-                    self.clone(),
-                    true,
-                    accepted.then_some(entry.usage.request_id.as_str()),
-                )
-                .await
-        })
-    }
-
-    fn recover_usage(&self) -> Result<crate::usage::RunUsage, AccountingError> {
-        fixture_block_on(async {
-            NativeJournal::load(self.clone())
-                .await?
-                .project(self.clone(), true, None)
-                .await
-        })
-    }
-}
-
-struct LedgerFixture {
-    writer: Arc<dyn StateStore + Send + Sync>,
-    id: String,
-    pin: super::super::state::AttemptPin,
-}
-
-impl LedgerFixture {
-    fn view(&self) -> GremlinView {
-        assert_eq!(super::super::state::AttemptPin::select(&self.id), self.pin);
-        GremlinView::from(&self.id).unwrap()
-    }
-
-    fn tree_snapshot(&self) -> impl PartialEq + std::fmt::Debug {
-        self.pin.tree_snapshot()
-    }
-
-    fn replace_summary(&self, mut initial: Value) {
-        use super::super::state::contracts::CheckpointWrite;
-        let checkpoint = self.writer.read_checkpoint().unwrap();
-        let raw = checkpoint.decode_object().unwrap();
-        assert_eq!(
-            raw.get("id").and_then(Value::as_str),
-            Some(self.id.as_str())
-        );
-        initial["id"] = json!(self.id);
-        assert_eq!(
-            self.writer
-                .replace_checkpoint(checkpoint.version(), &serde_json::to_vec(&initial).unwrap())
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-    }
-
-    fn usage_revision(&self) -> u64 {
-        self.writer
-            .read_checkpoint()
-            .unwrap()
-            .decode_object()
-            .unwrap()["usage_revision"]
-            .as_u64()
-            .unwrap()
-    }
-
-    fn account_event(&self, entry: &UsageRecord) -> crate::usage::RunUsage {
-        self.writer.account_event(entry).unwrap()
-    }
-
-    fn recover_usage(&self) {
-        self.writer.recover_usage().unwrap();
-    }
-
-    fn log_bytes(&self) -> Vec<u8> {
-        physical::log_bytes(self.writer.as_ref()).unwrap()
-    }
-
-    fn overwrite_log(&self, bytes: &[u8]) {
-        self.pin.overwrite_accounting_log(bytes);
-    }
-
-    fn remove_log(&self) {
-        self.pin.remove_accounting_log();
-    }
-
-    fn journal_checkpoint(&self) -> Value {
-        serde_json::from_slice(&self.pin.accounting_checkpoint_bytes()).unwrap()
-    }
-
-    fn overwrite_journal_checkpoint(&self, bytes: &[u8]) {
-        self.pin.overwrite_accounting_checkpoint(bytes);
-    }
-
-    fn remove_journal_checkpoint(&self) {
-        self.pin.remove_accounting_checkpoint();
-    }
-
-    fn overwrite_rows(&self, bytes: &[u8]) {
-        self.pin.overwrite_accounting_rows(bytes);
-    }
-}
-
-fn with_ledger_seed(initial: Value, body: impl FnOnce(LedgerFixture)) {
-    let (_sandbox, gremlin) = GremlinBuilder::new([]).random_id().build();
-    let id = gremlin.id().to_string();
-    let pin = super::super::state::AttemptPin::select(&id);
-    let (writer, selected_pin) = super::super::state::AttemptPin::accounting_writer(&id);
-    assert_eq!(pin, selected_pin);
-    let fixture = LedgerFixture { writer, id, pin };
-    fixture.replace_summary(initial);
-    body(fixture);
-}
-
 #[test]
 fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
     with_ledger_seed(json!({"token_usage":{"prompt_tokens":9999}}), |fixture| {
@@ -251,7 +96,7 @@ fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
         checkpoint["log_offset"] = json!(log_line(&skipped).len() + log_line(&first).len());
         fixture.overwrite_journal_checkpoint(checkpoint.to_string().as_bytes());
         fixture.overwrite_rows(b"invalid projection");
-        fixture.replace_summary(json!({"token_usage":"invalid summary"}));
+        fixture.arrange_invalid_usage_summary();
         let before = fixture.tree_snapshot();
         let view = fixture.view();
         let ledger = view.usage_ledger().unwrap();
@@ -785,20 +630,6 @@ async fn collector_is_shared_by_exact_run_until_last_owner_drops() {
     let replacement = AccountingCollector::start(run, store.clone(), log.clone()).unwrap();
     replacement.flush().await.unwrap();
     log.close().await.unwrap();
-}
-
-fn log_line(entry: &UsageRecord) -> Vec<u8> {
-    let event = EventKind::ModelCallUsage {
-        usage: entry.usage.clone(),
-    };
-    let dispatch = gremlins_magic_bus::DispatchEvent::new(entry.corr_id.clone(), event)
-        .with_context(gremlins_magic_bus::EventContext {
-            model: Some("test-model".into()),
-            task_kind: Some("test-task".into()),
-        });
-    crate::log_record::encode_usage_line(&dispatch)
-        .unwrap()
-        .into_bytes()
 }
 
 #[test]

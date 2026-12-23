@@ -58,9 +58,14 @@ pub(in crate::executor) use conversations::pipeline_conversation_uri;
 #[cfg(test)]
 mod accounting_fixtures;
 #[cfg(test)]
+#[path = "accounting_support_tests.rs"]
+pub(crate) mod accounting_test_support;
+#[cfg(test)]
 mod agent_fixtures;
 #[cfg(test)]
 mod chatgpt_fixture;
+#[cfg(test)]
+pub(in crate::executor) mod log_policy_fixture;
 #[cfg(test)]
 pub(crate) use chatgpt_fixture::ChatGptOutputObserver;
 mod compaction;

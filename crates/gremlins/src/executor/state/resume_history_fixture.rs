@@ -303,13 +303,6 @@ impl AttemptPin {
             .expect("check finished marker existence"));
     }
 
-    pub(in crate::executor) fn select(id: &str) -> Self {
-        let directory = super::fixture_family_location(id).into_path();
-        let record = strict_record(&directory);
-        assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
-        Self { directory }
-    }
-
     pub(in crate::executor) fn assert_worker_backing(&self, state: &dyn StateStore) {
         let mut probe =
             tempfile::NamedTempFile::new_in(&self.directory).expect("create attempt backing probe");
@@ -724,16 +717,6 @@ impl PurgeFamilyEvidence {
 }
 
 impl AttemptPin {
-    pub(in crate::executor) fn accounting_writer(
-        id: &str,
-    ) -> (Arc<dyn StateStore + Send + Sync>, Self) {
-        let store = super::fixture_disk_store(id).expect("select accounting attempt");
-        let directory = store.root.path().to_path_buf();
-        let record = strict_record(&directory);
-        assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
-        (Arc::new(store), Self { directory })
-    }
-
     pub(in crate::executor) fn overwrite_accounting_log(&self, bytes: &[u8]) {
         FileSystemStateStore::from_path(self.directory.clone()).overwrite_accounting_log(bytes);
     }
@@ -769,5 +752,21 @@ impl AttemptPin {
 
     pub(in crate::executor) fn obstruct_accounting_log(&self) {
         FileSystemStateStore::from_path(self.directory.clone()).obstruct_accounting_log();
+    }
+}
+
+impl super::FamilyLocation {
+    pub(in crate::executor::ownership) fn into_attempt_pin(self) -> AttemptPin {
+        AttemptPin {
+            directory: self.into_path(),
+        }
+    }
+
+    pub(in crate::executor::ownership) fn into_accounting_writer(
+        self,
+    ) -> (Arc<dyn StateStore + Send + Sync>, AttemptPin) {
+        let store = self.into_managed_store();
+        let directory = store.root.path().to_path_buf();
+        (Arc::new(store), AttemptPin { directory })
     }
 }

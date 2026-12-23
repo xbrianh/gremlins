@@ -647,7 +647,7 @@ mod tests {
             .await
             .is_err());
         }
-        super::super::state::corrupt_base_registry("gr-test");
+        super::super::gremlin::Gremlin::corrupt_base_registry("gr-test");
         assert!(plan(
             &ArtifactReader::new(store.as_ref()),
             &stages,

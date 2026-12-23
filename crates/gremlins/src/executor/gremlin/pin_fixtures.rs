@@ -69,6 +69,13 @@ fn is_terminal_patch(bytes: &[u8]) -> Result<bool, serde_json::Error> {
 }
 
 impl AttemptPin {
+    pub(in crate::executor) fn select(id: &str) -> Self {
+        let pin = super::discovery::fixture_attempt_location(id).into_attempt_pin();
+        let record = pin.strict_checkpoint_object();
+        assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
+        pin
+    }
+
     pub(in crate::executor) fn arrange_terminal_patch_failure(&self) -> TerminalObservation {
         self.register_terminal_patch_failure(is_terminal_patch)
     }

@@ -4,9 +4,8 @@
 use super::{spawn_test_actor, TestRegistry};
 use crate::events::{self, CorrId, EventKind, LogLevel, ReceiverHalf, RunLogLevel};
 use crate::executor::{
-    gremlin::{Gremlin, GremlinView},
-    state::{self, log_policy_fixture},
-    supervisor,
+    gremlin::{log_policy_fixture, Gremlin, GremlinView},
+    state, supervisor,
 };
 use crate::test_support::Sandbox;
 use serde_json::json;

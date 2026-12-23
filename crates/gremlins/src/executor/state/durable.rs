@@ -565,50 +565,61 @@ pub(super) fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError>
     Ok(serde_json::from_str(&std::fs::read_to_string(sf)?)?)
 }
 
-/// Storage-only arrangements for supervisor log-policy scenarios.
+/// Physical operations on one selected supervisor log-policy directory.
 #[cfg(test)]
-pub(in crate::executor) mod log_policy_fixture {
+pub(in crate::executor::ownership) mod log_fixture {
     use super::{attempt_dir_path, lock_path, write_state};
-    use serde_json::{json, Map, Value};
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-    };
+    use crate::executor::state::{backend::FamilyLocation, contracts::StateError};
+    use serde_json::{Map, Value};
+    use std::{fs, path::PathBuf};
 
-    fn record(id: &str) -> (PathBuf, Map<String, Value>) {
-        let dir = super::super::fixture_family_location(id).into_path();
-        let bytes = fs::read(dir.join("state.json")).expect("read log-policy record");
-        let data: Map<String, Value> =
-            serde_json::from_slice(&bytes).expect("decode log-policy record");
-        assert_eq!(data.get("id"), Some(&json!(id)));
-        (dir, data)
+    pub(in crate::executor::ownership) struct LogDirectory {
+        dir: PathBuf,
     }
 
-    pub(in crate::executor) fn assert_saved_log_level(id: &str, expected: Option<&str>) {
-        let (_, data) = record(id);
-        assert_eq!(
-            data.get("log_level"),
-            expected.map(|level| json!(level)).as_ref()
-        );
-    }
+    impl LogDirectory {
+        pub(in crate::executor::ownership) fn selected(location: FamilyLocation) -> Self {
+            Self {
+                dir: location.into_path(),
+            }
+        }
 
-    pub(in crate::executor) fn seed_stopped_process(id: &str, pid: u32, started_at: &str) {
-        let (dir, mut data) = record(id);
-        assert_eq!(data.get("status"), Some(&json!("stopped")));
-        data.insert("pid".into(), json!(pid));
-        data.insert("started_at".into(), json!(started_at));
-        data.insert("pid_recorded_at".into(), json!(started_at));
-        write_state(&dir, &data).expect("seed stopped process");
-    }
+        pub(in crate::executor::ownership) fn read(&self) -> std::io::Result<Vec<u8>> {
+            fs::read(self.dir.join("state.json"))
+        }
 
-    pub(in crate::executor) fn move_stopped_attempt_to_child(id: &str, child: &str) {
-        let (original, mut data) = record(id);
-        assert_eq!(data.get("status"), Some(&json!("stopped")));
-        let dir = attempt_dir_path(child, 1);
-        fs::rename(original, &dir).expect("move complete stopped attempt");
-        data.insert("id".into(), json!(child));
-        data.insert("status".into(), json!("stopped"));
-        write_state(&dir, &data).expect("record child identity");
+        pub(in crate::executor::ownership) fn write(
+            self,
+            data: &Map<String, Value>,
+        ) -> Result<(), StateError> {
+            write_state(&self.dir, data)
+        }
+
+        pub(in crate::executor::ownership) fn move_to_child(self, child: &str) -> Self {
+            let dir = attempt_dir_path(child, 1);
+            fs::rename(self.dir, &dir).expect("move complete stopped attempt");
+            Self { dir }
+        }
+
+        fn obstruct_state_lock(&self) -> PathBuf {
+            let lock = lock_path(&self.dir.join("state.json"));
+            fs::remove_file(&lock).expect("remove existing state lock");
+            fs::create_dir(&lock).expect("obstruct state lock creation");
+            lock
+        }
+
+        pub(in crate::executor::ownership) fn block_level_write(self) -> LevelWriteFault {
+            LevelWriteFault {
+                lock: self.obstruct_state_lock(),
+            }
+        }
+
+        pub(in crate::executor::ownership) fn block_launch_options_write(
+            self,
+        ) -> FailedLaunchObservation {
+            self.obstruct_state_lock();
+            FailedLaunchObservation { dir: self.dir }
+        }
     }
 
     pub(in crate::executor) struct LevelWriteFault {
@@ -626,19 +637,6 @@ pub(in crate::executor) mod log_policy_fixture {
         }
     }
 
-    fn obstruct_state_lock(dir: &Path) -> PathBuf {
-        let lock = lock_path(&dir.join("state.json"));
-        fs::remove_file(&lock).expect("remove existing state lock");
-        fs::create_dir(&lock).expect("obstruct state lock creation");
-        lock
-    }
-
-    pub(in crate::executor) fn block_level_write(id: &str) -> LevelWriteFault {
-        let (dir, _) = record(id);
-        let lock = obstruct_state_lock(&dir);
-        LevelWriteFault { lock }
-    }
-
     pub(in crate::executor) struct FailedLaunchObservation {
         dir: PathBuf,
     }
@@ -649,12 +647,6 @@ pub(in crate::executor) mod log_policy_fixture {
                 .expect_err("failed launch must remove the exact attempt directory");
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         }
-    }
-
-    pub(in crate::executor) fn block_launch_options_write(id: &str) -> FailedLaunchObservation {
-        let (dir, _) = record(id);
-        obstruct_state_lock(&dir);
-        FailedLaunchObservation { dir }
     }
 }
 

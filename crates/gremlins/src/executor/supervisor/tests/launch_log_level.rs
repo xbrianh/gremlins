@@ -21,7 +21,7 @@ fn rejects_invalid_strings_and_all_non_string_types() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn launch_rejects_failed_options_write_before_registration() {
-    use crate::executor::state::log_policy_fixture;
+    use crate::executor::gremlin::log_policy_fixture;
     let sandbox = crate::test_support::Sandbox::new();
     let (shutdown, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
