@@ -32,8 +32,6 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
-#[cfg(test)]
-use crate::presentation::REASONING_PLACEHOLDER_TITLE;
 use crate::tui::buffer::{line_wrapped_height, wrapped_height};
 use crate::tui::motif;
 #[cfg(test)]
@@ -45,7 +43,7 @@ use crate::tui::stream_pane::{StreamEntry, StreamKind};
 use crate::tui::theme::DEFAULT_THEME;
 use crate::tui::widgets::{
     layout_widgets, render_command_tooltip, render_wrapped_tail, wrapped_line_rows, InfoBarWidget,
-    InputBarWidget, LiveAreaWidget, QueuedWidget, StreamingWidget, TranscriptWidget,
+    InputBarWidget, LiveAreaWidget, QueuedWidget, TranscriptWidget,
 };
 
 /// Approximate number of rows reserved at the bottom of the screen for the
@@ -54,69 +52,7 @@ use crate::tui::widgets::{
 const INITIAL_RESERVED_ROWS: u16 = 2;
 const ENDED_INVOCATIONS_PER_SELECTOR: usize = 64;
 
-/// A fresh reasoning band: the shared reasoning stream configured with the
-/// transcript's one-cell left inset so its title and body align with the
-/// transcript's own inner margin. Constructed identically in
-/// the scene and fresh-turn/reset paths so their configuration cannot drift.
-pub(super) fn new_reasoning_band() -> ReasoningBand {
-    ReasoningBand {
-        stream: StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS).with_left_margin(1),
-        phase: ReasoningPhase::Active,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReasoningPhase {
-    Active,
-    Completed,
-    Superseded,
-}
-
-pub(super) struct ReasoningBand {
-    stream: StreamingWidget,
-    phase: ReasoningPhase,
-}
-
-impl ReasoningBand {
-    pub(super) fn set_title(&mut self, title: &str) {
-        self.phase = ReasoningPhase::Active;
-        self.stream.set_title(title);
-    }
-
-    pub(super) fn push_text(&mut self, text: &str) {
-        self.phase = ReasoningPhase::Active;
-        self.stream.push_text(text);
-    }
-
-    pub(super) fn title_is_empty(&self) -> bool {
-        self.stream.title_is_empty()
-    }
-
-    pub(super) fn complete(&mut self) {
-        if self.phase != ReasoningPhase::Active {
-            return;
-        }
-        let title = crate::presentation::completed_reasoning_title(self.stream.title());
-        self.stream.set_title(&title);
-        self.stream.clear();
-        self.phase = ReasoningPhase::Completed;
-    }
-
-    #[cfg(test)]
-    pub(super) fn title(&self) -> Option<&str> {
-        self.stream.title()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.stream.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(super) fn flush(&mut self) {
-        self.stream.flush();
-    }
-}
+use super::reasoning_band::{new_reasoning_band, ReasoningBand};
 
 /// The typed widget owner.
 ///
@@ -485,10 +421,7 @@ impl<B: Backend> LiveArea<B> {
             let mut excess = ended.saturating_sub(ENDED_INVOCATIONS_PER_SELECTOR);
             // Exact target state and drafts remain independent of aggregate history.
             states.retain(|(target, state)| {
-                if excess > 0
-                    && !protected(target, state)
-                    && state.reasoning.phase != ReasoningPhase::Completed
-                {
+                if excess > 0 && !protected(target, state) && !state.reasoning.completed() {
                     excess -= 1;
                     false
                 } else {
@@ -498,20 +431,28 @@ impl<B: Backend> LiveArea<B> {
         }
     }
 
+    pub(super) fn has_active_reasoning(&self) -> bool {
+        self.last_screen_was_chat
+            && (self.scene.reasoning.active()
+                || self.active_target.as_ref().is_some_and(|target| {
+                    self.invocation_states.get(target).is_some_and(|states| {
+                        states.iter().any(|(_, state)| state.reasoning.active())
+                    })
+                }))
+    }
+
     fn compose_chat(&mut self, scene: &mut Scene, ctx: &RenderContext) -> io::Result<()> {
         let target = self.active_target.clone().expect("bound during compose");
         let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
         let mut widgets: Vec<&mut dyn LiveAreaWidget> = vec![&mut scene.transcript];
-        if scene.reasoning.phase != ReasoningPhase::Superseded {
-            widgets.push(&mut scene.reasoning.stream);
-        }
+        widgets.push(&mut scene.reasoning);
         let mut completed = None;
         for (_, state) in &mut invocations {
             widgets.push(&mut state.transcript);
-            match state.reasoning.phase {
-                ReasoningPhase::Active => widgets.push(&mut state.reasoning.stream),
-                ReasoningPhase::Completed => completed = Some(&mut state.reasoning.stream),
-                ReasoningPhase::Superseded => {}
+            if state.reasoning.active() {
+                widgets.push(&mut state.reasoning);
+            } else if state.reasoning.completed() {
+                completed = Some(&mut state.reasoning);
             }
         }
         if let Some(stream) = completed {
@@ -685,14 +626,13 @@ impl<B: Backend> LiveArea<B> {
             states.len() - 1
         });
         let state = &mut states[index].1;
-        let previous = state.reasoning.phase;
+        let was_active = state.reasoning.active();
         f(&mut state.transcript, &mut state.reasoning);
-        let completed = previous == ReasoningPhase::Active
-            && state.reasoning.phase == ReasoningPhase::Completed;
+        let completed = was_active && state.reasoning.completed();
         if inserted || completed {
             for (other_index, (_, state)) in states.iter_mut().enumerate() {
-                if other_index != index && state.reasoning.phase == ReasoningPhase::Completed {
-                    state.reasoning.phase = ReasoningPhase::Superseded;
+                if other_index != index && state.reasoning.completed() {
+                    state.reasoning.supersede();
                 }
             }
         }
@@ -2719,8 +2659,8 @@ mod tests {
             live.submit_prompt("prompt".into());
             live.with_target_transcript(&old, |transcript, reasoning| {
                 transcript.push_response("partial response");
-                reasoning.set_title("thinking");
-                reasoning.push_text("live reasoning");
+                reasoning.start(chrono::Utc::now());
+                reasoning.reasoning("live reasoning", chrono::Utc::now());
             });
             identity_draft(&mut app, "next draft", 4);
             app.active_request = true;
@@ -2751,7 +2691,7 @@ mod tests {
             assert_eq!(app.chat_model.as_deref(), Some("model"));
             assert_eq!(live.response_text(), "partial response");
             assert!(live.target_has_current_turn(&new));
-            assert_eq!(live.scene.reasoning.title(), Some("thinking"));
+            assert!(live.scene.reasoning.active());
             assert!(!live.scene.reasoning.is_empty());
             live.migrate_target(&new, new.clone());
             assert_eq!(live.response_text(), "partial response");
@@ -2933,15 +2873,24 @@ mod tests {
             });
         }
         live.with_invocation_transcript(&selector, &invocation(5), |_, reasoning| {
-            reasoning.set_title("clanking · ↑80 · ↓21");
-            reasoning.complete();
+            reasoning.turn_complete(
+                &[],
+                Some(gremlins::events::UsageStats {
+                    prompt_tokens: Some(80),
+                    cached_input_tokens: Some(0),
+                    completion_tokens: Some(21),
+                    ..Default::default()
+                }),
+                chrono::Utc::now(),
+            );
+            reasoning.complete(chrono::Utc::now());
         });
         compose(&mut live, &app, None).unwrap();
         let states = &live.invocation_states[&selector];
         assert_eq!(states.len(), ENDED_INVOCATIONS_PER_SELECTOR);
         assert_eq!(states[0].0, invocation(5));
         assert_eq!(states[1].0, invocation(11));
-        assert_eq!(states[0].1.reasoning.title(), Some("clawnked · ↑80 · ↓21"));
+        assert!(states[0].1.reasoning.completed());
     }
 
     #[test]
@@ -3083,6 +3032,8 @@ mod tests {
             assert_eq!(visible.contains("delivery uncertain"), !success);
         }
     }
+
+    include!("screen_tests.rs");
 
     #[test]
     fn target_transcripts_isolate_background_updates_across_switches() {
@@ -3418,10 +3369,19 @@ mod tests {
         assert_words(&live_area, &words, "authoritative full-text reconciliation");
 
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
-            reasoning.push_text("thinking\n");
+            reasoning.start(chrono::Utc::now());
+            reasoning.reasoning("thinking\n", chrono::Utc::now());
             reasoning.flush();
-            reasoning.set_title("clanking · ↑100 · ↓111");
+            reasoning.turn_complete(
+                &[],
+                Some(gremlins::events::UsageStats {
+                    prompt_tokens: Some(100),
+                    cached_input_tokens: Some(0),
+                    completion_tokens: Some(111),
+                    ..Default::default()
+                }),
+                chrono::Utc::now(),
+            );
         });
         super::super::render_execution_frame(
             &mut live_area,
@@ -3520,20 +3480,20 @@ mod tests {
 
         live_area.submit_prompt("hi".to_string());
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
-            reasoning.push_text("thinking...");
+            reasoning.start(chrono::Utc::now());
+            reasoning.reasoning("thinking...", chrono::Utc::now());
             reasoning.flush();
         });
         compose(&mut live_area, &app, None).unwrap();
 
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.push_text("The user just said hi.");
+            reasoning.reasoning("The user just said hi.", chrono::Utc::now());
             reasoning.flush();
         });
         compose(&mut live_area, &app, None).unwrap();
 
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.push_text("I should respond briefly.");
+            reasoning.reasoning("I should respond briefly.", chrono::Utc::now());
             reasoning.flush();
         });
         live_area.push_tool("Done");
@@ -3559,8 +3519,8 @@ mod tests {
     fn compose_renders_prompt_reasoning_tool_response_in_order() {
         let (mut live_area, app) = prompted_chat_test_area();
         live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
-            reasoning.push_text("thinking\n");
+            reasoning.start(chrono::Utc::now());
+            reasoning.reasoning("thinking\n", chrono::Utc::now());
             reasoning.flush();
             transcript.push_tool_output_chunk("t1", "Bash(command=\"run\")", "running a tool\n");
             transcript.push_response("answer");
@@ -3571,7 +3531,8 @@ mod tests {
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
         let prompt = lines.iter().position(|l| l.contains("» hi"));
-        let reasoning = lines.iter().position(|l| l.contains("thinking"));
+        let reasoning_header = lines.iter().position(|l| l.contains("◈")).unwrap();
+        let reasoning = lines.iter().position(|l| l.trim() == "thinking");
         let tool = lines.iter().position(|l| l.contains("    running a tool"));
         let response = lines.iter().position(|l| l.contains("answer"));
         assert!(
@@ -3588,207 +3549,11 @@ mod tests {
         assert!(
             prompt < response
                 && response < tool
-                && tool < reasoning
+                && tool < reasoning_header
+                && reasoning_header + 1 == reasoning
                 && reasoning + 1 == input
                 && input + 1 == info,
             "a turn must render transcript (prompt → response → tool), then the bottom reasoning band directly above the input bar, then the info bar.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn finish_turn_places_completed_header_between_answer_and_input() {
-        let (mut live_area, app) = chat_test_area(160, 12);
-        live_area.submit_prompt("hi".into());
-        let stats = "↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻3";
-        let expected = format!("clawnked · {stats}");
-        live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
-            reasoning.set_title(&format!("clanking · {stats}"));
-            reasoning.push_text("thinking\n");
-            reasoning.flush();
-            transcript.push_response("answer");
-        });
-        super::super::render_execution_frame(
-            &mut live_area,
-            &app.session_chat_target(),
-            &serde_json::json!({"event": {"type": "done", "text": "answer", "summary": ""}}),
-        );
-
-        compose(&mut live_area, &app, None).unwrap();
-        let visible = dump_buffer(live_area.backend().buffer());
-        let lines: Vec<&str> = visible.lines().collect();
-        let prompt = lines.iter().position(|l| l.contains("» hi"));
-        let header = lines
-            .iter()
-            .position(|l| l.trim() == format!("◈ {expected}"));
-        let input = lines.iter().position(|l| l.trim() == "»");
-        let response = lines.iter().position(|l| l.contains("answer"));
-        assert_eq!(
-            visible.matches("◈ clawnked").count(),
-            1,
-            "exactly one live reasoning header should carry clawnked.\nBuffer:\n{visible}"
-        );
-        let (Some(prompt), Some(header), Some(response), Some(input)) =
-            (prompt, header, response, input)
-        else {
-            panic!(
-                "prompt, clawnked header, and response should all be visible.\nBuffer:\n{visible}"
-            );
-        };
-        assert!(
-            prompt < response && response < header && header + 1 == input,
-            "visible order must be prompt → response → live clawnked header.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn reasoning_placeholder_title_gives_way_to_turn_complete_stats() {
-        let (mut live_area, mut app) = prompted_chat_test_area();
-        app.conversations.begin_session_chat_turn("turn".into());
-        super::super::session_chat_events::apply_session_chat_event(
-            &mut app,
-            &mut live_area,
-            &mut Default::default(),
-            serde_json::from_value(
-                serde_json::json!({"type":"reasoning_chunk","text":"thinking\n"}),
-            )
-            .unwrap(),
-            Some("turn".into()),
-            None,
-            None,
-        )
-        .unwrap();
-
-        compose(&mut live_area, &app, None).unwrap();
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("◈ clanking"),
-            "first reasoning chunk should surface the clanking placeholder header.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("thinking"),
-            "first reasoning body should paint beside the placeholder header.\nBuffer:\n{visible}"
-        );
-        assert_eq!(
-            visible.matches('◈').count(),
-            1,
-            "the placeholder header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
-        );
-
-        super::super::session_chat_events::apply_session_chat_event(
-            &mut app,
-            &mut live_area,
-            &mut Default::default(),
-            serde_json::from_value(serde_json::json!(
-                {
-                    "type": "turn_complete",
-                    "turn": 1,
-                    "text": "",
-                    "tool_calls": [],
-                    "stats": {
-                        "turn": 1,
-                        "prompt_tokens": 100,
-                        "completion_tokens": 50,
-                        "reasoning_tokens": 30,
-                        "cached_input_tokens": 40
-                    },
-                    "totals": {"turns":99, "prompt_tokens":9999},
-                    "invocation_totals": {
-                        "turns": 1,
-                        "prompt_tokens": 100,
-                        "cached_input_tokens": 0
-                    }
-                }
-            ))
-            .unwrap(),
-            Some("turn".into()),
-            None,
-            None,
-        )
-        .unwrap();
-        compose(&mut live_area, &app, None).unwrap();
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("◈ clanking · ↑100"),
-            "TurnComplete invocation totals should replace the placeholder with the clanking stats title.\nBuffer:\n{visible}"
-        );
-        assert_eq!(
-            visible.matches('◈').count(),
-            1,
-            "the stats header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn session_chat_keeps_prompt_totals_after_done_and_late_ended() {
-        let (mut live, mut app) = chat_test_area(160, 16);
-        app.set_chat_run_id("chat".into());
-        app.selected_target = app.session_chat_target();
-        super::super::screen_app::sync_app_state(&mut live, &app);
-        app.conversations.begin_session_chat_turn("operator".into());
-        live.submit_prompt("question".into());
-        let totals = serde_json::json!({
-            "turns": 2, "prompt_tokens": 1000, "cached_input_tokens": 600,
-            "completion_tokens": 50, "reasoning_tokens": 10
-        });
-        let running = "◈ clanking · ↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻2";
-        let completed = "◈ clawnked · ↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻2";
-        super::super::session_chat_events::apply_session_chat_event(
-            &mut app,
-            &mut live,
-            &mut Default::default(),
-            serde_json::from_value(serde_json::json!({
-                "type": "turn_complete", "turn": 2, "text": "answer", "tool_calls": [],
-                "stats": {"turn": 2, "prompt_tokens": 99, "completion_tokens": 88},
-                "totals": {"turns":99, "prompt_tokens":9999},
-                "invocation_totals": totals
-            }))
-            .unwrap(),
-            Some("operator".into()),
-            None,
-            None,
-        )
-        .unwrap();
-        let visible = composed_text(&mut live, &app);
-        assert!(
-            visible.lines().any(|line| line.trim() == running),
-            "{visible}"
-        );
-        assert!(super::super::session_chat_events::apply_session_chat_event(
-            &mut app,
-            &mut live,
-            &mut Default::default(),
-            serde_json::from_value(serde_json::json!({"type":"done","text":"answer","summary":""}))
-                .unwrap(),
-            Some("operator".into()),
-            None,
-            None,
-        )
-        .unwrap());
-        let visible = composed_text(&mut live, &app);
-        assert!(
-            visible.lines().any(|line| line.trim() == completed),
-            "{visible}"
-        );
-        assert_eq!(app.conversations.session_chat_turn(), None);
-
-        // Done retires ownership, so a late Ended must be ignored, not reset the band.
-        assert!(
-            !super::super::session_chat_events::apply_session_chat_event(
-                &mut app,
-                &mut live,
-                &mut Default::default(),
-                serde_json::from_value(serde_json::json!({"type":"ended","reason":"interrupted"}))
-                    .unwrap(),
-                Some("operator".into()),
-                None,
-                None,
-            )
-            .unwrap()
-        );
-        let visible = composed_text(&mut live, &app);
-        assert!(
-            visible.lines().any(|line| line.trim() == completed),
-            "{visible}"
         );
     }
 
@@ -3843,7 +3608,7 @@ mod tests {
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
-            visible.contains("clanking · ↑100"),
+            visible.contains("↑100"),
             "TurnComplete invocation totals should carry the stats header.\nBuffer:\n{visible}"
         );
 
@@ -3867,7 +3632,7 @@ mod tests {
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
-            visible.contains("clanking · ↑100"),
+            visible.contains("↑100"),
             "the latest completed turn's stats title must persist over the next turn's reasoning.\nBuffer:\n{visible}"
         );
         assert!(
@@ -3885,8 +3650,8 @@ mod tests {
     fn clear_transcript_clears_embedded_reasoning() {
         let (mut live_area, app) = prompted_chat_test_area();
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
-            reasoning.push_text("thinking\n");
+            reasoning.start(chrono::Utc::now());
+            reasoning.reasoning("thinking\n", chrono::Utc::now());
             reasoning.flush();
         });
         live_area.clear_transcript();
@@ -3904,8 +3669,8 @@ mod tests {
     fn clear_current_turn_clears_embedded_reasoning_and_truncates_fifo() {
         let (mut live_area, app) = prompted_chat_test_area();
         live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
-            reasoning.push_text("thinking\n");
+            reasoning.start(chrono::Utc::now());
+            reasoning.reasoning("thinking\n", chrono::Utc::now());
             reasoning.flush();
             transcript.push_response("partial answer");
         });
@@ -3936,9 +3701,9 @@ mod tests {
         }
         live_area.submit_prompt("hi".to_string());
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.start(chrono::Utc::now());
             for i in 0..6 {
-                reasoning.push_text(&format!("reasoning line {i}\n"));
+                reasoning.reasoning(&format!("reasoning line {i}\n"), chrono::Utc::now());
             }
         });
         live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
@@ -3962,51 +3727,6 @@ mod tests {
             visible.contains("reasoning line 5"),
             "the reasoning tail should remain visible.\nBuffer:\n{visible}"
         );
-    }
-
-    #[test]
-    fn short_reasoning_band_keeps_newest_lines() {
-        let cols: u16 = 80;
-        let rows: u16 = 6;
-        let (mut live_area, app) = chat_test_area(cols, rows);
-
-        live_area.submit_prompt("hi".to_string());
-        // A title header plus more reasoning than the short band can show.
-        // The stats title is sticky: streaming the next agent-loop turn's
-        // reasoning leaves it in place, so the short-band layout math still
-        // has a header row.
-        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.set_title("turn 1 stats");
-            for i in 0..6 {
-                reasoning.push_text(&format!("reasoning line {i}\n"));
-            }
-        });
-
-        compose(&mut live_area, &app, None).unwrap();
-
-        let visible = dump_buffer(live_area.backend().buffer());
-        // The reasoning band carries the live header, so with 4
-        // transcript rows (1 reserved for the prompt + 3 for the reasoning
-        // band) only two body rows remain after the header. The band must
-        // still keep the newest reasoning lines, not the head, and later
-        // taller frames must not resurrect lines trimmed from this shorter
-        // band.
-        assert!(
-            visible.contains("turn 1 stats"),
-            "reasoning header should stay visible in the short band.\nBuffer:\n{visible}"
-        );
-        for i in 4..6 {
-            assert!(
-                visible.contains(&format!("reasoning line {i}")),
-                "reasoning line {i} should be visible in the short-band tail.\nBuffer:\n{visible}"
-            );
-        }
-        for i in 0..4 {
-            assert!(
-                !visible.contains(&format!("reasoning line {i}")),
-                "reasoning line {i} should be trimmed by the short band.\nBuffer:\n{visible}"
-            );
-        }
     }
 
     #[test]
@@ -4048,7 +3768,7 @@ mod tests {
         // final fragment sits in the reasoning widget as a live partial.
         live_area.submit_prompt("first".to_string());
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.push_text("thinking without a newline");
+            reasoning.reasoning("thinking without a newline", chrono::Utc::now());
         });
 
         // Submitting the next prompt resets the live region so the prior
@@ -4710,9 +4430,9 @@ mod tests {
         // The bottom reasoning band caps at 5 rows; only the newest 5
         // lines stay visible even when no other widget contests the space.
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.start(chrono::Utc::now());
             for i in 0..8 {
-                reasoning.push_text(&format!("reasoning line {i}\n"));
+                reasoning.reasoning(&format!("reasoning line {i}\n"), chrono::Utc::now());
             }
         });
 
@@ -4738,9 +4458,9 @@ mod tests {
         let (mut live_area, app) = prompted_chat_test_area();
         // Plenty of reasoning content and tool lines, then a tall response.
         live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+            reasoning.start(chrono::Utc::now());
             for i in 0..10 {
-                reasoning.push_text(&format!("reasoning line {i}\n"));
+                reasoning.reasoning(&format!("reasoning line {i}\n"), chrono::Utc::now());
             }
         });
         for i in 0..10 {
@@ -4818,83 +4538,6 @@ mod tests {
         assert!(
             !visible.contains("reasoning"),
             "empty reasoning widget should render nothing.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn finish_turn_commits_tall_response_to_scrollback() {
-        let cols: u16 = 40;
-        let rows: u16 = 8;
-        let (mut live_area, app) = chat_test_area(cols, rows);
-
-        live_area.push_transcript_line("banner".to_string());
-        live_area.submit_prompt("hi".to_string());
-        live_area.with_target_transcript(&app.session_chat_target(), |_, reasoning| {
-            reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
-            reasoning.push_text("thinking...");
-            reasoning.flush();
-        });
-        live_area.push_tool("Done");
-        live_area.push_tool("grep");
-
-        // A response far taller than the viewport.
-        let body: String = (0..40)
-            .map(|i| format!("response line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
-            transcript.push_response(&body);
-        });
-
-        // Turn end: commit the transcript response. Tool lines are now part
-        // of the transcript FIFO and overflow with it.
-        super::super::render_execution_frame(
-            &mut live_area,
-            &app.session_chat_target(),
-            &serde_json::json!({"event": {"type": "done", "text": body, "summary": "final summary line"}}),
-        );
-        live_area.push_transcript_line("42 tokens".to_string());
-
-        compose(&mut live_area, &app, None).unwrap();
-
-        // The tail (including the summary) must be present in the rendered
-        // frame or the scrollback log, not dropped.
-        let visible = dump_buffer(live_area.backend().buffer());
-        let history = backend_scrollback(live_area.backend()).join("\n");
-        assert!(history.contains("response line"), "{history}");
-        let combined = format!("{history}\n{visible}");
-        assert!(
-            combined.contains("final summary line"),
-            "summary should not be dropped.\nCombined:\n{combined}"
-        );
-
-        // Tool lines persist as transcript content in scrollback.
-        assert!(
-            combined.contains("Done") && combined.contains("grep"),
-            "tool lines should survive as transcript content.\nCombined:\n{combined}"
-        );
-        // The completed band stays live and never enters terminal history.
-        let bands: Vec<_> = combined
-            .lines()
-            .filter(|line| {
-                line.contains("clanking")
-                    || line.contains("clawnked")
-                    || line.contains("thinking...")
-            })
-            .map(str::trim)
-            .collect();
-        assert_eq!(bands, ["◈ clawnked"]);
-        let prompt = combined.find("» hi").expect("prompt present");
-        let tool = combined.find("◇ Done").expect("tool present");
-        let summary = combined
-            .find("final summary line")
-            .expect("summary present");
-        let tokens = combined
-            .find("42 tokens")
-            .expect("post-turn system line present");
-        assert!(
-            prompt < tool && tool < summary && summary < tokens,
-            "visible order must be prompt → tools → response → system line.\nCombined:\n{combined}"
         );
     }
 

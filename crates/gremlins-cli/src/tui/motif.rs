@@ -21,6 +21,8 @@ pub mod glyph {
     /// Art-deco double diamond (nested) used for the reasoning-stream
     /// header.
     pub const REASONING: &str = "◈";
+    /// Frames of the live reasoning spinner, at 200 ms per frame.
+    pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     /// Blockquote bar (gold).
     pub const QUOTE_BAR: &str = "║";
     /// List bullet (brass).

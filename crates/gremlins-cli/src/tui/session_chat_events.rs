@@ -8,7 +8,7 @@ use super::{
     screen::LiveArea,
     screen_app,
 };
-use crate::presentation::{reasoning_title, REASONING_PLACEHOLDER_TITLE};
+use chrono::Utc;
 
 /// Ctrl+C is treated as a reset key (exactly like Esc). A second press
 /// within this window quits the TUI; a later press becomes a fresh first
@@ -185,23 +185,29 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         return Ok(false);
     }
 
+    let parent_event = context
+        .as_ref()
+        .is_none_or(|context| context.corr_id.task().is_none());
+    let at = context.as_ref().map_or_else(Utc::now, |context| context.ts);
     match event {
         gremlins::events::EventKind::TurnStarted { stage_run_id } => {
             log::debug!("chat turn started: stage_run_id={stage_run_id}");
         }
         gremlins::events::EventKind::StreamChunk { text, .. } => {
             log::debug!("StreamChunk len={}", text.len());
-            live_area.with_target_transcript(&session_chat, |transcript, _| {
+            live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
+                if parent_event {
+                    reasoning.response(&text, at);
+                }
                 transcript.push_response(&text);
             });
         }
         gremlins::events::EventKind::ReasoningChunk { text, .. } => {
             log::debug!("ReasoningChunk len={}", text.len());
             live_area.with_target_transcript(&session_chat, |_, reasoning| {
-                if reasoning.title_is_empty() {
-                    reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
+                if parent_event {
+                    reasoning.reasoning(&text, at);
                 }
-                reasoning.push_text(&text);
             });
         }
         gremlins::events::EventKind::ToolOutputChunk {
@@ -215,7 +221,10 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 "ToolOutputChunk id={id} name={name} call={call} len={}",
                 text.len()
             );
-            live_area.with_target_transcript(&session_chat, |transcript, _| {
+            live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
+                if parent_event {
+                    reasoning.tool_output(&id, &name, at);
+                }
                 transcript.push_tool_output_chunk(&id, &call, &text);
             });
         }
@@ -228,7 +237,10 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             ..
         } => {
             log::debug!("ToolResult id={id} output_len={}", output.len());
-            live_area.with_target_transcript(&session_chat, |transcript, _| {
+            live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
+                if parent_event {
+                    reasoning.tool_result(&id, at);
+                }
                 transcript.reconcile_tool_result(&id, &call, &output, status);
             });
         }
@@ -247,11 +259,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
                 transcript.reconcile_response(&text);
                 transcript.reconcile_tool_calls(&tool_calls);
-                let title = totals.as_ref().map_or_else(
-                    || REASONING_PLACEHOLDER_TITLE.to_owned(),
-                    |totals| reasoning_title(REASONING_PLACEHOLDER_TITLE, totals),
-                );
-                reasoning.set_title(&title);
+                if parent_event {
+                    reasoning.turn_complete(&tool_calls, totals, at);
+                }
             });
         }
         gremlins::events::EventKind::Done { text, summary, .. } => {
@@ -268,7 +278,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                         transcript.push_response(&summary);
                     }
                 }
-                reasoning.complete();
+                if parent_event {
+                    reasoning.complete(at);
+                }
                 transcript.finish_turn();
                 transcript.clear_tool_output();
             });
@@ -285,7 +297,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             let msg = format!("chat ended: {reason}");
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                reasoning.complete();
+                if parent_event {
+                    reasoning.complete(at);
+                }
                 transcript.finish_turn();
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(msg);
@@ -303,7 +317,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             let full = format!("chat error: {msg}");
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                reasoning.complete();
+                if parent_event {
+                    reasoning.complete(at);
+                }
                 transcript.finish_turn();
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(full);

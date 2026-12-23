@@ -1,7 +1,5 @@
 use super::*;
-use crate::tui::theme::DEFAULT_THEME;
 use crate::tui::widgets::test_support::*;
-use ratatui::style::Modifier;
 
 #[test]
 fn reasoning_partial_is_visible_in_reasoning_widget() {
@@ -167,7 +165,7 @@ fn streaming_widget_wrapped_body_indents_continuations_and_keeps_title_at_column
 #[test]
 fn streaming_widget_left_margin_offsets_title_and_body() {
     let ctx = input_ctx("", 0);
-    let mut widget = StreamingWidget::reasoning(5).with_left_margin(1);
+    let mut widget = StreamingWidget::tool(5).with_left_margin(1);
     widget.set_title("TITLE");
     widget.push_text("abcdef\n");
 
@@ -181,44 +179,8 @@ fn streaming_widget_left_margin_offsets_title_and_body() {
     // title starts at column 1 and the four-cell body gutter follows it,
     // so the committed FIFO tail painted at the transcript's x+1 inset
     // lines up with the live band.
-    assert_eq!(rows[0].trim_end(), " ◈ TITLE", "{rows:?}");
+    assert_eq!(rows[0].trim_end(), " ◆ TITLE", "{rows:?}");
     assert_eq!(rows[1].trim_end(), "     abcdef", "{rows:?}");
-}
-
-#[test]
-fn reasoning_title_uses_chrome_gold_style_distinct_from_tool_headers() {
-    let ctx = input_ctx("", 0);
-
-    // Reasoning headers render the glyph in chrome and the label in gold
-    // bold, making them stronger than the nickel italic reasoning body.
-    let mut reasoning = StreamingWidget::reasoning(5).with_left_margin(1);
-    reasoning.set_title("clanking");
-    let area = Rect::new(0, 0, 12, 1);
-    let mut buf = Buffer::empty(area);
-    reasoning.render(area, &mut buf, &ctx);
-
-    assert_eq!(buf[(1, 0)].symbol(), "◈");
-    assert_eq!(buf[(1, 0)].style().fg, Some(DEFAULT_THEME.chrome));
-    assert_eq!(buf[(3, 0)].style().fg, Some(DEFAULT_THEME.heading_primary));
-    assert!(buf[(3, 0)].style().add_modifier.contains(Modifier::BOLD));
-
-    // Live tools keep an upright text label, distinct from reasoning.
-    let mut tool_like = StreamingWidget::tool(5);
-    tool_like.set_title("clanking");
-    let mut tool_buf = Buffer::empty(area);
-    tool_like.render(area, &mut tool_buf, &ctx);
-
-    assert_eq!(tool_buf[(0, 0)].symbol(), "◆");
-    assert_eq!(tool_buf[(0, 0)].style().fg, Some(DEFAULT_THEME.chrome));
-    assert_eq!(tool_buf[(2, 0)].style().fg, Some(DEFAULT_THEME.text));
-    assert!(!tool_buf[(2, 0)]
-        .style()
-        .add_modifier
-        .contains(Modifier::ITALIC));
-    assert!(!tool_buf[(2, 0)]
-        .style()
-        .add_modifier
-        .contains(Modifier::BOLD));
 }
 
 #[test]

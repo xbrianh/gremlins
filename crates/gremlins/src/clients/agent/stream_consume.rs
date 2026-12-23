@@ -16,6 +16,16 @@ use super::done_helpers::done_answer;
 use super::event_emit::emit_cancellable;
 use super::stream_diagnostics::stream_diagnostics;
 
+// rig-core 0.46 streams no usage: StreamEvent has only Start, Text, Reasoning,
+// Arguments and End. The Anthropic decoder reads usage from message_start and
+// each message_delta into internal counters, reporting them only with the final
+// response. Exact token counts therefore reach the TUI once per model call via
+// TurnComplete.invocation_totals; the reasoning header estimates output tokens
+// from streamed text in between.
+// If a later rig release streams partial usage or exposes the message_start
+// input count, map it here to an event consumed by the TUI reasoning band, which
+// can show those counts instead of character estimates. The obvious first win
+// is exact input tokens at the start of each Anthropic call.
 fn chunk_event(chunk: &Item<StreamEvent>) -> Option<EventKind> {
     match chunk {
         Item::Event(StreamEvent::Text { text, .. }) => {

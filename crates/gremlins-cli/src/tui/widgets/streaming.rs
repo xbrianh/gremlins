@@ -44,7 +44,7 @@ pub struct StreamingWidget {
     /// Tool streams keep their call title at commit time.
     pub(super) retain_title_when_empty: bool,
     /// Whether the title reserves live rows even without body output.
-    /// Tool calls and reasoning stats both remain visible while silent.
+    /// Tool calls remain visible while silent.
     render_title_when_empty: bool,
     /// Left margin, in cells, reserved before both the title row and the
     /// body gutter (e.g. the one-cell chat inset so a top-level stream aligns
@@ -54,8 +54,7 @@ pub struct StreamingWidget {
     /// a four-space indent for reasoning and tool output).
     pub(super) body_indent: u16,
     /// Styler mapping (title prefix, title text) to the styled title
-    /// [`Line`]. Defaults to the shared tool chrome `◆` header; the
-    /// reasoning stream swaps in the gold/chrome `◈` header.
+    /// [`Line`]. Defaults to the shared tool chrome `◆` header.
     title_styler: fn(&str, &str) -> Line<'static>,
     row_cap: u16,
     size_priority: i32,
@@ -136,15 +135,6 @@ impl StreamingWidget {
         self
     }
 
-    /// Configure the styler used for the title row. It receives the title
-    /// prefix and the title text and returns the styled [`Line`]. The
-    /// default is the shared tool chrome `◆` header; the reasoning stream
-    /// installs the gold/chrome `◈` header via [`reasoning_chrome_line`].
-    pub fn with_title_styler(mut self, styler: fn(&str, &str) -> Line<'static>) -> Self {
-        self.title_styler = styler;
-        self
-    }
-
     /// Set or clear the title row. An empty title clears the row.
     ///
     /// The setter is idempotent: setting the same title is a no-op, so the
@@ -161,26 +151,14 @@ impl StreamingWidget {
         }
     }
 
-    /// Whether no title row is currently configured.
-    pub fn title_is_empty(&self) -> bool {
-        self.title.as_deref().is_none_or(str::is_empty)
-    }
-
     /// The currently configured title text, if any.
     pub(crate) fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
 
-    /// The configured reasoning stream: four-cell body gutter, `◈ `-prefixed
-    /// chrome title, nickel italic text. The title renders even without a
-    /// reasoning body. Both title and body are display-only and never enter
-    /// the transcript FIFO or terminal scrollback.
+    /// Display-only nickel italic reasoning text with a four-cell body gutter.
     pub fn reasoning(row_cap: u16) -> Self {
-        Self::new(reasoning_stream_line, row_cap, 20)
-            .with_title_prefix(&format!("{} ", glyph::REASONING))
-            .with_body_indent(4)
-            .with_title_styler(reasoning_chrome_line)
-            .render_title_when_empty()
+        Self::new(reasoning_stream_line, row_cap, 20).with_body_indent(4)
     }
 
     /// The configured live tool-output stream: four-cell body gutter, no
@@ -262,8 +240,7 @@ impl StreamingWidget {
     }
 
     /// Reset the live region for a new turn. The configured title row is
-    /// preserved so a construction-time title (such as the reasoning
-    /// stream's) survives the clear/reset cycle.
+    /// preserved across the clear/reset cycle.
     pub fn clear(&mut self) {
         self.lines.clear();
         self.partial.clear();
@@ -491,7 +468,7 @@ impl StreamingWidget {
     }
 
     /// Wrapped title rows. Streams that opt into `render_title_when_empty`
-    /// (the reasoning stats title) render their title even when the body is
+    /// render their title even when the body is
     /// empty; other streams still collapse to zero so a commit-only title
     /// never allocates live screen space on its own.
     fn title_rows(&self, width: u16, _ctx: &RenderContext) -> u16 {
