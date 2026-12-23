@@ -388,7 +388,8 @@ expectation it performs one plain checkpoint read and no replay.
 Conditional live publication compares the entire supplied expectation before raw
 planning. The private authorization child decodes the original raw snapshot once,
 pairing its editable map with an opaque `VersionedPredecessor`: that very snapshot's
-exact version and a deferred physical `Result<Option<String>, String>`. Only then
+exact version and an opaque sealed, deferred selection. Only the private
+authorization child can resolve that selection. Only then
 does planning merge supplied edits, append assigned revision history using the
 edited candidate, assign immutable payload bytes, mint a fresh publication ID and
 encode the complete checkpoint. Neither edits, payloads nor the planning projection
@@ -403,12 +404,17 @@ opaque protected-publication envelope. Only the private Gremlin child unpacks it
 and applies shared identity/winner policy before consuming its single-use storage
 placement. For every caller, disk admission refuses an already present journal
 under its writer lock without settling it. Storage validates object bytes and
-compares the exact original version before enforcing the deferred physical
-predecessor requirement, even without a payload. Disk reads the alias before
+compares the exact original version before presenting its sealed input and physical
+evidence to a non-cloneable, single-use authorization minted after family checks,
+including direct placements. Acceptance is required even without an immutable entry. Disk reads the alias before
 propagating a deferred selection error or validating a selected archive; only
 NotFound is absence. A selected archive never falls back to that alias. Memory
-checks selected backing identity first and consults alias presence only for an
-absent predecessor. No mutation precedes acceptance.
+checks selected backing identity first and consults alias presence only when
+authorization requests a probe. Closed evidence distinguishes observed presence
+from a deferred probe; its single-use pending step requires the observed answer.
+Only Gremlin rejects alias-only sources or requests an exact immutable key. Storage
+validates/reads that archive before producing the checked result required by the
+same placement's private continuation. No mutation precedes acceptance.
 If publication fails after this placement installs its journal but before successful
 checkpoint rename, disk storage preserves that journal, replacing and syncing it
 if missing, then transfers the original error, fresh under-lock journal inspection
@@ -433,8 +439,9 @@ the original version/predecessor pair until protected physical validation. It se
 slots in order, without knowing storage filenames, and owns those choices in the
 required opaque namespace companions alongside any assigned replacement payload.
 The same pure revision preparation code appends assigned replacement history and
-mints publication IDs without invoking live publication. An opaque payload pairs
-the assigned revision ID with the original immutable bytes. Preparation failure
+mints publication IDs without invoking live publication. Executor-private
+`ImmutableEntry` pairs an opaque assigned key with owned exact bytes; only state
+unpacks either half. There is no public replacement payload type. Preparation failure
 returns the predecessor without staging or writes. After all edits, Gremlin encodes
 the complete destination object once into owned JSON bytes for storage.
 
@@ -448,9 +455,14 @@ promotion. After Gremlin's planning comparison, `begin_successor` checks the
 persistent padded namespace and supplies raw identity/family evidence in an opaque
 envelope. The private Gremlin child applies shared recorded-ID and latest-winner
 policy before consuming the placement for staging. Disk successor source equality
-uses the full path without canonicalization; temporary roots have no selected lineage. It checks the supplied predecessor ID
-physically and reads its archive even for replacements; no predecessor requires an
-absent alias. Storage never chooses from run fields or reads alias contents as input.
+uses the full path without canonicalization; temporary roots have no selected lineage.
+After hidden staging, strict bindings, saved-entry copies and the conditional
+`fork-definition` fault, the placement presents its sealed source selection to
+authorization. Only a requested presence probe calls the source alias's `try_exists`;
+lookup failures propagate. A requested immutable key is validated and read even for
+replacements, never using the alias. The consumed decision's checked result gates
+the original placement's physical continuation. Storage never chooses from run fields
+or reads alias contents as input.
 It maps only the supplied copy slots to files and copies each present source unchanged
 in order, propagating lookup and copy errors. It carries the archive tree and persists
 supplied assigned bytes without clobbering. Storage writes the supplied checkpoint

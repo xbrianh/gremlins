@@ -23,7 +23,8 @@ use super::{history, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
 use crate::executor::protected_publication::{
-    DurablePublication, FamilyScan, ProtectedNamespace, ProtectedRecovery, SuccessorPlacement,
+    AliasEvidence, CheckedPredecessor, DurablePublication, FamilyScan, PlacementAuthorization,
+    PredecessorDecision, ProtectedNamespace, ProtectedRecovery, SuccessorPlacement,
     SuccessorPublication,
 };
 #[path = "pinned.rs"]
@@ -938,6 +939,8 @@ impl LockedNamespace for FileSystemNamespace<'_> {
     }
 }
 
+/// Owns the original protected namespace and selected inputs through staging.
+/// Only its checked-predecessor continuation can finish physical promotion.
 struct FileSystemSuccessor<'a> {
     namespace: Box<FileSystemNamespace<'a>>,
     child_dir: PathBuf,
@@ -951,20 +954,16 @@ struct FileSystemSuccessor<'a> {
 impl SuccessorPlacement for FileSystemSuccessor<'_> {
     async fn promote(
         self: Box<Self>,
+        authorization: PlacementAuthorization,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let Self {
-            namespace: _protection,
-            child_dir,
-            gremlin_id,
-            selections,
-            checkpoint,
-            companions,
-        } = *self;
-        let source = _protection.source;
+        let source = self.namespace.source;
+        let child_dir = &self.child_dir;
+        let selections = self.selections;
+        let companions = self.companions;
 
         // Prepare everything out of view, with automatic cleanup on error or
         // cancellation. Keep it on the same filesystem for atomic publication.
-        let child_store = source.hidden_fork(&child_dir)?;
+        let child_store = source.hidden_fork(child_dir)?;
         let tmp_dir = child_store.root.path().to_path_buf();
         let root = child_store.root.clone();
         let child_ad = child_store.artifact_dir();
@@ -1000,13 +999,42 @@ impl SuccessorPlacement for FileSystemSuccessor<'_> {
         if definition.is_some() {
             resume_write_failure("fork-definition")?;
         }
-        let selected = match companions.predecessor.as_deref() {
-            Some(revision) => Some(super::read_definition_archive(source, revision)?),
-            None if source.root.path().join("definition.json").try_exists()? => {
-                return Err("saved definition has no committed revision".into());
-            }
-            None => None,
-        };
+        let (checked, selected) =
+            match authorization.decide(&companions.predecessor, AliasEvidence::DeferredProbe)? {
+                PredecessorDecision::Archive(request) => {
+                    let lookup = super::read_definition_archive(source, request.key());
+                    let (checked, bytes) = request.checked(lookup)?;
+                    (checked, Some(bytes))
+                }
+                PredecessorDecision::Probe(pending) => {
+                    let present = source.root.path().join("definition.json").try_exists()?;
+                    (pending.observe(present)?, None)
+                }
+                PredecessorDecision::Accepted(checked) => (checked, None),
+            };
+        (*self).promote_checked(checked, child_store, tmp_dir, selected)
+    }
+}
+
+impl FileSystemSuccessor<'_> {
+    fn promote_checked(
+        self,
+        checked: CheckedPredecessor<'_>,
+        child_store: FileSystemStateStore,
+        tmp_dir: PathBuf,
+        selected: Option<Vec<u8>>,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        checked.consume(&self.companions.predecessor)?;
+        let Self {
+            namespace: _protection,
+            child_dir,
+            gremlin_id,
+            selections: _,
+            checkpoint,
+            companions,
+        } = self;
+        let source = _protection.source;
+        let definition = companions.assigned.as_ref();
         for slot in &companions.copies {
             let name = slot.blob_name();
             let source_path = source.root.path().join(name);

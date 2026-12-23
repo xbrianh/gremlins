@@ -192,20 +192,17 @@ impl CheckpointVersion {
 
 /// Assigned immutable definition bytes for a prepared successor, not a path.
 #[derive(Debug)]
-pub struct DefinitionRevisionPayload {
+pub(in crate::executor) struct ImmutableEntry {
     id: String,
     bytes: Vec<u8>,
 }
 
-impl DefinitionRevisionPayload {
-    pub(in crate::executor) fn new(id: String, bytes: &[u8]) -> Self {
-        Self {
-            id,
-            bytes: bytes.to_vec(),
-        }
+impl ImmutableEntry {
+    pub(in crate::executor) fn new(id: String, bytes: Vec<u8>) -> Self {
+        Self { id, bytes }
     }
 
-    pub(super) fn contents(&self) -> (&str, &[u8]) {
+    pub(in crate::executor::ownership::state) fn contents(&self) -> (&str, &[u8]) {
         (&self.id, &self.bytes)
     }
 }
@@ -227,20 +224,22 @@ impl NamespaceCopySlot {
     }
 }
 
-/// Executor-selected companions for the same expected source snapshot.
-/// An absent predecessor requires an absent definition alias. Selected copy
-/// sources are carried unchanged if present, in the supplied order.
+/// Companions retain Gremlin's sealed selection from the unedited expected source.
+/// Placement presents this input to protected authorization, supplies requested
+/// physical evidence and checks any exact archive before its checked continuation.
+/// Copy sources are carried unchanged if present, in the supplied order.
 #[derive(Debug)]
 pub struct NamespaceCompanions {
-    pub(super) predecessor: Option<String>,
-    pub(super) assigned: Option<DefinitionRevisionPayload>,
+    pub(in crate::executor::ownership::state) predecessor:
+        crate::executor::protected_publication::SealedPredecessor,
+    pub(in crate::executor::ownership::state) assigned: Option<ImmutableEntry>,
     pub(super) copies: Vec<NamespaceCopySlot>,
 }
 
 impl NamespaceCompanions {
     pub(in crate::executor) fn new(
-        predecessor: Option<String>,
-        assigned: Option<DefinitionRevisionPayload>,
+        predecessor: crate::executor::protected_publication::SealedPredecessor,
+        assigned: Option<ImmutableEntry>,
         copies: Vec<NamespaceCopySlot>,
     ) -> Self {
         Self {
@@ -265,7 +264,7 @@ impl ReservedDeletion {
 pub struct DurableCheckpointReplacement {
     predecessor: crate::executor::protected_publication::VersionedPredecessor,
     checkpoint: Vec<u8>,
-    payload: Option<DefinitionRevisionPayload>,
+    payload: Option<ImmutableEntry>,
     deletion: Option<ReservedDeletion>,
 }
 
@@ -273,7 +272,7 @@ impl DurableCheckpointReplacement {
     pub(in crate::executor) fn new(
         predecessor: crate::executor::protected_publication::VersionedPredecessor,
         checkpoint: Vec<u8>,
-        payload: Option<DefinitionRevisionPayload>,
+        payload: Option<ImmutableEntry>,
         deletion: Option<ReservedDeletion>,
     ) -> Self {
         Self {
@@ -287,17 +286,15 @@ impl DurableCheckpointReplacement {
     pub(super) fn expected(&self) -> &CheckpointVersion {
         self.predecessor.expected()
     }
-    pub(super) fn predecessor(&self) -> Result<Option<&str>, &str> {
-        self.predecessor
-            .requirement()
-            .as_ref()
-            .map(|id| id.as_deref())
-            .map_err(String::as_str)
+    pub(in crate::executor::ownership::state) fn protected_input(
+        &self,
+    ) -> &crate::executor::protected_publication::SealedPredecessor {
+        self.predecessor.sealed()
     }
     pub(super) fn checkpoint(&self) -> &[u8] {
         &self.checkpoint
     }
-    pub(super) fn payload(&self) -> Option<&DefinitionRevisionPayload> {
+    pub(super) fn payload(&self) -> Option<&ImmutableEntry> {
         self.payload.as_ref()
     }
     pub(super) fn deletion(&self) -> Option<ReservedDeletion> {
@@ -707,7 +704,10 @@ pub trait LockedNamespace: Send {
 
     /// Transfer this protection and borrowed inputs to a single-use opaque handoff.
     /// Gremlin alone authorizes its physical continuation; dropping publishes nothing.
-    /// Promotion validates and installs the supplied checkpoint bytes exactly.
+    /// Promotion presents its sealed source input to that authorization under the
+    /// original protection, supplies only requested presence evidence, and validates
+    /// or reads any requested exact archive even when replacement bytes are supplied.
+    /// A checked result gates its private continuation, which installs exact bytes.
     /// Read the strict physical base once during staging, even for empty or supplied-only
     /// instructions: absence is empty; malformed data and read failures are errors.
     /// Never merge checkpoint overrides into this base. Process instructions in order,
@@ -1072,9 +1072,11 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Begin a single-use protected handoff for a complete checkpoint and payload.
     /// Under one writer lock, refuse pending recovery before yielding observations.
-    /// Gremlin alone authorizes the protected identity winner; installation then
-    /// compares the exact checkpoint version and validates physical predecessors before
-    /// writing anything. A conflict changes nothing and does not consume recovery.
+    /// Gremlin alone authorizes the protected identity winner. Installation validates
+    /// current then replacement objects and compares the original exact version before
+    /// presenting the sealed input and physical evidence to single-use authorization.
+    /// Its checked result gates installation after any requested exact archive check.
+    /// A conflict changes nothing and does not consume recovery.
     /// The supplied checkpoint bytes are installed unchanged; storage never replans.
     /// Success includes durable retirement of the optional reserved deletion. Errors
     /// may be indeterminate or committed and must never be retried implicitly.

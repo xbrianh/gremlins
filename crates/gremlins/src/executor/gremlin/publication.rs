@@ -1,11 +1,12 @@
 //! Complete live checkpoint planning on the worker's exact retained backing.
+//! Seal the original raw version and deferred selection before applying any edits;
+//! replacement immutable bytes cannot supply or repair either protected input.
 use serde_json::{Map, Value};
 
 use crate::executor::state::{
     self,
     contracts::{
-        CheckpointWrite, DefinitionRevisionPayload, DurableCheckpointReplacement, ReservedDeletion,
-        StateStore,
+        CheckpointWrite, DurableCheckpointReplacement, ImmutableEntry, ReservedDeletion, StateStore,
     },
 };
 
@@ -71,7 +72,7 @@ fn publish(
     let payload = bytes
         .map(|bytes| {
             let id = prepare_revision(&mut destination, bytes, metadata)?;
-            Ok::<_, String>(DefinitionRevisionPayload::new(id, bytes))
+            Ok::<_, String>(ImmutableEntry::new(id, bytes.to_vec()))
         })
         .transpose()?;
     insert_publication_id(&mut destination)?;

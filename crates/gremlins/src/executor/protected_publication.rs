@@ -6,6 +6,47 @@ use serde_json::{Map, Value};
 mod authorization;
 pub(in crate::executor) use authorization::{VersionedPredecessor, PUBLICATION_ID};
 
+/// Original Gremlin selection; storage cannot inspect its deferred logical result.
+pub(in crate::executor) struct SealedPredecessor {
+    requirement: Result<Option<String>, String>,
+}
+
+impl std::fmt::Debug for SealedPredecessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SealedPredecessor")
+    }
+}
+
+/// Minted only after family authorization; resolving it consumes the handoff.
+pub(in crate::executor) struct PlacementAuthorization {
+    _private: (),
+}
+
+/// Physical evidence from the placement's original protected backing.
+pub(in crate::executor) enum AliasEvidence {
+    Observed(bool),
+    DeferredProbe,
+}
+
+pub(in crate::executor) enum PredecessorDecision<'a> {
+    Probe(PendingProbe<'a>),
+    Archive(ArchiveRequest<'a>),
+    Accepted(CheckedPredecessor<'a>),
+}
+
+pub(in crate::executor) struct PendingProbe<'a> {
+    input: &'a SealedPredecessor,
+}
+
+pub(in crate::executor) struct ArchiveRequest<'a> {
+    input: &'a SealedPredecessor,
+    key: &'a str,
+}
+
+pub(in crate::executor) struct CheckedPredecessor<'a> {
+    input: &'a SealedPredecessor,
+}
+
 /// Recovery evidence remains inseparable from its lock keeper until settlement.
 /// Dropping this opaque handoff performs no physical operation.
 pub struct ProtectedRecovery<'a> {
@@ -111,11 +152,17 @@ pub(in crate::executor) type FamilyScan<'a> =
 
 #[async_trait::async_trait]
 pub(in crate::executor) trait SuccessorPlacement: Send {
-    async fn promote(self: Box<Self>) -> Result<Successor, PublicationError>;
+    async fn promote(
+        self: Box<Self>,
+        authorization: PlacementAuthorization,
+    ) -> Result<Successor, PublicationError>;
 }
 
 pub(in crate::executor) trait DurablePlacement<'a> {
-    fn install(self: Box<Self>) -> Result<DurableInstall<'a>, StateError>;
+    fn install(
+        self: Box<Self>,
+        authorization: PlacementAuthorization,
+    ) -> Result<DurableInstall<'a>, StateError>;
 }
 
 pub(in crate::executor) enum DurableInstall<'a> {

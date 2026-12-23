@@ -94,6 +94,8 @@ impl ClaimedRecoveryError {
     }
 }
 
+/// Seal selection from the expected source before editing the destination. Invalid
+/// types fail here; archive names and physical presence wait for protected placement.
 pub(in crate::executor) fn prepare_rewind_destination(
     expected: &serde_json::Map<String, Value>,
     planned: &serde_json::Map<String, Value>,
@@ -113,7 +115,7 @@ pub(in crate::executor) fn prepare_rewind_destination(
             let id =
                 super::publication::prepare_revision(&mut destination, bytes, &Default::default())?;
             super::publication::insert_publication_id(&mut destination)?;
-            Ok::<_, String>(state::contracts::DefinitionRevisionPayload::new(id, bytes))
+            Ok::<_, String>(state::contracts::ImmutableEntry::new(id, bytes.to_vec()))
         })
         .transpose()?;
     let checkpoint = serde_json::to_vec(&destination).map_err(|error| error.to_string())?;

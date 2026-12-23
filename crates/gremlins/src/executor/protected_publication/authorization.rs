@@ -1,14 +1,15 @@
 use super::*;
-use crate::executor::gremlin::{protected_source_id, protected_winner, Gremlin};
+use crate::executor::gremlin::{
+    protected_source_id, protected_winner, DefinitionReadError, Gremlin,
+};
 use crate::executor::state::contracts::{CheckpointSnapshot, CheckpointVersion};
 
 pub(in crate::executor) const PUBLICATION_ID: &str = "resume_publication_id";
 
-/// An unedited checkpoint's exact version and deferred physical predecessor.
 #[derive(Debug)]
 pub(in crate::executor) struct VersionedPredecessor {
     expected: CheckpointVersion,
-    requirement: Result<Option<String>, String>,
+    sealed: SealedPredecessor,
 }
 
 impl VersionedPredecessor {
@@ -16,8 +17,8 @@ impl VersionedPredecessor {
         &self.expected
     }
 
-    pub(in crate::executor) fn requirement(&self) -> &Result<Option<String>, String> {
-        &self.requirement
+    pub(in crate::executor) fn sealed(&self) -> &SealedPredecessor {
+        &self.sealed
     }
 }
 
@@ -28,18 +29,79 @@ impl Gremlin {
         let raw = snapshot.decode_object()?;
         let predecessor = VersionedPredecessor {
             expected: snapshot.version().clone(),
-            requirement: Self::select_predecessor(&raw),
+            sealed: SealedPredecessor {
+                requirement: Self::select_predecessor(&raw).and_then(|input| input.requirement),
+            },
         };
         Ok((raw, predecessor))
     }
 
     pub(in crate::executor) fn select_predecessor(
         raw: &Map<String, Value>,
-    ) -> Result<Option<String>, String> {
-        match raw.get("definition_revision") {
-            Some(Value::String(id)) => Ok(Some(id.clone())),
-            Some(_) => Err("invalid definition_revision: expected a string".into()),
-            None => Ok(None),
+    ) -> Result<SealedPredecessor, String> {
+        let selected = match raw.get("definition_revision") {
+            Some(Value::String(id)) => Some(id.clone()),
+            Some(_) => return Err(DefinitionReadError::InvalidRevision.to_string()),
+            None => None,
+        };
+        Ok(SealedPredecessor {
+            requirement: Ok(selected),
+        })
+    }
+}
+
+impl PlacementAuthorization {
+    pub(in crate::executor) fn decide<'a>(
+        self,
+        input: &'a SealedPredecessor,
+        evidence: AliasEvidence,
+    ) -> Result<PredecessorDecision<'a>, String> {
+        match input.requirement.as_ref().map_err(Clone::clone)? {
+            Some(key) => Ok(PredecessorDecision::Archive(ArchiveRequest { input, key })),
+            None => match evidence {
+                AliasEvidence::DeferredProbe => {
+                    Ok(PredecessorDecision::Probe(PendingProbe { input }))
+                }
+                AliasEvidence::Observed(present) => PendingProbe { input }
+                    .observe(present)
+                    .map(PredecessorDecision::Accepted),
+            },
+        }
+    }
+}
+
+impl<'a> PendingProbe<'a> {
+    pub(in crate::executor) fn observe(
+        self,
+        present: bool,
+    ) -> Result<CheckedPredecessor<'a>, String> {
+        if present {
+            return Err(DefinitionReadError::MissingRevision.to_string());
+        }
+        Ok(CheckedPredecessor { input: self.input })
+    }
+}
+
+impl<'a> ArchiveRequest<'a> {
+    pub(in crate::executor) fn key(&self) -> &str {
+        self.key
+    }
+
+    pub(in crate::executor) fn checked<T, E>(
+        self,
+        lookup: Result<T, E>,
+    ) -> Result<(CheckedPredecessor<'a>, T), E> {
+        let value = lookup?;
+        Ok((CheckedPredecessor { input: self.input }, value))
+    }
+}
+
+impl CheckedPredecessor<'_> {
+    pub(in crate::executor) fn consume(self, input: &SealedPredecessor) -> Result<(), String> {
+        if std::ptr::eq(self.input, input) {
+            Ok(())
+        } else {
+            Err("predecessor authorization input mismatch".into())
         }
     }
 }
@@ -49,7 +111,9 @@ impl Gremlin {
         publication: SuccessorPublication<'_>,
     ) -> Result<Successor, PublicationError> {
         let placement = authorize_successor(publication)?;
-        placement.promote().await
+        placement
+            .promote(PlacementAuthorization { _private: () })
+            .await
     }
 
     pub(in crate::executor) fn publish_durable(
@@ -76,7 +140,7 @@ impl Gremlin {
                 placement
             }
         };
-        match placement.install()? {
+        match placement.install(PlacementAuthorization { _private: () })? {
             DurableInstall::Written(outcome) => Ok(outcome),
             DurableInstall::FailedPrecommit { error, recovery } => {
                 let ProtectedRecovery { packet, _keeper } = recovery;

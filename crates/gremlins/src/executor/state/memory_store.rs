@@ -15,7 +15,8 @@ use super::contracts::{EditableCheckpoint, ProtectedCheckpointEdit};
 use super::*;
 use crate::artifacts::uri::Uri;
 use crate::executor::protected_publication::{
-    DurableInstall, DurablePlacement, DurablePublication, ProtectedNamespace, ProtectedRecovery,
+    AliasEvidence, CheckedPredecessor, DurableInstall, DurablePlacement, DurablePublication,
+    PlacementAuthorization, PredecessorDecision, ProtectedNamespace, ProtectedRecovery,
     SuccessorPlacement, SuccessorPublication,
 };
 use std::sync::{Mutex, MutexGuard};
@@ -96,10 +97,11 @@ fn binary_data_uri(bytes: &[u8]) -> String {
 
 fn prepare_memory_fork(
     source: &MemoryData,
-    selections: &[BindingSelection],
-    encoding: &[u8],
-    companions: &super::contracts::NamespaceCompanions,
+    placement: &MemorySuccessorPlacement<'_>,
+    authorization: PlacementAuthorization,
 ) -> Result<MemoryData, StateError> {
+    let selections = placement.selections;
+    let encoding = placement.checkpoint;
     let registry = read_base_registry(source)?;
     let retained: HashMap<_, _> = selections
         .iter()
@@ -118,7 +120,7 @@ fn prepare_memory_fork(
             destination.blobs.insert(name.clone(), bytes.clone());
         }
     }
-    prepare_fork_definitions(source, &mut destination, companions)?;
+    prepare_fork_definitions(source, &mut destination, placement, authorization)?;
     resume_write_failure("metadata")?;
     Ok(destination)
 }
@@ -126,27 +128,51 @@ fn prepare_memory_fork(
 fn prepare_fork_definitions(
     source: &MemoryData,
     destination: &mut MemoryData,
-    companions: &super::contracts::NamespaceCompanions,
+    placement: &MemorySuccessorPlacement<'_>,
+    authorization: PlacementAuthorization,
 ) -> Result<(), StateError> {
+    let companions = placement.companions;
     if companions.assigned.is_some() {
         resume_write_failure("fork-definition")?;
     }
-    let selected = match companions.predecessor.as_deref() {
-        Some(id) => {
-            let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
-            Some(source.blobs.get(&name).ok_or_else(|| {
+    let decision = authorization
+        .decide(&companions.predecessor, AliasEvidence::DeferredProbe)
+        .map_err(StateError::Other)?;
+    let (checked, selected) = match decision {
+        PredecessorDecision::Probe(pending) => (
+            pending
+                .observe(source.blobs.contains_key("definition.json"))
+                .map_err(StateError::Other)?,
+            None,
+        ),
+        PredecessorDecision::Archive(request) => {
+            let name =
+                blob_names::definition_archive_name(request.key()).map_err(StateError::Other)?;
+            let lookup = source.blobs.get(&name).ok_or_else(|| {
                 StateError::Other(
                     "failed to read predecessor definition: selected archive is missing".into(),
                 )
-            })?)
+            });
+            let (checked, bytes) = request.checked(lookup)?;
+            (checked, Some(bytes))
         }
-        None if source.blobs.contains_key("definition.json") => {
-            return Err(StateError::Other(
-                "saved definition has no committed revision".into(),
-            ));
-        }
-        None => None,
+        PredecessorDecision::Accepted(checked) => (checked, None),
     };
+    prepare_fork_definitions_checked(source, destination, placement, checked, selected)
+}
+
+/// Continue on the original protected placement only after predecessor checking.
+fn prepare_fork_definitions_checked(
+    source: &MemoryData,
+    destination: &mut MemoryData,
+    placement: &MemorySuccessorPlacement<'_>,
+    checked: CheckedPredecessor<'_>,
+    selected: Option<&Vec<u8>>,
+) -> Result<(), StateError> {
+    checked
+        .consume(&placement.companions.predecessor)
+        .map_err(StateError::Other)?;
+    let companions = placement.companions;
     for slot in &companions.copies {
         let name = slot.blob_name();
         if let Some(bytes) = source.blobs.get(name) {
@@ -400,6 +426,9 @@ impl LockedNamespace for MemoryNamespace<'_> {
     }
 }
 
+/// Original successor inputs and namespace gate stay together through predecessor
+/// checking, copying, and selection. The post-check continuation requires the
+/// checked token; selection is always locked before source data.
 struct MemorySuccessorPlacement<'a> {
     namespace: Box<MemoryNamespace<'a>>,
     selections: &'a [BindingSelection],
@@ -411,18 +440,14 @@ struct MemorySuccessorPlacement<'a> {
 impl SuccessorPlacement for MemorySuccessorPlacement<'_> {
     async fn promote(
         self: Box<Self>,
+        authorization: PlacementAuthorization,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let Self {
-            namespace,
-            selections,
-            checkpoint,
-            companions,
-        } = *self;
+        let namespace = &self.namespace;
         let mut selection = namespace.store.2.lock().unwrap();
         let source = namespace.store.0.lock().unwrap();
         namespace.validate(&selection, &source)?;
-        serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
-        let data = prepare_memory_fork(&source, selections, checkpoint, companions)?;
+        serde_json::from_slice::<Map<String, Value>>(self.checkpoint)?;
+        let data = prepare_memory_fork(&source, &self, authorization)?;
         let backing = MemoryBacking {
             data: Arc::new(Mutex::new(data)),
             writers: BlockingWriters::default(),
@@ -1004,14 +1029,21 @@ impl StateStore for MemoryStore {
     }
 }
 
+/// Retains the exact replacement and backing through predecessor checking and
+/// installation. The installer requires a checked token and retains both guards,
+/// acquiring selection protection before data protection.
 struct MemoryDurablePlacement<'a> {
     store: &'a MemoryStore,
     replacement: &'a DurableCheckpointReplacement,
 }
 
 impl<'a> DurablePlacement<'a> for MemoryDurablePlacement<'a> {
-    fn install(self: Box<Self>) -> Result<DurableInstall<'a>, StateError> {
-        let Self { store, replacement } = *self;
+    fn install(
+        self: Box<Self>,
+        authorization: PlacementAuthorization,
+    ) -> Result<DurableInstall<'a>, StateError> {
+        let store = self.store;
+        let replacement = self.replacement;
         let selection = store.2.lock().unwrap();
         if !selection
             .as_ref()
@@ -1019,32 +1051,48 @@ impl<'a> DurablePlacement<'a> for MemoryDurablePlacement<'a> {
         {
             return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
         }
-        let mut data = store.0.lock().unwrap();
+        let data = store.0.lock().unwrap();
         let current = data.checkpoint()?;
         current.decode_object()?;
         serde_json::from_slice::<Map<String, Value>>(replacement.checkpoint())?;
         if !replacement.expected().matches(current.bytes()) {
             return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
         }
-        match replacement
-            .predecessor()
-            .map_err(|error| StateError::Other(error.into()))?
-        {
-            Some(id) => {
-                let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
-                if !data.blobs.contains_key(&name) {
-                    return Err(StateError::Other(
+        let decision = authorization
+            .decide(replacement.protected_input(), AliasEvidence::DeferredProbe)
+            .map_err(StateError::Other)?;
+        let checked = match decision {
+            PredecessorDecision::Probe(pending) => pending
+                .observe(data.blobs.contains_key("definition.json"))
+                .map_err(StateError::Other)?,
+            PredecessorDecision::Archive(request) => {
+                let name = blob_names::definition_archive_name(request.key())
+                    .map_err(StateError::Other)?;
+                let lookup = data.blobs.contains_key(&name).then_some(()).ok_or_else(|| {
+                    StateError::Other(
                         "failed to read predecessor definition: selected archive is missing".into(),
-                    ));
-                }
+                    )
+                });
+                let (checked, ()) = request.checked(lookup)?;
+                checked
             }
-            None if data.blobs.contains_key("definition.json") => {
-                return Err(StateError::Other(
-                    "saved definition has no committed revision".into(),
-                ));
-            }
-            None => (),
-        }
+            PredecessorDecision::Accepted(checked) => checked,
+        };
+        (*self).install_checked(selection, data, checked)
+    }
+}
+
+impl<'a> MemoryDurablePlacement<'a> {
+    fn install_checked(
+        self,
+        _selection: MutexGuard<'_, Option<MemoryBacking>>,
+        mut data: MutexGuard<'_, MemoryData>,
+        checked: CheckedPredecessor<'_>,
+    ) -> Result<DurableInstall<'a>, StateError> {
+        checked
+            .consume(self.replacement.protected_input())
+            .map_err(StateError::Other)?;
+        let replacement = self.replacement;
         let archive = replacement
             .payload()
             .map(|payload| {

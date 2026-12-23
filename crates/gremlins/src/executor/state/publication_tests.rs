@@ -164,6 +164,7 @@ async fn memory_namespace_resolves_base_bindings_at_publication() {
     ];
     let namespace = Gremlin::acquire_namespace(&memory).await.unwrap();
     let checkpoint = namespace.read_checkpoint().unwrap();
+    let predecessor = Gremlin::select_predecessor(&checkpoint.decode_object().unwrap()).unwrap();
     crate::executor::gremlin::bind(&memory, "late", "opaque:late-insertion")
         .await
         .unwrap();
@@ -176,7 +177,7 @@ async fn memory_namespace_resolves_base_bindings_at_publication() {
             .begin_successor(
                 &selections,
                 b"{}",
-                &contracts::NamespaceCompanions::new(None, None, Vec::new()),
+                &contracts::NamespaceCompanions::new(predecessor, None, Vec::new()),
             )
             .unwrap(),
     )
@@ -1036,36 +1037,68 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 .clone();
             let store = FileSystemStateStore::create("gr-uncommitted", &fields, false).unwrap();
             std::fs::write(store.root_dir().join("definition.json"), b"uncommitted").unwrap();
-            let expected = materialize_history(&store);
-            let state_before = std::fs::read(store.state_file()).unwrap();
+            let memory = MemoryStore::default();
+            assert_checkpoint_replaced(
+                &memory,
+                memory.read_checkpoint().unwrap().version(),
+                &fields,
+            );
+            memory
+                .publish_blob_if_absent("definition.json", b"uncommitted")
+                .unwrap();
             let entries = || {
                 std::fs::read_dir(store.root_dir().parent().unwrap())
                     .unwrap()
                     .count()
             };
             let before = entries();
-            for replacement in [None, Some(b"replacement".as_slice())] {
-                assert!(crate::executor::gremlin::publication::resume(
-                    &store,
-                    &expected,
-                    &Map::new(),
-                    replacement,
-                    &Map::new()
-                )
-                .is_err());
-                let (destination, companions) =
-                    prepare_rewind_destination(&expected, &expected, replacement).unwrap();
-                assert!(
-                    publish_rewind(&store, &expected, &[], &destination, &companions)
-                        .await
-                        .is_err()
-                );
-                assert_eq!(entries(), before);
-                assert_eq!(std::fs::read(store.state_file()).unwrap(), state_before);
-                assert_eq!(
-                    std::fs::read(store.root_dir().join("definition.json")).unwrap(),
-                    b"uncommitted"
-                );
+            for filesystem in [false, true] {
+                let selected: &dyn StateStore = if filesystem { &store } else { &memory };
+                let expected = materialize_history(selected);
+                let state_before = selected.read_checkpoint().unwrap().bytes().to_vec();
+                let alias_before = selected.read_blob("definition.json").unwrap();
+                for replacement in [None, Some(b"replacement".as_slice())] {
+                    for fork in [false, true] {
+                        if fork {
+                            let (destination, companions) =
+                                prepare_rewind_destination(&expected, &expected, replacement)
+                                    .unwrap();
+                            let error =
+                                publish_rewind(selected, &expected, &[], &destination, &companions)
+                                    .await
+                                    .unwrap_err();
+                            assert_eq!(
+                                error.to_string(),
+                                "saved definition has no committed revision"
+                            );
+                        } else {
+                            let error = crate::executor::gremlin::publication::resume(
+                                selected,
+                                &expected,
+                                &Map::new(),
+                                replacement,
+                                &Map::new(),
+                            )
+                            .unwrap_err();
+                            assert_eq!(error, "saved definition has no committed revision");
+                        }
+                        assert_eq!(selected.read_checkpoint().unwrap().bytes(), state_before);
+                        assert_eq!(selected.read_blob("definition.json").unwrap(), alias_before);
+                        if filesystem {
+                            assert_eq!(entries(), before);
+                        } else {
+                            let fresh = memory.fresh_opener()().unwrap();
+                            assert_eq!(fresh.read_checkpoint().unwrap().bytes(), state_before);
+                            assert_eq!(fresh.read_blob("definition.json").unwrap(), alias_before);
+                            let namespace = Gremlin::acquire_namespace(&fresh).await.unwrap();
+                            assert_eq!(namespace.read_checkpoint().unwrap().bytes(), state_before);
+                            drop(namespace);
+                            let namespace = Gremlin::acquire_namespace(&memory).await.unwrap();
+                            assert_eq!(namespace.read_checkpoint().unwrap().bytes(), state_before);
+                            drop(namespace);
+                        }
+                    }
+                }
             }
             std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
             crate::executor::gremlin::publication::initialize(&store, b"committed").unwrap();
@@ -1210,12 +1243,14 @@ async fn memory_deletion_cannot_unlink_a_promoted_successor() {
     let candidate = memory.deletion_candidates().next().unwrap().unwrap();
     let opening = memory.opening_candidate().unwrap();
     let namespace = Gremlin::acquire_namespace(&memory).await.unwrap();
+    let checkpoint = namespace.read_checkpoint().unwrap();
+    let predecessor = Gremlin::select_predecessor(&checkpoint.decode_object().unwrap()).unwrap();
     let successor = Gremlin::publish_successor(
         namespace
             .begin_successor(
                 &[],
                 b"{}",
-                &contracts::NamespaceCompanions::new(None, None, Vec::new()),
+                &contracts::NamespaceCompanions::new(predecessor, None, Vec::new()),
             )
             .unwrap(),
     )

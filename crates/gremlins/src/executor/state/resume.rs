@@ -14,8 +14,9 @@ use super::durable::{
     stage, strip_attempt_suffix, sync_dir,
 };
 use crate::executor::protected_publication::{
-    DurableInstall, DurablePlacement, DurablePublication, FamilyScan, ProtectedRecovery,
-    RecoveryPacket, RecoveryRepair,
+    AliasEvidence, CheckedPredecessor, DurableInstall, DurablePlacement, DurablePublication,
+    FamilyScan, PlacementAuthorization, PredecessorDecision, ProtectedRecovery, RecoveryPacket,
+    RecoveryRepair,
 };
 
 const JOURNAL: &str = ".resume-model-recovery.json";
@@ -96,6 +97,8 @@ fn family_scan<'a>(dir: &'a Path, family: &str) -> Result<Option<FamilyScan<'a>>
     ))))
 }
 
+/// Single-use placement retains the original lock and replacement through physical
+/// predecessor observation and the checked-only publication continuation.
 struct Placement<'a> {
     _lock: fs::File,
     dir: &'a Path,
@@ -103,13 +106,21 @@ struct Placement<'a> {
 }
 
 impl<'a> DurablePlacement<'a> for Placement<'a> {
-    fn install(self: Box<Self>) -> Result<DurableInstall<'a>, StateError> {
-        (*self).install_locked().map_err(StateError::Other)
+    fn install(
+        self: Box<Self>,
+        authorization: PlacementAuthorization,
+    ) -> Result<DurableInstall<'a>, StateError> {
+        (*self)
+            .install_locked(authorization)
+            .map_err(StateError::Other)
     }
 }
 
 impl<'a> Placement<'a> {
-    fn install_locked(self) -> Result<DurableInstall<'a>, String> {
+    fn install_locked(
+        self,
+        authorization: PlacementAuthorization,
+    ) -> Result<DurableInstall<'a>, String> {
         let dir = self.dir;
         let replacement = self.replacement;
         let original = fs::read(dir.join("state.json")).map_err(|e| e.to_string())?;
@@ -124,16 +135,29 @@ impl<'a> Placement<'a> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("failed to read predecessor definition: {error}")),
         };
-        match replacement.predecessor().map_err(str::to_owned)? {
-            Some(revision) => {
-                fs::read(dir.join(definition_archive_name(revision)?))
-                    .map_err(|error| error.to_string())?;
+        let checked = match authorization.decide(
+            replacement.protected_input(),
+            AliasEvidence::Observed(old_definition.is_some()),
+        )? {
+            PredecessorDecision::Archive(request) => {
+                let lookup = fs::read(dir.join(definition_archive_name(request.key())?))
+                    .map_err(|error| error.to_string());
+                let (checked, _) = request.checked(lookup)?;
+                checked
             }
-            None if old_definition.is_some() => {
-                return Err("saved definition has no committed revision".into());
-            }
-            None => {}
-        }
+            PredecessorDecision::Probe(pending) => pending.observe(old_definition.is_some())?,
+            PredecessorDecision::Accepted(checked) => checked,
+        };
+        self.install_checked(checked)
+    }
+
+    fn install_checked(
+        self,
+        checked: CheckedPredecessor<'_>,
+    ) -> Result<DurableInstall<'a>, String> {
+        checked.consume(self.replacement.protected_input())?;
+        let dir = self.dir;
+        let replacement = self.replacement;
         let definition = replacement.payload().map(|payload| payload.contents());
         if let Some((id, bytes)) = definition {
             super::revision::archive(dir, id, bytes)?;
