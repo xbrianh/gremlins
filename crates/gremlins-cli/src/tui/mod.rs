@@ -416,7 +416,7 @@ fn route_submission<B: ratatui::backend::Backend>(
         } => {
             attachment.track_input(session, &execution);
             live.with_target_transcript(&app.selected_target, |_, reasoning| {
-                reasoning.start(chrono::Utc::now());
+                reasoning.correction_submitted(chrono::Utc::now());
             });
             app.take_input();
             app.clear_completion();
@@ -727,12 +727,18 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
     };
     // A malformed Task record must not become stage response/reasoning output.
     // Recover only its identity; never render its undecodable payload.
+    let task_event = record.as_ref().map_or_else(
+        || {
+            value["corr_id"]
+                .as_str()
+                .and_then(|corr| corr.parse::<gremlins::events::CorrId>().ok())
+                .is_some_and(|corr| corr.task().is_some())
+        },
+        |record| record.corr_id.task().is_some(),
+    );
     if record.is_none()
         && matches!(kind, "stream_chunk" | "reasoning_chunk" | "turn_complete")
-        && value["corr_id"]
-            .as_str()
-            .and_then(|corr| corr.parse::<gremlins::events::CorrId>().ok())
-            .is_some_and(|corr| corr.task().is_some())
+        && task_event
     {
         return;
     }
@@ -763,26 +769,39 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
             "exec_output" => {
                 live.push_exec_output_record(text, value["is_stderr"] == true);
             }
-            "stage_boundary" => live.push_transcript_line(format!(
-                "stage {}: {}",
-                value["stage"].as_str().unwrap_or(""),
-                if value["active"] == true {
-                    "started"
-                } else {
-                    "ended"
+            "stage_boundary" => {
+                live.push_transcript_line(format!(
+                    "stage {}: {}",
+                    value["stage"].as_str().unwrap_or(""),
+                    if value["active"] == true {
+                        "started"
+                    } else {
+                        "ended"
+                    }
+                ));
+                if !task_event && value["active"] == false {
+                    reasoning.complete(at);
                 }
-            )),
+            }
             "stream_chunk" => {
-                reasoning.response(text, at);
+                if !task_event {
+                    reasoning.response(text, at);
+                }
                 live.push_response(text);
             }
-            "reasoning_chunk" => reasoning.reasoning(text, at),
+            "reasoning_chunk" => {
+                if !task_event {
+                    reasoning.reasoning(text, at);
+                }
+            }
             "tool_output_chunk" => {
-                reasoning.tool_output(
-                    value["id"].as_str().unwrap_or(""),
-                    value["name"].as_str().unwrap_or(""),
-                    at,
-                );
+                if !task_event {
+                    reasoning.tool_output(
+                        value["id"].as_str().unwrap_or(""),
+                        value["name"].as_str().unwrap_or(""),
+                        at,
+                    );
+                }
                 live.push_tool_output_chunk(
                     value["id"].as_str().unwrap_or(""),
                     value["call"].as_str().unwrap_or(""),
@@ -790,7 +809,9 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                 );
             }
             "tool_result" => {
-                reasoning.tool_result(value["id"].as_str().unwrap_or(""), at);
+                if !task_event {
+                    reasoning.tool_result(value["id"].as_str().unwrap_or(""), at);
+                }
                 if let Some(gremlins::events::EventKind::ToolResult {
                     id, call, status, ..
                 }) = record.as_ref().map(|record| &record.event)
@@ -800,7 +821,9 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
             }
             "stream_reset" => {
                 live.clear_current_turn();
-                reasoning.stream_reset(at);
+                if !task_event {
+                    reasoning.stream_reset(at);
+                }
             }
             "turn_complete" => {
                 let calls: Vec<String> = value["tool_calls"]
@@ -820,7 +843,9 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     }) => Some(totals.clone()),
                     _ => None,
                 };
-                reasoning.turn_complete(calls.len(), usage, at);
+                if !task_event {
+                    reasoning.turn_complete(calls.len(), usage, at);
+                }
             }
             "done" | "ended" => {
                 if !text.is_empty() {
@@ -833,7 +858,9 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     }
                     live.push_response(summary);
                 }
-                reasoning.complete(at);
+                if !task_event {
+                    reasoning.complete(at);
+                }
                 live.finish_turn();
                 live.clear_tool_output();
                 if let Some(reason) = value["reason"].as_str() {

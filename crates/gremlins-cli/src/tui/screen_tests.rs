@@ -55,7 +55,7 @@
     }
 
     #[test]
-    fn reasoning_placeholder_title_gives_way_to_turn_complete_stats() {
+    fn first_reasoning_chunk_shows_body_and_one_header_updated_by_turn_complete() {
         let (mut live_area, mut app) = prompted_chat_test_area();
         app.conversations.begin_session_chat_turn("turn".into());
         super::super::session_chat_events::apply_session_chat_event(
@@ -63,7 +63,7 @@
             &mut live_area,
             &mut Default::default(),
             serde_json::from_value(
-                serde_json::json!({"type":"reasoning_chunk","text":"thinking\n"}),
+                serde_json::json!({"type":"reasoning_chunk","text":"checking dependencies\n"}),
             )
             .unwrap(),
             Some("turn".into()),
@@ -74,18 +74,18 @@
 
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
+        let mut rows = visible.lines();
+        let header = rows.find(|row| row.contains('◈')).expect("reasoning header");
+        assert!(header.contains("clanking · thinking"), "{visible}");
         assert!(
-            visible.contains("clanking · thinking"),
-            "first reasoning chunk should surface the clanking placeholder header.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("thinking"),
-            "first reasoning body should paint beside the placeholder header.\nBuffer:\n{visible}"
+            rows.next()
+                .is_some_and(|row| row.contains("checking dependencies")),
+            "first reasoning body should paint immediately below its header.\nBuffer:\n{visible}"
         );
         assert_eq!(
             visible.matches('◈').count(),
             1,
-            "the placeholder header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
+            "the header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
         );
 
         super::super::session_chat_events::apply_session_chat_event(
@@ -121,9 +121,13 @@
         .unwrap();
         compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
+        let header = visible
+            .lines()
+            .find(|row| row.contains('◈'))
+            .expect("reasoning header");
         assert!(
-            visible.contains("↑100"),
-            "TurnComplete invocation totals should replace the placeholder with the clanking stats title.\nBuffer:\n{visible}"
+            header.contains("↑100"),
+            "TurnComplete invocation totals should update the reasoning header.\nBuffer:\n{visible}"
         );
         assert_eq!(
             visible.matches('◈').count(),

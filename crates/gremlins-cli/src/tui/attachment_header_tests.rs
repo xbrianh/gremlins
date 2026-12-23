@@ -210,6 +210,13 @@
                 let mut frame = record("execution", value);
                 frame["ts"] = serde_json::json!(index as u64 * 1000);
                 render_execution_frame(&mut live, &target, &frame);
+                if frame["event"]["type"] == "stream_reset" {
+                    let reset = rendered_attachment(&mut live, &app);
+                    assert!(reset.contains("waiting for model"), "{reset}");
+                    assert!(!reset.contains("discarded reasoning"), "{reset}");
+                    assert!(!reset.contains("↓~"), "{reset}");
+                    assert!(!reset.contains("∴~"), "{reset}");
+                }
             }
             let running = rendered_attachment(&mut live, &app);
             assert!(running.contains("clanking"), "{running}");

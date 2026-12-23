@@ -185,6 +185,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         return Ok(false);
     }
 
+    let parent_event = context
+        .as_ref()
+        .is_none_or(|context| context.corr_id.task().is_none());
     let at = context.as_ref().map_or_else(Utc::now, |context| context.ts);
     match event {
         gremlins::events::EventKind::TurnStarted { stage_run_id } => {
@@ -193,14 +196,18 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         gremlins::events::EventKind::StreamChunk { text, .. } => {
             log::debug!("StreamChunk len={}", text.len());
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                reasoning.response(&text, at);
+                if parent_event {
+                    reasoning.response(&text, at);
+                }
                 transcript.push_response(&text);
             });
         }
         gremlins::events::EventKind::ReasoningChunk { text, .. } => {
             log::debug!("ReasoningChunk len={}", text.len());
             live_area.with_target_transcript(&session_chat, |_, reasoning| {
-                reasoning.reasoning(&text, at);
+                if parent_event {
+                    reasoning.reasoning(&text, at);
+                }
             });
         }
         gremlins::events::EventKind::ToolOutputChunk {
@@ -215,7 +222,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 text.len()
             );
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                reasoning.tool_output(&id, &name, at);
+                if parent_event {
+                    reasoning.tool_output(&id, &name, at);
+                }
                 transcript.push_tool_output_chunk(&id, &call, &text);
             });
         }
@@ -229,7 +238,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         } => {
             log::debug!("ToolResult id={id} output_len={}", output.len());
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                reasoning.tool_result(&id, at);
+                if parent_event {
+                    reasoning.tool_result(&id, at);
+                }
                 transcript.reconcile_tool_result(&id, &call, &output, status);
             });
         }
@@ -248,7 +259,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
                 transcript.reconcile_response(&text);
                 transcript.reconcile_tool_calls(&tool_calls);
-                reasoning.turn_complete(tool_calls.len(), totals, at);
+                if parent_event {
+                    reasoning.turn_complete(tool_calls.len(), totals, at);
+                }
             });
         }
         gremlins::events::EventKind::Done { text, summary, .. } => {
@@ -265,7 +278,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                         transcript.push_response(&summary);
                     }
                 }
-                reasoning.complete(at);
+                if parent_event {
+                    reasoning.complete(at);
+                }
                 transcript.finish_turn();
                 transcript.clear_tool_output();
             });
@@ -282,7 +297,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             let msg = format!("chat ended: {reason}");
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                reasoning.complete(at);
+                if parent_event {
+                    reasoning.complete(at);
+                }
                 transcript.finish_turn();
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(msg);
@@ -300,7 +317,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             let full = format!("chat error: {msg}");
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                reasoning.complete(at);
+                if parent_event {
+                    reasoning.complete(at);
+                }
                 transcript.finish_turn();
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(full);

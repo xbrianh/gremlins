@@ -14,14 +14,17 @@ use super::{
     motif::glyph,
     render_context::RenderContext,
     theme::DEFAULT_THEME,
-    widgets::{LiveAreaWidget, StreamingWidget, TranscriptWidget},
+    widgets::{LiveAreaWidget, StreamingWidget},
 };
 use crate::presentation::{compact_tokens, elapsed_duration, format_cache_pct};
 
+const BODY_MAX_ROWS: u16 = 5;
+
 #[derive(PartialEq, Eq)]
 struct RunningTool {
-    id: Option<String>,
+    id: String,
     name: String,
+    started: DateTime<Utc>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -44,6 +47,7 @@ struct Turn {
     reasoning_chars: u64,
     response_chars: u64,
     seen_tools: HashSet<String>,
+    finished_tools: HashSet<String>,
 }
 
 enum ReasoningPhase {
@@ -60,7 +64,7 @@ pub(super) struct ReasoningBand {
 
 pub(super) fn new_reasoning_band() -> ReasoningBand {
     ReasoningBand {
-        stream: StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS).with_left_margin(1),
+        stream: StreamingWidget::reasoning(BODY_MAX_ROWS).with_left_margin(1),
         phase: ReasoningPhase::Idle,
     }
 }
@@ -100,7 +104,14 @@ impl ReasoningBand {
             reasoning_chars: 0,
             response_chars: 0,
             seen_tools: HashSet::new(),
+            finished_tools: HashSet::new(),
         });
+    }
+
+    pub(super) fn correction_submitted(&mut self, at: DateTime<Utc>) {
+        if !self.active() {
+            self.start(at);
+        }
     }
 
     fn turn(&mut self, at: DateTime<Utc>) -> &mut Turn {
@@ -134,6 +145,8 @@ impl ReasoningBand {
         at: DateTime<Utc>,
     ) {
         let turn = self.turn(at);
+        turn.seen_tools.clear();
+        turn.finished_tools.clear();
         turn.usage = usage;
         turn.reasoning_chars = 0;
         turn.response_chars = 0;
@@ -149,44 +162,37 @@ impl ReasoningBand {
     }
 
     pub(super) fn tool_output(&mut self, id: &str, name: &str, at: DateTime<Utc>) {
-        if self.turn(at).seen_tools.insert(id.to_owned()) {
-            self.tool_started(name, at);
-            if let Activity::RunningTool { names, .. } = &mut self.turn(at).activity {
-                names.back_mut().expect("just started tool").id = Some(id.to_owned());
-            }
-        }
-    }
-
-    pub(super) fn tool_started(&mut self, name: &str, at: DateTime<Utc>) {
         let turn = self.turn(at);
-        let (mut names, pending) =
-            match std::mem::replace(&mut turn.activity, Activity::WaitingForModel) {
-                Activity::RunningTool { names, pending } => (names, pending),
-                _ => (VecDeque::new(), 1),
-            };
-        names.push_back(RunningTool {
-            id: None,
-            name: name.to_owned(),
-        });
-        turn.activity = Activity::RunningTool { names, pending };
-        turn.activity_started = at;
+        if !turn.seen_tools.insert(id.to_owned()) || turn.finished_tools.contains(id) {
+            return;
+        }
+        if !matches!(turn.activity, Activity::RunningTool { .. }) {
+            turn.activity(
+                Activity::RunningTool {
+                    names: VecDeque::new(),
+                    pending: 0,
+                },
+                at,
+            );
+        }
+        if let Activity::RunningTool { names, pending } = &mut turn.activity {
+            names.push_back(RunningTool {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                started: at,
+            });
+            *pending = (*pending).max(names.len());
+        }
     }
 
     pub(super) fn tool_result(&mut self, id: &str, at: DateTime<Utc>) {
         let turn = self.turn(at);
-        if let Activity::RunningTool { names, .. } = &mut turn.activity {
-            names.retain(|tool| tool.id.as_deref() != Some(id));
+        if !turn.finished_tools.insert(id.to_owned()) {
+            return;
         }
-        self.tool_finished(at);
-    }
-
-    pub(super) fn tool_finished(&mut self, at: DateTime<Utc>) {
-        let turn = self.turn(at);
         if let Activity::RunningTool { names, pending } = &mut turn.activity {
+            names.retain(|tool| tool.id != id);
             *pending = pending.saturating_sub(1);
-            if let Some(index) = names.iter().position(|tool| tool.id.is_none()) {
-                names.remove(index);
-            }
             if *pending == 0 {
                 turn.activity(Activity::WaitingForModel, at);
             }
@@ -197,6 +203,7 @@ impl ReasoningBand {
         let turn = self.turn(at);
         turn.reasoning_chars = 0;
         turn.response_chars = 0;
+        turn.activity(Activity::WaitingForModel, at);
         self.stream.clear();
     }
 
@@ -241,12 +248,9 @@ impl ReasoningBand {
                 } else {
                     gold
                 };
+                let (label, started) = activity_label(turn);
                 spans.push(Span::styled(
-                    format!(
-                        "{} {}",
-                        activity_label(&turn.activity),
-                        elapsed_duration(turn.activity_started, now)
-                    ),
+                    format!("{} {}", label, elapsed_duration(started, now)),
                     activity_style,
                 ));
                 spans.push(Span::styled(
@@ -282,8 +286,14 @@ impl ReasoningBand {
     }
 }
 
-fn activity_label(activity: &Activity) -> String {
-    match activity {
+fn activity_label(turn: &Turn) -> (String, DateTime<Utc>) {
+    let started = match &turn.activity {
+        Activity::RunningTool { names, .. } => names
+            .back()
+            .map_or(turn.activity_started, |tool| tool.started),
+        _ => turn.activity_started,
+    };
+    let label = match &turn.activity {
         Activity::WaitingForModel => "waiting for model".into(),
         Activity::Thinking => "thinking".into(),
         Activity::Writing => "writing".into(),
@@ -292,7 +302,8 @@ fn activity_label(activity: &Activity) -> String {
             Some(tool) if names.len() > 1 => format!("running {} +{}", tool.name, names.len() - 1),
             Some(tool) => format!("running {}", tool.name),
         },
-    }
+    };
+    (label, started)
 }
 
 fn estimated_counter(exact: Option<u64>, estimate: u64) -> String {
@@ -337,11 +348,11 @@ fn usage_segment(turn: &Turn, active: bool) -> String {
 
 impl LiveAreaWidget for ReasoningBand {
     fn size_priority(&self) -> i32 {
-        20
+        self.stream.size_priority()
     }
 
-    fn min_height(&self, width: u16, ctx: &RenderContext) -> u16 {
-        u16::from(width > 1 && self.header(ctx.now).is_some())
+    fn min_height(&self, width: u16, _ctx: &RenderContext) -> u16 {
+        u16::from(width > 1 && (self.active() || self.completed()))
     }
 
     fn desired_height(&self, width: u16, ctx: &RenderContext) -> u16 {
@@ -396,10 +407,8 @@ mod tests {
         Reasoning(&'static str),
         Response(&'static str),
         Usage,
-        Tool(&'static str),
         ToolOutput(&'static str, &'static str),
         ToolResult(&'static str),
-        Finished,
         Complete,
     }
 
@@ -412,6 +421,35 @@ mod tests {
             reasoning_tokens: Some(4),
             turns: 1,
             ..UsageStats::default()
+        };
+        let active_runs = std::collections::HashMap::new();
+        let live_executions = std::collections::HashMap::new();
+        let mut ctx = RenderContext {
+            now: at(0),
+            input: "",
+            queued_texts: Vec::new(),
+            cursor: 0,
+            following_log: None,
+            gremlin_count: "0",
+            background_count: 0,
+            has_running_runs: false,
+            project_name: "",
+            chat_model: None,
+            identity: Default::default(),
+            watch_screen: false,
+            target_is_session_chat: true,
+            chat_run_id: None,
+            conversation_status: super::super::render_context::ConversationStatus::Idle,
+            active_runs: &active_runs,
+            watch_ids: Vec::new(),
+            live_executions: &live_executions,
+            watch_selection: None,
+            watch_following: None,
+            watch_tree: None,
+            watch_follow_error: None,
+            completion_preview: None,
+            tooltip: None,
+            history_search: None,
         };
         let mut band = new_reasoning_band();
         assert!(band.header(at(0)).is_none());
@@ -457,7 +495,7 @@ mod tests {
                 false,
             ),
             (
-                Event::Tool("bash"),
+                Event::ToolOutput("a", "bash"),
                 6,
                 36,
                 "running bash 30s · 36s",
@@ -465,68 +503,28 @@ mod tests {
                 false,
             ),
             (
-                Event::Tool("bash"),
+                Event::ToolOutput("b", "grep"),
                 37,
                 38,
-                "running bash +1 1s · 38s",
-                "↓10 · ∴4",
-                false,
-            ),
-            (
-                Event::Finished,
-                39,
-                39,
-                "running bash 2s · 39s",
-                "↓10 · ∴4",
-                false,
-            ),
-            (
-                Event::Finished,
-                40,
-                70,
-                "waiting for model 30s · 1m10s",
-                "↓10 · ∴4",
-                true,
-            ),
-            (
-                Event::Usage,
-                71,
-                71,
-                "running tools <1s · 1m11s",
-                "↓10 · ∴4",
-                false,
-            ),
-            (
-                Event::ToolOutput("a", "bash"),
-                72,
-                72,
-                "running bash <1s · 1m12s",
-                "↓10 · ∴4",
-                false,
-            ),
-            (
-                Event::ToolOutput("b", "grep"),
-                73,
-                73,
-                "running grep +1 <1s · 1m13s",
+                "running grep +1 1s · 38s",
                 "↓10 · ∴4",
                 false,
             ),
             (
                 Event::ToolResult("b"),
-                74,
-                74,
-                "running bash 1s · 1m14s",
+                39,
+                39,
+                "running bash 33s · 39s",
                 "↓10 · ∴4",
                 false,
             ),
             (
                 Event::ToolResult("a"),
-                75,
-                75,
-                "waiting for model <1s · 1m15s",
+                40,
+                70,
+                "waiting for model 30s · 1m10s",
                 "↓10 · ∴4",
-                false,
+                true,
             ),
             (
                 Event::Usage,
@@ -537,7 +535,7 @@ mod tests {
                 false,
             ),
             (
-                Event::ToolOutput("c", "bash"),
+                Event::ToolOutput("a", "bash"),
                 77,
                 77,
                 "running bash <1s · 1m17s",
@@ -553,7 +551,7 @@ mod tests {
                 false,
             ),
             (
-                Event::ToolResult("c"),
+                Event::ToolResult("a"),
                 79,
                 79,
                 "waiting for model <1s · 1m19s",
@@ -575,14 +573,16 @@ mod tests {
                 Event::Reasoning(text) => band.reasoning(text, at(time)),
                 Event::Response(text) => band.response(text, at(time)),
                 Event::Usage => band.turn_complete(2, Some(usage.clone()), at(time)),
-                Event::Tool(name) => band.tool_started(name, at(time)),
                 Event::ToolOutput(id, name) => band.tool_output(id, name, at(time)),
                 Event::ToolResult(id) => band.tool_result(id, at(time)),
-                Event::Finished => band.tool_finished(at(time)),
                 Event::Complete => band.complete(at(time)),
             }
-            let header = band.header(at(now)).unwrap();
-            let text = header.to_string();
+            let area = Rect::new(0, 0, 200, 1);
+            let mut buf = Buffer::empty(area);
+            ctx.now = at(now);
+            band.render(area, &mut buf, &ctx);
+            let row = (0..200).map(|x| buf[(x, 0)].symbol()).collect::<String>();
+            let text = row.trim_start();
             assert!(text.starts_with("◈ "), "{text}");
             assert!(text.contains(activity), "{text}: expected {activity}");
             assert!(text.contains(counts), "{text}: expected {counts}");
@@ -591,24 +591,22 @@ mod tests {
                 assert!(!glyph::SPINNER.iter().any(|frame| text.contains(frame)));
                 assert!(!text.contains('~'));
             } else {
-                let style = header.spans[2].style;
+                let prefix = row.split_once(activity).unwrap().0;
+                let cell = &buf[(prefix.chars().count() as u16, 0)];
                 assert_eq!(
-                    style.fg,
-                    Some(if stale {
+                    cell.fg,
+                    if stale {
                         DEFAULT_THEME.subtle
                     } else {
                         DEFAULT_THEME.heading_primary
-                    })
+                    }
                 );
-                assert_eq!(style.add_modifier.contains(Modifier::BOLD), !stale);
+                assert_eq!(cell.modifier.contains(Modifier::BOLD), !stale);
             }
-            let area = Rect::new(0, 0, 200, 1);
-            let mut buf = Buffer::empty(area);
-            Paragraph::new(header).render(area, &mut buf);
-            assert_eq!(buf[(0, 0)].symbol(), "◈");
-            assert_eq!(buf[(0, 0)].fg, DEFAULT_THEME.chrome);
-            assert_eq!(buf[(2, 0)].fg, DEFAULT_THEME.heading_primary);
-            assert!(buf[(2, 0)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buf[(1, 0)].symbol(), "◈");
+            assert_eq!(buf[(1, 0)].fg, DEFAULT_THEME.chrome);
+            assert_eq!(buf[(3, 0)].fg, DEFAULT_THEME.heading_primary);
+            assert!(buf[(3, 0)].modifier.contains(Modifier::BOLD));
         }
     }
 
