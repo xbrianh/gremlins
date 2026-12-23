@@ -242,6 +242,8 @@ mod resume;
 mod resume_history_fixture;
 #[cfg(test)]
 pub(in crate::executor) use resume_history_fixture::AttemptPin;
+#[cfg(test)]
+pub(in crate::executor::ownership) use resume_history_fixture::TerminalObservation;
 mod revision;
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {

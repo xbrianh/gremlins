@@ -5,9 +5,9 @@ use std::{fmt, fs, path::Path};
 
 use serde_json::{json, Map, Value};
 
-use super::Gremlin;
+use super::{Gremlin, ACTIVE_INVOCATIONS};
 use crate::executor::state::contracts::ArtifactRead;
-use crate::executor::state::AttemptPin;
+use crate::executor::state::{AttemptPin, TerminalObservation};
 
 #[derive(PartialEq, Eq)]
 pub(in crate::executor) struct EnclosingValues {
@@ -55,7 +55,107 @@ fn project(pin: &AttemptPin) -> Map<String, Value> {
     super::history::materialize_observation(reader.observe_checkpoint())
 }
 
+fn is_terminal_patch(bytes: &[u8]) -> Result<bool, serde_json::Error> {
+    let candidate: Map<String, Value> = serde_json::from_slice(bytes)?;
+    Ok(candidate
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|exit| {
+            candidate.get("status").and_then(Value::as_str)
+                == Some(if exit == 0 { "done" } else { "stopped" })
+        })
+        && candidate.get("ended_at").is_some_and(Value::is_string)
+        && !candidate.contains_key(ACTIVE_INVOCATIONS))
+}
+
 impl AttemptPin {
+    pub(in crate::executor) fn arrange_terminal_patch_failure(&self) -> TerminalObservation {
+        self.register_terminal_patch_failure(is_terminal_patch)
+    }
+
+    pub(in crate::executor) fn assert_terminal(&self, status: &str, exit: i64) {
+        let record = self.strict_checkpoint_object();
+        assert_eq!(record.get("status").and_then(Value::as_str), Some(status));
+        assert_eq!(record.get("exit_code").and_then(Value::as_i64), Some(exit));
+        assert!(!record.contains_key(ACTIVE_INVOCATIONS));
+    }
+
+    pub(in crate::executor) fn assert_terminal_end_time(&self) {
+        assert!(self
+            .strict_checkpoint_object()
+            .get("ended_at")
+            .is_some_and(Value::is_string));
+    }
+
+    pub(in crate::executor) fn assert_nonterminal(&self) {
+        let record = self.strict_checkpoint_object();
+        assert!(record.get("exit_code").is_none_or(Value::is_null));
+        assert!(record.get("ended_at").is_none_or(Value::is_null));
+        assert_ne!(record.get("status").and_then(Value::as_str), Some("done"));
+        assert_ne!(
+            record.get("status").and_then(Value::as_str),
+            Some("stopped")
+        );
+    }
+
+    pub(in crate::executor) fn assert_recorded_project_root(&self, expected: &str) {
+        let record = self.strict_checkpoint_object();
+        assert_eq!(record.get("project_root"), Some(&json!(expected)));
+    }
+
+    pub(in crate::executor) fn assert_recorded_running(&self) {
+        let record = self.strict_checkpoint_object();
+        assert_eq!(record.get("status"), Some(&json!("running")));
+    }
+
+    pub(in crate::executor) fn assert_recorded_log_level(&self, expected: &str) {
+        let record = self.strict_checkpoint_object();
+        assert_eq!(record.get("log_level"), Some(&json!(expected)));
+    }
+
+    pub(in crate::executor) fn assert_recorded_stopped(&self) {
+        let record = self.strict_checkpoint_object();
+        assert_eq!(record.get("status"), Some(&json!("stopped")));
+    }
+
+    pub(in crate::executor) fn assert_model_selection(
+        &self,
+        model: &str,
+        model_override: &str,
+        metadata: &Value,
+    ) {
+        let record = self.strict_checkpoint_object();
+        assert_eq!(record.get("model"), Some(&json!(model)));
+        assert_eq!(record.get("model_override"), Some(&json!(model_override)));
+        assert_eq!(record.get("metadata"), Some(metadata));
+    }
+
+    pub(in crate::executor) fn assert_done(&self) {
+        assert_eq!(
+            self.strict_checkpoint_object().get("status"),
+            Some(&json!("done"))
+        );
+    }
+
+    pub(in crate::executor) fn seed_selection_profile(&self, profile: Option<&str>) {
+        let mut record = self.strict_checkpoint_object();
+        match profile {
+            Some(profile) => {
+                record.insert("model_selection_profile".into(), json!(profile));
+            }
+            None => {
+                record.remove("model_selection_profile");
+            }
+        }
+        self.write_checkpoint_object(&record)
+            .expect("write selection profile");
+    }
+
+    pub(in crate::executor) fn assert_null_selection_profile(&self) {
+        let record = self.strict_checkpoint_object();
+        assert_eq!(record.get("model_selection_profile"), Some(&Value::Null));
+    }
+
     pub(in crate::executor) fn assert_history(&self, snapshots: &[&[u8]]) {
         let record = self.strict_checkpoint_object();
         let history = record

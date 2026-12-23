@@ -11,9 +11,7 @@ use std::sync::{
 
 use tokio::sync::Notify;
 
-use serde_json::{json, Map, Value};
-
-use crate::executor::gremlin::TEST_ACTIVE_INVOCATIONS as ACTIVE_INVOCATIONS;
+use serde_json::{Map, Value};
 
 use super::{
     blob_names,
@@ -239,8 +237,11 @@ impl AttemptPin {
         self.register_terminal(TerminalFault::None, false)
     }
 
-    pub(in crate::executor) fn arrange_terminal_patch_failure(&self) -> TerminalObservation {
-        self.register_terminal(TerminalFault::Patch, false)
+    pub(in crate::executor::ownership) fn register_terminal_patch_failure(
+        &self,
+        predicate: fn(&[u8]) -> Result<bool, serde_json::Error>,
+    ) -> TerminalObservation {
+        self.register_terminal(TerminalFault::Patch(predicate), false)
     }
 
     pub(in crate::executor) fn arrange_terminal_marker_failure(&self) -> TerminalObservation {
@@ -295,30 +296,6 @@ impl AttemptPin {
         );
     }
 
-    pub(in crate::executor) fn assert_terminal(&self, status: &str, exit: i64) {
-        let record = strict_record(&self.directory);
-        assert_eq!(record.get("status").and_then(Value::as_str), Some(status));
-        assert_eq!(record.get("exit_code").and_then(Value::as_i64), Some(exit));
-        assert!(!record.contains_key(ACTIVE_INVOCATIONS));
-    }
-
-    pub(in crate::executor) fn assert_terminal_end_time(&self) {
-        assert!(strict_record(&self.directory)
-            .get("ended_at")
-            .is_some_and(Value::is_string));
-    }
-
-    pub(in crate::executor) fn assert_nonterminal(&self) {
-        let record = strict_record(&self.directory);
-        assert!(record.get("exit_code").is_none_or(Value::is_null));
-        assert!(record.get("ended_at").is_none_or(Value::is_null));
-        assert_ne!(record.get("status").and_then(Value::as_str), Some("done"));
-        assert_ne!(
-            record.get("status").and_then(Value::as_str),
-            Some("stopped")
-        );
-    }
-
     pub(in crate::executor) fn assert_no_finished_marker(&self) {
         let store = FileSystemStateStore::from_path(self.directory.clone());
         assert!(!store
@@ -331,26 +308,6 @@ impl AttemptPin {
         let record = strict_record(&directory);
         assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
         Self { directory }
-    }
-
-    pub(in crate::executor) fn assert_recorded_project_root(&self, expected: &str) {
-        let record = strict_record(&self.directory);
-        assert_eq!(record.get("project_root"), Some(&json!(expected)));
-    }
-
-    pub(in crate::executor) fn assert_recorded_running(&self) {
-        let record = strict_record(&self.directory);
-        assert_eq!(record.get("status"), Some(&json!("running")));
-    }
-
-    pub(in crate::executor) fn assert_recorded_log_level(&self, expected: &str) {
-        let record = strict_record(&self.directory);
-        assert_eq!(record.get("log_level"), Some(&json!(expected)));
-    }
-
-    pub(in crate::executor) fn assert_recorded_stopped(&self) {
-        let record = strict_record(&self.directory);
-        assert_eq!(record.get("status"), Some(&json!("stopped")));
     }
 
     pub(in crate::executor) fn assert_worker_backing(&self, state: &dyn StateStore) {
@@ -396,25 +353,6 @@ impl AttemptPin {
             .expect("remove existing definition mirror");
     }
 
-    pub(in crate::executor) fn assert_model_selection(
-        &self,
-        model: &str,
-        model_override: &str,
-        metadata: &Value,
-    ) {
-        let record = strict_record(&self.directory);
-        assert_eq!(record.get("model"), Some(&json!(model)));
-        assert_eq!(record.get("model_override"), Some(&json!(model_override)));
-        assert_eq!(record.get("metadata"), Some(metadata));
-    }
-
-    pub(in crate::executor) fn assert_done(&self) {
-        assert_eq!(
-            strict_record(&self.directory).get("status"),
-            Some(&json!("done"))
-        );
-    }
-
     pub(in crate::executor) fn assert_finished_file(&self) {
         assert!(self
             .directory
@@ -451,24 +389,6 @@ impl AttemptPin {
         RecordSnapshot { bytes }
     }
 
-    pub(in crate::executor) fn seed_selection_profile(&self, profile: Option<&str>) {
-        let mut record = strict_record(&self.directory);
-        match profile {
-            Some(profile) => {
-                record.insert("model_selection_profile".into(), json!(profile));
-            }
-            None => {
-                record.remove("model_selection_profile");
-            }
-        }
-        durable::write_state(&self.directory, &record).expect("write selection profile");
-    }
-
-    pub(in crate::executor) fn assert_null_selection_profile(&self) {
-        let record = strict_record(&self.directory);
-        assert_eq!(record.get("model_selection_profile"), Some(&Value::Null));
-    }
-
     pub(in crate::executor) fn seed_acceptance_history(&self) {
         fs::write(
             self.directory.join("artifacts/acceptance-history"),
@@ -486,10 +406,10 @@ impl AttemptPin {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum TerminalFault {
     None,
-    Patch,
+    Patch(fn(&[u8]) -> Result<bool, serde_json::Error>),
     Marker,
 }
 
@@ -595,20 +515,10 @@ pub(super) fn observe_checkpoint(root: &Path, bytes: &[u8]) -> Result<(), StateE
     let Some(state) = observation(root) else {
         return Ok(());
     };
-    if state.fault != TerminalFault::Patch {
+    let TerminalFault::Patch(predicate) = state.fault else {
         return Ok(());
-    }
-    let candidate: Map<String, Value> = serde_json::from_slice(bytes)?;
-    let terminal = candidate
-        .get("exit_code")
-        .and_then(Value::as_i64)
-        .is_some_and(|exit| {
-            candidate.get("status").and_then(Value::as_str)
-                == Some(if exit == 0 { "done" } else { "stopped" })
-        })
-        && candidate.get("ended_at").is_some_and(Value::is_string)
-        && !candidate.contains_key(ACTIVE_INVOCATIONS);
-    if terminal {
+    };
+    if predicate(bytes)? {
         return Err(injected_terminal_error("patch"));
     }
     Ok(())
@@ -620,7 +530,7 @@ pub(super) fn observe_publication(root: &Path, name: &str) -> Result<(), StateEr
     };
     if name == FINISHED_MARKER {
         state.marker_attempts.fetch_add(1, Ordering::SeqCst);
-        if state.fault == TerminalFault::Marker {
+        if matches!(state.fault, TerminalFault::Marker) {
             return Err(injected_terminal_error("marker"));
         }
     }
