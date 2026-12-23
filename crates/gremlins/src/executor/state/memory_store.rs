@@ -4,19 +4,19 @@ use super::blob_names::{replacement_blob_name, REGISTRY};
 use super::contracts::{
     check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BindingInputs,
     BindingSelection, BlockingWriters, CancellationToken, CheckpointAppend, CheckpointDestination,
-    CheckpointInitialization, CheckpointObservation, CheckpointRecovery, CheckpointReplacement,
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DeletionCandidate,
-    DurableCheckpointReplacement, FileMetadataAccess, LockedCheckpoint, LockedNamespace,
-    LockedRegistry, MetadataObservation, PayloadAccess, PayloadObservation, PreparedNamespace,
-    RegisteredCheckpointWriter, RegistryObservation, ReservedStream, StagedBindingNamespace,
-    StateError, StateStore, StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX,
-    STREAM_PART_SIZE,
+    CheckpointInitialization, CheckpointObservation, CheckpointReplacement, CheckpointSnapshot,
+    CheckpointVersion, CheckpointWrite, DeletionCandidate, DurableCheckpointReplacement,
+    FileMetadataAccess, LockedCheckpoint, LockedNamespace, LockedRegistry, MetadataObservation,
+    PayloadAccess, PayloadObservation, PreparedNamespace, RegisteredCheckpointWriter,
+    RegistryObservation, ReservedStream, StagedBindingNamespace, StateError, StateStore,
+    StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
 };
 use super::contracts::{EditableCheckpoint, ProtectedCheckpointEdit};
 use super::*;
 use crate::artifacts::uri::Uri;
 use crate::executor::protected_publication::{
-    DurablePlacement, DurablePublication, SuccessorPlacement, SuccessorPublication,
+    DurableInstall, DurablePlacement, DurablePublication, ProtectedNamespace, ProtectedRecovery,
+    SuccessorPlacement, SuccessorPublication,
 };
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::{Mutex as PublicationGate, OwnedMutexGuard};
@@ -172,31 +172,6 @@ fn prepare_fork_definitions(
         destination
             .blobs
             .insert("definition.json".into(), bytes.clone());
-    }
-    Ok(())
-}
-
-fn validate_predecessor(data: &MemoryData) -> Result<(), StateError> {
-    match data.state.get("definition_revision") {
-        Some(Value::String(id)) => {
-            let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
-            if !data.blobs.contains_key(&name) {
-                return Err(StateError::Other(
-                    "failed to read predecessor definition: selected archive is missing".into(),
-                ));
-            }
-        }
-        Some(_) => {
-            return Err(StateError::Other(
-                "invalid definition_revision: expected a string".into(),
-            ));
-        }
-        None if data.blobs.contains_key("definition.json") => {
-            return Err(StateError::Other(
-                "saved definition has no committed revision".into(),
-            ));
-        }
-        None => (),
     }
     Ok(())
 }
@@ -787,8 +762,8 @@ impl StateStore for MemoryStore {
             },
         )))
     }
-    fn recover_checkpoint(&self) -> Result<CheckpointRecovery, StateError> {
-        Ok(CheckpointRecovery::Clean)
+    fn begin_checkpoint_recovery(&self) -> Result<ProtectedRecovery<'_>, StateError> {
+        Ok(ProtectedRecovery::clean())
     }
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
         self.0
@@ -955,7 +930,7 @@ impl StateStore for MemoryStore {
     ) -> Result<String, Box<dyn std::error::Error>> {
         Ok(binary_data_uri(bytes))
     }
-    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+    async fn begin_namespace(&self) -> Result<ProtectedNamespace<'_>, StateError> {
         let gate = self.3.clone().lock_owned().await;
         let checkpoint = {
             let selection = self.2.lock().unwrap();
@@ -967,12 +942,12 @@ impl StateStore for MemoryStore {
             }
             self.0.lock().unwrap().checkpoint()?
         };
-        Ok(Box::new(MemoryNamespace {
+        Ok(ProtectedNamespace::ready(Box::new(MemoryNamespace {
             store: self,
             checkpoint,
             prefixes: Vec::new(),
             _gate: gate,
-        }))
+        })))
     }
 
     async fn observe_binding_source(
@@ -1001,22 +976,40 @@ struct MemoryDurablePlacement<'a> {
     replacement: &'a DurableCheckpointReplacement,
 }
 
-impl DurablePlacement for MemoryDurablePlacement<'_> {
-    fn install(self: Box<Self>) -> Result<CheckpointWrite, StateError> {
+impl<'a> DurablePlacement<'a> for MemoryDurablePlacement<'a> {
+    fn install(self: Box<Self>) -> Result<DurableInstall<'a>, StateError> {
         let Self { store, replacement } = *self;
         let selection = store.2.lock().unwrap();
         if !selection
             .as_ref()
             .is_some_and(|backing| Arc::ptr_eq(&backing.data, &store.0))
         {
-            return Ok(CheckpointWrite::Conflict);
+            return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
         }
         let mut data = store.0.lock().unwrap();
         let next: Map<String, Value> = serde_json::from_slice(replacement.checkpoint())?;
         if !replacement.expected().matches(data.checkpoint()?.bytes()) {
-            return Ok(CheckpointWrite::Conflict);
+            return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
         }
-        validate_predecessor(&data)?;
+        match replacement
+            .predecessor()
+            .map_err(|error| StateError::Other(error.into()))?
+        {
+            Some(id) => {
+                let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
+                if !data.blobs.contains_key(&name) {
+                    return Err(StateError::Other(
+                        "failed to read predecessor definition: selected archive is missing".into(),
+                    ));
+                }
+            }
+            None if data.blobs.contains_key("definition.json") => {
+                return Err(StateError::Other(
+                    "saved definition has no committed revision".into(),
+                ));
+            }
+            None => (),
+        }
         let archive = replacement
             .payload()
             .map(|payload| {
@@ -1046,7 +1039,7 @@ impl DurablePlacement for MemoryDurablePlacement<'_> {
         if replacement.deletion().is_some() {
             data.blobs.remove(super::contracts::FINISHED_MARKER);
         }
-        Ok(CheckpointWrite::Applied)
+        Ok(DurableInstall::Written(CheckpointWrite::Applied))
     }
 }
 
@@ -1122,7 +1115,9 @@ mod deletion_tests {
     #[tokio::test]
     async fn opening_observes_without_acquiring_the_publication_gate() {
         let memory = MemoryStore::default();
-        let _busy = memory.lock_namespace().await.unwrap();
+        let _busy = crate::executor::gremlin::Gremlin::acquire_namespace(&memory)
+            .await
+            .unwrap();
         let candidate = memory.opening_candidate().unwrap();
         assert_eq!(candidate.checkpoint().bytes(), b"{}");
         assert!(candidate.into_store().is_ok());

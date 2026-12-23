@@ -162,7 +162,7 @@ async fn memory_namespace_resolves_base_bindings_at_publication() {
             binding: "opaque:selected".into(),
         },
     ];
-    let namespace = memory.lock_namespace().await.unwrap();
+    let namespace = Gremlin::acquire_namespace(&memory).await.unwrap();
     let checkpoint = namespace.read_checkpoint().unwrap();
     crate::executor::gremlin::bind(&memory, "late", "opaque:late-insertion")
         .await
@@ -427,10 +427,42 @@ fn publication_contract_for_filesystem_and_memory() {
         assert_eq!(materialize_history(restarted.as_ref()), committed);
         assert_eq!(read_definition(restarted.as_ref()), bytes);
         assert_eq!(
-            restarted.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(restarted.as_ref()).unwrap(),
             CheckpointRecovery::Clean
         );
         assert_eq!(materialize_history(restarted.as_ref()), committed);
+
+        let snapshot = restarted.read_checkpoint().unwrap();
+        let mut seeded = snapshot.decode_object().unwrap();
+        seeded.insert(
+            "definition_revision".into(),
+            Value::String("missing-predecessor".into()),
+        );
+        assert_checkpoint_replaced(restarted.as_ref(), snapshot.version(), &seeded);
+        let baseline = restarted.read_checkpoint().unwrap();
+        let expected = read_planning_state(restarted.as_ref()).unwrap();
+        let fields =
+            Map::from_iter([("definition_revision".into(), Value::String(revision.into()))]);
+        assert!(crate::executor::gremlin::publication::resume(
+            restarted.as_ref(),
+            &expected,
+            &fields,
+            Some(b"replacement hiding the missing predecessor"),
+            &Map::new(),
+        )
+        .is_err());
+        assert_eq!(
+            restarted.read_checkpoint().unwrap().bytes(),
+            baseline.bytes()
+        );
+        assert_eq!(
+            restarted.read_blob("definition.json").unwrap(),
+            b"stale alias"
+        );
+        assert_eq!(
+            read_definition_archive(restarted.as_ref(), revision).unwrap(),
+            bytes,
+        );
     }
 }
 
@@ -860,7 +892,7 @@ impl CommittedHistory {
     }
 
     async fn verify_original(&self, store: &dyn StateStore) {
-        let mut locked = store.lock_namespace().await.unwrap();
+        let mut locked = Gremlin::acquire_namespace(store).await.unwrap();
         self.assert_observation(locked.as_mut(), &self.original);
         let mut full = self.original.clone();
         full.extend_from_slice(Self::IGNORED);
@@ -873,7 +905,7 @@ impl CommittedHistory {
     }
 
     async fn verify_changed(&self, store: &dyn StateStore) {
-        let mut locked = store.lock_namespace().await.unwrap();
+        let mut locked = Gremlin::acquire_namespace(store).await.unwrap();
         self.assert_observation(locked.as_mut(), &self.changed);
     }
 
@@ -922,7 +954,7 @@ fn committed_history_publication_rejects_stale_observations() {
             );
             assert!(!attempt_dir_path(id, 2).exists());
             let fixture = CommittedHistory::setup(&filesystem, clean).await;
-            let mut locked = filesystem.lock_namespace().await.unwrap();
+            let mut locked = Gremlin::acquire_namespace(&filesystem).await.unwrap();
             fixture.assert_observation(locked.as_mut(), &fixture.original);
             drop(locked);
             install_history_bytes(&filesystem, &fixture.raw, 0, &fixture.changed);
@@ -950,7 +982,7 @@ fn committed_history_publication_rejects_stale_observations() {
             let fixture = CommittedHistory::setup(&memory, clean).await;
             let (_, companions) =
                 prepare_rewind_destination(&fixture.expected, &fixture.expected, None).unwrap();
-            let mut locked = memory.lock_namespace().await.unwrap();
+            let mut locked = Gremlin::acquire_namespace(&memory).await.unwrap();
             fixture.assert_observation(locked.as_mut(), &fixture.original);
             install_history_bytes(&memory, &fixture.raw, 0, &fixture.changed);
             assert_eq!(memory.read_checkpoint().unwrap().bytes(), fixture.raw);
@@ -1161,7 +1193,7 @@ async fn memory_deletion_cannot_unlink_a_promoted_successor() {
     let memory = MemoryStore::default();
     let candidate = memory.deletion_candidates().next().unwrap().unwrap();
     let opening = memory.opening_candidate().unwrap();
-    let namespace = memory.lock_namespace().await.unwrap();
+    let namespace = Gremlin::acquire_namespace(&memory).await.unwrap();
     let successor = Gremlin::publish_successor(
         namespace
             .begin_successor(
@@ -1179,13 +1211,11 @@ async fn memory_deletion_cannot_unlink_a_promoted_successor() {
         "equal bytes cannot authorize a successor"
     );
     assert!(memory.opening_candidate().is_err());
-    assert!(memory.lock_namespace().await.is_err());
-    let replacement = contracts::DurableCheckpointReplacement::new(
-        memory.read_checkpoint().unwrap().version().clone(),
-        b"{}".to_vec(),
-        None,
-        None,
-    );
+    assert!(Gremlin::acquire_namespace(&memory).await.is_err());
+    let snapshot = memory.read_checkpoint().unwrap();
+    let (_, predecessor) = Gremlin::decode_live_predecessor(&snapshot).unwrap();
+    let replacement =
+        contracts::DurableCheckpointReplacement::new(predecessor, b"{}".to_vec(), None, None);
     assert_eq!(
         Gremlin::publish_durable(memory.begin_durable_replacement(&replacement).unwrap()).unwrap(),
         contracts::CheckpointWrite::Conflict,
@@ -1201,7 +1231,7 @@ async fn memory_deletion_cannot_unlink_a_promoted_successor() {
         .remove()
         .unwrap();
     assert!(memory.fresh_opener()().is_none());
-    assert!(reopened.lock_namespace().await.is_err());
+    assert!(Gremlin::acquire_namespace(&reopened).await.is_err());
     assert!(reopened.opening_candidate().is_err());
     assert_eq!(reopened.read_checkpoint().unwrap().bytes(), successor_bytes);
 }

@@ -99,11 +99,7 @@ pub(in crate::executor) fn prepare_rewind_destination(
     planned: &serde_json::Map<String, Value>,
     replacement: Option<&[u8]>,
 ) -> Result<(Vec<u8>, state::contracts::NamespaceCompanions), String> {
-    let predecessor = match expected.get("definition_revision") {
-        Some(Value::String(id)) => Some(id.clone()),
-        Some(_) => return Err("invalid definition_revision: expected a string".into()),
-        None => None,
-    };
+    let predecessor = Gremlin::select_predecessor(expected)?;
     let mut destination = planned.clone();
     destination.remove(state::contracts::ACTIVE_INVOCATIONS);
     for field in ["definition_revision", "definition_history"] {
@@ -139,7 +135,7 @@ pub(in crate::executor) async fn publish_rewind(
     checkpoint: &[u8],
     companions: &state::contracts::NamespaceCompanions,
 ) -> Result<Box<dyn state::contracts::StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-    let mut namespace = source.lock_namespace().await?;
+    let mut namespace = Gremlin::acquire_namespace(source).await?;
     let observed = history::locked_planning_projection(namespace.as_mut())?;
     if &observed != expected {
         return Err("resume conflict: state changed since planning".into());
@@ -193,10 +189,8 @@ impl Gremlin {
                 )),
             )));
         }
-        let recovery =
-            self.state.as_ref().recover_checkpoint().map_err(|error| {
-                ClaimedRecoveryError(RecoveryFailure::Recovery(error.to_string()))
-            })?;
+        let recovery = Self::recover_checkpoint(self.state.as_ref())
+            .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Recovery(error.to_string())))?;
         match recovery {
             state::contracts::CheckpointRecovery::Clean => Ok(self),
             state::contracts::CheckpointRecovery::Recovered => {

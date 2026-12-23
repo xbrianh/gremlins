@@ -227,10 +227,11 @@ impl ReservedDeletion {
     pub(in crate::executor) const FINISHED: Self = Self(());
 }
 
-/// A complete executor-planned publication on one exact checkpoint version.
+/// A complete executor-planned publication retaining the original checkpoint's
+/// inseparable exact version and deferred physical predecessor requirement.
 #[derive(Debug)]
 pub struct DurableCheckpointReplacement {
-    expected: CheckpointVersion,
+    predecessor: crate::executor::protected_publication::VersionedPredecessor,
     checkpoint: Vec<u8>,
     payload: Option<DefinitionRevisionPayload>,
     deletion: Option<ReservedDeletion>,
@@ -238,13 +239,13 @@ pub struct DurableCheckpointReplacement {
 
 impl DurableCheckpointReplacement {
     pub(in crate::executor) fn new(
-        expected: CheckpointVersion,
+        predecessor: crate::executor::protected_publication::VersionedPredecessor,
         checkpoint: Vec<u8>,
         payload: Option<DefinitionRevisionPayload>,
         deletion: Option<ReservedDeletion>,
     ) -> Self {
         Self {
-            expected,
+            predecessor,
             checkpoint,
             payload,
             deletion,
@@ -252,7 +253,14 @@ impl DurableCheckpointReplacement {
     }
 
     pub(super) fn expected(&self) -> &CheckpointVersion {
-        &self.expected
+        self.predecessor.expected()
+    }
+    pub(super) fn predecessor(&self) -> Result<Option<&str>, &str> {
+        self.predecessor
+            .requirement()
+            .as_ref()
+            .map(|id| id.as_deref())
+            .map_err(String::as_str)
     }
     pub(super) fn checkpoint(&self) -> &[u8] {
         &self.checkpoint
@@ -998,10 +1006,12 @@ pub trait StateStore: Send + Sync + Debug {
         replacement: &'a DurableCheckpointReplacement,
     ) -> Result<crate::executor::protected_publication::DurablePublication<'a>, StateError>;
 
-    /// Settle interrupted durable checkpoint publication on this exact backing.
-    /// `Recovered` invalidates observations predating recovery; errors imply
-    /// neither `Clean` nor `Recovered`.
-    fn recover_checkpoint(&self) -> Result<CheckpointRecovery, StateError>;
+    /// Retain protected physical recovery evidence on this exact backing.
+    /// Only Gremlin can interpret and settle it; dropping grants no authority
+    /// and performs no settlement. Protection covers decisions and physical work.
+    fn begin_checkpoint_recovery(
+        &self,
+    ) -> Result<crate::executor::protected_publication::ProtectedRecovery<'_>, StateError>;
 
     /// Block and read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.
@@ -1134,9 +1144,12 @@ pub trait StateStore: Send + Sync + Debug {
         remove_blob: &str,
     ) -> Result<BindingSource, Box<dyn std::error::Error>>;
 
-    /// Protect this exact namespace observation after recovery until consumed or dropped.
-    /// Acquisition must not select a different source backing.
-    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError>;
+    /// Begin protected acquisition on this exact backing without reselection.
+    /// Only Gremlin can settle the paired recovery evidence and consume the
+    /// post-settlement capture. Failure yields no namespace or successor authority.
+    async fn begin_namespace(
+        &self,
+    ) -> Result<crate::executor::protected_publication::ProtectedNamespace<'_>, StateError>;
 
     /// Observe removable physical namespaces retained by this backing.
     /// Each entry is independent; observing or dropping it never mutates storage.

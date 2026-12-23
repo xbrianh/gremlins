@@ -10,9 +10,7 @@ use crate::executor::state::{
 };
 
 pub(in crate::executor) fn initialize(store: &dyn StateStore, bytes: &[u8]) -> Result<(), String> {
-    store
-        .recover_checkpoint()
-        .map_err(|error| error.to_string())?;
+    super::Gremlin::recover_checkpoint(store).map_err(|error| error.to_string())?;
     publish(store, None, &Map::new(), Some(bytes), &Map::new(), None)
 }
 
@@ -38,9 +36,7 @@ pub(in crate::executor) fn resume(
     bytes: Option<&[u8]>,
     metadata: &Map<String, Value>,
 ) -> Result<(), String> {
-    store
-        .recover_checkpoint()
-        .map_err(|error| error.to_string())?;
+    super::Gremlin::recover_checkpoint(store).map_err(|error| error.to_string())?;
     publish(
         store,
         Some(expected),
@@ -69,9 +65,8 @@ fn publish(
     } else {
         store.read_checkpoint().map_err(|error| error.to_string())?
     };
-    let mut destination = snapshot
-        .decode_object()
-        .map_err(|error| error.to_string())?;
+    let (mut destination, predecessor) =
+        super::Gremlin::decode_live_predecessor(&snapshot).map_err(|error| error.to_string())?;
     destination.extend(fields.clone());
     let payload = bytes
         .map(|bytes| {
@@ -81,7 +76,7 @@ fn publish(
         .transpose()?;
     insert_publication_id(&mut destination)?;
     let replacement = DurableCheckpointReplacement::new(
-        snapshot.version().clone(),
+        predecessor,
         serde_json::to_vec(&destination).map_err(|error| error.to_string())?,
         payload,
         deletion,
@@ -100,7 +95,7 @@ fn publish(
 
 pub(super) fn insert_publication_id(state: &mut Map<String, Value>) -> Result<(), String> {
     state.insert(
-        state::PUBLICATION_ID.into(),
+        crate::executor::protected_publication::PUBLICATION_ID.into(),
         Value::String(state::secure_token_hex(16).map_err(|e| e.to_string())?),
     );
     Ok(())

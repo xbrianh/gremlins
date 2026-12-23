@@ -1,4 +1,6 @@
-//! Lock-scoped resume publication with a durable commit-aware recovery journal.
+//! Locked physical publication and journal evidence for Gremlin-owned settlement.
+//! Recovery continuations retain the journal's exact directory without interpreting
+//! checkpoint fields; the protected envelope retains exclusion through settlement.
 use std::fs;
 use std::path::Path;
 
@@ -6,15 +8,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::blob_names::definition_archive_name;
-use super::contracts::{
-    CheckpointRecovery, CheckpointWrite, DurableCheckpointReplacement, StateError,
-};
+use super::contracts::{CheckpointWrite, DurableCheckpointReplacement, StateError};
 use super::durable::{
     acquire_lock, parent_is_state_root, physical_family, read_state_json, resume_write_failure,
     stage, strip_attempt_suffix, sync_dir,
 };
-use super::revision::PUBLICATION_ID;
-use crate::executor::protected_publication::{DurablePlacement, DurablePublication, FamilyScan};
+use crate::executor::protected_publication::{
+    DurableInstall, DurablePlacement, DurablePublication, FamilyScan, ProtectedRecovery,
+    RecoveryPacket, RecoveryRepair,
+};
 
 const JOURNAL: &str = ".resume-model-recovery.json";
 
@@ -95,35 +97,33 @@ struct Placement<'a> {
     replacement: &'a DurableCheckpointReplacement,
 }
 
-impl DurablePlacement for Placement<'_> {
-    fn install(self: Box<Self>) -> Result<CheckpointWrite, StateError> {
+impl<'a> DurablePlacement<'a> for Placement<'a> {
+    fn install(self: Box<Self>) -> Result<DurableInstall<'a>, StateError> {
         (*self).install_locked().map_err(StateError::Other)
     }
 }
 
-impl Placement<'_> {
-    fn install_locked(self) -> Result<CheckpointWrite, String> {
+impl<'a> Placement<'a> {
+    fn install_locked(self) -> Result<DurableInstall<'a>, String> {
         let dir = self.dir;
         let replacement = self.replacement;
         let original = fs::read(dir.join("state.json")).map_err(|e| e.to_string())?;
-        let state: Map<String, Value> =
-            serde_json::from_slice(&original).map_err(|e| e.to_string())?;
+        let _: Map<String, Value> = serde_json::from_slice(&original).map_err(|e| e.to_string())?;
         let _: Map<String, Value> =
             serde_json::from_slice(replacement.checkpoint()).map_err(|e| e.to_string())?;
         if !replacement.expected().matches(&original) {
-            return Ok(CheckpointWrite::Conflict);
+            return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
         }
         let old_definition = match fs::read(dir.join("definition.json")) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("failed to read predecessor definition: {error}")),
         };
-        match state.get("definition_revision") {
-            Some(Value::String(revision)) => {
+        match replacement.predecessor().map_err(str::to_owned)? {
+            Some(revision) => {
                 fs::read(dir.join(definition_archive_name(revision)?))
                     .map_err(|error| error.to_string())?;
             }
-            Some(_) => return Err("invalid definition_revision: expected a string".into()),
             None if old_definition.is_some() => {
                 return Err("saved definition has no committed revision".into());
             }
@@ -171,10 +171,8 @@ impl Placement<'_> {
             preservation.map_err(|cause| {
             format!("failed to publish resume state: {error}; preserving recovery journal failed: {cause}")
         })?;
-            recover_unlocked(dir).map_err(|recovery| {
-                format!("failed to publish resume state: {error}; recovery failed: {recovery}")
-            })?;
-            return Err(format!("failed to publish resume state: {error}"));
+            let recovery = ProtectedRecovery::new(inspect_recovery(dir), self._lock);
+            return Ok(DurableInstall::FailedPrecommit { error, recovery });
         }
         // Rename makes the commit visible; directory sync makes it durable. On
         // uncertainty retain the journal and forbid dispatch or a blind retry.
@@ -205,7 +203,7 @@ impl Placement<'_> {
                 return Err(format!("resume publication committed; journal retirement failed: {error}; recover before retrying"));
             }
             log::warn!("resume committed; recovery journal cleanup deferred: {error}");
-            return Ok(CheckpointWrite::Applied);
+            return Ok(DurableInstall::Written(CheckpointWrite::Applied));
         }
         let cleanup = (|| {
             // Update the definition alias only after commit; revision-backed
@@ -224,64 +222,64 @@ impl Placement<'_> {
         if let Err(error) = cleanup {
             log::warn!("resume committed; recovery journal cleanup deferred: {error}");
         }
-        Ok(CheckpointWrite::Applied)
+        Ok(DurableInstall::Written(CheckpointWrite::Applied))
     }
 }
 
-pub(super) fn recover(dir: &Path) -> Result<CheckpointRecovery, StateError> {
-    let _lock = acquire_lock(&dir.join("state.json"))?;
-    recover_unlocked(dir)
+/// Acquire and retain protection over the exact backing until Gremlin settles it.
+pub(super) fn begin_recovery(dir: &Path) -> Result<ProtectedRecovery<'_>, StateError> {
+    let lock = acquire_lock(&dir.join("state.json"))?;
+    Ok(ProtectedRecovery::new(inspect_recovery(dir), lock))
 }
 
-fn journal_is_committed(dir: &Path, journal: &Journal) -> Result<bool, String> {
-    if journal.committed {
-        return Ok(true);
-    }
-    let indeterminate =
-        |evidence: &str, cause: &str| format!("resume recovery indeterminate: {evidence}: {cause}");
-    let current = fs::read(dir.join("state.json"))
-        .map_err(|error| indeterminate("failed to read current checkpoint", &error.to_string()))?;
-    let current: Map<String, Value> = serde_json::from_slice(&current)
-        .map_err(|error| indeterminate("invalid current checkpoint object", &error.to_string()))?;
-    let target: Map<String, Value> = serde_json::from_str(&journal.committed_state)
-        .map_err(|error| indeterminate("invalid journal target object", &error.to_string()))?;
-    let target_id = target
-        .get(PUBLICATION_ID)
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| {
-            indeterminate(
-                "invalid journal target publication ID",
-                "expected a nonempty string",
-            )
-        })?;
-    match current.get(PUBLICATION_ID) {
-        None => Ok(false),
-        Some(Value::String(id)) if !id.is_empty() => Ok(id == target_id),
-        Some(_) => Err(indeterminate(
-            "invalid current checkpoint publication ID",
-            "expected a nonempty string",
-        )),
-    }
-}
-
-fn restore_committed_alias(dir: &Path, journal: &Journal) -> Result<(), String> {
-    let state: Map<String, Value> =
-        serde_json::from_str(&journal.committed_state).map_err(|e| e.to_string())?;
-    let id = match state.get("definition_revision") {
-        None => return Ok(()),
-        Some(Value::String(id))
-            if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            id
+/// Inspect physical journal evidence while the caller retains the writer lock.
+pub(super) fn inspect_recovery(dir: &Path) -> Result<RecoveryPacket<'_>, StateError> {
+    match fs::symlink_metadata(dir.join(JOURNAL)) {
+        Ok(_) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RecoveryPacket::clean());
         }
-        Some(_) => return Err("invalid definition revision in recovery journal".into()),
+        Err(error) => return Err(StateError::Other(error.to_string())),
+    }
+    let bytes = fs::read(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
+    let journal: Journal =
+        serde_json::from_slice(&bytes).map_err(|e| StateError::Other(e.to_string()))?;
+    let current = if journal.committed {
+        None
+    } else {
+        Some(fs::read(dir.join("state.json")).map_err(|error| {
+            StateError::Other(format!(
+                "resume recovery indeterminate: failed to read current checkpoint: {error}"
+            ))
+        })?)
     };
-    let bytes = fs::read(dir.join("definition-revisions").join(format!("{id}.json")))
-        .map_err(|e| e.to_string())?;
-    replace(dir, "definition.json", &bytes)?;
-    sync_dir(dir)?;
-    Ok(())
+    Ok(RecoveryPacket::pending(
+        journal.committed_state,
+        current,
+        move || remove_recovery_journal(dir),
+        move || {
+            if journal.invalidate_finished {
+                invalidate_finished(dir).map_err(|error| {
+                    StateError::Other(format!("resume publication committed; terminal marker invalidation failed: {error}; recover before retrying"))
+                })?;
+            }
+            Ok(RecoveryRepair::new(move |revision| {
+                if let Some(revision) = revision {
+                    let name = definition_archive_name(&revision).map_err(StateError::Other)?;
+                    let bytes = fs::read(dir.join(name))
+                        .map_err(|error| StateError::Other(error.to_string()))?;
+                    replace(dir, "definition.json", &bytes).map_err(StateError::Other)?;
+                    sync_dir(dir).map_err(StateError::Other)?;
+                }
+                remove_recovery_journal(dir)
+            }))
+        },
+    ))
+}
+
+fn remove_recovery_journal(dir: &Path) -> Result<(), StateError> {
+    fs::remove_file(dir.join(JOURNAL)).map_err(|error| StateError::Other(error.to_string()))?;
+    sync_dir(dir).map_err(StateError::Other)
 }
 
 #[cfg(test)]
@@ -301,42 +299,13 @@ fn publication_boundary(dir: &Path, boundary: &str) {
     });
 }
 
-// Caller owns state.json.lock, including when invoked after publication failure.
-pub(super) fn recover_unlocked(dir: &Path) -> Result<CheckpointRecovery, StateError> {
-    // Only an absent directory entry is clean; dangling or unreadable journals fail closed.
-    match fs::symlink_metadata(dir.join(JOURNAL)) {
-        Ok(_) => (),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CheckpointRecovery::Clean);
-        }
-        Err(error) => return Err(StateError::Other(error.to_string())),
-    }
-    let bytes = fs::read(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
-    let journal: Journal =
-        serde_json::from_slice(&bytes).map_err(|e| StateError::Other(e.to_string()))?;
-    if journal_is_committed(dir, &journal).map_err(StateError::Other)? {
-        if journal.invalidate_finished {
-            invalidate_finished(dir).map_err(|error| {
-                StateError::Other(format!("resume publication committed; terminal marker invalidation failed: {error}; recover before retrying"))
-            })?;
-        }
-        restore_committed_alias(dir, &journal).map_err(StateError::Other)?;
-        fs::remove_file(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
-        sync_dir(dir).map_err(StateError::Other)?;
-        return Ok(CheckpointRecovery::Recovered);
-    }
-    // An unmatched target must not overwrite unrelated worker progress.
-    fs::remove_file(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
-    sync_dir(dir).map_err(StateError::Other)?;
-    Ok(CheckpointRecovery::Recovered)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::gremlin::materialize_history;
     use crate::executor::gremlin::publication::{initialize, resume};
-    use crate::executor::state::contracts::StateStore;
+    use crate::executor::gremlin::{materialize_history, Gremlin};
+    use crate::executor::protected_publication::PUBLICATION_ID;
+    use crate::executor::state::contracts::{CheckpointRecovery, StateStore};
     use crate::executor::state::{
         read_definition_archive, set_resume_write_failure, FileSystemStateStore,
     };
@@ -451,7 +420,7 @@ mod tests {
             .unwrap();
             assert!(!store.exists("finished"));
             assert_eq!(
-                store.recover_checkpoint().unwrap(),
+                Gremlin::recover_checkpoint(&store).unwrap(),
                 CheckpointRecovery::Clean
             );
         }
@@ -487,20 +456,20 @@ mod tests {
                 super::super::assert_checkpoint_replaced(&store, snapshot.version(), &state);
                 let committed = materialize_history(&store);
                 set_resume_write_failure(Some("terminal-marker"));
-                let recovery = store.recover_checkpoint();
+                let recovery = Gremlin::recover_checkpoint(&store);
                 set_resume_write_failure(None);
                 assert!(recovery.unwrap_err().to_string().contains("committed"));
                 assert!(dir.path().join(JOURNAL).exists());
                 drop(store);
                 let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
                 assert_eq!(
-                    reopened.recover_checkpoint().unwrap(),
+                    Gremlin::recover_checkpoint(&reopened).unwrap(),
                     CheckpointRecovery::Recovered
                 );
                 assert!(!reopened.exists("finished"));
                 assert_eq!(materialize_history(&reopened), committed);
                 assert_eq!(
-                    reopened.recover_checkpoint().unwrap(),
+                    Gremlin::recover_checkpoint(&reopened).unwrap(),
                     CheckpointRecovery::Clean
                 );
             }
@@ -556,7 +525,7 @@ mod tests {
                     Some(b"") => fs::create_dir(&checkpoint).unwrap(),
                     Some(bytes) => fs::write(&checkpoint, bytes).unwrap(),
                 }
-                let error = store.recover_checkpoint().unwrap_err();
+                let error = Gremlin::recover_checkpoint(&store).unwrap_err();
                 assert!(
                     error.to_string().contains("resume recovery indeterminate"),
                     "{error}"
@@ -582,7 +551,7 @@ mod tests {
             drop(store);
             let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
             assert_eq!(
-                reopened.recover_checkpoint().unwrap(),
+                Gremlin::recover_checkpoint(&reopened).unwrap(),
                 CheckpointRecovery::Recovered
             );
             if conditional {
@@ -599,7 +568,7 @@ mod tests {
             }
             assert!(!dir.path().join(JOURNAL).exists());
             assert_eq!(
-                reopened.recover_checkpoint().unwrap(),
+                Gremlin::recover_checkpoint(&reopened).unwrap(),
                 CheckpointRecovery::Clean
             );
         }
@@ -622,7 +591,7 @@ mod tests {
         assert!(dir.path().join(JOURNAL).exists());
         fs::remove_dir(dir.path().join("finished")).unwrap();
         assert_eq!(
-            store.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(&store).unwrap(),
             CheckpointRecovery::Recovered
         );
         assert!(!store.exists("finished"));
@@ -671,7 +640,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            store.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(&store).unwrap(),
             CheckpointRecovery::Recovered
         );
         assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), current);
@@ -757,7 +726,7 @@ mod tests {
             br#"{"model":"old"}"#
         );
         assert_eq!(
-            store.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(&store).unwrap(),
             CheckpointRecovery::Recovered
         );
         assert_eq!(
@@ -765,7 +734,7 @@ mod tests {
             b"new snapshot"
         );
         assert_eq!(
-            store.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(&store).unwrap(),
             CheckpointRecovery::Clean
         );
     }
@@ -826,7 +795,7 @@ mod tests {
 
         let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
         assert_eq!(
-            reopened.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(&reopened).unwrap(),
             CheckpointRecovery::Recovered
         );
         assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), updated);
@@ -854,7 +823,7 @@ mod tests {
             b"revision B"
         );
         assert_eq!(
-            reopened.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(&reopened).unwrap(),
             CheckpointRecovery::Clean
         );
     }
@@ -883,7 +852,7 @@ mod tests {
         super::super::assert_checkpoint_replaced(&store, snapshot.version(), &state);
 
         assert_eq!(
-            store.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(&store).unwrap(),
             CheckpointRecovery::Recovered
         );
         assert_eq!(materialize_history(&store)["cost"], 99);
@@ -892,7 +861,7 @@ mod tests {
             serde_json::from_str::<Value>(&original).unwrap()[PUBLICATION_ID]
         );
         assert_eq!(
-            store.recover_checkpoint().unwrap(),
+            Gremlin::recover_checkpoint(&store).unwrap(),
             CheckpointRecovery::Clean
         );
     }
@@ -913,7 +882,7 @@ mod tests {
             assert_eq!(materialize_history(&store)["cost"], 7);
             assert_eq!(materialize_history(&store)["status"], "running");
             assert_eq!(
-                store.recover_checkpoint().unwrap(),
+                Gremlin::recover_checkpoint(&store).unwrap(),
                 CheckpointRecovery::Clean
             );
         }
@@ -942,7 +911,7 @@ mod tests {
                 definition
             );
             assert_eq!(
-                store.recover_checkpoint().unwrap(),
+                Gremlin::recover_checkpoint(&store).unwrap(),
                 CheckpointRecovery::Clean
             );
         }

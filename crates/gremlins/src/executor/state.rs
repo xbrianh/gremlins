@@ -16,7 +16,8 @@
 //! opaque reserved stream slots to physical names; no history meaning lives here.
 //! Private `staging` owns payload preparation, locked physical reads, append and
 //! checkpoint installation, retaining registry then checkpoint guards through
-//! payload retention; `resume` owns definition/state recovery transactions.
+//! payload retention; `resume` owns journal inspection and single-use physical
+//! settlement operations, not checkpoint field interpretation.
 //! Read-only checkpoint observations retain one checkpoint and bounded access to
 //! the same backing until the caller owns its required prefix. Accounting owns
 //! usage journal reads, folding and publication planning over generic blob and
@@ -52,6 +53,19 @@
 //! Disk successor source equality compares the full path without canonicalization.
 //! Durable replacement instead checks canonical configured root/parent scope, then
 //! compares filenames for source equality. Neither physical check owns ID policy.
+//!
+//! Gremlin's private authorization child pairs the original live checkpoint version
+//! with its deferred physical predecessor requirement before edits. Storage compares
+//! that exact version before enforcing the requirement, never selecting a revision
+//! from checkpoint fields. Rewind uses the same Gremlin field rule immediately.
+//! Mandatory `StateStore::begin_checkpoint_recovery` and `begin_namespace` return
+//! opaque `ProtectedRecovery` and `ProtectedNamespace` handoffs. Only authorization
+//! can drive the synchronous Gremlin settlement decision and consume their physical
+//! continuations. Disk retains one lock through evidence and settlement, including
+//! failed-precommit cleanup; namespace capture runs only afterward on the same source
+//! and transfers that lock to the namespace. Dropping performs no settlement.
+//! Memory has no pending journal evidence and wraps its actual protected namespace.
+//! Publication-ID semantics and the shared key belong to Gremlin, not storage.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -154,7 +168,6 @@ mod resume_history_fixture;
 #[cfg(test)]
 pub(in crate::executor) use resume_history_fixture::AttemptPin;
 mod revision;
-pub(in crate::executor) use revision::PUBLICATION_ID;
 
 fn encode_registry(registry: HashMap<String, String>) -> Result<Vec<u8>, contracts::StateError> {
     let object: Map<String, Value> = registry

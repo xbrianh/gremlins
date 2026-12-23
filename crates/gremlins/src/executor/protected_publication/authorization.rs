@@ -1,5 +1,48 @@
 use super::*;
 use crate::executor::gremlin::{protected_source_id, protected_winner, Gremlin};
+use crate::executor::state::contracts::{CheckpointSnapshot, CheckpointVersion};
+
+pub(in crate::executor) const PUBLICATION_ID: &str = "resume_publication_id";
+
+/// An unedited checkpoint's exact version and deferred physical predecessor.
+#[derive(Debug)]
+pub(in crate::executor) struct VersionedPredecessor {
+    expected: CheckpointVersion,
+    requirement: Result<Option<String>, String>,
+}
+
+impl VersionedPredecessor {
+    pub(in crate::executor) fn expected(&self) -> &CheckpointVersion {
+        &self.expected
+    }
+
+    pub(in crate::executor) fn requirement(&self) -> &Result<Option<String>, String> {
+        &self.requirement
+    }
+}
+
+impl Gremlin {
+    pub(in crate::executor) fn decode_live_predecessor(
+        snapshot: &CheckpointSnapshot,
+    ) -> Result<(Map<String, Value>, VersionedPredecessor), StateError> {
+        let raw = snapshot.decode_object()?;
+        let predecessor = VersionedPredecessor {
+            expected: snapshot.version().clone(),
+            requirement: Self::select_predecessor(&raw),
+        };
+        Ok((raw, predecessor))
+    }
+
+    pub(in crate::executor) fn select_predecessor(
+        raw: &Map<String, Value>,
+    ) -> Result<Option<String>, String> {
+        match raw.get("definition_revision") {
+            Some(Value::String(id)) => Ok(Some(id.clone())),
+            Some(_) => Err("invalid definition_revision: expected a string".into()),
+            None => Ok(None),
+        }
+    }
+}
 
 impl Gremlin {
     pub(in crate::executor) async fn publish_successor(
@@ -33,8 +76,129 @@ impl Gremlin {
                 placement
             }
         };
-        placement.install()
+        match placement.install()? {
+            DurableInstall::Written(outcome) => Ok(outcome),
+            DurableInstall::FailedPrecommit { error, recovery } => {
+                let ProtectedRecovery { packet, _keeper } = recovery;
+                let settlement = packet.and_then(settle_recovery);
+                let result = Err(StateError::Other(match settlement {
+                    Ok(_) => format!("failed to publish resume state: {error}"),
+                    Err(recovery) => format!(
+                        "failed to publish resume state: {error}; recovery failed: {recovery}"
+                    ),
+                }));
+                drop(_keeper);
+                result
+            }
+        }
     }
+}
+
+impl Gremlin {
+    pub(in crate::executor) fn recover_checkpoint(
+        store: &dyn StateStore,
+    ) -> Result<crate::executor::state::contracts::CheckpointRecovery, StateError> {
+        let ProtectedRecovery { packet, _keeper } = store.begin_checkpoint_recovery()?;
+        let result = packet.and_then(settle_recovery);
+        drop(_keeper);
+        result
+    }
+
+    pub(in crate::executor) async fn acquire_namespace(
+        store: &dyn StateStore,
+    ) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+        let ProtectedNamespace { packet, capture } = store.begin_namespace().await?;
+        let settlement = settle_recovery(packet);
+        match settlement {
+            Ok(_) => capture(),
+            Err(error) => {
+                drop(capture);
+                Err(error)
+            }
+        }
+    }
+}
+
+fn indeterminate(evidence: &str, cause: impl std::fmt::Display) -> StateError {
+    StateError::Other(format!(
+        "resume recovery indeterminate: {evidence}: {cause}"
+    ))
+}
+
+fn compared_target(current: &[u8], target: &str) -> Result<Option<Map<String, Value>>, StateError> {
+    let current: Map<String, Value> = serde_json::from_slice(current)
+        .map_err(|error| indeterminate("invalid current checkpoint object", error))?;
+    let target: Map<String, Value> = serde_json::from_str(target)
+        .map_err(|error| indeterminate("invalid journal target object", error))?;
+    let target_id = target
+        .get(PUBLICATION_ID)
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            indeterminate(
+                "invalid journal target publication ID",
+                "expected a nonempty string",
+            )
+        })?;
+    let matched = match current.get(PUBLICATION_ID) {
+        None => false,
+        Some(Value::String(id)) if !id.is_empty() => id == target_id,
+        Some(_) => {
+            return Err(indeterminate(
+                "invalid current checkpoint publication ID",
+                "expected a nonempty string",
+            ))
+        }
+    };
+    Ok(matched.then_some(target))
+}
+
+fn recovery_revision(target: &Map<String, Value>) -> Result<Option<String>, StateError> {
+    match target.get("definition_revision") {
+        None => Ok(None),
+        Some(Value::String(id))
+            if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Ok(Some(id.clone()))
+        }
+        Some(_) => Err(StateError::Other(
+            "invalid definition revision in recovery journal".into(),
+        )),
+    }
+}
+
+fn settle_recovery(
+    packet: RecoveryPacket<'_>,
+) -> Result<crate::executor::state::contracts::CheckpointRecovery, StateError> {
+    use crate::executor::state::contracts::CheckpointRecovery;
+    let RecoveryEvidence::Pending {
+        target,
+        current,
+        unmatched,
+        committed,
+    } = packet.0
+    else {
+        return Ok(CheckpointRecovery::Clean);
+    };
+    let compared = match current {
+        None => None,
+        Some(current) => match compared_target(&current, &target)? {
+            Some(target) => Some(target),
+            None => {
+                unmatched()?;
+                return Ok(CheckpointRecovery::Recovered);
+            }
+        },
+    };
+    let repair = committed()?;
+    let target = match compared {
+        Some(target) => target,
+        None => {
+            serde_json::from_str(&target).map_err(|error| StateError::Other(error.to_string()))?
+        }
+    };
+    (repair.0)(recovery_revision(&target)?)?;
+    Ok(CheckpointRecovery::Recovered)
 }
 
 fn authorize_successor(

@@ -1,10 +1,14 @@
-//! Immutable revision archive persistence and shared journal evidence key.
+//! Immutable revision archive persistence, without checkpoint field semantics.
+//!
+//! Gremlin assigns revision and publication IDs and selects the original predecessor
+//! before edits; this module only maps supplied IDs and persists exact archive bytes
+//! without clobbering, then syncs the archive directory and backing root. Recovery's
+//! target interpretation and publication-ID key belong to the private authorization
+//! child; physical alias repair remains in the journal settlement continuation.
 use std::fs;
 use std::path::Path;
 
 use super::durable::{stage, sync_dir};
-
-pub(in crate::executor) const PUBLICATION_ID: &str = "resume_publication_id";
 
 pub(super) fn archive(dir: &Path, id: &str, bytes: &[u8]) -> Result<(), String> {
     let name = super::blob_names::definition_archive_name(id)?;

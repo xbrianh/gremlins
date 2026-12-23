@@ -96,8 +96,15 @@ reject live membership before config/storage access, then lend it to
 `Gremlin::prepare_resume_claimed`. Gremlin owns config, recovery, one full
 expected-state snapshot, eligibility, committed definition/model interpretation,
 cursor validation and rewind planning. Ordinary resume uses the private Gremlin
-definition publisher on its retained backing. Explicit-stage rewind acquires
-`StateStore::lock_namespace` on the exact borrowed predecessor. Gremlin compares
+definition publisher on its retained backing. Explicit-stage rewind awaits
+`StateStore::begin_namespace` once on the exact borrowed predecessor, receiving
+an opaque `ProtectedNamespace`. Only the private authorization child drives
+Gremlin's synchronous recovery decision. Disk retains one writer lock through
+journal evidence, settlement and the paired post-settlement checkpoint capture;
+only success yields `LockedNamespace`, with no capture on settlement failure.
+Explicit recovery likewise begins with mandatory `begin_checkpoint_recovery` and
+an opaque `ProtectedRecovery`; storage supplies physical operations, not run-field
+interpretation. Gremlin compares
 the entire checked planning projection, replaying only the committed prefix, then
 consumes that same storage capability to publish a complete successor. Read errors
 and conflicts fail without retry or a release/relock gap; storage compares no plans.

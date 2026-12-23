@@ -23,7 +23,8 @@ use super::{history, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
 use crate::executor::protected_publication::{
-    DurablePublication, FamilyScan, SuccessorPlacement, SuccessorPublication,
+    DurablePublication, FamilyScan, ProtectedNamespace, ProtectedRecovery, SuccessorPlacement,
+    SuccessorPublication,
 };
 #[path = "pinned.rs"]
 pub(super) mod pinned;
@@ -452,8 +453,8 @@ impl StateStore for FileSystemStateStore {
         resume::begin_durable_replacement(self.root.path(), replacement)
     }
 
-    fn recover_checkpoint(&self) -> Result<super::contracts::CheckpointRecovery, StateError> {
-        resume::recover(self.root.path())
+    fn begin_checkpoint_recovery(&self) -> Result<ProtectedRecovery<'_>, StateError> {
+        resume::begin_recovery(self.root.path())
     }
 
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
@@ -666,14 +667,16 @@ impl StateStore for FileSystemStateStore {
         ))
     }
 
-    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+    async fn begin_namespace(&self) -> Result<ProtectedNamespace<'_>, StateError> {
         let lock = acquire_lock_async(&self.state_file()).await?;
-        resume::recover_unlocked(self.root.path())?;
-        let checkpoint = self.read_checkpoint()?;
-        Ok(Box::new(FileSystemNamespace {
-            source: self,
-            _lock: lock,
-            checkpoint,
+        let recovery = resume::inspect_recovery(self.root.path())?;
+        Ok(ProtectedNamespace::new(recovery, move || {
+            let checkpoint = self.read_checkpoint()?;
+            Ok(Box::new(FileSystemNamespace {
+                source: self,
+                _lock: lock,
+                checkpoint,
+            }))
         }))
     }
 

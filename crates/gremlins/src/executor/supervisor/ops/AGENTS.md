@@ -85,8 +85,14 @@ config, recovery, one full expected-state snapshot, persisted eligibility,
 committed definition/model semantics, cursor validation and rewind planning.
 Invalid model input is rejected after eligibility; rewinds also validate the saved
 cursor. Ordinary resume calls the private Gremlin definition publisher on its
-retained backing. Explicit-stage rewind locks the exact borrowed predecessor with
-`StateStore::lock_namespace`; Gremlin compares the whole checked planning projection
+retained backing. Explicit-stage rewind awaits `StateStore::begin_namespace` once
+on the exact borrowed predecessor. Its opaque `ProtectedNamespace` allows only
+the private authorization child to run Gremlin's synchronous settlement decision;
+disk retains the same writer lock through evidence, settlement and subsequent
+paired checkpoint capture before yielding `LockedNamespace`. Settlement failure
+permits no capture or successor. Explicit recovery uses mandatory
+`begin_checkpoint_recovery` and opaque `ProtectedRecovery` under the same ownership
+rule; storage never interprets run fields. Gremlin compares the whole checked planning projection
 and consumes that very capability to publish the complete successor. Read errors
 and conflicts fail without retry, replanning or a release/relock gap. Storage owns
 physical exclusion on disk, or a pinned memory observation with a shared publication

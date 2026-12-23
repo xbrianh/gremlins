@@ -222,8 +222,13 @@ eligibility; valid selections resolve against overlay config and replace the
 committed definition's model selection. Validate the saved cursor even for rewinds.
 Ordinary resume uses the private Gremlin definition publisher and retains its
 worker and backing. Explicit-stage rewind plans cursor/history/artifact retention,
-then `publish_rewind` acquires `StateStore::lock_namespace` on that exact borrowed
-backing. Gremlin decodes the protected checkpoint once and replays only its
+then `publish_rewind` awaits `StateStore::begin_namespace` once on that exact borrowed
+backing. Its opaque `ProtectedNamespace` pairs recovery evidence with a sealed
+post-settlement capture. Only the private `protected_publication::authorization`
+child drives Gremlin's synchronous settlement decision; disk retains the same
+writer lock through evidence, settlement and subsequent checkpoint capture,
+then transfers it into `LockedNamespace`. Failed settlement permits no capture
+or successor. Gremlin decodes the protected checkpoint once and replays only its
 committed prefix through `locked_planning_projection`, comparing the entire map
 to the expected projection. Read errors propagate; inequality fails without retry,
 replanning or a release/relock gap. Only equality authorizes binding selection:
@@ -255,23 +260,38 @@ checkpoint observation and retains its owned raw snapshot and required prefix
 together. It releases the observation before replay and derives the full checked
 planning projection, never rereading the checkpoint after comparison. Without an
 expectation it performs one plain checkpoint read and no replay.
-Conditional live publication compares the entire supplied expectation, merges only
-supplied edits into the raw object, appends one assigned revision when replacing
-definition bytes, and always assigns a fresh publication ID. Definition initialization
+Conditional live publication compares the entire supplied expectation before raw
+planning. The private authorization child decodes the original raw snapshot once,
+pairing its editable map with an opaque `VersionedPredecessor`: that very snapshot's
+exact version and a deferred physical `Result<Option<String>, String>`. Only then
+does planning merge supplied edits, append assigned revision history using the
+edited candidate, assign immutable payload bytes, mint a fresh publication ID and
+encode the complete checkpoint. Neither edits, payloads nor the planning projection
+can replace the original predecessor requirement. The publication-ID key is owned
+by Gremlin and shared by generation and recovery, never exported by state. Definition initialization
 and resume recover the exact backing before observation; refresh does not request
 recovery before publication.
-`begin_durable_replacement` accepts the exact version, complete encoded checkpoint,
-optional immutable payload and optional reserved finished deletion, returning an
+`begin_durable_replacement` accepts a replacement containing the sealed original
+version/predecessor pair, complete encoded checkpoint, optional immutable payload
+and optional reserved finished deletion, returning an
 opaque protected-publication envelope. Only the private Gremlin child unpacks it
 and applies shared identity/winner policy before consuming its single-use storage
 placement. For every caller, disk admission refuses an already present journal
-under its writer lock without settling it. Storage compares versions before
-checking the unedited predecessor and persisting supplied bytes unchanged.
+under its writer lock without settling it. Storage validates object bytes and
+compares the exact original version before enforcing the deferred physical
+predecessor requirement, even without a payload. Disk reads the alias before
+propagating a deferred selection error or validating a selected archive; only
+NotFound is absence. A selected archive never falls back to that alias. Memory
+checks selected backing identity first and consults alias presence only for an
+absent predecessor. No mutation precedes acceptance.
 If publication fails after this placement installs its journal but before successful
 checkpoint rename, disk storage preserves that journal, replacing and syncing it
-if missing, then immediately settles it once through local recovery while retaining
-the same writer lock through return. Preservation failure stops without settlement;
-preservation or recovery failure is reported alongside the publication error.
+if missing, then transfers the original error, fresh under-lock journal inspection
+and that same lock in a protected failed-precommit handoff to Gremlin. Its private
+authorization child immediately runs the shared synchronous settlement decision
+exactly once, retaining protection through result construction. Preservation failure
+stops without settlement; preservation, inspection or settlement failure is reported
+alongside the publication error.
 Successful settlement still returns the publication error, not a second publication
 attempt. This failure cleanup is distinct from caller recovery before observation
 and from the committed marker barrier and deferred alias repair described below.
@@ -280,7 +300,11 @@ Neither conflicts nor errors trigger replanning or retries.
 Rewind prepares its successor entirely in memory before calling storage: it clears
 active invocations and inherits the exact source revision/history (including absence).
 Gremlin selects the predecessor ID from that same expected snapshot before replacement,
-rejecting present non-string revisions. It selects the bounded log and usage-row copy
+using the same field rule as live planning: absence requires alias absence, a string
+selects that exact archive ID (including empty for later physical validation), and
+anything else, including null, is `invalid definition_revision: expected a string`.
+Rewind applies selection errors immediately here; live planning defers them inside
+the original version/predecessor pair until protected physical validation. It selects the bounded log and usage-row copy
 slots in order, without knowing storage filenames, and owns those choices in the
 required opaque namespace companions alongside any assigned replacement payload.
 The same pure revision preparation code appends assigned replacement history and
@@ -289,8 +313,11 @@ the assigned revision ID with the original immutable bytes. Preparation failure
 returns the predecessor without staging or writes. After all edits, Gremlin encodes
 the complete destination object once into owned JSON bytes for storage.
 
-Filesystem namespace protection binds the exact borrowed store to its acquired
-source file lock, recovering before capturing the immutable checkpoint. It retains
+Filesystem namespace acquisition binds the exact borrowed store to one asynchronously
+acquired source file lock. Its sealed packet retains physical journal evidence;
+Gremlin settles synchronously before the paired capture reads the immutable
+checkpoint from that same source and transfers the lock to the namespace. The
+capture keeps the lock alive through settlement, including errors. It retains
 physical exclusion through bounded prefix reads, every staging await and synchronous
 promotion. After Gremlin's planning comparison, `begin_successor` checks the
 persistent padded namespace and supplies raw identity/family evidence in an opaque
@@ -338,17 +365,37 @@ removal are deferred after retirement. Definition initialization and snapshot pu
 no marker obligation and retain deferred journal-commit cleanup semantics.
 Recovery uses the journal's outstanding obligation, not commit status or marker
 presence, before alias repair. A retired journal leaves later completion markers
-intact. Recovery must remove the journal and sync its directory before succeeding.
+intact. One synchronous Gremlin decision serves explicit recovery, namespace
+acquisition and failed-precommit cleanup. Explicit commitment skips current reads
+and publication-ID checks. Otherwise Gremlin decodes current then target objects,
+validates the target's nonempty publication ID before examining the current ID,
+and rejects indeterminate evidence without writes. An unmatched target only
+removes the journal and syncs its directory. For committed evidence, storage first
+discharges only the journal's outstanding deletion obligation and syncs, even if
+the marker was absent. Gremlin then parses an explicit target (or reuses the
+compared target) and selects its revision: absence skips alias repair; presence
+requires exactly 32 ASCII hex bytes. Storage reads that archive, replaces and
+syncs the alias, then removes and syncs the journal. Recovery never rewrites the
+checkpoint or journal, infers deletion from marker presence, rolls back, retries,
+or continues cleanup after a failure. Both successful pending paths return
+`Recovered`. Memory has no pending transaction evidence: explicit recovery is
+clean without a gate, and namespace acquisition wraps its real protected namespace.
 
 Ordinary resume and recorded parallel child restoration request a usable worker
 through `Gremlin::recover_resume_claimed`, consuming an unstarted persisted worker
 under a borrowed claim. Gremlin rejects a claim ID mismatch before storage access
-and recovers once on the exact retained backing. Storage alone interprets the
-journal through mandatory `StateStore::recover_checkpoint`: `Clean` means no
-outstanding publication evidence and returns the same worker; `Recovered` means
+and recovers once on the exact retained backing. Mandatory
+`StateStore::begin_checkpoint_recovery` returns opaque, noncloneable
+`ProtectedRecovery`, not an observation or public finish operation. Only the
+private authorization child unpacks it and drives Gremlin's synchronous decision
+and single-use physical continuations while the same lock remains protected.
+Dropping an unconsumed handoff grants no authority and performs no settlement.
+`Clean` means no outstanding publication evidence and returns the same worker;
+`Recovered` means
 evidence was settled (including unmatched targets) and invalidates prior observations.
 Gremlin drops that worker before one `open_claimed` under the same claim,
-transferring no stale fields. Storage settles publication, never reopens workers.
+transferring no stale fields. Storage supplies physical evidence and settlement
+operations, never run-field interpretation or worker reopening.
 Recovery or reopen failure returns no worker and never retries. Private
 error conversions preserve each caller's diagnostics without exposing recovery
 outcomes. General opens and views do not recover; fresh child admission retains

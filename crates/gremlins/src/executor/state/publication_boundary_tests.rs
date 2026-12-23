@@ -299,7 +299,7 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     let reopened =
                         crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                     assert_eq!(
-                        reopened.recover_checkpoint().unwrap(),
+                        Gremlin::recover_checkpoint(reopened.as_ref()).unwrap(),
                         CheckpointRecovery::Recovered
                     );
                     let committed = reopened
