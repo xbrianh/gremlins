@@ -35,35 +35,59 @@ shared writer.
 2. Resolves filepath source values relative to the project root
    (`resolve_filepath_source_values`).
 3. Loads the pipeline definition.
-4. Initializes a `Gremlin`, then calls its `save_launch_options` with the already
-   escaped command and optional validated `RunLogLevel`. Gremlin owns schema,
-   identity, guarded conflict merging and checked publication on exact backing;
-   the handler constructs no checkpoint maps.
-5. On persistence failure, awaits `clean(true)` and returns the existing
-   `failed to persist launch options` error. It never registers, sends a receipt
-   or activates policy on this path.
-6. On success, awaits `RunRegistry::launch_run_with_outcome`. Pipeline launch
-   acquires the run-map write lock before any `launch_common` effects. Under that
-   one guard it synchronously activates persisted policy, sets up channels and the
-   lossless run-prefix subscription, transfers terminal authority, spawns the
-   go-gated task, inserts membership and installs the optional first-launch receipt.
-   No await follows lock acquisition in this launch path. Unlock, emit `RunStarted`,
-   release the child claim if present, then send go. Launch and launch-wait share
-   this ordering; no separate awaited insertion or receipt installation is allowed.
+4. Awaits `Gremlin::prepare_daemon`, receiving opaque `PreparedPipeline` with
+   worker and original pipeline claim inseparable. Gremlin owns validation,
+   candidate generation, collision retries, exclusive creation and assembly;
+   creation errors retain the `failed to create gremlin` response.
+5. Passes the already escaped command and validated optional `RunLogLevel` to
+   consuming `PreparedPipeline::save_options`. It calls `save_launch_options` on
+   that worker; Gremlin owns schema, identity and checked exact-backing publication.
+   Control never receives storage, a claim or an extracted worker.
+6. On persistence failure, consumes the returned still-bound preparation with
+   awaited `cleanup_failed_options()` before the existing `failed to persist
+   launch options` response. Gremlin fixes purge internally under the original
+   claim's storage-work scope, retaining gate and allocation through submitted
+   work even if the waiter disappears. Neither failure activates policy, delivers
+   a receipt, emits an event or starts a task; cancellation adds no rollback or
+   detached launch.
+7. Success alone yields opaque `ReadyPipeline`, consumed by
+   `RunRegistry::launch_ready_with_outcome`. Readiness stays intact while waiting
+   for the map; only a registry-private witness can unpack it. Checked top-level
+   insertion requires issuer, matching worker ID and vacant membership before
+   any `launch_common` effect. Failure returns an error without replacing or
+   cleaning an incumbent or reporting a successful ID.
+8. Under the insertion write guard, synchronously activate policy, set up channels
+   and the lossless prefix subscription, transfer terminal authority, spawn the
+   go-gated task, insert membership and install the optional first-launch receipt.
+   Unlock, emit one correlated `RunStarted`, release original gate and fresh
+   allocation, then send go, with no intervening suspension. Cancellation while
+   waiting starts nothing. Launch and launch-wait share this ordering; never wait
+   for completion under exclusion or reacquire the same gate.
 
 ### Session chat creation
 
 `handle_create_session` allocates a non-cloneable `ChatReservation` from the
 shared `RunRegistry` and moves it into `SessionTaskHandle::reserve_chat_run_id`.
 The actor checks the issuing registry and owns the advertisement; replies contain
-only its string ID. Allocation creates no backing, ID claim or live membership.
+only its string ID. Allocation creates no backing, ID gate or live membership.
+A private registry-local lifetime excludes fresh pipeline/chat allocation until
+last drop. Before each occupancy scan the registry subscribes a fresh transient
+set seeded with outstanding pipeline IDs; arriving pipeline reservations update
+all active sets atomically. Evidence survives release only for that scan, through
+all skips and awaits, then detaches on decision, failure, cancellation or unwind.
+Selection pins map absence before taking the short synchronous allocation lock;
+no coordinator lock spans a scan, wait, event or actor call.
 Creation failure tears down the session and listener resources. Replacement drains
 old chat work before moving a newly issued reservation through
 `CompleteReplacement`; closed sessions reject installation.
 
 Fresh launch selection, claimed construction and the single mailbox parking commit
 belong to `chat/` and `session_task`, not these handlers. Setup failure preserves
-an advertised reservation even after checkpoint creation. Removal, retirement and
+an advertised reservation even after checkpoint creation. Bound attempts share
+its private allocation lifetime independently of their weak revocation peer, so
+unadvertised attempts still exclude pipelines after the reservation is dropped.
+Membership is installed before the last hold may disappear; unadvertised failure
+has no retry entitlement. Removal, retirement and
 teardown revoke it; closing the session prevents parking without itself discarding
 the advertisement.
 
@@ -143,8 +167,10 @@ the writer lock before replacement or hidden staging, including journal ordering
 recorded identity, canonical namespace checks and numbering/exhaustion checks.
 Ordinary discovery and test registrations cannot replace those checks. Gremlin
 transfers resources directly to the returned backing's worker without reopening or awaiting after selection. The registry retains the
-unchanged claim through preparation, handoff and awaited `launch_run` registration,
-never a detached wrapper or lock reacquisition.
+unchanged claim through preparation and registry-private checked top-level
+insertion, shared with ready fresh admission. Resume adds no fresh allocation,
+options edit or first-launch receipt. Issuer, worker ID and vacancy are checked
+before live effects, never through a detached wrapper or lock reacquisition.
 
 ### Removal flow
 

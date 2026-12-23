@@ -36,10 +36,12 @@ async fn launch_rejects_failed_options_write_before_registration() {
     .unwrap();
     let id = gremlin.id().to_owned();
     let (gremlin, claim) = gremlin.into_fixture_parts();
+    let claim = registry.adopt_pipeline_claim_for_test(claim).unwrap();
+    let preparation = Gremlin::arrange_pipeline_preparation_for_test(gremlin, claim);
     let cleanup = log_policy_fixture::block_launch_options_write(&id);
     let response = launch_initialized_with_outcome(
         &registry,
-        gremlin,
+        preparation,
         "test",
         "test".into(),
         Some(RunLogLevel::Debug),
@@ -52,6 +54,5 @@ async fn launch_rejects_failed_options_write_before_registration() {
         .unwrap()
         .contains("persist launch options"));
     assert!(!registry.contains_run(&id).await);
-    drop(claim);
     cleanup.assert_removed();
 }

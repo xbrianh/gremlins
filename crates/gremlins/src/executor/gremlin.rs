@@ -83,7 +83,7 @@ pub(in crate::executor) use invocations::InvocationRegistration;
 mod fork;
 mod land;
 mod launch;
-pub(in crate::executor) use launch::PreparedChat;
+pub(in crate::executor) use launch::{PreparedChat, PreparedPipeline, ReadyPipeline};
 mod orphan_stop;
 pub(in crate::executor) use orphan_stop::PersistedStop;
 mod progress;

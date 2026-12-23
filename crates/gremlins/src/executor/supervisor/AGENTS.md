@@ -20,7 +20,7 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | `connection.rs` | Supervisor-local `SharedWriter` socket writes and closure-based `ConnectionGuard` connection accounting. |
 | `rpc.rs` | `ReplyWriter`: request-local reply correlation over `connection.rs`'s `SharedWriter`. Only unidentified `ok`/`error` replies inherit the request id; events and explicit receipt ids are unchanged. |
 | `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task` and `reap_client_for`; setup installs the shared `executor/run_log.rs::RunLog`. |
-| `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
+| `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus `RunRegistry`: run map, exact claims, checked admission, connection counter and chat-id sequence; private `run_registry/allocation.rs` owns transient scans and allocation lifetimes. |
 | `attachment.rs` | Live-only passive `handle_watch`: filtered run/stage/invocation bus display and lifecycle. |
 | `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
@@ -45,19 +45,41 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 
 ### Chat identity allocation
 
-`RunRegistry::reserve_chat_id` runs one blocking `state::occupied_families("chat-")`
-scan before touching its sequence, with no registry lock held. Storage owns strict
-occupancy and physical naming; scan failures consume no sequence number. The
-registry owns the checked monotonic sequence, lowercase hexadecimal candidates,
-live membership and ID admission. It neither rescans skipped candidates nor caches
-occupancy across requests. Allocation returns a non-cloneable `ChatReservation`
-containing identity and issuer, not execution rights: no run, disk write, ID guard
-or membership is created. Only its borrowed ID is available for reporting; no
-reservation can be reconstructed from text. Initial installation and
-`CompleteReplacement` move it into the session actor, which checks its issuer.
-Startup/background/replacement replies carry only the advertised string.
-This differs from fresh persistent pipeline launch, where Gremlin retries exclusive
-`state::create_first_entry` collisions. Neither caller receives a storage root or path.
+`RunRegistry::reserve_chat_id` subscribes a distinct transient scan set before
+submitting one blocking `state::occupied_families("chat-")` scan. The set starts
+with outstanding pipeline IDs. One private synchronous allocation mutex owns
+outstanding fresh pipeline/chat IDs and active scan evidence: installing a
+pipeline reservation records its ID in every then-active set in that same
+mutation. Release never erases those observations, since even failed setup may
+have created a directory. Each scan detaches only its own set on selection,
+failure, cancellation or unwind. There is no historical cache, rescan or extra
+probe; scan failure consumes no sequence value.
+
+After scan success, selection retains the checked monotonic sequence, lowercase
+hexadecimal spelling, validation and persisted skips. Every candidate pins live
+absence under the run-map read guard, then synchronously checks its scan evidence
+and outstanding reservations and installs chat exclusion before releasing either
+protection. Subscription survives all skips and awaits. Lock order is map then
+allocation; never take the map from the coordinator. Never hold the allocation
+mutex across I/O, suspension, events, actor calls or destruction of a hold that
+re-locks it. Unrelated launches do not wait for a scan.
+
+Allocation returns a non-cloneable `ChatReservation` with issuer, borrowed ID and
+a private shared allocation lifetime, not writable authority. Last-drop removal
+is synchronous. Holds share only registry-local allocation state, never retain
+the registry, and form no ownership cycle. Idle advertisement takes no ID gate,
+disk entry or membership. Session installation checks issuer and replies report
+only the ID; reservations cannot be reconstructed from text.
+
+Daemon pipelines use `Gremlin::prepare_daemon`: Gremlin validates and generates
+candidates, then asks `claim_pipeline_candidate` to reject known reservations
+before waiting, acquire the original exact inactive claim and atomically recheck
+allocation at installation. An opaque non-cloneable `PipelineClaim` contains
+both protections. Gremlin derives the creation ID from it and shares exclusive
+physical creation and assembly with standalone `Gremlin::init`. Live/allocation
+collisions and disk `AlreadyExists` discard the candidate and draw again; other
+creation errors propagate before workspace creation. Ephemeral creation reserves
+no directory. Later setup failure does not purge an already created entry.
 
 ### Fresh chat admission and parking
 
@@ -65,7 +87,13 @@ After reuse/redrive resolution, the actor selects one unique non-cloneable
 `ChatAttempt` for its outstanding reservation while retaining the advertisement.
 Its private `ChatRevocation` holds a weak peer to the attempt's liveness marker;
 dropping the endpoint revokes queued attempts, and dropping the attempt frees the
-slot for retry. No usable attempts coexist. Matching removal, retirement and
+slot for retry. The reservation and each bound attempt internally share only
+allocation lifetime; the weak revocation peer retains none. Thus an unadvertised
+attempt excludes pipelines even after its supplied reservation is dropped,
+through gate waits, setup and prepared parking or rejection. Successful insertion
+installs membership before the final allocation hold can disappear. Revocation
+grants no authority, and unadvertised failure grants no retry entitlement.
+No usable attempts coexist. Matching removal, retirement and
 session loss invalidate selection; marking closed revokes pending authority and
 prevents parking but preserves the advertisement by itself. Setup failure retains
 the same advertised ID, even after a checkpoint write, until successful initial
@@ -131,8 +159,8 @@ commits can clear, get, take or cancel-if-matching, never unconditionally instal
 
 The shared `RunRegistry` owns a lock-protected `HashMap<String, RunHandle>`
 and is the single source of truth for running gremlins. It also owns the
-connection counter, in-flight stop count, per-id locks, chat-id sequence, and
-pending-output scopes.
+connection counter, in-flight stop count, per-id locks, chat-id sequence,
+registry-local fresh allocation coordinator and pending-output scopes.
 `stop`, `resume`, and `rm` hold a non-cloneable per-ID claim for the whole
 operation; snapshot refresh uses the same serialization. The registry alone
 constructs claims, binding the exact map key to the owned mutex guard after
@@ -227,7 +255,7 @@ memory protection pins identity, checkpoint and observed prefixes behind a share
 publication gate and atomically revalidates them at selection despite ordinary edits.
 Gremlin hands resources directly to the worker built from the returned backing,
 without reopening or awaiting after selection. The registry retains the unchanged
-claim through preparation, handoff and awaited `launch_run` registration, with no
+claim through preparation and registry-private checked top-level insertion, with no
 detached wrapper or lock reacquisition. The handler only
 validates/decodes wire fields (including typed `ResumeModelInput`) and formats
 the returned stage or owned error; no writable Gremlin, store or claim returns.
@@ -307,14 +335,35 @@ Each `RunHandle` carries:
 - An `InteractiveHandle` for observation and exact execution inbox lookup
 - An optional shared `BackgroundCommands` table (session chat only)
 
-Pipeline launch acquires the run-map write lock before any `launch_common`
-effects. Under one guard it synchronously activates persisted policy, installs
+Fresh pipeline control receives opaque `PreparedPipeline`, never a worker/claim
+pair. Its consuming `save_options` calls the worker's `save_launch_options` with
+the finished command and typed level; success alone yields `ReadyPipeline`.
+Failure returns the still-bound preparation for control to await consuming
+`cleanup_failed_options()` before the existing persistence-error reply, without
+policy activation, receipt, event or task. Gremlin fixes purge internally under
+the original `PipelineClaim::scope_preparation`, retaining gate and allocation
+through submitted storage work that outlives a cancelled waiter.
+Abandonment destroys an unregistered worker before its protections.
+
+`launch_ready_with_outcome` consumes only readiness and retains it intact while
+waiting for the map. Only its registry-private witness can unpack readiness.
+Resume instead transfers its original inactive claim to private `launch_checked`;
+it adds no fresh allocation, options edits or first-launch receipt. Both reach
+`insert_top_level`, which requires the issuing registry, matching fixed worker ID
+and vacant membership under the insertion write guard before `launch_common`.
+Invariant failures return errors without replacing or cleaning an incumbent,
+retrying after writes, panicking or reporting a successful ID. No production
+worker-only top-level registration exists; checked fixtures transfer matching
+original inactive claims through the same insertion. Child and chat registration
+remain distinct.
+
+Under that guard, live setup synchronously activates persisted policy, installs
 channels and the lossless run-prefix subscription, transfers `TerminalOwner`,
 spawns the go-gated task, inserts membership and installs the optional first-launch
-receipt. No await follows lock acquisition in this launch path. Release the map,
-emit `RunStarted`, release the child claim if present, then send go. Setup or spawn
-before lock acquisition, or separate awaited insertion/receipt installation,
-would leave cancellation gaps and is forbidden.
+receipt. No suspension occurs from setup through unlock, one correlated
+`RunStarted`, release of fresh allocation and original gate, and go. Cancellation
+while waiting for the map starts nothing. Never await completion under exclusion
+or reacquire the original gate.
 
 After `setup_gremlin_channels` installs interactive channels and the run log,
 `launch_common` asks Gremlin to transfer one `TerminalOwner`, before
@@ -450,8 +499,12 @@ an answer, independently of the caller's lifetime. Control only translates its
 borrowed outcome: published live replies `stopping`, failure returns its
 diagnostic, and persisted replies remain distinct without live effects.
 
-Session retirement retains validation, previous-retirement and turn waits,
-sequential order, and parked workers until all retirements settle. It delegates
+Session retirement immediately withdraws the advertisement and revokes pending
+selection, but transfers the reservation into the retirement job. The job retains
+allocation exclusion through delayed scheduling, previous-retirement and turn
+waits, and every stop/reap call, releasing it after parked workers on completion
+or when the job is dropped. Retirement retains validation, sequential order, and
+parked workers until all retirements settle. It delegates
 each valid ID to `stop_for_retirement`; publication failure does not interrupt
 the rest. Only initially absent retirement permits the registry's best-effort
 `GremlinView::from` recorded-model reap. It acquires the ID gate, rechecks absence

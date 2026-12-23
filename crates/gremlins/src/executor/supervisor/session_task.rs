@@ -388,8 +388,8 @@ impl SessionState {
         let turn_done = self.cancel_turn(None);
         self.current_turn = None;
         self.pending_chat = None;
-        self.reserved_chat_run_id = None;
         ChatRetirement {
+            reservation: self.reserved_chat_run_id.take(),
             chat_ids: self.chat_ids.drain().collect(),
             chat_gremlins: std::mem::take(&mut self.chat_gremlins),
             turn_done,
@@ -436,6 +436,7 @@ pub(crate) struct TeardownJob {
 }
 
 struct ChatRetirement {
+    reservation: Option<ChatReservation>,
     previous_done: Option<watch::Receiver<bool>>,
     pub(crate) chat_ids: Vec<String>,
     pub(crate) chat_gremlins: HashMap<String, Gremlin>,
@@ -1407,6 +1408,7 @@ async fn complete_chat_retirement(job: ChatRetirement, registry: &Arc<RunRegistr
 
     // Retain parked workers until every retirement's terminal effects settle.
     drop(job.chat_gremlins);
+    drop(job.reservation);
 }
 
 #[cfg(test)]
@@ -1444,6 +1446,7 @@ mod retirement_tests {
         let assert_finished = gremlin.assert_materialized_unchanged();
         complete_chat_retirement(
             ChatRetirement {
+                reservation: None,
                 previous_done: None,
                 chat_ids: vec![id.clone()],
                 chat_gremlins: HashMap::new(),

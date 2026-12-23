@@ -120,9 +120,17 @@ async fn race(stop: bool) {
         accepted: accepted.clone(),
     });
     registry
-        .launch_run(gremlin, "starting".into(), None, "race".into(), false)
-        .await;
-    drop(claim);
+        .launch_fixture(
+            claim,
+            gremlin,
+            "starting".into(),
+            None,
+            "race".into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
     let progress = accepted.clone();
     let (seen_tx, seen_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
@@ -200,7 +208,8 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
     let (subscription, mut events) = crate::events::subscribe_run(&id);
     let (tx, rx) = oneshot::channel();
     registry
-        .launch_run_with_outcome(
+        .launch_fixture(
+            claim,
             gremlin,
             "starting".into(),
             None,
@@ -208,8 +217,8 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
             true,
             Some(tx),
         )
-        .await;
-    drop(claim);
+        .await
+        .unwrap();
     if stop {
         while accepted.load(Ordering::SeqCst) < 10 {
             tokio::task::yield_now().await;
@@ -390,7 +399,8 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let (subscription, mut events) = crate::events::subscribe_run(&id);
         let (receipt_tx, mut receipt) = oneshot::channel();
         registry
-            .launch_run_with_outcome(
+            .launch_fixture(
+                claim,
                 gremlin,
                 "starting".into(),
                 None,
@@ -398,8 +408,8 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
                 true,
                 Some(receipt_tx),
             )
-            .await;
-        drop(claim);
+            .await
+            .unwrap();
         while accepted.load(Ordering::SeqCst) < 10 {
             tokio::task::yield_now().await;
         }

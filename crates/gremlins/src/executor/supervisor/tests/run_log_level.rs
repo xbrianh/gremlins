@@ -259,15 +259,23 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
     let id = gremlin.id().to_string();
     gremlin.arrange_running_resume();
     let (registry, _shutdown) = spawn_test_actor().await;
-    let resume_guard = registry.acquire_id_lock(&id).await;
+    let resume_claim = registry.claim_inactive_run(&id).await.unwrap();
     let request = json!({"id": id});
     let mut stop = std::pin::pin!(supervisor::handle_stop(&request, &registry));
     let first_poll = futures::poll!(&mut stop);
 
     registry
-        .launch_run(gremlin, "wait".into(), None, "sleep".into(), false)
-        .await;
-    drop(resume_guard);
+        .launch_fixture(
+            resume_claim,
+            gremlin,
+            "wait".into(),
+            None,
+            "sleep".into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
 
     let response = match first_poll {
         std::task::Poll::Ready(response) => response,

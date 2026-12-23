@@ -38,7 +38,7 @@ a reservation nor a claim. Views and projection consumers need no new claims.
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
 | `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open_claimed`/`fork_with_context` constructors. Also `GremlinConfig` (ephemeral vs persistent backing), runtime configuration, and private checkpoint scalar interpretation. Deferred runtime operations live in `gremlin/runtime.rs`. |
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
-| `gremlin/launch.rs` | Fresh pipeline validation, ID reservation, workspace creation and definition snapshot; `Gremlin::init_chat` consumes a chat-specific claimed attempt and returns an opaque prepared chat without a worktree or serialized definition. Both own initial state and progress. |
+| `gremlin/launch.rs` | Shared standalone/daemon pipeline validation, candidate generation, exclusive creation and worker assembly; opaque paired pipeline preparation and options readiness; `Gremlin::init_chat` consumes a chat-specific claimed attempt and returns an opaque prepared chat without a worktree or serialized definition. Both own initial state and progress. |
 | `gremlin/runtime.rs` | `prepare_run`, deferred resume position, definition/environment loading and runtime installation; worker-owned bootstrap eligibility and skip guards. |
 | `gremlin/primitives.rs` | Worker-owned model/client selection and agent/exec checkout preparation on the exact retained backing. |
 | `gremlin/conversations.rs` | Worker-owned chat/pipeline conversation scope, fresh-slot reset, restore, delta/replacement persistence and cancellation policy. |
@@ -119,7 +119,24 @@ while child construction derives destination identity from its existing claim.
   retries `AlreadyExists`. Other I/O errors stop before workspace creation. Success
   precedes project resolution, workspace creation, backing initialization, saved
   scripts and the hermetic snapshot; downstream failure leaves the reservation.
-  Ephemeral IDs use process-local uniqueness without disk reservation.
+  Persistent candidates use two-byte random tokens; ephemeral candidates use
+  eight-byte tokens with process-local uniqueness and no disk reservation.
+- Daemon fresh pipelines use async `Gremlin::prepare_daemon`, not standalone
+  `init`. Gremlin validates first and supplies each generated candidate to
+  `RunRegistry::claim_pipeline_candidate`. The registry rejects known allocation
+  collisions before waiting, obtains the original exact inactive claim, then
+  atomically rechecks and installs fresh allocation exclusion. Live/allocation
+  collisions draw again. Only a `PipelineClaim`-derived ID reaches exclusive
+  creation; `AlreadyExists` releases that candidate before retry, other I/O errors
+  preserve their diagnostic. Both entry points share post-reservation assembly.
+  `PreparedPipeline` privately pairs the worker and original claim; consuming
+  `save_options` alone creates `ReadyPipeline`. Failure returns the still-bound
+  preparation for control to await consuming `cleanup_failed_options()`. Gremlin
+  fixes purge internally and uses the original claim's storage-work scope so
+  submitted work retains both gate and allocation if its waiter
+  disappears. Dropping an abandoned preparation destroys its worker before its
+  protections; no cancellation path launches or rolls back a created entry.
+  Only the registry's construction witness can unpack readiness for admission.
 - `state::occupied_families(prefix)` strictly observes occupied physical families,
   including empty attempts and linked directories, without reading checkpoints.
   Only root-open `NotFound` means empty; iterator and qualifying metadata errors
@@ -133,7 +150,7 @@ while child construction derives destination identity from its existing claim.
   validation and scratchpad preparation. Late failure retains the checkpoint and
   releases exclusion without rollback or terminal publication.
   Success returns `PreparedChat`, inseparably pairing the worker with that same
-  authority and original ID gate. Only a registry-constructed witness can unpack
+  authority, allocation lifetime and original ID gate. Only a registry-constructed witness can unpack
   it in production. Gremlin creates no reservation, worktree or definition snapshot.
   The session actor alone commits fresh registration and synchronous parking with
   the matching persistent handle; its registry-only parking lease retains both
@@ -297,8 +314,11 @@ ordinary operation result before constructing the wire response.
 
 `RunRegistry::resume_run` acquires one exact-ID `InactiveRunClaim` and rejects
 live membership before config or storage access. It lends the claim to
-`Gremlin::prepare_resume_claimed` and retains it through awaited `launch_run`
-registration. No detached wrapper or claim reacquisition intervenes.
+`Gremlin::prepare_resume_claimed` and transfers it through registry-private
+checked top-level insertion. Fresh ready admission uses that same insertion;
+resume adds no fresh allocation, options edit or first-launch receipt. Issuer,
+fixed worker ID and vacant membership are checked under the insertion write guard
+before any live effect. No detached wrapper or claim reacquisition intervenes.
 
 Gremlin owns global/overlay config, persisted opening and recovery, then captures
 one checked full expected-state snapshot via private `gremlin/history` on its
@@ -571,9 +591,17 @@ selection, the fallback order is:
 ### Worker metadata and stage attempts
 
 `Gremlin::save_launch_options` saves the already escaped command and optional
-typed log level together before registration. The handler owns parsing, escaping
-and awaited purge on failure; the registry reads persisted policy and activates it
-only after successful persistence. `Gremlin::save_model_label` receives the final
+typed log level together before registration. For daemon launches,
+`PreparedPipeline::save_options` owns this mutation and yields readiness only on
+success. Control owns parsing, escaping and awaiting the returned preparation's
+consuming `cleanup_failed_options()` before the persistence-error reply; Gremlin
+fixes purge internally under the original claim's scope, retaining gate and
+allocation through submitted storage work even if the waiter disappears.
+Control never extracts worker or claim.
+`RunRegistry::launch_ready_with_outcome` retains the preparation intact while
+waiting for the map, then checks authority and vacancy before activating persisted
+policy. Setup, membership and optional receipt installation have no suspension;
+unlock precedes one correlated `RunStarted`, exclusion release and go. `Gremlin::save_model_label` receives the final
 resolved string (including empty) from runtime installation or admitted chat at
 the existing publication point. Model selection remains with those callers.
 

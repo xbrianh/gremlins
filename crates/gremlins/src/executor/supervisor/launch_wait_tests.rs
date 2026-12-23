@@ -32,9 +32,14 @@ async fn launch_wait_immediate_executor_result_is_retained() {
     .unwrap();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
+    let claim = registry
+        .claim_inactive_run(gremlin.id().as_str())
+        .await
+        .unwrap();
     let (tx, rx) = oneshot::channel();
     let id = registry
-        .launch_run_with_outcome(
+        .launch_fixture(
+            claim,
             gremlin,
             "starting".into(),
             None,
@@ -42,7 +47,8 @@ async fn launch_wait_immediate_executor_result_is_retained() {
             false,
             Some(tx),
         )
-        .await;
+        .await
+        .unwrap();
     // Observe completed registry cleanup without ever polling the receipt.
     // The executor must deliver the outcome before it removes this entry.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

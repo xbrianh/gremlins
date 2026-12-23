@@ -17,7 +17,58 @@ use crate::executor::state::contracts::StateStore;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 
-use crate::executor::supervisor::run_registry::{ClaimedChatAttempt, RegistryChatAuthority};
+use crate::events::RunLogLevel;
+use crate::executor::supervisor::run_registry::{
+    ClaimedChatAttempt, PipelineClaim, RegistryChatAuthority, RegistryPipelineAuthority,
+    RunRegistry,
+};
+
+/// An initialized worker whose original allocation and gate remain inseparable.
+pub(in crate::executor) struct PreparedPipeline {
+    gremlin: Gremlin,
+    claim: PipelineClaim,
+}
+
+/// Only successful options publication makes a pipeline ready for admission.
+pub(in crate::executor) struct ReadyPipeline {
+    prepared: PreparedPipeline,
+}
+
+impl std::fmt::Debug for PreparedPipeline {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedPipeline")
+            .field("id", &self.claim.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedPipeline {
+    pub(in crate::executor) fn save_options(
+        self,
+        command: &str,
+        level: Option<RunLogLevel>,
+    ) -> Result<ReadyPipeline, (Box<Self>, state::contracts::StateError)> {
+        match self.gremlin.save_launch_options(command, level) {
+            Ok(()) => Ok(ReadyPipeline { prepared: self }),
+            Err(error) => Err((Box::new(self), error)),
+        }
+    }
+
+    pub(in crate::executor) async fn cleanup_failed_options(self) {
+        let Self { gremlin, claim } = self;
+        claim.scope_preparation(gremlin.clean(true)).await;
+    }
+}
+
+impl ReadyPipeline {
+    pub(in crate::executor) fn unpack(
+        self,
+        _authority: RegistryPipelineAuthority,
+    ) -> (Gremlin, PipelineClaim) {
+        (self.prepared.gremlin, self.prepared.claim)
+    }
+}
 
 /// A worker inseparably paired with its single construction authority.
 pub(in crate::executor) struct PreparedChat {
@@ -187,8 +238,8 @@ impl Gremlin {
     /// a workspace directory, write `state.json` and a hermetic `definition.json`,
     /// and return a handle ready for [`Gremlin::run`].
     ///
-    /// This is the single library-owned fresh-pipeline creation path — the CLI calls it and
-    /// then spawns the child; nothing else is needed to bootstrap a gremlin.
+    /// Standalone creation shares candidate generation, exclusive disk creation and worker
+    /// assembly with daemon preparation, without taking a daemon registry claim.
     ///
     /// `definition_name` seeds the generated id (`<name>-<4-hex>`).
     /// `definition` is the already-loaded [`GremlinDefinition`] (the CLI parses
@@ -206,7 +257,62 @@ impl Gremlin {
     ) -> Result<Gremlin, RunError> {
         let has_native_stage = validate_launch(definition_name, _definition, config)?;
         let gremlin_id = reserve_launch(definition_name, config)?;
+        Self::assemble_launch(
+            gremlin_id,
+            definition_path,
+            _definition,
+            stage_inputs,
+            model_override,
+            config,
+            settings,
+            has_native_stage,
+        )
+    }
 
+    /// Prepare a daemon launch under its original exact gate and allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::executor) async fn prepare_daemon(
+        registry: &Arc<RunRegistry>,
+        definition_name: &str,
+        definition_path: &Path,
+        definition: &StaticDefinition,
+        stage_inputs: &HashMap<String, String>,
+        model_override: Option<&str>,
+        config: &GremlinConfig,
+        settings: Arc<config::Config>,
+    ) -> Result<PreparedPipeline, RunError> {
+        let has_native_stage = validate_launch(definition_name, definition, config)?;
+        loop {
+            let candidate = generate_launch_candidate(definition_name, config.ephemeral);
+            let Some(claim) = reserve_daemon_candidate(registry, &candidate, config).await? else {
+                continue;
+            };
+            let id = validate_gremlin_id(claim.id()).map_err(RunError::Message)?;
+            let gremlin = Self::assemble_launch(
+                id,
+                definition_path,
+                definition,
+                stage_inputs,
+                model_override,
+                config,
+                settings,
+                has_native_stage,
+            )?;
+            return Ok(PreparedPipeline { gremlin, claim });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_launch(
+        gremlin_id: GremlinId,
+        definition_path: &Path,
+        _definition: &StaticDefinition,
+        stage_inputs: &HashMap<String, String>,
+        model_override: Option<&str>,
+        config: &GremlinConfig,
+        settings: Arc<config::Config>,
+        has_native_stage: bool,
+    ) -> Result<Gremlin, RunError> {
         let definition_path = definition_path
             .canonicalize()
             .unwrap_or_else(|_| definition_path.to_path_buf());
@@ -301,38 +407,60 @@ fn validate_launch(
     Ok(native_stage.is_some())
 }
 
+fn generate_launch_candidate(definition_name: &str, ephemeral: bool) -> GremlinId {
+    if !ephemeral {
+        return GremlinId(format!("{definition_name}-{}", state::token_hex(2)));
+    }
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    loop {
+        let candidate = format!("{definition_name}-{}", state::token_hex(8));
+        let mut seen = SEEN.lock().unwrap();
+        if seen
+            .get_or_insert_with(Default::default)
+            .insert(candidate.clone())
+        {
+            return GremlinId(candidate);
+        }
+    }
+}
+
+fn create_launch_entry(id: &GremlinId, config: &GremlinConfig) -> Result<bool, RunError> {
+    if config.ephemeral {
+        return Ok(true);
+    }
+    match state::create_first_entry(id.as_str()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(RunError::Message(format!(
+            "failed to create state dir: {error}"
+        ))),
+    }
+}
+
 fn reserve_launch(definition_name: &str, config: &GremlinConfig) -> Result<GremlinId, RunError> {
-    // 1. Generate a gremlin id with collision-avoidance.
-    let gremlin_id = if config.ephemeral {
-        // Ephemeral: use a large random token (16 hex chars) plus an
-        // in-process uniqueness check — no filesystem reservation.
-        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
-            std::sync::Mutex::new(None);
-        loop {
-            let hex = state::token_hex(8);
-            let candidate = format!("{definition_name}-{hex}");
-            let mut seen = SEEN.lock().unwrap();
-            let set = seen.get_or_insert_with(std::collections::HashSet::new);
-            if set.insert(candidate.clone()) {
-                break GremlinId(candidate);
-            }
+    loop {
+        let candidate = generate_launch_candidate(definition_name, config.ephemeral);
+        if create_launch_entry(&candidate, config)? {
+            return Ok(candidate);
         }
-    } else {
-        loop {
-            let hex = state::token_hex(2);
-            let candidate = format!("{definition_name}-{hex}");
-            match state::create_first_entry(&candidate) {
-                Ok(()) => break GremlinId(candidate),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(RunError::Message(format!(
-                        "failed to create state dir: {e}"
-                    )))
-                }
-            }
-        }
+    }
+}
+
+async fn reserve_daemon_candidate(
+    registry: &Arc<RunRegistry>,
+    candidate: &GremlinId,
+    config: &GremlinConfig,
+) -> Result<Option<PipelineClaim>, RunError> {
+    let Ok(claim) = registry.claim_pipeline_candidate(candidate.as_str()).await else {
+        return Ok(None);
     };
-    Ok(gremlin_id)
+    let id = validate_gremlin_id(claim.id()).map_err(RunError::Message)?;
+    if create_launch_entry(&id, config)? {
+        Ok(Some(claim))
+    } else {
+        Ok(None)
+    }
 }
 
 fn create_launch_workspace(
@@ -452,6 +580,45 @@ fn write_launch_snapshot(
 
 #[cfg(test)]
 impl Gremlin {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::executor) async fn arrange_daemon_candidate_for_test(
+        registry: &Arc<RunRegistry>,
+        candidate: &str,
+        definition_name: &str,
+        definition_path: &Path,
+        definition: &StaticDefinition,
+        stage_inputs: &HashMap<String, String>,
+        model_override: Option<&str>,
+        config: &GremlinConfig,
+        settings: Arc<config::Config>,
+    ) -> Result<Option<PreparedPipeline>, RunError> {
+        let native = validate_launch(definition_name, definition, config)?;
+        let candidate = validate_gremlin_id(candidate).map_err(RunError::Message)?;
+        let Some(claim) = reserve_daemon_candidate(registry, &candidate, config).await? else {
+            return Ok(None);
+        };
+        let id = validate_gremlin_id(claim.id()).map_err(RunError::Message)?;
+        let gremlin = Self::assemble_launch(
+            id,
+            definition_path,
+            definition,
+            stage_inputs,
+            model_override,
+            config,
+            settings,
+            native,
+        )?;
+        Ok(Some(PreparedPipeline { gremlin, claim }))
+    }
+
+    pub(in crate::executor) fn arrange_pipeline_preparation_for_test(
+        gremlin: Gremlin,
+        claim: PipelineClaim,
+    ) -> PreparedPipeline {
+        assert_eq!(gremlin.id().as_str(), claim.id());
+        PreparedPipeline { gremlin, claim }
+    }
+
     pub(in crate::executor) async fn arrange_registered_artifact_chat(
         claimed: ClaimedChatAttempt,
         project_root: &Path,

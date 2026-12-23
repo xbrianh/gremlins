@@ -14,7 +14,9 @@ use crate::config;
 use crate::definition::StageSpec;
 use crate::definition::StaticDefinition;
 use crate::events::RunLogLevel;
-use crate::executor::gremlin::{Gremlin, GremlinConfig, PersistedStop, ResumeModelInput};
+use crate::executor::gremlin::{
+    Gremlin, GremlinConfig, PersistedStop, PreparedPipeline, ResumeModelInput,
+};
 
 use super::super::run_registry::{ControlStop, RunRegistry, StoppedRun};
 use super::super::session_task::SessionTaskHandle;
@@ -171,7 +173,8 @@ async fn handle_launch_inner(
         .get("ephemeral")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let gremlin = match Gremlin::init(
+    let preparation = match Gremlin::prepare_daemon(
+        registry,
         &definition_name,
         &definition_path,
         &gremlin_def,
@@ -182,7 +185,9 @@ async fn handle_launch_inner(
             extra_sandbox_roots: Vec::new(),
         },
         cfg,
-    ) {
+    )
+    .await
+    {
         Ok(g) => g,
         Err(e) => return error_response(&format!("failed to create gremlin: {e}")),
     };
@@ -194,7 +199,7 @@ async fn handle_launch_inner(
         .join(" ");
     launch_initialized_with_outcome(
         registry,
-        gremlin,
+        preparation,
         &definition_name,
         launch_cmd,
         log_level,
@@ -205,31 +210,33 @@ async fn handle_launch_inner(
 
 async fn launch_initialized_with_outcome(
     registry: &Arc<RunRegistry>,
-    gremlin: Gremlin,
+    preparation: PreparedPipeline,
     definition_name: &str,
     launch_cmd: String,
     log_level: Option<RunLogLevel>,
     outcome: Option<tokio::sync::oneshot::Sender<super::super::run_registry::LaunchOutcome>>,
 ) -> Value {
-    if let Err(error) = gremlin.save_launch_options(&launch_cmd, log_level) {
-        gremlin.clean(true).await;
-        return error_response(&format!("failed to persist launch options: {error}"));
-    }
-
-    let id = gremlin.id().to_string();
-
-    registry
-        .launch_run_with_outcome(
-            gremlin,
+    let ready = match preparation.save_options(&launch_cmd, log_level) {
+        Ok(ready) => ready,
+        Err((preparation, error)) => {
+            (*preparation).cleanup_failed_options().await;
+            return error_response(&format!("failed to persist launch options: {error}"));
+        }
+    };
+    match registry
+        .launch_ready_with_outcome(
+            ready,
             "starting".into(),
             None,
             definition_name.into(),
             true,
             outcome,
         )
-        .await;
-
-    ok_response(serde_json::json!({"id": id}))
+        .await
+    {
+        Ok(id) => ok_response(serde_json::json!({"id": id})),
+        Err(error) => error_response(&error),
+    }
 }
 
 fn parse_launch_log_level(request: &Value) -> Result<Option<RunLogLevel>, String> {
