@@ -67,7 +67,7 @@
         live.with_target_transcript(&target, |_, reasoning| {
             let at = chrono::Utc::now();
             reasoning.turn_complete(
-                0,
+                &[],
                 Some(gremlins::events::UsageStats {
                     prompt_tokens: Some(100),
                     cached_input_tokens: Some(20),

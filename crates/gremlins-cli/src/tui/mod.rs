@@ -844,7 +844,7 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     _ => None,
                 };
                 if !task_event {
-                    reasoning.turn_complete(calls.len(), usage, at);
+                    reasoning.turn_complete(&calls, usage, at);
                 }
             }
             "done" | "ended" => {

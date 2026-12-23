@@ -2874,7 +2874,7 @@ mod tests {
         }
         live.with_invocation_transcript(&selector, &invocation(5), |_, reasoning| {
             reasoning.turn_complete(
-                0,
+                &[],
                 Some(gremlins::events::UsageStats {
                     prompt_tokens: Some(80),
                     cached_input_tokens: Some(0),
@@ -3373,7 +3373,7 @@ mod tests {
             reasoning.reasoning("thinking\n", chrono::Utc::now());
             reasoning.flush();
             reasoning.turn_complete(
-                0,
+                &[],
                 Some(gremlins::events::UsageStats {
                     prompt_tokens: Some(100),
                     cached_input_tokens: Some(0),

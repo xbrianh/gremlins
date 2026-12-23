@@ -6,7 +6,7 @@
         let expected = format!("clawnked · <1s · {stats}");
         live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
             reasoning.turn_complete(
-                0,
+                &[],
                 Some(gremlins::events::UsageStats {
                     prompt_tokens: Some(1000),
                     cached_input_tokens: Some(600),

@@ -140,7 +140,7 @@ impl ReasoningBand {
 
     pub(super) fn turn_complete(
         &mut self,
-        count: usize,
+        calls: &[String],
         usage: Option<UsageStats>,
         at: DateTime<Utc>,
     ) {
@@ -150,6 +150,14 @@ impl ReasoningBand {
         turn.usage = usage;
         turn.reasoning_chars = 0;
         turn.response_chars = 0;
+        let count = if calls
+            .iter()
+            .any(|title| title == "Done" || title.starts_with("Done("))
+        {
+            0
+        } else {
+            calls.len()
+        };
         let activity = if count > 0 {
             Activity::RunningTool {
                 names: VecDeque::new(),
@@ -406,7 +414,7 @@ mod tests {
         Start,
         Reasoning(&'static str),
         Response(&'static str),
-        Usage,
+        Usage(&'static [&'static str]),
         ToolOutput(&'static str, &'static str),
         ToolResult(&'static str),
         Complete,
@@ -487,7 +495,7 @@ mod tests {
                 false,
             ),
             (
-                Event::Usage,
+                Event::Usage(&["Bash(command=ls)", "Grep(pattern=error)"]),
                 5,
                 5,
                 "running tools <1s · 5s",
@@ -527,7 +535,7 @@ mod tests {
                 true,
             ),
             (
-                Event::Usage,
+                Event::Usage(&["Bash(command=ls)", "DoneLater(summary=deferred)"]),
                 76,
                 76,
                 "running tools <1s · 1m16s",
@@ -559,24 +567,90 @@ mod tests {
                 false,
             ),
             (
-                Event::Complete,
+                Event::Reasoning("retrying"),
                 80,
+                80,
+                "thinking <1s · 1m20s",
+                "↓~12 · ∴~6",
+                false,
+            ),
+            (
+                Event::Usage(&["Done(summary=finished)"]),
+                80,
+                110,
+                "waiting for model 30s · 1m50s",
+                "↑80 · ↓10 · ∴4 · Cached input % 20% · Σ↑100 · ↻1",
+                true,
+            ),
+            (
+                Event::Reasoning("retrying"),
+                111,
+                112,
+                "thinking 1s · 1m52s",
+                "↓~12 · ∴~6",
+                false,
+            ),
+            (
+                Event::Usage(&["Done"]),
+                113,
+                143,
+                "waiting for model 30s · 2m23s",
+                "↑80 · ↓10 · ∴4 · Cached input % 20% · Σ↑100 · ↻1",
+                true,
+            ),
+            (
+                Event::Response("retrying"),
+                144,
+                145,
+                "writing 1s · 2m25s",
+                "↓~12 · ∴4",
+                false,
+            ),
+            (
+                Event::Usage(&["Bash(command=ls)", "Done(summary=finished)"]),
+                146,
+                176,
+                "waiting for model 30s · 2m56s",
+                "↑80 · ↓10 · ∴4 · Cached input % 20% · Σ↑100 · ↻1",
+                true,
+            ),
+            (
+                Event::Reasoning("retrying"),
+                177,
+                178,
+                "thinking 1s · 2m58s",
+                "↓~12 · ∴~6",
+                false,
+            ),
+            (
+                Event::Complete,
+                180,
                 200,
-                "clawnked · 1m20s",
+                "clawnked · 3m",
                 "↓10 · ∴4",
                 false,
             ),
         ];
         for (event, time, now, activity, counts, stale) in rows {
+            let completed = matches!(event, Event::Complete);
             match event {
                 Event::Start => band.start(at(time)),
                 Event::Reasoning(text) => band.reasoning(text, at(time)),
                 Event::Response(text) => band.response(text, at(time)),
-                Event::Usage => band.turn_complete(2, Some(usage.clone()), at(time)),
+                Event::Usage(calls) => band.turn_complete(
+                    &calls
+                        .iter()
+                        .map(|call| (*call).to_owned())
+                        .collect::<Vec<_>>(),
+                    Some(usage.clone()),
+                    at(time),
+                ),
                 Event::ToolOutput(id, name) => band.tool_output(id, name, at(time)),
                 Event::ToolResult(id) => band.tool_result(id, at(time)),
                 Event::Complete => band.complete(at(time)),
             }
+            assert_eq!(band.completed(), completed);
+            assert_eq!(band.active(), !completed);
             let area = Rect::new(0, 0, 200, 1);
             let mut buf = Buffer::empty(area);
             ctx.now = at(now);

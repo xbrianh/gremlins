@@ -260,7 +260,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.reconcile_response(&text);
                 transcript.reconcile_tool_calls(&tool_calls);
                 if parent_event {
-                    reasoning.turn_complete(tool_calls.len(), totals, at);
+                    reasoning.turn_complete(&tool_calls, totals, at);
                 }
             });
         }
