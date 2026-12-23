@@ -5,26 +5,37 @@ impl Gremlin {
     pub(in crate::executor) async fn arrange_nonhistorical_binary_rewind(&self) {
         let source = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(source.path(), [0x00, 0xff, 0x80, 0x41, 0x0a]).unwrap();
-        self.state
-            .copy_into_registry(&Uri::parse("artifact://keep.bin").unwrap(), source.path())
-            .await
-            .unwrap();
-        self.state
-            .write_bound_bytes(&Uri::parse("artifact://drop.txt").unwrap(), b"unselected")
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_file(
+            self.state.as_ref(),
+            &Uri::parse("artifact://keep.bin").unwrap(),
+            source.path(),
+        )
+        .await
+        .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://drop.txt").unwrap(),
+            b"unselected",
+        )
+        .await
+        .unwrap();
     }
 
     pub(in crate::executor) async fn arrange_selected_rewind_source(&self) -> String {
-        let binding = self
-            .state
-            .write_bound_bytes(&Uri::parse("artifact://keep.txt").unwrap(), b"source")
-            .await
-            .unwrap();
-        self.state
-            .write_bound_bytes(&Uri::parse("artifact://drop.txt").unwrap(), b"source")
-            .await
-            .unwrap();
+        let binding = crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://keep.txt").unwrap(),
+            b"source",
+        )
+        .await
+        .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://drop.txt").unwrap(),
+            b"source",
+        )
+        .await
+        .unwrap();
         binding
     }
 
@@ -83,9 +94,12 @@ impl Gremlin {
     }
 
     pub(in crate::executor) async fn mutate_selected_rewind_child(&self) {
-        self.state
-            .write_bound_bytes(&Uri::parse("artifact://keep.txt").unwrap(), b"changed")
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://keep.txt").unwrap(),
+            b"changed",
+        )
+        .await
+        .unwrap();
     }
 }

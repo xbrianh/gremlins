@@ -25,6 +25,17 @@
 //! on top afterwards — a script can shape the environment but can never
 //! redirect the harness's own paths.
 
+mod binding_edits;
+#[cfg(not(test))]
+pub(in crate::executor) use binding_edits::publish_bytes;
+#[cfg(test)]
+pub(crate) use binding_edits::publish_bytes;
+#[cfg(test)]
+use binding_edits::publish_captured_binding;
+#[cfg(test)]
+pub(in crate::executor) use binding_edits::{bind, prepare_binding_namespace, publish_file};
+#[cfg(not(test))]
+use binding_edits::{prepare_binding_namespace, publish_captured_binding, publish_file};
 mod bootstrap_outputs;
 mod conversations;
 pub(in crate::executor) use conversations::pipeline_conversation_uri;
@@ -687,10 +698,13 @@ impl Gremlin {
                 publish_rewind(self.state.as_ref(), &baseline, &[], &prepared, &companions)
                     .await
                     .unwrap();
-            successor
-                .write_bound_bytes(&Uri::parse(keep).unwrap(), b"new attempt")
-                .await
-                .unwrap();
+            publish_bytes(
+                successor.as_ref(),
+                &Uri::parse(keep).unwrap(),
+                b"new attempt",
+            )
+            .await
+            .unwrap();
             materialized_equality(baseline)
         }
     }
@@ -1235,11 +1249,11 @@ impl Gremlin {
             .filter(|path| path.is_file());
         let store = self.state.as_ref();
         let bound = if direct.is_absolute() && direct.is_file() {
-            store.copy_into_registry(&uri, direct).await
+            publish_file(store, &uri, direct).await
         } else if let Some(path) = from_project {
-            store.copy_into_registry(&uri, &path).await
+            publish_file(store, &uri, &path).await
         } else {
-            store.write_bound_bytes(&uri, value.as_bytes()).await
+            publish_bytes(store, &uri, value.as_bytes()).await
         };
         bound
             .map_err(|error| RunError::BootstrapFailed {
@@ -1268,8 +1282,7 @@ impl Gremlin {
         }
         let uri =
             Uri::parse(artifact).map_err(|e| format!("invalid artifact URI {artifact:?}: {e}"))?;
-        let result = state
-            .write_bound_bytes(&uri, content.as_bytes())
+        let result = publish_bytes(state.as_ref(), &uri, content.as_bytes())
             .await
             .map_err(|e| format!("failed to write artifact {artifact:?}: {e}"));
         drop(claim);
@@ -1752,7 +1765,7 @@ async fn register_stage_inputs(
         }
         match Uri::parse(&uri_str) {
             Ok(uri) => {
-                if let Err(error) = state.write_bound_bytes(&uri, value.as_bytes()).await {
+                if let Err(error) = publish_bytes(state, &uri, value.as_bytes()).await {
                     log::warn!("launch: could not register stage input {key:?}: {error}");
                 }
             }
@@ -2705,10 +2718,7 @@ mod tests {
         );
 
         let parent_note = Uri::parse("artifact://note.txt").unwrap();
-        parent
-            .state
-            .as_ref()
-            .write_bound_bytes(&parent_note, b"hello")
+        publish_bytes(parent.state.as_ref(), &parent_note, b"hello")
             .await
             .unwrap();
 

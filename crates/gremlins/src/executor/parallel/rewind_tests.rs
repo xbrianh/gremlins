@@ -2,7 +2,7 @@ use super::*;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::executor::gremlin::cursor_frame;
 use crate::executor::gremlin::GremlinView;
-use crate::executor::state::{contracts::StateStore, AttemptPin};
+use crate::executor::state::AttemptPin;
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::json;
 
@@ -131,13 +131,13 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let inline = "artifact://inline.bin";
     let inline_bytes = [0x00, 0xff, 0x80, 0x41, 0x0a];
     let inline_store = crate::executor::state::directoryless_store();
-    let inline_binding = inline_store
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse(inline).unwrap(),
-            &inline_bytes,
-        )
-        .await
-        .unwrap();
+    let inline_binding = crate::executor::gremlin::publish_bytes(
+        &inline_store,
+        &crate::artifacts::uri::Uri::parse(inline).unwrap(),
+        &inline_bytes,
+    )
+    .await
+    .unwrap();
     let competing_rewind = source.competing_rewind(keep);
     let child_id = format!("{}.new", parent.id);
     let registry = parent.runtime_config.registry.as_ref().unwrap();

@@ -311,12 +311,13 @@ impl Gremlin {
         enclosing_task_models: Option<&IndexMap<String, String>>,
     ) -> Result<Arc<dyn StateStore + Send + Sync>, RunError> {
         // Invalidate completion before copying bindings; initialize the child below.
-        let forked_store = self
-            .state
-            .as_ref()
-            .prepare_binding_namespace(child_gremlin_id.as_str(), FINISHED_MARKER)
-            .await
-            .map_err(|error| RunError::Message(error.to_string()))?;
+        let forked_store = crate::executor::gremlin::prepare_binding_namespace(
+            self.state.as_ref(),
+            child_gremlin_id.as_str(),
+            FINISHED_MARKER,
+        )
+        .await
+        .map_err(|error| RunError::Message(error.to_string()))?;
 
         let parent = super::raw_checkpoint(self.state.as_ref());
         let mut child = Map::new();

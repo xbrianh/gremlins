@@ -6,8 +6,8 @@
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! selects and constructs stores; `filesystem` implements them using `durable`
 //! persistence primitives and `artifacts` registry operations. Private `bindings`
-//! owns the shared effective-read interpretation, explicit single-key edits and
-//! reconciliation over in-memory maps. Gremlin owns frame construction, cursor
+//! owns only shared effective-read interpretation. Gremlin owns explicit binding
+//! edits and reconciliation, as well as frame construction, cursor
 //! transitions, ordered output selection, checkpoint candidate updates, progress
 //! append encoding, boundary interpretation and replay. Private `history` maps
 //! opaque reserved stream slots to physical names; no history meaning lives here.
@@ -20,8 +20,13 @@
 //! stream reads. Storage conditionally publishes opaque reserved-blob replacements
 //! before a complete checkpoint under one writer lock, retaining cancellation
 //! leases and drain registration through every queued or running blocking write.
+//! Payload placement returns an opaque binding without registry access. Gremlin
+//! reserves the exact destination only after placement and supplies final binding
+//! and checkpoint images under one synchronous registry observation. Ordinary
+//! namespace staging reserves its destination edit before returning privately to
+//! Gremlin; disk copies retain source drain registration until seeding completes,
+//! while subsequent child operations use an independent writer group.
 
-#[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -113,6 +118,14 @@ mod resume_history_fixture;
 pub(in crate::executor) use resume_history_fixture::AttemptPin;
 mod revision;
 pub(in crate::executor) use revision::PUBLICATION_ID;
+
+fn encode_registry(registry: HashMap<String, String>) -> Result<Vec<u8>, contracts::StateError> {
+    let object: Map<String, Value> = registry
+        .into_iter()
+        .map(|(key, binding)| (key, Value::String(binding)))
+        .collect();
+    Ok(serde_json::to_vec(&object)?)
+}
 
 fn finished_marker_absent(state_dir: &Path) -> bool {
     matches!(
@@ -898,8 +911,7 @@ mod tests {
 
     async fn write_file(store: &FileSystemStateStore, name: &str, content: &str) -> String {
         let uri = Uri::parse(&format!("artifact://{name}")).unwrap();
-        store
-            .write_bound_bytes(&uri, content.as_bytes())
+        crate::executor::gremlin::publish_bytes(store, &uri, content.as_bytes())
             .await
             .unwrap()
     }
@@ -985,10 +997,11 @@ mod tests {
                 .iter()
                 .zip([marker, deleted.clone(), artifacts.clone()])
             {
-                backing.commit(key, path.to_str().unwrap()).await.unwrap();
+                crate::executor::gremlin::bind(backing, key, path.to_str().unwrap())
+                    .await
+                    .unwrap();
             }
-            backing
-                .commit(&keys[5], "data:application/octet-stream,%00")
+            crate::executor::gremlin::bind(backing, &keys[5], "data:application/octet-stream,%00")
                 .await
                 .unwrap();
             std::fs::remove_file(deleted).unwrap();
@@ -1001,13 +1014,13 @@ mod tests {
             assert!(!artifacts.join("nested").exists());
         }
         let inline = "artifact://long-inline".to_string();
-        memory
-            .commit(
-                &inline,
-                &format!("data:application/octet-stream,{}", "%00".repeat(100)),
-            )
-            .await
-            .unwrap();
+        crate::executor::gremlin::bind(
+            &memory,
+            &inline,
+            &format!("data:application/octet-stream,{}", "%00".repeat(100)),
+        )
+        .await
+        .unwrap();
         assert!(memory
             .bound_regular_files(&[inline])
             .await
@@ -1027,8 +1040,7 @@ mod tests {
         // including when tests run with elevated filesystem permissions.
         let cyclic = tmp.path().join("cycle");
         std::os::unix::fs::symlink(&cyclic, &cyclic).unwrap();
-        store
-            .commit(&keys[1], cyclic.to_str().unwrap())
+        crate::executor::gremlin::bind(&store, &keys[1], cyclic.to_str().unwrap())
             .await
             .unwrap();
         assert!(store.bound_regular_files(&keys).await.is_err());
@@ -1055,7 +1067,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_write_bound_bytes_persists_and_roundtrip() {
+    async fn published_bytes_persist_and_roundtrip() {
         let (tmp, _) = setup_registry();
         let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
         let memory = memory_store::MemoryStore::default();
@@ -1063,7 +1075,9 @@ mod tests {
         let key = "artifact://foo.bin";
         for store in [&filesystem as &dyn StateStore, &memory] {
             for bytes in [&[0x00, 0xFF, 0x41][..], &[][..], &[0xFE, 0x25][..]] {
-                let binding = store.write_bound_bytes(&uri, bytes).await.unwrap();
+                let binding = crate::executor::gremlin::publish_bytes(store, &uri, bytes)
+                    .await
+                    .unwrap();
                 assert_eq!(store.data_uri(key).await.unwrap(), binding);
                 assert_eq!(store.read_bound_bytes(key).await.unwrap(), bytes);
             }
@@ -1079,55 +1093,67 @@ mod tests {
     #[tokio::test]
     async fn test_commit_idempotent_same_path() {
         async fn scenario(store: &dyn StateStore) {
+            use crate::executor::gremlin::{bind, publish_bytes};
             let hidden = "artifact://hidden";
             let overridden = "artifact://override";
-            let original = "opaque:original binding";
-            let fresh = "opaque:fresh binding";
-            let override_uri = "opaque:checkpoint binding";
-            store.commit(hidden, original).await.unwrap();
-
+            bind(store, hidden, "opaque:original").await.unwrap();
+            bind(store, overridden, "opaque:base").await.unwrap();
+            bind(store, "artifact://unrelated", "opaque:retained")
+                .await
+                .unwrap();
             let checkpoint = store.read_checkpoint().unwrap();
             let mut state = checkpoint.decode_object().unwrap();
+            state.insert("unrelated".into(), serde_json::json!({"preserved": true}));
             state.insert(
-                "published_outputs".into(),
-                serde_json::json!({ (hidden): null, (overridden): override_uri }),
+                OUTPUTS.into(),
+                serde_json::json!({
+                    (hidden): null, (overridden): "opaque:override", "artifact://ignored": 17
+                }),
             );
-            assert_eq!(
-                store
-                    .replace_checkpoint(checkpoint.version(), &serde_json::to_vec(&state).unwrap())
-                    .unwrap(),
-                CheckpointWrite::Applied,
-            );
+            assert_checkpoint_replaced(store, checkpoint.version(), &state);
 
-            assert_eq!(store.keys().await, vec![overridden.to_owned()]);
-            assert!(store.data_uri(hidden).await.is_err());
-            assert_eq!(store.data_uri(overridden).await.unwrap(), override_uri);
+            bind(store, overridden, "opaque:override").await.unwrap();
+            let base: HashMap<String, String> =
+                serde_json::from_slice(&store.read_blob(blob_names::REGISTRY).unwrap()).unwrap();
+            assert_eq!(base[overridden], "opaque:override");
+            assert!(!base.contains_key(hidden));
 
-            store.commit(hidden, fresh).await.unwrap();
-            store.commit(hidden, fresh).await.unwrap();
-            let error = store
-                .commit(hidden, "opaque:conflicting binding")
-                .await
-                .unwrap_err();
+            let snapshot = store.read_checkpoint().unwrap();
+            let mut tombstoned = snapshot.decode_object().unwrap();
+            tombstoned[OUTPUTS][hidden] = Value::Null;
+            assert_checkpoint_replaced(store, snapshot.version(), &tombstoned);
+            let uri = Uri::parse(hidden).unwrap();
+            let placed = publish_bytes(store, &uri, b"\0\xff").await.unwrap();
+            bind(store, hidden, &placed).await.unwrap();
+            let error = bind(store, hidden, "opaque:conflicting").await.unwrap_err();
             assert!(error.to_string().contains("duplicate artifact"));
-
-            let mut keys = store.keys().await;
-            keys.sort();
-            assert_eq!(keys, vec![hidden.to_owned(), overridden.to_owned()]);
-            assert_eq!(store.data_uri(hidden).await.unwrap(), fresh);
-            assert_eq!(store.data_uri(overridden).await.unwrap(), override_uri);
+            assert!(error.to_string().contains(hidden));
+            bind(store, "artifact://new", "opaque:new").await.unwrap();
+            let base: HashMap<String, String> =
+                serde_json::from_slice(&store.read_blob(blob_names::REGISTRY).unwrap()).unwrap();
+            assert_eq!(base[hidden], placed);
+            assert_eq!(base["artifact://unrelated"], "opaque:retained");
+            assert_eq!(base["artifact://new"], "opaque:new");
+            let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
+            assert_eq!(raw["unrelated"], state["unrelated"]);
+            assert_eq!(raw[OUTPUTS][hidden], placed);
+            assert_eq!(raw[OUTPUTS][overridden], "opaque:override");
+            assert!(raw[OUTPUTS]["artifact://ignored"].is_null());
+            assert!(!raw[OUTPUTS]
+                .as_object()
+                .unwrap()
+                .contains_key("artifact://new"));
+            assert_eq!(store.read_bound_bytes(hidden).await.unwrap(), b"\0\xff");
         }
-
         let (tmp, _) = setup_registry();
         let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
-        let memory = memory_store::MemoryStore::default();
         filesystem
             .begin_initialization()
             .unwrap()
             .install(b"{}")
             .unwrap();
         scenario(&filesystem).await;
-        scenario(&memory).await;
+        scenario(&memory_store::MemoryStore::default()).await;
     }
 
     #[tokio::test]
@@ -1165,7 +1191,9 @@ mod tests {
             let checkpoint_before = std::fs::read(&checkpoint).unwrap();
 
             assert!(
-                store.commit("artifact://new", "https://new").await.is_err(),
+                crate::executor::gremlin::bind(&store, "artifact://new", "https://new")
+                    .await
+                    .is_err(),
                 "{case}"
             );
 
@@ -1187,83 +1215,81 @@ mod tests {
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
         let store = FileSystemStateStore::from_path(state_dir);
         let missing = tmp.path().join("does-not-exist.txt");
-        // commit does not check file existence; it only enforces key uniqueness
-        store
-            .commit("artifact://gone.txt", &missing.to_string_lossy())
+        // Opaque fixture bindings do not require a payload to exist.
+        crate::executor::gremlin::bind(&store, "artifact://gone.txt", &missing.to_string_lossy())
             .await
             .unwrap();
         assert!(store.data_uri("artifact://gone.txt").await.is_ok());
     }
 
-    #[tokio::test]
-    async fn locked_write_replaces_published_key() {
-        let store = FileSystemStateStore::create(
-            "overlay.replace",
-            serde_json::json!({
-                "published_outputs": {"artifact://a": "old", "artifact://b": "keep"}
-            })
-            .as_object()
-            .unwrap(),
-            true,
-        )
-        .unwrap();
-        store
-            .locked_write(|data| {
-                assert_eq!(data.get("artifact://a").map(String::as_str), Some("old"));
-                data.insert("artifact://a".into(), "new".into());
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let reopened = FileSystemStateStore::from_path(store.root_dir().to_path_buf());
-        assert_eq!(reopened.data_uri("artifact://a").await.unwrap(), "new");
-        assert_eq!(reopened.data_uri("artifact://b").await.unwrap(), "keep");
-        assert_eq!(
-            materialize_history(&reopened)["published_outputs"]["artifact://a"],
-            "new"
-        );
+    #[test]
+    fn reused_child_reconciles_complete_binding_replacement() {
+        with_sandbox(None, |sandbox| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                use crate::executor::gremlin::{bind, prepare_binding_namespace};
+                seed(sandbox, "gr-seed-parent");
+                seed(sandbox, "gr-seed-child");
+                let parent = open("gr-seed-parent").unwrap();
+                let child = open("gr-seed-child").unwrap();
+                for (key, value) in [
+                    ("changed", "old"),
+                    ("retained", "keep"),
+                    ("omitted", "gone"),
+                ] {
+                    bind(child.as_ref(), key, value).await.unwrap();
+                }
+                let stale: HashMap<String, String> =
+                    serde_json::from_slice(&child.read_blob(blob_names::REGISTRY).unwrap())
+                        .unwrap();
+                let snapshot = child.read_checkpoint().unwrap();
+                let mut checkpoint = snapshot.decode_object().unwrap();
+                checkpoint.insert("unrelated".into(), serde_json::json!([1, 2]));
+                checkpoint.insert(
+                    OUTPUTS.into(),
+                    serde_json::json!({
+                        "changed": "old override", "retained": "keep", "omitted": "gone"
+                    }),
+                );
+                assert_checkpoint_replaced(child.as_ref(), snapshot.version(), &checkpoint);
+                for (key, value) in [("changed", "new"), ("retained", "keep"), ("added", "fresh")] {
+                    bind(parent.as_ref(), key, value).await.unwrap();
+                }
+                let prepared =
+                    prepare_binding_namespace(parent.as_ref(), "gr-seed-child", "finished")
+                        .await
+                        .unwrap();
+                let reopened = open("gr-seed-child").unwrap();
+                let base: HashMap<String, String> =
+                    serde_json::from_slice(&reopened.read_blob(blob_names::REGISTRY).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    base,
+                    HashMap::from([
+                        ("changed".into(), "new".into()),
+                        ("retained".into(), "keep".into()),
+                        ("added".into(), "fresh".into())
+                    ])
+                );
+                let raw = reopened.read_checkpoint().unwrap().decode_object().unwrap();
+                assert_eq!(raw["unrelated"], checkpoint["unrelated"]);
+                assert_eq!(raw[OUTPUTS]["changed"], "new");
+                assert_eq!(raw[OUTPUTS]["retained"], "keep");
+                assert!(raw[OUTPUTS]["omitted"].is_null());
+                assert!(!raw[OUTPUTS].as_object().unwrap().contains_key("added"));
+                let mut stale = stale;
+                merge_outputs(&raw, &mut stale);
+                assert_eq!(stale["changed"], "new");
+                assert!(!stale.contains_key("omitted"));
+                bind(reopened.as_ref(), "added", "fresh").await.unwrap();
+                let after = reopened.read_checkpoint().unwrap().decode_object().unwrap();
+                assert!(after[OUTPUTS]["omitted"].is_null());
+                drop(prepared);
+            });
+        });
     }
 
     #[tokio::test]
-    async fn locked_write_deletes_published_key() {
-        let store = FileSystemStateStore::create(
-            "overlay.delete",
-            serde_json::json!({
-                "published_outputs": {"artifact://a": "old", "artifact://b": "keep"}
-            })
-            .as_object()
-            .unwrap(),
-            true,
-        )
-        .unwrap();
-        store
-            .locked_write(|data| {
-                assert_eq!(data.remove("artifact://a").as_deref(), Some("old"));
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let reopened = FileSystemStateStore::from_path(store.root_dir().to_path_buf());
-        assert!(reopened.data_uri("artifact://a").await.is_err());
-        assert_eq!(reopened.data_uri("artifact://b").await.unwrap(), "keep");
-        assert!(materialize_history(&reopened)["published_outputs"]["artifact://a"].is_null());
-        // A reader that obtained the registry before deletion must also see
-        // the deletion when it subsequently merges the new state snapshot.
-        let mut stale = HashMap::from([("artifact://a".into(), "old".into())]);
-        bindings::merge_outputs(&materialize_history(&reopened), &mut stale);
-        assert!(!stale.contains_key("artifact://a"));
-        reopened
-            .locked_write(|data| {
-                assert!(!data.contains_key("artifact://a"));
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert!(reopened.data_uri("artifact://a").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_copy_into_registry() {
+    async fn published_file_preserves_payload_and_permissions() {
         let (tmp, _) = setup_registry();
         let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
         let memory = memory_store::MemoryStore::default();
@@ -1285,7 +1311,9 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let binding = store.copy_into_registry(&uri, &src).await.unwrap();
+            let binding = crate::executor::gremlin::publish_file(store, &uri, &src)
+                .await
+                .unwrap();
             std::fs::remove_file(&src).unwrap();
             assert_eq!(store.data_uri(key).await.unwrap(), binding);
             assert_eq!(store.read_bound_bytes(key).await.unwrap(), bytes);
@@ -1315,7 +1343,11 @@ mod tests {
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
         let store = FileSystemStateStore::from_path(state_dir);
         let uri = Uri::new("artifact".to_string(), "../bad.txt".to_string());
-        assert!(store.write_bound_bytes(&uri, b"payload").await.is_err());
+        assert!(
+            crate::executor::gremlin::publish_bytes(&store, &uri, b"payload")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1326,8 +1358,7 @@ mod tests {
         let source = tmp.path().join("source.json");
         std::fs::write(&source, r#"{"a":{"b":"c"}}"#).unwrap();
         for store in [&filesystem as &dyn StateStore, &memory] {
-            store
-                .commit("artifact://data.json", source.to_str().unwrap())
+            crate::executor::gremlin::bind(store, "artifact://data.json", source.to_str().unwrap())
                 .await
                 .unwrap();
             assert_eq!(
@@ -1399,13 +1430,13 @@ mod tests {
             let memory = memory_store::MemoryStore::default();
             for store in [&filesystem as &dyn StateStore, &memory as &dyn StateStore] {
                 for (key, bytes) in files {
-                    store
-                        .write_bound_bytes(
-                            &Uri::parse(&format!("artifact://{key}")).unwrap(),
-                            bytes,
-                        )
-                        .await
-                        .unwrap();
+                    crate::executor::gremlin::publish_bytes(
+                        store,
+                        &Uri::parse(&format!("artifact://{key}")).unwrap(),
+                        bytes,
+                    )
+                    .await
+                    .unwrap();
                 }
                 let keys: Vec<_> = selected
                     .iter()
@@ -1487,16 +1518,19 @@ mod tests {
                 for source in [&filesystem as &dyn StateStore, &memory as &dyn StateStore] {
                     let uri = Uri::parse("artifact://payload.bin").unwrap();
                     let original = b"\0\xfforiginal\x80";
-                    let binary = source.write_bound_bytes(&uri, original).await.unwrap();
+                    let binary = crate::executor::gremlin::publish_bytes(source, &uri, original)
+                        .await
+                        .unwrap();
                     for key in [
                         "artifact://removed",
                         "artifact://override",
                         "artifact://ignored",
                     ] {
-                        source.commit(key, "opaque:base").await.unwrap();
+                        crate::executor::gremlin::bind(source, key, "opaque:base")
+                            .await
+                            .unwrap();
                     }
-                    source
-                        .commit("artifact://opaque", "opaque:value")
+                    crate::executor::gremlin::bind(source, "artifact://opaque", "opaque:value")
                         .await
                         .unwrap();
                     let predecessor = source.read_checkpoint().unwrap().version().clone();
@@ -1520,12 +1554,14 @@ mod tests {
                             ("artifact://ignored".into(), "opaque:base".into()),
                         ])
                     );
-                    let destination = source
-                        .prepare_binding_namespace("gr-binding-child", "finished")
-                        .await
-                        .unwrap();
-                    source
-                        .write_bound_bytes(&uri, b"changed source")
+                    let destination = crate::executor::gremlin::prepare_binding_namespace(
+                        source,
+                        "gr-binding-child",
+                        "finished",
+                    )
+                    .await
+                    .unwrap();
+                    crate::executor::gremlin::publish_bytes(source, &uri, b"changed source")
                         .await
                         .unwrap();
                     assert_eq!(
@@ -1594,27 +1630,37 @@ mod tests {
                 let parent = FileSystemStateStore::from_path(alias.clone());
                 let uri = Uri::parse("artifact://nested/payload.bin").unwrap();
                 let original = b"\0\xffinherited\x80bytes";
-                parent.write_bound_bytes(&uri, original).await.unwrap();
-                let configured = alias.join("artifacts/nested/.//payload.bin");
-                parent
-                    .commit("artifact://alias", configured.to_str().unwrap())
+                crate::executor::gremlin::publish_bytes(&parent, &uri, original)
                     .await
                     .unwrap();
+                let configured = alias.join("artifacts/nested/.//payload.bin");
+                crate::executor::gremlin::bind(
+                    &parent,
+                    "artifact://alias",
+                    configured.to_str().unwrap(),
+                )
+                .await
+                .unwrap();
                 let external = alias.join("artifacts-sibling/external.bin");
                 std::fs::create_dir_all(external.parent().unwrap()).unwrap();
                 let external_bytes = b"external\0\xfe";
                 std::fs::write(&external, external_bytes).unwrap();
-                parent
-                    .commit("artifact://external", external.to_str().unwrap())
-                    .await
-                    .unwrap();
+                crate::executor::gremlin::bind(
+                    &parent,
+                    "artifact://external",
+                    external.to_str().unwrap(),
+                )
+                .await
+                .unwrap();
 
-                let child = parent
-                    .prepare_binding_namespace("gr-aliased-child", "finished")
-                    .await
-                    .unwrap();
-                parent
-                    .write_bound_bytes(&uri, b"changed parent")
+                let child = crate::executor::gremlin::prepare_binding_namespace(
+                    &parent,
+                    "gr-aliased-child",
+                    "finished",
+                )
+                .await
+                .unwrap();
+                crate::executor::gremlin::publish_bytes(&parent, &uri, b"changed parent")
                     .await
                     .unwrap();
                 for key in [uri.to_string(), "artifact://alias".into()] {
@@ -1652,7 +1698,9 @@ mod tests {
                 )
                 .unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
-                store.write_bound_bytes(&uri, b"preserved").await.unwrap();
+                crate::executor::gremlin::publish_bytes(store.as_ref(), &uri, b"preserved")
+                    .await
+                    .unwrap();
                 let snapshot = store.read_checkpoint().expect("read terminal checkpoint");
                 let mut candidate = snapshot
                     .decode_object()
@@ -1675,8 +1723,7 @@ mod tests {
                     .map(|name| (name.clone(), store.read_blob(name).unwrap()))
                     .collect();
 
-                store
-                    .prepare_binding_namespace(id, "finished")
+                crate::executor::gremlin::prepare_binding_namespace(store.as_ref(), id, "finished")
                     .await
                     .unwrap_err();
                 assert_eq!(materialize_history(store.as_ref()), before);
@@ -1745,8 +1792,12 @@ mod tests {
 
                     let uri_a = Uri::new("artifact".into(), "a".into());
                     let uri_b = Uri::new("artifact".into(), "b".into());
-                    store.write_bound_bytes(&uri_a, b"A").await.unwrap();
-                    store.write_bound_bytes(&uri_b, b"B").await.unwrap();
+                    crate::executor::gremlin::publish_bytes(&store, &uri_a, b"A")
+                        .await
+                        .unwrap();
+                    crate::executor::gremlin::publish_bytes(&store, &uri_b, b"B")
+                        .await
+                        .unwrap();
 
                     let source = materialize_history(&store);
                     let mut rewind = Map::new();
@@ -1923,7 +1974,9 @@ mod tests {
                 }
                 crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
-                store.write_bound_bytes(&uri, b"preserved").await.unwrap();
+                crate::executor::gremlin::publish_bytes(&store, &uri, b"preserved")
+                    .await
+                    .unwrap();
                 let source = materialize_history(&store);
                 let rewind = source.clone();
 
@@ -2076,7 +2129,9 @@ mod tests {
                 let original = b"{\"name\":\"parent\"}";
                 crate::executor::gremlin::publication::initialize(&store, original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
-                store.write_bound_bytes(&uri, b"preserved").await.unwrap();
+                crate::executor::gremlin::publish_bytes(&store, &uri, b"preserved")
+                    .await
+                    .unwrap();
                 let source = materialize_history(&store);
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
@@ -2204,7 +2259,9 @@ mod tests {
                     .unwrap();
                 crate::executor::gremlin::publication::initialize(&store, b"original").unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
-                store.write_bound_bytes(&uri, b"preserved").await.unwrap();
+                crate::executor::gremlin::publish_bytes(&store, &uri, b"preserved")
+                    .await
+                    .unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
                 let entries = || directory_entries(parent_dir.parent().unwrap());
@@ -2761,8 +2818,11 @@ mod native_storage_tests {
             drop(memory_write);
             assert!(futures::poll!(parent_write.as_mut()).is_pending());
             assert!(futures::poll!(checkout_write.as_mut()).is_pending());
-            let mut registry_write =
-                Box::pin(registry_checkout.commit("artifact://key", "https://output"));
+            let mut registry_write = Box::pin(crate::executor::gremlin::bind(
+                &registry_checkout,
+                "artifact://key",
+                "https://output",
+            ));
             let mut publication_write = Box::pin(crate::executor::gremlin::publish_outputs(
                 &publication_checkout,
                 crate::executor::gremlin::PublicationBatch::Primitive(outputs, source_checkout),

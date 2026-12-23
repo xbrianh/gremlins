@@ -43,7 +43,9 @@ fn rewind_selects_bindings_from_protected_source_outputs() {
                     ("ignored", "opaque:base-ignored"),
                     ("plain", "opaque:base-plain"),
                 ] {
-                    store.commit(key, binding).await.unwrap();
+                    crate::executor::gremlin::bind(store, key, binding)
+                        .await
+                        .unwrap();
                 }
                 let before = store.read_checkpoint().unwrap();
                 let mut source = initial.as_object().unwrap().clone();
@@ -85,7 +87,9 @@ fn rewind_selects_bindings_from_protected_source_outputs() {
 #[tokio::test]
 async fn memory_namespace_resolves_base_bindings_at_publication() {
     let memory = MemoryStore::default();
-    memory.commit("supplied", "opaque:physical").await.unwrap();
+    crate::executor::gremlin::bind(&memory, "supplied", "opaque:physical")
+        .await
+        .unwrap();
     let selections = [
         BindingSelection::Base { key: "late".into() },
         BindingSelection::Supplied {
@@ -95,8 +99,7 @@ async fn memory_namespace_resolves_base_bindings_at_publication() {
     ];
     let namespace = memory.lock_namespace().await.unwrap();
     let checkpoint = namespace.read_checkpoint().unwrap();
-    memory
-        .commit("late", "opaque:late-insertion")
+    crate::executor::gremlin::bind(&memory, "late", "opaque:late-insertion")
         .await
         .unwrap();
     assert_eq!(
@@ -131,10 +134,13 @@ async fn recorded_rewind_retains_directoryless_child_binding() {
     let id = format!("rewind-memory-{}", secure_token_hex(8).unwrap());
     let child = MemoryStore::default();
     let keep = "artifact://retained.bin";
-    let binding = child
-        .write_bound_bytes(&Uri::parse(keep).unwrap(), b"\0\xff\x80saved")
-        .await
-        .unwrap();
+    let binding = crate::executor::gremlin::publish_bytes(
+        &child,
+        &Uri::parse(keep).unwrap(),
+        b"\0\xff\x80saved",
+    )
+    .await
+    .unwrap();
     let predecessor = child.read_checkpoint().unwrap();
     let prefix = json!({"name":"branch", "type":"sequence", "done":false,
         "iteration":1, "child_index":0,
@@ -588,7 +594,9 @@ fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() 
             let alias_key = "artifact://alias";
             let external_key = "artifact://external";
             let original = b"\0\xffinherited\x80bytes";
-            let source_binding = store.write_bound_bytes(&uri, original).await.unwrap();
+            let source_binding = crate::executor::gremlin::publish_bytes(&store, &uri, original)
+                .await
+                .unwrap();
             let root = std::fs::canonicalize(store.root_dir()).unwrap();
             // Keep the dot in the opaque binding, before the artifacts component.
             let alias_binding = format!("{}/./artifacts/nested/payload.bin", root.display());
@@ -596,7 +604,9 @@ fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() 
                 std::fs::canonicalize(&alias_binding).unwrap(),
                 std::fs::canonicalize(&source_binding).unwrap()
             );
-            store.commit(alias_key, &alias_binding).await.unwrap();
+            crate::executor::gremlin::bind(&store, alias_key, &alias_binding)
+                .await
+                .unwrap();
 
             let external = root.join("artifacts-sibling/external.bin");
             std::fs::create_dir_all(external.parent().unwrap()).unwrap();
@@ -607,7 +617,9 @@ fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() 
                 .to_str()
                 .unwrap()
                 .to_owned();
-            store.commit(external_key, &external_binding).await.unwrap();
+            crate::executor::gremlin::bind(&store, external_key, &external_binding)
+                .await
+                .unwrap();
 
             let expected = read_planning_state(&store).unwrap();
             let mut child_fields = expected.clone();
@@ -620,8 +632,7 @@ fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() 
                 .unwrap();
 
             // Mutate only after promotion so retained aliases must be independent.
-            store
-                .write_bound_bytes(&uri, b"changed source")
+            crate::executor::gremlin::publish_bytes(&store, &uri, b"changed source")
                 .await
                 .unwrap();
             for local_key in [&key[..], alias_key] {

@@ -2,7 +2,7 @@
 use super::artifacts::read_base_registry;
 use super::contracts::{
     is_file_artifact, CancellationToken, CheckpointAppend, CheckpointDestination, LockedCheckpoint,
-    StateError, WriterLease,
+    RegistryObservation, StateError, WriterLease,
 };
 use super::durable::{acquire_lock, durable_replace_phased, read_json_map, ReplaceError};
 use super::filesystem::FileSystemStateStore;
@@ -21,6 +21,13 @@ struct StagedPublication<'a> {
 }
 
 impl CheckpointDestination for FileSystemStateStore {
+    fn lock_registry<'a>(
+        &'a self,
+        lease: &'a WriterLease,
+    ) -> Result<RegistryObservation<'a>, StateError> {
+        super::artifacts::lock_registry(self, lease)
+    }
+
     fn prepare<'a>(
         &'a self,
         sources: &[String],

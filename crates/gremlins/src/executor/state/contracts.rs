@@ -385,6 +385,60 @@ pub trait PreparedNamespace: StateStore {
     fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError>;
 }
 
+/// Opaque staging result, not initialization authority. Storage retains the relocated
+/// source bindings, reserved destination edit and exact prepared box privately until
+/// the owner's job succeeds. Dropping without submission releases the reservation
+/// and destination. Disk's reservation retains the source drain group and exact root;
+/// the prepared child's future writers are independent. Memory retains its fresh
+/// destination's own writer group.
+pub struct StagedBindingNamespace {
+    bindings: HashMap<String, String>,
+    writer: RegisteredCheckpointWriter,
+    prepared: Box<dyn PreparedNamespace>,
+}
+
+impl StagedBindingNamespace {
+    pub(super) fn new(
+        bindings: HashMap<String, String>,
+        writer: RegisteredCheckpointWriter,
+        prepared: Box<dyn PreparedNamespace>,
+    ) -> Self {
+        Self {
+            bindings,
+            writer,
+            prepared,
+        }
+    }
+
+    /// Schedule the owner's synchronous edit once on the retained reservation.
+    /// The job receives owned relocated source bindings and the writer's exact
+    /// destination and original lease; Gremlin owns protected replacement policy.
+    /// Keep the prepared box in this future and release it only after success.
+    /// Errors or abandonment drop it without retry or rollback. Abandonment signals
+    /// cancellation while queued or running captures and backing remain registered
+    /// through release; an already admitted disk write may still complete.
+    pub(in crate::executor) async fn submit(
+        self,
+        job: impl FnOnce(
+                HashMap<String, String>,
+                &dyn CheckpointDestination,
+                &WriterLease,
+            ) -> Result<(), StateError>
+            + Send
+            + 'static,
+    ) -> Result<Box<dyn PreparedNamespace>, StateError> {
+        let Self {
+            bindings,
+            writer,
+            prepared,
+        } = self;
+        writer
+            .submit(move |destination, lease| job(bindings, destination, lease))
+            .await?;
+        Ok(prepared)
+    }
+}
+
 /// One synchronous exclusive writer interval on the exact destination backing.
 /// Acquire before any continuity read and retain through consuming installation or
 /// drop. Separate backing operations while held can deadlock; never await while held.
@@ -400,22 +454,60 @@ pub trait CheckpointInitialization {
     fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError>;
 }
 
-/// Physical preparation on one exact backing, with no executor publication policy.
-/// Stage immutable owned payloads before acquiring physical locks, including for an
-/// empty source list. Return exactly one destination for each source in the same
-/// order, preserving duplicates. Source strings are borrowed only for this call.
-/// The returned owner retains every lock and payload through consuming installation;
-/// abandoning it removes uninstalled payloads without changing the checkpoint.
-/// Check the lease and optional token before staging, for each source and after
-/// staging; the locked base read checks them again. No async wait may occur while
-/// these physical locks are held.
+/// Physical operations on one exact owned backing, without executor publication
+/// policy. The registered blocking job retains this destination through completion.
 pub trait CheckpointDestination: Send + 'static {
+    /// Acquire physical protection, check the original lease, then obtain one
+    /// strict base registry followed by one raw checkpoint object, without history.
+    /// Real absence is empty; malformed data, dangling entries and I/O failures
+    /// propagate. Keep protection through installation or drop, without awaits or
+    /// separate backing calls. This operation stages no payloads.
+    fn lock_registry<'a>(
+        &'a self,
+        lease: &'a WriterLease,
+    ) -> Result<RegistryObservation<'a>, StateError>;
+
+    /// Stage immutable owned payloads before acquiring physical locks, including
+    /// for an empty source list. Return one destination per source in order,
+    /// preserving duplicates. Source strings are borrowed only for this call.
+    /// The returned owner retains every lock and payload through consuming install;
+    /// abandoning it removes uninstalled payloads without changing the checkpoint.
+    /// Check the lease and optional token before staging, for each source and after
+    /// staging; the locked base read checks them again. Never await while locked.
     fn prepare<'a>(
         &'a self,
         sources: &[String],
         lease: &'a WriterLease,
         cancellation: &'a Option<CancellationToken>,
     ) -> Result<(Vec<String>, Box<dyn LockedCheckpoint + 'a>), StateError>;
+}
+
+/// One transfer of owned physical inputs and the guard that protects them.
+/// There are no subsequent getters or fresh observations during this interval.
+pub type RegistryObservation<'a> = (
+    HashMap<String, String>,
+    Map<String, Value>,
+    Box<dyn LockedRegistry + 'a>,
+);
+
+/// Physical registry protection, with no publication or reconciliation policy.
+/// Dropping without installation publishes nothing. Never await while held.
+pub trait LockedRegistry {
+    /// Pure physical identity, without lookups or decoding: disk uses exact
+    /// equality; memory additionally treats two binary-prefix strings as one slot.
+    fn same_payload_slot(&self, existing: &str, placed: &str) -> bool;
+
+    /// Encode the complete registry and optional checkpoint before final admission
+    /// against the original lease. Preparation or admission failure installs neither.
+    /// `None` leaves the checkpoint, including its exact encoding, completely alone.
+    /// Disk replaces registry then checkpoint while retaining both locks and without
+    /// another cancellation point; partial persistence returns the original error,
+    /// without rollback. Memory installs both under its shared data mutex.
+    fn install(
+        self: Box<Self>,
+        base: HashMap<String, String>,
+        checkpoint: Option<Map<String, Value>>,
+    ) -> Result<(), StateError>;
 }
 
 /// Synchronous physical capability retaining one locked snapshot through install.
@@ -533,20 +625,19 @@ pub(in crate::executor::state) fn decode_binary_data_uri(
     Ok(bytes)
 }
 
-/// Install one captured value without resolving a current binding or following its contents.
-pub(in crate::executor) async fn import_captured_binding(
+/// Place one captured value without registry access or following its contents.
+/// The caller owns the single subsequent registration of the returned opaque binding.
+pub(in crate::executor) async fn place_captured_binding(
     destination: &dyn StateStore,
     uri: &Uri,
     binding: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     if is_file_artifact(binding) {
-        return destination
-            .copy_into_registry(uri, Path::new(binding))
-            .await;
+        return destination.place_file(uri, Path::new(binding)).await;
     }
     if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
         let bytes = decode_binary_data_uri(payload)?;
-        return destination.write_bound_bytes(uri, &bytes).await;
+        return destination.place_bytes(uri, &bytes).await;
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -905,29 +996,25 @@ pub trait StateStore: Send + Sync + Debug {
         destination: &Path,
     ) -> Result<bool, Box<dyn std::error::Error>>;
 
-    /// Bind `key` to opaque `path` and persist. Identical rebinding is allowed;
-    /// a different effective binding is a conflict, even for local inline payloads.
-    async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>;
-
-    /// Place exact payload bytes under `uri` and return the opaque resulting binding.
-    /// Replaces local payload content, not an arbitrary external binding.
-    /// Text callers own UTF-8 encoding; storage does not interpret the payload.
-    async fn write_bound_bytes(
+    /// Place exact bytes under `uri`, returning the exact opaque binding without
+    /// reading or editing the registry. Text callers own UTF-8 encoding. Placement
+    /// precedes writer reservation; later edit failure never undoes disk writes.
+    async fn place_bytes(
         &self,
         uri: &Uri,
         bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>>;
 
-    /// Copy exact filesystem bytes into the registry under `uri`.
-    /// The default reads bytes then delegates to `write_bound_bytes`; filesystem
+    /// Place exact filesystem bytes under `uri`, without registry access.
+    /// The default reads bytes then delegates to `place_bytes`; filesystem
     /// stores copy directly, preserving source permissions.
-    async fn copy_into_registry(
+    async fn place_file(
         &self,
         uri: &Uri,
         source: &Path,
     ) -> Result<String, Box<dyn std::error::Error>> {
         let bytes = tokio::fs::read(source).await?;
-        self.write_bound_bytes(uri, &bytes).await
+        self.place_bytes(uri, &bytes).await
     }
 
     /// Read one owned effective binding image, without probing payloads or replaying history.
@@ -953,27 +1040,26 @@ pub trait StateStore: Send + Sync + Debug {
         keys: &[String],
     ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>>;
 
-    /// Prepare an independent binding namespace named `name`, without initializing
-    /// a checkpoint, stamping an ID or copying source checkpoint/history fields.
-    /// Existing destination storage may be reused; do not reset its checkpoint
-    /// fields or copy unrelated source blobs. Ordinary registry-edit reconciliation
-    /// of destination overrides remains part of installing bindings.
-    /// Copy one checked effective registry image (base plus checkpoint overrides)
-    /// into the destination's independent base registry. Destination-owned payloads
-    /// and bindings must remain independent of subsequent source or destination edits;
-    /// preserve inline bytes and opaque external bindings without interpretation.
-    /// Validate `name` with the shared gremlin-ID validator and `remove_blob` with
-    /// ordinary blob-write validation, including reserved-name rejection, before
-    /// side effects. Before copying or changing bindings, use `delete_blob` to
-    /// remove that blob only from the destination, even when absent;
-    /// never delete it from the source. Do not hold source locks across awaits.
-    /// Return a prepared destination retaining its own writer group. Executor callers
-    /// initialize it under exclusive protection, then erase that role by upcasting.
-    async fn prepare_binding_namespace(
+    /// Stage an independent binding namespace without initializing a checkpoint,
+    /// stamping an ID or copying unrelated source blobs. Validate `name` then
+    /// `remove_blob` before effects; read one strict effective source image without
+    /// retaining source locks across awaits. Reject source aliases. Delete the
+    /// destination marker even if absent before copying and relocating payloads.
+    /// Preserve canonical suffixes, aliases, external strings and inline independence.
+    /// Existing destination storage and checkpoint may be reused. Return an opaque
+    /// staging result, not initialization authority or its component parts. Gremlin
+    /// immediately supplies the strict protected replacement and reconciliation job;
+    /// storage schedules it on the retained reservation and releases the exact prepared
+    /// box only after success. Disk reserves while sharing source writers, retaining
+    /// the exact root through the edit and source drain, then gives the private child's
+    /// future operations an independent group. Memory reserves on its fresh
+    /// destination's own group. Errors or abandonment never release initialization
+    /// authority and do not retry or roll back admitted writes.
+    async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>>;
+    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>>;
 
     /// Protect this exact namespace observation after recovery until consumed or dropped.
     /// Acquisition must not select a different source backing.

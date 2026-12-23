@@ -14,7 +14,6 @@ use super::{
     parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
 };
 use crate::clients::client::Client;
-use crate::executor::state::contracts::StateStore;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
@@ -1426,13 +1425,13 @@ async fn artifact_exists_handler_validates_the_entire_request() {
     let initial = serde_json::Map::from_iter([("id".into(), "gr-1".into())]);
     let store =
         crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
-    store
-        .write_bound_bytes(
-            &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),
-            b"present",
-        )
-        .await
-        .unwrap();
+    crate::executor::gremlin::publish_bytes(
+        &store,
+        &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),
+        b"present",
+    )
+    .await
+    .unwrap();
     let req = serde_json::json!({"id": "gr-1", "exists": ["artifact://b", "artifact://present", "artifact://a", "artifact://b"]});
     let result = handle_artifact(&req, &registry).await;
     assert_eq!(

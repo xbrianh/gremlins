@@ -55,19 +55,23 @@ impl Gremlin {
     }
 
     pub(in crate::executor) async fn seed_run_failing_agent_guard_artifact(&self) {
-        self.state
-            .as_ref()
-            .write_bound_bytes(&Uri::parse("artifact://done.md").unwrap(), b"done")
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://done.md").unwrap(),
+            b"done",
+        )
+        .await
+        .unwrap();
     }
 
     pub(in crate::executor) async fn seed_run_done_artifact(&self) {
-        self.state
-            .as_ref()
-            .write_bound_bytes(&Uri::parse("artifact://done").unwrap(), b"yes")
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://done").unwrap(),
+            b"yes",
+        )
+        .await
+        .unwrap();
     }
 
     pub(in crate::executor) fn arrange_feedback_resume_paths(&self) {

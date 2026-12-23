@@ -110,9 +110,38 @@ It transfers the shared checked `InactiveRunClaim` directly to
 `Gremlin::put_claimed_artifact`. Only the registry can construct this authority;
 Gremlin borrows its identity to open persisted backing without runtime setup or
 recovery, checks `done`/`stopped`, validates the URI, and publishes through
-the same backing's borrowed `StateStore::write_bound_bytes` with
-`content.as_bytes()`, retaining the exact claim across the await.
+Gremlin's private binding publication owner on the same borrowed backing with
+`content.as_bytes()`, retaining the exact claim across the entire awaited placement
+and registration. Storage's `place_bytes` returns an opaque binding without registry
+access; Gremlin reserves the exact destination afterward and submits one protected
+edit. Placement can survive a later conflict, failure or cancellation; handlers do
+not interpret the returned binding to choose a backend.
 Handlers receive only the path or an owned error string, never storage authority.
+
+Explicit binding conflict/reconciliation policy belongs to private
+`gremlin/binding_edits.rs`, not supervisor or storage. One registered blocking job
+acquires `CheckpointDestination::lock_registry`: strict base then raw checkpoint,
+without history, under registry-then-checkpoint locks on disk or the exact memory
+data mutex. Gremlin computes final images and consumes the guard synchronously;
+no await, callback edit, second observation or unlock/relock is involved. Storage
+owns slot identity, encoding and final original-lease admission. Existing output
+object cells become final strings or null tombstones without new override keys;
+missing/non-object outputs leave checkpoint bytes completely alone.
+
+Ordinary child preparation stages one relocated map with an already reserved
+writer and the exact prepared box. Gremlin immediately submits whole-map replacement
+and reconciliation, requiring both checked destination reads even on reused disk
+storage, before distinct initialization and worker handoff. Disk reserves while
+sharing source writers, then gives future child operations an independent group;
+the reserved destination clone retains the identical root and source registration
+through drain. Fresh memory destinations reserve only on their own group. Hidden
+rewind seeding instead installs its selected map with no checkpoint in a separate
+registered hidden-destination job; successor promotion and claim ownership are unchanged.
+
+Conversation finalize, clear and compact use the same Gremlin byte publication
+owner while preserving their existing awaited cleanup and best-effort/fatal error
+boundaries. Supervisor receives no worker backing handle and does not reconstruct
+publication choices.
 
 Snapshot refresh uses `RunRegistry::snapshot_run`, rejecting registered runs with
 stop-first guidance even when their persisted status is terminal. It transfers
@@ -177,7 +206,8 @@ drain output, and close streams. Only after these joins does the retained owner
 establish an extra accounting cut through the shared lazy collector. Immediately
 before consuming finish, stop captures the owner's current recorded model using
 its string-read semantics, without constructing a client. Consuming
-`TerminalOwner::finish` drains store writers, releases its accounting slot,
+`TerminalOwner::finish` drains store writers, including abandoned queued/running
+binding edits and hidden payload/install work, releases its accounting slot,
 closes/joins the run log, removes the registered run log-level override even if
 close fails, and invokes Gremlin's private publisher exactly once:
 validate the checkpoint's string ID against its owning run on the exact retained
@@ -190,6 +220,14 @@ write; only `Applied` permits marker-last `publish_blob_if_absent`, requiring
 `true`. Errors never retry, including uncertain durability and marker failures
 or `false` collisions. These separate writes are not atomic: terminal fields,
 even `exit_code = 0`, may remain committed without a marker.
+Registration precedes blocking-pool queueing and the original lease is checked
+before a queued job runs, after protection acquisition, and immediately before
+mutation. Future abandonment denies admission, not an already admitted write.
+Owned destinations, temporary roots and other captures outlive the job's work and
+are released before its exact shared drain permit; join errors retain the scheduler's
+mapping. Drain waits without permanently closing admission. Disk registry and
+optional checkpoint replacement have no cancellation point between them after
+admission; storage errors propagate without rollback even after partial persistence.
 Session teardown and chat replacement
 use this same stop path, so old commands cannot survive into a replacement chat.
 Registered close failure is logged externally and alone does not alter the exit

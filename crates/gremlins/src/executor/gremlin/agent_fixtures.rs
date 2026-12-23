@@ -110,9 +110,7 @@ impl Gremlin {
         );
         let uri =
             Uri::parse(&super::pipeline_conversation_uri(scope, path)).expect("agent fixture URI");
-        self.state
-            .as_ref()
-            .write_bound_bytes(&uri, bytes)
+        crate::executor::gremlin::publish_bytes(self.state.as_ref(), &uri, bytes)
             .await
             .expect("write agent fixture conversation");
     }

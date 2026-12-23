@@ -7,9 +7,10 @@ use super::contracts::{
     BindingSelection, BlockingWriters, CancellationToken, CheckpointAppend, CheckpointDestination,
     CheckpointInitialization, CheckpointObservation, CheckpointRecovery, CheckpointReplacement,
     CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DeletionCandidate,
-    DurableCheckpointReplacement, LockedCheckpoint, LockedNamespace, MissingArtifact,
-    PreparedNamespace, RegisteredCheckpointWriter, ReservedStream, StateError, StateStore,
-    StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
+    DurableCheckpointReplacement, LockedCheckpoint, LockedNamespace, LockedRegistry,
+    MissingArtifact, PreparedNamespace, RegisteredCheckpointWriter, RegistryObservation,
+    ReservedStream, StagedBindingNamespace, StateError, StateStore, StreamChunk, StreamWriter,
+    WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
 };
 use super::*;
 use crate::artifacts::uri::Uri;
@@ -403,7 +404,45 @@ struct MemoryCheckpoint<'a> {
     cancellation: &'a Option<CancellationToken>,
 }
 
+struct MemoryRegistry<'a> {
+    data: MutexGuard<'a, MemoryData>,
+    lease: &'a WriterLease,
+}
+
+impl LockedRegistry for MemoryRegistry<'_> {
+    fn same_payload_slot(&self, existing: &str, placed: &str) -> bool {
+        existing == placed
+            || (existing.starts_with(BINARY_DATA_URI_PREFIX)
+                && placed.starts_with(BINARY_DATA_URI_PREFIX))
+    }
+
+    fn install(
+        mut self: Box<Self>,
+        base: HashMap<String, String>,
+        checkpoint: Option<Map<String, Value>>,
+    ) -> Result<(), StateError> {
+        let registry = super::encode_registry(base)?;
+        check_writer(self.lease)?;
+        self.data.blobs.insert(REGISTRY.into(), registry);
+        if let Some(checkpoint) = checkpoint {
+            self.data.install_checkpoint(checkpoint);
+        }
+        Ok(())
+    }
+}
+
 impl CheckpointDestination for MemoryStore {
+    fn lock_registry<'a>(
+        &'a self,
+        lease: &'a WriterLease,
+    ) -> Result<RegistryObservation<'a>, StateError> {
+        let data = self.0.lock().unwrap();
+        check_writer(lease)?;
+        let base = read_base_registry(&data)?;
+        let checkpoint = data.state.clone();
+        Ok((base, checkpoint, Box::new(MemoryRegistry { data, lease })))
+    }
+
     fn prepare<'a>(
         &'a self,
         sources: &[String],
@@ -621,27 +660,6 @@ impl MemoryStore {
                 gate.clone(),
             ))
         }
-    }
-
-    async fn edit_registry(
-        &self,
-        edit: impl FnOnce(&mut HashMap<String, String>) -> Result<(), StateError> + Send + 'static,
-    ) -> Result<(), StateError> {
-        let shared = self.0.clone();
-        self.1
-            .run(move |lease| {
-                let mut data = shared.lock().unwrap();
-                check_writer(lease)?;
-                let (registry, checkpoint) =
-                    bindings::plan_edit(read_base_registry(&data)?, data.state.clone(), edit)?;
-                check_writer(lease)?;
-                data.blobs.insert(REGISTRY.into(), registry);
-                if let Some(checkpoint) = checkpoint {
-                    data.install_checkpoint(checkpoint);
-                }
-                Ok(())
-            })
-            .await
     }
 
     pub(crate) fn fail_stream_write_after(&self, bytes: usize) {
@@ -920,34 +938,12 @@ impl StateStore for MemoryStore {
         }
         super::artifacts::read_bound_path_bytes(key, &binding).await
     }
-    async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let key = key.to_owned();
-        let path = path.to_owned();
-        self.edit_registry(move |registry| bindings::bind(registry, &key, &path).map(|_| ()))
-            .await?;
-        Ok(())
-    }
-    async fn write_bound_bytes(
+    async fn place_bytes(
         &self,
-        uri: &Uri,
+        _uri: &Uri,
         bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let key = uri.to_string();
-        let binding = binary_data_uri(bytes);
-        let incoming = binding.clone();
-        self.edit_registry(move |registry| {
-            if registry
-                .get(&key)
-                .is_some_and(|existing| existing.starts_with(BINARY_DATA_URI_PREFIX))
-            {
-                registry.insert(key, incoming);
-                Ok(())
-            } else {
-                bindings::bind(registry, &key, &incoming).map(|_| ())
-            }
-        })
-        .await?;
-        Ok(binding)
+        Ok(binary_data_uri(bytes))
     }
     async fn bound_regular_files(
         &self,
@@ -990,23 +986,22 @@ impl StateStore for MemoryStore {
         }))
     }
 
-    async fn prepare_binding_namespace(
+    async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>> {
+    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>> {
         super::validate_gremlin_id_format(name)?;
         blob_names::validate_blob_write_name(remove_blob)?;
         let registry = read_namespace_registry(&self.0.lock().unwrap())?;
         let destination = Self::default();
         destination.delete_blob(remove_blob)?;
-        destination
-            .edit_registry(move |base| {
-                *base = registry;
-                Ok(())
-            })
-            .await?;
-        Ok(Box::new(destination))
+        let writer = destination.reserve_checkpoint_writer().await?;
+        Ok(StagedBindingNamespace::new(
+            registry,
+            writer,
+            Box::new(destination),
+        ))
     }
 }
 

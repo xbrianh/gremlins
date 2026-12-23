@@ -483,7 +483,9 @@ mod tests {
 
         // A sibling already committed this URI.
         let uri = Uri::parse("artifact://out.txt").unwrap();
-        store.write_bound_bytes(&uri, b"existing").await.unwrap();
+        crate::executor::gremlin::publish_bytes(&store, &uri, b"existing")
+            .await
+            .unwrap();
 
         let fw = HashMap::new();
 

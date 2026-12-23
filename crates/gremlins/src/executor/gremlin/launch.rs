@@ -420,14 +420,13 @@ impl Gremlin {
             &serde_json::to_vec(&definition).unwrap(),
         )
         .unwrap();
-        disk.state
-            .as_ref()
-            .write_bound_bytes(
-                &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
-                b"persisted artifact",
-            )
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            disk.state.as_ref(),
+            &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
+            b"persisted artifact",
+        )
+        .await
+        .unwrap();
         drop(disk);
 
         let initial =
@@ -439,14 +438,13 @@ impl Gremlin {
         ]});
         super::publication::initialize(state.as_ref(), &serde_json::to_vec(&definition).unwrap())
             .unwrap();
-        state
-            .as_ref()
-            .write_bound_bytes(
-                &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
-                br#"{"message":"live artifact"}"#,
-            )
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            state.as_ref(),
+            &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
+            br#"{"message":"live artifact"}"#,
+        )
+        .await
+        .unwrap();
         Self::assemble_chat(
             validate_gremlin_id("chat-test").unwrap(),
             &model,

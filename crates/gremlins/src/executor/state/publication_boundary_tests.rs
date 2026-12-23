@@ -490,14 +490,20 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 let input = "artifact://input.bin";
                 let output = "artifact://work-output.bin";
                 let input_bytes = b"\0\xffretained\x80input";
-                let input_binding = source
-                    .write_bound_bytes(&Uri::parse(input).unwrap(), input_bytes)
-                    .await
-                    .unwrap();
-                let output_binding = source
-                    .write_bound_bytes(&Uri::parse(output).unwrap(), b"discarded output")
-                    .await
-                    .unwrap();
+                let input_binding = crate::executor::gremlin::publish_bytes(
+                    source,
+                    &Uri::parse(input).unwrap(),
+                    input_bytes,
+                )
+                .await
+                .unwrap();
+                let output_binding = crate::executor::gremlin::publish_bytes(
+                    source,
+                    &Uri::parse(output).unwrap(),
+                    b"discarded output",
+                )
+                .await
+                .unwrap();
                 let source_checkpoint = source.read_checkpoint().unwrap();
                 let mut initial = source_checkpoint.decode_object().unwrap();
                 initial.insert("progress_history_complete".into(), json!(true));

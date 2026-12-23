@@ -34,31 +34,43 @@ impl Gremlin {
     }
 
     pub(in crate::executor) async fn arrange_invocation_ready(&self) {
-        self.state
-            .write_bound_bytes(&Uri::parse("artifact://ready").unwrap(), b"ready")
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://ready").unwrap(),
+            b"ready",
+        )
+        .await
+        .unwrap();
     }
 
     pub(in crate::executor) async fn arrange_duplicate_publication_original(&self) {
-        self.state
-            .write_bound_bytes(&Uri::parse("artifact://two.txt").unwrap(), b"original")
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://two.txt").unwrap(),
+            b"original",
+        )
+        .await
+        .unwrap();
     }
 
     pub(in crate::executor) async fn arrange_present_dispatch_guard(&self) {
-        self.state
-            .write_bound_bytes(&Uri::parse("artifact://guard.txt").unwrap(), b"present")
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://guard.txt").unwrap(),
+            b"present",
+        )
+        .await
+        .unwrap();
     }
 
     pub(in crate::executor) async fn arrange_provided_required_input(&self) {
-        self.state
-            .write_bound_bytes(&Uri::parse("artifact://required.txt").unwrap(), b"provided")
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://required.txt").unwrap(),
+            b"provided",
+        )
+        .await
+        .unwrap();
     }
 
     pub(in crate::executor) async fn arrange_guarded_parallel_branch_rewind(

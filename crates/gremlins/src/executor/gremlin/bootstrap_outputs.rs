@@ -91,9 +91,7 @@ impl Gremlin {
                     )))
                 }
             }
-            self.state
-                .as_ref()
-                .copy_into_registry(&uri, Path::new(&path))
+            crate::executor::gremlin::publish_file(self.state.as_ref(), &uri, Path::new(&path))
                 .await
                 .map_err(|e| failed(e.to_string()))?;
         }

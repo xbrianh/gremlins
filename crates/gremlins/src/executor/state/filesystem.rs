@@ -621,24 +621,20 @@ impl StateStore for FileSystemStateStore {
         self.read_bound_bytes(key).await
     }
 
-    async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.commit(key, path).await
-    }
-
-    async fn write_bound_bytes(
+    async fn place_bytes(
         &self,
         uri: &Uri,
         bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>> {
-        self.write_bound_bytes(uri, bytes).await
+        self.place_bytes(uri, bytes).await
     }
 
-    async fn copy_into_registry(
+    async fn place_file(
         &self,
         uri: &Uri,
         source: &Path,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        self.copy_into_registry(uri, source).await
+        self.place_file(uri, source).await
     }
 
     async fn read_bindings(&self) -> Result<std::collections::HashMap<String, String>, StateError> {
@@ -676,11 +672,11 @@ impl StateStore for FileSystemStateStore {
         Ok(present)
     }
 
-    async fn prepare_binding_namespace(
+    async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>> {
+    ) -> Result<super::contracts::StagedBindingNamespace, Box<dyn std::error::Error>> {
         validate_gremlin_id_format(name)?;
         validate_blob_write_name(remove_blob)?;
         let registry = self.read_namespace_registry().await?;
@@ -720,9 +716,14 @@ impl StateStore for FileSystemStateStore {
                 Ok(child)
             })
             .await?;
-        self.seed_binding_registry(&child, registry).await?;
+        let registry = self.seed_binding_registry(&child, registry)?;
+        let writer = child.reserve_checkpoint_writer().await?;
         child.writers = Default::default();
-        Ok(Box::new(child))
+        Ok(super::contracts::StagedBindingNamespace::new(
+            registry,
+            writer,
+            Box::new(child),
+        ))
     }
 
     async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
@@ -1180,10 +1181,12 @@ mod replacement_durability_tests {
         drop(source);
         let lock = acquire_lock(&hidden.registry_path()).unwrap();
         let started = super::super::durable::signal_lock_attempt(&hidden.registry_path());
-        let mut write = Box::pin(hidden.locked_write(|registry| {
-            registry.insert("artifact:///result".into(), "unused".into());
-            Ok(())
-        }));
+        let mut write = Box::pin(
+            hidden.install_hidden_registry(std::collections::HashMap::from([(
+                "artifact:///result".into(),
+                "unused".into(),
+            )])),
+        );
         assert!(futures::poll!(write.as_mut()).is_pending());
         started.await.unwrap();
         drop(write);

@@ -420,13 +420,9 @@ impl Gremlin {
                 for (key, binding) in source.bindings {
                     let uri = crate::artifacts::uri::Uri::parse(&key)
                         .map_err(|error| RunError::Message(error.to_string()))?;
-                    state::contracts::import_captured_binding(
-                        successor.state.as_ref(),
-                        &uri,
-                        &binding,
-                    )
-                    .await
-                    .map_err(|error| RunError::Message(error.to_string()))?;
+                    super::publish_captured_binding(successor.state.as_ref(), &uri, &binding)
+                        .await
+                        .map_err(|error| RunError::Message(error.to_string()))?;
                 }
             }
             Ok(())
@@ -456,9 +452,7 @@ impl Gremlin {
             }
             let uri = crate::artifacts::uri::Uri::parse(&key)
                 .map_err(|error| RunError::Message(error.to_string()))?;
-            self.state
-                .as_ref()
-                .copy_into_registry(&uri, &file)
+            crate::executor::gremlin::publish_file(self.state.as_ref(), &uri, &file)
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;
         }

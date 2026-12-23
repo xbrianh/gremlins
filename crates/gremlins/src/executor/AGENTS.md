@@ -37,7 +37,7 @@ inputs for interpolation and output verification.
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | Storage creation and selection boundary. Re-exports executor-only `create`, `open` and `open_existing`, public storage types from `state/`, and the executor-scoped effective binding merge and checkpoint key. Gremlin privately retains the selected backing. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective reads, explicit single-key edits and reconciliation), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective-read merge only), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
@@ -479,8 +479,39 @@ remain unregistered. Preserve launch-only substitution, shell quoting, pre-creat
 parents and normalized-name conflict checks. Later consumers use artifact bindings,
 never saved slot paths. Storage only places bytes or copies files.
 
-Checkpoint initialization belongs to `PreparedNamespace`, returned by
-`StateStore::prepare_binding_namespace`, not to an ordinary erased `StateStore`.
+Ordinary child seeding belongs to private `gremlin/binding_edits.rs`. Storage's
+required `StateStore::stage_binding_namespace` validates the child name and removal
+blob name before effects, reads one strict effective source image, retires the
+marker only on the destination (even when absent), and copies/relocates payloads.
+It preserves aliases, canonical suffixes, external strings and inline independence;
+source locks never span awaits. Disk rejects source aliases and may reuse a
+persisted destination; temporary sources get temporary children. Memory gets a
+fresh destination. Storage returns an opaque, non-cloneable
+`StagedBindingNamespace`, not initialization authority or extractable parts. It
+privately retains the complete relocated source map, reserved destination writer
+and exact `Box<dyn PreparedNamespace>`. Disk reserves the owned exact destination
+clone while it still shares source writers, then assigns the private child's future
+operations an independent group. That clone retains the same root and source
+registration through the edit and drain. Memory reserves only on its fresh
+destination's own group after marker deletion. Gremlin immediately consumes the
+staged result with its executor-only `submit`, without intervening work or await.
+Gremlin's sole synchronous job first locks and strictly validates both destination
+inputs, discards only the checked base, then installs the complete relocated map
+with output reconciliation. Even empty bindings or a complete replacement must
+validate a reused setup checkpoint; read and install errors fail before initialization.
+Storage schedules that job once on the retained reservation with its exact destination
+and original lease, keeping the prepared box in the awaiting future, never the job.
+Only successful submission releases that same box. Dropping before submission
+releases the reservation and destination; abandoning the await drops the private
+box and signals cancellation. Queued or running captures and backing, including any
+temporary root, remain under the original drain permit through release. Job or join
+errors yield no authority, retry or rollback; an admitted disk write may still finish
+after abandonment. No public staging caller can submit a job or obtain an unseeded worker.
+
+Checkpoint initialization belongs to that `PreparedNamespace`, not to an ordinary
+erased `StateStore`. Fork installs bindings before its parent raw read; initialization
+remains a distinct exclusive interval, with best-effort definition continuity never
+authorizing the earlier edit.
 Its synchronous `begin_initialization` acquires one exclusive interval on the exact
 backing before any continuity read and retains it through consuming `install` or
 drop. Reads preserve raw bytes and real errors; a failed read does not release the
@@ -517,9 +548,12 @@ selection. Checkout implements `ArtifactRead` directly over its actual local
 bindings and uses that same decoder. Interpolation, run queries and content helpers
 use this narrow reader; checkout does not implement `StateStore`.
 
-`StateStore::write_bound_bytes` places exact bytes, including empty or non-UTF-8
-payloads, and returns the resulting opaque binding. Text owners encode bytes
-and borrow the selected backing at its consumer. A worker's selected Arc is private
+Private `gremlin/binding_edits.rs` owns explicit byte, file and captured publication
+on a borrowed `&dyn StateStore`. Its operations return the placed binding only after
+one protected owner registration succeeds. `StateStore::place_bytes` places exact
+bytes, including empty or non-UTF-8 payloads, and returns an opaque binding without
+reading or editing the registry. Text owners encode bytes and borrow the selected
+backing at its consumer. A worker's selected Arc is private
 to Gremlin and its descendants. Creation transfers the selected box directly to that
 Arc without another selection. Gremlin alone clones it, retaining it for
 its own deferred work and fixed test arrangements or assertions. Supervisor tests
@@ -540,18 +574,18 @@ before fresh work, and restores only on cursor resume. Chat history retains its
 committed-prefix baseline for deltas, uses replacement after compaction, and
 preserves best-effort persistence/cancellation behavior. `chat_conversation.rs`
 provides chat serialization/history/compaction storage helpers, not runner policy.
-Filesystem placement validates the canonical path, writes it with `tokio::fs::write`,
-then commits and returns that path. Replacement retains this write-before-commit
-behavior; it adds no atomicity or durability guarantee. Memory encodes bytes in its
-own inline binding representation and may replace an effective local inline slot;
-other bindings still use the shared conflict rules. Explicit `commit` remains
-identical-only even for inline bindings. Memory decides replacement inside the same
-registered, guarded map edit as commit, without a separate payload map or pre-read.
+Filesystem placement validates and canonicalizes the URI path, creates parents,
+retains warnings, then uses `tokio::fs::write`. Memory only encodes the exact bytes
+in its binary inline format. `StateStore::place_file` defaults to reading the file
+and awaiting byte placement; disk overrides it with direct `tokio::fs::copy`,
+preserving permissions. Placement precedes writer reservation and is not a blocking
+registry job. A later conflict, failure or cancellation does not undo disk writes.
+For captured publication, Gremlin passes the opaque value to
+`state::contracts::place_captured_binding`: absolute files use file placement;
+strict uppercase percent-encoded binary values are decoded and byte-placed,
+including empty bytes. Unsupported forms fail. There is no current-binding lookup,
+recursive interpretation or registration in that helper; the owner registers once.
 
-`StateStore::copy_into_registry` defaults to reading exact bytes from the source and awaiting
-`write_bound_bytes`. Filesystem stores instead use `tokio::fs::copy` directly,
-preserving permissions. Publication and counting wrappers forward both operations
-unchanged; checkout owns its own admission and local registration instead.
 `StateStore::copy_bound_to` exports an exact bound payload to a caller-owned private
 path with an existing parent, distinct from the source. Storage looks up the effective
 binding once on its exact backing; only an unbound key returns false without touching
@@ -582,27 +616,57 @@ shell access through an OS sandbox.
 and filepath substitution and never publishes edits. `LandPrepared` owns the
 checkout and must stay alive through shell completion; dropping it removes files.
 
-Private `state/bindings.rs` owns backend-independent effective binding reads,
-explicit single-key edits and existing-override reconciliation over in-memory maps
-only. `state` directly re-exports its pure `merge_outputs` and `OUTPUTS` key within
-the executor. The shared merge applies string overrides, removes null tombstones
-and ignores other cells; a missing or non-object override map contributes nothing.
-Explicit edits insert opaque strings, accept identical
-rebinding and reject different values with `DuplicateArtifact`; this is separate
-from output-batch collision policy. Its synchronous edit planner consumes checked
-base and raw checkpoint maps, merges overrides once without history replay, applies
-one map-only edit, then reconciles even identical commits. It returns the registry
-encoded through a JSON object map and an optional owned checkpoint; an existing
-override object always yields a checkpoint, even when empty or unchanged.
-`state/memory_store.rs` owns one shared mutex over raw checkpoint and blobs, with
-no second registry: its base is the blob named by `state/blob_names.rs`'s registry
-constant, also used by filesystem registry paths. Reads log malformed bases and
-merge overrides over an empty map; mutations reject malformed bases. Memory commits
-and byte writes use one private map-edit path with shared blocking writers. They
-prepare the encoded registry and reconciled checkpoint
-under one data guard, then check the lease before installing both together. Without
-an override object the checkpoint stays untouched; decode, collision and cancelled
-admission failures install neither value.
+Private `state/bindings.rs` contains only the backend-independent effective-read
+merge and its key, re-exported as `state::{merge_outputs, OUTPUTS}` within the
+executor. Strings (including empty) override, null removes, other cells do nothing;
+missing/non-object outputs contribute nothing. Ordinary read policies are unchanged.
+
+Private `gremlin/binding_edits.rs` owns conflict and reconciliation policy, separate
+from output-batch collisions. For a single binding it merges the protected raw
+checkpoint into the checked base exactly once, accepts absence or exact repeats,
+and otherwise returns boxed `StateError::Other(DuplicateArtifact { ... }.to_string())`.
+Only placed payloads may replace a different effective binding in the same physical
+slot; equality is checked first, so a different inline payload is never diagnosed
+as identical. The shared strict insertion logic logs keys only, never inline strings.
+The test-only opaque fixture bind uses that same insertion logic, with no placement
+or slot replacement; no production raw bind or arbitrary edit hook exists.
+Ordinary child seeding substitutes the complete relocated map, never a union with
+destination bindings. Both operations share final reconciliation and consuming install,
+not a callback or edit-command API.
+
+Every successful edit, even an identical bind, reconciles an original output object:
+every existing cell, including ignored cells, becomes the final string or null when
+absent. No override keys are added; unrelated checkpoint fields are preserved. An
+empty or unchanged object still supplies the whole checkpoint. Missing/non-object
+outputs supply `None`, never a synthesized checkpoint.
+
+For ordinary single-binding edits, Gremlin reserves an owned exact destination
+through `reserve_checkpoint_writer` and submits one blocking job through
+`RegisteredCheckpointWriter::submit`. Child seeding instead consumes the opaque
+`StagedBindingNamespace::submit`; storage uses its retained reservation and gates
+release of the exact prepared box on success. Both operations schedule the owner's
+job, not storage-defined registry policy or a callback over destination state.
+The job synchronously calls
+`CheckpointDestination::lock_registry(lease)`, computes complete images, and consumes
+the guard without awaits, separate backing calls, unlock/relock, retries or a new
+execution token. Acquisition transfers `RegistryObservation`: one owned checked base,
+one owned raw checkpoint object (without history), and a `Box<dyn LockedRegistry>`.
+There are no getters. Real absence yields empty maps; malformed maps, dangling
+entries and I/O errors propagate. Dropping without install publishes nothing.
+`same_payload_slot` is pure physical identity: disk exact string equality; memory
+equality or both strings beginning with the existing binary prefix, without decoding
+or lookups. Storage never decides how an edit changes run outputs.
+
+Memory holds its exact shared data mutex, checks the lease after locking, reads the
+strict base, then clones raw state. Neither lineage gates, selection locks nor
+observed versions authorize the edit. The guard remains held through the inline-slot
+decision and installation. There is no separate registry or payload map: the base
+is the registry blob. Both stores use one state-private full string-registry encoder
+through `Map<String, Value>`. All fallible preparation precedes one final check of
+the original lease immediately before mutation. Memory inserts the registry blob
+and calls `install_checkpoint` only for `Some`, under the same guard; `None` preserves
+the exact prior checkpoint encoding. Read, planning, encoding and admission failures
+install neither image.
 `state/blob_names.rs` alone owns the physical reservation: generic
 `publish_blob_if_absent`, `delete_blob` and `append_stream` reject the base registry
 and reserved history stream before side effects, even when absent. After ordinary
@@ -610,19 +674,17 @@ name validation, the first non-current-directory component is compared with ASCI
 case-insensitive equality; descendants are reserved, unrelated nested basenames
 and similar prefixes are not. Both backends use the shared write validator;
 generic reads and dedicated, guarded registry operations remain available.
-`state/artifacts.rs` owns filesystem registry I/O. Explicit filesystem
-registry edits retain the root and hold registry then checkpoint locks throughout
-checked reads, preparation and installation in one registered job. After initial
-lease admission, the shared planner prepares both results and the backend encodes
-the optional checkpoint before final lease admission. Read, planning, encoding or
-admission failures install neither value. Installation durably replaces the registry
-then the optional checkpoint with no intervening cancellation point. Disk failures
-propagate and can leave partial persistence; there is no rollback or retry.
-Reconciliation updates only existing override keys to strings or null tombstones;
-ordinary new registry keys do not create overrides. `bindings` has no storage,
-staging or cursor dependencies. Ordinary effective reads and explicit edits keep
-using this shared merge and reconciliation; protected rewind selection instead
-belongs to Gremlin, as described under claimed resume.
+`state/artifacts.rs` owns filesystem registry acquisition and installation;
+`state/staging.rs` implements the destination method through that private helper.
+The owned registered destination retains the root through queued and running work.
+Disk checks the lease before creating registry parents, takes registry then checkpoint
+locks, checks again, reads strict base then optional raw checkpoint, and retains both
+locks through installation. It encodes the registry and optional checkpoint before
+final admission, durably replaces registry first then optional checkpoint with no
+intervening cancellation point, and returns the original error even after partial
+persistence. There is no rollback. `None` never writes checkpoint bytes. Registry
+editing does not call output staging's `prepare`, even with an empty source list;
+that separate protocol stages private outputs and requires history append.
 
 `state::contracts::BindingSelection` is the physical publication vocabulary:
 `Base { key }` uses only the checked base map and skips a missing key;
@@ -639,7 +701,12 @@ Filesystem staging reads the base after hidden setup and final artifact-root
 calculation, before resolving artifact sources. It retains checkpoint exclusion
 without acquiring a source registry lock: explicit edits take registry before
 checkpoint. Both instruction kinds undergo the same suffix validation, local
-copy and alias relocation rules; external spellings remain untouched. Memory
+copy and alias relocation rules; external spellings remain untouched. After registered
+payload copying, a separate registered hidden-destination job uses the same exact
+locked acquisition (both checked reads) and consumes `install(selected_map, None)`.
+This fresh private destination has no predecessor checkpoint to reconcile: hidden
+seeding never interprets outputs or writes an intermediate checkpoint. Its root
+remains alive under the shared writers through cancellation and drain. Memory
 reads the current base inside its selection-then-data critical section after
 source identity, exact checkpoint, observed-prefix and destination-object
 validation. Completed registry-only edits remain visible without a new version
@@ -848,8 +915,11 @@ Repeated invocations append without truncating. Before terminal completion,
 drain in-flight store writers, including writes whose callers were aborted.
 `StateStore::drain_writers` is required and wrappers forward it unchanged to the
 same backing. Both filesystem and memory backends use private `state/contracts/writers.rs`:
-register before spawning, including queued blocking jobs; clones and stream writers
-share the backing's registrations. Dropping a calling future cancels queued and
+reserve the owned exact destination before blocking-pool queueing; clones and stream writers
+share the backing's registrations. The queued job checks its original lease before
+running; a dropped future closes that lease while its registered captures remain
+owned by the job. Join failures retain the scheduler's `StateError::Other` mapping.
+Dropping a calling future cancels queued and
 post-lock mutation admission, not an already admitted publication. Release every
 job capture, including temporary backing ownership and stream locks, before its
 drain permit. Drain waits for these jobs; it does not permanently close admission.
@@ -985,16 +1055,17 @@ Nonhistorical child seeding retains an executor-private checkout across promotio
 Gremlin iterates its registered keys and asks `Checkout::localized_file` for each
 actual local binding before any edits; the path carries no workspace ownership.
 It refuses an already-bound successor key before writing that key, then awaits
-`StateStore::copy_into_registry` on the same successor's borrowed backing,
+Gremlin's file publication operation on the same successor's borrowed backing,
 with the localized file unchanged. Gremlin's resume owner
 owns retained-input copies and historical key publication order. The checkout
 stays alive through the last copy, preserving binary bytes and permissions without
 store-to-store access, aliases or prefixes. Import stops at the first error with
 no rollback or retry. For each historical key, Gremlin parses the URI and passes
-its captured binding unchanged to `state::contracts::import_captured_binding` on
-the same promoted successor. Storage alone interprets the value: absolute files
-use direct registry copy with permissions preserved; exact binary inline bindings
-are strictly decoded before a byte write. Other forms fail without a destination
+its captured binding unchanged to Gremlin's captured publication operation on
+the same promoted successor. Storage's placement helper alone interprets the value:
+absolute files use direct copy with permissions preserved; exact binary inline
+bindings are strictly decoded before byte placement. Gremlin then performs one
+protected registration. Other forms fail without a destination
 write. Neither owner reopens the source or follows payload contents as a binding;
 an import failure returns the promoted successor.
 Join commands include failed children with workspaces; cleanup follows the

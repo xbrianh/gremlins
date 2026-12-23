@@ -156,21 +156,21 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
         }}),
     )
     .unwrap();
-    main.commit("artifact://existing", "https://old-alias")
+    crate::executor::gremlin::bind(&main, "artifact://existing", "https://old-alias")
         .await
         .unwrap();
-    main.commit("artifact://child/skipped", "https://old-primary")
+    crate::executor::gremlin::bind(&main, "artifact://child/skipped", "https://old-primary")
         .await
         .unwrap();
     let mut outputs = Vec::new();
     for key in ["fresh", "existing", "skipped"] {
-        local
-            .write_bound_bytes(
-                &Uri::parse(&format!("artifact://{key}")).unwrap(),
-                key.as_bytes(),
-            )
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            &local,
+            &Uri::parse(&format!("artifact://{key}")).unwrap(),
+            key.as_bytes(),
+        )
+        .await
+        .unwrap();
         let key = format!("artifact://{key}");
         let source = local.data_uri(&key).await.unwrap();
         let primary = match key.as_str() {
@@ -345,7 +345,11 @@ async fn dropped_registry_write_is_drained_without_committing() {
     let temp = tempfile::tempdir().unwrap();
     let main = store(temp.path());
     let lock = acquire_lock(&main.registry_path()).unwrap();
-    let mut write = Box::pin(main.commit("artifact://key", "https://output"));
+    let mut write = Box::pin(crate::executor::gremlin::bind(
+        &main,
+        "artifact://key",
+        "https://output",
+    ));
     assert!(futures::poll!(&mut write).is_pending());
     let mut drain = Box::pin(main.drain_writers());
     assert!(futures::poll!(&mut drain).is_pending());
@@ -470,7 +474,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
             json!({"name":"leaf", "type":"exec", "done":false}),
         )
         .unwrap();
-        main.commit("artifact://duplicate", "https://old")
+        crate::executor::gremlin::bind(main.as_ref(), "artifact://duplicate", "https://old")
             .await
             .unwrap();
         let before = materialize_history(main.as_ref());
@@ -495,10 +499,10 @@ async fn input_only_checkout_advances_without_republishing_input() {
     let temp = tempfile::tempdir().unwrap();
     let main = store(&temp.path().join("main"));
     let input = "artifact://plan.md";
-    let original = main
-        .write_bound_bytes(&Uri::parse(input).unwrap(), b"plan")
-        .await
-        .unwrap();
+    let original =
+        crate::executor::gremlin::publish_bytes(&main, &Uri::parse(input).unwrap(), b"plan")
+            .await
+            .unwrap();
     commit_entry(
         &main,
         &[],
@@ -584,8 +588,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     .unwrap();
     let mut outputs = Vec::new();
     for key in ["artifact://one", "artifact://two"] {
-        local
-            .write_bound_bytes(&Uri::parse(key).unwrap(), key.as_bytes())
+        crate::executor::gremlin::publish_bytes(&local, &Uri::parse(key).unwrap(), key.as_bytes())
             .await
             .unwrap();
         outputs.push((key.to_owned(), local.data_uri(key).await.unwrap()));

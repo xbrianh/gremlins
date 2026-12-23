@@ -130,9 +130,7 @@ impl Gremlin {
             conversation_to_json(messages, None).map_err(|error| stage_failed(stage, error))?;
         let uri =
             crate::artifacts::uri::Uri::parse(uri).map_err(|error| stage_failed(stage, error))?;
-        self.state
-            .as_ref()
-            .write_bound_bytes(&uri, json.as_bytes())
+        crate::executor::gremlin::publish_bytes(self.state.as_ref(), &uri, json.as_bytes())
             .await
             .map_err(|error| stage_failed(stage, error))?;
         Ok(())
@@ -227,7 +225,6 @@ mod tests {
     use super::*;
 
     use crate::artifacts::uri::Uri;
-    use crate::executor::state::contracts::StateStore;
     use crate::executor::state::FileSystemStateStore;
 
     #[tokio::test]
@@ -235,15 +232,15 @@ mod tests {
         let store =
             FileSystemStateStore::create("gr-agent-resume", &Default::default(), true).unwrap();
         let saved = pipeline_conversation_uri("1~outer~2~inner~3", "outer/inner/check");
-        store
-            .write_bound_bytes(
-                &Uri::parse(&saved).unwrap(),
-                conversation_to_json(&[Message::user("saved execution only")], None)
-                    .unwrap()
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            &store,
+            &Uri::parse(&saved).unwrap(),
+            conversation_to_json(&[Message::user("saved execution only")], None)
+                .unwrap()
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
 
         let messages = pipeline_history(&store, &saved).await.unwrap().unwrap();
         assert!(serde_json::to_string(&messages)
@@ -269,15 +266,15 @@ mod tests {
         let name = "a".repeat(40);
         let path = format!("{name}/{name}/{name}");
         let uri = pipeline_conversation_uri("1", &path);
-        store
-            .write_bound_bytes(
-                &Uri::parse(&uri).unwrap(),
-                conversation_to_json(&[Message::user("saved")], None)
-                    .unwrap()
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            &store,
+            &Uri::parse(&uri).unwrap(),
+            conversation_to_json(&[Message::user("saved")], None)
+                .unwrap()
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
         assert!(
             pipeline_history(&store, &pipeline_conversation_uri("1", &path))
                 .await
@@ -294,16 +291,15 @@ mod tests {
             FileSystemStateStore::create("gr-agent-unsaved", &Default::default(), true).unwrap();
         let uri = pipeline_conversation_uri("1~loop~2", "loop/build");
         assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
-        store
-            .write_bound_bytes(
-                &Uri::parse(&uri).unwrap(),
-                conversation_to_json(&[], None).unwrap().as_bytes(),
-            )
-            .await
-            .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            &store,
+            &Uri::parse(&uri).unwrap(),
+            conversation_to_json(&[], None).unwrap().as_bytes(),
+        )
+        .await
+        .unwrap();
         assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
-        store
-            .write_bound_bytes(&Uri::parse(&uri).unwrap(), b"invalid")
+        crate::executor::gremlin::publish_bytes(&store, &Uri::parse(&uri).unwrap(), b"invalid")
             .await
             .unwrap();
         assert!(pipeline_history(&store, &uri).await.is_err());

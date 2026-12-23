@@ -580,10 +580,13 @@ mod tests {
         )
         .unwrap();
         for uri in [&target, &other] {
-            store
-                .write_bound_bytes(&Uri::parse(uri).unwrap(), checkpoint.as_bytes())
-                .await
-                .unwrap();
+            crate::executor::gremlin::publish_bytes(
+                store.as_ref(),
+                &Uri::parse(uri).unwrap(),
+                checkpoint.as_bytes(),
+            )
+            .await
+            .unwrap();
         }
         let rewind = plan(
             store.as_ref(),
