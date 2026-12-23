@@ -365,28 +365,20 @@ async fn resume_restores_policy_and_finish_and_stop_remove_only_exact_entry() {
 
 #[tokio::test]
 async fn chat_finish_closes_log_and_removes_exact_policy() {
-    use std::collections::HashMap;
     let sandbox = Sandbox::new();
     let (registry, _shutdown) = spawn_test_actor().await;
     let parent = format!("chat-policy-{}", state::token_hex(8));
     let id = format!("{parent}.child");
-    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        &id,
+    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let gremlin = crate::executor::gremlin::Gremlin::arrange_claimed_dotted_chat_log_policy(
+        &claim,
         &super::model("openai/true"),
-        "helpful",
         &sandbox.join("project"),
-        &HashMap::new(),
-        std::sync::Arc::new(crate::config::Config::default()),
-    )
-    .unwrap();
+    );
     gremlin.arrange_saved_warn();
     events::set_run_log_level(&parent, RunLogLevel::Debug);
     let gremlin = registry
-        .register_chat_gremlin(
-            id.clone(),
-            gremlin,
-            crate::clients::cancel::CancelToken::new(),
-        )
+        .register_existing_chat_for_test(claim, gremlin, crate::clients::cancel::CancelToken::new())
         .await;
     assert_eq!(events::run_log_level(&id), RunLogLevel::Warn);
     let expected = probe(&id, false, false);

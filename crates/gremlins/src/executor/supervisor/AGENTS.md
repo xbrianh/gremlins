@@ -24,7 +24,7 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | `attachment.rs` | Live-only passive `handle_watch`: filtered run/stage/invocation bus display and lifecycle. |
 | `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
-| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
+| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, opaque advertised chat reservation, pending attempt revocation, atomic fresh/redrive parking and handles, listener and auxiliary tasks. |
 | `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
 | `store.rs` | Live-first `resolve_view_for_id` returns a fallible-status `GremlinView` or a wire error, preferring registered backing over persisted backing; `read_definition` reads committed definition bytes through that view in a blocking task. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
@@ -50,10 +50,82 @@ scan before touching its sequence, with no registry lock held. Storage owns stri
 occupancy and physical naming; scan failures consume no sequence number. The
 registry owns the checked monotonic sequence, lowercase hexadecimal candidates,
 live membership and ID admission. It neither rescans skipped candidates nor caches
-occupancy across requests. Allocation creates no attempt, run, claim or membership;
-sessions retain ownership separately. This differs from fresh persistent pipeline
-launch, where Gremlin retries exclusive `state::create_first_entry` collisions.
-Neither caller receives a storage root or path.
+occupancy across requests. Allocation returns a non-cloneable `ChatReservation`
+containing identity and issuer, not execution rights: no run, disk write, ID guard
+or membership is created. Only its borrowed ID is available for reporting; no
+reservation can be reconstructed from text. Initial installation and
+`CompleteReplacement` move it into the session actor, which checks its issuer.
+Startup/background/replacement replies carry only the advertised string.
+This differs from fresh persistent pipeline launch, where Gremlin retries exclusive
+`state::create_first_entry` collisions. Neither caller receives a storage root or path.
+
+### Fresh chat admission and parking
+
+After reuse/redrive resolution, the actor selects one unique non-cloneable
+`ChatAttempt` for its outstanding reservation while retaining the advertisement.
+Its private `ChatRevocation` holds a weak peer to the attempt's liveness marker;
+dropping the endpoint revokes queued attempts, and dropping the attempt frees the
+slot for retry. No usable attempts coexist. Matching removal, retirement and
+session loss invalidate selection; marking closed revokes pending authority and
+prevents parking but preserves the advertisement by itself. Setup failure retains
+the same advertised ID, even after a checkpoint write, until successful initial
+parking consumes it. A stale reply cannot clear newer authority.
+
+Only genuine selection absence allocates again. The actor binds that reservation
+as a pending unadvertised attempt before construction, without startup advertising
+or early input ownership. Failure grants no retry entitlement. Mailbox loss,
+rejection and revoked selection are `session closed`, never absence or a reason to
+try another ID in the request; allocator and constructor diagnostics remain intact.
+
+Outside the actor, the issuing registry consumes the attempt into
+`ClaimedChatAttempt`, taking the exact inactive ID claim and rechecking authorization
+after waiting. Gremlin checks it again immediately before synchronous initialization.
+`Gremlin::init_chat` consumes this chat-specific authority and returns `PreparedChat`,
+which keeps worker and original gate inseparable. Only the registry's zero-data
+witness can unpack it; only the session's zero-data witness can bind attempts or
+invoke production fresh registration. No registry fields or session handle cross
+these witness boundaries.
+
+Chat submits the preparation and proposed `ChatGremlinHandle` in one fresh-only
+mailbox request, transferring the gate. The actor requires the exact pending
+identity, still-owned advertisement when applicable, eligible open/non-retiring
+session, matching handle ID and vacant parked slot. It may await the registry map,
+never acquire an ID gate. Registry registration verifies issuer, claim and worker
+identity and rejects occupied membership under its insertion write lock before
+stale-invocation clearing, policy activation, channel setup, terminal transfer or
+any event. The incumbent is never replaced or stopped.
+
+From live setup through insertion, one correlated chat `RunStarted` and guard
+downgrade there is no suspension. An opaque `ChatParkingLease` pins membership and
+the original gate through synchronous actor parking. The actor installs ownership
+for an unadvertised launch, parks, consumes matching reservation/attempt and stores
+the handle with its exact registered token together; there is no second acceptance
+or later handle publication. It releases lease and gate before replying or waiting.
+Rejected/undelivered preparations drop without live setup or orphan publication.
+Removal before commit prevents registration; removal after commit sees fully owned
+live state. Control stop serializes behind all initialization writes on the original
+gate, which never spans a turn, retirement, driver wait or stop call.
+
+Chat owns the bounded prompt channel, persistent token, finished flag and driver.
+A chat-owned handoff task awaits the commit decision and starts exactly one driver
+on acceptance, none on rejection, independently of the requesting wire waiter's
+survival after submission. The actor never waits for a task requiring that actor,
+and no mailbox await holds the run map.
+
+Redrive is a separate existing-worker operation: existing live membership without
+active producers keeps its backing, accounting and log, clears stale invocations
+and swaps cancellation. The registry returns a redriven worker carrying private
+pinning identity and a separate, non-cloneable exact-registration cleanup ticket.
+The actor consumes the redriven worker to pin that identity and atomically parks
+with the new handle only under existing session ownership; it never receives stop
+authority, adds ownership or consumes a reservation. The chat-owned handoff retains
+the sole cleanup ticket outside the mailbox. Acceptance drops the ticket without
+stopping; rejected or undelivered return consumes it to await exact
+`stop_registration` with plain effects, independently of the requesting waiter.
+No fresh ID lookup can stop a successor. Ordinary
+`ReinsertGremlin` checks live membership, eligible ownership, worker ID and vacancy
+under its lease; it cannot perform initial parking. Handle operations outside these
+commits can clear, get, take or cancel-if-matching, never unconditionally install.
 
 ### Run map
 
@@ -390,7 +462,12 @@ live failure and empty live model never trigger it.
 
 Lock order and waits: never await an ID mutex while holding the map, join stop
 work under the map, or wait for another ID under a stop gate. Session/global
-chat relinquishment and turn waits precede `handle_stop`; replacement and
+chat relinquishment and turn waits precede `handle_stop`. Global control uses
+`stop_session_chat_gremlin`; a session stop preserves local removal/take/drain and,
+when local removal finds no owner, uses that same helper against the daemon's actual
+shared `SessionRegistry` before its single `handle_stop` call. Session listener,
+main connection and dispatcher carry this registry for owner lookup only. Snapshot
+handles before awaits; never wait under either map or the ID gate. Replacement and
 teardown waits stay outside the session loop and ID gate. Admission, token
 restoration and guarded parking retain their existing identity checks. Lost-worker
 self-stop releases admitted producers first and signals turn completion afterward;
@@ -474,7 +551,10 @@ selected live effects.
 retiring the old chat. It preserves the session id, main socket, listener and
 auxiliary sockets. Retirement cancels the persistent chat task, waits for the
 turn's done signal, removes/stops/reaps old run ids, then reserves a new id
-without creating a run. Closed/torn-down sessions reject replacement.
+without creating a run. `CompleteReplacement` carries the opaque reservation and
+validates its issuer before installation; the reply reports only its ID. Retirement
+revokes old advertisement and pending selection before draining. Closed/torn-down
+sessions reject replacement.
 
 ### Session background control
 

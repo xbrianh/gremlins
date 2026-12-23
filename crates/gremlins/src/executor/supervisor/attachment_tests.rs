@@ -115,13 +115,10 @@ fn watch_registry() -> Arc<RunRegistry> {
     let (shutdown, _) = tokio::sync::watch::channel(false);
     Arc::new(RunRegistry::new(shutdown))
 }
-async fn registered_watch(
-    id: &str,
-    sandbox: &crate::test_support::Sandbox,
-) -> (Arc<RunRegistry>, Gremlin) {
+async fn registered_watch(sandbox: &crate::test_support::Sandbox) -> (Arc<RunRegistry>, Gremlin) {
     let registry = watch_registry();
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        id,
+        registry.claim_new_chat_for_test().await,
         &crate::model_uri::ModelURI::parse("openai/echo").unwrap(),
         "helpful",
         sandbox.path(),
@@ -130,7 +127,7 @@ async fn registered_watch(
     )
     .unwrap();
     let gremlin = registry
-        .register_chat_gremlin(id.into(), gremlin, super::super::CancelToken::new())
+        .register_prepared_chat_for_test(gremlin, super::super::CancelToken::new())
         .await;
     (registry, gremlin)
 }
@@ -189,13 +186,14 @@ async fn open_watch_rejects_commands_with_execution_id_as_read_only() {
     use tokio::io::AsyncWriteExt;
 
     let sandbox = crate::test_support::Sandbox::new();
-    let (registry, _gremlin) = registered_watch("watch-test", &sandbox).await;
+    let (registry, gremlin) = registered_watch(&sandbox).await;
+    let id = gremlin.id().to_string();
     for command in [
         json!({"cmd": "pause", "execution_id": "old"}),
         json!({"cmd": "message", "text": "hello"}),
         json!({"cmd": "resume"}),
     ] {
-        let (mut reader, task) = acknowledged_watch(&registry, "r:watch-test").await;
+        let (mut reader, task) = acknowledged_watch(&registry, &format!("r:{id}")).await;
         reader
             .get_mut()
             .write_all(format!("{command}\n").as_bytes())
@@ -208,7 +206,7 @@ async fn open_watch_rejects_commands_with_execution_id_as_read_only() {
         );
         within(task).await.unwrap();
     }
-    registry.stop_run("watch-test").await;
+    registry.stop_run(&id).await;
 }
 #[tokio::test]
 async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
@@ -396,17 +394,29 @@ async fn queue_route(
 }
 async fn check_watch_request_routing() {
     let sandbox = crate::test_support::Sandbox::new();
-    let (registry, _gremlin) = registered_watch("P", &sandbox).await;
+    let (registry, gremlin) = registered_watch(&sandbox).await;
+    let id = gremlin.id().to_string();
     let bus = crate::events::init_bus();
     for (selection, event_corr, kind) in [
-        ("r:P:x:inv", "r:P:s:impl:x:inv", chunk("selected")),
-        ("r:P", "r:P.fanout.1.C", EventKind::info("fanout log")),
+        (
+            format!("r:{id}:x:inv"),
+            format!("r:{id}:s:impl:x:inv"),
+            chunk("selected"),
+        ),
+        (
+            format!("r:{id}"),
+            format!("r:{id}.fanout.1.C"),
+            EventKind::info("fanout log"),
+        ),
     ] {
-        let (mut reader, task) = acknowledged_watch(&registry, selection).await;
-        for id in "r:other:s:impl:x:inv r:Prefix:s:impl:x:inv r:P:s:impl:x:other".split_whitespace()
-        {
-            if id != "r:P:s:impl:x:other" || selection == "r:P:x:inv" {
-                bus.emit(Dispatch::new(corr(id), kind.clone()));
+        let (mut reader, task) = acknowledged_watch(&registry, &selection).await;
+        for other in [
+            "r:other:s:impl:x:inv".to_string(),
+            format!("r:{id}fix:s:impl:x:inv"),
+            format!("r:{id}:s:impl:x:other"),
+        ] {
+            if other != format!("r:{id}:s:impl:x:other") || selection == format!("r:{id}:x:inv") {
+                bus.emit(Dispatch::new(corr(&other), kind.clone()));
             }
         }
         let quiet = tokio::time::timeout(
@@ -416,13 +426,13 @@ async fn check_watch_request_routing() {
         .await
         .is_err();
         assert!(quiet, "non-matching events leaked into watch {selection}");
-        bus.emit(Dispatch::new(corr(event_corr), kind.clone()));
+        bus.emit(Dispatch::new(corr(&event_corr), kind.clone()));
         let frame = read_watch_frame(&mut reader).await;
-        assert_record(&frame, &corr(event_corr), &kind);
-        bus.emit(Dispatch::new(corr("r:P"), completed()));
+        assert_record(&frame, &corr(&event_corr), &kind);
+        bus.emit(Dispatch::new(corr(&format!("r:{id}")), completed()));
         within(task).await.unwrap();
     }
-    registry.stop_run("P").await;
+    registry.stop_run(&id).await;
 }
 #[tokio::test]
 async fn watch_routes_selectors_descendants_and_completion_by_correlation() {

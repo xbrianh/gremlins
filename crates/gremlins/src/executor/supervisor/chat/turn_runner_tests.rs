@@ -47,10 +47,11 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
 
     let sandbox = crate::test_support::Sandbox::new();
     let suffix = crate::executor::state::token_hex(8);
-    let id = format!("chat-interrupt-{suffix}");
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        &id,
+        registry.claim_new_chat_for_test().await,
         &model,
         "",
         sandbox.path(),
@@ -58,9 +59,8 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let checkpoint = gremlin.definition.clone_box();
-    let (shutdown, _) = watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
+    let id = gremlin.id().to_string();
+    let checkpoint = gremlin.worker().definition.clone_box();
     let session = spawn_session_task(
         sandbox.join("sessions"),
         format!("sess-{suffix}"),
@@ -70,9 +70,9 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     let persistent = CancelToken::new();
     let turn_cancel = CancelToken::new();
     let gremlin = registry
-        .register_chat_gremlin(id.clone(), gremlin, persistent.clone())
+        .register_prepared_chat_for_test(gremlin, persistent.clone())
         .await;
-    assert!(session.add_chat_id(&id).await);
+    assert!(session.seed_existing_chat_id(&id).await);
     let producer = registry
         .admit_chat_turn(&id, &persistent, turn_cancel.clone())
         .await
@@ -171,8 +171,20 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
             prompts: prompts.clone(),
         }),
     );
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let reservation = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(reservation).await);
+    let attempt = session.select_chat_attempt().await.unwrap().unwrap();
+    let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        &format!("chat-notices-{suffix}"),
+        claimed,
         &model,
         "",
         sandbox.path(),
@@ -180,7 +192,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
+    let commands: BackgroundCommands = gremlin.worker().background_commands.clone().unwrap();
     let runtime = AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
@@ -190,7 +202,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         ),
         command_context: crate::clients::tools::CommandContext {
             cwd: Some(sandbox.path().to_path_buf()),
-            command_streams: gremlin.command_context(None).command_streams,
+            command_streams: gremlin.worker().command_context(None).command_streams,
             background_commands: Some(commands.clone()),
             extra_env: None,
             base_env: None,
@@ -214,14 +226,6 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         "notice-command",
     ).await;
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
-    let (shutdown, _) = tokio::sync::watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
-    let session = spawn_session_task(
-        sandbox.join("sessions"),
-        format!("sess-{suffix}"),
-        registry.clone(),
-        None,
-    );
     let handle = super::super::turn::spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
         .await
         .unwrap();
@@ -327,8 +331,20 @@ async fn background_notices_follow_wake_delivery() {
             prompts: prompts.clone(),
         }),
     );
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let reservation = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(reservation).await);
+    let attempt = session.select_chat_attempt().await.unwrap().unwrap();
+    let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        &format!("chat-notices-{suffix}"),
+        claimed,
         &model,
         "",
         sandbox.path(),
@@ -336,7 +352,7 @@ async fn background_notices_follow_wake_delivery() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
+    let commands: BackgroundCommands = gremlin.worker().background_commands.clone().unwrap();
     let runtime = AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
@@ -346,7 +362,7 @@ async fn background_notices_follow_wake_delivery() {
         ),
         command_context: crate::clients::tools::CommandContext {
             cwd: Some(sandbox.path().to_path_buf()),
-            command_streams: gremlin.command_context(None).command_streams,
+            command_streams: gremlin.worker().command_context(None).command_streams,
             background_commands: Some(commands.clone()),
             extra_env: None,
             base_env: None,
@@ -370,14 +386,6 @@ async fn background_notices_follow_wake_delivery() {
         "notice-command",
     ).await;
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
-    let (shutdown, _) = tokio::sync::watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
-    let session = spawn_session_task(
-        sandbox.join("sessions"),
-        format!("sess-{suffix}"),
-        registry.clone(),
-        None,
-    );
     let handle = super::super::turn::spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
         .await
         .unwrap();
@@ -439,7 +447,7 @@ async fn background_notices_follow_wake_delivery() {
                 "chat",
                 &request,
                 &writer,
-                "wake-session",
+                &crate::executor::supervisor::SessionRegistry::default(),
                 &registry,
                 &session,
             ),

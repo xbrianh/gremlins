@@ -87,7 +87,7 @@ async fn reusable_chat_gremlin_id_returns_none_when_done_turn_has_no_gremlin() {
         done: rx,
         hard: Arc::new(AtomicBool::new(false)),
     };
-    assert!(session_task.add_chat_id("grem-1").await);
+    assert!(session_task.seed_existing_chat_id("grem-1").await);
     assert!(session_task.set_current_turn(turn).await);
     assert!(session_task.remove_chat_id("grem-1").await);
     // gremlin was stopped externally — chat_gremlins is empty
@@ -698,7 +698,7 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
     let sandbox = Sandbox::new();
     let (registry, _shutdown) = spawn_test_actor().await;
     let registered = crate::executor::gremlin::Gremlin::init_chat(
-        "remove-registered",
+        registry.claim_new_chat_for_test().await,
         &model("openai/echo"),
         "helpful",
         sandbox.path(),
@@ -708,7 +708,7 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
     .unwrap();
     let registered_id = registered.id().to_string();
     let registered = registry
-        .register_chat_gremlin(registered_id.clone(), registered, super::CancelToken::new())
+        .register_prepared_chat_for_test(registered, super::CancelToken::new())
         .await;
     let rejected = super::handle_rm(
         &serde_json::json!({"id": registered_id, "purge": true}),
@@ -723,7 +723,8 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
     let _ = registry.stop_run(&registered_id).await;
     drop(registered);
 
-    let id = "remove-serialized";
+    let reservation = registry.reserve_chat_id().await.unwrap();
+    let id = reservation.id();
     let workspace = sandbox.join("remove-workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let marker = sandbox.join("cleanup-observed-workspace");
@@ -772,8 +773,12 @@ async fn handle_artifact_reads_live_run_map_store() {
     let project_root = tmp.path().join("proj");
     std::fs::create_dir_all(&project_root).unwrap();
 
-    let gremlin =
-        crate::executor::gremlin::Gremlin::arrange_registered_artifact_chat(&project_root).await;
+    let claimed = actor_tx.claim_new_chat_for_test().await;
+    let (gremlin, disk) =
+        crate::executor::gremlin::Gremlin::arrange_registered_artifact_chat(claimed, &project_root)
+            .await;
+    let (disk, claim) = disk.into_fixture_parts();
+    drop(disk);
     let id = gremlin.id().to_string();
     let live_display = gremlin.status_view().state_dir.display().to_string();
 
@@ -781,9 +786,9 @@ async fn handle_artifact_reads_live_run_map_store() {
     // park it in the session (the actor hands it back for that purpose).
     let (_session_id, session_task) = create_session(&actor_tx).await;
     let gremlin = actor_tx
-        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
+        .register_existing_chat_for_test(claim, gremlin, super::CancelToken::new())
         .await;
-    session_task.add_chat_id(&id).await;
+    session_task.seed_existing_chat_id(&id).await;
     session_task.reinsert_gremlin(&id, gremlin).await;
 
     let status = handle_status(&serde_json::json!({"id": id}), &actor_tx).await;
@@ -884,7 +889,7 @@ async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
         done: done_rx,
         hard: Arc::new(AtomicBool::new(false)),
     };
-    assert!(session_task.add_chat_id("chat-stop").await);
+    assert!(session_task.seed_existing_chat_id("chat-stop").await);
     assert!(session_task.set_current_turn(turn).await);
 
     let sessions: super::SessionRegistry = Arc::new(Mutex::new(HashMap::from([(
@@ -934,9 +939,10 @@ async fn chat_handle_finished_flag_tracks_task_exit_independently_of_sender() {
 /// The chat gremlin must anchor against the caller-supplied project root:
 /// it is recorded in `state.json` and `gremlin.cwd()` resolves to it even
 /// though the gremlin has no worktree.
-#[test]
-fn chat_launch_seeds_project_root() {
+#[tokio::test]
+async fn chat_launch_seeds_project_root() {
     let _sandbox = Sandbox::new();
+    let (registry, _) = spawn_test_actor().await;
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("operator-project");
     std::fs::create_dir_all(&project_root).unwrap();
@@ -944,7 +950,7 @@ fn chat_launch_seeds_project_root() {
     std::fs::create_dir_all(&state_root).unwrap();
 
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        "chat-pr",
+        registry.claim_new_chat_for_test().await,
         &model("openai/echo"),
         "you are helpful",
         &project_root,
@@ -953,23 +959,26 @@ fn chat_launch_seeds_project_root() {
     )
     .unwrap();
 
-    gremlin.assert_chat_project_root(&project_root.to_string_lossy());
+    gremlin
+        .worker()
+        .assert_chat_project_root(&project_root.to_string_lossy());
     assert_eq!(
-        gremlin.cwd(),
+        gremlin.worker().cwd(),
         project_root,
         "gremlin.cwd() must resolve to the project root"
     );
     assert!(
-        gremlin.workdir.is_none(),
+        gremlin.worker().workdir.is_none(),
         "chat gremlins must not have a worktree"
     );
 }
 
 /// The chat gremlin's `env` must be seeded from the resolved environment
 /// map (the TUI's environment, or the daemon's base env when absent).
-#[test]
-fn chat_launch_seeds_environment() {
+#[tokio::test]
+async fn chat_launch_seeds_environment() {
     let _sandbox = Sandbox::new();
+    let (registry, _) = spawn_test_actor().await;
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("operator-project");
     std::fs::create_dir_all(&project_root).unwrap();
@@ -982,7 +991,7 @@ fn chat_launch_seeds_environment() {
     ]);
 
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        "chat-env",
+        registry.claim_new_chat_for_test().await,
         &model("openai/echo"),
         "you are helpful",
         &project_root,
@@ -992,7 +1001,8 @@ fn chat_launch_seeds_environment() {
     .unwrap();
 
     assert_eq!(
-        gremlin.env, env,
+        gremlin.worker().env,
+        env,
         "gremlin.env must be seeded from the resolved environment map"
     );
 }
@@ -1002,8 +1012,9 @@ async fn chat_launch_persists_state_log_and_artifacts_after_drop() {
     use crate::executor::gremlin::GremlinView;
 
     let sandbox = Sandbox::new();
+    let (registry, _) = spawn_test_actor().await;
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        "chat-persist",
+        registry.claim_new_chat_for_test().await,
         &model("openai/echo"),
         "helpful",
         sandbox.path(),
@@ -1011,11 +1022,11 @@ async fn chat_launch_persists_state_log_and_artifacts_after_drop() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    assert_eq!(gremlin.id().as_str(), "chat-persist");
-    let assert_persisted = gremlin.arrange_chat_launch_persistence().await;
+    let id = gremlin.id().to_owned();
+    let assert_persisted = gremlin.worker().arrange_chat_launch_persistence().await;
     drop(gremlin);
 
-    let reopened = GremlinView::from("chat-persist").unwrap();
+    let reopened = GremlinView::from(&id).unwrap();
     assert_eq!(reopened.status_view().kind, "chat");
     assert_persisted();
 }
@@ -1025,20 +1036,32 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
     let _sandbox = Sandbox::new();
     let (registry, _) = spawn_test_actor().await;
     let first = registry.reserve_chat_id().await.unwrap();
-    assert_eq!(first, "chat-0001");
-    let pin = crate::executor::gremlin::Gremlin::arrange_reserved_chat_id(&first);
+    assert_eq!(first.id(), "chat-0001");
+    let claimed = registry.claim_chat_reservation_for_test(first).await;
+    let prepared = crate::executor::gremlin::Gremlin::init_chat(
+        claimed,
+        &model("openai/echo"),
+        "helpful",
+        _sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    let pin = crate::executor::state::AttemptPin::select(prepared.id());
+    prepared.worker().assert_attempt_pin(&pin);
     let bytes = pin.record_snapshot();
+    drop(prepared);
     drop(registry);
     let (registry, _) = spawn_test_actor().await;
-    assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0002");
+    assert_eq!(registry.reserve_chat_id().await.unwrap().id(), "chat-0002");
     assert_eq!(pin.record_snapshot(), bytes);
     // An incomplete first attempt must not be overwritten either.
     crate::executor::state::seed_empty_attempt("chat-0003", 1);
-    assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0004");
+    assert_eq!(registry.reserve_chat_id().await.unwrap().id(), "chat-0004");
     crate::executor::state::seed_checkpoint_attempt("chat-0005", 2, br#"{"id":"chat-0005"}"#);
-    assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0006");
+    assert_eq!(registry.reserve_chat_id().await.unwrap().id(), "chat-0006");
     let empty = crate::executor::state::seed_empty_attempt("chat-0007", 7);
-    assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0008");
+    assert_eq!(registry.reserve_chat_id().await.unwrap().id(), "chat-0008");
     empty.assert_empty();
 }
 
@@ -1075,7 +1098,7 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
         )),
     );
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        "chat-cmp",
+        actor_tx.claim_new_chat_for_test().await,
         &model(spec),
         "helpful",
         &project_root,
@@ -1085,9 +1108,9 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
     .unwrap();
     let id = gremlin.id().to_string();
     let gremlin = actor_tx
-        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
+        .register_prepared_chat_for_test(gremlin, super::CancelToken::new())
         .await;
-    session_task.add_chat_id(&id).await;
+    session_task.seed_existing_chat_id(&id).await;
     session_task.reinsert_gremlin(&id, gremlin).await;
 
     let resp = handle_compact(&serde_json::Value::Null, &session_task).await;
@@ -1158,7 +1181,7 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
     let (registry, _shutdown) = spawn_test_actor().await;
     let (_, session) = create_session(&registry).await;
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        "chat-compact-short",
+        registry.claim_new_chat_for_test().await,
         &uri,
         "helpful",
         sandbox.path(),
@@ -1170,12 +1193,12 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
         Message::user("short question"),
         Message::assistant("short answer"),
     ];
-    let assert_history = gremlin.arrange_short_chat(&original).await;
+    let assert_history = gremlin.worker().arrange_short_chat(&original).await;
     let id = gremlin.id().to_string();
     let gremlin = registry
-        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
+        .register_prepared_chat_for_test(gremlin, super::CancelToken::new())
         .await;
-    session.add_chat_id(&id).await;
+    session.seed_existing_chat_id(&id).await;
     session.reinsert_gremlin(&id, gremlin).await;
 
     let response = handle_compact(&Value::Null, &session).await;
@@ -1307,7 +1330,7 @@ async fn handle_compact_id_in_ids_but_not_gremlins_errors() {
     let (actor_tx, _shutdown) = spawn_test_actor().await;
     let (_session_id, session_task) = create_session(&actor_tx).await;
 
-    session_task.add_chat_id("ghost-id").await;
+    session_task.seed_existing_chat_id("ghost-id").await;
     // chat_gremlins intentionally left empty
 
     let resp = handle_compact(&serde_json::Value::Null, &session_task).await;

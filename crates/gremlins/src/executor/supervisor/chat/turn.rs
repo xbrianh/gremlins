@@ -39,7 +39,7 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
 use crate::definition::ChatDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind};
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{Gremlin, PreparedChat};
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
 
 use super::super::chat_handle::ChatGremlinHandle;
@@ -50,99 +50,81 @@ use super::super::session_task::SessionTaskHandle;
 use super::turn_runner::{TurnRunner, TurnRunnerCfg};
 use super::{ok_response, CurrentTurn};
 
-/// Spawn the persistent task that drives a chat gremlin.
-///
-/// Registers the gremlin (parking it in its session and installing the run-map
-/// entry) via the registry, then spawns a task that loops on the returned
-/// handle's prompt channel. A fresh persistent [`CancelToken`] is created here
-/// and stored on the handle.
-///
-/// Returns `None` when the registry is gone or the session no longer exists.
-pub(crate) async fn spawn_chat_gremlin(
-    gremlin: Gremlin,
+/// Commit a prepared chat and hand its accepted prompt channel to one driver.
+/// The handoff task owns the decision independently of the requesting waiter.
+pub(in crate::executor::supervisor) async fn spawn_chat_gremlin(
+    prepared: PreparedChat,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
-    spawn_chat_gremlin_inner(gremlin, registry, session_task, false).await
+    let (handle, prompt_rx) = chat_channel(prepared.id().to_owned());
+    let decision = session_task.commit_fresh_chat(prepared, handle.clone())?;
+    let (result, received) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if decision.await.unwrap_or(false) {
+            start_chat_driver(&handle, registry, session_task, prompt_rx);
+            let _ = result.send(Some(handle));
+        } else {
+            let _ = result.send(None);
+        }
+    });
+    received.await.ok().flatten()
 }
 
-/// Restart a parked chat's driver without creating a new run-map entry.
+/// Restart only the exact existing registration and atomically return its handle.
 pub(super) async fn spawn_redriven_chat_gremlin(
     gremlin: Gremlin,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
-    spawn_chat_gremlin_inner(gremlin, registry, session_task, true).await
+    let (handle, prompt_rx) = chat_channel(gremlin.id().to_string());
+    let (redriven, cleanup) = registry
+        .redrive_chat_gremlin(handle.id.clone(), gremlin, handle.cancel.clone())
+        .await?;
+    let (result, received) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if session_task
+            .park_redriven_chat(redriven, handle.clone())
+            .await
+        {
+            start_chat_driver(&handle, registry, session_task, prompt_rx);
+            let _ = result.send(Some(handle));
+        } else {
+            cleanup.stop().await;
+            let _ = result.send(None);
+        }
+    });
+    received.await.ok().flatten()
 }
 
-async fn spawn_chat_gremlin_inner(
-    gremlin: Gremlin,
-    registry: Arc<RunRegistry>,
-    session_task: SessionTaskHandle,
-    redrive: bool,
-) -> Option<ChatGremlinHandle> {
-    if !redrive {
-        gremlin.clear_stale_active_invocations();
-    }
-
-    let id = gremlin.id().to_string();
-    let cancel = CancelToken::new();
-    let finished = Arc::new(AtomicBool::new(false));
-    let (prompt_tx, prompt_rx) = mpsc::channel::<PromptMsg>(1);
-
-    // Re-drive must not resurrect a run removed by stop or teardown.
-    // The gremlin lives in the session between turns.
-    let gremlin = if redrive {
-        registry
-            .redrive_chat_gremlin(id.clone(), gremlin, cancel.clone())
-            .await?
-    } else {
-        registry
-            .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
-            .await
-    };
-    // Claim ownership *before* parking: `reinsert_gremlin` only accepts the
-    // gremlin if the session already lists `id` in its chat-id set, and
-    // `add_chat_id` rejects a session that is already tearing down so a
-    // concurrent teardown cannot strand a live run-map entry.
-    if !session_task.add_chat_id(&id).await {
-        let _ = registry.stop_run(&id).await;
-        return None;
-    }
-    if !session_task.reinsert_gremlin(&id, gremlin).await {
-        // The session is gone (its loop already exited). Drop the run-map
-        // entry we just installed so it does not orphan `maybe_shutdown`.
-        let _ = registry.stop_run(&id).await;
-        return None;
-    }
-
+fn chat_channel(id: String) -> (ChatGremlinHandle, mpsc::Receiver<PromptMsg>) {
+    let (prompt_tx, prompt_rx) = mpsc::channel(1);
     let handle = ChatGremlinHandle {
         id,
         prompt_tx,
-        cancel,
-        finished: finished.clone(),
+        cancel: CancelToken::new(),
+        finished: Arc::new(AtomicBool::new(false)),
     };
-    // Store the handle on the session so later turns (and `cancel_chat`) can
-    // reach the task's prompt channel and persistent cancel token.
-    session_task.set_chat_handle(Some(handle.clone())).await;
+    (handle, prompt_rx)
+}
 
-    let task_id = handle.id.clone();
-    let task_cancel = handle.cancel.clone();
-    let task_registry = Arc::clone(&registry);
-    let task_session = session_task.clone();
-    tokio::spawn(async move {
-        chat_gremlin_task(
-            task_id,
-            task_cancel,
-            task_registry,
-            task_session,
-            finished,
-            prompt_rx,
-        )
-        .await;
-    });
-
-    Some(handle)
+fn start_chat_driver(
+    handle: &ChatGremlinHandle,
+    registry: Arc<RunRegistry>,
+    session_task: SessionTaskHandle,
+    prompt_rx: mpsc::Receiver<PromptMsg>,
+) {
+    let id = handle.id.clone();
+    let cancel = handle.cancel.clone();
+    let finished = handle.finished.clone();
+    tokio::spawn(chat_gremlin_task(
+        id,
+        cancel,
+        registry,
+        session_task,
+        finished,
+        prompt_rx,
+    ));
 }
 
 /// The persistent chat-gremlin task: one turn per queued prompt, until the
@@ -653,15 +635,6 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            "chat-permanent-cancel",
-            &model,
-            "",
-            tmp.path(),
-            &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let session = crate::executor::supervisor::session_task::spawn_session_task(
@@ -670,6 +643,19 @@ mod tests {
             registry.clone(),
             None,
         );
+        let reservation = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(reservation).await);
+        let attempt = session.select_chat_attempt().await.unwrap().unwrap();
+        let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            claimed,
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
         let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
             .await
             .unwrap();
@@ -698,15 +684,6 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            "chat-redrive",
-            &model,
-            "",
-            tmp.path(),
-            &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let session = crate::executor::supervisor::session_task::spawn_session_task(
@@ -715,6 +692,19 @@ mod tests {
             registry.clone(),
             None,
         );
+        let reservation = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(reservation).await);
+        let attempt = session.select_chat_attempt().await.unwrap().unwrap();
+        let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            claimed,
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
         let first = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
             .await
             .unwrap();
@@ -798,15 +788,6 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            "chat-removed-redrive",
-            &model,
-            "",
-            tmp.path(),
-            &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let session = crate::executor::supervisor::session_task::spawn_session_task(
@@ -815,6 +796,19 @@ mod tests {
             registry.clone(),
             None,
         );
+        let reservation = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(reservation).await);
+        let attempt = session.select_chat_attempt().await.unwrap().unwrap();
+        let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            claimed,
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
         let first = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
             .await
             .unwrap();
@@ -844,8 +838,20 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let session = crate::executor::supervisor::session_task::spawn_session_task(
+            tmp.path().to_path_buf(),
+            "sess-stale-invocations".into(),
+            registry.clone(),
+            None,
+        );
+        let reservation = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(reservation).await);
+        let attempt = session.select_chat_attempt().await.unwrap().unwrap();
+        let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            "chat-stale-invocations",
+            claimed,
             &model,
             "",
             tmp.path(),
@@ -854,10 +860,11 @@ mod tests {
         )
         .unwrap();
         let registration = gremlin
+            .worker()
             .register_invocation("stale-execution", "chat-0001", "agent")
             .expect("register stale invocation");
         drop(registration);
-        gremlin.assert_active_invocations(
+        gremlin.worker().assert_active_invocations(
             serde_json::json!({
                 "stale-execution": {
                     "stage": "chat-0001",
@@ -867,16 +874,9 @@ mod tests {
             .as_object()
             .unwrap(),
         );
-        let assert_invocations_absent = gremlin.bind_active_invocations_absence_assertion();
+        let assert_invocations_absent =
+            gremlin.worker().bind_active_invocations_absence_assertion();
 
-        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown_tx));
-        let session = crate::executor::supervisor::session_task::spawn_session_task(
-            tmp.path().to_path_buf(),
-            "sess-stale-invocations".into(),
-            registry.clone(),
-            None,
-        );
         let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
             .await
             .unwrap();

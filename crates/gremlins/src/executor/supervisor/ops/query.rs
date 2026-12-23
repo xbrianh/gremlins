@@ -77,8 +77,8 @@ mod query_tests {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let _gremlin = registry
-            .register_chat_gremlin(
-                id.to_owned(),
+            .register_existing_chat_for_test(
+                registry.claim_inactive_run(&id).await.unwrap(),
                 gremlin,
                 crate::clients::cancel::CancelToken::new(),
             )
@@ -122,8 +122,8 @@ mod query_tests {
         let response = handle_status(&request, &registry).await;
         assert_eq!(response["status"], "orphan");
         let gremlin = registry
-            .register_chat_gremlin(
-                id.to_owned(),
+            .register_existing_chat_for_test(
+                registry.claim_inactive_run(&id).await.unwrap(),
                 gremlin,
                 crate::clients::cancel::CancelToken::new(),
             )

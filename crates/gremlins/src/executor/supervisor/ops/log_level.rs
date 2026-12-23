@@ -100,9 +100,8 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         let (shutdown, _rx) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let id = "chat-log-level-op";
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            id,
+            registry.claim_new_chat_for_test().await,
             &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
             project.path(),
@@ -110,10 +109,12 @@ mod tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
+        let id = gremlin.id().to_owned();
+        let id = id.as_str();
         let pin = AttemptPin::select(id);
-        gremlin.assert_attempt_pin(&pin);
+        gremlin.worker().assert_attempt_pin(&pin);
         let gremlin = registry
-            .register_chat_gremlin(id.to_string(), gremlin, CancelToken::new())
+            .register_prepared_chat_for_test(gremlin, CancelToken::new())
             .await;
         gremlin.assert_attempt_pin(&pin);
         assert_eq!(

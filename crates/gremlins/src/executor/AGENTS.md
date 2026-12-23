@@ -38,7 +38,7 @@ a reservation nor a claim. Views and projection consumers need no new claims.
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
 | `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open_claimed`/`fork_with_context` constructors. Also `GremlinConfig` (ephemeral vs persistent backing), runtime configuration, and private checkpoint scalar interpretation. Deferred runtime operations live in `gremlin/runtime.rs`. |
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
-| `gremlin/launch.rs` | Fresh pipeline validation, ID reservation, workspace creation and definition snapshot; `Gremlin::init_chat` constructs reserved chats from resolved inputs without a worktree or serialized definition. Both own initial state and progress. |
+| `gremlin/launch.rs` | Fresh pipeline validation, ID reservation, workspace creation and definition snapshot; `Gremlin::init_chat` consumes a chat-specific claimed attempt and returns an opaque prepared chat without a worktree or serialized definition. Both own initial state and progress. |
 | `gremlin/runtime.rs` | `prepare_run`, deferred resume position, definition/environment loading and runtime installation; worker-owned bootstrap eligibility and skip guards. |
 | `gremlin/primitives.rs` | Worker-owned model/client selection and agent/exec checkout preparation on the exact retained backing. |
 | `gremlin/conversations.rs` | Worker-owned chat/pipeline conversation scope, fresh-slot reset, restore, delta/replacement persistence and cancellation policy. |
@@ -114,12 +114,27 @@ while child construction derives destination identity from its existing claim.
   Only root-open `NotFound` means empty; iterator and qualifying metadata errors
   propagate. This is separate from discovery and exclusive first-entry creation.
   Storage keeps paths and attempt-name parsing private; callers own ID policy.
-- `Gremlin::init_chat` accepts the supervisor's reserved ID and resolved model,
-  prompt, project root, environment and config. It validates identity, initializes
+- `Gremlin::init_chat` consumes a non-cloneable `ClaimedChatAttempt` issued by
+  the reservation's registry, plus resolved model, prompt, project root,
+  environment and config. It checks authorization immediately before synchronous
+  initialization, derives and validates identity from the claim, initializes
   progress and writes persistent state before runtime-config snapshot, model-client
-  validation and scratchpad preparation. Late failure retains the checkpoint.
-  It creates no reservation, worktree, definition snapshot or runtime, and does
-  not register or clean up. Supervisor owns session eligibility and guarded parking.
+  validation and scratchpad preparation. Late failure retains the checkpoint and
+  releases exclusion without rollback or terminal publication.
+  Success returns `PreparedChat`, inseparably pairing the worker with that same
+  authority and original ID gate. Only a registry-constructed witness can unpack
+  it in production. Gremlin creates no reservation, worktree or definition snapshot.
+  The session actor alone commits fresh registration and synchronous parking with
+  the matching persistent handle; its registry-only parking lease retains both
+  membership and the original gate until that mutation ends. A session-only witness
+  authorizes attempt binding and production fresh registration. No ID string or
+  general inactive claim substitutes for chat construction authority.
+  Non-driver fixtures use `claim_new_chat_for_test` or consume a genuine reservation
+  with `claim_chat_reservation_for_test`, then initialize and register the opaque
+  preparation with `register_prepared_chat_for_test`. Already-existing workers use
+  `register_existing_chat_for_test` with a matching inactive claim. Session-driver
+  fixtures exercise the actor's real attempt/commit path; test-only existing-ID
+  seeding does not grant fresh construction or parking authority.
 - Executor callers reopen a writable worker with `Gremlin::open_claimed(&claim)`
   for internal cleanup/recovery and claimed operations. The caller holds a
   registry-issued `InactiveRunClaim` for that exact inactive run; the claim

@@ -40,14 +40,24 @@ A session's chat gremlin is owned by a single long-lived task
 
 ### Turn lifecycle
 
-1. `handle_chat` resolves the model, discovers skills, and either reuses the
-   session's parked gremlin (matching id + live handle) or calls
-   `spawn_fresh_chat_gremlin` to reserve an id, build the gremlin, and start a
-   task. `Gremlin::init_chat` alone constructs the worker from the reserved ID
-   and resolved model, prompt, root, environment and config. It writes the initial
-   persistent checkpoint before model-client validation and scratchpad preparation;
-   no definition or environment is persisted. The supervisor retains reservations
-   on setup failure and owns closure checks, registration and guarded parking.
+1. `handle_chat` resolves the model and discovers skills, then resolves reuse,
+   existing-worker redrive or fresh launch. Fresh launch asks the actor to select
+   a non-cloneable attempt for its retained opaque reservation. Only genuine
+   absence allocates a new reservation, which the actor must bind as an
+   unadvertised pending attempt before initialization. Lost mailbox, rejection or
+   revoked authority returns `session closed`, never another allocation in this
+   request. Allocator and constructor errors pass verbatim through `error_response`.
+   The issuing registry takes the exact inactive gate with `claim_chat_attempt`;
+   after waiting, the same attempt must remain authorized. `Gremlin::init_chat`
+   consumes that chat-specific claim and rechecks authorization immediately before
+   synchronous initialization. It writes initial progress and persistent checkpoint
+   before runtime snapshot, model-client validation and scratchpad preparation,
+   without a worktree or definition snapshot. Late failure retains checkpoint and
+   advertised ID for a new unique attempt; an unadvertised failure grants no retry
+   entitlement. No failure rolls back bytes or publishes an orphan.
+   Success returns opaque `PreparedChat`, inseparably pairing worker and original
+   gate. Chat preserves its post-construction closure check and passes the pair
+   intact through `spawn_chat_gremlin` to the actor's one fresh-only commit.
 2. `handle_chat` queues a `PromptMsg`. The task takes the parked worker and waits
    for wake release if applicable. Registry admission then atomically checks live
    membership and cancel-token identity, granting a producer lifetime spanning
@@ -63,12 +73,57 @@ A session's chat gremlin is owned by a single long-lived task
    Lost-worker cleanup releases all lifetimes before self-stop to avoid waiting
    on itself. Request sockets carry acknowledgments, not cleanup authority.
 
+### Fresh publication and driver handoff
+
+Chat owns the bounded prompt channel, persistent token, finished flag and driver.
+Its commit sends `PreparedChat` and the proposed persistent handle together. The
+actor matches exact pending attempt identity, current advertisement when present,
+eligible open/non-retiring session, handle ID and parked-slot vacancy. Only the
+actor's witness can invoke registry fresh registration. The registry validates
+issuer, claim, worker ID and map vacancy before any live setup or event, then
+clears stale invocations and uses the handle's exact token. Setup, insertion, one
+correlated chat `RunStarted` and membership-guard downgrade have no intervening
+await. Its opaque lease retains membership and the original gate through
+synchronous parking, ownership installation where needed, reservation/attempt
+consumption and matching handle storage. No separate add or handle-set follows.
+The lease and gate release before any further wait; ordinary reinsertion cannot
+consume fresh authority. Rejection or undelivered submission drops the preparation
+without live setup or bare-ID cleanup.
+
+A chat-owned handoff task keeps commit decision delivery and accepted-driver
+startup together after submission, even if the wire requester disappears. Exactly
+one driver starts on acceptance and none on rejection. Before submission, dropping
+launch work drops its authority. The actor does not await that task and never
+acquires the ID gate; no mailbox wait holds the run map. The original gate covers
+construction through commit or rejection, not turns or driver completion.
+
+The actor retains the advertised reservation across setup failure. Matching removal,
+retirement or session loss revokes pending authority by dropping its private weak
+liveness peer, including for queued attempts. Attempt identity, not ID string
+comparison, prevents stale replies from clearing newer selections. Marking closed
+prevents parking without itself discarding the advertisement. Global and
+cross-session stops revoke at the owner before gated `handle_stop`, so a pending
+launch cannot rewrite a checkpoint after stop or republish stopped ownership.
+
 ### Chat gremlin reuse
 
 To avoid paying definition-load and client-setup costs on every TUI message,
 the gremlin is parked in the session between turns. Reuse conditions:
 - The parked gremlin's id matches the handle's id.
 - The handle's task is still alive (`!is_finished()`).
+
+A stale handle can redrive only a parked existing live registration without
+active producers. `redrive_chat_gremlin` preserves backing, accounting and log,
+clears stale invocations and swaps the persistent token, returning a redriven worker
+with private pinning identity and a separate non-cloneable cleanup ticket. The
+actor consumes the redriven worker to pin its identity and atomically returns worker
+and handle under existing ownership; it never receives stop authority, adds ownership
+or takes a fresh claim. The chat-owned handoff retains the sole exact-registration
+cleanup ticket outside the mailbox. Acceptance drops it without stopping. On
+rejection or mailbox loss, the handoff consumes it to await plain stop effects
+independently of the requester, never looking up the ID again. A stale redrive cannot
+restore a removed handle or stop a successor. Other callers use ordinary guarded
+reinsertion; stale-handle cleanup is clear-only, not an unconditional setter.
 
 The per-turn model is rebuilt from the `PromptMsg` each turn, so a `/model`
 change takes effect on the next turn without recreating the gremlin.

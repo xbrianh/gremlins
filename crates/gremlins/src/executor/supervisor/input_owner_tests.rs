@@ -22,9 +22,10 @@ impl Fixture {
 
     async fn with_saved_kind(kind: &str) -> Self {
         let sandbox = crate::test_support::Sandbox::new();
-        let run_id = format!("owner-{}", uuid::Uuid::new_v4());
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            &run_id,
+            registry.claim_new_chat_for_test().await,
             &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
             sandbox.path(),
@@ -32,13 +33,12 @@ impl Fixture {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
+        let run_id = gremlin.id().to_string();
         if kind == "pipeline" {
-            gremlin.arrange_pipeline_input_owner();
+            gremlin.worker().arrange_pipeline_input_owner();
         }
-        let (shutdown, _) = tokio::sync::watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
         let gremlin = registry
-            .register_chat_gremlin(run_id.clone(), gremlin, CancelToken::new())
+            .register_prepared_chat_for_test(gremlin, CancelToken::new())
             .await;
         let inputs = InputRegistry::default();
         let interactive = match (kind, registry.get_live_input(&run_id).await.unwrap()) {
@@ -124,7 +124,7 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
         fixture.registry.clone(),
         None,
     );
-    assert!(session.add_chat_id(&fixture.run_id).await);
+    assert!(session.seed_existing_chat_id(&fixture.run_id).await);
     let bound = session.bind_input(&request).await.unwrap();
     let reader = BufReader::new(&b"{\"cmd\":\"bail\",\"req_id\":\"buffered\"}\n"[..]);
     let (started, mut ack_started) = mpsc::unbounded_channel();

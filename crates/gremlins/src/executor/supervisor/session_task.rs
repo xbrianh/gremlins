@@ -28,15 +28,25 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::clients::cancel::CancelToken;
-use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
+use crate::executor::gremlin::{validate_gremlin_id, Gremlin, PreparedChat};
 use crate::executor::socket;
 
 use super::chat::CurrentTurn;
 use super::chat_handle::ChatGremlinHandle;
 use super::input_rules;
-use super::run_registry::{ControllerClaim, LiveInput, RunRegistry};
+use super::run_registry::{
+    ChatAttempt, ChatReservation, ChatRevocation, ControllerClaim, LiveInput, RedrivenChat,
+    RunRegistry,
+};
+
 use super::SessionRegistry;
 use crate::clients::execution_input::InputSender;
+
+/// Proof that session-owned launch state authorized a registry transition.
+/// Only this module constructs it; it carries no transferable session state.
+pub(super) struct ChatSessionAuthority {
+    _private: (),
+}
 
 /// Exact input capability whose controller claim can be released by its session.
 pub(crate) struct BoundInput {
@@ -173,7 +183,8 @@ pub(crate) struct SessionState {
     /// without relinquishing ownership.
     pub chat_ids: HashSet<String>,
     /// Reserved identity for the first fresh session chat, owned through `chat_ids`.
-    pub reserved_chat_run_id: Option<String>,
+    reserved_chat_run_id: Option<ChatReservation>,
+    pending_chat: Option<ChatRevocation>,
     /// The in-flight chat turn, if any.
     pub current_turn: Option<CurrentTurn>,
     /// Auxiliary socket tasks (log follow, debug) opened on the session
@@ -203,6 +214,7 @@ impl SessionState {
             chat_gremlins: HashMap::new(),
             chat_ids: HashSet::new(),
             reserved_chat_run_id: None,
+            pending_chat: None,
             current_turn: None,
             aux_sockets: Vec::new(),
             closed: false,
@@ -219,6 +231,95 @@ impl SessionState {
             && !self.torn_down
             && self.retirement_done.is_none()
             && self.chat_ids.contains(id)
+    }
+
+    fn can_launch_chat(&self) -> bool {
+        !self.closed && !self.torn_down && self.retirement_done.is_none()
+    }
+
+    fn select_chat_attempt(&mut self, registry: &RunRegistry) -> Result<Option<ChatAttempt>, ()> {
+        if !self.can_launch_chat()
+            || self
+                .pending_chat
+                .as_ref()
+                .is_some_and(ChatRevocation::is_live)
+        {
+            return Err(());
+        }
+        self.pending_chat = None;
+        let Some(reservation) = self.reserved_chat_run_id.as_ref() else {
+            return Ok(None);
+        };
+        if !self.chat_ids.contains(reservation.id()) {
+            return Err(());
+        }
+        let (attempt, revocation) = registry
+            .bind_chat_attempt(reservation, ChatSessionAuthority { _private: () })
+            .ok_or(())?;
+        self.pending_chat = Some(revocation);
+        Ok(Some(attempt))
+    }
+
+    fn bind_chat_attempt(
+        &mut self,
+        registry: &RunRegistry,
+        reservation: ChatReservation,
+    ) -> Result<ChatAttempt, ()> {
+        if !self.can_launch_chat()
+            || self.reserved_chat_run_id.is_some()
+            || self
+                .pending_chat
+                .as_ref()
+                .is_some_and(ChatRevocation::is_live)
+        {
+            return Err(());
+        }
+        let (attempt, revocation) = registry
+            .bind_chat_attempt(&reservation, ChatSessionAuthority { _private: () })
+            .ok_or(())?;
+        self.pending_chat = Some(revocation);
+        Ok(attempt)
+    }
+
+    async fn commit_fresh_chat(
+        &mut self,
+        registry: &Arc<RunRegistry>,
+        prepared: PreparedChat,
+        handle: ChatGremlinHandle,
+    ) -> bool {
+        let id = prepared.id().to_owned();
+        let Some(pending) = self.pending_chat.as_ref() else {
+            return false;
+        };
+        let owns_advertisement = self
+            .reserved_chat_run_id
+            .as_ref()
+            .is_none_or(|reservation| reservation.id() == id && self.chat_ids.contains(&id));
+        if !owns_advertisement
+            || !self.can_launch_chat()
+            || handle.id != id
+            || self.chat_gremlins.contains_key(&id)
+        {
+            return false;
+        }
+        let Some((gremlin, lease)) = registry
+            .register_prepared_chat(
+                prepared,
+                handle.cancel.clone(),
+                pending,
+                ChatSessionAuthority { _private: () },
+            )
+            .await
+        else {
+            return false;
+        };
+        self.chat_ids.insert(id.clone());
+        self.chat_gremlins.insert(id, gremlin);
+        self.reserved_chat_run_id = None;
+        self.pending_chat = None;
+        self.chat_handle = Some(handle);
+        drop(lease);
+        true
     }
 
     fn release_input_claims(&mut self) {
@@ -286,6 +387,7 @@ impl SessionState {
         }
         let turn_done = self.cancel_turn(None);
         self.current_turn = None;
+        self.pending_chat = None;
         self.reserved_chat_run_id = None;
         ChatRetirement {
             chat_ids: self.chat_ids.drain().collect(),
@@ -345,9 +447,9 @@ struct ChatRetirement {
 // ---------------------------------------------------------------------------
 
 /// Operation on a session's chat-gremlin handle.
-pub(crate) enum ChatHandleOp {
-    /// Store (or clear with `None`) the handle.
-    Set(Option<ChatGremlinHandle>),
+pub(super) enum ChatHandleOp {
+    /// Clear a stale handle.
+    Clear,
     /// Fetch a clone without removing.
     Get,
     /// Take ownership (removes from session, leaves None).
@@ -357,8 +459,8 @@ pub(crate) enum ChatHandleOp {
 }
 
 /// Reply from a [`ChatHandleOp`].
-pub(crate) enum ChatHandleReply {
-    SetAck,
+pub(super) enum ChatHandleReply {
+    ClearAck,
     Get(Option<ChatGremlinHandle>),
     Take(Option<ChatGremlinHandle>),
     CancelIf(bool),
@@ -367,7 +469,7 @@ pub(crate) enum ChatHandleReply {
 /// The reply a [`ChatHandleOp`] yields when the session task is gone.
 fn chat_handle_default(op: &ChatHandleOp) -> ChatHandleReply {
     match op {
-        ChatHandleOp::Set(_) => ChatHandleReply::SetAck,
+        ChatHandleOp::Clear => ChatHandleReply::ClearAck,
         ChatHandleOp::Get => ChatHandleReply::Get(None),
         ChatHandleOp::Take => ChatHandleReply::Take(None),
         ChatHandleOp::CancelIf(_) => ChatHandleReply::CancelIf(false),
@@ -383,13 +485,13 @@ fn chat_handle_default(op: &ChatHandleOp) -> ChatHandleReply {
 /// Variants that need a reply carry a `oneshot::Sender`. The enum is large on
 /// purpose: `ReinsertGremlin` moves a whole [`Gremlin`] back into the session.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum SessionTaskMsg {
+pub(super) enum SessionTaskMsg {
     ReplaceChat {
         sender: mpsc::UnboundedSender<SessionTaskMsg>,
         respond: oneshot::Sender<Result<String, String>>,
     },
     CompleteReplacement {
-        result: Result<String, String>,
+        result: Result<ChatReservation, String>,
         respond: oneshot::Sender<Result<String, String>>,
     },
     /// Move a parked gremlin out of the session (a turn is starting).
@@ -443,13 +545,31 @@ pub(crate) enum SessionTaskMsg {
         respond: oneshot::Sender<()>,
     },
     ReserveChatRunId {
-        id: String,
+        reservation: ChatReservation,
+        respond: oneshot::Sender<bool>,
+    },
+    SelectChatAttempt {
+        respond: oneshot::Sender<Result<Option<ChatAttempt>, ()>>,
+    },
+    BindChatAttempt {
+        reservation: ChatReservation,
+        respond: oneshot::Sender<Result<ChatAttempt, ()>>,
+    },
+    CommitFreshChat {
+        prepared: PreparedChat,
+        handle: ChatGremlinHandle,
+        respond: oneshot::Sender<bool>,
+    },
+    ParkRedrivenChat {
+        redriven: RedrivenChat,
+        handle: ChatGremlinHandle,
         respond: oneshot::Sender<bool>,
     },
     GetChatRunId {
         respond: oneshot::Sender<Option<String>>,
     },
-    AddChatId {
+    #[cfg(test)]
+    SeedExistingChatId {
         id: String,
         respond: oneshot::Sender<bool>,
     },
@@ -463,7 +583,7 @@ pub(crate) enum SessionTaskMsg {
     GetChatGremlinKeys {
         respond: oneshot::Sender<Vec<String>>,
     },
-    /// Operate on the session's persistent chat-gremlin task handle: store,
+    /// Operate on the session's persistent chat-gremlin task handle: clear,
     /// fetch a clone, take ownership, or cancel-if-id-matches (a single atomic
     /// operation: no caller-side take-then-reinsert window for an interleaved
     /// `handle_chat` to install a fresh handle).
@@ -660,11 +780,12 @@ impl SessionTaskHandle {
     /// Claim ownership of `id`. `false` when the session task is gone or has
     /// already been closed/torn down, so a concurrent teardown cannot race a
     /// freshly-spawned chat gremlin into a dead session.
-    pub(crate) async fn add_chat_id(&self, id: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) async fn seed_existing_chat_id(&self, id: &str) -> bool {
         let (respond, rx) = oneshot::channel();
         if self
             .tx
-            .send(SessionTaskMsg::AddChatId {
+            .send(SessionTaskMsg::SeedExistingChatId {
                 id: id.to_string(),
                 respond,
             })
@@ -675,12 +796,12 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(false)
     }
 
-    pub(crate) async fn reserve_chat_run_id(&self, id: &str) -> bool {
+    pub(super) async fn reserve_chat_run_id(&self, reservation: ChatReservation) -> bool {
         let (respond, rx) = oneshot::channel();
         if self
             .tx
             .send(SessionTaskMsg::ReserveChatRunId {
-                id: id.to_string(),
+                reservation,
                 respond,
             })
             .is_err()
@@ -738,7 +859,7 @@ impl SessionTaskHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub(crate) async fn chat_handle_op(&self, op: ChatHandleOp) -> ChatHandleReply {
+    async fn chat_handle_op(&self, op: ChatHandleOp) -> ChatHandleReply {
         let default = chat_handle_default(&op);
         let (respond, rx) = oneshot::channel();
         if self
@@ -751,9 +872,66 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(default)
     }
 
-    /// Store (or clear) the session's chat-gremlin handle.
-    pub(crate) async fn set_chat_handle(&self, handle: Option<ChatGremlinHandle>) {
-        let _ = self.chat_handle_op(ChatHandleOp::Set(handle)).await;
+    pub(super) async fn clear_chat_handle(&self) {
+        let _ = self.chat_handle_op(ChatHandleOp::Clear).await;
+    }
+
+    pub(super) async fn select_chat_attempt(&self) -> Result<Option<ChatAttempt>, ()> {
+        let (respond, rx) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::SelectChatAttempt { respond })
+            .map_err(|_| ())?;
+        rx.await.unwrap_or(Err(()))
+    }
+
+    pub(super) async fn bind_chat_attempt(
+        &self,
+        reservation: ChatReservation,
+    ) -> Result<ChatAttempt, ()> {
+        let (respond, rx) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::BindChatAttempt {
+                reservation,
+                respond,
+            })
+            .map_err(|_| ())?;
+        rx.await.unwrap_or(Err(()))
+    }
+
+    pub(super) fn commit_fresh_chat(
+        &self,
+        prepared: PreparedChat,
+        handle: ChatGremlinHandle,
+    ) -> Option<oneshot::Receiver<bool>> {
+        let (respond, rx) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::CommitFreshChat {
+                prepared,
+                handle,
+                respond,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub(super) async fn park_redriven_chat(
+        &self,
+        redriven: RedrivenChat,
+        handle: ChatGremlinHandle,
+    ) -> bool {
+        let (respond, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(SessionTaskMsg::ParkRedrivenChat {
+                redriven,
+                handle,
+                respond,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     /// Take ownership of the session's chat-gremlin handle, leaving `None`.
@@ -909,9 +1087,14 @@ async fn run_session_task(
                 let result = if state.closed || state.torn_down {
                     Err("session is closed".to_string())
                 } else {
-                    result.inspect(|id| {
+                    result.and_then(|reservation| {
+                        if !registry.owns_chat_reservation(&reservation) {
+                            return Err("session is closed".to_owned());
+                        }
+                        let id = reservation.id().to_owned();
                         state.chat_ids.insert(id.clone());
-                        state.reserved_chat_run_id = Some(id.clone());
+                        state.reserved_chat_run_id = Some(reservation);
+                        Ok(id)
                     })
                 };
                 let _ = respond.send(result);
@@ -933,10 +1116,6 @@ async fn run_session_task(
                     && gremlin.id().as_str() == id
                     && !state.chat_gremlins.contains_key(&id)
                 {
-                    // Commit the session chat identity only once registration succeeds.
-                    if state.reserved_chat_run_id.as_deref() == Some(id.as_str()) {
-                        state.reserved_chat_run_id = None;
-                    }
                     state.chat_gremlins.insert(id, gremlin);
                     true
                 } else {
@@ -1009,6 +1188,7 @@ async fn run_session_task(
 
             SessionTaskMsg::MarkClosed { respond } => {
                 state.closed = true;
+                state.pending_chat = None;
                 state.release_input_claims();
                 if let Some(cur) = &state.current_turn {
                     cur.cancel.cancel();
@@ -1016,23 +1196,76 @@ async fn run_session_task(
                 let _ = respond.send(());
             }
 
-            SessionTaskMsg::ReserveChatRunId { id, respond } => {
-                let accepted = !state.closed
-                    && !state.torn_down
-                    && state.retirement_done.is_none()
-                    && state.reserved_chat_run_id.is_none();
+            SessionTaskMsg::ReserveChatRunId {
+                reservation,
+                respond,
+            } => {
+                let accepted = state.can_launch_chat()
+                    && state.reserved_chat_run_id.is_none()
+                    && state
+                        .pending_chat
+                        .as_ref()
+                        .is_none_or(|pending| !pending.is_live())
+                    && registry.owns_chat_reservation(&reservation);
                 if accepted {
-                    state.chat_ids.insert(id.clone());
-                    state.reserved_chat_run_id = Some(id);
+                    state.chat_ids.insert(reservation.id().to_owned());
+                    state.reserved_chat_run_id = Some(reservation);
                 }
+                let _ = respond.send(accepted);
+            }
+            SessionTaskMsg::SelectChatAttempt { respond } => {
+                let _ = respond.send(state.select_chat_attempt(&registry));
+            }
+            SessionTaskMsg::BindChatAttempt {
+                reservation,
+                respond,
+            } => {
+                let _ = respond.send(state.bind_chat_attempt(&registry, reservation));
+            }
+            SessionTaskMsg::CommitFreshChat {
+                prepared,
+                handle,
+                respond,
+            } => {
+                let accepted = state.commit_fresh_chat(&registry, prepared, handle).await;
+                let _ = respond.send(accepted);
+            }
+            SessionTaskMsg::ParkRedrivenChat {
+                redriven,
+                handle,
+                respond,
+            } => {
+                let id = redriven.id().to_owned();
+                let eligible = state.owns_active_chat(&id)
+                    && handle.id == id
+                    && !state.chat_gremlins.contains_key(&id);
+                let accepted = if eligible {
+                    if let Some((gremlin, membership)) = registry.pin_redriven_chat(redriven).await
+                    {
+                        state.chat_gremlins.insert(id, gremlin);
+                        state.chat_handle = Some(handle);
+                        drop(membership);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 let _ = respond.send(accepted);
             }
 
             SessionTaskMsg::GetChatRunId { respond } => {
-                let _ = respond.send(state.reserved_chat_run_id.clone());
+                let _ = respond.send(
+                    state
+                        .reserved_chat_run_id
+                        .as_ref()
+                        .map(|reservation| reservation.id().to_owned()),
+                );
             }
 
-            SessionTaskMsg::AddChatId { id, respond } => {
+            #[cfg(test)]
+            SessionTaskMsg::SeedExistingChatId { id, respond } => {
                 let accepted = !state.torn_down && !state.closed && state.retirement_done.is_none();
                 if accepted {
                     state.chat_ids.insert(id);
@@ -1041,7 +1274,18 @@ async fn run_session_task(
             }
 
             SessionTaskMsg::RemoveChatId { id, respond } => {
-                if state.reserved_chat_run_id.as_deref() == Some(&id) {
+                let pending = state
+                    .pending_chat
+                    .as_ref()
+                    .is_some_and(|pending| pending.id() == id);
+                if pending {
+                    state.pending_chat = None;
+                }
+                if state
+                    .reserved_chat_run_id
+                    .as_ref()
+                    .is_some_and(|reservation| reservation.id() == id)
+                {
                     state.reserved_chat_run_id = None;
                 }
                 let _ = respond.send(state.chat_ids.remove(&id));
@@ -1059,9 +1303,9 @@ async fn run_session_task(
 
             SessionTaskMsg::ChatHandleOp { op, respond } => {
                 let reply = match op {
-                    ChatHandleOp::Set(handle) => {
-                        state.chat_handle = handle;
-                        ChatHandleReply::SetAck
+                    ChatHandleOp::Clear => {
+                        state.chat_handle = None;
+                        ChatHandleReply::ClearAck
                     }
                     ChatHandleOp::Get => ChatHandleReply::Get(state.chat_handle.clone()),
                     ChatHandleOp::Take => ChatHandleReply::Take(state.chat_handle.take()),
@@ -1174,8 +1418,11 @@ mod retirement_tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let root = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let claim = registry.claim_new_chat_for_test().await;
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            "retirement-finished",
+            claim,
             &model,
             "helpful",
             root.path(),
@@ -1183,11 +1430,9 @@ mod retirement_tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let (shutdown, _) = watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
         let id = gremlin.id().to_string();
         let gremlin = registry
-            .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
+            .register_prepared_chat_for_test(gremlin, CancelToken::new())
             .await;
         registry
             .handle_run_finished(

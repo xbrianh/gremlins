@@ -626,9 +626,13 @@ mod tests {
             SUMMARY,
         );
         let gremlin = registry
-            .register_chat_gremlin(id.clone(), fixture.gremlin, supervisor::CancelToken::new())
+            .register_existing_chat_for_test(
+                registry.claim_inactive_run(&id).await.unwrap(),
+                fixture.gremlin,
+                supervisor::CancelToken::new(),
+            )
             .await;
-        session.add_chat_id(&id).await;
+        session.seed_existing_chat_id(&id).await;
         session.reinsert_gremlin(&id, gremlin).await;
         let response = supervisor::handle_compact(&serde_json::Value::Null, &session).await;
         assert_eq!(response["type"], "ok", "{response}");

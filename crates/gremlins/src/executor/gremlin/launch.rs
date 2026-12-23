@@ -17,17 +17,72 @@ use crate::executor::state::contracts::StateStore;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 
+use crate::executor::supervisor::run_registry::{ClaimedChatAttempt, RegistryChatAuthority};
+
+/// A worker inseparably paired with its single construction authority.
+pub(in crate::executor) struct PreparedChat {
+    gremlin: Gremlin,
+    claimed: ClaimedChatAttempt,
+}
+
+impl PreparedChat {
+    pub(in crate::executor) fn id(&self) -> &str {
+        self.claimed.id()
+    }
+    pub(in crate::executor) fn unpack(
+        self,
+        _authority: RegistryChatAuthority,
+    ) -> (Gremlin, ClaimedChatAttempt) {
+        (self.gremlin, self.claimed)
+    }
+    #[cfg(test)]
+    pub(in crate::executor) fn worker(&self) -> &Gremlin {
+        &self.gremlin
+    }
+    #[cfg(test)]
+    pub(in crate::executor) fn into_fixture_parts(
+        self,
+    ) -> (
+        Gremlin,
+        crate::executor::supervisor::run_registry::InactiveRunClaim,
+    ) {
+        (self.gremlin, self.claimed.into_fixture_claim())
+    }
+}
+
 impl Gremlin {
     pub(in crate::executor) fn init_chat(
-        id: &str,
+        claimed: ClaimedChatAttempt,
+        default_model: &ModelURI,
+        system_prompt: &str,
+        project_root: &Path,
+        env: &HashMap<String, String>,
+        cfg: Arc<config::Config>,
+    ) -> Result<PreparedChat, String> {
+        if !claimed.is_authorized() {
+            return Err("session closed".into());
+        }
+        let gremlin_id =
+            validate_gremlin_id(claimed.id()).map_err(|e| format!("invalid id: {e}"))?;
+        let gremlin = Self::initialize_chat_worker(
+            gremlin_id,
+            default_model,
+            system_prompt,
+            project_root,
+            env,
+            cfg,
+        )?;
+        Ok(PreparedChat { gremlin, claimed })
+    }
+
+    fn initialize_chat_worker(
+        gremlin_id: GremlinId,
         default_model: &ModelURI,
         system_prompt: &str,
         project_root: &Path,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
     ) -> Result<Gremlin, String> {
-        // The caller already reserved this identity.
-        let gremlin_id = validate_gremlin_id(id).map_err(|e| format!("invalid id: {e}"))?;
         let project_root = project_root.to_path_buf();
 
         // Create the selected backing with the complete initial checkpoint.
@@ -398,41 +453,34 @@ fn write_launch_snapshot(
 #[cfg(test)]
 impl Gremlin {
     pub(in crate::executor) async fn arrange_registered_artifact_chat(
+        claimed: ClaimedChatAttempt,
         project_root: &Path,
-    ) -> Gremlin {
+    ) -> (Gremlin, PreparedChat) {
         let model = ModelURI::parse("openai/echo").unwrap();
         let cfg = Arc::new(config::Config::default());
         let env = HashMap::new();
-        let disk = Self::init_chat(
-            "chat-test",
-            &model,
-            "helpful",
-            project_root,
-            &env,
-            cfg.clone(),
-        )
-        .unwrap();
+        let disk =
+            Self::init_chat(claimed, &model, "helpful", project_root, &env, cfg.clone()).unwrap();
+        let id = disk.id().to_owned();
         let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
             {"name": "persisted-only", "type": "exec", "options": {"cmds": ["true"]}}
         ]});
         super::publication::initialize(
-            disk.state.as_ref(),
+            disk.worker().state.as_ref(),
             &serde_json::to_vec(&definition).unwrap(),
         )
         .unwrap();
         crate::executor::gremlin::publish_bytes(
-            disk.state.as_ref(),
+            disk.worker().state.as_ref(),
             &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
             b"persisted artifact",
         )
         .await
         .unwrap();
-        drop(disk);
 
-        let initial =
-            serde_json::json!({"id": "chat-test", "status": "stopped", "model": "openai/echo"});
+        let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo"});
         let state: Arc<dyn StateStore + Send + Sync> =
-            Arc::from(state::create("chat-test", initial.as_object().unwrap(), true).unwrap());
+            Arc::from(state::create(&id, initial.as_object().unwrap(), true).unwrap());
         let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
             {"name": "registered-only", "type": "exec", "options": {"cmds": ["true"]}}
         ]});
@@ -445,14 +493,33 @@ impl Gremlin {
         )
         .await
         .unwrap();
-        Self::assemble_chat(
-            validate_gremlin_id("chat-test").unwrap(),
+        let worker = Self::assemble_chat(
+            validate_gremlin_id(&id).unwrap(),
             &model,
             "helpful",
             project_root.to_path_buf(),
             &env,
             cfg,
             state,
+        )
+        .unwrap();
+        (worker, disk)
+    }
+
+    /// Dotted child destination for the run-log inheritance fixture only.
+    pub(in crate::executor) fn arrange_claimed_dotted_chat_log_policy(
+        claim: &crate::executor::supervisor::run_registry::InactiveRunClaim,
+        default_model: &ModelURI,
+        project_root: &Path,
+    ) -> Gremlin {
+        assert!(claim.id().contains('.'));
+        Self::initialize_chat_worker(
+            validate_gremlin_id(claim.id()).unwrap(),
+            default_model,
+            "",
+            project_root,
+            &HashMap::new(),
+            Arc::new(config::Config::default()),
         )
         .unwrap()
     }
@@ -466,9 +533,9 @@ impl Gremlin {
     pub(in crate::executor) async fn arrange_chat_launch_persistence(
         &self,
     ) -> impl FnOnce() + 'static {
-        let observation = state::AttemptPin::select("chat-persist");
+        let observation = state::AttemptPin::select(self.id());
         self.assert_attempt_pin(&observation);
-        observation.assert_first_attempt("chat-persist");
+        observation.assert_first_attempt(self.id());
         let mut log = state::contracts::AppendSlot::SLOT_0
             .append(self.state.as_ref())
             .await

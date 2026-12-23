@@ -69,14 +69,15 @@ pub(crate) async fn handle_create_session(
         }
     };
 
-    let chat_run_id = match registry.reserve_chat_id().await {
+    let reservation = match registry.reserve_chat_id().await {
         Ok(id) => id,
         Err(error) => {
             session_handle.teardown(false).await;
             return error_response(&error);
         }
     };
-    if !session_handle.reserve_chat_run_id(&chat_run_id).await {
+    let chat_run_id = reservation.id().to_owned();
+    if !session_handle.reserve_chat_run_id(reservation).await {
         session_handle.teardown(false).await;
         return error_response("session closed");
     }
@@ -84,12 +85,14 @@ pub(crate) async fn handle_create_session(
     let listener_registry = Arc::clone(registry);
     let listener_session_id = session_id.clone();
     let listener_session_task = session_handle.clone();
+    let listener_sessions = Arc::clone(sessions);
     let listener_task = tokio::spawn(async move {
         run_session_listener(
             listener,
             listener_session_id,
             listener_registry,
             listener_session_task,
+            listener_sessions,
         )
         .await;
     });

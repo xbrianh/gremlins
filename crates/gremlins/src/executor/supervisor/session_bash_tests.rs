@@ -13,7 +13,7 @@ async fn request(value: Value, registry: &Arc<RunRegistry>, session: &SessionTas
         "background",
         &value,
         &writer,
-        "sess-background",
+        &SessionRegistry::default(),
         registry,
         session,
     )
@@ -53,8 +53,9 @@ async fn session_background_lifecycle() {
         )
         .await;
         assert_eq!(list["commands"], json!([]));
-        let id = format!("chat-background-{}", crate::executor::state::token_hex(8));
-        assert!(session.reserve_chat_run_id(&id).await);
+        let reservation = registry.reserve_chat_id().await.unwrap();
+        let id = reservation.id().to_owned();
+        assert!(session.reserve_chat_run_id(reservation).await);
         let reserved = request(json!({"action":"list", "req_id":"reserved"}), &registry, &session).await;
         assert_eq!(reserved["run_id"], id);
         assert_eq!(reserved["commands"], json!([]));
@@ -63,15 +64,15 @@ async fn session_background_lifecycle() {
             assert_eq!(error["message"], "unknown command: bash://missing");
         }
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            &id,
+            registry.claim_chat_attempt(session.select_chat_attempt().await.unwrap().unwrap()).await.unwrap(),
             &ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
             &Default::default(),
          std::sync::Arc::new(crate::config::Config::default()))
         .unwrap();
-        let commands = gremlin.background_commands.clone().unwrap();
-        let streams = gremlin.command_context(None).command_streams;
+        let commands = gremlin.worker().background_commands.clone().unwrap();
+        let streams = gremlin.worker().command_context(None).command_streams;
         let handle = super::super::chat::spawn_chat_gremlin(
             gremlin,
             registry.clone(),

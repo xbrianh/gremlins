@@ -18,7 +18,8 @@ mod turn_runner;
 pub(crate) use super::chat_handle::ChatGremlinHandle;
 use super::prompt_msg::PromptMsg;
 use crate::skills::SkillInvocation;
-pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
+pub(crate) use turn::handle_cancel_chat;
+pub(in crate::executor::supervisor) use turn::spawn_chat_gremlin;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -329,7 +330,7 @@ pub(crate) async fn handle_chat(
         all_skills,
     };
     if !handle.send(prompt).await {
-        session_task.set_chat_handle(None).await;
+        session_task.clear_chat_handle().await;
         let resp = error_response("chat gremlin task exited");
         let _ = writer.write_json_line(&resp).await;
         return;
@@ -396,7 +397,7 @@ pub(super) async fn resolve_chat_handle(
         if !registry.contains_run(existing_id).await {
             let _ = session_task.take_gremlin(existing_id).await;
             let _ = session_task.remove_chat_id(existing_id).await;
-            session_task.set_chat_handle(None).await;
+            session_task.clear_chat_handle().await;
         } else {
             // Live handle with matching id: reuse.
             if let Some(handle) = session_task.get_chat_handle().await {
@@ -405,7 +406,7 @@ pub(super) async fn resolve_chat_handle(
                 }
             }
             // Stale handle (task exited): re-drive the parked gremlin.
-            session_task.set_chat_handle(None).await;
+            session_task.clear_chat_handle().await;
             if let Some(handle) =
                 spawn_resumed_chat_gremlin(existing_id, session_task, registry).await
             {
@@ -459,17 +460,28 @@ async fn spawn_fresh_chat_gremlin(
     env: &HashMap<String, String>,
     cfg: Arc<config::Config>,
 ) -> Result<ChatGremlinHandle, Value> {
-    let chat_run_id = session_task.get_chat_run_id().await;
-    let id = match &chat_run_id {
-        Some(id) => id.clone(),
-        None => registry
-            .reserve_chat_id()
-            .await
-            .map_err(|error| error_response(&error))?,
+    let attempt = match session_task
+        .select_chat_attempt()
+        .await
+        .map_err(|()| error_response("session closed"))?
+    {
+        Some(attempt) => attempt,
+        None => {
+            let reservation = registry
+                .reserve_chat_id()
+                .await
+                .map_err(|error| error_response(&error))?;
+            session_task
+                .bind_chat_attempt(reservation)
+                .await
+                .map_err(|()| error_response("session closed"))?
+        }
     };
-    // Parking commits the reservation atomically; every setup failure leaves
-    // the advertised identity owned by the session until retry or teardown.
-    let gremlin = Gremlin::init_chat(&id, chat_model, system_prompt, project_root, env, cfg)
+    let claimed = registry
+        .claim_chat_attempt(attempt)
+        .await
+        .map_err(|()| error_response("session closed"))?;
+    let gremlin = Gremlin::init_chat(claimed, chat_model, system_prompt, project_root, env, cfg)
         .map_err(|error| error_response(&error))?;
     if session_task.is_closed().await {
         return Err(error_response("session closed"));

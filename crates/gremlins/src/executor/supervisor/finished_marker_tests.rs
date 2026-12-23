@@ -94,9 +94,10 @@ impl GremlinDefinition for WritingDefinition {
 
 async fn race(stop: bool) {
     let sandbox = Sandbox::new();
-    let id = format!("marker-race-{}", crate::executor::state::token_hex(8));
-    let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        &id,
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        registry.claim_new_chat_for_test().await,
         &ModelURI::parse("openai/true").unwrap(),
         "helpful",
         sandbox.path(),
@@ -104,6 +105,8 @@ async fn race(stop: bool) {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
+    let (mut gremlin, claim) = gremlin.into_fixture_parts();
+    let id = gremlin.id().to_string();
     let pin = Arc::new(AttemptPin::select(&id));
     gremlin.assert_attempt_pin(&pin);
     let observation = pin.observe_terminal();
@@ -116,11 +119,10 @@ async fn race(stop: bool) {
         stop,
         accepted: accepted.clone(),
     });
-    let (shutdown, _) = watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
     registry
         .launch_run(gremlin, "starting".into(), None, "race".into(), false)
         .await;
+    drop(claim);
     let progress = accepted.clone();
     let (seen_tx, seen_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
@@ -168,9 +170,10 @@ async fn race(stop: bool) {
 
 async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
     let sandbox = Sandbox::new();
-    let id = format!("terminal-fault-{}", crate::executor::state::token_hex(8));
-    let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        &id,
+    let (shutdown, mut shutdown_rx) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        registry.claim_new_chat_for_test().await,
         &ModelURI::parse("openai/true").unwrap(),
         "helpful",
         sandbox.path(),
@@ -178,6 +181,8 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
+    let (mut gremlin, claim) = gremlin.into_fixture_parts();
+    let id = gremlin.id().to_string();
     let pin = Arc::new(AttemptPin::select(&id));
     gremlin.assert_attempt_pin(&pin);
     let observation = match fault {
@@ -193,8 +198,6 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
         accepted: accepted.clone(),
     });
     let (subscription, mut events) = crate::events::subscribe_run(&id);
-    let (shutdown, mut shutdown_rx) = watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
     let (tx, rx) = oneshot::channel();
     registry
         .launch_run_with_outcome(
@@ -206,6 +209,7 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
             Some(tx),
         )
         .await;
+    drop(claim);
     if stop {
         while accepted.load(Ordering::SeqCst) < 10 {
             tokio::task::yield_now().await;
@@ -302,9 +306,10 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
 
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let sandbox = Sandbox::new();
-        let id = format!("background-marker-{}", crate::executor::state::token_hex(8));
-        let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            &id,
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            registry.claim_new_chat_for_test().await,
             &ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
@@ -312,6 +317,8 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             Arc::new(crate::config::Config::default()),
         )
         .unwrap();
+        let (mut gremlin, claim) = gremlin.into_fixture_parts();
+        let id = gremlin.id().to_string();
         let pin = Arc::new(AttemptPin::select(&id));
         gremlin.assert_attempt_pin(&pin);
         let observation = pin.gate_command_close();
@@ -381,8 +388,6 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             accepted: accepted.clone(),
         });
         let (subscription, mut events) = crate::events::subscribe_run(&id);
-        let (shutdown, mut shutdown_rx) = watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
         let (receipt_tx, mut receipt) = oneshot::channel();
         registry
             .launch_run_with_outcome(
@@ -394,6 +399,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
                 Some(receipt_tx),
             )
             .await;
+        drop(claim);
         while accepted.load(Ordering::SeqCst) < 10 {
             tokio::task::yield_now().await;
         }

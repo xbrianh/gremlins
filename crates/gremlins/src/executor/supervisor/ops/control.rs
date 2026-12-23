@@ -24,14 +24,18 @@ pub(crate) async fn handle_session_stop(
     request: &Value,
     registry: &Arc<RunRegistry>,
     session_task: &SessionTaskHandle,
+    sessions: &SessionRegistry,
 ) -> Value {
     if let Some(id) = request.get("id").and_then(|v| v.as_str()) {
         // Relinquish ownership, drop the parked gremlin, then cancel the
         // in-flight turn and wait for it to drain.
-        session_task.remove_chat_id(id).await;
+        let owned = session_task.remove_chat_id(id).await;
         session_task.take_gremlin(id).await;
         if let Some(mut done) = session_task.cancel_turn(Some(id)).await {
             let _ = done.wait_for(|v| *v).await;
+        }
+        if !owned {
+            stop_session_chat_gremlin(id, registry, sessions).await;
         }
     }
     handle_stop(request, registry).await
@@ -43,14 +47,13 @@ pub(crate) async fn stop_session_chat_gremlin(
     registry: &Arc<RunRegistry>,
     sessions: &SessionRegistry,
 ) {
-    let live = registry.contains_run(id).await;
-
     // Snapshot the handles so the registry lock is not held across an await.
     let handles: Vec<SessionTaskHandle> = sessions.lock().unwrap().values().cloned().collect();
     for session_task in handles {
         if !session_task.remove_chat_id(id).await {
             continue;
         }
+        let live = registry.contains_run(id).await;
         session_task.take_gremlin(id).await;
         // Cancel the persistent task driving this gremlin (if it still belongs
         // to this id) so it exits promptly rather than lingering until the next

@@ -11,7 +11,7 @@ the coordinating factory that creates a new TUI session.
 
 | File | Role |
 |---|---|
-| `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, spawns a session task (`SessionState` / `SessionTaskHandle`), reserves the session chat run id (`chat_run_id`), and starts the session listener. |
+| `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, spawns a session task (`SessionState` / `SessionTaskHandle`), moves an opaque registry-issued chat reservation into the session actor, reports its borrowed ID as `chat_run_id`, and starts the session listener. |
 | `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, and `validate_launch_inputs`. |
 | `query.rs` | State inspection ops: `handle_status`, `handle_artifact` (read + write path), `handle_snapshot`. Shared live-first read-only view resolution lives in `supervisor/store.rs`. |
 | `model.rs` | TUI model configuration ops: `handle_model` (show/set/clear the TUI chat model override), `handle_chat_model` (read the effective chat model for a session), `handle_compact` (compact conversation history). |
@@ -51,6 +51,22 @@ shared writer.
    release the child claim if present, then send go. Launch and launch-wait share
    this ordering; no separate awaited insertion or receipt installation is allowed.
 
+### Session chat creation
+
+`handle_create_session` allocates a non-cloneable `ChatReservation` from the
+shared `RunRegistry` and moves it into `SessionTaskHandle::reserve_chat_run_id`.
+The actor checks the issuing registry and owns the advertisement; replies contain
+only its string ID. Allocation creates no backing, ID claim or live membership.
+Creation failure tears down the session and listener resources. Replacement drains
+old chat work before moving a newly issued reservation through
+`CompleteReplacement`; closed sessions reject installation.
+
+Fresh launch selection, claimed construction and the single mailbox parking commit
+belong to `chat/` and `session_task`, not these handlers. Setup failure preserves
+an advertised reservation even after checkpoint creation. Removal, retirement and
+teardown revoke it; closing the session prevents parking without itself discarding
+the advertisement.
+
 ### Stop flow
 
 `handle_stop` validates the ID first and awaits `RunRegistry::stop_for_control`.
@@ -84,8 +100,17 @@ continuous writer protection through installation, without a second terminal
 decision, worker construction or recovery.
 Persisted terminal/marked replies and unknown/update errors are translated without
 live side effects. Session/global chat relinquishment and turn waits precede
-`handle_stop`, outside its ID gate. Never move a turn-done wait into live stop
-cleanup or reacquire a gate already retained by the registry.
+`handle_stop`, outside its ID gate. Global control uses
+`stop_session_chat_gremlin` to revoke at the owning actor before gated stop.
+`handle_session_stop` first removes local ownership, takes the parked worker and
+drains the local turn. If removal found no local ownership, it invokes the same
+global helper using the daemon's actual shared `SessionRegistry`, then calls
+`handle_stop` exactly once. Thus a stop from another session also revokes a pending
+launch or advertised retry at its owner. Session IO carries that registry only for
+this lookup and still validates dispatcher session IDs. The helper snapshots
+session handles before awaits; neither session-map nor run-map locks cover turn
+waits or mailbox calls. Never move a turn-done wait into live stop cleanup or
+reacquire a gate already retained by the registry.
 
 ### Resume flow
 
@@ -207,9 +232,11 @@ local-fallback explanation.
   path, whose registry operation rejects registered runs and whose Gremlin owner
   requires persisted `done` or `stopped` status; `handle_snapshot` also publishes
   state and requires those statuses).
-- **`handle_session_stop` stops both session-owned and run-map gremlins.**
-  It first cancels any in-flight turn in the session, then delegates to
-  `handle_stop` for the run-map path.
+- **Stop revokes at the owner before taking the gate.** `handle_session_stop`
+  relinquishes locally, or uses `stop_session_chat_gremlin` against the actual
+  shared session registry when the requesting session does not own the ID.
+  Global control uses the same helper. Pending attempts and advertised retries
+  are revoked before the single `handle_stop` call, including before registration.
 - **Resume planning belongs to Gremlin.** Production resume uses cursor/history
   rewind planning, not the test-only `parallel_runtime_keys` helper.
 - **Model ops are session-scoped.** `handle_model` sets a global TUI config

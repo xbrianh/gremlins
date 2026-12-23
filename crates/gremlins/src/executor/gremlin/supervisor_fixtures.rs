@@ -72,14 +72,6 @@ impl Gremlin {
             .expect("delete terminal sentinel");
     }
 
-    pub(in crate::executor) fn arrange_reserved_chat_id(id: &str) -> AttemptPin {
-        let initial = json!({"id": id, "kind": "chat"});
-        let state = state::create(id, initial.as_object().unwrap(), false).unwrap();
-        let pin = AttemptPin::select(id);
-        pin.assert_worker_backing(state.as_ref());
-        pin
-    }
-
     pub(in crate::executor) fn arrange_serialized_removal(
         id: &str,
         workspace: &Path,

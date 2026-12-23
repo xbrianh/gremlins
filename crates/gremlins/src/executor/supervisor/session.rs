@@ -21,7 +21,7 @@ use super::ops::{handle_chat_model, handle_compact, handle_session_stop};
 use super::rpc::ReplyWriter as SharedWriter;
 use super::run_registry::RunRegistry;
 use super::session_task::SessionTaskHandle;
-use super::{error_response, ok_response};
+use super::{error_response, ok_response, SessionRegistry};
 
 /// Validate `id` as a session identifier.
 pub(crate) fn validate_session_id(id: &str) -> Result<(), String> {
@@ -48,6 +48,7 @@ pub(crate) async fn run_session_listener(
     session_id: String,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
+    sessions: SessionRegistry,
 ) {
     const SESSION_MAIN_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -75,6 +76,7 @@ pub(crate) async fn run_session_listener(
                     session_id_for_task,
                     registry_for_task,
                     session_task_for_task,
+                    sessions,
                 )
                 .await;
                 let _ = death_tx_for_task.send(true);
@@ -143,6 +145,7 @@ pub(crate) async fn handle_session_main(
     session_id: String,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
+    sessions: SessionRegistry,
 ) {
     // Hold the connection-count guard for the lifetime of the main connection.
     let _guard = {
@@ -185,6 +188,7 @@ pub(crate) async fn handle_session_main(
             dispatcher_session_id,
             dispatcher_registry,
             dispatcher_session_task,
+            sessions,
         )
         .await;
     });
@@ -244,6 +248,7 @@ pub(crate) async fn run_session_dispatcher(
     session_id: String,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
+    sessions: SessionRegistry,
 ) {
     loop {
         let request = match request_rx.recv().await {
@@ -267,7 +272,7 @@ pub(crate) async fn run_session_dispatcher(
             op.as_str(),
             &request,
             &writer,
-            &session_id,
+            &sessions,
             &registry,
             &session_task,
         )
@@ -285,7 +290,7 @@ pub(crate) async fn handle_session_op(
     op: &str,
     request: &Value,
     writer: &SharedWriter,
-    _session_id: &str,
+    sessions: &SessionRegistry,
     registry: &Arc<RunRegistry>,
     session_task: &SessionTaskHandle,
 ) {
@@ -302,7 +307,7 @@ pub(crate) async fn handle_session_op(
         }
         "compact" => handle_compact(request, session_task).await,
         "background" => handle_session_background(request, registry, session_task).await,
-        "stop" => handle_session_stop(request, registry, session_task).await,
+        "stop" => handle_session_stop(request, registry, session_task, sessions).await,
         // Keep the definition read's existing reply path explicit; unlike chat,
         // it is a single reply, not a self-writing handler.
         "read_definition" => {
@@ -496,7 +501,7 @@ mod response_boundary_tests {
                 request["op"].as_str().unwrap(),
                 &request,
                 &writer,
-                "sess-response",
+                &SessionRegistry::default(),
                 &registry,
                 &session_task,
             )
