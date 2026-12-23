@@ -668,7 +668,7 @@ impl StateStore for FileSystemStateStore {
     }
 
     async fn begin_namespace(&self) -> Result<ProtectedNamespace<'_>, StateError> {
-        let lock = acquire_lock_async(&self.state_file()).await?;
+        let lock = acquire_lock_async(&self.state_file(), Arc::new(self.root.clone())).await?;
         let recovery = resume::inspect_recovery(self.root.path())?;
         Ok(ProtectedNamespace::new(recovery, move || {
             let checkpoint = self.read_checkpoint()?;
@@ -727,6 +727,8 @@ impl super::contracts::BindingStage for FileSystemBindingStage {
                     StateRoot::Path(destination)
                 };
                 check_writer(lease)?;
+                #[cfg(test)]
+                let copy_observation = super::parallel_fixture::pause_staging_copy(root.path());
                 std::fs::create_dir_all(root.path())?;
                 let child = FileSystemStateStore {
                     writers: source.writers.clone(),
@@ -740,6 +742,10 @@ impl super::contracts::BindingStage for FileSystemBindingStage {
                 std::fs::create_dir_all(&child_ad)?;
                 if parent_ad.is_dir() {
                     copy_dir_sync(&parent_ad, &child_ad)?;
+                }
+                #[cfg(test)]
+                if let Some(observation) = copy_observation {
+                    observation.completed(&child_ad.join("keep.bin"))?;
                 }
                 Ok((source, child))
             })

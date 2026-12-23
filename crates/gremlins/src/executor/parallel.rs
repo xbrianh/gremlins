@@ -213,8 +213,15 @@ impl<'a> ParallelGroup<'a> {
                             RunError::Message(format!("child {child_id} is already running"))
                         })?,
                     };
-                    let prepared = self
-                        .prepare_child(gremlin, entry, &claim, &child_name)
+                    // Preparation's submitted storage work keeps exclusion after cancellation;
+                    // publication and registration retain only the original claim.
+                    let prepared = claim
+                        .scope_preparation(Box::pin(self.prepare_child(
+                            gremlin,
+                            entry,
+                            &claim,
+                            &child_name,
+                        )))
                         .await?;
                     match prepared {
                         PreparedChild::Completed(child) => {

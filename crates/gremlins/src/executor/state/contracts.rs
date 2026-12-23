@@ -1,9 +1,10 @@
 //! Storage contracts shared by executor state backends.
 
 mod writers;
-pub(in crate::executor::state) use writers::check_writer;
 #[cfg(test)]
 pub(in crate::executor::state) use writers::live_test_lease;
+pub(in crate::executor) use writers::storage_work_scope;
+pub(in crate::executor::state) use writers::{check_writer, submit_blocking};
 pub use writers::{BlockingWriters, RegisteredCheckpointWriter, WriterLease};
 
 use std::collections::HashMap;

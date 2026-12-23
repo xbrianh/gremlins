@@ -1,6 +1,6 @@
 //! Artifact file probes and filesystem registry, localization, and fork seeding.
 use super::contracts::check_writer;
-use super::contracts::is_file_artifact;
+use super::contracts::{is_file_artifact, storage_work_scope, submit_blocking};
 use super::contracts::{
     BindingSelection, LockedRegistry, MissingArtifact, RegistryObservation, StateError, StateStore,
     WriterLease,
@@ -216,6 +216,17 @@ impl FileSystemStateStore {
         }
     }
 
+    /// Each physical submission retains its actual destination backing independently
+    /// of writer drains, through disposal of an abandoned completion.
+    async fn submit_artifact_write<R: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> std::io::Result<R> + Send + 'static,
+    ) -> std::io::Result<R> {
+        storage_work_scope(std::sync::Arc::new(self.root.clone()), submit_blocking(job))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
     /// Compute the canonical filesystem path for `uri` without touching the registry.
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
         let key = uri.to_string();
@@ -230,11 +241,15 @@ impl FileSystemStateStore {
         let ad = self.artifact_dir();
         let path = ad.join(&name);
         // Ensure artifact_dir exists before canonicalizing
-        tokio::fs::create_dir_all(&ad).await?;
+        let directory = ad.clone();
+        self.submit_artifact_write(move || std::fs::create_dir_all(directory))
+            .await?;
         let base = tokio::fs::canonicalize(&ad).await?;
         // Create parent dirs so parent-side canonicalization works
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            let parent = parent.to_path_buf();
+            self.submit_artifact_write(move || std::fs::create_dir_all(parent))
+                .await?;
         }
         // Resolve parent to handle symlinks, then rejoin filename (file may not exist yet)
         let parent_resolved = path
@@ -260,7 +275,10 @@ impl FileSystemStateStore {
         bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>> {
         let path = self.path_for_uri(uri).await?;
-        tokio::fs::write(&path, bytes).await?;
+        let destination = path.clone();
+        let bytes = bytes.to_vec();
+        self.submit_artifact_write(move || std::fs::write(destination, bytes))
+            .await?;
         Ok(path)
     }
 
@@ -271,7 +289,19 @@ impl FileSystemStateStore {
         source: &Path,
     ) -> Result<String, Box<dyn std::error::Error>> {
         let path = self.path_for_uri(uri).await?;
-        tokio::fs::copy(source, &path).await?;
+        let source = source.to_path_buf();
+        let destination = path.clone();
+        self.submit_artifact_write(move || {
+            #[cfg(test)]
+            let observation = super::parallel_fixture::pause_retained_copy(Path::new(&destination));
+            let copied = std::fs::copy(source, &destination)?;
+            #[cfg(test)]
+            if let Some(observation) = observation {
+                observation.completed(Path::new(&destination))?;
+            }
+            Ok(copied)
+        })
+        .await?;
         Ok(path)
     }
 

@@ -269,3 +269,128 @@ pub(in crate::executor) fn assert_terminal_cursor(id: &str) {
     let cursor = saved_cursor(&record).expect("saved terminal child cursor");
     assert_eq!(cursor["done"], true);
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreparationCopyPoint {
+    Staging,
+    Retained,
+}
+
+struct CopyBarrier {
+    released: std::sync::Mutex<bool>,
+    release: std::sync::Condvar,
+    entered: tokio::sync::Notify,
+    evidence: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+static PREPARATION_COPIES: std::sync::Mutex<
+    Vec<(
+        std::path::PathBuf,
+        PreparationCopyPoint,
+        std::sync::Arc<CopyBarrier>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// Synchronizes physical work only; retains no worker, source or scoped owner.
+pub(in crate::executor) struct PreparationCopyBarrier {
+    barrier: std::sync::Arc<CopyBarrier>,
+}
+
+impl PreparationCopyBarrier {
+    pub(in crate::executor) fn arm_staging(id: &str) -> Self {
+        Self::arm(id, PreparationCopyPoint::Staging)
+    }
+
+    pub(in crate::executor) fn arm_retained_copy(id: &str) -> Self {
+        Self::arm(id, PreparationCopyPoint::Retained)
+    }
+
+    fn arm(id: &str, point: PreparationCopyPoint) -> Self {
+        let attempt = match point {
+            PreparationCopyPoint::Staging => 1,
+            PreparationCopyPoint::Retained => 2,
+        };
+        let target = durable::attempt_dir_path(id, attempt);
+        let barrier = std::sync::Arc::new(CopyBarrier {
+            released: std::sync::Mutex::new(false),
+            release: std::sync::Condvar::new(),
+            entered: tokio::sync::Notify::new(),
+            evidence: std::sync::Mutex::new(None),
+        });
+        PREPARATION_COPIES
+            .lock()
+            .unwrap()
+            .push((target, point, barrier.clone()));
+        Self { barrier }
+    }
+
+    pub(in crate::executor) async fn entered(&self) {
+        self.barrier.entered.notified().await;
+    }
+
+    pub(in crate::executor) fn release(&self) {
+        *self.barrier.released.lock().unwrap() = true;
+        self.barrier.release.notify_all();
+    }
+
+    pub(in crate::executor) fn assert_binary_copy_completed(&self) {
+        assert_eq!(
+            self.barrier.evidence.lock().unwrap().as_deref(),
+            Some([0x00, 0xff, 0x80, 0x41, 0x0a].as_slice()),
+            "the admitted physical copy must finish before destination reacquisition"
+        );
+    }
+}
+
+impl Drop for PreparationCopyBarrier {
+    fn drop(&mut self) {
+        self.release();
+        PREPARATION_COPIES
+            .lock()
+            .unwrap()
+            .retain(|(_, _, barrier)| !std::sync::Arc::ptr_eq(barrier, &self.barrier));
+    }
+}
+
+pub(super) struct PreparationCopyObservation(std::sync::Arc<CopyBarrier>);
+
+impl PreparationCopyObservation {
+    pub(super) fn completed(self, destination: &std::path::Path) -> std::io::Result<()> {
+        *self.0.evidence.lock().unwrap() = Some(std::fs::read(destination)?);
+        Ok(())
+    }
+}
+
+fn pause_copy(
+    root: &std::path::Path,
+    point: PreparationCopyPoint,
+) -> Option<PreparationCopyObservation> {
+    let barrier = {
+        let mut barriers = PREPARATION_COPIES.lock().unwrap();
+        let index = barriers.iter().position(|(target, expected, _)| {
+            target.file_name() == root.file_name()
+                && target.parent().and_then(|path| path.canonicalize().ok())
+                    == root.parent().and_then(|path| path.canonicalize().ok())
+                && *expected == point
+        })?;
+        barriers.swap_remove(index).2
+    };
+    barrier.entered.notify_one();
+    let mut released = barrier.released.lock().unwrap();
+    while !*released {
+        released = barrier.release.wait(released).unwrap();
+    }
+    drop(released);
+    Some(PreparationCopyObservation(barrier))
+}
+
+pub(super) fn pause_staging_copy(root: &std::path::Path) -> Option<PreparationCopyObservation> {
+    pause_copy(root, PreparationCopyPoint::Staging)
+}
+
+pub(super) fn pause_retained_copy(
+    destination: &std::path::Path,
+) -> Option<PreparationCopyObservation> {
+    let root = destination.parent()?.parent()?;
+    pause_copy(root, PreparationCopyPoint::Retained)
+}

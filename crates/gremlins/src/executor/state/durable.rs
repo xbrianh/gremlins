@@ -1,5 +1,5 @@
 //! Filesystem discovery, locking, and atomic persistence primitives.
-use super::contracts::StateError;
+use super::contracts::{storage_work_scope, submit_blocking, StateError};
 use crate::config;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -549,11 +549,14 @@ pub(super) fn acquire_lock(sf: &Path) -> Result<File, StateError> {
     Ok(f)
 }
 
-/// Async counterpart of [`acquire_lock`]: runs the flock on a blocking thread
-/// so the tokio runtime is never blocked on filesystem locks.
-pub(super) async fn acquire_lock_async(sf: &Path) -> Result<File, StateError> {
+/// Capture the caller's lifetimes before queueing flock, including the backing
+/// owner. An abandoned completion closes its file before releasing those owners.
+pub(super) async fn acquire_lock_async(
+    sf: &Path,
+    owner: std::sync::Arc<dyn Send + Sync>,
+) -> Result<File, StateError> {
     let sf = sf.to_path_buf();
-    tokio::task::spawn_blocking(move || acquire_lock(&sf))
+    storage_work_scope(owner, submit_blocking(move || acquire_lock(&sf)))
         .await
         .map_err(|e| StateError::Io(std::io::Error::other(e.to_string())))?
 }

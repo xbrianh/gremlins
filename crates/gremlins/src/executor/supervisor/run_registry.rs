@@ -185,7 +185,7 @@ impl Drop for ControllerClaim {
 /// Serialization for one exact registry key. Only the registry can issue it.
 pub(in crate::executor) struct RunIdClaim {
     id: String,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// Inactive-run authority after membership was checked under exact-ID serialization.
@@ -197,6 +197,15 @@ pub(in crate::executor) struct InactiveRunClaim {
 impl InactiveRunClaim {
     pub(in crate::executor) fn id(&self) -> &str {
         &self.claim.id
+    }
+
+    /// Retain exclusion for submitted preparation work, without sharing authority.
+    /// The original gate unlocks only after this claim and every work hold are gone.
+    pub(in crate::executor) async fn scope_preparation<F: std::future::Future>(
+        &self,
+        preparation: F,
+    ) -> F::Output {
+        state::contracts::storage_work_scope(self.claim.guard.clone(), preparation).await
     }
 }
 
@@ -462,7 +471,10 @@ impl RunRegistry {
             (key, lock.clone())
         };
         let guard = lock.lock_owned().await;
-        RunIdClaim { id, _guard: guard }
+        RunIdClaim {
+            id,
+            guard: Arc::new(guard),
+        }
     }
 
     /// Publish only after excluding registered runs under the exact ID claim.

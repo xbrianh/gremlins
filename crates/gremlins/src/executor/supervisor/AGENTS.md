@@ -89,14 +89,23 @@ ranking without exposing backing or locations to supervisor callers. Clean recov
 keeps its worker; recovered state requires exactly one fresh claimed open under the
 same claim. Published successors transfer directly and are never reselected.
 
-Parallel children acquire the same checked authority before preparation. It covers
-preparation through `launch_claimed_child(claim, gremlin)` registration or completed-child publication
-without launching. Launch consumes the claim and rejects a mismatched Gremlin
-identity or issuing registry. Waiting for the claim is cancellable; parallel
-callers must select against parent cancellation rather than stall behind another
-owner. Standalone parallel execution must share the same registry for claims and
-launches, including nested children. Registration hands exclusion to live
-membership and releases the claim before callers await child completion.
+Parallel children acquire the same checked authority before preparation. Both claim
+types remain non-cloneable: only the original owned mutex guard is privately shared.
+The borrowed `InactiveRunClaim::scope_preparation` polls the existing fresh or restored
+preparation future inline under an opaque storage lifetime, including commands,
+admission, rewind, cursor entry and awaited setup-failure cleanup. The erased guard
+hold has no identity, worker access or registration authority. Dropping preparation
+still cancels it normally; the exact-ID mutex unlocks only when the original claim
+and every submitted-work hold are gone. There is no second acquisition or lookup.
+The scope ends before completed-child publication, awaited registration, result waits
+or later launches. The original claim alone covers completed-child publication or
+transfers with the prepared worker to `launch_claimed_child(claim, gremlin)`. Launch
+consumes it and rejects a mismatched Gremlin identity or issuing registry. Workers
+and launch tickets retain no preparation hold. Waiting for the claim remains
+cancellation-biased rather than stalling behind another owner. Standalone parallel
+execution shares the same registry for claims and launches, including nested
+children. Registration hands exclusion to live membership and releases the claim
+before callers await child completion.
 
 Child launch returns separate authorities: a launch-bound `ChildStop` retains
 exact registration identity (the fresh `aborted` Arc), while `LaunchResult` is
@@ -184,6 +193,17 @@ the reserved destination clone retains the identical root and source registratio
 through drain. Fresh memory destinations reserve only on their own group. Hidden
 rewind seeding instead installs its selected map with no checkpoint in a separate
 registered hidden-destination job; successor promotion and claim ownership are unchanged.
+None of those separate drain groups is destination exclusion. State captures opaque
+scoped lifetimes on the submitting side before any covered physical blocking queue,
+including independent destination placement and flock acquisition. A queued or
+running job retains them even after the caller disappears. Captures release before
+the ordinary drain permit, followed by the lifetime hold; a returned result transfers
+the hold into its completion so abandoned values (including locks and temporary
+backings) are destroyed first. Normal delivery unwraps inside state without leaving
+a hold on the returned value or writer group. Nested retained-checkout ownership
+keeps nonhistorical source files alive through the last detached copy. None of this
+replaces original-lease admission: cancellation still rejects unadmitted work and
+never interrupts already admitted registry/checkpoint installation.
 
 Conversation finalize, clear and compact use the same Gremlin byte publication
 owner while preserving their existing awaited cleanup and best-effort/fatal error

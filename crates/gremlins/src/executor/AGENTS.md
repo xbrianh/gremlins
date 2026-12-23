@@ -125,10 +125,19 @@ while child construction derives destination identity from its existing claim.
   preserving all other fields. Conflicts and errors fail without retry, seeding,
   parent cursor entry or registration. This fresh admission creates no journal or
   marker edit; it is distinct from recovered-child relaunch admission below.
-  The same claim remains held through commands, admission, rewind handoff and
-  parent branch entry. Parallel transfers the prepared worker or rewind successor
-  and original owned claim directly to the issuing registry's awaited child launch;
-  registration hands exclusion to live membership before completion is awaited.
+  The same non-cloneable claim remains held through commands, admission, rewind
+  handoff and parent branch entry. Parallel runs all fresh or restored preparation,
+  including awaited setup-failure cleanup, inside the borrowed claim's
+  `scope_preparation` operation. Only the original mutex guard is privately shared
+  as an opaque storage lifetime: that hold cannot identify, open, register or stop
+  a worker. Cancellation drops preparation normally but does not unlock the ID
+  until the claim and all submitted-work holds are gone. The cancellation-biased
+  claim wait is unchanged. The scope ends before completed-child publication or
+  registration; only the original claim protects those steps. Parallel transfers
+  the prepared worker or rewind successor and original owned claim directly to
+  the issuing registry's awaited child launch; registration hands exclusion to
+  live membership before completion is awaited. Workers and launch tickets carry
+  no preparation hold.
 
 Construction is cheap on purpose: `init`/`open_claimed` only populate identity
 and paths. Definition loading, input registration and environment resolution
@@ -766,12 +775,16 @@ before fresh work, and restores only on cursor resume. Chat history retains its
 committed-prefix baseline for deltas, uses replacement after compaction, and
 preserves best-effort persistence/cancellation behavior. `chat_conversation.rs`
 provides chat serialization/history/compaction storage helpers, not runner policy.
-Filesystem placement validates and canonicalizes the URI path, creates parents,
-retains warnings, then uses `tokio::fs::write`. Memory only encodes the exact bytes
-in its binary inline format. `StateStore::place_file` defaults to reading the file
-and awaiting byte placement; disk overrides it with direct `tokio::fs::copy`,
-preserving permissions. Placement precedes writer reservation and is not a blocking
-registry job. A later conflict, failure or cancellation does not undo disk writes.
+Filesystem placement validates and canonicalizes the URI path and retains warnings.
+Each destination directory creation, byte write and file copy is a separate
+lifetime-capturing blocking submission with owned inputs and the actual destination
+root retained. Existing await boundaries, containment checks and copy permissions
+are preserved; read-only metadata and canonicalization remain separate. Memory only
+encodes the exact bytes in its binary inline format. `StateStore::place_file`
+defaults to reading the file and awaiting byte placement; disk copies directly.
+Placement precedes writer reservation and is not a registered checkpoint edit.
+A later conflict, failure or cancellation does not undo disk writes, but abandonment
+never advances placement to its next operation or registry registration.
 For captured publication, Gremlin passes the opaque value to
 `state::contracts::place_captured_binding`: absolute files use file placement;
 strict uppercase percent-encoded binary values are decoded and byte-placed,
@@ -1135,6 +1148,24 @@ Dropping a calling future cancels queued and
 post-lock mutation admission, not an already admitted publication. Release every
 job capture, including temporary backing ownership and stream locks, before its
 drain permit. Drain waits for these jobs; it does not permanently close admission.
+
+State's executor-private `storage_work_scope` accepts only an opaque lifetime owner
+and an existing future, polled inline. Its private task-local composes nested owners
+and restores the enclosing context across yields, return, cancellation and unwind;
+sibling polling outside the scope inherits nothing. The storage-private submission
+mechanism captures the active chain synchronously before blocking-pool queueing,
+never on the blocking thread. Captures drop before the ordinary drain permit, then
+the lifetime hold. Results, including errors, transfer the hold without a gap into
+an owned completion: an abandoned result drops before its hold; normal delivery
+unwraps inside state under the active scope without permanently retaining it on
+the returned value. Drain permits end with the job, not result consumption.
+Independent flock acquisition also captures the chain and privately retains any
+temporary root through lock handoff or abandoned file disposal. Separate source,
+child and hidden-successor writer groups do not provide destination exclusion.
+Nonhistorical retained-input import nests the checkout owner inside the exclusion
+scope, keeping temporary sources until import and its last physical copy finish.
+Neither scope grants mutation admission: original claims, leases and all existing
+post-lock checks remain mandatory.
 Companion checkpoint publication checks cancellation after the writer lock and
 before mutation, never between companions or before the final checkpoint once
 admitted. Finish that ordered publication or propagate its storage error.

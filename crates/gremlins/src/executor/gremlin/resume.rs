@@ -373,7 +373,7 @@ impl Gremlin {
             "rewind child claim identity mismatch"
         );
         let RewindSeed(seed) = seed;
-        // Keep a nonhistorical checkout alive until import has completed.
+        // Capture nonhistorical inputs before promoting the child's backing.
         let retained = if seed.source_snapshot.is_none() {
             let keys = match Self::select_child_inputs(
                 &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
@@ -423,8 +423,14 @@ impl Gremlin {
             .await
             .map_err(|(child, error)| (child, RunError::Message(error)))?;
         let imported: Result<(), RunError> = async {
-            if let Some(retained) = &retained {
-                successor.import_retained_inputs(retained).await?;
+            if let Some(retained) = retained {
+                // Detached imports retain their source and the enclosing exclusion.
+                let retained = Arc::new(retained);
+                state::contracts::storage_work_scope(
+                    retained.clone(),
+                    successor.import_retained_inputs(retained.as_ref()),
+                )
+                .await?;
             }
             if let Some(source) = seed.source_snapshot {
                 for (key, binding) in source.bindings {

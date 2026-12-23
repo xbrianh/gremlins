@@ -1,6 +1,71 @@
 //! Shared registration and cancellation admission for blocking state writers.
 use super::{CancellationToken, CheckpointDestination, StateError};
+use std::future::Future;
 use std::sync::Arc;
+
+// Owners are opaque lifetimes, never storage or mutation authority. Inner owners
+// drop first, while the enclosing chain still protects their disposal.
+struct StorageLifetime {
+    _owner: Arc<dyn Send + Sync>,
+    _enclosing: Option<Arc<StorageLifetime>>,
+}
+
+tokio::task_local! {
+    static STORAGE_LIFETIME: Arc<StorageLifetime>;
+}
+
+/// Poll preparation inline, retaining its opaque resources in submitted work.
+/// Tokio restores the previous value after each poll and drops the scoped future
+/// under this value on cancellation; siblings never inherit the scope.
+pub(in crate::executor) async fn storage_work_scope<F: Future>(
+    owner: Arc<dyn Send + Sync>,
+    future: F,
+) -> F::Output {
+    let lifetime = Arc::new(StorageLifetime {
+        _owner: owner,
+        _enclosing: STORAGE_LIFETIME.try_with(Arc::clone).ok(),
+    });
+    STORAGE_LIFETIME.scope(lifetime, future).await
+}
+
+struct StorageSubmission<W> {
+    work: W,
+    // Last even for never-run work: dispose captures before releasing exclusion.
+    lifetime: Option<Arc<StorageLifetime>>,
+}
+
+struct StorageCompletion<R> {
+    // An abandoned returned lock, stream or backing must die before its owners.
+    result: R,
+    _lifetime: Option<Arc<StorageLifetime>>,
+}
+
+impl<W> StorageSubmission<W> {
+    fn run<R>(self) -> StorageCompletion<R>
+    where
+        W: FnOnce() -> R,
+    {
+        let result = (self.work)();
+        StorageCompletion {
+            result,
+            _lifetime: self.lifetime,
+        }
+    }
+}
+
+/// Capture on the submitting task, not the blocking thread. The completion owns
+/// the same hold continuously, but normal delivery unwraps it within state under
+/// the caller's still-active scope. No hold escapes with the returned value.
+pub(in crate::executor::state) async fn submit_blocking<R: Send + 'static>(
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, tokio::task::JoinError> {
+    let submission = StorageSubmission {
+        work,
+        lifetime: STORAGE_LIFETIME.try_with(Arc::clone).ok(),
+    };
+    let completion = tokio::task::spawn_blocking(move || submission.run()).await?;
+    Ok(completion.result)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct BlockingWriters {
@@ -63,7 +128,8 @@ impl RegisteredCheckpointWriter {
 struct BlockingJob<W> {
     write: W,
     lease: WriterLease,
-    // Must stay last: field drop order keeps captures registered even if never run.
+    // Last within the submitted work: captures drop before the drain permit,
+    // and the submission releases its lifetime hold after both.
     _permit: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
@@ -87,7 +153,7 @@ async fn spawn<R: Send + 'static>(
         lease: WriterLease(lease),
         _permit: permit,
     };
-    let result = tokio::task::spawn_blocking(move || job.run())
+    let result = submit_blocking(move || job.run())
         .await
         .map_err(|error| StateError::Other(error.to_string()))?;
     drop(owner);

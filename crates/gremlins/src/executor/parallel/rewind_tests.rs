@@ -223,3 +223,88 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     drop(source);
     drop(source_claim);
 }
+
+#[tokio::test]
+async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
+    use crate::executor::state::PreparationCopyBarrier;
+    use std::time::Duration;
+
+    for retained in [false, true] {
+        let branch_name = if retained { "rewind" } else { "staging" };
+        let program = ParallelBuilder::new("group")
+            .stage(exec(branch_name, "exit 93"))
+            .build()
+            .unwrap();
+        let (_sandbox, mut parent) = GremlinBuilder::new([program]).random_id().build();
+        parent.arrange_nonhistorical_binary_rewind().await;
+        let stage = parent.definition.next_stage().await.unwrap();
+        let ExecutorStage::Parallel { children, .. } = &stage else {
+            unreachable!()
+        };
+        parent.enter_cursor(&[], cursor_frame(&stage)).unwrap();
+        let seed = if retained {
+            let mut definition = children[0].clone_box();
+            let target = definition.next_stage().await.unwrap();
+            let frame = json!({
+                "name": branch_name, "type": "branch", "done": false,
+                "rewind_seed": {
+                    "cursor": cursor_frame(&target),
+                    "keys": ["artifact://keep.bin"],
+                },
+            });
+            RewindSeed::parse(Some(&frame), branch_name).unwrap()
+        } else {
+            None
+        };
+        let registry = parent.runtime_config.registry.clone().unwrap();
+        let id = child_id(parent.id().as_str(), "group", 1, branch_name);
+        let other_id = format!("{}.unrelated", parent.id());
+        let barrier = if retained {
+            PreparationCopyBarrier::arm_retained_copy(&id)
+        } else {
+            PreparationCopyBarrier::arm_staging(&id)
+        };
+        let group = ParallelGroup {
+            name: "group",
+            cursor_path: &[],
+            usage_scope: "group",
+            model: None,
+            task_models: None,
+            fork: None,
+            registry: registry.clone(),
+        };
+        let pending =
+            std::collections::VecDeque::from([(children[0].as_ref(), Either::Left(seed))]);
+        let mut scheduler = Box::pin(group.schedule_pending(&mut parent, pending, 1, 1, true));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                _ = barrier.entered() => {},
+                result = &mut scheduler => panic!("scheduler finished before the physical copy barrier: {}", result.err().map(|e| e.to_string()).unwrap_or_default()),
+            }
+        })
+        .await
+        .expect("preparation reached physical copy");
+        // Drop the owning future, not just a pinned reference or cancellation token.
+        drop(scheduler);
+        let mut waiting = Box::pin(registry.claim_inactive_run(&id));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let unrelated = tokio::time::timeout(
+            Duration::from_secs(10),
+            registry.claim_inactive_run(&other_id),
+        )
+        .await
+        .expect("unrelated ID is not excluded")
+        .unwrap();
+        assert!(!registry.contains_run(&id).await);
+        barrier.release();
+        let reclaimed = tokio::time::timeout(Duration::from_secs(10), &mut waiting)
+            .await
+            .expect("physical copy releases the original waiting claimant")
+            .expect("cancelled preparation never launches the child");
+        barrier.assert_binary_copy_completed();
+        assert!(!registry.contains_run(&id).await);
+        drop(reclaimed);
+        drop(unrelated);
+    }
+}

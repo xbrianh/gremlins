@@ -224,7 +224,7 @@ pub(in crate::executor) use parallel_fixture::{
     assert_terminal_cursor, committed_revision, inner_done_published, outer_done_published,
     remove_checkpoint, remove_cursor, remove_parallel_loop_iter, set_invalid_cursor_type,
     set_numeric_parallel_loop_iter, stopped_parallel_frame, write_invalid_checkpoint_json,
-    write_invalid_definition_archive_json, StoppedParallelFrame,
+    write_invalid_definition_archive_json, PreparationCopyBarrier, StoppedParallelFrame,
 };
 mod resume;
 #[cfg(test)]
