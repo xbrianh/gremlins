@@ -247,7 +247,7 @@ fn validate_state_tree(
     tree: &Map<String, Value>,
 ) -> Result<(), RunError> {
     if tree.is_empty() {
-        let blob = store.read_blob("state.json").map_err(|error| {
+        let blob = state::read_checkpoint_bytes(store).map_err(|error| {
             RunError::Message(format!("failed to read run state for {id:?}: {error}"))
         })?;
         let value: Value = serde_json::from_slice(&blob).map_err(|error| {

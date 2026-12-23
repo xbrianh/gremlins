@@ -3,7 +3,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::Gremlin;
-use crate::executor::state::{self, contracts::FINISHED_MARKER, AttemptPin};
+use crate::executor::state::{self, AttemptPin};
 
 impl Gremlin {
     pub(in crate::executor) fn commit_fixture_entry(
@@ -52,27 +52,23 @@ impl Gremlin {
 
     pub(in crate::executor) fn install_snapshot_terminal_sentinel(&self) {
         self.remove_snapshot_terminal_sentinel();
-        assert!(self
-            .state
-            .as_ref()
-            .publish_blob_if_absent(FINISHED_MARKER, b"terminal sentinel")
+        assert!(super::FINISHED_SLOT
+            .publish_if_absent(self.state.as_ref(), b"terminal sentinel")
             .expect("install terminal sentinel"));
     }
 
     pub(in crate::executor) fn assert_snapshot_terminal_sentinel(&self) {
         assert_eq!(
-            self.state
-                .as_ref()
-                .read_blob(FINISHED_MARKER)
+            super::FINISHED_SLOT
+                .read(self.state.as_ref())
                 .expect("read terminal sentinel"),
             b"terminal sentinel"
         );
     }
 
     pub(in crate::executor) fn remove_snapshot_terminal_sentinel(&self) {
-        self.state
-            .as_ref()
-            .delete_blob(FINISHED_MARKER)
+        super::FINISHED_SLOT
+            .delete(self.state.as_ref())
             .expect("delete terminal sentinel");
     }
 

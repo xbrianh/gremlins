@@ -69,9 +69,8 @@
 //! Publication-ID semantics and the shared key belong to Gremlin, not storage.
 
 use std::collections::HashMap;
-use std::path::Path;
 #[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -86,12 +85,16 @@ pub(in crate::executor) use backend::{
 pub(in crate::executor) use backend::{FamilyLocation, FamilyObservation};
 mod blob_names;
 pub(super) use blob_names::{
-    checkpoint_entry_present, definition_alias_present, delete_stage_error_bytes,
-    publish_stage_error_bytes, read_definition_archive, read_stage_error_bytes,
+    checkpoint_entry_present, definition_alias_present, read_checkpoint_bytes,
+    read_definition_archive, DiagnosticSlot,
 };
 pub mod contracts;
+#[cfg(any(test, feature = "store-test-support"))]
+pub(in crate::executor) mod marker_fixture;
 #[cfg(test)]
 use contracts::StateStore;
+#[cfg(feature = "store-test-support")]
+pub(crate) use marker_fixture::write_finished_marker;
 
 #[cfg(test)]
 pub(in crate::executor) mod accounting_fixture;
@@ -179,13 +182,6 @@ fn encode_registry(registry: HashMap<String, String>) -> Result<Vec<u8>, contrac
         .map(|(key, binding)| (key, Value::String(binding)))
         .collect();
     Ok(serde_json::to_vec(&object)?)
-}
-
-fn finished_marker_absent(state_dir: &Path) -> bool {
-    matches!(
-        state_dir.join(contracts::FINISHED_MARKER).try_exists(),
-        Ok(false)
-    )
 }
 
 #[cfg(any(test, feature = "store-test-support"))]
@@ -310,9 +306,8 @@ mod view_fixtures {
 
     impl DirectorylessStatusFixture {
         pub(in crate::executor) fn publish_finished(&self) {
-            assert!(self
-                .memory
-                .publish_blob_if_absent(contracts::FINISHED_MARKER, b"")
+            assert!(contracts::MarkerSlot::SLOT_0
+                .publish_if_absent(&self.memory, b"")
                 .unwrap());
         }
 
@@ -410,9 +405,10 @@ pub fn now_iso() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::contracts::{CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS};
+    use super::contracts::{CheckpointWrite, MarkerSlot, StateError, StateStore};
     use super::*;
     use crate::artifacts::uri::Uri;
+    use crate::executor::gremlin::TEST_ACTIVE_INVOCATIONS as ACTIVE_INVOCATIONS;
     use crate::executor::gremlin::{
         history_replays, materialize_history, prepare_history_append, read_planning_state,
         stage_error_clear, stage_error_current, stage_error_read, stage_error_record,
@@ -828,16 +824,15 @@ mod tests {
         assert!(stage_error_read(&store, "A").unwrap().is_none());
         assert!(stage_error_current(&store).is_some());
         for corrupt in ["not json", "[]", "null", "42"] {
-            std::fs::write(dir.path().join("bail_B.json"), corrupt).unwrap();
+            marker_fixture::write_diagnostic_bytes(dir.path(), "B", corrupt.as_bytes()).unwrap();
             assert!(stage_error_read(&store, "B").is_err());
             assert!(stage_error_current(&store).is_none());
         }
-        store.delete_blob("bail_B.json").unwrap();
-        std::fs::create_dir(dir.path().join("bail_B.json")).unwrap();
+        marker_fixture::replace_diagnostic_with_directory(dir.path(), "B").unwrap();
         assert!(stage_error_read(&store, "B").is_err());
         assert!(stage_error_read(&store, "../invalid").is_err());
-        store
-            .publish_blob_if_absent("bail_old.json", br#"{"detail":"historical"}"#)
+        DiagnosticSlot::new("old")
+            .publish_if_absent(&store, br#"{"detail":"historical"}"#)
             .unwrap();
         store.delete_blob("state.json").unwrap();
         assert_eq!(
@@ -857,9 +852,10 @@ mod tests {
         with_sandbox(None, |sandbox| {
             let (sf, store) = seeded_attempt(sandbox);
             let state_dir = sf.parent().unwrap();
-            std::fs::write(
-                state_dir.join("bail_a1.json"),
-                r#"{"class": "other", "detail": "boom", "count": 3, "nested": {"k": [1, null]}}"#,
+            marker_fixture::write_diagnostic_bytes(
+                state_dir,
+                "a1",
+                br#"{"class": "other", "detail": "boom", "count": 3, "nested": {"k": [1, null]}}"#,
             )
             .unwrap();
             let info = stage_error_current(store.as_ref()).unwrap();
@@ -869,7 +865,7 @@ mod tests {
                 Some(&serde_json::json!({"k": [1, null]}))
             );
 
-            std::fs::write(state_dir.join("bail_a1.json"), "[1, 2]").unwrap();
+            marker_fixture::write_diagnostic_bytes(state_dir, "a1", b"[1, 2]").unwrap();
             assert!(stage_error_current(store.as_ref()).is_none());
         });
     }
@@ -1359,10 +1355,9 @@ mod tests {
                 for (key, value) in [("changed", "new"), ("retained", "keep"), ("added", "fresh")] {
                     bind(parent.as_ref(), key, value).await.unwrap();
                 }
-                let prepared =
-                    prepare_binding_namespace(parent.as_ref(), "gr-seed-child", "finished")
-                        .await
-                        .unwrap();
+                let prepared = prepare_binding_namespace(parent.as_ref(), "gr-seed-child")
+                    .await
+                    .unwrap();
                 let reopened =
                     crate::executor::gremlin::discovery::required_for_fixture("gr-seed-child")
                         .unwrap();
@@ -1731,7 +1726,6 @@ mod tests {
                     let destination = crate::executor::gremlin::prepare_binding_namespace(
                         source,
                         "gr-binding-child",
-                        "finished",
                     )
                     .await
                     .unwrap();
@@ -1839,7 +1833,6 @@ mod tests {
                 let child = crate::executor::gremlin::prepare_binding_namespace(
                     &parent,
                     "gr-aliased-child",
-                    "finished",
                 )
                 .await
                 .unwrap();
@@ -1915,7 +1908,9 @@ mod tests {
                         .expect("seed terminal checkpoint"),
                     CheckpointWrite::Applied
                 );
-                assert!(store.publish_blob_if_absent("finished", b"").unwrap());
+                assert!(MarkerSlot::SLOT_0
+                    .publish_if_absent(store.as_ref(), b"")
+                    .unwrap());
                 let before = materialize_history(store.as_ref());
                 let mut names = store.list_blobs("").unwrap();
                 names.sort();
@@ -1924,7 +1919,7 @@ mod tests {
                     .map(|name| (name.clone(), store.read_blob(name).unwrap()))
                     .collect();
 
-                crate::executor::gremlin::prepare_binding_namespace(store.as_ref(), id, "finished")
+                crate::executor::gremlin::prepare_binding_namespace(store.as_ref(), id)
                     .await
                     .unwrap_err();
                 assert_eq!(materialize_history(store.as_ref()), before);
@@ -2925,8 +2920,8 @@ mod tests {
             "structured bail"
         );
         assert!(stage_error_read(&store, "historical").unwrap().is_none());
-        store
-            .publish_blob_if_absent("bail_historical.json", br#"{"detail":"old"}"#)
+        DiagnosticSlot::new("historical")
+            .publish_if_absent(&store, br#"{"detail":"old"}"#)
             .unwrap();
         assert_eq!(
             stage_error_read(&store, "historical").unwrap().unwrap()["detail"],

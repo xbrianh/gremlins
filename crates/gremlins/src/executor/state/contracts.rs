@@ -19,35 +19,66 @@ use crate::artifacts::uri::Uri;
 /// Shared execution cancellation used by transactional publication.
 pub type CancellationToken = Arc<crate::clients::CancelToken>;
 
-/// **Finished-marker guarantee.** If this marker exists, the attempt is done:
-/// all run-owned blob publications have completed, streams are flushed and
-/// closed, and terminal fields are set. Success, failure, stop and kill share
-/// this ordering, not a promise of infallible persistence. Runs join all their
-/// writers; stop and kill also await the run task and log writer. Never detach
-/// store-writing tasks. Out-of-band writers are not covered.
-///
-/// `Gremlin` owns terminal-field meaning, ordering and marker-collision policy.
-/// On the exact retained backing, its terminal publisher validates the checkpoint's
-/// string ID against its owning run. Conditional full checkpoint replacement guards
-/// the original `attempt`, `status`, `exit_code`, `ended_at` and `active_invocations`,
-/// including missing versus null. Only explicit version conflicts trigger fresh
-/// reads and merges of unrelated sibling edits; guarded-field changes fail.
-/// It checks marker absence before each write; only `Applied` permits marker-last
-/// `publish_blob_if_absent`, requiring `true`. Errors never retry, including read
-/// or decode errors, uncertain durability and marker failures or `false` collisions.
-/// These separate writes are not atomic: terminal fields, even `exit_code = 0`,
-/// may remain committed without a marker. The backend supplies storage primitives
-/// only, not terminal lifecycle policy.
-///
-/// Direct callers receive publication errors. Registry-managed publication
-/// failure yields a failed receipt, stopped watch state and one failure event,
-/// without promising a persisted failure rewrite. Readers check the marker,
-/// read once and trust it; never add sleeps, retries or length checks. Incomplete
-/// data behind a marker requires a writer-side fix and a regression case in
-/// `finished_marker_is_last_write`.
-pub(crate) const FINISHED_MARKER: &str = "finished";
+/// Physical completion entry shared by live and durable storage operations.
+pub(in crate::executor::state) const FINISHED_MARKER: &str = "finished";
 pub(in crate::executor::state) const RUN_LOG_BLOB: &str = "log";
-pub(crate) const ACTIVE_INVOCATIONS: &str = "active_invocations";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerAddress {
+    Finished,
+    Closed,
+}
+
+/// An opaque address for a fixed marker entry on a supplied backing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::executor) struct MarkerSlot(MarkerAddress);
+
+impl MarkerSlot {
+    pub(in crate::executor) const SLOT_0: Self = Self(MarkerAddress::Finished);
+    pub(in crate::executor) const SLOT_1: Self = Self(MarkerAddress::Closed);
+
+    pub(in crate::executor::state) fn blob_name(self) -> &'static str {
+        match self.0 {
+            MarkerAddress::Finished => FINISHED_MARKER,
+            MarkerAddress::Closed => "closed",
+        }
+    }
+
+    pub(in crate::executor) fn try_exists(
+        self,
+        store: &dyn StateStore,
+    ) -> Result<bool, StateError> {
+        store.try_exists(self.blob_name())
+    }
+
+    pub(in crate::executor) fn exists(self, store: &dyn StateStore) -> bool {
+        store.exists(self.blob_name())
+    }
+
+    pub(in crate::executor) fn read(self, store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
+        store.read_blob(self.blob_name())
+    }
+
+    pub(in crate::executor) fn publish_if_absent(
+        self,
+        store: &dyn StateStore,
+        bytes: &[u8],
+    ) -> Result<bool, StateError> {
+        store.publish_blob_if_absent(self.blob_name(), bytes)
+    }
+
+    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
+        store.delete_blob(self.blob_name())
+    }
+
+    pub(in crate::executor) async fn observe_binding_source(
+        self,
+        store: &dyn StateStore,
+        name: &str,
+    ) -> Result<BindingSource, Box<dyn std::error::Error>> {
+        store.observe_binding_source(name, self.blob_name()).await
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -224,7 +255,7 @@ impl NamespaceCompanions {
 pub(in crate::executor) struct ReservedDeletion(());
 
 impl ReservedDeletion {
-    pub(in crate::executor) const FINISHED: Self = Self(());
+    pub(in crate::executor) const SLOT_0: Self = Self(());
 }
 
 /// A complete executor-planned publication retaining the original checkpoint's

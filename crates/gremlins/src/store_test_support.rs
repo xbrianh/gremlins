@@ -4,6 +4,11 @@ use crate::executor::gremlin::RunUsage;
 use crate::executor::state::{attempt_dir_path, write_state};
 use serde_json::{json, Map, Value};
 
+/// Write empty completion evidence in the supplied fixture directory.
+pub fn write_finished_marker(directory: &std::path::Path) -> std::io::Result<()> {
+    crate::executor::state::write_finished_marker(directory)
+}
+
 /// Persist saved Watch history for `watch-abcd` in the configured sandbox.
 pub fn persist_watch_history(definition: &StaticDefinition, lines: &[String]) {
     let bytes = serde_json::to_vec(&definition.to_expanded_json())
@@ -60,7 +65,7 @@ fn listing_record(id: &str, status: &str, date: &str, usage: RunUsage) -> Map<St
 fn write_listing(id: &str, status: &str, state: &Map<String, Value>) {
     write_record(id, state);
     if status == "done" {
-        std::fs::write(attempt_dir_path(id, 1).join("finished"), b"").unwrap();
+        write_finished_marker(&attempt_dir_path(id, 1)).unwrap();
     }
 }
 

@@ -101,7 +101,7 @@ pub(in crate::executor) fn prepare_rewind_destination(
 ) -> Result<(Vec<u8>, state::contracts::NamespaceCompanions), String> {
     let predecessor = Gremlin::select_predecessor(expected)?;
     let mut destination = planned.clone();
-    destination.remove(state::contracts::ACTIVE_INVOCATIONS);
+    destination.remove(super::ACTIVE_INVOCATIONS);
     for field in ["definition_revision", "definition_history"] {
         destination.remove(field);
         if let Some(value) = expected.get(field) {
@@ -749,11 +749,9 @@ mod snapshot_tests {
             .install(&serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
         assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
-        let path = dir.path().join("bail_1.json");
-        std::fs::write(&path, b"broken json").unwrap();
+        state::marker_fixture::write_diagnostic_bytes(dir.path(), "1", b"broken json").unwrap();
         assert!(snapshot_has_bail(&store, &snapshot).is_err());
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        state::marker_fixture::replace_diagnostic_with_directory(dir.path(), "1").unwrap();
         assert!(snapshot_has_bail(&store, &snapshot).is_err());
     }
 

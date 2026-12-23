@@ -5,6 +5,7 @@ use super::{spawn_test_actor, TestRegistry};
 use crate::config;
 use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use crate::executor::gremlin::Gremlin;
+use crate::executor::state::marker_fixture;
 use crate::executor::state::{self, AttemptPin};
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
@@ -88,7 +89,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         super::resume_context::initial_cursor(&dir, "run"),
     )
     .unwrap();
-    fs::write(dir.join("finished"), "original").unwrap();
+    marker_fixture::write_finished_bytes(&dir, b"original").unwrap();
     dir
 }
 
@@ -286,7 +287,10 @@ async fn reject_attempt(sandbox: &Sandbox, dir: &Path, request: Value, failure: 
     }
     let actual = entries(sandbox);
     assert_eq!(actual, before_entries, "unexpected attempt publication");
-    assert_eq!(bytes(dir, "finished"), b"original");
+    assert_eq!(
+        marker_fixture::read_finished_bytes(dir).unwrap(),
+        b"original"
+    );
     if failure.is_some() {
         let claim = registry.claim_inactive_run(ID).await.unwrap();
         let mut worker = Gremlin::open_claimed(&claim).unwrap();
@@ -441,7 +445,10 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
         assert_ne!(resumed, parent_pin);
         assert_eq!(entries(&sandbox).len(), 2);
         original.assert_unchanged(&parent);
-        assert_eq!(bytes(&parent, "finished"), b"original");
+        assert_eq!(
+            marker_fixture::read_finished_bytes(&parent).unwrap(),
+            b"original"
+        );
     } else {
         assert_eq!(resumed, parent_pin);
         assert_eq!(entries(&sandbox).len(), 1);
@@ -505,7 +512,7 @@ async fn resume_stage_model_changes_only_fork_and_preserves_parent_bytes() {
     let parent_pin = AttemptPin::select(ID);
     let registry = resumed(request("openai/fork", Some("run"))).await;
     original.assert_unchanged(&parent);
-    assert!(parent.join("finished").exists());
+    assert!(marker_fixture::finished_exists(&parent));
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     initialize_worker(&mut worker, "openai/fork").await;
@@ -686,7 +693,7 @@ async fn resume_corrupt_bail_record_does_not_publish_or_dispatch() {
     let (_sandbox, dir) = seeded_attempt();
     let before = read_json(dir.join("state.json"));
     let attempt = before["attempt"].as_str().unwrap();
-    std::fs::write(dir.join(format!("bail_{attempt}.json")), b"corrupt").unwrap();
+    marker_fixture::write_diagnostic_bytes(&dir, attempt, b"corrupt").unwrap();
     let (registry, _shutdown) = spawn_test_actor().await;
     let response = rejected_response(&registry, &json!({"id": ID})).await;
     assert!(response.to_string().contains("failed to read bail record"));

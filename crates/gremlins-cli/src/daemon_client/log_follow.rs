@@ -1211,7 +1211,7 @@ mod tests {
             opening.recv().unwrap();
             let record = correlated_log("P", "a", "final output");
             fs::write(dir.join("log"), format!("{record}\n")).unwrap();
-            fs::write(dir.join("finished"), "").unwrap();
+            gremlins::store_test_support::write_finished_marker(&dir).unwrap();
             release.send(()).unwrap();
             let (follow, lines) = worker.join().unwrap();
             assert!(lines.is_empty());

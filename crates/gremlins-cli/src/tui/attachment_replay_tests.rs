@@ -48,7 +48,7 @@ async fn finished_attachment() {
         json!({"id":"gr-tui-replay","exit_code":0}).to_string(),
     )
     .unwrap();
-    fs::write(dir.join("finished"), b"").unwrap();
+    gremlins::store_test_support::write_finished_marker(&dir).unwrap();
     let events = [
         json!({"type":"stream_chunk","text":"finished replay answer"}),
         json!({"type":"turn_complete","turn":1,"text":"finished replay answer","tool_calls":[]}),

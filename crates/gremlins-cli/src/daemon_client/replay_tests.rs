@@ -92,7 +92,7 @@ impl Fixture {
         let state = json!({"id":RUN,"exit_code":finished.then_some(0)});
         fs::write(dir().join("state.json"), state.to_string()).unwrap();
         if finished {
-            fs::write(dir().join("finished"), "").unwrap();
+            gremlins::store_test_support::write_finished_marker(&dir()).unwrap();
         }
         let (tx, opens) = mpsc::unbounded_channel();
         let mut session = DaemonSession::from_transport(
@@ -359,7 +359,7 @@ scenario!(late_log_and_early_endings_hold_raw, async {
         f.quiet().await;
         match ending {
             0 => f.append(&[line(3), line(5)]),
-            1 => fs::write(dir().join("finished"), "").unwrap(),
+            1 => gremlins::store_test_support::write_finished_marker(&dir()).unwrap(),
             _ => send(&wire, &[terminal()]).await,
         }
         assert_eq!(f.batch().await, lines(1..=2));

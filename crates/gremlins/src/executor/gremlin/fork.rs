@@ -11,7 +11,7 @@ use crate::clients::client::Client;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
 use crate::executor::state;
-use crate::executor::state::contracts::{CheckpointWrite, StateError, StateStore, FINISHED_MARKER};
+use crate::executor::state::contracts::{CheckpointWrite, StateError, StateStore};
 use crate::executor::{str_field, RunError};
 use crate::model_uri::ModelURI;
 
@@ -314,7 +314,6 @@ impl Gremlin {
         let forked_store = crate::executor::gremlin::prepare_binding_namespace(
             self.state.as_ref(),
             child_gremlin_id.as_str(),
-            FINISHED_MARKER,
         )
         .await
         .map_err(|error| RunError::Message(error.to_string()))?;

@@ -1221,7 +1221,7 @@ mod tests {
             let path = log_fixture(&[]);
             fs::remove_file(&path).unwrap();
             // Completion is represented by a marker, not a state.json status.
-            fs::write(path.parent().unwrap().join("finished"), "").unwrap();
+            gremlins::store_test_support::write_finished_marker(path.parent().unwrap()).unwrap();
             let (_, mut live) = fixture();
             let mut watch = start_watch(&mut live, 2);
             assert!(!watch.follow.as_ref().unwrap().has_reader());

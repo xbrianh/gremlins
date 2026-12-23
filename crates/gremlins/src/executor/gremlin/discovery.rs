@@ -94,10 +94,11 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
     latest
         .into_iter()
         .filter_map(|(id, (_, snapshot, location))| {
-            if location.closed() || snapshot.is_empty() {
+            if location.exists(super::CLOSED_SLOT) || snapshot.is_empty() {
                 return None;
             }
-            let finished_marker_absent = location.finished_marker_absent();
+            let finished_marker_absent =
+                matches!(location.try_exists(super::FINISHED_SLOT), Ok(false));
             let (display_state_dir, display_artifact_dir, display_blob) =
                 location.display_locations();
             Some(CatalogueEntry {

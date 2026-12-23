@@ -4,6 +4,7 @@ use crate::executor::gremlin::history;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::state;
 use crate::executor::state::contracts::StateStore;
+use crate::executor::state::marker_fixture;
 use crate::executor::state::FileSystemStateStore;
 use crate::test_support::Sandbox;
 use serde_json::json;
@@ -135,7 +136,7 @@ fn active_invocations_filter_terminal_and_orphan_status() {
             }),
         );
         if finished {
-            std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
+            marker_fixture::write_finished_bytes(store.root_dir(), b"").unwrap();
         }
         let before = history::materialize(&store);
         let gremlin = GremlinView::from(&id).unwrap();
@@ -283,7 +284,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
         "gr-status",
         json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}}),
     );
-    std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
+    marker_fixture::write_finished_bytes(store.root_dir(), b"").unwrap();
     let view = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(view.status, "running");
     assert_eq!(list_runs()[0].view.status, "running");
@@ -329,7 +330,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
             crate::executor::state::contracts::CheckpointWrite::Applied,
         );
     }
-    std::fs::write(store.root_dir().join("finished"), b"").unwrap();
+    marker_fixture::write_finished_bytes(store.root_dir(), b"").unwrap();
     let terminal = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(terminal.status, "done");
     assert_eq!(terminal.exit_code(), Some(7));
@@ -381,7 +382,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
         let id = format!("gr-process-{index}");
         let store = create(&id, extra);
         if finished {
-            std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
+            marker_fixture::write_finished_bytes(store.root_dir(), b"").unwrap();
         }
         let before = history::materialize(&store);
         assert_eq!(
@@ -409,9 +410,7 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
     let dead_pid = child.id();
     child.wait().unwrap();
     let store = create("gr-marker-error", json!({"pid": dead_pid}));
-    let marker = store.root_dir().join(state::contracts::FINISHED_MARKER);
-    std::os::unix::fs::symlink(state::contracts::FINISHED_MARKER, &marker).unwrap();
-    assert!(marker.try_exists().is_err());
+    marker_fixture::self_referential_finished_symlink(store.root_dir());
     assert_eq!(
         GremlinView::from("gr-marker-error")
             .unwrap()
@@ -545,7 +544,7 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
         std::fs::create_dir_all(&winner).unwrap();
         std::fs::write(winner.join("state.json"), contents).unwrap();
         if closed {
-            std::fs::write(winner.join("closed"), "").unwrap();
+            marker_fixture::write_closed(&winner).unwrap();
         }
     }
     let runs = list_runs();
@@ -705,7 +704,7 @@ fn optional_display_preserves_recorded_values() {
 fn listing_does_not_read_bail_info() {
     let _sandbox = Sandbox::new();
     let old = create("gr-bail-list", json!({"attempt": "0001"}));
-    std::fs::write(old.root_dir().join("bail_0001.json"), r#"{"detail":"old"}"#).unwrap();
+    marker_fixture::write_diagnostic_bytes(old.root_dir(), "0001", br#"{"detail":"old"}"#).unwrap();
     let latest = old.root_dir().with_file_name("gr-bail-list-0002");
     std::fs::create_dir_all(&latest).unwrap();
     std::fs::write(
@@ -713,7 +712,7 @@ fn listing_does_not_read_bail_info() {
         r#"{"id":"gr-bail-list","attempt":"0002"}"#,
     )
     .unwrap();
-    std::fs::write(latest.join("bail_0002.json"), r#"{"detail":"latest"}"#).unwrap();
+    marker_fixture::write_diagnostic_bytes(&latest, "0002", br#"{"detail":"latest"}"#).unwrap();
     let runs = list_runs();
     assert_eq!(runs[0].view.state_dir, latest);
     assert_eq!(runs[0].view.bail_info, None);

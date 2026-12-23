@@ -132,11 +132,14 @@ impl EditLocation {
 
 pub(in crate::executor) struct CatalogueLocation(PathBuf);
 impl CatalogueLocation {
-    pub(in crate::executor) fn closed(&self) -> bool {
-        self.0.join("closed").exists()
+    pub(in crate::executor) fn exists(&self, slot: super::contracts::MarkerSlot) -> bool {
+        self.0.join(slot.blob_name()).exists()
     }
-    pub(in crate::executor) fn finished_marker_absent(&self) -> bool {
-        super::finished_marker_absent(&self.0)
+    pub(in crate::executor) fn try_exists(
+        &self,
+        slot: super::contracts::MarkerSlot,
+    ) -> std::io::Result<bool> {
+        self.0.join(slot.blob_name()).try_exists()
     }
     pub(in crate::executor) fn display_locations(&self) -> (PathBuf, PathBuf, PathBuf) {
         (

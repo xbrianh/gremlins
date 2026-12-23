@@ -1,7 +1,8 @@
 //! Exact-backing invocation ownership. Only explicit version conflicts retry.
-use super::{Gremlin, TerminalOwner};
+
+use super::{Gremlin, TerminalOwner, ACTIVE_INVOCATIONS};
 use crate::executor::state::contracts::{
-    CheckpointSnapshot, CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS,
+    CheckpointSnapshot, CheckpointWrite, StateError, StateStore,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;

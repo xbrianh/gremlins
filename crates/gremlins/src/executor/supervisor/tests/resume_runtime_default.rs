@@ -4,6 +4,7 @@
 use super::{spawn_test_actor, TestRegistry};
 use crate::config;
 use crate::executor::gremlin::Gremlin;
+use crate::executor::state::marker_fixture;
 use crate::executor::state::{self, AttemptPin};
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
@@ -67,7 +68,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         super::resume_context::initial_cursor(&dir, "run"),
     )
     .unwrap();
-    fs::write(dir.join("finished"), "original").unwrap();
+    marker_fixture::write_finished_bytes(&dir, b"original").unwrap();
     dir
 }
 
@@ -180,7 +181,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
             parent_definition
         );
         assert_eq!(
-            fs::read_to_string(parent.join("finished")).unwrap(),
+            String::from_utf8(marker_fixture::read_finished_bytes(&parent).unwrap()).unwrap(),
             "original"
         );
     } else {

@@ -13,11 +13,13 @@ use tokio::sync::Notify;
 
 use serde_json::{json, Map, Value};
 
-use crate::executor::gremlin::materialize_history;
+use crate::executor::gremlin::{
+    materialize_history, TEST_ACTIVE_INVOCATIONS as ACTIVE_INVOCATIONS,
+};
 
 use super::{
     blob_names,
-    contracts::{StateError, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER},
+    contracts::{StateError, StateStore, FINISHED_MARKER},
     durable,
     filesystem::FileSystemStateStore,
 };

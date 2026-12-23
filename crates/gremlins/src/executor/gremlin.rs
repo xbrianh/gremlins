@@ -25,6 +25,12 @@
 //! on top afterwards — a script can shape the environment but can never
 //! redirect the harness's own paths.
 
+const ACTIVE_INVOCATIONS: &str = "active_invocations";
+#[cfg(test)]
+pub(in crate::executor) const TEST_ACTIVE_INVOCATIONS: &str = ACTIVE_INVOCATIONS;
+const FINISHED_SLOT: MarkerSlot = MarkerSlot::SLOT_0;
+const CLOSED_SLOT: MarkerSlot = MarkerSlot::SLOT_1;
+
 mod artifact_reads;
 pub(in crate::executor) use artifact_reads::optional_content;
 #[cfg(not(test))]
@@ -150,8 +156,7 @@ use crate::definition::{
 };
 use crate::executor::state;
 use crate::executor::state::contracts::{
-    ArtifactRead, CheckpointSnapshot, CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS,
-    FINISHED_MARKER,
+    ArtifactRead, CheckpointSnapshot, CheckpointWrite, MarkerSlot, StateError, StateStore,
 };
 use crate::executor::str_field;
 use crate::executor::supervisor::run_registry::InactiveRunClaim;
@@ -1191,7 +1196,7 @@ impl Gremlin {
                     "terminal conflict: owning identity or terminal fields changed".into(),
                 ));
             }
-            if store.try_exists(FINISHED_MARKER).map_err(|error| {
+            if FINISHED_SLOT.try_exists(store).map_err(|error| {
                 StateError::Other(format!("terminal publication preflight: {error}"))
             })? {
                 return Err(StateError::Other(
@@ -1224,8 +1229,8 @@ impl Gremlin {
                 }
             }
         }
-        let published = store
-            .publish_blob_if_absent(FINISHED_MARKER, b"")
+        let published = FINISHED_SLOT
+            .publish_if_absent(store, b"")
             .map_err(|error| StateError::Other(format!("terminal marker publication: {error}")))?;
         if !published {
             return Err(StateError::Other(
@@ -1366,7 +1371,7 @@ impl Gremlin {
 }
 
 fn is_finished(store: &dyn StateStore) -> bool {
-    store.exists(FINISHED_MARKER)
+    FINISHED_SLOT.exists(store)
 }
 
 fn stored_exit_code(store: &dyn StateStore) -> Option<i64> {
@@ -1447,10 +1452,8 @@ impl Gremlin {
     /// Successful recovery requires publication, not merely terminal fields.
     pub(in crate::executor) fn has_published_success(&self) -> bool {
         self.exit_code() == Some(0)
-            && self
-                .state
-                .as_ref()
-                .read_blob(FINISHED_MARKER)
+            && FINISHED_SLOT
+                .read(self.state.as_ref())
                 .is_ok_and(|marker| marker.is_empty())
     }
 
@@ -1521,9 +1524,8 @@ impl Gremlin {
                 claim.id()
             )));
         }
-        self.state
-            .as_ref()
-            .delete_blob(FINISHED_MARKER)
+        FINISHED_SLOT
+            .delete(self.state.as_ref())
             .map_err(RunError::State)
     }
 
@@ -2096,7 +2098,7 @@ mod tests {
             assert!(checkpoint
                 .get(ACTIVE_INVOCATIONS)
                 .is_none_or(Value::is_null));
-            assert!(store.exists(FINISHED_MARKER));
+            assert!(FINISHED_SLOT.exists(store));
             let raw = history::materialize(store);
             assert_eq!(raw["status"], status);
             assert_eq!(raw["exit_code"], exit_code);
@@ -2169,15 +2171,15 @@ mod tests {
                 if !matches!(edit, ConcurrentEdit::Sibling) {
                     assert!(result.is_err());
                     assert_eq!(store.read_checkpoint().unwrap().bytes(), bytes);
-                    assert!(!store.try_exists(FINISHED_MARKER).unwrap());
+                    assert!(!FINISHED_SLOT.try_exists(store).unwrap());
                 } else {
                     result.unwrap();
                     let committed = store.read_checkpoint().unwrap().decode_object().unwrap();
                     assert_eq!(committed["sibling"], winner["sibling"]);
                     assert_eq!(committed["history_boundary"], winner["history_boundary"]);
                     assert_eq!(committed["status"], "done");
-                    assert!(store.try_exists(FINISHED_MARKER).unwrap());
-                    store.delete_blob(FINISHED_MARKER).unwrap();
+                    assert!(FINISHED_SLOT.try_exists(store).unwrap());
+                    FINISHED_SLOT.delete(store).unwrap();
                 }
             }
         }
@@ -2910,7 +2912,7 @@ mod tests {
         assert!(!fx.workdir.exists(), "workspace should be gone");
         assert!(fx.state_dir.is_dir(), "state dir should remain");
         assert!(
-            fx.state_dir.join("closed").is_file(),
+            state::marker_fixture::closed_is_file(&fx.state_dir),
             "closed marker should be present"
         );
     }

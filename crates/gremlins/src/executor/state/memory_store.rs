@@ -1037,7 +1037,8 @@ impl<'a> DurablePlacement<'a> for MemoryDurablePlacement<'a> {
         }
         data.install_checkpoint(next);
         if replacement.deletion().is_some() {
-            data.blobs.remove(super::contracts::FINISHED_MARKER);
+            data.blobs
+                .remove(super::contracts::MarkerSlot::SLOT_0.blob_name());
         }
         Ok(DurableInstall::Written(CheckpointWrite::Applied))
     }

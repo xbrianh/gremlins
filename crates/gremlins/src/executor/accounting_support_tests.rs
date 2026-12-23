@@ -1,10 +1,9 @@
 //! Disk fixtures and projection assertions for accounting tests.
 use super::accounting::{AccountingCollector, UsageRecord};
+use super::gremlin::TEST_ACTIVE_INVOCATIONS as ACTIVE_INVOCATIONS;
 use super::run_log::RunLog;
 use super::state::accounting_fixture as physical;
-use super::state::contracts::{
-    AppendSlot, CheckpointWrite, ReservedBlob, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
-};
+use super::state::contracts::{AppendSlot, CheckpointWrite, MarkerSlot, ReservedBlob, StateStore};
 use super::state::FileSystemStateStore;
 use serde_json::Value;
 use std::path::Path;
@@ -175,9 +174,8 @@ impl PinnedAccounting {
             .as_object()
             .expect("run checkpoint object")
             .contains_key(ACTIVE_INVOCATIONS));
-        assert!(!self
-            .store
-            .try_exists(FINISHED_MARKER)
+        assert!(!MarkerSlot::SLOT_0
+            .try_exists(self.store.as_ref())
             .expect("look up finished marker after startup failure"));
     }
 

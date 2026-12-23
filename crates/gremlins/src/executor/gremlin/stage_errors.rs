@@ -27,7 +27,7 @@ pub(in crate::executor) fn read(
     store: &dyn StateStore,
     suffix: &str,
 ) -> Result<Option<Map<String, Value>>, String> {
-    let bytes = match state::read_stage_error_bytes(store, suffix) {
+    let bytes = match state::DiagnosticSlot::new(suffix).read(store) {
         Ok(bytes) => bytes,
         Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None);
@@ -47,9 +47,10 @@ pub(in crate::executor) fn record(store: &dyn StateStore, class: &str, detail: &
         return;
     };
     let payload = serde_json::json!({"class": class, "detail": detail, "ts": state::now_iso()});
-    let _ = state::publish_stage_error_bytes(store, &suffix, payload.to_string().as_bytes());
+    let _ = state::DiagnosticSlot::new(&suffix)
+        .publish_if_absent(store, payload.to_string().as_bytes());
 }
 
 pub(in crate::executor) fn clear(store: &dyn StateStore, suffix: &str) -> Result<(), StateError> {
-    state::delete_stage_error_bytes(store, suffix)
+    state::DiagnosticSlot::new(suffix).delete(store)
 }

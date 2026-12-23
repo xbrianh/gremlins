@@ -66,10 +66,9 @@ async fn register_placed(
 pub(in crate::executor) async fn prepare_binding_namespace(
     source: &dyn StateStore,
     name: &str,
-    remove_blob: &str,
 ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>> {
-    let (mut bindings, checkpoint, stage) = source
-        .observe_binding_source(name, remove_blob)
+    let (mut bindings, checkpoint, stage) = super::FINISHED_SLOT
+        .observe_binding_source(source, name)
         .await?
         .into_parts();
     merge_outputs(&checkpoint, &mut bindings);

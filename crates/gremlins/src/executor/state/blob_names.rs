@@ -7,30 +7,40 @@ pub(in crate::executor) fn checkpoint_entry_present(store: &dyn StateStore) -> b
     store.exists("state.json")
 }
 
-fn stage_error_name(suffix: &str) -> String {
-    format!("bail_{suffix}.json")
-}
-
-pub(in crate::executor) fn read_stage_error_bytes(
+pub(in crate::executor) fn read_checkpoint_bytes(
     store: &dyn StateStore,
-    suffix: &str,
 ) -> Result<Vec<u8>, StateError> {
-    store.read_blob(&stage_error_name(suffix))
+    store.read_blob("state.json")
 }
 
-pub(in crate::executor) fn publish_stage_error_bytes(
-    store: &dyn StateStore,
-    suffix: &str,
-    bytes: &[u8],
-) -> Result<bool, StateError> {
-    store.publish_blob_if_absent(&stage_error_name(suffix), bytes)
-}
+/// An opaque diagnostic address constructed from an executor-selected suffix.
+pub(in crate::executor) struct DiagnosticSlot(String);
 
-pub(in crate::executor) fn delete_stage_error_bytes(
-    store: &dyn StateStore,
-    suffix: &str,
-) -> Result<(), StateError> {
-    store.delete_blob(&stage_error_name(suffix))
+impl DiagnosticSlot {
+    pub(in crate::executor) fn new(suffix: &str) -> Self {
+        Self(format!("bail_{suffix}.json"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn blob_name(&self) -> &str {
+        &self.0
+    }
+
+    pub(in crate::executor) fn read(&self, store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
+        store.read_blob(&self.0)
+    }
+
+    pub(in crate::executor) fn publish_if_absent(
+        &self,
+        store: &dyn StateStore,
+        bytes: &[u8],
+    ) -> Result<bool, StateError> {
+        store.publish_blob_if_absent(&self.0, bytes)
+    }
+
+    pub(in crate::executor) fn delete(&self, store: &dyn StateStore) -> Result<(), StateError> {
+        store.delete_blob(&self.0)
+    }
 }
 
 /// Check the editable alias is readable without using it as a definition.

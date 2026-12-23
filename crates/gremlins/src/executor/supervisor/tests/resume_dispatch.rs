@@ -4,6 +4,7 @@
 use super::{spawn_test_actor, TestRegistry};
 use crate::executor::gremlin::{list_runs, GremlinView};
 use crate::executor::state;
+use crate::executor::state::marker_fixture;
 use crate::executor::supervisor::{handle_resume, test_provider::pending_request};
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
@@ -89,7 +90,7 @@ fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
         &bytes,
     )
     .unwrap();
-    fs::write(dir.join("finished"), "original").unwrap();
+    marker_fixture::write_finished_bytes(&dir, b"original").unwrap();
     dir
 }
 

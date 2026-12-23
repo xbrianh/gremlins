@@ -37,7 +37,7 @@ fn replace(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 
 fn invalidate_finished(dir: &Path) -> Result<(), String> {
     resume_write_failure("terminal-marker").map_err(|e| e.to_string())?;
-    match fs::remove_file(dir.join("finished")) {
+    match fs::remove_file(dir.join(super::contracts::MarkerSlot::SLOT_0.blob_name())) {
         Ok(()) => (),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(error.to_string()),

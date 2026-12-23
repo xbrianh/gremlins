@@ -43,7 +43,7 @@ pub(in crate::executor) fn resume(
         fields,
         bytes,
         metadata,
-        Some(ReservedDeletion::FINISHED),
+        Some(ReservedDeletion::SLOT_0),
     )
 }
 

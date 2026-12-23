@@ -433,7 +433,7 @@ impl WorkspaceTeardown {
     pub(super) async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
         // marker reads as a crash, not an intentional cleanup.
-        if let Err(error) = self.store.publish_blob_if_absent("closed", &[]) {
+        if let Err(error) = super::CLOSED_SLOT.publish_if_absent(self.store.as_ref(), &[]) {
             log::warn!("clean: could not touch closed marker: {error}");
         }
 

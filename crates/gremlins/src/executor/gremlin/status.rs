@@ -1,14 +1,15 @@
 //! Read-only run metadata.
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::projection;
+use super::{projection, ACTIVE_INVOCATIONS};
 
 use crate::usage::RunUsage;
 
 use crate::executor::{
-    state::contracts::{AppendSlot, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER},
+    state::contracts::{AppendSlot, StateStore},
     str_field,
 };
 
@@ -32,7 +33,7 @@ fn persisted_status(tree: &Map<String, Value>, finished_marker_absent: bool) -> 
 /// Probe failures and marker presence both retain running without checking the PID.
 fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> String {
     let absent = str_field(tree, "status") == "running"
-        && matches!(store.try_exists(FINISHED_MARKER), Ok(false));
+        && matches!(super::FINISHED_SLOT.try_exists(store), Ok(false));
     persisted_status(tree, absent)
 }
 
