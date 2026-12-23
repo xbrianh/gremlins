@@ -50,15 +50,20 @@ shared writer.
 ### Stop flow
 
 `handle_stop` validates the ID first and awaits `RunRegistry::stop_for_control`.
-It retains the entire opaque guarded result through reaping, event and response
-construction, borrowing only the live-or-persisted outcome. The registry owns one
+It retains the entire opaque guarded result through response construction,
+borrowing only the live-or-persisted outcome. Reaping and events belong to the
+registry-owned stop task, not the wire caller. The registry owns one
 exact-ID gate across live removal or synchronous persisted stop and the reply; only
 failed map removal authorizes its same-gate inactive claim. Control never receives
 a claim or opens/interprets storage.
 
-Both live outcomes reap using the captured model, even if empty. Only successful
-publication emits correlated `RunStopped` and replies `stopping`; publication
-failure returns its diagnostic without persisted fallback. On absence, Gremlin's
+Before delivering a live outcome, the registry task reaps once using the exact
+captured model, even if empty, and emits one correlated `RunStopped` only on
+successful publication. These effects survive cancellation of `handle_stop`.
+The handler only replies `stopping` for live success or returns the publication
+failure diagnostic without persisted fallback. Control targets the ID after
+waiting for any resume, without a pre-wait registration snapshot. A dropped
+waiter or cleanup-task failure never authorizes orphan handling. On absence, Gremlin's
 claimed operation owns raw terminal eligibility, identity validation and the
 protected latest-object edit. Private Gremlin discovery requests only the editable
 checkpoint using that same inactive claim, selecting the greatest full physical
@@ -69,7 +74,9 @@ no writer lock; a nonterminal edit strictly rechecks the latest object's ID unde
 continuous writer protection through installation, without a second terminal
 decision, worker construction or recovery.
 Persisted terminal/marked replies and unknown/update errors are translated without
-live side effects. Session stop keeps its session cleanup before delegation.
+live side effects. Session/global chat relinquishment and turn waits precede
+`handle_stop`, outside its ID gate. Never move a turn-done wait into live stop
+cleanup or reacquire a gate already retained by the registry.
 
 ### Resume flow
 
@@ -208,7 +215,7 @@ local-fallback explanation.
 |---|---|
 | Add a new op handler | Add the function in the appropriate sub-module, re-export via `mod.rs`, wire in `supervisor/mod.rs::dispatch_op`. |
 | Change launch behavior / inputs | `control.rs::handle_launch`, `parse_stage_inputs`, `validate_launch_inputs` |
-| Change stop behavior | `control.rs::handle_stop` (wire/live notifications), `../run_registry.rs::RunRegistry::stop_for_control` (gate/membership), `../../gremlin/orphan_stop.rs` (persisted policy); `stop_session_chat_gremlin` retains session retirement |
+| Change stop behavior | `control.rs::handle_stop` (wire only), `../run_registry.rs::RunRegistry::stop_for_control` (gate, membership and caller-independent live effects), `../../gremlin/orphan_stop.rs` (persisted policy); `stop_session_chat_gremlin` retains session retirement |
 | Change resume behavior | `control.rs::handle_resume` (wire only), `../run_registry.rs::RunRegistry::resume_run`, `../../gremlin/resume.rs::Gremlin::prepare_resume_claimed` |
 | Change status output fields | `query.rs::handle_status` |
 | Change model resolution for TUI | `model.rs::handle_model`, `handle_chat_model` |

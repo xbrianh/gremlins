@@ -380,16 +380,26 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             stop: true,
             accepted: accepted.clone(),
         });
-        let (shutdown, _) = watch::channel(false);
+        let (subscription, mut events) = crate::events::subscribe_run(&id);
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
+        let (receipt_tx, mut receipt) = oneshot::channel();
         registry
-            .launch_run(gremlin, "starting".into(), None, "race".into(), false)
+            .launch_run_with_outcome(
+                gremlin,
+                "starting".into(),
+                None,
+                "race".into(),
+                true,
+                Some(receipt_tx),
+            )
             .await;
         while accepted.load(Ordering::SeqCst) < 10 {
             tokio::task::yield_now().await;
         }
         let stopping = tokio::spawn({
             let registry = registry.clone();
+            let id = id.clone();
             async move { handle_stop(&serde_json::json!({"id": id}), &registry).await }
         });
 
@@ -401,9 +411,44 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         assert!(!view.is_finished());
         assert_eq!(observation.marker_attempts(), 0);
         assert_eq!(observation.drains(), 0);
+        stopping.abort();
+        assert!(stopping.await.unwrap_err().is_cancelled());
+        assert!(!registry.contains_run(&id).await);
+        assert!(!registry.is_idle().await);
+        registry.check_idle();
+        assert!(!shutdown_rx.has_changed().unwrap());
+        assert!(!*shutdown_rx.borrow());
+        assert!(futures::poll!(&mut receipt).is_pending());
+        let claim = registry.claim_inactive_run(&id);
+        tokio::pin!(claim);
+        assert!(futures::poll!(&mut claim).is_pending());
+        // The observation's Drop also releases the pump if an assertion fails.
         observation.release_command_close();
 
-        assert_eq!(stopping.await.unwrap()["type"], "ok");
+        assert_eq!(receipt.await.unwrap(), LaunchOutcome::Stopped);
+        let claim = claim.await.expect("stop must release exact-ID exclusion");
+        shutdown_rx.wait_for(|idle| *idle).await.unwrap();
+        assert!(registry.is_idle().await);
+        drop(claim);
+        drop(subscription);
+        let mut stopped = 0;
+        loop {
+            match events.recv().await {
+                crate::events::Recv::Event(event) => match event.kind() {
+                    EventKind::RunStopped {} => {
+                        assert_eq!(event.corr_id(), &CorrId::new().with_run(&id));
+                        stopped += 1;
+                    }
+                    EventKind::RunCompleted { .. } | EventKind::RunFailed { .. } => {
+                        panic!("unexpected terminal event: {:?}", event.kind());
+                    }
+                    _ => {}
+                },
+                crate::events::Recv::Closed => break,
+                other => panic!("unexpected lifecycle receive result: {other:?}"),
+            }
+        }
+        assert_eq!(stopped, 1);
         assert!(view.is_finished());
         assert_eq!(observation.marker_attempts(), 1);
         observation.assert_command_reaped();

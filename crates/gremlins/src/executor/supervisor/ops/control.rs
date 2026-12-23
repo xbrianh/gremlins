@@ -13,7 +13,7 @@ use crate::config;
 #[cfg(test)]
 use crate::definition::StageSpec;
 use crate::definition::StaticDefinition;
-use crate::events::{emit_corr_event, CorrId, EventKind, RunLogLevel};
+use crate::events::RunLogLevel;
 use crate::executor::gremlin::{Gremlin, GremlinConfig, PersistedStop, ResumeModelInput};
 
 use super::super::run_registry::{ControlStop, RunRegistry, StoppedRun};
@@ -256,15 +256,10 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
 
     let stopped = registry.stop_for_control(id).await;
     match stopped.outcome() {
-        ControlStop::Live(StoppedRun::Published { model }) => {
-            super::super::lifecycle::reap_client_for(id, model);
-            emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
+        ControlStop::Live(StoppedRun::Published { .. }) => {
             ok_response(serde_json::json!({"id": id, "status": "stopping"}))
         }
-        ControlStop::Live(StoppedRun::PublicationFailed { model, message }) => {
-            super::super::lifecycle::reap_client_for(id, model);
-            error_response(message)
-        }
+        ControlStop::Live(StoppedRun::PublicationFailed { message, .. }) => error_response(message),
         ControlStop::Persisted(PersistedStop::AlreadyDone | PersistedStop::AlreadyStopped) => {
             let status = match stopped.outcome() {
                 ControlStop::Persisted(PersistedStop::AlreadyDone) => "done",

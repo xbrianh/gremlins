@@ -59,7 +59,8 @@ Neither caller receives a storage root or path.
 
 The shared `RunRegistry` owns a lock-protected `HashMap<String, RunHandle>`
 and is the single source of truth for running gremlins. It also owns the
-connection counter, per-id locks, chat-id sequence, and pending-output scopes.
+connection counter, in-flight stop count, per-id locks, chat-id sequence, and
+pending-output scopes.
 `stop`, `resume`, and `rm` hold a non-cloneable per-ID claim for the whole
 operation; snapshot refresh uses the same serialization. The registry alone
 constructs claims, binding the exact map key to the owned mutex guard after
@@ -228,15 +229,44 @@ and cancel-token identity and grants exclusion against stop; an ID alone is not
 authority. Stop cancels producers before waiting on the admitted-lifetime barrier,
 so blocked setup and execution can wake and release their lifetimes.
 
-Control stop enters `RunRegistry::stop_for_control`, acquiring exactly one
-exact-ID gate before calling `stop_run` on the gate's key. A live result retains
-that gate through control's reaping, event and response construction. Only failed
-map removal proves inactivity: the registry immediately binds the same gate and
-issuing Arc into `InactiveRunClaim`, synchronously lends it to
-`Gremlin::stop_orphan_claimed`, then retains the original inner gate in the opaque
-result. No claim or writable backing escapes; no second lookup, reacquisition or
-extra cancellation point intervenes. Ordinary future/guard drop cancels the wait
-or releases authority. Direct live callers still use `stop_run`/`stop_and_reap`.
+Live stop entry points operate on the owning `Arc<RunRegistry>`. Plain
+`stop_run`, child `stop_and_reap`, and supervisor-only `stop_for_retirement`
+first observe the registration under a short map read, retaining its fresh
+`aborted` Arc as identity, not its boolean value or replaceable cancel token.
+They release the map before awaiting the exact-ID gate, then compare identity
+with `Arc::ptr_eq` and remove only that registration under one map write.
+Initial absence is a no-op for direct and child stops, without waiting for a
+future launch. Disappearance or replacement while queued is a lost race: it
+never permits stopping a successor, inspecting disk or reaping.
+
+Control intentionally targets the ID after waiting for any resume. Its
+`stop_for_control` takes the gate once and uses the shared removal path without
+a pre-wait snapshot or reacquisition. Only control's failed removal authorizes
+binding that same guard and issuing Arc into `InactiveRunClaim` for synchronous
+`Gremlin::stop_orphan_claimed`. The opaque `GuardedControlStop` exposes only a
+borrowed outcome and retains the original gate through response construction.
+Live errors, task failures and abandoned waiters never become absence.
+
+Winning removal increments private in-flight stop work under the map write
+lock, before absence can be observed. With no further await, the registry
+releases the map, sets `aborted`, cancels the installed token, aborts the
+executor, and transfers the entire handle, exact gate and registry lifetime to
+a registry-owned Tokio task. Cancellation before winning leaves no queued stop;
+after winning, dropping the waiter abandons only answer delivery, not cleanup.
+The task retains exclusion through publication and required live effects.
+Direct, child and retirement gates are released there, not by consuming a
+possibly unpolled result. Control alone transfers its original gate with the
+outcome; abandoned delivery releases it after cleanup. Unexpected cleanup-task
+failure is surfaced to a waiting caller, never reported as success or absence.
+
+Daemon idleness requires zero connections, an empty map and zero in-flight
+stops together while observing membership under the map read lock. Both fast
+and contended `check_idle` paths use this predicate; contention retries and
+repeated notifications remain meaningful. A private lifetime guard decrements
+stop work exactly once, including on unwind, and rechecks idle when cleanup
+drains independently of receipts or result consumption. The counter is work,
+not membership: no fake connections or waiting clients preserve liveness.
+The accept loop rechecks `is_idle` on shutdown hints and listener recovery.
 
 Persisted stop requests only the editable checkpoint selected by private Gremlin
 discovery for the same inactive claim, never a general store capability.
@@ -248,9 +278,8 @@ owns exclusion and exact-byte atomic replacement, not lifecycle
 policy or durability here. This path has no worker, recovery, marker, live finish,
 model lookup, client reap or notification. Control only formats the typed outcome.
 
-Live stop removes membership and takes its completion owner under the map write
-lock, then releases the lock before cancelling/aborting and joining the active
-run task and joining admitted chat producers. Never join them under the map
+The registry-owned stop task joins the already aborted executor, recording
+non-cancellation join errors, then joins every admitted chat producer. Never join them under the map
 lock: completion callbacks also acquire it. Stop then stops table-owned commands.
 The table signals every process group before awaiting any pump; pumps reap,
 drain output, and close streams. Only after these joins does the retained owner
@@ -287,16 +316,43 @@ from direct accounting/close errors; the registry uses the exact publication
 result to resolve receipts. Publication failure never skips cleanup or restores
 live membership: watch receives
 `stopped`, and any first-launch receipt receives `Failure`, not `Stopped`.
-`stop_run` returns `None` only for an absent run; a removed live run returns
-`StoppedRun::Published { model }` or `StoppedRun::PublicationFailed { model, message }`.
-Callers reap on either result using that exact captured model, including when it
-is empty; live reaping never reopens state by ID. Lifecycle owns client parsing,
-the empty-model skip, parse warnings and `reap_all`. Only `Published` permits a
-caller-owned `RunStopped` event or successful stop response; failed publication
-is not an already-terminal fallback. Session retirement alone may inspect a
-persisted `GremlinView` for the recorded model when membership was absent; it
-skips missing or unreadable state and keeps parked workers alive until retirement
-finishes. An empty live model never triggers persisted fallback.
+`stop_run` keeps `Option<StoppedRun>`: initial absence and lost races return
+`None`; a winning live stop returns `StoppedRun::Published { model }` or
+`StoppedRun::PublicationFailed { model, message }`. Publication failure invokes
+`terminal_publication_failure` exactly once for its diagnostic and correlated
+failure event. Closed watch, receipt or result receivers never skip effects.
+
+Live effects are fixed privately by the registry entry point, not callbacks or
+caller flags. Plain stop neither reaps nor emits success. Child `stop_and_reap`
+reaps once on either publication outcome, without a success event. Control and
+live retirement reap once on either outcome, then emit one correlated
+`RunStopped` only for `Published`. All use the captured model verbatim, even
+empty, without reopening by ID; lifecycle owns parsing, the empty-model skip,
+warnings and `reap_all`. These effects finish inside the task before returning
+an answer, independently of the caller's lifetime. Control only translates its
+borrowed outcome: published live replies `stopping`, failure returns its
+diagnostic, and persisted replies remain distinct without live effects.
+
+Session retirement retains validation, previous-retirement and turn waits,
+sequential order, and parked workers until all retirements settle. It delegates
+each valid ID to `stop_for_retirement`; publication failure does not interrupt
+the rest. Only initially absent retirement permits the registry's best-effort
+`GremlinView::from` recorded-model reap. It acquires the ID gate, rechecks absence
+under the map read lock, skips a newly registered run, releases the map before
+inspection and holds the gate through reap. Missing/unreadable state is skipped;
+this exception performs no persisted mutation or success event. Lost identity,
+live failure and empty live model never trigger it.
+
+Lock order and waits: never await an ID mutex while holding the map, join stop
+work under the map, or wait for another ID under a stop gate. Session/global
+chat relinquishment and turn waits precede `handle_stop`; replacement and
+teardown waits stay outside the session loop and ID gate. Admission, token
+restoration and guarded parking retain their existing identity checks. Lost-worker
+self-stop releases admitted producers first and signals turn completion afterward;
+live cleanup must not wait for that turn-done signal. Both parallel `join_all`
+cleanup paths still await child stops, but each already-taken child finishes
+independently if its parent disappears. Stop aborts/joins the executor, not its
+inline child-stop futures or child-result transport.
 
 The `RunLog` worker owns the lossless bus subscription and lazily opens the sole
 run log append stream for a nonempty batch. It batches queued durable appends
@@ -341,7 +397,8 @@ or bail. The registry owns the single diagnostic `RunFailed` event for publicati
 failure, emitted outside the map lock; consumers must not emit a second failure
 or `RunStopped`. Normal completion emits its usual terminal event only after
 successful publication. If stop already removed the entry, completion is a no-op;
-stop owns publication and cleanup, and its caller owns `RunStopped` only on success.
+the registry-owned stop task owns publication, cleanup and the entry point
+selected live effects.
 
 ### Op dispatch
 
@@ -434,8 +491,8 @@ Retired-run events and stale replies must be ignored.
   three independent display locations belong to state; no listing opens by ID,
   reads a blob, replays history, recovers, locks or writes.
 - **Run completion must reach registry cleanup.** Every normal task exit
-  reaches `RunRegistry::handle_run_finished`; stop paths remove and reap
-  the run themselves. Both paths publish terminal state and release log
+  reaches `RunRegistry::handle_run_finished`; winning stops transfer cleanup
+  to registry-owned tasks, with reaping selected by the registry entry point. Both paths publish terminal state and release log
   subscriptions.
 - **Session sockets are per-session.** Each TUI session gets a dedicated
   Unix socket (`<session_id>.sock`) for sideline channels (log, watch,

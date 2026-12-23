@@ -1193,8 +1193,10 @@ removal. A removed run follows the existing terminal-owner cleanup path. Only
 failed removal proves inactivity: the registry binds that same gate and issuing
 Arc into an `InactiveRunClaim` and synchronously lends it to
 `Gremlin::stop_orphan_claimed`. No second lookup or gate acquisition intervenes.
-The opaque result retains the original gate through control's client reaping,
-notification and response construction; it exposes only a borrowed outcome.
+The registry-owned live stop task completes reaping and success notification
+before delivering its result, even if the wire caller disappears. The opaque
+result retains the original gate through response construction and exposes only
+a borrowed outcome.
 
 Persisted stop constructs no worker. Gremlin requests only an editable checkpoint
 through private discovery using the same inactive claim identity, observes raw
@@ -1253,10 +1255,61 @@ then retains that same continuous lock through owner finish and launch-receipt
 resolution. It releases the lock before publishing terminal `RunState` and the
 terminal bus event; observers cannot see an inactive gap before persistence.
 Terminal-publication failure yields a failed receipt, stopped watch state and
-one failure event. Stop instead removes membership before joins and releases
-the map lock, then aborts/joins the worker, joins admitted producers and background
-commands, establishes the extra accounting cut, captures the current recorded model from the retained owner, and consumes that owner. Both stop publication outcomes carry this exact model to lifecycle client parsing and reaping; live stop never reopens backing by ID. Only session retirement may inspect persisted status when membership was absent, and an empty live model never triggers persisted fallback.
-Never await producer joins under the map lock.
+one failure event. Stop instead selects its registration before waiting for the
+ID gate: plain, child and retirement entry points retain the registration's fresh
+`aborted` Arc under a short map read, release the map, await the gate and remove
+only an `Arc::ptr_eq` match under one map write. Cancel tokens may change within
+that registration. Initial absence is a direct/child no-op; disappearance or
+replacement is a lost race, never permission to stop a successor or inspect disk.
+Control alone targets the ID after waiting for resume, using its original gate
+without a snapshot or reacquisition; only its failed removal permits orphan stop.
+
+Winning removal registers one unit of private in-flight work under the map write
+lock. With no subsequent await, it releases the map, marks aborted, cancels the
+installed token, aborts the executor and transfers the handle, exact gate and
+registry lifetime to a registry-owned Tokio task. That task joins the executor
+(recording non-cancellation join errors), admitted producers and background
+commands, flushes accounting, reads the current recorded model and consumes
+`finish(1)` once. It sends watch `stopped`, then resolves the first-launch receipt
+from publication (`Stopped` or `Failure`). Failure uses
+`terminal_publication_failure` exactly once for the diagnostic and correlated
+failure event. Closed receivers never suppress later effects. Writer drain, log
+close and marker-last publication remain inside `TerminalOwner`.
+
+Plain `stop_run` returns `Option<StoppedRun>` without reap or success event.
+`stop_and_reap` reaps once on either live publication outcome. Control and live
+retirement reap once on either outcome and emit one correlated `RunStopped` only
+for `Published`. The task performs these fixed effects before answer delivery,
+using the captured model verbatim, including empty; lifecycle owns parsing and
+the empty skip. No live outcome reopens backing by ID. Direct, child and retirement
+gates are released by the task; control alone transfers its original gate with
+the opaque outcome through response construction. Dropping a pre-removal wait
+leaves no queued request; dropping a winning waiter abandons only answer delivery.
+Cleanup task failure must surface to a waiting caller, not become absence.
+
+Session retains retirement order, previous-retirement/turn waits and parked workers
+until all retirements settle, delegating valid IDs to supervisor-only
+`stop_for_retirement`. Only initial absence allows the registry's best-effort
+recorded-model `GremlinView::from` reap: acquire the ID gate, recheck absence,
+skip new membership, release the map before inspection and retain the gate through
+reap. Missing/unreadable state is skipped, with no mutation or success event;
+lost identity, publication failure and empty live model never trigger fallback.
+
+Daemon idle means zero connections, an empty map and zero in-flight stops observed
+together under the map read lock, in `is_idle` and both `check_idle` paths.
+The private stop lifetime guard releases its count once after effects, including
+on unwind or lost delivery, and independently rechecks idle. Preserve contended
+retry, repeat notifications and accept-loop rechecks; work is not membership.
+
+Never await the ID mutex while holding the map, join stop work under the map, or
+wait for another ID under a stop gate. Session/global relinquishment and turn
+waits precede `handle_stop`; replacement/teardown waits stay outside the session
+loop and ID gate. Guarded parking and token restoration remain unchanged.
+Lost-worker self-stop releases admitted producers before stopping and signals
+turn-done afterward; live cleanup never awaits turn-done. Both parallel cleanup
+`join_all` paths still await child stops, but each already-taken child's task
+survives parent abort. Abort/join the executor, not inline child-stop futures or
+child-result transport.
 
 `LaunchResult` keeps its watch and result transport private. `current_status()`
 returns a cloned live observation; consuming `wait()` joins terminal status and

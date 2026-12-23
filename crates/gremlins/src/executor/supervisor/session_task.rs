@@ -28,15 +28,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::clients::cancel::CancelToken;
-use crate::events::{emit_corr_event, CorrId, EventKind};
-use crate::executor::gremlin::{validate_gremlin_id, Gremlin, GremlinView};
+use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
 use crate::executor::socket;
 
 use super::chat::CurrentTurn;
 use super::chat_handle::ChatGremlinHandle;
-use super::run_registry::{ControllerClaim, LiveInput, RunRegistry, StoppedRun};
+use super::input_rules;
+use super::run_registry::{ControllerClaim, LiveInput, RunRegistry};
 use super::SessionRegistry;
-use super::{input_rules, lifecycle};
 use crate::clients::execution_input::InputSender;
 
 /// Exact input capability whose controller claim can be released by its session.
@@ -1159,26 +1158,10 @@ async fn complete_chat_retirement(job: ChatRetirement, registry: &Arc<RunRegistr
         if validate_gremlin_id(id).is_err() {
             continue;
         }
-        // Join the live attempt before reaping its exact recorded model. Only
-        // absent registrations need best-effort persisted inspection.
-        match registry.stop_run(id).await {
-            Some(StoppedRun::Published { model }) => {
-                lifecycle::reap_client_for(id, &model);
-                emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
-            }
-            Some(StoppedRun::PublicationFailed { model, .. }) => {
-                lifecycle::reap_client_for(id, &model);
-                // The registry reports publication failures once; retirement continues.
-            }
-            None => {
-                if let Ok(view) = GremlinView::from(id) {
-                    lifecycle::reap_client_for(id, &view.status_view().model);
-                }
-            }
-        }
+        registry.stop_for_retirement(id).await;
     }
 
-    // Drop parked gremlins only after their run-map entries are gone.
+    // Retain parked workers until every retirement's terminal effects settle.
     drop(job.chat_gremlins);
 }
 

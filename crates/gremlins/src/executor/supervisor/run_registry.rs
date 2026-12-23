@@ -1,10 +1,10 @@
-//! Lock-protected run registry + atomic connection counter.
+//! Lock-protected run registry with connection and stop-work liveness.
 //!
 //! Replaces the single-threaded actor (`actor.rs`). All run-map, connection,
 //! id-lock, and chat-id state lives in a shared `RunRegistry` behind
-//! `Arc<tokio::sync::RwLock<..>>` plus an `AtomicUsize` connection counter.
+//! `Arc<tokio::sync::RwLock<..>>` plus atomic liveness counters.
 //!
-//! Operations that spawn tasks (launch) take `&Arc<Self>` so they can clone the
+//! Operations that spawn tasks (launch and stop) take `&Arc<Self>` to clone the
 //! Arc into spawned tasks. Read-only ops take `&self`.
 
 use std::collections::HashMap;
@@ -206,6 +206,47 @@ pub(super) struct LiveMembership<'a> {
     _guard: tokio::sync::RwLockReadGuard<'a, HashMap<String, RunHandle>>,
 }
 
+enum ObservedStop {
+    Absent,
+    LostRace,
+    Live(StoppedRun),
+}
+
+#[derive(Clone, Copy)]
+enum StopEffects {
+    Plain,
+    Child,
+    Retirement,
+    Control,
+}
+
+impl StopEffects {
+    fn complete(self, id: &str, stopped: &StoppedRun) {
+        let model = match stopped {
+            StoppedRun::Published { model } | StoppedRun::PublicationFailed { model, .. } => model,
+        };
+        if !matches!(self, Self::Plain) {
+            reap_client_for(id, model);
+        }
+        if matches!(self, Self::Control | Self::Retirement)
+            && matches!(stopped, StoppedRun::Published { .. })
+        {
+            emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
+        }
+    }
+}
+
+struct StopWork {
+    registry: Arc<RunRegistry>,
+}
+
+impl Drop for StopWork {
+    fn drop(&mut self) {
+        self.registry.in_flight_stops.fetch_sub(1, Ordering::SeqCst);
+        self.registry.check_idle();
+    }
+}
+
 // ── RunRegistry ─────────────────────────────────────────────────────────
 
 /// Shared registry owning the run map, connection counter, per-id locks, and
@@ -215,6 +256,7 @@ pub(crate) struct RunRegistry {
     runs: RwLock<HashMap<String, RunHandle>>,
     /// Open control/session connections (the old `CONNECTION_COUNT`).
     connection_count: AtomicUsize,
+    in_flight_stops: AtomicUsize,
     /// Prompts the accept loop to recheck idle state; repeated sends notify again.
     shutdown_tx: watch::Sender<bool>,
     /// Per-id async mutexes that serialize `rm`/`resume`/`snapshot`.
@@ -232,6 +274,7 @@ impl RunRegistry {
         Self {
             runs: RwLock::new(HashMap::new()),
             connection_count: AtomicUsize::new(0),
+            in_flight_stops: AtomicUsize::new(0),
             shutdown_tx,
             id_locks: RwLock::new(HashMap::new()),
             chat_seq: RwLock::new(0),
@@ -306,17 +349,15 @@ impl RunRegistry {
     /// Recheck liveness when the accept loop receives an idle notification.
     pub(super) async fn is_idle(&self) -> bool {
         let runs = self.runs.read().await;
-        self.connection_count.load(Ordering::Relaxed) == 0 && runs.is_empty()
+        self.idle_with_runs(&runs)
     }
 
-    /// Check for idle shutdown: fire when connection count is zero and run map
-    /// is empty. When the runs lock is temporarily unavailable (held by a
-    /// concurrent write), a fallback task is spawned to retry so one
-    /// contended check cannot strand a live-but-idle daemon.
+    /// Notify idle only without connections, registrations or stop work.
+    /// Retry map contention so a single missed check cannot strand the daemon.
     pub(crate) fn check_idle(self: &Arc<Self>) {
         if self.connection_count.load(Ordering::Relaxed) == 0 {
             if let Ok(runs) = self.runs.try_read() {
-                if runs.is_empty() {
+                if self.idle_with_runs(&runs) {
                     let _ = self.shutdown_tx.send(true);
                 }
                 return;
@@ -327,11 +368,18 @@ impl RunRegistry {
                 if this.connection_count.load(Ordering::Relaxed) != 0 {
                     return;
                 }
-                if this.runs.read().await.is_empty() {
+                let runs = this.runs.read().await;
+                if this.idle_with_runs(&runs) {
                     let _ = this.shutdown_tx.send(true);
                 }
             });
         }
+    }
+
+    fn idle_with_runs(&self, runs: &HashMap<String, RunHandle>) -> bool {
+        self.connection_count.load(Ordering::Relaxed) == 0
+            && runs.is_empty()
+            && self.in_flight_stops.load(Ordering::SeqCst) == 0
     }
 
     // ── Run map — read ops ──────────────────────────────────────────────
@@ -569,9 +617,15 @@ impl RunRegistry {
     /// Serialize live cleanup or an inactive persisted edit through control's reply.
     pub(super) async fn stop_for_control(self: &Arc<Self>, id: &str) -> GuardedControlStop {
         let claim = self.acquire_id_lock(id).await;
-        let (claim, outcome) = match self.stop_run(&claim.id).await {
-            Some(stopped) => (claim, ControlStop::Live(stopped)),
-            None => {
+        let (claim, outcome) = match self.take_stop(claim, None, StopEffects::Control).await {
+            Ok(task) => {
+                let (stopped, claim) = task.await.expect("registry stop cleanup task failed");
+                (
+                    claim.expect("control stop retains its gate"),
+                    ControlStop::Live(stopped),
+                )
+            }
+            Err(claim) => {
                 let inactive = InactiveRunClaim {
                     claim,
                     registry: Arc::clone(self),
@@ -588,14 +642,74 @@ impl RunRegistry {
 
     /// Remove membership, cancel/join tasks and admitted turns, stop commands,
     /// flush accounting, drain writers/logs, then publish terminal state.
-    /// Returns `None` when the id was not live.
-    pub(crate) async fn stop_run(&self, id: &str) -> Option<StoppedRun> {
-        // Completion callbacks also acquire the map lock. Never join while holding it.
-        let mut handle = self.runs.write().await.remove(id)?;
+    /// Returns `None` on initial absence or if the observed registration lost a race.
+    pub(crate) async fn stop_run(self: &Arc<Self>, id: &str) -> Option<StoppedRun> {
+        match self.stop_observed(id, StopEffects::Plain).await {
+            ObservedStop::Live(stopped) => Some(stopped),
+            ObservedStop::Absent | ObservedStop::LostRace => None,
+        }
+    }
+
+    async fn stop_observed(self: &Arc<Self>, id: &str, effects: StopEffects) -> ObservedStop {
+        let identity = {
+            let runs = self.runs.read().await;
+            runs.get(id).map(|handle| handle.aborted.clone())
+        };
+        let Some(identity) = identity else {
+            return ObservedStop::Absent;
+        };
+        let claim = self.acquire_id_lock(id).await;
+        match self.take_stop(claim, Some(&identity), effects).await {
+            Ok(task) => {
+                let (stopped, _) = task.await.expect("registry stop cleanup task failed");
+                ObservedStop::Live(stopped)
+            }
+            Err(_) => ObservedStop::LostRace,
+        }
+    }
+
+    /// Removal, work admission, cancellation and task transfer have no intervening await.
+    async fn take_stop(
+        self: &Arc<Self>,
+        claim: RunIdClaim,
+        identity: Option<&Arc<AtomicBool>>,
+        effects: StopEffects,
+    ) -> Result<tokio::task::JoinHandle<(StoppedRun, Option<RunIdClaim>)>, RunIdClaim> {
+        let mut runs = self.runs.write().await;
+        let matches = runs.get(&claim.id).is_some_and(|handle| {
+            identity.is_none_or(|identity| Arc::ptr_eq(identity, &handle.aborted))
+        });
+        if !matches {
+            return Err(claim);
+        }
+        let handle = runs.remove(&claim.id).expect("observed registration");
+        self.in_flight_stops.fetch_add(1, Ordering::SeqCst);
+        let work = StopWork {
+            registry: self.clone(),
+        };
+        drop(runs);
         handle.aborted.store(true, Ordering::Relaxed);
         handle.cancel.cancel();
-        if let Some(task) = handle.task.take() {
+        if let Some(task) = &handle.task {
             task.abort();
+        }
+        Ok(tokio::spawn(async move {
+            let stopped = Self::finish_stop(&claim.id, handle).await;
+            effects.complete(&claim.id, &stopped);
+            let retained = match effects {
+                StopEffects::Control => Some(claim),
+                _ => {
+                    drop(claim);
+                    None
+                }
+            };
+            drop(work);
+            (stopped, retained)
+        }))
+    }
+
+    async fn finish_stop(id: &str, mut handle: RunHandle) -> StoppedRun {
+        if let Some(task) = handle.task.take() {
             if let Err(error) = task.await {
                 if !error.is_cancelled() {
                     handle.owner.record_error(&error.to_string());
@@ -622,7 +736,7 @@ impl RunRegistry {
             });
         }
 
-        Some(match publication {
+        match publication {
             Ok(()) => StoppedRun::Published { model },
             Err(error) => {
                 let diagnostic = terminal_publication_failure(id, &error);
@@ -631,20 +745,30 @@ impl RunRegistry {
                     message: diagnostic,
                 }
             }
-        })
+        }
     }
 
     /// Stop a child run and reap its captured recorded model after either live
     /// publication outcome. A no-op when the id was not live.
     pub(crate) async fn stop_and_reap(self: &Arc<Self>, id: &str) {
-        if let Some(stopped) = self.stop_run(id).await {
-            let model = match stopped {
-                StoppedRun::Published { model } | StoppedRun::PublicationFailed { model, .. } => {
-                    model
-                }
-            };
-            reap_client_for(id, &model);
+        self.stop_observed(id, StopEffects::Child).await;
+    }
+
+    /// Retirement alone may inspect an initially absent run, under its ID gate.
+    pub(super) async fn stop_for_retirement(self: &Arc<Self>, id: &str) {
+        if !matches!(
+            self.stop_observed(id, StopEffects::Retirement).await,
+            ObservedStop::Absent
+        ) {
+            return;
         }
+        let claim = self.acquire_id_lock(id).await;
+        if !self.contains_run(id).await {
+            if let Ok(view) = GremlinView::from(id) {
+                reap_client_for(id, &view.status_view().model);
+            }
+        }
+        drop(claim);
     }
 
     // ── Launch (require &Arc<Self> so we can clone into spawned tasks) ──
@@ -864,7 +988,7 @@ impl RunRegistry {
         let corr_id = CorrId::new().with_run(&id);
         let mut runs = self.runs.write().await;
         let Some(mut handle) = runs.remove(&id) else {
-            // A stop won the race; it already published the terminal state.
+            // A stop won the race and owns pending terminal publication.
             return;
         };
 
@@ -1303,6 +1427,9 @@ mod accounting_barrier_tests {
             .admit_chat_turn(&id, &cancel, CancelToken::new())
             .await
             .is_none());
+        let inactive = registry.claim_inactive_run(&id);
+        tokio::pin!(inactive);
+        assert!(futures::poll!(&mut inactive).is_pending());
         drop(done_tx);
         assert!(!stopping.is_finished());
         assert_eq!(state.borrow().status, "running");
@@ -1316,6 +1443,64 @@ mod accounting_barrier_tests {
         assert!(matches!(stopped, Some(StoppedRun::Published { model }) if model == updated_model));
         state.changed().await.unwrap();
         assert_eq!(state.borrow().status, "stopped");
+        let claim = tokio::time::timeout(std::time::Duration::from_secs(2), inactive)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(claim);
+    }
+
+    #[tokio::test]
+    async fn queued_stop_cannot_take_a_replacement_registration() {
+        let sandbox = crate::test_support::Sandbox::new();
+        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
+        let make_worker = || {
+            Gremlin::init_chat(
+                "stop-registration-race",
+                &model,
+                "helpful",
+                sandbox.path(),
+                &HashMap::new(),
+                Arc::new(crate::config::Config::default()),
+            )
+            .unwrap()
+        };
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let worker_a = make_worker();
+        let id = worker_a.id.to_string();
+        let cancel_a = CancelToken::new();
+        let worker_a = registry
+            .register_chat_gremlin(id.clone(), worker_a, cancel_a.clone())
+            .await;
+        let gate = registry.acquire_id_lock(&id).await;
+        let stopping = registry.stop_run(&id);
+        tokio::pin!(stopping);
+        assert!(futures::poll!(&mut stopping).is_pending());
+        registry
+            .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
+            .await;
+        drop(worker_a);
+        let worker_b = make_worker();
+        assert_eq!(worker_b.id.as_str(), id);
+        let cancel_b = CancelToken::new();
+        let worker_b = registry
+            .register_chat_gremlin(id.clone(), worker_b, cancel_b.clone())
+            .await;
+        drop(gate);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(registry.contains_run(&id).await);
+        assert!(!cancel_a.is_cancelled());
+        assert!(!cancel_b.is_cancelled());
+        registry
+            .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
+            .await;
+        drop(worker_b);
     }
 
     #[tokio::test]
