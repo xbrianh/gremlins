@@ -1,6 +1,199 @@
+//! Gremlin-owned logical arrangements and assertions over exact attempt pins.
+
+use std::collections::BTreeSet;
+use std::{fmt, fs, path::Path};
+
+use serde_json::{json, Map, Value};
+
 use super::Gremlin;
 use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::state::AttemptPin;
+
+#[derive(PartialEq, Eq)]
+pub(in crate::executor) struct EnclosingValues {
+    model: Value,
+    task_models: Value,
+}
+
+impl fmt::Debug for EnclosingValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EnclosingValues")
+    }
+}
+
+pub(in crate::executor) struct RejectionFixture<'a> {
+    pin: &'a AttemptPin,
+    original: Map<String, Value>,
+}
+
+impl RejectionFixture<'_> {
+    pub(in crate::executor) fn missing_cursor(&self) {
+        let mut record = self.original.clone();
+        record.remove("cursor");
+        self.pin
+            .write_checkpoint_object(&record)
+            .expect("write missing cursor");
+    }
+
+    pub(in crate::executor) fn malformed_cursor(&self) {
+        let mut record = self.original.clone();
+        record.insert("cursor".into(), json!({"malformed": true}));
+        self.pin
+            .write_checkpoint_object(&record)
+            .expect("write malformed cursor");
+    }
+
+    pub(in crate::executor) fn original_cursor(&self) {
+        self.pin
+            .write_checkpoint_object(&self.original)
+            .expect("restore original record");
+    }
+}
+
+fn project(pin: &AttemptPin) -> Map<String, Value> {
+    let reader = pin.reader();
+    super::history::materialize_observation(reader.observe_checkpoint())
+}
+
+impl AttemptPin {
+    pub(in crate::executor) fn assert_history(&self, snapshots: &[&[u8]]) {
+        let record = self.strict_checkpoint_object();
+        let history = record
+            .get("definition_history")
+            .and_then(Value::as_array)
+            .expect("definition history is an array");
+        assert_eq!(history.len(), snapshots.len());
+        assert!(!history.is_empty(), "definition history is nonempty");
+        let reader = self.reader();
+        let mut ids = BTreeSet::new();
+        let mut predecessor = Value::Null;
+        for (entry, expected) in history.iter().zip(snapshots) {
+            let entry = entry.as_object().expect("history entry is an object");
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .expect("revision ID is a string");
+            assert!(ids.insert(id), "duplicate revision ID: {id}");
+            assert_eq!(entry.get("predecessor"), Some(&predecessor));
+            assert_eq!(
+                reader
+                    .read_definition_archive(id)
+                    .expect("read immutable revision"),
+                *expected
+            );
+            predecessor = Value::String(id.to_owned());
+        }
+        assert_eq!(record.get("definition_revision"), Some(&predecessor));
+    }
+
+    pub(in crate::executor) fn assert_nonempty_materialized_history(&self) {
+        let tree = project(self);
+        let history = tree
+            .get("progress_history")
+            .and_then(Value::as_array)
+            .expect("materialized progress history is an array");
+        assert!(
+            !history.is_empty(),
+            "materialized progress history is nonempty"
+        );
+    }
+
+    pub(in crate::executor) fn bind_rejected_log_level_assertion(&self) -> impl Fn() + '_ {
+        let baseline = project(self);
+        move || assert_eq!(project(self), baseline)
+    }
+
+    pub(in crate::executor) fn recorded_root_branch_child_id(&self) -> String {
+        Value::Object(self.strict_checkpoint_object())
+            .pointer("/cursor/branches/branch/cursor_run_id")
+            .and_then(Value::as_str)
+            .expect("recorded root branch child ID is a string")
+            .to_owned()
+    }
+
+    pub(in crate::executor) fn recorded_branch_child_id(&self) -> String {
+        self.strict_checkpoint_object()
+            .get("cursor")
+            .and_then(|cursor| cursor.pointer("/child/branches/branch/cursor_run_id"))
+            .and_then(Value::as_str)
+            .expect("recorded branch child ID is a string")
+            .to_owned()
+    }
+
+    pub(in crate::executor) fn enclosing_values(
+        &self,
+        scout: &str,
+        implement: &str,
+    ) -> EnclosingValues {
+        let record = self.strict_checkpoint_object();
+        let model = record
+            .get("enclosing_model")
+            .expect("saved enclosing model");
+        let task_models = record
+            .get("enclosing_task_models")
+            .expect("saved enclosing task models");
+        assert_eq!(task_models["Scout"], scout);
+        assert_eq!(task_models["Implement"], implement);
+        EnclosingValues {
+            model: model.clone(),
+            task_models: task_models.clone(),
+        }
+    }
+
+    pub(in crate::executor) fn set_stopped(&self) {
+        let mut record = self.strict_checkpoint_object();
+        record.insert("status".into(), json!("stopped"));
+        self.write_checkpoint_object(&record)
+            .expect("write stopped status");
+    }
+
+    pub(in crate::executor) fn arrange_branch_resume_ready(&self) {
+        let record = self.strict_checkpoint_object();
+        let workspace = record
+            .get("workdir")
+            .and_then(Value::as_str)
+            .filter(|workspace| !workspace.is_empty())
+            .expect("recorded branch workspace is nonempty");
+        fs::create_dir_all(workspace).expect("recreate branch workspace");
+        fs::write(Path::new(workspace).join("resume-ready"), "ready")
+            .expect("write branch resume prerequisite");
+        self.set_stopped();
+    }
+
+    pub(in crate::executor) fn stop_at_gate(&self, frame: Value) {
+        let mut record = self.strict_checkpoint_object();
+        record.insert("status".into(), json!("stopped"));
+        self.write_checkpoint_object(&record)
+            .expect("write stopped state");
+        record.insert("stage".into(), json!("gate"));
+        record.insert("cursor".into(), frame);
+        self.write_checkpoint_object(&record)
+            .expect("write gate cursor");
+    }
+
+    pub(in crate::executor) fn seed_misleading_hints_at_gate(&self) {
+        let mut record = self.strict_checkpoint_object();
+        assert_eq!(
+            record
+                .get("cursor")
+                .and_then(|cursor| cursor.pointer("/child/name")),
+            Some(&json!("gate"))
+        );
+        record.insert("stage".into(), json!("wrong-stage"));
+        record.insert("sub_stage".into(), json!("wrong-leaf"));
+        record.insert("model_stage_path".into(), json!("wrong/path"));
+        record.insert("active_sequence".into(), json!(["wrong-sequence"]));
+        self.write_checkpoint_object(&record)
+            .expect("write misleading hints");
+    }
+
+    pub(in crate::executor) fn rejection_fixture(&self) -> RejectionFixture<'_> {
+        RejectionFixture {
+            pin: self,
+            original: self.strict_checkpoint_object(),
+        }
+    }
+}
 
 impl Gremlin {
     pub(in crate::executor) fn assert_attempt_pin(&self, pin: &AttemptPin) {

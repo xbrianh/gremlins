@@ -1,6 +1,6 @@
-//! Pinned, writer-side assertions for resume history tests.
+//! Physical pinned record interventions, byte evidence and terminal fixture hooks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,13 +13,11 @@ use tokio::sync::Notify;
 
 use serde_json::{json, Map, Value};
 
-use crate::executor::gremlin::{
-    materialize_history, TEST_ACTIVE_INVOCATIONS as ACTIVE_INVOCATIONS,
-};
+use crate::executor::gremlin::TEST_ACTIVE_INVOCATIONS as ACTIVE_INVOCATIONS;
 
 use super::{
     blob_names,
-    contracts::{StateError, StateStore, FINISHED_MARKER},
+    contracts::{CheckpointObservation, StateError, StateStore, FINISHED_MARKER},
     durable,
     filesystem::FileSystemStateStore,
 };
@@ -48,15 +46,42 @@ pub(in crate::executor) struct RecordSnapshot {
     bytes: Vec<u8>,
 }
 
-#[derive(PartialEq, Eq)]
-pub(in crate::executor) struct EnclosingValues {
-    model: Value,
-    task_models: Value,
+pub(in crate::executor::ownership) struct PinnedReader {
+    store: FileSystemStateStore,
 }
 
-pub(in crate::executor) struct RejectionFixture {
-    directory: PathBuf,
-    original: Map<String, Value>,
+impl PinnedReader {
+    pub(in crate::executor::ownership) fn observe_checkpoint(
+        &self,
+    ) -> Result<Box<dyn CheckpointObservation + '_>, StateError> {
+        self.store.observe_checkpoint()
+    }
+
+    pub(in crate::executor::ownership) fn read_definition_archive(
+        &self,
+        revision: &str,
+    ) -> Result<Vec<u8>, String> {
+        super::read_definition_archive(&self.store, revision)
+    }
+}
+
+impl AttemptPin {
+    pub(in crate::executor::ownership) fn strict_checkpoint_object(&self) -> Map<String, Value> {
+        strict_record(&self.directory)
+    }
+
+    pub(in crate::executor::ownership) fn write_checkpoint_object(
+        &self,
+        record: &Map<String, Value>,
+    ) -> Result<(), StateError> {
+        durable::write_state(&self.directory, record)
+    }
+
+    pub(in crate::executor::ownership) fn reader(&self) -> PinnedReader {
+        PinnedReader {
+            store: FileSystemStateStore::from_path(self.directory.clone()),
+        }
+    }
 }
 
 impl std::fmt::Debug for AttemptPin {
@@ -68,12 +93,6 @@ impl std::fmt::Debug for AttemptPin {
 impl std::fmt::Debug for TreeSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TreeSnapshot")
-    }
-}
-
-impl std::fmt::Debug for EnclosingValues {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("EnclosingValues")
     }
 }
 
@@ -334,17 +353,6 @@ impl AttemptPin {
         assert_eq!(record.get("status"), Some(&json!("stopped")));
     }
 
-    pub(in crate::executor) fn bind_rejected_log_level_assertion(&self) -> impl Fn() + '_ {
-        let baseline =
-            materialize_history(&FileSystemStateStore::from_path(self.directory.clone()));
-        move || {
-            assert_eq!(
-                materialize_history(&FileSystemStateStore::from_path(self.directory.clone())),
-                baseline
-            );
-        }
-    }
-
     pub(in crate::executor) fn assert_worker_backing(&self, state: &dyn StateStore) {
         let mut probe =
             tempfile::NamedTempFile::new_in(&self.directory).expect("create attempt backing probe");
@@ -407,19 +415,6 @@ impl AttemptPin {
         );
     }
 
-    pub(in crate::executor) fn arrange_branch_resume_ready(&self) {
-        let record = strict_record(&self.directory);
-        let workspace = record
-            .get("workdir")
-            .and_then(Value::as_str)
-            .filter(|workspace| !workspace.is_empty())
-            .expect("recorded branch workspace is nonempty");
-        fs::create_dir_all(workspace).expect("recreate branch workspace");
-        fs::write(Path::new(workspace).join("resume-ready"), "ready")
-            .expect("write branch resume prerequisite");
-        self.set_stopped();
-    }
-
     pub(in crate::executor) fn assert_finished_file(&self) {
         assert!(self
             .directory
@@ -435,14 +430,6 @@ impl AttemptPin {
         assert!(store
             .publish_blob_if_absent("bin/lib/common.sh", b"VALUE='saved-edited'\n")
             .expect("publish edited saved script helper"));
-    }
-
-    pub(in crate::executor) fn recorded_root_branch_child_id(&self) -> String {
-        Value::Object(strict_record(&self.directory))
-            .pointer("/cursor/branches/branch/cursor_run_id")
-            .and_then(Value::as_str)
-            .expect("recorded root branch child ID is a string")
-            .to_owned()
     }
 
     pub(in crate::executor) fn definition_mirror(&self) -> Vec<u8> {
@@ -464,12 +451,6 @@ impl AttemptPin {
         RecordSnapshot { bytes }
     }
 
-    pub(in crate::executor) fn set_stopped(&self) {
-        let mut record = strict_record(&self.directory);
-        record.insert("status".into(), json!("stopped"));
-        durable::write_state(&self.directory, &record).expect("write stopped status");
-    }
-
     pub(in crate::executor) fn seed_selection_profile(&self, profile: Option<&str>) {
         let mut record = strict_record(&self.directory);
         match profile {
@@ -488,68 +469,6 @@ impl AttemptPin {
         assert_eq!(record.get("model_selection_profile"), Some(&Value::Null));
     }
 
-    pub(in crate::executor) fn enclosing_values(
-        &self,
-        scout: &str,
-        implement: &str,
-    ) -> EnclosingValues {
-        let record = strict_record(&self.directory);
-        let model = record
-            .get("enclosing_model")
-            .expect("saved enclosing model");
-        let task_models = record
-            .get("enclosing_task_models")
-            .expect("saved enclosing task models");
-        assert_eq!(task_models["Scout"], scout);
-        assert_eq!(task_models["Implement"], implement);
-        EnclosingValues {
-            model: model.clone(),
-            task_models: task_models.clone(),
-        }
-    }
-
-    pub(in crate::executor) fn assert_history(&self, snapshots: &[&[u8]]) {
-        let record = strict_record(&self.directory);
-        let history = record
-            .get("definition_history")
-            .and_then(Value::as_array)
-            .expect("definition history is an array");
-        assert_eq!(history.len(), snapshots.len());
-        assert!(!history.is_empty(), "definition history is nonempty");
-        let store = FileSystemStateStore::from_path(self.directory.clone());
-        let mut ids = BTreeSet::new();
-        let mut predecessor = Value::Null;
-        for (entry, expected) in history.iter().zip(snapshots) {
-            let entry = entry.as_object().expect("history entry is an object");
-            let id = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .expect("revision ID is a string");
-            assert!(ids.insert(id), "duplicate revision ID: {id}");
-            assert_eq!(entry.get("predecessor"), Some(&predecessor));
-            assert_eq!(
-                crate::executor::state::read_definition_archive(&store, id)
-                    .expect("read immutable revision"),
-                *expected
-            );
-            predecessor = Value::String(id.to_owned());
-        }
-        assert_eq!(record.get("definition_revision"), Some(&predecessor));
-    }
-
-    pub(in crate::executor) fn assert_nonempty_materialized_history(&self) {
-        let store = FileSystemStateStore::from_path(self.directory.clone());
-        let tree = materialize_history(&store);
-        let history = tree
-            .get("progress_history")
-            .and_then(Value::as_array)
-            .expect("materialized progress history is an array");
-        assert!(
-            !history.is_empty(),
-            "materialized progress history is nonempty"
-        );
-    }
-
     pub(in crate::executor) fn seed_acceptance_history(&self) {
         fs::write(
             self.directory.join("artifacts/acceptance-history"),
@@ -564,64 +483,6 @@ impl AttemptPin {
                 .expect("read acceptance history"),
             ACCEPTANCE_HISTORY
         );
-    }
-
-    pub(in crate::executor) fn stop_at_gate(&self, frame: Value) {
-        let mut record = strict_record(&self.directory);
-        record.insert("status".into(), json!("stopped"));
-        durable::write_state(&self.directory, &record).expect("write stopped state");
-        record.insert("stage".into(), json!("gate"));
-        record.insert("cursor".into(), frame);
-        durable::write_state(&self.directory, &record).expect("write gate cursor");
-    }
-
-    pub(in crate::executor) fn seed_misleading_hints_at_gate(&self) {
-        let mut record = strict_record(&self.directory);
-        assert_eq!(
-            record
-                .get("cursor")
-                .and_then(|cursor| cursor.pointer("/child/name")),
-            Some(&json!("gate"))
-        );
-        record.insert("stage".into(), json!("wrong-stage"));
-        record.insert("sub_stage".into(), json!("wrong-leaf"));
-        record.insert("model_stage_path".into(), json!("wrong/path"));
-        record.insert("active_sequence".into(), json!(["wrong-sequence"]));
-        durable::write_state(&self.directory, &record).expect("write misleading hints");
-    }
-
-    pub(in crate::executor) fn recorded_branch_child_id(&self) -> String {
-        strict_record(&self.directory)
-            .get("cursor")
-            .and_then(|cursor| cursor.pointer("/child/branches/branch/cursor_run_id"))
-            .and_then(Value::as_str)
-            .expect("recorded branch child ID is a string")
-            .to_owned()
-    }
-
-    pub(in crate::executor) fn rejection_fixture(&self) -> RejectionFixture {
-        RejectionFixture {
-            directory: self.directory.clone(),
-            original: strict_record(&self.directory),
-        }
-    }
-}
-
-impl RejectionFixture {
-    pub(in crate::executor) fn missing_cursor(&self) {
-        let mut record = self.original.clone();
-        record.remove("cursor");
-        durable::write_state(&self.directory, &record).expect("write missing cursor");
-    }
-
-    pub(in crate::executor) fn malformed_cursor(&self) {
-        let mut record = self.original.clone();
-        record.insert("cursor".into(), json!({"malformed": true}));
-        durable::write_state(&self.directory, &record).expect("write malformed cursor");
-    }
-
-    pub(in crate::executor) fn original_cursor(&self) {
-        durable::write_state(&self.directory, &self.original).expect("restore original record");
     }
 }
 

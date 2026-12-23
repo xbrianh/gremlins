@@ -2,7 +2,8 @@
 use serde_json::{Map, Value};
 
 use crate::executor::state::contracts::{
-    CheckpointAppend, CheckpointSnapshot, LockedNamespace, ReservedStream, StateError, StateStore,
+    CheckpointAppend, CheckpointObservation, CheckpointSnapshot, LockedNamespace, ReservedStream,
+    StateError, StateStore,
 };
 
 const CHECKPOINT: &str = "progress_history_bytes";
@@ -61,8 +62,14 @@ pub(in crate::executor) fn read_planning_state(
 
 /// Observe the same backing without allowing failed provenance to escape.
 pub(in crate::executor) fn materialize(store: &dyn StateStore) -> Map<String, Value> {
+    materialize_observation(store.observe_checkpoint())
+}
+
+pub(super) fn materialize_observation(
+    observation: Result<Box<dyn CheckpointObservation + '_>, StateError>,
+) -> Map<String, Value> {
     let (mut state, bytes) = {
-        let Ok(observation) = store.observe_checkpoint() else {
+        let Ok(observation) = observation else {
             return Map::new();
         };
         let Ok(state) = observation.checkpoint().decode_object() else {
