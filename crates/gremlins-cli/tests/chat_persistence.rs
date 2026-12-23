@@ -5,8 +5,11 @@
 mod scripted_peer;
 use scripted_peer::scripted_peer;
 
-use gremlins::{events::EventKind, executor::socket, log_record::LogRecord};
-use serde_json::{json, Value};
+use gremlins::{
+    events::EventKind, executor::socket, log_record::LogRecord,
+    store_test_support::capture_cli_chat,
+};
+use serde_json::json;
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -132,11 +135,11 @@ async fn session_chat_persists_stopped_state_and_run_logs_after_close() {
         assert_eq!(reply["type"], "ok", "{reply}");
         assert_eq!(reply["chat_run_id"], id);
 
-        let dir = state_root.join(format!("{id}-0001"));
+        let observation = capture_cli_chat(&root, id);
         // Wait for actual producer output, rather than racing closure against startup.
         let done_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
-            let log = fs::read_to_string(dir.join("log"));
+            let log = observation.log();
             if log.as_deref().unwrap_or_default()
                 .lines()
                 .filter_map(|line| LogRecord::decode(line).ok())
@@ -146,9 +149,9 @@ async fn session_chat_persists_stopped_state_and_run_logs_after_close() {
             }
             assert!(
                 tokio::time::Instant::now() < done_deadline,
-                "missing Done containing chat-persistence-reply in {}: log={log:?}; state={:?}; daemon_status={:?}",
-                dir.display(),
-                fs::read_to_string(dir.join("state.json")),
+                "missing Done containing chat-persistence-reply in run {}: log={log:?}; state={:?}; daemon_status={:?}",
+                id,
+                observation.checkpoint_diagnostic(),
                 daemon.0.try_wait(),
             );
             sleep(Duration::from_millis(20)).await;
@@ -164,11 +167,11 @@ async fn session_chat_persists_stopped_state_and_run_logs_after_close() {
             }
             sleep(Duration::from_millis(20)).await;
         };
-        let state: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
-        assert_eq!(state["kind"], "chat");
-        assert_eq!(state["status"], "stopped");
-        assert!(dir.join("finished").exists());
-        let blob = fs::read_to_string(dir.join("log")).unwrap();
+        let (kind, status) = observation.kind_status();
+        assert_eq!(kind, "chat");
+        assert_eq!(status, "stopped");
+        assert!(observation.finished());
+        let blob = observation.log().unwrap();
         let records: Vec<LogRecord> = blob.lines().map(|line| LogRecord::decode(line).unwrap()).collect();
         assert!(records.iter().any(|record| {
             record.corr_id.run() == Some(id)

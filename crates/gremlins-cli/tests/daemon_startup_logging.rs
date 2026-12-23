@@ -1,7 +1,9 @@
 //! Real CLI auto-start, command output persistence, and daemon/run isolation.
 #![cfg(unix)]
 
-use gremlins::{events::EventKind, log_record::LogRecord};
+use gremlins::{
+    events::EventKind, log_record::LogRecord, store_test_support::poll_cli_startup_log,
+};
 use std::{
     fs,
     path::Path,
@@ -73,14 +75,9 @@ fn real_startup_and_command_lines_are_persisted_once() {
     );
     let state_root = root.path().join("state");
     let deadline = Instant::now() + Duration::from_secs(30);
-    let state_dir = loop {
-        let finished = fs::read_dir(&state_root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| path.join("finished").exists());
-        if let Some(path) = finished {
-            break path;
+    let observation = loop {
+        if let Some(observation) = poll_cli_startup_log(&root) {
+            break observation;
         }
         assert!(Instant::now() < deadline, "run did not finish");
         std::thread::sleep(Duration::from_millis(20));
@@ -121,8 +118,8 @@ fn real_startup_and_command_lines_are_persisted_once() {
         !daemon.contains(" DEBUG "),
         "default threshold leaked debug: {daemon}"
     );
-    let records: Vec<_> = fs::read_to_string(state_dir.join("log"))
-        .unwrap()
+    let records: Vec<_> = observation
+        .log()
         .lines()
         .map(|line| LogRecord::decode(line).unwrap())
         .collect();

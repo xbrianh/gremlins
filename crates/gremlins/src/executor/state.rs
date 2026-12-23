@@ -142,6 +142,8 @@ pub(in crate::executor) use query_fixture::{
     status_query_fixture, QueryDiskEvidence,
 };
 #[cfg(feature = "store-test-support")]
+pub(crate) mod cli_fixture;
+#[cfg(feature = "store-test-support")]
 pub(crate) mod prefetch_fixture;
 #[cfg(feature = "store-test-support")]
 mod replay_fixture;

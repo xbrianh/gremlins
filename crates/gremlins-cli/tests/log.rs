@@ -1,7 +1,9 @@
 //! Store-backed CLI logs remain readable after the executor has exited.
 #![cfg(unix)]
 
-use gremlins::{events::EventKind, log_record::LogRecord};
+use gremlins::{
+    events::EventKind, log_record::LogRecord, store_test_support::poll_cli_finished_log,
+};
 use std::{fs, path::Path, process::Command, time::Duration};
 use tokio::time::{sleep, timeout};
 
@@ -56,22 +58,18 @@ async fn finished_run_log_matches_blob_without_daemon() {
         String::from_utf8_lossy(&launch.stderr)
     );
     let state_root = root.path().join("state");
-    let state_dir = timeout(Duration::from_secs(30), async {
+    let fixture = timeout(Duration::from_secs(30), async {
         loop {
-            for entry in fs::read_dir(&state_root).unwrap() {
-                let path = entry.unwrap().path();
-                if path.join("finished").exists() {
-                    return path;
-                }
+            if let Some(fixture) = poll_cli_finished_log(&root) {
+                return fixture;
             }
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("test run did not finish");
-    let state: serde_json::Value =
-        serde_json::from_slice(&fs::read(state_dir.join("state.json")).unwrap()).unwrap();
-    let id = state["id"].as_str().unwrap();
+    let id = fixture.id();
+    let id = id.as_str();
     // Include a chat-stream event even though this fixture uses an exec stage.
     let stream = LogRecord {
         ts: 1234,
@@ -83,17 +81,8 @@ async fn finished_run_log_matches_blob_without_daemon() {
             text: "streamed text".into(),
         },
     };
-    use std::io::Write;
-    writeln!(
-        fs::OpenOptions::new()
-            .append(true)
-            .open(state_dir.join("log"))
-            .unwrap(),
-        "{}",
-        serde_json::to_string(&stream).unwrap()
-    )
-    .unwrap();
-    let blob = fs::read_to_string(state_dir.join("log")).unwrap();
+    let observation = fixture.append(&stream);
+    let blob = observation.log();
     let expected: Vec<LogRecord> = blob
         .lines()
         .map(|line| LogRecord::decode(line).unwrap())

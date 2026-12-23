@@ -1,12 +1,16 @@
 //! Persisted CLI queries and maintenance work without an executor socket.
 #![cfg(unix)]
 
+use gremlins::store_test_support::{
+    seed_cli_crashed, seed_cli_land_committed, seed_cli_land_null, seed_cli_land_numeric,
+    seed_cli_listing, seed_cli_query, seed_cli_running,
+};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs, io,
     os::unix::net::UnixListener,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -33,23 +37,6 @@ fn success(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn fixture(root: &Path, id: &str, extra: Value) -> PathBuf {
-    let dir = root.join("state").join(format!("{id}-0001"));
-    fs::create_dir_all(&dir).unwrap();
-    let mut state = json!({
-        "id": id, "status": "done", "kind": "fixture",
-        "cursor": {"name": "produce", "type": "exec", "done": true},
-        "project_root": root, "started_at": "2026-01-01T00:00:00Z",
-        "attempt": "0001", "exit_code": 0
-    });
-    state
-        .as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().unwrap().clone());
-    fs::write(dir.join("state.json"), state.to_string()).unwrap();
-    dir
 }
 
 struct SocketProbe {
@@ -119,12 +106,7 @@ fn fields(text: &str) -> BTreeMap<&str, &str> {
 #[test]
 fn finished_status_and_info_preserve_keys_and_exit_code_without_socket() {
     let root = tempfile::tempdir().unwrap();
-    let dir = fixture(
-        root.path(),
-        "gr-query-fixture",
-        json!({"exit_code": 7, "pid": 123, "ended_at": "end"}),
-    );
-    fs::write(dir.join("finished"), "").unwrap();
+    seed_cli_query(&root);
     let probe = SocketProbe::bind(&root.path().join("state/executor.sock"));
     let status = success(cli(root.path(), &["gr-query-fixture"]));
     let status = fields(&status);
@@ -190,12 +172,8 @@ fn persisted_crashed_status_info_and_listing_without_socket() {
     let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
-    let dir = fixture(
-        root.path(),
-        "gr-crashed-fixture",
-        json!({"status": "running", "pid": pid, "exit_code": null}),
-    );
-    let before = fs::read(dir.join("state.json")).unwrap();
+    let evidence = seed_cli_crashed(&root, pid);
+    let before = evidence.read_checkpoint();
     let probe = SocketProbe::bind(&root.path().join("state/executor.sock"));
     let status = success(cli(root.path(), &["gr-crashed-fixture"]));
     assert!(status.contains("status:        orphan"), "{status}");
@@ -215,17 +193,13 @@ fn persisted_crashed_status_info_and_listing_without_socket() {
         0,
         "persisted queries contacted the executor"
     );
-    assert_eq!(fs::read(dir.join("state.json")).unwrap(), before);
+    assert_eq!(evidence.read_checkpoint(), before);
 }
 
 #[test]
 fn persisted_running_remains_running_without_socket() {
     let root = tempfile::tempdir().unwrap();
-    fixture(
-        root.path(),
-        "gr-running-fixture",
-        json!({"status": "running", "exit_code": null}),
-    );
+    seed_cli_running(&root);
     let info: Value =
         serde_json::from_str(&success(cli(root.path(), &["info", "gr-running-fixture"]))).unwrap();
     assert_eq!(info["status"], "running");
@@ -238,39 +212,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
     let root = tempfile::tempdir().unwrap();
     let other = root.path().join("other");
     fs::create_dir(&other).unwrap();
-    fixture(
-        root.path(),
-        "gr-local-fixture",
-        json!({
-            "started_at": "2026-01-01T10:00:00Z",
-            "ended_at": "2026-01-01T10:01:34Z",
-            "metadata": {"cli": {"launch_cmd": "gremlins launch fixture"}},
-            "token_usage": {"prompt_tokens": 60000, "completion_tokens": 2000, "reasoning_tokens": 500, "cached_input_tokens": 40000, "cache_creation_input_tokens": 10000, "turns": 3}
-        }),
-    );
-    fixture(
-        root.path(),
-        "gr-other-fixture",
-        json!({"project_root": other, "started_at": "2026-01-01T09:00:00Z"}),
-    );
-    fixture(
-        root.path(),
-        "gr-second-fixture",
-        json!({
-            "started_at": "2026-01-01T11:00:00Z",
-            "token_usage": {"prompt_tokens": 60000, "cached_input_tokens": 40000}
-        }),
-    );
-    fixture(
-        root.path(),
-        "gr-zero-fixture",
-        json!({
-            "started_at": "2026-01-01T08:00:00Z",
-            "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0}
-        }),
-    );
-    let closed = fixture(root.path(), "gr-closed-fixture", json!({}));
-    fs::write(closed.join("closed"), "").unwrap();
+    seed_cli_listing(&root);
     let all = success(cli(root.path(), &["ls"]));
     fn cells(line: &str) -> Vec<&str> {
         line.split("  ")
@@ -332,13 +274,9 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
 
 #[test]
 fn land_definition_rejects_malformed_revision_with_original_error() {
-    for revision in [Value::Null, json!(42)] {
+    for seed in [seed_cli_land_null, seed_cli_land_numeric] {
         let root = tempfile::tempdir().unwrap();
-        fixture(
-            root.path(),
-            "land-invalid",
-            json!({"definition_revision": revision}),
-        );
+        seed(&root);
         let output = cli(root.path(), &["land", "land-invalid"]);
         assert!(!output.status.success());
         assert_eq!(
@@ -351,19 +289,7 @@ fn land_definition_rejects_malformed_revision_with_original_error() {
 #[test]
 fn land_uses_committed_revision() {
     let root = tempfile::tempdir().unwrap();
-    let dir = fixture(
-        root.path(),
-        "gr-land-fixture",
-        json!({"definition_revision": "committed"}),
-    );
-    let definition = json!({"default_model": "openai/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
-    fs::create_dir(dir.join("definition-revisions")).unwrap();
-    fs::write(
-        dir.join("definition-revisions/committed.json"),
-        definition.to_string(),
-    )
-    .unwrap();
-    fs::write(dir.join("definition.json"), "stale invalid alias").unwrap();
+    seed_cli_land_committed(&root);
     assert_eq!(
         success(cli(root.path(), &["land", "gr-land-fixture"])),
         "landed"

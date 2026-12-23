@@ -1,10 +1,14 @@
 //! Persisted fixtures for cross-crate query tests. Serialization details stay here.
 use crate::definition::StaticDefinition;
 use crate::executor::gremlin::RunUsage;
-use crate::executor::state::{write_first_entry_finished_marker, write_first_entry_record};
-use serde_json::{json, Map, Value};
-
+use crate::executor::state::{
+    cli_fixture, write_first_entry_finished_marker, write_first_entry_record,
+};
 use crate::executor::{gremlin::Gremlin, state::watch_fixture};
+use crate::log_record::LogRecord;
+use serde_json::{json, Map, Value};
+use std::io::{self, Write};
+use tempfile::TempDir;
 
 /// Append one serialized usage line to the initialized worker's log.
 pub fn append_watch_usage(gremlin: &Gremlin, bytes: &[u8]) {
@@ -303,4 +307,217 @@ pub fn persist_info_active_done() {
 /// Verify that querying the done run left both saved invocations unchanged.
 pub fn assert_info_active_entries_saved() {
     crate::executor::state::assert_info_active_entries_saved(&info_active_entries());
+}
+
+/// Seed the finished persisted CLI query observation.
+pub fn seed_cli_query(root: &TempDir) {
+    seed_cli_checkpoint(
+        root,
+        "gr-query-fixture",
+        json!({"exit_code": 7, "pid": 123, "ended_at": "end"}),
+    )
+    .finish();
+}
+
+/// Seed the running persisted CLI query observation without a PID.
+pub fn seed_cli_running(root: &TempDir) {
+    seed_cli_checkpoint(
+        root,
+        "gr-running-fixture",
+        json!({"status": "running", "exit_code": null}),
+    );
+}
+
+/// A fresh-read capability for the crashed CLI query checkpoint.
+pub struct CliCrashedEvidence<'a> {
+    location: cli_fixture::Location<'a>,
+}
+
+/// Opaque checkpoint bytes, usable only as equality evidence.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CliCheckpointBytes(Vec<u8>);
+
+impl CliCrashedEvidence<'_> {
+    /// Read the checkpoint again, failing if it is missing or unreadable.
+    pub fn read_checkpoint(&self) -> CliCheckpointBytes {
+        CliCheckpointBytes(self.location.checkpoint())
+    }
+}
+
+/// Seed the crashed observation using the test's reaped child PID.
+pub fn seed_cli_crashed(root: &TempDir, pid: u32) -> CliCrashedEvidence<'_> {
+    CliCrashedEvidence {
+        location: seed_cli_checkpoint(
+            root,
+            "gr-crashed-fixture",
+            json!({"status": "running", "pid": pid, "exit_code": null}),
+        )
+        .into_location(),
+    }
+}
+
+/// Seed the ordered listing observations, including the closed run.
+pub fn seed_cli_listing(root: &TempDir) {
+    seed_cli_checkpoint(
+        root,
+        "gr-local-fixture",
+        json!({
+            "started_at": "2026-01-01T10:00:00Z",
+            "ended_at": "2026-01-01T10:01:34Z",
+            "metadata": {"cli": {"launch_cmd": "gremlins launch fixture"}},
+            "token_usage": {"prompt_tokens": 60000, "completion_tokens": 2000, "reasoning_tokens": 500, "cached_input_tokens": 40000, "cache_creation_input_tokens": 10000, "turns": 3}
+        }),
+    );
+    seed_cli_checkpoint(
+        root,
+        "gr-other-fixture",
+        json!({"project_root": root.path().join("other"), "started_at": "2026-01-01T09:00:00Z"}),
+    );
+    seed_cli_checkpoint(
+        root,
+        "gr-second-fixture",
+        json!({
+            "started_at": "2026-01-01T11:00:00Z",
+            "token_usage": {"prompt_tokens": 60000, "cached_input_tokens": 40000}
+        }),
+    );
+    seed_cli_checkpoint(
+        root,
+        "gr-zero-fixture",
+        json!({
+            "started_at": "2026-01-01T08:00:00Z",
+            "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0}
+        }),
+    );
+    seed_cli_checkpoint(root, "gr-closed-fixture", json!({})).close();
+}
+
+/// Seed the explicitly null committed revision rejected by Land.
+pub fn seed_cli_land_null(root: &TempDir) {
+    seed_cli_checkpoint(root, "land-invalid", json!({"definition_revision": null}));
+}
+
+/// Seed the numeric committed revision rejected by Land.
+pub fn seed_cli_land_numeric(root: &TempDir) {
+    seed_cli_checkpoint(root, "land-invalid", json!({"definition_revision": 42}));
+}
+
+/// Seed the committed Land definition and its stale invalid alias.
+pub fn seed_cli_land_committed(root: &TempDir) {
+    let location = seed_cli_checkpoint(
+        root,
+        "gr-land-fixture",
+        json!({"definition_revision": "committed"}),
+    );
+    let definition = json!({"default_model": "openai/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
+    location.install_committed_definition(definition.to_string().as_bytes());
+}
+
+fn seed_cli_checkpoint<'a>(root: &'a TempDir, id: &str, extra: Value) -> cli_fixture::Seeded<'a> {
+    let mut state = json!({
+        "id": id, "status": "done", "kind": "fixture",
+        "cursor": {"name": "produce", "type": "exec", "done": true},
+        "project_root": root.path(), "started_at": "2026-01-01T00:00:00Z",
+        "attempt": "0001", "exit_code": 0
+    });
+    state
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    cli_fixture::seed_checkpoint(root, id, state.to_string().as_bytes())
+}
+
+pub use cli_fixture::CheckpointDiagnostic;
+
+/// Fresh observations of the first attempt belonging to a live Chat session.
+pub struct CliChatObservation<'a> {
+    location: cli_fixture::Location<'a>,
+}
+
+pub fn capture_cli_chat<'a>(root: &'a TempDir, id: &str) -> CliChatObservation<'a> {
+    CliChatObservation {
+        location: cli_fixture::Location::first(root, id),
+    }
+}
+
+impl CliChatObservation<'_> {
+    pub fn log(&self) -> io::Result<String> {
+        self.location.log()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.location.finished()
+    }
+
+    pub fn checkpoint_diagnostic(&self) -> CheckpointDiagnostic {
+        self.location.checkpoint_diagnostic()
+    }
+
+    pub fn kind_status(&self) -> (String, String) {
+        let state: Value = serde_json::from_slice(&self.location.checkpoint()).unwrap();
+        (
+            state["kind"].as_str().unwrap().to_owned(),
+            state["status"].as_str().unwrap().to_owned(),
+        )
+    }
+}
+
+/// Fresh marker and log observations for the live threshold scenario.
+pub struct CliLevelObservation<'a> {
+    location: cli_fixture::Location<'a>,
+}
+
+pub fn capture_cli_level<'a>(root: &'a TempDir, id: &str) -> CliLevelObservation<'a> {
+    CliLevelObservation {
+        location: cli_fixture::Location::first(root, id),
+    }
+}
+
+impl CliLevelObservation<'_> {
+    pub fn finished(&self) -> bool {
+        self.location.finished()
+    }
+
+    pub fn log(&self) -> io::Result<String> {
+        self.location.log()
+    }
+}
+
+/// The first completed entry in the strict log scenario, retained without reads.
+pub struct CliFinishedLog<'a> {
+    location: cli_fixture::FinishedLog<'a>,
+}
+
+pub fn poll_cli_finished_log(root: &TempDir) -> Option<CliFinishedLog<'_>> {
+    cli_fixture::poll_finished_log(root).map(|location| CliFinishedLog { location })
+}
+
+impl<'a> CliFinishedLog<'a> {
+    pub fn id(&self) -> String {
+        let state: Value = serde_json::from_slice(&self.location.checkpoint()).unwrap();
+        state["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Append the scenario's structured stream record, then surrender write access.
+    pub fn append(self, record: &LogRecord) -> CliLogObservation<'a> {
+        let (location, mut log) = self.location.append_log();
+        writeln!(log, "{}", serde_json::to_string(record).unwrap()).unwrap();
+        drop(log);
+        CliLogObservation { location }
+    }
+}
+
+/// Read-only access to the exact run log selected by a completion scan.
+pub struct CliLogObservation<'a> {
+    location: cli_fixture::Location<'a>,
+}
+
+impl CliLogObservation<'_> {
+    pub fn log(&self) -> String {
+        self.location.log().unwrap()
+    }
+}
+
+pub fn poll_cli_startup_log(root: &TempDir) -> Option<CliLogObservation<'_>> {
+    cli_fixture::poll_startup_log(root).map(|location| CliLogObservation { location })
 }
