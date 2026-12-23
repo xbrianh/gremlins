@@ -13,8 +13,8 @@ use super::token_provider::SERVICE_PRINCIPAL_VARIABLES;
 
 pub use super::foundry::{Auth, Protocol};
 pub use super::foundry_discovery::{
-    account, deployments, resources, subscriptions, Account, Deployment, Resource, Subscription,
-    Unavailable,
+    account, deployments, resources, subscriptions, Account, Deployment, NonChatDeployment,
+    Resource, Subscription, Unavailable,
 };
 
 pub fn normalize_endpoint(input: &str) -> Result<String, String> {

@@ -101,8 +101,11 @@ gremlins auth foundry login
 Configure one Microsoft Foundry resource for Claude and GPT deployments through
 Entra ID with this interactive setup command.
 
-Setup uses Azure CLI to discover subscriptions, resources, and deployments. If
-needed, it offers to run `az login`. Discovery requires permission to **list**
+Setup uses Azure CLI to discover subscriptions, resources, and deployments.
+Discovery offers only deployments with chat completion and lists the others as
+not offered, with their enabled capabilities. Pickers accept names or numbers;
+subscriptions also accept IDs, and deployments accept a comma-separated mix or
+`all`. If needed, setup offers to run `az login`. Discovery requires permission to **list**
 those Azure resources; inference permission alone may not allow discovery. Without
 Azure CLI or listing access, enter the endpoint, deployment names, protocols, and
 authentication mode manually using the Azure / Microsoft Foundry portal. Manual

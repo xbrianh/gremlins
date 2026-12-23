@@ -1,11 +1,12 @@
 //! Read-only Azure CLI discovery for Foundry setup.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::process::Command;
 
 use serde::Deserialize;
 
-use super::foundry::{protocol_for_format, resource_endpoint, Protocol};
+use super::foundry::{non_chat_capabilities, protocol_for_format, resource_endpoint, Protocol};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Account {
@@ -36,6 +37,12 @@ pub struct Deployment {
     pub model_version: String,
     pub format: String,
     pub protocol: Option<Protocol>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct NonChatDeployment {
+    pub name: String,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -131,7 +138,7 @@ pub fn deployments(
     subscription: &str,
     group: &str,
     name: &str,
-) -> Result<Vec<Deployment>, Unavailable> {
+) -> Result<(Vec<Deployment>, Vec<NonChatDeployment>), Unavailable> {
     parse_deployments(&run(&[
         "cognitiveservices",
         "account",
@@ -234,6 +241,8 @@ struct DeploymentJson {
 #[derive(Deserialize)]
 struct DeploymentProperties {
     model: ModelJson,
+    #[serde(default)]
+    capabilities: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -246,21 +255,31 @@ struct ModelJson {
     format: String,
 }
 
-fn parse_deployments(json: &[u8]) -> Result<Vec<Deployment>, Unavailable> {
+fn parse_deployments(
+    json: &[u8],
+) -> Result<(Vec<Deployment>, Vec<NonChatDeployment>), Unavailable> {
     let raw: Vec<DeploymentJson> = parse(json)?;
-    Ok(raw
-        .into_iter()
-        .map(|item| {
-            let model = item.properties.model;
-            Deployment {
+    let mut chat = Vec::new();
+    let mut non_chat = Vec::new();
+    for item in raw {
+        let properties = item.properties;
+        if let Some(capabilities) = non_chat_capabilities(properties.capabilities) {
+            non_chat.push(NonChatDeployment {
                 name: item.name,
-                protocol: protocol_for_format(&model.format),
-                model_name: model.name,
-                model_version: model.version,
-                format: model.format,
-            }
-        })
-        .collect())
+                capabilities,
+            });
+            continue;
+        }
+        let model = properties.model;
+        chat.push(Deployment {
+            name: item.name,
+            protocol: protocol_for_format(&model.format),
+            model_name: model.name,
+            model_version: model.version,
+            format: model.format,
+        });
+    }
+    Ok((chat, non_chat))
 }
 
 #[cfg(test)]
@@ -274,7 +293,7 @@ mod tests {
             Account(Account),
             Subscriptions(Vec<Subscription>),
             Resources(Vec<Resource>),
-            Deployments(Vec<Deployment>),
+            Deployments((Vec<Deployment>, Vec<NonChatDeployment>)),
         }
 
         for (command, fixture, expected) in [
@@ -333,33 +352,52 @@ mod tests {
             (
                 "deployments",
                 r#"[
-                    {"name":"gpt-deployment","properties":{"model":{"name":"gpt-5","version":"2025-08-07","format":"OpenAI"}}},
-                    {"name":"claude-deployment","properties":{"model":{"name":"claude-sonnet","version":"2025-09-29","format":"Anthropic"}}},
-                    {"name":"llama-deployment","properties":{"model":{"name":"llama","version":"3.3","format":"Meta"}}}
+                    {"name":"gpt-deployment","properties":{"model":{"name":"gpt-5","version":"2025-08-07","format":"OpenAI"},"capabilities":{"chatCompletion":"true"}}},
+                    {"name":"claude-deployment","properties":{"model":{"name":"claude-sonnet","version":"2025-09-29","format":"Anthropic"},"capabilities":{"agentsV2":"true","chatCompletion":"true"}}},
+                    {"name":"llama-deployment","properties":{"model":{"name":"llama","version":"3.3","format":"Meta"},"capabilities":{"chatCompletion":"TRUE"}}},
+                    {"name":"Decision-1","properties":{"model":{"name":"decision","format":"OpenAI"},"capabilities":{"area":"US","chatCompletion":"false","decision":"true"}}},
+                    {"name":"gpt-image-2","properties":{"model":{"name":"gpt-image-2","format":"OpenAI"},"capabilities":{"area":"US","imageGenerations":"true","imageEdits":"true"}}},
+                    {"name":"missing-capabilities","properties":{"model":{"name":"unknown","format":"Anthropic"}}}
                 ]"#,
-                Expected::Deployments(vec![
-                    Deployment {
-                        name: "gpt-deployment".into(),
-                        model_name: "gpt-5".into(),
-                        model_version: "2025-08-07".into(),
-                        format: "OpenAI".into(),
-                        protocol: Some(Protocol::OpenaiResponses),
-                    },
-                    Deployment {
-                        name: "claude-deployment".into(),
-                        model_name: "claude-sonnet".into(),
-                        model_version: "2025-09-29".into(),
-                        format: "Anthropic".into(),
-                        protocol: Some(Protocol::AnthropicMessages),
-                    },
-                    Deployment {
-                        name: "llama-deployment".into(),
-                        model_name: "llama".into(),
-                        model_version: "3.3".into(),
-                        format: "Meta".into(),
-                        protocol: None,
-                    },
-                ]),
+                Expected::Deployments((
+                    vec![
+                        Deployment {
+                            name: "gpt-deployment".into(),
+                            model_name: "gpt-5".into(),
+                            model_version: "2025-08-07".into(),
+                            format: "OpenAI".into(),
+                            protocol: Some(Protocol::OpenaiResponses),
+                        },
+                        Deployment {
+                            name: "claude-deployment".into(),
+                            model_name: "claude-sonnet".into(),
+                            model_version: "2025-09-29".into(),
+                            format: "Anthropic".into(),
+                            protocol: Some(Protocol::AnthropicMessages),
+                        },
+                        Deployment {
+                            name: "llama-deployment".into(),
+                            model_name: "llama".into(),
+                            model_version: "3.3".into(),
+                            format: "Meta".into(),
+                            protocol: None,
+                        },
+                    ],
+                    vec![
+                        NonChatDeployment {
+                            name: "Decision-1".into(),
+                            capabilities: vec!["decision".into()],
+                        },
+                        NonChatDeployment {
+                            name: "gpt-image-2".into(),
+                            capabilities: vec!["imageEdits".into(), "imageGenerations".into()],
+                        },
+                        NonChatDeployment {
+                            name: "missing-capabilities".into(),
+                            capabilities: vec![],
+                        },
+                    ],
+                )),
             ),
         ] {
             let json = fixture.as_bytes();

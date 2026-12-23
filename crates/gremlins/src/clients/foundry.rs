@@ -66,6 +66,26 @@ impl std::fmt::Display for Auth {
     }
 }
 
+/// Chat support is independent of the model format and protocol support.
+pub(crate) fn non_chat_capabilities(capabilities: BTreeMap<String, String>) -> Option<Vec<String>> {
+    if capabilities
+        .get("chatCompletion")
+        .is_some_and(|value| capability_enabled(value))
+    {
+        return None;
+    }
+    Some(
+        capabilities
+            .into_iter()
+            .filter_map(|(key, value)| capability_enabled(&value).then_some(key))
+            .collect(),
+    )
+}
+
+fn capability_enabled(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true")
+}
+
 pub(crate) fn protocol_for_format(format: &str) -> Option<Protocol> {
     match format {
         "Anthropic" => Some(Protocol::AnthropicMessages),

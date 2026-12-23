@@ -116,7 +116,11 @@ fn discover() -> Result<Option<Connection>, String> {
             );
         }
         let default = subscriptions.iter().position(|item| item.is_default);
-        &subscriptions[select("Subscription", subscriptions.len(), default)?]
+        let names: Vec<_> = subscriptions
+            .iter()
+            .map(|item| vec![item.name.as_str(), item.id.as_str()])
+            .collect();
+        &subscriptions[choose_item("Subscription (number, name or ID)", &names, default)?]
     };
     eprintln!("Subscription: {} ({})", subscription.name, subscription.id);
     let resources = match foundry_auth::resources(&subscription.id) {
@@ -141,17 +145,34 @@ fn discover() -> Result<Option<Connection>, String> {
             resource.endpoint
         );
     }
-    let resource = &resources[select("Resource", resources.len(), None)?];
+    let names: Vec<_> = resources
+        .iter()
+        .map(|item| vec![item.name.as_str()])
+        .collect();
+    let resource = &resources[choose_item("Resource (number or name)", &names, None)?];
     let endpoint = foundry_auth::normalize_endpoint(&resource.endpoint)?;
     let deployments = match foundry_auth::deployments(
         &subscription.id,
         &resource.resource_group,
         &resource.name,
     ) {
-        Ok(items) if !items.is_empty() => choose_deployments(&items)?,
-        Ok(_) => {
-            eprintln!("No deployments found. Enter deployment names manually for {endpoint}.");
-            manual_deployments()?
+        Ok((items, not_offered)) => {
+            if !not_offered.is_empty() {
+                let descriptions: Vec<_> = not_offered
+                    .iter()
+                    .map(|item| format!("{} ({})", item.name, item.capabilities.join(", ")))
+                    .collect();
+                eprintln!(
+                    "Not offered (no chat completion): {}",
+                    descriptions.join(", ")
+                );
+            }
+            if items.is_empty() {
+                eprintln!("No chat-capable deployments found. Enter deployment names manually for {endpoint}.");
+                manual_deployments()?
+            } else {
+                choose_deployments(&items)?
+            }
         }
         Err(error) => {
             eprintln!("Cannot list deployments: {error}. Keeping endpoint {endpoint}; enter deployments manually.");
@@ -183,25 +204,15 @@ fn choose_deployments(items: &[Deployment]) -> Result<BTreeMap<String, Protocol>
             protocol
         );
     }
+    let names: Vec<_> = items.iter().map(|item| vec![item.name.as_str()]).collect();
     loop {
-        let answer = prompt("Deployments (comma-separated numbers, or all): ")?;
-        let indices: Option<BTreeSet<usize>> = if answer.eq_ignore_ascii_case("all") {
-            Some((0..items.len()).collect())
-        } else {
-            answer
-                .split(',')
-                .map(|part| {
-                    part.trim()
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|number| *number > 0 && *number <= items.len())
-                        .map(|number| number - 1)
-                })
-                .collect()
-        };
-        let Some(indices) = indices.filter(|indices| !indices.is_empty()) else {
-            eprintln!("Choose one or more listed deployment numbers, or all.");
-            continue;
+        let answer = prompt("Deployments (numbers or names, comma-separated, or all): ")?;
+        let indices = match resolve_deployments(&answer, &names) {
+            Ok(indices) => indices,
+            Err(error) => {
+                eprintln!("{error}");
+                continue;
+            }
         };
         let mut selected = BTreeMap::new();
         for index in indices {
@@ -322,23 +333,65 @@ fn choose_value<T: Copy + std::fmt::Display>(
     }
 }
 
-fn select(label: &str, count: usize, default: Option<usize>) -> Result<usize, String> {
+fn resolve_choice(answer: &str, items: &[Vec<&str>]) -> Result<usize, String> {
+    let answer = answer.trim();
+    let lowercase = answer.to_lowercase();
+    let matches: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, names)| names.iter().any(|name| name.to_lowercase() == lowercase))
+        .map(|(index, _)| index)
+        .collect();
+    match matches.as_slice() {
+        [index] => Ok(*index),
+        [] => answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+            .filter(|&index| index < items.len())
+            .ok_or_else(|| format!("No match for: {answer}.")),
+        _ => Err(format!(
+            "Ambiguous: {answer}. Enter the number or a unique name."
+        )),
+    }
+}
+
+fn resolve_deployments(answer: &str, items: &[Vec<&str>]) -> Result<BTreeSet<usize>, String> {
+    if answer.trim().eq_ignore_ascii_case("all") {
+        return Ok((0..items.len()).collect());
+    }
+    let mut indices = BTreeSet::new();
+    let mut errors = Vec::new();
+    for part in answer.split(',') {
+        match resolve_choice(part, items) {
+            Ok(index) => {
+                indices.insert(index);
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    if errors.is_empty() {
+        Ok(indices)
+    } else {
+        Err(errors.join(" "))
+    }
+}
+
+fn choose_item(label: &str, names: &[Vec<&str>], default: Option<usize>) -> Result<usize, String> {
+    let suffix = default
+        .map(|index| format!(" [{}]", index + 1))
+        .unwrap_or_default();
     loop {
-        let suffix = default
-            .map(|index| format!(" [{}]", index + 1))
-            .unwrap_or_default();
         let answer = prompt(&format!("{label}{suffix}: "))?;
         if answer.is_empty() {
             if let Some(index) = default {
                 return Ok(index);
             }
         }
-        if let Ok(number) = answer.parse::<usize>() {
-            if number > 0 && number <= count {
-                return Ok(number - 1);
-            }
+        match resolve_choice(&answer, names) {
+            Ok(index) => return Ok(index),
+            Err(error) => eprintln!("{error}"),
         }
-        eprintln!("Enter a number from 1 to {count}.");
     }
 }
 
@@ -365,4 +418,44 @@ fn prompt(message: &str) -> Result<String, String> {
         return Err("Foundry login aborted: end of input; configuration unchanged".into());
     }
     Ok(answer.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choice_resolution_table() {
+        let subscriptions = vec![
+            vec!["Équipe", "sub-1"],
+            vec!["équipe", "sub-2"],
+            vec!["Équipe, West", "2"],
+        ];
+        let resources = vec![vec!["All"], vec!["Other"]];
+        for (items, answer, expected) in [
+            (&subscriptions, "1", 0),
+            (&subscriptions, "éQUIPE, west", 2),
+            (&subscriptions, "sub-2", 1),
+            (&subscriptions, "2", 2),
+            (&resources, "All", 0),
+        ] {
+            assert_eq!(resolve_choice(answer, items).unwrap(), expected, "{answer}");
+        }
+        let deployments = vec![vec!["GPT-Chat"], vec!["Claude-Sonnet"]];
+        for (answer, expected) in [
+            ("1, Claude-Sonnet", BTreeSet::from([0, 1])),
+            ("all", BTreeSet::from([0, 1])),
+        ] {
+            assert_eq!(
+                resolve_deployments(answer, &deployments).unwrap(),
+                expected,
+                "{answer}"
+            );
+        }
+        let error = resolve_choice("Équipe", &subscriptions).unwrap_err();
+        assert!(error.contains("Équipe"), "{error}");
+        assert!(error.to_lowercase().contains("ambigu"), "{error}");
+        let error = resolve_deployments("2, nope", &deployments).unwrap_err();
+        assert!(error.contains("nope"), "{error}");
+    }
 }
