@@ -666,6 +666,7 @@ mod tests {
         for name in ["../escape", "/absolute", "bad\0name", "nested/../escape"] {
             assert!(store.publish_blob_if_absent(name, b"bad").is_err());
             assert!(store.delete_blob(name).is_err());
+            assert!(matches!(store.read_blob(name), Err(StateError::Other(_))));
         }
         store.delete_blob("missing/parent/data").unwrap();
         assert!(store.publish_blob_if_absent("nested/data", winner).unwrap());
@@ -715,9 +716,6 @@ mod tests {
     fn blob_publication_filesystem_failures() {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        for name in ["../escape", "/absolute", "bad\0name", "nested/../escape"] {
-            assert!(store.read_blob(name).is_err());
-        }
         std::fs::create_dir(dir.path().join("nested")).unwrap();
         std::fs::write(dir.path().join("nested/data"), b"seed").unwrap();
         assert!(store
@@ -1823,9 +1821,13 @@ mod tests {
                     );
                     let checkpoint =
                         serde_json::json!({"id": "caller-chosen", "custom": [1, 2, 3]});
-                    destination
-                        .begin_initialization()
-                        .unwrap()
+                    let initialization = destination.begin_initialization().unwrap();
+                    assert!(matches!(
+                        initialization.read_checkpoint(),
+                        Err(StateError::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound
+                    ));
+                    initialization
                         .install(&serde_json::to_vec(&checkpoint).unwrap())
                         .unwrap();
                     let initialization = destination.begin_initialization().unwrap();
@@ -2802,7 +2804,8 @@ mod tests {
         let loser = serde_json::json!({"cursor":{"name":"loser"},"outputs":{}});
         let mut proposed = first.decode_object().unwrap();
         let append = prepare_history_append(&mut proposed, &winner).unwrap();
-        let winner_bytes = serde_json::to_vec(&proposed).unwrap();
+        let mut winner_bytes = serde_json::to_vec(&proposed).unwrap();
+        winner_bytes.push(b'\n');
         assert_eq!(
             store
                 .replace_checkpoint_with_append(first.version(), &winner_bytes, &append)
@@ -2956,7 +2959,6 @@ mod tests {
     #[tokio::test]
     async fn memory_store_bail_and_virtual_open() {
         let store = memory_store::MemoryStore::default();
-        store.publish_blob_if_absent("state.json", b"{}").unwrap();
         let snapshot = store.read_checkpoint().expect("read bail checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode bail checkpoint");
         candidate.insert("attempt".into(), Value::from("current"));

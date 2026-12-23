@@ -1,16 +1,17 @@
 use super::contracts::{ReservedBlob, StateError, StateStore, TOKEN_USAGE_JSONL};
 use std::path::Path;
 
+pub(super) const CHECKPOINT: &str = "state.json";
 pub(super) const REGISTRY: &str = "registry.json";
 
 pub(in crate::executor) fn checkpoint_entry_present(store: &dyn StateStore) -> bool {
-    store.exists("state.json")
+    store.exists(CHECKPOINT)
 }
 
 pub(in crate::executor) fn read_checkpoint_bytes(
     store: &dyn StateStore,
 ) -> Result<Vec<u8>, StateError> {
-    store.read_blob("state.json")
+    store.read_blob(CHECKPOINT)
 }
 
 /// An opaque diagnostic address constructed from an executor-selected suffix.

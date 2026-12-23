@@ -1,6 +1,6 @@
 //! Directoryless state store shared by tests.
 
-use super::blob_names::{replacement_blob_name, REGISTRY};
+use super::blob_names::{replacement_blob_name, CHECKPOINT, REGISTRY};
 use super::contracts::{
     check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BindingInputs,
     BindingSelection, BlockingWriters, CancellationToken, CheckpointAppend, CheckpointDestination,
@@ -23,8 +23,6 @@ use tokio::sync::{Mutex as PublicationGate, OwnedMutexGuard};
 
 #[derive(Debug, Default)]
 struct MemoryData {
-    state: Map<String, Value>,
-    checkpoint_encoding: Option<Vec<u8>>,
     blobs: HashMap<String, Vec<u8>>,
     stream_writers: std::collections::HashSet<String>,
     partial_stream_failure: Option<usize>,
@@ -41,17 +39,25 @@ enum ReplacementFault {
 
 impl MemoryData {
     fn checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
-        let bytes = match &self.checkpoint_encoding {
-            Some(bytes) => bytes.clone(),
-            None => serde_json::to_vec(&self.state)?,
-        };
+        let bytes =
+            self.blobs.get(CHECKPOINT).cloned().ok_or_else(|| {
+                StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })?;
         Ok(CheckpointSnapshot::from_bytes(bytes))
     }
 
-    fn install_checkpoint(&mut self, state: Map<String, Value>) {
-        self.state = state;
-        self.checkpoint_encoding = None;
+    fn optional_checkpoint(&self) -> Result<Map<String, Value>, StateError> {
+        match self.blobs.get(CHECKPOINT) {
+            Some(bytes) => Ok(serde_json::from_slice(bytes)?),
+            None => Ok(Map::new()),
+        }
     }
+}
+
+fn strict_checkpoint_text(bytes: &[u8]) -> Result<(), StateError> {
+    std::str::from_utf8(bytes).map(|_| ()).map_err(|error| {
+        StateError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })
 }
 
 fn read_base_registry(data: &MemoryData) -> Result<HashMap<String, String>, StateError> {
@@ -91,7 +97,6 @@ fn binary_data_uri(bytes: &[u8]) -> String {
 fn prepare_memory_fork(
     source: &MemoryData,
     selections: &[BindingSelection],
-    state: Map<String, Value>,
     encoding: &[u8],
     companions: &super::contracts::NamespaceCompanions,
 ) -> Result<MemoryData, StateError> {
@@ -101,11 +106,10 @@ fn prepare_memory_fork(
         .filter_map(|selection| selection.resolve(&registry))
         .map(|(key, binding)| (key.to_owned(), binding.to_owned()))
         .collect();
-    let mut destination = MemoryData {
-        state,
-        checkpoint_encoding: Some(encoding.to_vec()),
-        ..MemoryData::default()
-    };
+    let mut destination = MemoryData::default();
+    destination
+        .blobs
+        .insert(CHECKPOINT.into(), encoding.to_vec());
     destination
         .blobs
         .insert(REGISTRY.into(), serde_json::to_vec(&retained)?);
@@ -192,6 +196,19 @@ pub(crate) struct MemoryStore(
 
 impl Default for MemoryStore {
     fn default() -> Self {
+        let store = Self::empty();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .blobs
+            .insert(CHECKPOINT.into(), b"{}".to_vec());
+        store
+    }
+}
+
+impl MemoryStore {
+    pub(super) fn empty() -> Self {
         let backing = MemoryBacking {
             data: Arc::default(),
             writers: BlockingWriters::default(),
@@ -233,6 +250,7 @@ impl EditableCheckpoint for MemoryStore {
     fn begin_edit(&self) -> Result<Box<dyn ProtectedCheckpointEdit + '_>, StateError> {
         let data = self.0.lock().unwrap();
         let checkpoint = data.checkpoint()?;
+        strict_checkpoint_text(checkpoint.bytes())?;
         Ok(Box::new(MemoryCheckpointEdit { data, checkpoint }))
     }
 }
@@ -248,9 +266,8 @@ impl ProtectedCheckpointEdit for MemoryCheckpointEdit<'_> {
     }
 
     fn install(mut self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
-        let state: Map<String, Value> = serde_json::from_slice(bytes)?;
-        self.data.state = state;
-        self.data.checkpoint_encoding = Some(bytes.to_vec());
+        serde_json::from_slice::<Map<String, Value>>(bytes)?;
+        self.data.blobs.insert(CHECKPOINT.into(), bytes.to_vec());
         Ok(())
     }
 }
@@ -273,9 +290,8 @@ impl CheckpointInitialization for MemoryInitialization<'_> {
     }
 
     fn install(mut self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
-        let state: Map<String, Value> = serde_json::from_slice(bytes)?;
-        self.data.state = state;
-        self.data.checkpoint_encoding = Some(bytes.to_vec());
+        serde_json::from_slice::<Map<String, Value>>(bytes)?;
+        self.data.blobs.insert(CHECKPOINT.into(), bytes.to_vec());
         Ok(())
     }
 }
@@ -318,7 +334,7 @@ impl MemoryNamespace<'_> {
             || !self
                 .checkpoint
                 .version()
-                .matches(data.checkpoint()?.bytes())
+                .matches(data.blobs.get(CHECKPOINT).ok_or_else(namespace_conflict)?)
         {
             return Err(namespace_conflict());
         }
@@ -405,8 +421,8 @@ impl SuccessorPlacement for MemorySuccessorPlacement<'_> {
         let mut selection = namespace.store.2.lock().unwrap();
         let source = namespace.store.0.lock().unwrap();
         namespace.validate(&selection, &source)?;
-        let state = serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
-        let data = prepare_memory_fork(&source, selections, state, checkpoint, companions)?;
+        serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
+        let data = prepare_memory_fork(&source, selections, checkpoint, companions)?;
         let backing = MemoryBacking {
             data: Arc::new(Mutex::new(data)),
             writers: BlockingWriters::default(),
@@ -446,10 +462,11 @@ impl LockedRegistry for MemoryRegistry<'_> {
         checkpoint: Option<Map<String, Value>>,
     ) -> Result<(), StateError> {
         let registry = super::encode_registry(base)?;
+        let checkpoint = checkpoint.map(|map| serde_json::to_vec(&map)).transpose()?;
         check_writer(self.lease)?;
         self.data.blobs.insert(REGISTRY.into(), registry);
         if let Some(checkpoint) = checkpoint {
-            self.data.install_checkpoint(checkpoint);
+            self.data.blobs.insert(CHECKPOINT.into(), checkpoint);
         }
         Ok(())
     }
@@ -463,7 +480,7 @@ impl CheckpointDestination for MemoryStore {
         let data = self.0.lock().unwrap();
         check_writer(lease)?;
         let base = read_base_registry(&data)?;
-        let checkpoint = data.state.clone();
+        let checkpoint = data.optional_checkpoint()?;
         Ok((base, checkpoint, Box::new(MemoryRegistry { data, lease })))
     }
 
@@ -498,7 +515,9 @@ impl CheckpointDestination for MemoryStore {
 
 impl LockedCheckpoint for MemoryCheckpoint<'_> {
     fn read_checkpoint(&self) -> Result<Map<String, Value>, StateError> {
-        self.data.checkpoint()?.decode_object()
+        let checkpoint = self.data.checkpoint()?;
+        strict_checkpoint_text(checkpoint.bytes())?;
+        checkpoint.decode_object()
     }
 
     fn read_base_registry(&self) -> Result<HashMap<String, String>, StateError> {
@@ -511,12 +530,12 @@ impl LockedCheckpoint for MemoryCheckpoint<'_> {
         append: &CheckpointAppend,
         bytes: &[u8],
     ) -> Result<(), StateError> {
-        let next: Map<String, Value> = serde_json::from_slice(bytes)?;
+        serde_json::from_slice::<Map<String, Value>>(bytes)?;
         append.checked_end()?;
         let name = history::journal_name(append.stream())?;
         append_checkpoint_locked(&mut self.data, name, append)?;
         self.lease.check(self.cancellation)?;
-        self.data.install_checkpoint(next);
+        self.data.blobs.insert(CHECKPOINT.into(), bytes.to_vec());
         Ok(())
     }
 }
@@ -609,7 +628,7 @@ impl OpeningCandidate {
             || !self
                 .checkpoint
                 .version()
-                .matches(data.checkpoint()?.bytes())
+                .matches(data.blobs.get(CHECKPOINT).ok_or_else(namespace_conflict)?)
         {
             return Err(namespace_conflict());
         }
@@ -726,12 +745,14 @@ impl StateStore for MemoryStore {
         expected: &CheckpointVersion,
         replacement: &[u8],
     ) -> Result<CheckpointWrite, StateError> {
-        let next: Map<String, Value> = serde_json::from_slice(replacement)?;
         let mut data = self.0.lock().unwrap();
-        if !expected.matches(data.checkpoint()?.bytes()) {
+        serde_json::from_slice::<Map<String, Value>>(replacement)?;
+        let current = data.checkpoint()?;
+        current.decode_object()?;
+        if !expected.matches(current.bytes()) {
             return Ok(CheckpointWrite::Conflict);
         }
-        data.install_checkpoint(next);
+        data.blobs.insert(CHECKPOINT.into(), replacement.to_vec());
         Ok(CheckpointWrite::Applied)
     }
     fn replace_checkpoint_with_append(
@@ -740,15 +761,17 @@ impl StateStore for MemoryStore {
         replacement: &[u8],
         append: &CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError> {
-        let next: Map<String, Value> = serde_json::from_slice(replacement)?;
         append.checked_end()?;
         let name = history::journal_name(append.stream())?;
         let mut data = self.0.lock().unwrap();
-        if !expected.matches(data.checkpoint()?.bytes()) {
+        serde_json::from_slice::<Map<String, Value>>(replacement)?;
+        let current = data.checkpoint()?;
+        current.decode_object()?;
+        if !expected.matches(current.bytes()) {
             return Ok(CheckpointWrite::Conflict);
         }
         append_checkpoint_locked(&mut data, name, append)?;
-        data.install_checkpoint(next);
+        data.blobs.insert(CHECKPOINT.into(), replacement.to_vec());
         Ok(CheckpointWrite::Applied)
     }
     fn begin_durable_replacement<'a>(
@@ -766,6 +789,7 @@ impl StateStore for MemoryStore {
         Ok(ProtectedRecovery::clean())
     }
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
+        blob_names::validate_blob_name(name)?;
         self.0
             .lock()
             .unwrap()
@@ -868,23 +892,26 @@ impl StateStore for MemoryStore {
                 let mut data = shared.lock().unwrap();
                 check_writer(lease)?;
                 validate_replacements(&replacements)?;
-                let next: Map<String, Value> = serde_json::from_slice(&replacement)?;
+                serde_json::from_slice::<Map<String, Value>>(&replacement)?;
                 if let Some(attempts) = &mut data.replacement_attempts {
                     *attempts += 1;
                 }
                 let fault = data.replacement_fault.take();
                 let uncertain = matches!(fault, Some(ReplacementFault::Uncertain));
                 if let Some(ReplacementFault::Competing(checkpoint)) = fault {
-                    data.install_checkpoint(checkpoint);
+                    let bytes = serde_json::to_vec(&checkpoint)?;
+                    data.blobs.insert(CHECKPOINT.into(), bytes);
                 }
-                if !expected.matches(data.checkpoint()?.bytes()) {
+                let current = data.checkpoint()?;
+                current.decode_object()?;
+                if !expected.matches(current.bytes()) {
                     return Ok(CheckpointWrite::Conflict);
                 }
                 for companion in replacements {
                     let name = replacement_blob_name(companion.blob())?;
                     data.blobs.insert(name.into(), companion.bytes().to_vec());
                 }
-                data.install_checkpoint(next);
+                data.blobs.insert(CHECKPOINT.into(), replacement.to_vec());
                 if uncertain {
                     return Err(StateError::Other(
                         "injected uncertain replacement durability".into(),
@@ -902,12 +929,18 @@ impl StateStore for MemoryStore {
             );
             HashMap::new()
         });
-        (base, data.state.clone())
+        (
+            base,
+            data.optional_checkpoint().unwrap_or_else(|error| {
+                log::error!("failed to parse state.json in memory: {error}");
+                Map::new()
+            }),
+        )
     }
 
     async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError> {
         let data = self.0.lock().unwrap();
-        Ok((read_base_registry(&data)?, data.state.clone()))
+        Ok((read_base_registry(&data)?, data.optional_checkpoint()?))
     }
 
     async fn observe_payload(&self) -> Result<PayloadObservation<'_>, StateError> {
@@ -959,7 +992,7 @@ impl StateStore for MemoryStore {
         blob_names::validate_blob_write_name(remove_blob)?;
         let (base, checkpoint) = {
             let data = self.0.lock().unwrap();
-            (read_base_registry(&data)?, data.state.clone())
+            (read_base_registry(&data)?, data.optional_checkpoint()?)
         };
         Ok(super::contracts::BindingSource::new(
             base,
@@ -987,8 +1020,10 @@ impl<'a> DurablePlacement<'a> for MemoryDurablePlacement<'a> {
             return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
         }
         let mut data = store.0.lock().unwrap();
-        let next: Map<String, Value> = serde_json::from_slice(replacement.checkpoint())?;
-        if !replacement.expected().matches(data.checkpoint()?.bytes()) {
+        let current = data.checkpoint()?;
+        current.decode_object()?;
+        serde_json::from_slice::<Map<String, Value>>(replacement.checkpoint())?;
+        if !replacement.expected().matches(current.bytes()) {
             return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
         }
         match replacement
@@ -1035,7 +1070,8 @@ impl<'a> DurablePlacement<'a> for MemoryDurablePlacement<'a> {
             data.blobs.insert(name, bytes.to_vec());
             data.blobs.insert("definition.json".into(), bytes.to_vec());
         }
-        data.install_checkpoint(next);
+        data.blobs
+            .insert(CHECKPOINT.into(), replacement.checkpoint().to_vec());
         if replacement.deletion().is_some() {
             data.blobs
                 .remove(super::contracts::MarkerSlot::SLOT_0.blob_name());
@@ -1054,7 +1090,7 @@ impl super::contracts::BindingStage for MemoryBindingStage {
         self: Box<Self>,
         bindings: HashMap<String, String>,
     ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>> {
-        let destination = MemoryStore::default();
+        let destination = MemoryStore::empty();
         destination.delete_blob(&self.remove_blob)?;
         let writer = destination.reserve_checkpoint_writer().await?;
         Ok(StagedBindingNamespace::new(

@@ -5,7 +5,7 @@ use super::{FileSystemStateStore, MemoryStore, StateStore};
 fn blob_listing_for_filesystem_and_memory() {
     let dir = tempfile::tempdir().unwrap();
     let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
-    let memory = MemoryStore::default();
+    let memory = MemoryStore::empty();
     for store in [&filesystem as &dyn StateStore, &memory] {
         assert!(store.list_blobs("").unwrap().is_empty());
         for name in [

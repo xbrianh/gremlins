@@ -331,6 +331,22 @@ fn publication_contract_for_filesystem_and_memory() {
                 .publish_blob_if_absent("finished", b"original")
                 .unwrap();
         }
+        let snapshot = state.read_checkpoint().unwrap();
+        let (_, predecessor) = Gremlin::decode_live_predecessor(&snapshot).unwrap();
+        let checkpoint = b" \n{ }\n";
+        let replacement = contracts::DurableCheckpointReplacement::new(
+            predecessor,
+            checkpoint.to_vec(),
+            None,
+            None,
+        );
+        assert_eq!(
+            Gremlin::publish_durable(state.begin_durable_replacement(&replacement).unwrap())
+                .unwrap(),
+            contracts::CheckpointWrite::Applied,
+        );
+        assert_eq!(state.read_checkpoint().unwrap().bytes(), checkpoint);
+        assert_eq!(state.read_blob("state.json").unwrap(), checkpoint);
         crate::executor::gremlin::publication::initialize(state.as_ref(), b"initial snapshot")
             .unwrap();
         assert!(

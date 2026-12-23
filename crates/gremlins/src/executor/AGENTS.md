@@ -659,7 +659,9 @@ Ordinary child seeding belongs to private `gremlin/binding_edits.rs`. Storage's
 required `StateStore::observe_binding_source` validates the child name then removal
 blob name before reads or effects. Its opaque `BindingSource` owns one strict base
 and raw checkpoint pair with a single-use physical continuation. Disk reads the
-strict base before the optional checkpoint; memory captures both under one guard.
+strict base before the optional checkpoint; memory decodes them in that order under
+one data guard. Only genuine checkpoint absence supplies an empty object; malformed
+present bytes fail the observation.
 Dropping this observation does no destination work. Gremlin immediately consumes
 its executor-only parts, applies Gremlin’s private `merge_outputs` once, then consumes the
 paired continuation with the complete effective map, including when empty. Storage
@@ -669,7 +671,8 @@ when present, then relocates only selected registry entries, not just selected f
 It preserves aliases, canonical suffixes, external strings and inline independence;
 source locks never span awaits. Disk rejects source aliases and may reuse a
 persisted destination; temporary sources get temporary children. Memory gets a
-fresh destination. Storage returns an opaque, non-cloneable
+fresh empty destination with no checkpoint until initialization installs one.
+Storage returns an opaque, non-cloneable
 `StagedBindingNamespace`, not initialization authority or extractable parts. It
 privately retains the complete relocated source map, reserved destination writer
 and exact `Box<dyn PreparedNamespace>`. Disk reserves the owned exact destination
@@ -702,7 +705,8 @@ interval. Installation validates a complete object and installs the supplied byt
 exactly, without predecessor validation, recovery, retries or runtime work. Drop
 publishes nothing. Separate backing operations while held can deadlock; never await.
 Filesystem uses its checkpoint advisory lock and durable file replacement; memory
-holds its original data mutex and preserves the exact encoding until a later edit.
+holds its original data mutex and installs the exact byte image into the checkpoint
+blob entry.
 Filesystem construction uses this same initializer with the supplied independent
 image, without reading old state. Only after successful initialization does a fork
 upcast the original prepared box to `StateStore`, preserving backing and writer group.
@@ -720,6 +724,19 @@ it is not a production writer or trait method. `StateStore` unifies conditional 
 I/O and the artifact registry so tests can substitute an independent memory backend.
 Checkout is executor policy, not a storage backend or forwarding store.
 
+Memory's sole live checkpoint is the `state.json` blob entry, addressed by the
+state-private key in `blob_names`. Ordinary default construction seeds exactly
+`b"{}"` once before exposing a fresh backing. Empty construction, used for fresh
+staging and deliberately absent fixtures, creates the selected backing, writer group
+and publication gate without entries. Cloning, reopening, reading, deletion and
+promotion never seed a checkpoint. Raw blob and published stream operations see and
+change this same image, including arbitrary malformed bytes; buffered stream bytes
+remain invisible. Owned snapshots retain their bytes without parsing or replay.
+Missing required reads return NotFound, while object decoding rejects malformed or
+non-object images. Exclusive edit acquisition and locked progress object reads
+retain disk's strict UTF-8 semantics. Selection and its publication gate outlive
+individual images; deleting the raw entry does not detach that backing.
+
 Private `gremlin/artifact_reads.rs::ArtifactReader` borrows only the exact retained
 `&dyn StateStore`; construction does no work and gives no write authority. Each call
 observes fresh owned base/checkpoint inputs and applies the shared merge once,
@@ -727,7 +744,9 @@ without history replay, recovery, payload probes or a cross-call snapshot promis
 `lookup_inputs` is forgiving, including on pinned disk: base and checkpoint failures
 independently contribute empty inputs. `checked_binding_inputs` is strict: base first,
 then optional checkpoint with strict object decoding; genuine absence is empty.
-Memory captures base and raw state under one data guard, released before I/O or await.
+Memory reads the base first and decodes the optional checkpoint second under one
+data guard, released before payload I/O or await. Forgiving reads independently
+tolerate each failed input; strict reads tolerate only genuine checkpoint absence.
 
 Payload and metadata observations each pair their inputs with a borrow of the same
 physical reader. Only `ArtifactReader` consumes them; their separate access traits
@@ -865,14 +884,17 @@ equality or both strings beginning with the existing binary prefix, without deco
 or lookups. Storage never decides how an edit changes run outputs.
 
 Memory holds its exact shared data mutex, checks the lease after locking, reads the
-strict base, then clones raw state. Neither lineage gates, selection locks nor
+strict base, then strictly decodes the optional checkpoint from its byte image.
+Neither lineage gates, selection locks nor
 observed versions authorize the edit. The guard remains held through the inline-slot
 decision and installation. There is no separate registry or payload map: the base
 is the registry blob. Both stores use one state-private full string-registry encoder
 through `Map<String, Value>`. All fallible preparation precedes one final check of
-the original lease immediately before mutation. Memory inserts the registry blob
-and calls `install_checkpoint` only for `Some`, under the same guard; `None` preserves
-the exact prior checkpoint encoding. Read, planning, encoding and admission failures
+the original lease immediately before mutation. Memory encodes both the registry
+and any supplied checkpoint map before that check, then inserts the registry blob
+followed by the optional checkpoint image under the same guard, without another
+fallible step or cancellation check. `None` preserves absence or the exact prior
+checkpoint bytes. Read, planning, encoding and admission failures
 install neither image.
 `state/blob_names.rs` alone owns the physical reservation: generic
 `publish_blob_if_absent`, `delete_blob` and `append_stream` reject the base registry
@@ -1042,7 +1064,8 @@ before rename clean staging automatically; post-rename errors propagate unchange
 Memory publication stages absolute file sources as self-contained binary data URIs,
 percent-escaping every byte with uppercase hex; non-file strings pass through
 unchanged. One borrowed data guard spans raw and checked base reads, append and
-final lease/token admission before installing the decoded checkpoint. It shares
+final lease/token admission before installing the exact supplied checkpoint bytes.
+An uncommitted appended suffix is not rolled back on admission failure. It shares
 the conditional append helper and never acquires filesystem destination locks.
 Append or checkpoint durability failure propagates immediately, may leave an ignored
 suffix, and does not promise rollback. Entry and completion share the owner's
@@ -1199,7 +1222,9 @@ empty request, merges once and passes only selected requested bindings plus the
 original ordered slice (including repetitions) to the paired access. Storage reads
 a strict base on all backings. Ordinary disk then tolerates checkpoint failures,
 retaining raw base I/O errors; pinned disk requires a strict checkpoint and boxes
-`StateError`. Memory observes its guarded base and raw state together. Disk retains
+`StateError`. Memory strictly reads the base first and then the optional checkpoint
+under the same data guard; only genuine checkpoint absence supplies an empty map.
+Disk retains
 the requested-key local classification and pinned regular-file pass before external
 metadata. Missing/nonregular files contribute nothing; other errors fail the batch.
 Metadata follows symlinks where allowed, never reads payloads or probes unrequested
