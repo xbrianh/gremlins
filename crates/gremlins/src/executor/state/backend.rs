@@ -7,8 +7,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
-use super::contracts::{EditableCheckpoint, StateError, StateStore};
+use super::contracts::EditableCheckpoint;
+use super::contracts::{StateError, StateStore};
 use super::filesystem::FileSystemStateStore;
 
 type Store = Box<dyn StateStore + Send + Sync>;
@@ -41,35 +43,116 @@ fn open_registered(gremlin_id: &str) -> Option<Result<Option<RegisteredStore>, S
         .find_map(|resolver| resolver(gremlin_id))
 }
 
-/// Open the default backend (or a test-selected backing).
-pub(in crate::executor) fn open(gremlin_id: &str) -> Result<Store, StateError> {
+/// Resolve scoped ownership before exposing default physical observations.
+pub(in crate::executor) enum StoreResolution {
     #[cfg(test)]
-    if let Some(store) = open_registered(gremlin_id) {
-        return store?
-            .map(RegisteredStore::erase)
-            .ok_or_else(|| StateError::Other(format!("no state directory for {gremlin_id:?}")));
-    }
-    Ok(Box::new(FileSystemStateStore::open(gremlin_id)?))
+    Resolved(Option<Store>),
+    Candidates(Box<dyn Iterator<Item = FamilyObservation>>),
 }
 
-/// Resolve existence using the backend's own identity selection, without reopening.
-pub(in crate::executor) fn open_existing(gremlin_id: &str) -> Result<Option<Store>, StateError> {
+pub(in crate::executor) enum EditResolution {
     #[cfg(test)]
-    if let Some(owned) = open_registered(gremlin_id) {
-        return Ok(owned?.map(RegisteredStore::erase));
-    }
-    Ok(FileSystemStateStore::open_existing(gremlin_id)?.map(|store| Box::new(store) as Store))
+    Resolved(Option<Box<dyn EditableCheckpoint>>),
+    Candidates(Box<dyn Iterator<Item = (String, Map<String, Value>, EditLocation)>>),
 }
 
-/// Select once, retaining only raw observation and protected existing-object editing.
-pub(in crate::executor) fn open_checkpoint_edit(
-    gremlin_id: &str,
-) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
+pub(in crate::executor) fn resolve_store(id: &str) -> Result<StoreResolution, StateError> {
     #[cfg(test)]
-    if let Some(owned) = open_registered(gremlin_id) {
-        return Ok(owned?.and_then(RegisteredStore::editable));
+    if let Some(owned) = open_registered(id) {
+        return Ok(StoreResolution::Resolved(
+            owned?.map(RegisteredStore::erase),
+        ));
     }
-    FileSystemStateStore::open_checkpoint_edit(gremlin_id)
+    Ok(StoreResolution::Candidates(family_observations(id)?))
+}
+
+pub(in crate::executor) fn resolve_edit(id: &str) -> Result<EditResolution, StateError> {
+    #[cfg(test)]
+    if let Some(owned) = open_registered(id) {
+        return Ok(EditResolution::Resolved(
+            owned?.and_then(RegisteredStore::editable),
+        ));
+    }
+    Ok(EditResolution::Candidates(Box::new(
+        family_observations(id)?
+            .map(|(key, raw, location)| (key, raw, EditLocation(location.path))),
+    )))
+}
+
+pub(in crate::executor) struct FamilyLocation {
+    path: PathBuf,
+    family: String,
+}
+
+pub(in crate::executor) type FamilyObservation = (String, Map<String, Value>, FamilyLocation);
+
+pub(super) fn family_observations(
+    id: &str,
+) -> Result<Box<dyn Iterator<Item = FamilyObservation>>, StateError> {
+    super::filesystem::validate_gremlin_id_format(id)?;
+    let family = id.to_owned();
+    Ok(Box::new(super::durable::physical_family(id).map(
+        move |(key, path)| {
+            let raw = super::durable::read_state_json(Some(&path.join("state.json")));
+            (
+                key,
+                raw,
+                FamilyLocation {
+                    path,
+                    family: family.clone(),
+                },
+            )
+        },
+    )))
+}
+
+impl FamilyLocation {
+    pub(in crate::executor) fn into_store(self) -> Result<Store, StateError> {
+        Ok(Box::new(self.into_managed_store()))
+    }
+
+    pub(super) fn into_managed_store(self) -> FileSystemStateStore {
+        FileSystemStateStore::selected(self.path, Some(self.family))
+    }
+
+    #[cfg(any(test, feature = "store-test-support"))]
+    pub(super) fn into_path(self) -> PathBuf {
+        self.path
+    }
+}
+
+pub(in crate::executor) struct EditLocation(PathBuf);
+impl EditLocation {
+    pub(in crate::executor) fn into_edit(
+        self,
+    ) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
+        Ok(FileSystemStateStore::checkpoint_edit(self.0))
+    }
+}
+
+pub(in crate::executor) struct CatalogueLocation(PathBuf);
+impl CatalogueLocation {
+    pub(in crate::executor) fn closed(&self) -> bool {
+        self.0.join("closed").exists()
+    }
+    pub(in crate::executor) fn finished_marker_absent(&self) -> bool {
+        super::finished_marker_absent(&self.0)
+    }
+    pub(in crate::executor) fn display_locations(&self, blob: &str) -> (PathBuf, PathBuf, PathBuf) {
+        (self.0.clone(), self.0.join("artifacts"), self.0.join(blob))
+    }
+}
+
+pub(in crate::executor) fn catalogue_observations() -> impl Iterator<
+    Item = (
+        String,
+        Option<String>,
+        Map<String, Value>,
+        CatalogueLocation,
+    ),
+> {
+    super::durable::physical_catalogue()
+        .map(|(key, base, raw, path)| (key, base, raw, CatalogueLocation(path)))
 }
 
 /// A test selection remains installed until its owner is dropped.

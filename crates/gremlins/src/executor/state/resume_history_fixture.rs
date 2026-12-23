@@ -306,7 +306,7 @@ impl AttemptPin {
     }
 
     pub(in crate::executor) fn select(id: &str) -> Self {
-        let directory = durable::latest_attempt_dir(id).expect("select latest attempt");
+        let directory = super::fixture_family_location(id).into_path();
         let record = strict_record(&directory);
         assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
         Self { directory }
@@ -947,5 +947,54 @@ impl PurgeFamilyEvidence {
             assert!(path.join("state.json").is_file());
             assert!(!path.join("closed").exists());
         }
+    }
+}
+
+impl AttemptPin {
+    pub(in crate::executor) fn accounting_writer(
+        id: &str,
+    ) -> (Arc<dyn StateStore + Send + Sync>, Self) {
+        let store = super::fixture_disk_store(id).expect("select accounting attempt");
+        let directory = store.root.path().to_path_buf();
+        let record = strict_record(&directory);
+        assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
+        (Arc::new(store), Self { directory })
+    }
+
+    pub(in crate::executor) fn overwrite_accounting_log(&self, bytes: &[u8]) {
+        FileSystemStateStore::from_path(self.directory.clone()).overwrite_accounting_log(bytes);
+    }
+
+    pub(in crate::executor) fn remove_accounting_log(&self) {
+        FileSystemStateStore::from_path(self.directory.clone()).remove_accounting_log();
+    }
+
+    pub(in crate::executor) fn accounting_checkpoint_bytes(&self) -> Vec<u8> {
+        FileSystemStateStore::from_path(self.directory.clone()).accounting_checkpoint_bytes()
+    }
+
+    pub(in crate::executor) fn overwrite_accounting_checkpoint(&self, bytes: &[u8]) {
+        FileSystemStateStore::from_path(self.directory.clone())
+            .overwrite_accounting_checkpoint(bytes);
+    }
+
+    pub(in crate::executor) fn remove_accounting_checkpoint(&self) {
+        FileSystemStateStore::from_path(self.directory.clone()).remove_accounting_checkpoint();
+    }
+
+    pub(in crate::executor) fn overwrite_accounting_rows(&self, bytes: &[u8]) {
+        FileSystemStateStore::from_path(self.directory.clone()).overwrite_accounting_rows(bytes);
+    }
+
+    pub(in crate::executor) fn corrupt_accounting_checkpoint(&self) {
+        FileSystemStateStore::from_path(self.directory.clone()).corrupt_accounting_checkpoint();
+    }
+
+    pub(in crate::executor) fn obstruct_accounting_checkpoint(&self) {
+        FileSystemStateStore::from_path(self.directory.clone()).obstruct_accounting_checkpoint();
+    }
+
+    pub(in crate::executor) fn obstruct_accounting_log(&self) {
+        FileSystemStateStore::from_path(self.directory.clone()).obstruct_accounting_log();
     }
 }

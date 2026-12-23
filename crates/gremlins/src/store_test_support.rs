@@ -1,7 +1,7 @@
 //! Persisted fixtures for cross-crate query tests. Serialization details stay here.
 use crate::definition::StaticDefinition;
 use crate::executor::gremlin::RunUsage;
-use crate::executor::state::{attempt_dir_path, read_json_map, resolve_state_file, write_state};
+use crate::executor::state::{attempt_dir_path, write_state};
 use serde_json::{json, Map, Value};
 
 /// Persist saved Watch history for `watch-abcd` in the configured sandbox.
@@ -97,10 +97,5 @@ pub fn persist_info_active_done() {
 
 /// Verify that querying the done run left both saved invocations unchanged.
 pub fn assert_info_active_entries_saved() {
-    let file = resolve_state_file(Some("gr-info-active")).expect("select info fixture record");
-    let state = read_json_map(&file).expect("read info fixture record strictly");
-    assert_eq!(
-        state.get("active_invocations"),
-        Some(&info_active_entries())
-    );
+    crate::executor::state::assert_info_active_entries_saved(&info_active_entries());
 }

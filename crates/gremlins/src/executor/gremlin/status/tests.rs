@@ -2,6 +2,7 @@ use super::*;
 use crate::executor::gremlin::definition_read::DefinitionReadError;
 use crate::executor::gremlin::history;
 use crate::executor::gremlin::GremlinView;
+use crate::executor::state;
 use crate::executor::state::contracts::StateStore;
 use crate::executor::state::FileSystemStateStore;
 use crate::test_support::Sandbox;
@@ -564,6 +565,23 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
             .collect::<Vec<_>>(),
         ["gr-a-early", "gr-z-early", "gr-list"]
     );
+
+    crate::executor::state::seed_listing_extra_attempt(
+        json!({
+            "id": "", "status": "running", "started_at": "2026",
+            "cursor": {"name": "catalogue-only", "type": "exec", "done": false}
+        })
+        .as_object()
+        .unwrap(),
+    );
+    let required = GremlinView::from("gr-list").unwrap().status_view();
+    assert_eq!(required.state_dir, latest);
+    assert_eq!(required.stage, "new");
+    let runs = list_runs();
+    let listed = runs.iter().find(|run| run.view.id == "gr-list").unwrap();
+    assert_eq!(listed.view.stage, "catalogue-only");
+    assert_eq!(listed.root_stage, "catalogue-only");
+    assert_ne!(listed.view.state_dir, latest);
 }
 
 #[test]

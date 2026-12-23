@@ -16,7 +16,7 @@ pub(in crate::executor) enum PersistedStop {
 
 impl Gremlin {
     pub(in crate::executor) fn stop_orphan_claimed(claim: &InactiveRunClaim) -> PersistedStop {
-        let backing = match state::open_checkpoint_edit(claim.id()) {
+        let backing = match super::discovery::editable(claim.id()) {
             Ok(Some(backing)) => backing,
             Ok(None) | Err(_) => return PersistedStop::Unknown,
         };

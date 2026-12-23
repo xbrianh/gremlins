@@ -4,7 +4,6 @@ use std::sync::Arc;
 use super::Gremlin;
 use crate::config;
 use crate::definition::StaticDefinition;
-use crate::executor::state;
 use crate::executor::state::contracts::StateStore;
 use crate::executor::RunError;
 
@@ -77,7 +76,7 @@ pub(super) fn materialize_scripts(
         if !seen.insert(parent.clone()) {
             return Err(RunError::Message("cyclic script ancestry".into()));
         }
-        let state = state::open(&parent)?;
+        let state = super::discovery::required(&parent)?;
         parent = super::recorded_parent_id(state.as_ref());
         ancestor = Some(state);
     }

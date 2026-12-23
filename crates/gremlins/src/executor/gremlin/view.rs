@@ -6,7 +6,6 @@ use super::{
 };
 use crate::config;
 use crate::definition::StaticDefinition;
-use crate::executor::state;
 use crate::executor::state::contracts::{
     ArtifactRead, StateError, StateStore, StreamReader, RUN_LOG_BLOB,
 };
@@ -73,7 +72,7 @@ impl GremlinView<Result<GremlinStatus, RunError>> {
     /// Resolve persisted existence independently of status validity.
     pub(crate) fn persisted(id: &str) -> Result<Option<Self>, RunError> {
         let id = validate_gremlin_id(id).map_err(RunError::Message)?;
-        let Some(store) = state::open_existing(id.as_str())? else {
+        let Some(store) = super::discovery::optional(id.as_str())? else {
             return Ok(None);
         };
         let tree = super::raw_checkpoint(store.as_ref());
@@ -235,7 +234,7 @@ type OpenedRunState = (
 
 pub(super) fn open_run_state(id: &str) -> Result<OpenedRunState, RunError> {
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
-    let store = state::open(gremlin_id.as_str())?;
+    let store = super::discovery::required(gremlin_id.as_str())?;
     let tree = history::materialize(store.as_ref());
     validate_state_tree(gremlin_id.as_str(), store.as_ref(), &tree)?;
     Ok((gremlin_id, store, tree))

@@ -96,7 +96,7 @@ impl GremlinBuilder {
         project_root: PathBuf,
     ) -> Gremlin {
         self.id = seed.id.to_string();
-        let store = state::open(&self.id).expect("fixture state must open");
+        let store = super::discovery::required(&self.id).expect("fixture state must open");
         let checkpoint = store
             .read_checkpoint()
             .expect("fixture checkpoint must be readable")

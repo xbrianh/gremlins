@@ -60,7 +60,14 @@ Both live outcomes reap using the captured model, even if empty. Only successful
 publication emits correlated `RunStopped` and replies `stopping`; publication
 failure returns its diagnostic without persisted fallback. On absence, Gremlin's
 claimed operation owns raw terminal eligibility, identity validation and the
-protected latest-object edit; storage owns selection, exclusion and atomic bytes.
+protected latest-object edit. Private Gremlin discovery requests only the editable
+checkpoint using that same inactive claim, selecting the greatest full physical
+key with an exactly matching raw string ID. It cannot yield a general store.
+Storage resolves scoped test ownership or supplies observations, then owns
+exclusion and atomic bytes, not ordinary winner policy. Terminal responses need
+no writer lock; a nonterminal edit strictly rechecks the latest object's ID under
+continuous writer protection through installation, without a second terminal
+decision, worker construction or recovery.
 Persisted terminal/marked replies and unknown/update errors are translated without
 live side effects. Session stop keeps its session cleanup before delegation.
 
@@ -84,8 +91,11 @@ and consumes that very capability to publish the complete successor. Read errors
 and conflicts fail without retry, replanning or a release/relock gap. Storage owns
 physical exclusion on disk, or a pinned memory observation with a shared publication
 gate and atomic identity, checkpoint and observed-prefix validation; neither store
-compares plans. Gremlin transfers resources directly to the returned backing's
-worker without reopening or awaiting after selection. The registry retains the
+compares plans. Storage's separate protected latest-attempt admission remains under
+the writer lock before replacement or hidden staging, including journal ordering,
+recorded identity, canonical namespace checks and numbering/exhaustion checks.
+Ordinary discovery and test registrations cannot replace those checks. Gremlin
+transfers resources directly to the returned backing's worker without reopening or awaiting after selection. The registry retains the
 unchanged claim through preparation, handoff and awaited `launch_run` registration,
 never a detached wrapper or lock reacquisition.
 
@@ -111,7 +121,18 @@ registered backing returns immediately even on a status error; otherwise it uses
 wire responses. Callers propagate those responses without wrapping them again.
 Artifact and definition reads do not depend on successful status validation.
 Definition reads use the same resolver and call `definition_bytes` in a blocking
-task. These readers do not open mutable state or downcast stores.
+task. These readers do not open mutable state or downcast stores. Persisted views
+use private Gremlin optional discovery: state resolves scoped test registrations
+once or supplies physical observations, and Gremlin chooses the greatest full key
+whose raw string ID exactly matches. Owned absence and errors do not fall through
+to disk. Selection absence stays distinct from a selected view's status error.
+
+Run listing instead consumes one physical catalogue scan, never an open by ID.
+Gremlin groups by nonempty raw string ID verbatim, otherwise the supplied physical
+base or whole key, keeps the greatest full key and only then omits closed or empty
+winners. Older entries are never resurrected. Status projects each survivor from
+its single raw snapshot; state supplies marker probes and three independent display
+locations. Listing performs no blob read, history replay, recovery, lock or write.
 
 `handle_snapshot` is a mutation: it validates the ID, initializes global config,
 and calls `RunRegistry::snapshot_run`. The registry excludes registered runs under

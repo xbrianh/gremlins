@@ -6,6 +6,14 @@ use super::Gremlin;
 use crate::executor::state::{self, contracts::FINISHED_MARKER, AttemptPin};
 
 impl Gremlin {
+    pub(in crate::executor) fn commit_fixture_entry(
+        id: &str,
+        cursor: Value,
+    ) -> Result<(), state::contracts::StateError> {
+        let store = super::discovery::required(id)?;
+        super::commit_entry(store.as_ref(), &[], cursor)
+    }
+
     fn arrange_supervisor_checkpoint(&self, values: &[(&str, Value)]) {
         self.edit_fixture_checkpoint(values, &[]);
     }

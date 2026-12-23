@@ -91,7 +91,7 @@ trait AccountingEventFixture {
     fn recover_usage(&self) -> Result<crate::usage::RunUsage, StateError>;
 }
 
-impl AccountingEventFixture for Arc<FileSystemStateStore> {
+impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
     fn account_event(&self, entry: &UsageRecord) -> Result<crate::usage::RunUsage, StateError> {
         self.account_line(entry, &log_line(entry))
     }
@@ -131,8 +131,29 @@ impl AccountingEventFixture for Arc<FileSystemStateStore> {
     }
 }
 
+impl AccountingEventFixture for Arc<FileSystemStateStore> {
+    fn account_event(&self, entry: &UsageRecord) -> Result<crate::usage::RunUsage, StateError> {
+        let store: Arc<dyn StateStore + Send + Sync> = self.clone();
+        store.account_event(entry)
+    }
+
+    fn account_line(
+        &self,
+        entry: &UsageRecord,
+        line: &[u8],
+    ) -> Result<crate::usage::RunUsage, StateError> {
+        let store: Arc<dyn StateStore + Send + Sync> = self.clone();
+        store.account_line(entry, line)
+    }
+
+    fn recover_usage(&self) -> Result<crate::usage::RunUsage, StateError> {
+        let store: Arc<dyn StateStore + Send + Sync> = self.clone();
+        store.recover_usage()
+    }
+}
+
 struct LedgerFixture {
-    writer: Arc<FileSystemStateStore>,
+    writer: Arc<dyn StateStore + Send + Sync>,
     id: String,
     pin: super::super::state::AttemptPin,
 }
@@ -189,27 +210,27 @@ impl LedgerFixture {
     }
 
     fn overwrite_log(&self, bytes: &[u8]) {
-        self.writer.overwrite_accounting_log(bytes);
+        self.pin.overwrite_accounting_log(bytes);
     }
 
     fn remove_log(&self) {
-        self.writer.remove_accounting_log();
+        self.pin.remove_accounting_log();
     }
 
     fn journal_checkpoint(&self) -> Value {
-        serde_json::from_slice(&self.writer.accounting_checkpoint_bytes()).unwrap()
+        serde_json::from_slice(&self.pin.accounting_checkpoint_bytes()).unwrap()
     }
 
     fn overwrite_journal_checkpoint(&self, bytes: &[u8]) {
-        self.writer.overwrite_accounting_checkpoint(bytes);
+        self.pin.overwrite_accounting_checkpoint(bytes);
     }
 
     fn remove_journal_checkpoint(&self) {
-        self.writer.remove_accounting_checkpoint();
+        self.pin.remove_accounting_checkpoint();
     }
 
     fn overwrite_rows(&self, bytes: &[u8]) {
-        self.writer.overwrite_accounting_rows(bytes);
+        self.pin.overwrite_accounting_rows(bytes);
     }
 }
 
@@ -217,7 +238,8 @@ fn with_ledger_seed(initial: Value, body: impl FnOnce(LedgerFixture)) {
     let (_sandbox, gremlin) = GremlinBuilder::new([]).random_id().build();
     let id = gremlin.id.to_string();
     let pin = super::super::state::AttemptPin::select(&id);
-    let writer = Arc::new(FileSystemStateStore::open(&id).unwrap());
+    let (writer, selected_pin) = super::super::state::AttemptPin::accounting_writer(&id);
+    assert_eq!(pin, selected_pin);
     let fixture = LedgerFixture { writer, id, pin };
     fixture.replace_summary(initial);
     body(fixture);

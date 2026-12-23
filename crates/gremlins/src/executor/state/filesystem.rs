@@ -13,8 +13,7 @@ use super::contracts::{
 };
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
-    existing_attempt_dir, latest_attempt_dir, recorded_attempt_id, strip_attempt_suffix,
-    RemoveOnDrop,
+    latest_attempt_dir, recorded_attempt_id, strip_attempt_suffix, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -91,13 +90,6 @@ fn replace_checkpoint_locked(
     }
     durable_replace(&sf, replacement)?;
     Ok(CheckpointWrite::Applied)
-}
-
-pub fn resolve_state_file(gremlin_id: Option<&str>) -> Option<PathBuf> {
-    let id = gremlin_id.filter(|s| !s.is_empty())?;
-    FileSystemStateStore::open(id)
-        .ok()
-        .map(|store| store.state_file())
 }
 
 /// Validate that a gremlin id conforms to the format rules.
@@ -269,39 +261,14 @@ impl FileSystemStateStore {
         Ok(store)
     }
 
-    /// Open an existing state directory. Does NOT write anything.
-    ///
-    /// Lists `state_root/<gremlin_id>-*` and opens the lexicographically
-    /// largest attempt directory.
-    pub fn open(gremlin_id: &str) -> Result<Self, StateError> {
-        Self::open_existing(gremlin_id)?
-            .ok_or_else(|| StateError::Other(format!("no state directory for {gremlin_id:?}")))
-    }
-
-    /// Open an existing store without writing, or return `None` when absent.
-    pub(super) fn open_existing(gremlin_id: &str) -> Result<Option<Self>, StateError> {
-        Ok(Self::select_existing(gremlin_id)?
-            .map(|path| Self::selected(path, Some(gremlin_id.to_owned()))))
-    }
-
-    fn select_existing(gremlin_id: &str) -> Result<Option<PathBuf>, StateError> {
-        validate_gremlin_id_format(gremlin_id)?;
-        existing_attempt_dir(gremlin_id)
-    }
-
-    pub(super) fn open_checkpoint_edit(
-        gremlin_id: &str,
-    ) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
-        let Some(path) = Self::select_existing(gremlin_id)? else {
-            return Ok(None);
-        };
+    pub(super) fn checkpoint_edit(path: PathBuf) -> Option<Box<dyn EditableCheckpoint>> {
         let store = Self {
             writers: Default::default(),
             root: StateRoot::Path(path),
             authority: Arc::new(Err("checkpoint edit has no namespace authority".into())),
             io: None,
         };
-        Ok(store.into_checkpoint_edit())
+        store.into_checkpoint_edit()
     }
 
     pub(super) fn into_checkpoint_edit(self) -> Option<Box<dyn EditableCheckpoint>> {
@@ -316,7 +283,7 @@ impl FileSystemStateStore {
         Self::selected(state_dir, None)
     }
 
-    fn selected(path: PathBuf, family: Option<String>) -> Self {
+    pub(super) fn selected(path: PathBuf, family: Option<String>) -> Self {
         let root = StateRoot::Path(path);
         Self {
             writers: Default::default(),
@@ -1755,9 +1722,9 @@ mod namespace_deletion_tests {
         let retained = sandbox.join("retained-state");
         std::fs::rename(&configured, &retained).unwrap();
         symlink(&other, &configured).unwrap();
-        assert!(FileSystemStateStore::open(id).is_ok());
+        assert!(super::super::fixture_disk_store(id).is_ok());
         assert!(store.deletion_candidates().next().unwrap().is_err());
-        let ordinary = FileSystemStateStore::open(id).unwrap();
+        let ordinary = super::super::fixture_disk_store(id).unwrap();
         assert!(ordinary.deletion_candidates().next().unwrap().is_err());
         assert!(open_candidates(id).all(|entry| entry.is_err()));
         assert!(outside.join("state.json").exists());

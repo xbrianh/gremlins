@@ -35,9 +35,9 @@ inputs for interpolation and output verification.
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
-| `state.rs` | Storage creation and selection boundary. Re-exports executor-only `create`, `open` and `open_existing`, public storage types from `state/`. Effective binding selection and the output checkpoint key belong to Gremlin. Gremlin privately retains the selected backing. |
+| `state.rs` | Storage creation, physical observation and consuming handoff boundary. State resolves scoped test registrations once and otherwise supplies opaque family/catalogue observations; private `gremlin/discovery.rs` owns ordinary identity and winner selection. Effective binding selection and the output checkpoint key belong to Gremlin, which privately retains the selected backing. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (registration resolution, physical observation composition and exact handoff), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `gremlin/artifact_reads.rs` | Private retained-backing reader, effective selection and shared output merge; implements narrow `ArtifactRead` without write authority. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
@@ -110,6 +110,42 @@ checkpoint without marker or process checks. State, artifact and named log locat
 are independent presentation-only values rendered by the selected backing; never
 infer one from another or probe a displayed path. Listings retain the locations and
 confirmed-absence fact captured by their single discovery selection.
+
+Private `gremlin/discovery.rs` selects ordinary persisted attempts for required,
+optional and editable lookup. State captures the configured root once per physical
+scan, filters exact family names before reading checkpoints, and pairs each full
+UTF-8 leaf key and best-effort raw object with its own opaque location. Gremlin
+accepts only a raw string `id` exactly equal to the requested ID and retains the
+greatest full key by Rust string order, replacing only on strict increase. Attempt
+fields, timestamps and closed/finished markers do not affect this choice. Only the
+winner is consumed; failed handoff or a vanished editable target never selects a
+runner-up. Discovery JSON does not replace subsequent consumer observations.
+
+State resolves scoped test ownership before default validation and enumeration,
+releasing the resolver lock before invocation. Owned presence transfers that exact
+capability; owned absence or error is final, even with usable disk evidence.
+Unowned requests alone reach physical enumeration. Ordinary store handoff retains
+managed family authority and captures deletion failures without rejecting reads;
+editable handoff has no namespace authority and cannot yield a general store.
+Confirmed purge remains a separate pinned observation and handoff protocol.
+
+Catalogue policy also belongs to Gremlin: group by a nonempty recorded string ID
+verbatim, otherwise the supplied stripped physical base, otherwise the whole key.
+Retain the greatest full key with its object and location, then omit closed or
+empty winners without resurrecting older entries. Each survivor's one raw object
+supplies persisted status, cursor projection, root stage and CLI command. State
+alone probes markers and renders the three independent display locations; only
+successful `try_exists() == false` establishes finished-marker absence. Listing
+opens no store by ID and performs no blob read, history replay, bail lookup, lock,
+recovery or write. Status retains defaults and oldest-first ordering with ID ties.
+
+Protected publication is not ordinary discovery. Under the existing writer lock,
+state's storage-private latest selector still checks recorded identity and physical
+namespace admission before checkpoint replacement or hidden successor staging.
+Journal ordering, canonical parent/root checks, filename comparison, numbering and
+exhaustion checks, exact predecessor protection, and exclusion through promotion
+remain storage responsibilities; no registration or Gremlin callback participates.
+
 `usage_ledger()` snapshots accounting's `NativeJournal` through generic blob and stream reads without recovery,
 projection writes or runtime setup; it shares a private helper with the executor's
 `Gremlin::usage_ledger()`. Keep `GremlinView` backing private; observers use typed
@@ -1020,14 +1056,14 @@ Arc into an `InactiveRunClaim` and synchronously lends it to
 The opaque result retains the original gate through control's client reaping,
 notification and response construction; it exposes only a borrowed outcome.
 
-Persisted stop constructs no worker. Gremlin alone opens the selected ordinary
-checkpoint by claim identity through `state::open_checkpoint_edit`, observes raw
+Persisted stop constructs no worker. Gremlin requests only an editable checkpoint
+through private discovery using the same inactive claim identity, observes raw
 state forgivingly, and accepts literal `done`/`stopped` only with a matching string
 ID, without acquiring a writer lock. Otherwise storage acquires continuous writer
 protection and strictly rereads the existing image; Gremlin validates identity,
 changes only `status` and `ended_at` on that latest object, and consumes the edit.
-Storage owns selection, exclusion and exact-byte atomic installation, without a
-durability promise, recovery or initialization. No marker, replay, reap or live
+Gremlin owns ordinary selection; storage owns exclusion and exact-byte atomic
+installation, without a durability promise, recovery or initialization. No marker, replay, reap or live
 notification belongs to persisted stop; control only translates its typed result.
 `Gremlin::open_claimed(&claim)` owns lazy writable reconstruction; read-only views
 and fresh creation remain separate. Callers keep the worker inside the claim's
@@ -1092,7 +1128,8 @@ alone does not establish supervisor success. Recovered workers convert with
 is shared by workers and results without exposing backing state. Parent-owned
 `Gremlin::publish_child_outputs` keeps publication behind the worker boundary.
 Gremlin's resume owner validates each recorded child ID and selects its backing
-once through `state::open`, with storage owning selection and errors.
+once through private required discovery, with state owning physical observations,
+registration resolution and exact consuming handoff.
 It reads checked planning state and bindings once each from that backing, then
 passes only owned images to structural rewind for recursion and retention. Only
 the completed cursor, retained keys and source snapshot leave this operation;

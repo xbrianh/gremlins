@@ -2,7 +2,6 @@
 use super::contracts::StateError;
 use crate::config;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -289,7 +288,7 @@ pub(crate) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
 ///
 /// Returns `None` when the name does not look like a padded attempt
 /// directory. The suffix must be exactly 4 ASCII digits; the base may be
-/// any non-empty string (including gremlin ids with no internal hyphen).
+/// any string, including an empty base.
 pub(super) fn strip_attempt_suffix(name: &str) -> Option<String> {
     let (base, suffix) = name.rsplit_once('-')?;
     if suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit()) {
@@ -316,125 +315,68 @@ pub(super) fn recorded_attempt_id(directory: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(super) fn existing_attempt_dir(gremlin_id: &str) -> Result<Option<PathBuf>, StateError> {
-    let root = config::state_root();
-
+fn existing_attempt_dir(gremlin_id: &str) -> Result<Option<PathBuf>, StateError> {
     // Scan all `<gremlin_id>-NNNN` directories and pick the
     // lexicographically largest valid one. Only considers directories
     // whose state.json contains the matching recorded gremlin id.
-    let prefix = format!("{gremlin_id}-");
     let mut best: Option<(String, PathBuf)> = None;
 
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if !name.starts_with(&prefix) {
-                continue;
-            }
-            let suffix = &name[prefix.len()..];
-            if suffix.len() != 4 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let state_json = path.join("state.json");
-            if !state_json.is_file() {
-                continue;
-            }
-            // Verify the gremlin id recorded inside matches so that a
-            // stale or mis-planted directory is never selected, and so
-            // that gremlin ids that themselves end in four digits are not
-            // mistaken for attempt directories of a different gremlin.
-            let recorded_id = recorded_attempt_id(&path);
-            if recorded_id.as_deref() != Some(gremlin_id) {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(best_name, _)| name > *best_name) {
-                best = Some((name, path));
-            }
+    for (name, path) in physical_family(gremlin_id) {
+        // Verify the gremlin id recorded inside matches so that a
+        // stale or mis-planted directory is never selected, and so
+        // that gremlin ids that themselves end in four digits are not
+        // mistaken for attempt directories of a different gremlin.
+        let recorded_id = recorded_attempt_id(&path);
+        if recorded_id.as_deref() != Some(gremlin_id) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_name, _)| name > *best_name) {
+            best = Some((name, path));
         }
     }
 
     Ok(best.map(|(_, path)| path))
 }
 
-struct AttemptCandidate {
-    name: String,
-    dir: PathBuf,
-    snapshot: Map<String, Value>,
-}
-
-/// Select the latest attempt per identity before omitting closed or unreadable winners.
-/// Capture presentation-only locations, including the caller-selected blob, from
-/// that same directory without opening the blob. Marker absence is confirmed
-/// only by a successful lookup; lookup errors do not imply absence.
-pub(in crate::executor) fn discover_open_attempts(
-    blob_name: &str,
-) -> Vec<super::DiscoveredAttempt> {
+fn physical_entries(
+    admit: impl Fn(&str) -> bool + 'static,
+) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
     let root = config::state_root();
     let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
+        return Box::new(std::iter::empty());
     };
-    let mut latest: HashMap<String, AttemptCandidate> = HashMap::new();
-    for entry in entries.flatten() {
+    Box::new(entries.flatten().filter_map(move |entry| {
+        let name = entry.file_name().into_string().ok()?;
+        if !admit(&name) {
+            return None;
+        }
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name.starts_with(".fork-to-stage-") {
-            continue;
-        }
-        let state_json_path = path.join("state.json");
-        if !state_json_path.is_file() {
-            continue;
-        }
+        (path.is_dir() && path.join("state.json").is_file()).then_some((name, path))
+    }))
+}
 
-        // Prefer the recorded gremlin id from state.json; otherwise use the
-        // directory name with any attempt suffix stripped.
-        let snapshot = read_state_json(Some(&state_json_path));
-        let id = snapshot
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| strip_attempt_suffix(&name))
-            .unwrap_or_else(|| name.clone());
+pub(super) fn physical_family(id: &str) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
+    let prefix = format!("{id}-");
+    physical_entries(move |name| {
+        name.strip_prefix(&prefix)
+            .is_some_and(|suffix| suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
 
-        if latest.get(&id).is_none_or(|best| name > best.name) {
-            latest.insert(
-                id,
-                AttemptCandidate {
-                    name,
-                    dir: path,
-                    snapshot,
-                },
-            );
-        }
-    }
+pub(super) fn physical_catalogue(
+) -> impl Iterator<Item = (String, Option<String>, Map<String, Value>, PathBuf)> {
+    physical_entries(|name| !name.starts_with(".fork-to-stage-")).map(|(key, path)| {
+        let base = strip_attempt_suffix(&key);
+        let raw = read_state_json(Some(&path.join("state.json")));
+        (key, base, raw, path)
+    })
+}
 
-    latest
-        .into_iter()
-        .filter_map(|(id, AttemptCandidate { dir, snapshot, .. })| {
-            if dir.join("closed").exists() || snapshot.is_empty() {
-                return None;
-            }
-            Some(super::DiscoveredAttempt {
-                id,
-                snapshot,
-                display_artifact_dir: dir.join("artifacts"),
-                display_blob: dir.join(blob_name),
-                finished_marker_absent: super::finished_marker_absent(&dir),
-                display_state_dir: dir,
-            })
-        })
-        .collect()
+#[cfg(test)]
+pub(in crate::executor) fn seed_listing_extra_attempt(raw: &Map<String, Value>) {
+    let path = attempt_dir_path("gr-list", 3);
+    std::fs::create_dir_all(&path).unwrap();
+    write_state(&path, raw).unwrap();
 }
 
 /// Read a direct child of a prepared destination while its writer lock is held.
@@ -571,7 +513,7 @@ pub fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
 /// Storage-only arrangements for supervisor log-policy scenarios.
 #[cfg(test)]
 pub(in crate::executor) mod log_policy_fixture {
-    use super::{attempt_dir_path, latest_attempt_dir, lock_path, write_state};
+    use super::{attempt_dir_path, lock_path, write_state};
     use serde_json::{json, Map, Value};
     use std::{
         fs,
@@ -579,7 +521,7 @@ pub(in crate::executor) mod log_policy_fixture {
     };
 
     fn record(id: &str) -> (PathBuf, Map<String, Value>) {
-        let dir = latest_attempt_dir(id).expect("existing log-policy attempt");
+        let dir = super::super::fixture_family_location(id).into_path();
         let bytes = fs::read(dir.join("state.json")).expect("read log-policy record");
         let data: Map<String, Value> =
             serde_json::from_slice(&bytes).expect("decode log-policy record");

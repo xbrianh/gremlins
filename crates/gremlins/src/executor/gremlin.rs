@@ -109,6 +109,10 @@ pub(in crate::executor) use stage_errors::{
     clear as stage_error_clear, current as stage_error_current, read as stage_error_read,
     record as stage_error_record,
 };
+#[cfg(not(any(test, feature = "store-test-support")))]
+mod discovery;
+#[cfg(any(test, feature = "store-test-support"))]
+pub(in crate::executor) mod discovery;
 mod status;
 mod view;
 mod worker_mutations;
@@ -1314,7 +1318,7 @@ impl Gremlin {
         content: &str,
     ) -> Result<String, String> {
         let id = claim.id();
-        let state = state::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        let state = discovery::required(id).map_err(|e| format!("gremlin {id}: {e}"))?;
         let status = scalar_string(raw_checkpoint(state.as_ref()).get("status"));
         if status != "done" && status != "stopped" {
             return Err(format!(

@@ -60,7 +60,7 @@ fn registered_memory(source: &std::path::Path) -> (String, MemoryStore, Registra
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
     let registration = register_memory(&id, &memory);
-    let state = open(&id).unwrap();
+    let state = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
     initialize_resume_definition(state.as_ref(), source);
     memory
         .publish_blob_if_absent("finished", b"original")
@@ -87,7 +87,7 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
             .block_on(async {
                 let (id, memory, _registration) =
                     registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
-                let state = open(&id).unwrap();
+                let state = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                 let probe = format!("backing-probe-{}", secure_token_hex(8).unwrap());
                 let payload = b"live directoryless backing\n";
                 assert!(memory.publish_blob_if_absent(&probe, payload).unwrap());
@@ -150,7 +150,8 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                     );
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
-                    let reopened = open(&id).unwrap();
+                    let reopened =
+                        crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                     assert_eq!(materialize_history(reopened.as_ref()), original);
                     assert_eq!(read_definition(reopened.as_ref()), definition);
                     assert_eq!(
@@ -203,7 +204,8 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                             crate::executor::state::contracts::CheckpointWrite::Applied
                         );
                     }
-                    let state = open(&id).unwrap();
+                    let state =
+                        crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                     let original = materialize_history(state.as_ref());
                     let definition = read_definition(state.as_ref());
                     let revision = original["definition_revision"].as_str().unwrap();
@@ -219,7 +221,8 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                     );
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
-                    let reopened = open(&id).unwrap();
+                    let reopened =
+                        crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                     assert_eq!(materialize_history(reopened.as_ref()), original);
                     assert_eq!(read_definition(reopened.as_ref()), definition);
                     assert_eq!(
@@ -293,7 +296,8 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     tokio::task::yield_now().await;
                     assert!(!registry.contains_run(&id).await);
                     // Recovery preserves the selected revision without dispatching work.
-                    let reopened = open(&id).unwrap();
+                    let reopened =
+                        crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                     assert_eq!(
                         reopened.recover_checkpoint().unwrap(),
                         CheckpointRecovery::Recovered
@@ -332,7 +336,7 @@ fn memory_readers_resolve_committed_revisions_during_publication() {
     let sandbox = tempfile::tempdir().unwrap();
     let (id, memory, _registration) =
         registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
-    let state = open(&id).unwrap();
+    let state = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
     let original = state
         .as_ref()
         .read_checkpoint()
@@ -405,7 +409,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     let sandbox = tempfile::tempdir().unwrap();
     let (id, memory, _registration) =
         registered_memory(&sandbox.path().join(".gremlins/boundary.gremlin.md"));
-    let state = open(&id).unwrap();
+    let state = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
     let initial = materialize_history(state.as_ref());
     let initial_revision = initial["definition_revision"].as_str().unwrap().to_owned();
     let initial_bytes = read_definition(state.as_ref());
@@ -453,7 +457,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
     );
     drop(reset);
     assert!(failure.is_err());
-    let reopened = open(&id).unwrap();
+    let reopened = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
     assert_eq!(materialize_history(reopened.as_ref()), committed);
     assert_eq!(read_definition(reopened.as_ref()), winner);
     assert_eq!(
@@ -487,7 +491,8 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
             .block_on(async {
                 let (id, memory, _registration) =
                     registered_memory(&sandbox.join("project/.gremlins/boundary.gremlin.md"));
-                let predecessor = open(&id).unwrap();
+                let predecessor =
+                    crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                 let source = predecessor.as_ref();
                 let input = "artifact://input.bin";
                 let output = "artifact://work-output.bin";
@@ -572,7 +577,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 .unwrap_err();
                 assert!(conflict.to_string().contains("conflict"));
                 assert_eq!(
-                    open(&id)
+                    crate::executor::gremlin::discovery::required_for_fixture(&id)
                         .unwrap()
                         .as_ref()
                         .read_checkpoint()
@@ -596,7 +601,8 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 };
                 assert!(error.contains("failed to fork state"), "{error}");
                 assert!(error.contains("metadata"), "{error}");
-                let reopened = open(&id).unwrap();
+                let reopened =
+                    crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                 assert_eq!(
                     reopened.as_ref().read_checkpoint().unwrap().bytes(),
                     original_checkpoint.bytes()
@@ -622,7 +628,8 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 .await
                 .unwrap();
                 assert_eq!(stage, "work");
-                let selected_successor = open(&id).unwrap();
+                let selected_successor =
+                    crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                 let successor = selected_successor.as_ref();
                 let selected = read_planning_state(successor).unwrap();
                 assert_eq!(selected["status"], "running");
@@ -668,12 +675,14 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     successor.read_blob("successor-only").unwrap(),
                     b"selected backing"
                 );
-                let fresh = open(&id).unwrap();
+                let fresh = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                 assert_eq!(
                     fresh.as_ref().read_blob("successor-only").unwrap(),
                     b"selected backing"
                 );
-                let fresh = super::open_existing(&id).unwrap().unwrap();
+                let fresh = crate::executor::gremlin::discovery::optional_for_fixture(&id)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(
                     fresh.read_blob("successor-only").unwrap(),
                     b"selected backing"
@@ -714,7 +723,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 .unwrap_err();
                 assert!(conflict.to_string().contains("conflict"));
                 assert_eq!(
-                    open(&id)
+                    crate::executor::gremlin::discovery::required_for_fixture(&id)
                         .unwrap()
                         .as_ref()
                         .read_checkpoint()
@@ -737,7 +746,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 )
                 .await
                 .unwrap();
-                let fresh = open(&id).unwrap();
+                let fresh = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
                 let exact = fresh.as_ref().read_checkpoint().unwrap();
                 assert_eq!(exact.bytes(), padded);
                 assert_eq!(next.read_checkpoint().unwrap().bytes(), padded);
@@ -759,7 +768,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     CheckpointWrite::Applied
                 );
                 assert_eq!(
-                    super::open_existing(&id)
+                    crate::executor::gremlin::discovery::optional_for_fixture(&id)
                         .unwrap()
                         .unwrap()
                         .read_checkpoint()

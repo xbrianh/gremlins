@@ -319,7 +319,8 @@ fn publication_contract_for_filesystem_and_memory() {
         } else {
             register_memory(&id, &memory)
         };
-        let state: Arc<dyn StateStore + Send + Sync> = Arc::from(open(&id).unwrap());
+        let state: Arc<dyn StateStore + Send + Sync> =
+            Arc::from(crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap());
         if filesystem {
             std::fs::write(dir.path().join("finished"), b"original").unwrap();
         } else {
@@ -363,7 +364,7 @@ fn publication_contract_for_filesystem_and_memory() {
             );
             set_resume_write_failure(None);
             assert!(result.is_err(), "{filesystem}: {fault}");
-            let restarted = open(&id).unwrap();
+            let restarted = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
             assert_eq!(materialize_history(restarted.as_ref()), initial);
             assert_eq!(read_definition(restarted.as_ref()), b"refreshed snapshot");
             assert!(restarted
@@ -419,7 +420,7 @@ fn publication_contract_for_filesystem_and_memory() {
                 .unwrap();
         }
         drop(state);
-        let restarted = open(&id).unwrap();
+        let restarted = crate::executor::gremlin::discovery::required_for_fixture(&id).unwrap();
         assert_eq!(materialize_history(restarted.as_ref()), committed);
         assert_eq!(read_definition(restarted.as_ref()), bytes);
         assert_eq!(
@@ -903,7 +904,7 @@ fn committed_history_publication_rejects_stale_observations() {
                     .unwrap();
             let clean = initialize_readable_history(&filesystem).await;
             assert_eq!(
-                FileSystemStateStore::open(id).unwrap().root_dir(),
+                fixture_disk_store(id).unwrap().root_dir(),
                 attempt_dir_path(id, 1)
             );
             assert!(!attempt_dir_path(id, 2).exists());
@@ -917,7 +918,7 @@ fn committed_history_publication_rejects_stale_observations() {
             assert!(!attempt_dir_path(id, 2).exists());
             fixture.restore_and_publish(&filesystem).await;
             assert_eq!(
-                FileSystemStateStore::open(id).unwrap().root_dir(),
+                fixture_disk_store(id).unwrap().root_dir(),
                 attempt_dir_path(id, 2)
             );
             let memory = MemoryStore::default();
@@ -946,7 +947,7 @@ fn committed_history_publication_rejects_stale_observations() {
                 .unwrap_err();
             assert!(error.to_string().contains("conflict"));
             fixture.verify_changed(&memory).await;
-            let fresh = open(id).unwrap();
+            let fresh = crate::executor::gremlin::discovery::required_for_fixture(id).unwrap();
             assert_eq!(
                 fresh.as_ref().read_checkpoint().unwrap().bytes(),
                 fixture.raw
@@ -1066,7 +1067,11 @@ fn namespace_deletion_requires_fresh_evidence_for_both_stores() {
             let _registration = (!filesystem).then(|| register_memory(&id, &memory));
             let store: &dyn StateStore = if filesystem { &disk } else { &memory };
             drop(store.deletion_candidates().next().unwrap().unwrap());
-            assert!(open_existing(&id).unwrap().is_some());
+            assert!(
+                crate::executor::gremlin::discovery::optional_for_fixture(&id)
+                    .unwrap()
+                    .is_some()
+            );
             let stale = store.deletion_candidates().next().unwrap().unwrap();
             let opening = open_candidates(&id).next().unwrap().unwrap();
             let pending = filesystem.then(|| {
@@ -1092,11 +1097,19 @@ fn namespace_deletion_requires_fresh_evidence_for_both_stores() {
             if let Some((base, capture)) = pending {
                 assert!(capture.finish(base).is_err());
             }
-            assert!(open_existing(&id).unwrap().is_some());
+            assert!(
+                crate::executor::gremlin::discovery::optional_for_fixture(&id)
+                    .unwrap()
+                    .is_some()
+            );
             let fresh = store.deletion_candidates().next().unwrap().unwrap();
             fresh.remove().unwrap();
-            assert!(open_existing(&id).unwrap().is_none());
-            assert!(open(&id).is_err());
+            assert!(
+                crate::executor::gremlin::discovery::optional_for_fixture(&id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(crate::executor::gremlin::discovery::required_for_fixture(&id).is_err());
             assert!(open_candidates(&id).next().is_none());
             if !filesystem {
                 assert!(
@@ -1115,8 +1128,8 @@ fn namespace_deletion_requires_fresh_evidence_for_both_stores() {
                         ))
                     })
                 });
-                assert!(open_existing(&id).is_err());
-                assert!(open(&id).is_err());
+                assert!(crate::executor::gremlin::discovery::optional_for_fixture(&id).is_err());
+                assert!(crate::executor::gremlin::discovery::required_for_fixture(&id).is_err());
                 let mut candidates = open_candidates(&id);
                 assert!(candidates.next().unwrap().is_err());
                 assert!(candidates.next().is_none());

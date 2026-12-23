@@ -8,10 +8,7 @@ use super::projection;
 use crate::usage::RunUsage;
 
 use crate::executor::{
-    state::{
-        self,
-        contracts::{StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER, RUN_LOG_BLOB},
-    },
+    state::contracts::{StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER, RUN_LOG_BLOB},
     str_field,
 };
 
@@ -281,7 +278,7 @@ pub struct RunListing {
 /// Closed, unreadable, and empty state entries are omitted.
 pub fn list_runs() -> Vec<RunListing> {
     let mut runs = Vec::new();
-    for attempt in state::discover_open_attempts(RUN_LOG_BLOB) {
+    for attempt in super::discovery::catalogue(RUN_LOG_BLOB) {
         let tree = attempt.snapshot;
         let status = persisted_status(&tree, attempt.finished_marker_absent);
         let view = GremlinStatus::project(

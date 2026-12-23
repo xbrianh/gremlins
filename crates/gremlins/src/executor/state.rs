@@ -1,10 +1,10 @@
 //! Backend selection, creation and the public surface of storage modules.
 //!
-//! Gremlin owns run identity and retained worker backings; storage selects the backing
-//! for an existing attempt and creates new stores. Worker authority stays private
+//! Gremlin owns run identity, ordinary attempt selection and retained worker backings;
+//! storage enumerates physical observations and creates new stores. Worker authority stays private
 //! to Gremlin, which retains its selected backing for deferred work or test evidence.
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
-//! selects and constructs stores; `filesystem` implements them using `durable`
+//! resolves registrations and composes physical handoffs; `filesystem` uses `durable`
 //! persistence primitives and `artifacts` physical registry operations. Gremlin owns
 //! the shared effective-binding rule and its read-only artifact reader, explicit
 //! binding edits and reconciliation, as well as frame construction, cursor
@@ -40,7 +40,9 @@
 //! later lookups remain live reads through the installed pin.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -48,8 +50,11 @@ use serde_json::{Map, Value};
 
 mod backend;
 pub(in crate::executor) use backend::{
-    create, open, open_candidates, open_checkpoint_edit, open_existing, OpeningHandoff,
+    catalogue_observations, create, open_candidates, resolve_edit, resolve_store, EditResolution,
+    OpeningHandoff, StoreResolution,
 };
+#[cfg(any(test, feature = "store-test-support"))]
+pub(in crate::executor) use backend::{FamilyLocation, FamilyObservation};
 mod blob_names;
 pub(super) use blob_names::{
     checkpoint_entry_present, definition_alias_present, delete_stage_error_bytes,
@@ -69,6 +74,8 @@ use contracts::ArtifactRead;
 mod durable;
 #[cfg(test)]
 pub(in crate::executor) use durable::log_policy_fixture;
+#[cfg(test)]
+pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod fields;
 mod filesystem;
 mod staging;
@@ -78,7 +85,6 @@ pub(crate) mod watch_fixture;
 #[cfg(test)]
 use contracts::PreparedNamespace;
 pub(crate) use durable::attempt_dir_path;
-pub(super) use durable::discover_open_attempts;
 #[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
 pub(crate) use durable::validate_resume_attempt;
@@ -92,7 +98,7 @@ pub use durable::{
 use durable::{durable_replace, resume_write_failure};
 pub use fields::now_stamp;
 pub(crate) use filesystem::validate_gremlin_id_format;
-pub use filesystem::{resolve_state_file, FileSystemStateStore};
+pub use filesystem::FileSystemStateStore;
 #[cfg(test)]
 pub(in crate::executor) fn assert_definition_mirror_present(
     state: &dyn StateStore,
@@ -152,9 +158,31 @@ fn finished_marker_absent(state_dir: &Path) -> bool {
     )
 }
 
+#[cfg(any(test, feature = "store-test-support"))]
+fn fixture_family_location(id: &str) -> FamilyLocation {
+    crate::executor::gremlin::discovery::disk_winner(
+        id,
+        backend::family_observations(id).expect("enumerate persisted fixture attempts"),
+    )
+    .expect("select persisted fixture attempt")
+}
+
+#[cfg(test)]
+fn fixture_disk_store(id: &str) -> Result<FileSystemStateStore, contracts::StateError> {
+    Ok(fixture_family_location(id).into_managed_store())
+}
+
+#[cfg(feature = "store-test-support")]
+pub(crate) fn assert_info_active_entries_saved(expected: &Value) {
+    let location = fixture_family_location("gr-info-active");
+    let record = durable::read_json_map(&location.into_path().join("state.json"))
+        .expect("read info fixture record strictly");
+    assert_eq!(record.get("active_invocations"), Some(expected));
+}
+
 #[cfg(test)]
 pub(in crate::executor) fn corrupt_base_registry(id: &str) {
-    let store = FileSystemStateStore::open(id).unwrap();
+    let store = fixture_disk_store(id).unwrap();
     std::fs::write(store.registry_path(), b"invalid registry").unwrap();
 }
 
@@ -268,16 +296,6 @@ mod view_fixtures {
     }
 }
 
-/// A selected attempt snapshot and display-only locations, without a storage handle.
-pub(super) struct DiscoveredAttempt {
-    pub(super) id: String,
-    pub(super) snapshot: Map<String, Value>,
-    pub(super) display_state_dir: PathBuf,
-    pub(super) display_artifact_dir: PathBuf,
-    pub(super) display_blob: PathBuf,
-    pub(super) finished_marker_absent: bool,
-}
-
 pub use crate::core::entropy::secure_token_hex;
 
 pub fn token_hex(n_bytes: usize) -> String {
@@ -375,7 +393,7 @@ mod tests {
         sandbox: &crate::test_support::Sandbox,
     ) -> (PathBuf, Box<dyn StateStore + Send + Sync>) {
         let path = seed(sandbox, "gr-test");
-        let store = open("gr-test").unwrap();
+        let store = crate::executor::gremlin::discovery::required_for_fixture("gr-test").unwrap();
         let snapshot = store.read_checkpoint().expect("read attempt checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode attempt checkpoint");
         candidate.insert("attempt".into(), Value::String("a1".into()));
@@ -429,24 +447,11 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn resolve_state_file_builds_path() {
-        with_sandbox(None, |sandbox| {
-            let state_dir = sandbox.path().join("state").join("abc-0001");
-            std::fs::create_dir_all(&state_dir).unwrap();
-            std::fs::write(state_dir.join("state.json"), r#"{"id": "abc"}"#).unwrap();
-            let p = resolve_state_file(Some("abc")).unwrap();
-            assert!(p.ends_with("abc-0001/state.json"), "{p:?}");
-            assert!(resolve_state_file(None).is_none());
-            assert!(resolve_state_file(Some("")).is_none());
-            let _ = sandbox;
-        });
-    }
-
-    #[test]
     fn opened_store_reads_replaced_cursor() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
-            let store = open("gr-test").unwrap();
+            let store =
+                crate::executor::gremlin::discovery::required_for_fixture("gr-test").unwrap();
             let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
             assert_eq!(
@@ -491,7 +496,8 @@ mod tests {
     fn record_stage_error_requires_attempt() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
-            let store = open("gr-test").unwrap();
+            let store =
+                crate::executor::gremlin::discovery::required_for_fixture("gr-test").unwrap();
             stage_error_record(store.as_ref(), "other", "no attempt yet");
             let state_dir = sf.parent().unwrap();
             assert!(std::fs::read_dir(state_dir).unwrap().all(|e| {
@@ -538,7 +544,9 @@ mod tests {
             let handles: Vec<_> = (0..16)
                 .map(|i| {
                     std::thread::spawn(move || {
-                        let store = open("gr-test").unwrap();
+                        let store =
+                            crate::executor::gremlin::discovery::required_for_fixture("gr-test")
+                                .unwrap();
                         stage_error_record(store.as_ref(), "other", &format!("writer-{i}"));
                     })
                 })
@@ -864,7 +872,8 @@ mod tests {
                 r#"{"id": "existing", "cursor": {"name": "done", "type": "done", "done": true}}"#,
             )
             .unwrap();
-            let store = open("existing").unwrap();
+            let store =
+                crate::executor::gremlin::discovery::required_for_fixture("existing").unwrap();
             let checkpoint = store
                 .read_checkpoint()
                 .expect("read existing checkpoint")
@@ -1291,8 +1300,12 @@ mod tests {
                 use crate::executor::gremlin::{bind, prepare_binding_namespace};
                 seed(sandbox, "gr-seed-parent");
                 seed(sandbox, "gr-seed-child");
-                let parent = open("gr-seed-parent").unwrap();
-                let child = open("gr-seed-child").unwrap();
+                let parent =
+                    crate::executor::gremlin::discovery::required_for_fixture("gr-seed-parent")
+                        .unwrap();
+                let child =
+                    crate::executor::gremlin::discovery::required_for_fixture("gr-seed-child")
+                        .unwrap();
                 for (key, value) in [
                     ("changed", "old"),
                     ("retained", "keep"),
@@ -1320,7 +1333,9 @@ mod tests {
                     prepare_binding_namespace(parent.as_ref(), "gr-seed-child", "finished")
                         .await
                         .unwrap();
-                let reopened = open("gr-seed-child").unwrap();
+                let reopened =
+                    crate::executor::gremlin::discovery::required_for_fixture("gr-seed-child")
+                        .unwrap();
                 let base: HashMap<String, String> =
                     serde_json::from_slice(&reopened.read_blob(blob_names::REGISTRY).unwrap())
                         .unwrap();
@@ -1900,7 +1915,7 @@ mod tests {
                     "preserved"
                 );
                 let reopened: Box<dyn StateStore + Send + Sync> =
-                    Box::new(FileSystemStateStore::open(id).unwrap());
+                    Box::new(fixture_disk_store(id).unwrap());
                 assert_eq!(materialize_history(reopened.as_ref()), before);
                 assert_eq!(
                     contracts::ArtifactRead::content(
@@ -2030,7 +2045,7 @@ mod tests {
                     assert!(error
                         .to_string()
                         .contains("injected hidden checkpoint directory sync failure"));
-                    let reopened = FileSystemStateStore::open(id).unwrap();
+                    let reopened = fixture_disk_store(id).unwrap();
                     assert_eq!(reopened.root_dir(), store.root_dir());
                     assert_eq!(materialize_history(&reopened), source);
                     assert_eq!(siblings(), before, "no attempt or staging entry leaked");
@@ -2105,7 +2120,7 @@ mod tests {
                         ArtifactReader::new(forked.as_ref()).data_uri("artifact://b").await.is_err(),
                         "{name}: excluded key"
                     );
-                    let reopened = FileSystemStateStore::open(id).unwrap();
+                    let reopened = fixture_disk_store(id).unwrap();
                     assert!(
                         reopened.root_dir().to_string_lossy().ends_with(&expected),
                         "{name}: latest attempt"
@@ -2276,15 +2291,11 @@ mod tests {
                 .unwrap();
             // The staging name sorts after the parent's directory name.
             assert!(staging.path().file_name() > store.root_dir().file_name());
-            let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
+            let selected = crate::executor::gremlin::discovery::catalogue_evidence();
             assert_eq!(selected.len(), 1);
-            assert_eq!(selected[0].id, id);
-            assert_eq!(selected[0].snapshot, materialize_history(&store));
-            assert_eq!(
-                FileSystemStateStore::open(id).unwrap().root_dir(),
-                store.root_dir()
-            );
-            assert_eq!(resolve_state_file(Some(id)), Some(store.state_file()));
+            assert_eq!(selected[0].0, id);
+            assert_eq!(selected[0].1, materialize_history(&store));
+            assert_eq!(fixture_disk_store(id).unwrap().root_dir(), store.root_dir());
         });
     }
 
@@ -2338,11 +2349,11 @@ mod tests {
                     );
                     assert!(!attempt_dir_path(id, 2).exists());
                     assert_eq!(entries(), before);
-                    let selected = discover_open_attempts(contracts::RUN_LOG_BLOB);
+                    let selected = crate::executor::gremlin::discovery::catalogue_evidence();
                     assert_eq!(selected.len(), 1);
-                    assert_eq!(selected[0].id, id);
-                    assert_eq!(selected[0].snapshot, source);
-                    let reopened = FileSystemStateStore::open(id).unwrap();
+                    assert_eq!(selected[0].0, id);
+                    assert_eq!(selected[0].1, source);
+                    let reopened = fixture_disk_store(id).unwrap();
                     assert_eq!(reopened.root_dir(), store.root_dir());
                     assert_eq!(std::fs::read(reopened.state_file()).unwrap(), state_before);
                     assert_eq!(
@@ -2410,7 +2421,7 @@ mod tests {
                 assert_eq!(entries(), before);
                 assert!(!store.root_dir().join("definition.json").exists());
                 assert_eq!(
-                    FileSystemStateStore::open("gr-failure").unwrap().root_dir(),
+                    fixture_disk_store("gr-failure").unwrap().root_dir(),
                     store.root_dir()
                 );
             });
@@ -2498,7 +2509,7 @@ mod tests {
                         "{name}"
                     );
                     assert_eq!(
-                        FileSystemStateStore::open(id).unwrap().root_dir(),
+                        fixture_disk_store(id).unwrap().root_dir(),
                         parent_dir,
                         "{name}"
                     );
@@ -2895,7 +2906,8 @@ mod tests {
         stage_error_clear(&store, "historical").unwrap();
         assert!(stage_error_read(&store, "historical").unwrap().is_none());
         let _registration = backend::register_memory("virtual-only", &store);
-        let opened = open("virtual-only").unwrap();
+        let opened =
+            crate::executor::gremlin::discovery::required_for_fixture("virtual-only").unwrap();
         assert_eq!(
             stage_error_current(opened.as_ref()).unwrap()["detail"],
             "structured bail"

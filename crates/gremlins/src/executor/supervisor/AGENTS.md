@@ -59,7 +59,14 @@ registry's `Arc` issues the non-cloneable `InactiveRunClaim` through
 the exact ID mutex. The token privately retains both the guard and issuer; IDs
 and raw ID locks cannot authorize an open. Callers retain one claim through
 snapshot/artifact publication, removal notification, resume registration, and
-recovery reloads, dropping stale workers before reopening.
+recovery reloads, dropping stale workers before reopening. Private Gremlin discovery
+selects ordinary persisted backing: state resolves scoped test registrations once,
+or supplies physical family observations; Gremlin retains the greatest full leaf
+key whose raw string ID exactly matches the requested ID. Owned registration
+absence and errors are final. Required, optional and editable lookup share that
+ranking without exposing backing or locations to supervisor callers. Clean recovery
+keeps its worker; recovered state requires exactly one fresh claimed open under the
+same claim. Published successors transfer directly and are never reselected.
 
 Parallel children acquire the same checked authority before preparation. It covers
 preparation through `launch_claimed_child(claim, gremlin)` registration or completed-child publication
@@ -94,6 +101,11 @@ definition publisher on its retained backing. Explicit-stage rewind acquires
 the entire checked planning projection, replaying only the committed prefix, then
 consumes that same storage capability to publish a complete successor. Read errors
 and conflicts fail without retry or a release/relock gap; storage compares no plans.
+Storage's protected admission remains separate from ordinary discovery: journal and
+latest-attempt validation stay under the writer lock, including recorded identity,
+namespace naming and numbering, canonical parent/root checks and exact predecessor
+checks before replacement or hidden staging. No registration lookup substitutes
+for those protected checks.
 Filesystem protection holds physical exclusion through recovery, reads and promotion;
 memory protection pins identity, checkpoint and observed prefixes behind a shared
 publication gate and atomically revalidates them at selection despite ordinary edits.
@@ -207,11 +219,13 @@ result. No claim or writable backing escapes; no second lookup, reacquisition or
 extra cancellation point intervenes. Ordinary future/guard drop cancels the wait
 or releases authority. Direct live callers still use `stop_run`/`stop_and_reap`.
 
-Persisted stop uses only the claimed identity and the selected ordinary checkpoint.
+Persisted stop requests only the editable checkpoint selected by private Gremlin
+discovery for the same inactive claim, never a general store capability.
 Gremlin owns literal terminal eligibility and matching string-ID checks; terminal
 reads need no writer lock. Nonterminal edits strictly reread under continuous
 storage protection, preserving the latest siblings while changing only status and
-end time. Storage owns selection and exact-byte atomic replacement, not lifecycle
+end time, with no second terminal decision. Gremlin owns ordinary selection; storage
+owns exclusion and exact-byte atomic replacement, not lifecycle
 policy or durability here. This path has no worker, recovery, marker, live finish,
 model lookup, client reap or notification. Control only formats the typed outcome.
 
@@ -394,6 +408,12 @@ Retired-run events and stale replies must be ignored.
   `GremlinView<Result<GremlinStatus, RunError>>`: status errors do not prevent
   artifact or definition reads. Validated `GremlinView::from` keeps the default
   `GremlinStatus` parameter and infallible `status_view`.
+- **Listings are observations, not opens.** Gremlin groups state-supplied catalogue
+  observations by nonempty raw string ID, otherwise physical base or whole key,
+  retains the greatest full key, then omits closed or empty winners without falling
+  back. Status projects each survivor from that one object. Marker probes and the
+  three independent display locations belong to state; no listing opens by ID,
+  reads a blob, replays history, recovers, locks or writes.
 - **Run completion must reach registry cleanup.** Every normal task exit
   reaches `RunRegistry::handle_run_finished`; stop paths remove and reap
   the run themselves. Both paths publish terminal state and release log

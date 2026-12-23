@@ -101,7 +101,7 @@ impl super::FileSystemStateStore {
 }
 
 fn record(id: &str) -> Map<String, Value> {
-    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let dir = super::fixture_family_location(id).into_path();
     let record =
         durable::read_json_map(&dir.join("state.json")).expect("read parallel attempt record");
     assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
@@ -110,20 +110,20 @@ fn record(id: &str) -> Map<String, Value> {
 
 pub(in crate::executor) fn remove_checkpoint(id: &str) {
     record(id);
-    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let dir = super::fixture_family_location(id).into_path();
     std::fs::remove_file(dir.join("state.json")).expect("remove parallel checkpoint");
 }
 
 pub(in crate::executor) fn write_invalid_checkpoint_json(id: &str) {
     record(id);
-    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let dir = super::fixture_family_location(id).into_path();
     std::fs::write(dir.join("state.json"), "not json").expect("corrupt parallel checkpoint");
 }
 
 pub(in crate::executor) fn remove_cursor(id: &str) {
     let mut record = record(id);
     assert!(record.remove("cursor").is_some(), "saved child cursor");
-    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let dir = super::fixture_family_location(id).into_path();
     durable::write_state(&dir, &record).expect("write parallel checkpoint without cursor");
 }
 
@@ -135,7 +135,7 @@ pub(in crate::executor) fn set_invalid_cursor_type(id: &str) {
         .expect("saved child cursor object");
     let stage_type = cursor.get_mut("type").expect("saved child cursor type");
     *stage_type = Value::String("invalid-stage-type".into());
-    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let dir = super::fixture_family_location(id).into_path();
     durable::write_state(&dir, &record)
         .expect("write parallel checkpoint with invalid cursor type");
 }
@@ -146,7 +146,7 @@ pub(in crate::executor) fn remove_parallel_loop_iter(id: &str) {
         record.remove("parallel_loop_iter").is_some(),
         "saved parallel loop iteration"
     );
-    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let dir = super::fixture_family_location(id).into_path();
     durable::write_state(&dir, &record).expect("write parallel checkpoint without loop iteration");
 }
 
@@ -156,14 +156,14 @@ pub(in crate::executor) fn set_numeric_parallel_loop_iter(id: &str) {
         .get_mut("parallel_loop_iter")
         .expect("saved parallel loop iteration");
     *iteration = Value::from(42);
-    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let dir = super::fixture_family_location(id).into_path();
     durable::write_state(&dir, &record)
         .expect("write parallel checkpoint with numeric loop iteration");
 }
 
 pub(in crate::executor) fn write_invalid_definition_archive_json(id: &str) {
     let revision = committed_revision(id);
-    let dir = durable::latest_attempt_dir(id).expect("select parallel attempt");
+    let dir = super::fixture_family_location(id).into_path();
     let archive = dir.join(
         blob_names::definition_archive_name(&revision.0)
             .expect("valid committed definition revision"),

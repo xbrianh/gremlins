@@ -1,0 +1,127 @@
+//! Gremlin's ordinary persisted identity and catalogue selection policy.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde_json::{Map, Value};
+
+use crate::executor::state::{
+    self,
+    contracts::{EditableCheckpoint, StateError, StateStore},
+};
+
+type Store = Box<dyn StateStore + Send + Sync>;
+
+fn winner<L>(
+    id: &str,
+    observations: impl IntoIterator<Item = (String, Map<String, Value>, L)>,
+) -> Option<L> {
+    let mut best: Option<(String, L)> = None;
+    for (key, raw, location) in observations {
+        if raw.get("id").and_then(Value::as_str) != Some(id) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(previous, _)| key > *previous) {
+            best = Some((key, location));
+        }
+    }
+    best.map(|(_, location)| location)
+}
+
+pub(super) fn required(id: &str) -> Result<Store, StateError> {
+    optional(id)?.ok_or_else(|| StateError::Other(format!("no state directory for {id:?}")))
+}
+
+pub(super) fn optional(id: &str) -> Result<Option<Store>, StateError> {
+    match state::resolve_store(id)? {
+        #[cfg(test)]
+        state::StoreResolution::Resolved(store) => Ok(store),
+        state::StoreResolution::Candidates(candidates) => winner(id, candidates)
+            .map(|location| location.into_store())
+            .transpose(),
+    }
+}
+
+pub(super) fn editable(id: &str) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
+    match state::resolve_edit(id)? {
+        #[cfg(test)]
+        state::EditResolution::Resolved(edit) => Ok(edit),
+        state::EditResolution::Candidates(candidates) => match winner(id, candidates) {
+            Some(location) => location.into_edit(),
+            None => Ok(None),
+        },
+    }
+}
+
+pub(super) struct CatalogueEntry {
+    pub(super) id: String,
+    pub(super) snapshot: Map<String, Value>,
+    pub(super) display_state_dir: PathBuf,
+    pub(super) display_artifact_dir: PathBuf,
+    pub(super) display_blob: PathBuf,
+    pub(super) finished_marker_absent: bool,
+}
+
+pub(super) fn catalogue(blob: &str) -> Vec<CatalogueEntry> {
+    let mut latest = HashMap::new();
+    for (key, base, raw, location) in state::catalogue_observations() {
+        let id = raw
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or(base)
+            .unwrap_or_else(|| key.clone());
+        if latest
+            .get(&id)
+            .is_none_or(|(previous, _, _)| key > *previous)
+        {
+            latest.insert(id, (key, raw, location));
+        }
+    }
+    latest
+        .into_iter()
+        .filter_map(|(id, (_, snapshot, location))| {
+            if location.closed() || snapshot.is_empty() {
+                return None;
+            }
+            let finished_marker_absent = location.finished_marker_absent();
+            let (display_state_dir, display_artifact_dir, display_blob) =
+                location.display_locations(blob);
+            Some(CatalogueEntry {
+                id,
+                snapshot,
+                display_state_dir,
+                display_artifact_dir,
+                display_blob,
+                finished_marker_absent,
+            })
+        })
+        .collect()
+}
+
+#[cfg(any(test, feature = "store-test-support"))]
+pub(in crate::executor) fn disk_winner(
+    id: &str,
+    candidates: impl IntoIterator<Item = state::FamilyObservation>,
+) -> Option<state::FamilyLocation> {
+    winner(id, candidates)
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn required_for_fixture(id: &str) -> Result<Store, StateError> {
+    required(id)
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn optional_for_fixture(id: &str) -> Result<Option<Store>, StateError> {
+    optional(id)
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn catalogue_evidence() -> Vec<(String, Map<String, Value>)> {
+    catalogue(crate::executor::state::contracts::RUN_LOG_BLOB)
+        .into_iter()
+        .map(|entry| (entry.id, entry.snapshot))
+        .collect()
+}

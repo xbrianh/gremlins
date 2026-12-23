@@ -58,7 +58,7 @@ fn parse_usage_rows(input: &str) -> Vec<Value> {
 }
 
 pub(super) async fn finished_accounting(id: &str) -> (Vec<UsageRecord>, Vec<Value>) {
-    let store = FileSystemStateStore::open(id).unwrap();
+    let (store, _) = super::state::AttemptPin::accounting_writer(id);
     let writer = store.append_stream(RUN_LOG_BLOB).await.unwrap();
     writer.close().await.unwrap();
     let log = String::from_utf8(store.read_blob(RUN_LOG_BLOB).unwrap()).unwrap();
@@ -67,14 +67,14 @@ pub(super) async fn finished_accounting(id: &str) -> (Vec<UsageRecord>, Vec<Valu
 }
 
 pub(super) struct PinnedAccounting {
-    store: FileSystemStateStore,
+    store: Arc<dyn StateStore + Send + Sync>,
+    pin: super::state::AttemptPin,
 }
 
 impl PinnedAccounting {
     pub(super) fn open(id: &str) -> Self {
-        let fixture = Self {
-            store: FileSystemStateStore::open(id).expect("select accounting attempt"),
-        };
+        let (store, pin) = super::state::AttemptPin::accounting_writer(id);
+        let fixture = Self { store, pin };
         assert_eq!(fixture.checkpoint()["id"].as_str(), Some(id));
         fixture
     }
@@ -160,15 +160,15 @@ impl PinnedAccounting {
     }
 
     pub(super) async fn wait_for_projection(&self, case: &str, count: usize, turns: u64) {
-        poll_projection(case, &self.store, count, turns).await;
+        poll_projection(case, self.store.as_ref(), count, turns).await;
     }
 
     pub(super) fn corrupt_journal(&self) {
-        self.store.corrupt_accounting_checkpoint();
+        self.pin.corrupt_accounting_checkpoint();
     }
 
     pub(super) fn obstruct_journal_checkpoint(&self) {
-        self.store.obstruct_accounting_checkpoint();
+        self.pin.obstruct_accounting_checkpoint();
     }
 
     pub(super) fn assert_startup_failure_cleanup(&self) {
@@ -184,7 +184,7 @@ impl PinnedAccounting {
     }
 
     pub(super) fn obstruct_log(&self) {
-        self.store.obstruct_accounting_log();
+        self.pin.obstruct_accounting_log();
     }
 }
 

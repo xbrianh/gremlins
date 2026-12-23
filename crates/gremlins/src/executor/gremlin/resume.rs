@@ -168,7 +168,7 @@ impl Gremlin {
         path: &[&StageSpec],
     ) -> Result<(Value, Vec<String>, Value), String> {
         let id = validate_gremlin_id(id)?;
-        let source = state::open(id.as_str()).map_err(|e| e.to_string())?;
+        let source = super::discovery::required(id.as_str()).map_err(|e| e.to_string())?;
         let backing = source.as_ref();
         let snapshot = history::read_planning_state(backing).map_err(|e| e.to_string())?;
         let bindings = crate::executor::gremlin::ArtifactReader::new(backing)
