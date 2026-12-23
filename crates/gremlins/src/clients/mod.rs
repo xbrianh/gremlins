@@ -4,6 +4,7 @@ pub mod backend;
 pub mod backends;
 pub(crate) mod cancel;
 pub(crate) mod foundry;
+pub mod foundry_auth;
 pub use cancel::CancelToken;
 pub(crate) mod cancels;
 pub mod chatgpt_auth;

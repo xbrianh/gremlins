@@ -25,6 +25,9 @@ pub(crate) trait TokenProvider: Send + Sync {
     async fn get_token(&self, scope: &str) -> Result<String, TokenProviderError>;
 }
 
+pub(crate) const SERVICE_PRINCIPAL_VARIABLES: [&str; 3] =
+    ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"];
+
 // ── ClientSecretProvider ──────────────────────────────────────────────────
 
 /// Service-principal auth via `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
@@ -48,12 +51,13 @@ impl ClientSecretProvider {
     fn build_credential(
         &self,
     ) -> Result<Arc<azure_identity::ClientSecretCredential>, TokenProviderError> {
-        let tenant_id = std::env::var("AZURE_TENANT_ID")
-            .map_err(|_| TokenProviderError::Provider("AZURE_TENANT_ID not set".into()))?;
-        let client_id = std::env::var("AZURE_CLIENT_ID")
-            .map_err(|_| TokenProviderError::Provider("AZURE_CLIENT_ID not set".into()))?;
-        let client_secret = std::env::var("AZURE_CLIENT_SECRET")
-            .map_err(|_| TokenProviderError::Provider("AZURE_CLIENT_SECRET not set".into()))?;
+        let [tenant, client, secret] = SERVICE_PRINCIPAL_VARIABLES;
+        let read = |name| {
+            std::env::var(name).map_err(|_| TokenProviderError::Provider(format!("{name} not set")))
+        };
+        let tenant_id = read(tenant)?;
+        let client_id = read(client)?;
+        let client_secret = read(secret)?;
         azure_identity::ClientSecretCredential::new(
             &tenant_id,
             client_id,

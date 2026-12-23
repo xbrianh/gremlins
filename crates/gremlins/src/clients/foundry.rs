@@ -1,6 +1,7 @@
 //! Microsoft Foundry connection configuration, identity and routing.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rig_core::http_client::DynHttpClient;
@@ -88,7 +89,7 @@ pub(crate) fn normalize_endpoint(input: &str) -> Result<String, String> {
         ));
     }
     let invalid = || {
-        format!("invalid endpoint {input:?}; supply a resource name or resource endpoint such as https://<resource>.services.ai.azure.com")
+        "invalid endpoint; supply a resource name or resource endpoint such as https://<resource>.services.ai.azure.com".to_owned()
     };
     let (scheme, remainder) = input.split_once("://").ok_or_else(invalid)?;
     let authority = remainder
@@ -130,6 +131,60 @@ pub(crate) fn deployment_names() -> Result<Vec<String>, String> {
     Ok(section.deployments.into_keys().collect())
 }
 
+pub(crate) struct Description {
+    pub(crate) config_path: PathBuf,
+    pub(crate) endpoint: String,
+    pub(crate) auth: &'static str,
+    pub(crate) deployments: Vec<DeploymentDescription>,
+}
+
+pub(crate) struct DeploymentDescription {
+    pub(crate) name: String,
+    pub(crate) protocol: &'static str,
+    pub(crate) inference_url: String,
+}
+
+pub(crate) fn describe() -> Result<Description, String> {
+    let (section, endpoint) = Section::load()?;
+    let auth = match section.auth {
+        Auth::Cli => "cli",
+        Auth::ClientSecret => "client-secret",
+        Auth::ManagedIdentity => "managed-identity",
+        Auth::Default => "default",
+    };
+    let deployments = section
+        .deployments
+        .into_iter()
+        .map(|(name, protocol)| {
+            let (_, inference_url) = deployment_urls(&endpoint, protocol);
+            DeploymentDescription {
+                name,
+                protocol: match protocol {
+                    Protocol::AnthropicMessages => "anthropic-messages",
+                    Protocol::OpenaiResponses => "openai-responses",
+                },
+                inference_url,
+            }
+        })
+        .collect();
+    Ok(Description {
+        config_path: config::providers_path(),
+        endpoint,
+        auth,
+        deployments,
+    })
+}
+
+fn deployment_urls(endpoint: &str, protocol: Protocol) -> (String, String) {
+    let (path, operation) = match protocol {
+        Protocol::AnthropicMessages => ("anthropic", "v1/messages"),
+        Protocol::OpenaiResponses => ("openai/v1", "responses"),
+    };
+    let base_url = format!("{endpoint}/{path}");
+    let inference_url = format!("{base_url}/{operation}");
+    (base_url, inference_url)
+}
+
 pub(crate) struct Route {
     pub(crate) protocol: Protocol,
     pub(crate) base_url: String,
@@ -140,6 +195,7 @@ pub(crate) struct Connection {
     endpoint: String,
     deployments: BTreeMap<String, Protocol>,
     transport: DynHttpClient,
+    token_provider: Arc<dyn TokenProvider>,
 }
 
 impl Connection {
@@ -150,14 +206,23 @@ impl Connection {
     ) -> Self {
         let transport = DynHttpClient::new(LazyAuthHttpClient::<BearerStrategy>::new(
             DynHttpClient::new(ReqwestClient::default()),
-            token_provider,
+            Arc::clone(&token_provider),
             TOKEN_SCOPE.to_string(),
         ));
         Self {
             endpoint,
             deployments,
             transport,
+            token_provider,
         }
+    }
+
+    pub(crate) async fn sign_in(&self) -> Result<(), String> {
+        self.token_provider
+            .get_token(TOKEN_SCOPE)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn load() -> Result<Self, String> {
@@ -175,13 +240,10 @@ impl Connection {
         let protocol = *self.deployments.get(deployment).ok_or_else(|| config_error(format!(
             "deployment {deployment:?} is not configured; add it under foundry.deployments in providers.yaml"
         )))?;
-        let path = match protocol {
-            Protocol::AnthropicMessages => "anthropic",
-            Protocol::OpenaiResponses => "openai/v1",
-        };
+        let (base_url, _) = deployment_urls(&self.endpoint, protocol);
         Ok(Route {
             protocol,
-            base_url: format!("{}/{path}", self.endpoint),
+            base_url,
             transport: self.transport.clone(),
         })
     }

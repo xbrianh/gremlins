@@ -131,6 +131,50 @@ the resource. Parsing and validating pipeline model references requires neither
 this configuration nor Azure credentials; the connection is loaded when a backend
 is built for execution.
 
+#### Check sign-in and deployment access
+
+```sh
+gremlins auth foundry status
+gremlins auth foundry test
+gremlins auth foundry test claude-sonnet
+gremlins auth foundry test gpt-5 --yes
+```
+
+- `status` is local-only: it shows the configuration path, normalized endpoint,
+  selected authentication mode, relevant environment-variable names as set/unset
+  (never their values), and configured deployment model references, protocols,
+  and inference URLs. There are no environment overrides for the configuration.
+  It makes no network requests, exposes no secrets, and attempts no sign-in or
+  inference. `gremlins auth foundry test` verifies access.
+- `test [DEPLOYMENT] [--yes]` tests the named configured deployment, or **all**
+  configured deployments when omitted, without interactive selection. An unknown
+  name is rejected with a list of configured names. Each selected deployment
+  receives one small **billable inference request** using its configured protocol.
+  A warning and confirmation (`y`, or `--yes`) come before any sign-in attempt.
+  Nonterminal stdin is refused unless `--yes` is supplied; rerun with `--yes`.
+  After confirmation, the command checks Entra ID sign-in once, then tests each
+  deployment sequentially, printing `✓ name` or `✗ name: kind: detail` and a
+  suggested next step. Any failure causes a nonzero exit.
+  It does not launch an Azure login flow, store a pasted token, or change
+  `providers.yaml`. For `auth: cli`, sign in first with `az login`.
+
+Failed sign-in checks and deployment tests report a failure kind, detail, and
+suggested next step. The kinds are:
+
+| Kind | Meaning / next step |
+|---|---|
+| `SignIn` | Credentials could not be acquired or accepted; check the selected authentication mode and sign in again. |
+| `Permission` | The identity lacks access; check the resource's inference permissions and role assignments. |
+| `UnknownDeployment` | The deployment is not configured or cannot be found; check its name and deployment mapping. |
+| `UnsupportedApi` | The configured API is unsupported; check the deployment's protocol mapping and service support. |
+| `Throttled` | Rate or quota limits were reached; wait or check available quota before retrying. |
+| `Connectivity` | The endpoint could not be reached; check endpoint, DNS, network, and firewall settings. |
+| `Other` | Another error occurred; use the reported detail and next step to investigate. |
+
+No Foundry logout command is provided: credentials remain owned by Azure CLI,
+service-principal configuration, managed identity, or the default credential
+chain, rather than a Gremlins sign-in store.
+
 ## Dev install
 
 ```sh
