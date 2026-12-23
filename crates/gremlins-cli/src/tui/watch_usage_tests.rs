@@ -15,6 +15,7 @@ use gremlins::{
         gremlin::{Gremlin, GremlinConfig, GremlinView, RunListing},
     },
     log_record::LogRecord,
+    store_test_support,
     usage::RunUsage,
 };
 use gremlins_magic_bus::CorrId;
@@ -180,24 +181,7 @@ impl Fixture {
             },
         };
         let line = format!("{}\n", serde_json::to_string(&log).unwrap());
-        use std::io::Write;
-        let dir = self.gremlin.status_view().state_dir;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("log"))
-            .unwrap()
-            .write_all(line.as_bytes())
-            .unwrap();
-    }
-
-    fn seed_status_usage(&self, token_usage: serde_json::Value, revision: u64) {
-        let path = self.gremlin.status_view().state_dir.join("state.json");
-        let mut state: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        state["token_usage"] = token_usage;
-        state["usage_revision"] = json!(revision);
-        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+        store_test_support::append_watch_usage(&self.gremlin, line.as_bytes());
     }
 
     fn read(&self) -> WatchUsage {
@@ -289,7 +273,8 @@ fn task_usage_is_inclusive_and_survives_completion() {
         assert_eq!(f.tokens(task_key("1.aaaa.3.bbbb")), Some(10));
         assert_eq!(f.tokens(stage("loop.work")), Some(110));
         assert_eq!(f.tokens(RowKey::Root), Some(110));
-        f.seed_status_usage(
+        store_test_support::replace_watch_usage_summary(
+            &f.gremlin,
             json!({"prompt_tokens": 110, "completion_tokens": 20, "turns": 2}),
             2,
         );
@@ -370,7 +355,8 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
         assert_eq!(f.tokens(stage("loop")), Some(1300));
         assert_eq!(f.tokens(stage("loop.check")), None);
         assert_eq!(f.tokens(RowKey::Root), Some(1300));
-        f.seed_status_usage(
+        store_test_support::replace_watch_usage_summary(
+            &f.gremlin,
             json!({"prompt_tokens": 1300, "completion_tokens": 20, "turns": 2}),
             2,
         );
@@ -397,7 +383,8 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
         assert_eq!(f.tokens(stage("loop.work")), Some(1350));
         assert_eq!(f.tokens(stage("loop")), Some(1350));
         assert_eq!(f.tokens(RowKey::Root), Some(1350));
-        f.seed_status_usage(
+        store_test_support::replace_watch_usage_summary(
+            &f.gremlin,
             json!({"prompt_tokens": 1350, "completion_tokens": 30, "turns": 3}),
             3,
         );
@@ -477,8 +464,7 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
                 .rows
                 .iter()
                 .any(|row| row.key == execution("loop.check", "check")));
-            let persisted = f.gremlin.status_view().state_dir;
-            std::fs::write(persisted.join("log"), format!("{}\n", records.join("\n"))).unwrap();
+            store_test_support::replace_watch_usage_history(&f.gremlin, &records);
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             store_queries::fetch_watch_definition(&tx, 7, id.clone());
             let result = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
@@ -703,7 +689,8 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
             }
             f.pushed(&id, expected);
         }
-        f.seed_status_usage(
+        store_test_support::replace_watch_usage_summary(
+            &f.gremlin,
             json!({"prompt_tokens": 1000, "cached_input_tokens": 260,
             "completion_tokens": 36, "reasoning_tokens": 5, "turns": 4}),
             4,
@@ -898,14 +885,7 @@ fn failed_read_preserves_totals_and_releases_inflight_request() {
         f.apply(f.read());
         f.tree().request_usage();
         let scopes = f.tree().take_usage_request().unwrap();
-        std::fs::write(
-            f.gremlin
-                .status_view()
-                .state_dir
-                .join("usage_checkpoint.json"),
-            b"corrupt",
-        )
-        .unwrap();
+        store_test_support::corrupt_watch_usage_companion(&f.gremlin);
         let failed = store_queries::read_watch_usage(&f.view, scopes);
         assert!(failed.is_err());
         f.app.apply_watch_usage(true, &id, failed);

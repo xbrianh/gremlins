@@ -674,22 +674,7 @@ mod tests {
         }
 
         fn persist(&self, id: &str, stage_run_id: &str) {
-            let dir = gremlins::config::state_root().join(format!("{id}-0001"));
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("state.json"),
-                serde_json::to_vec(&json!({
-                    "id": id, "status": "running", "stage": "work",
-                    "started_at": "2025-01-01", "pid": std::process::id(),
-                    "project_root": "/tmp", "attempt": "0001",
-                    "definition_path": "definition.json",
-                    "active_invocations": {
-                        stage_run_id: { "stage": "work", "stage_type": "agent" }
-                    }
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+            gremlins::store_test_support::seed_watch_active_invocation(id, stage_run_id);
         }
     }
 

@@ -89,7 +89,7 @@ pub(crate) fn seed(id: &str, checkpoint: &[u8]) -> ReplayLog {
     log
 }
 
-fn require_sandbox() {
+pub(super) fn require_sandbox() {
     let root =
         std::env::var("GREMLINS_SANDBOX_ROOT").expect("replay fixture requires a UTF-8 sandbox");
     assert!(

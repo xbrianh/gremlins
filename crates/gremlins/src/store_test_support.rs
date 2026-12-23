@@ -4,6 +4,88 @@ use crate::executor::gremlin::RunUsage;
 use crate::executor::state::{write_first_entry_finished_marker, write_first_entry_record};
 use serde_json::{json, Map, Value};
 
+use crate::executor::{gremlin::Gremlin, state::watch_fixture};
+
+/// Append one serialized usage line to the initialized worker's log.
+pub fn append_watch_usage(gremlin: &Gremlin, bytes: &[u8]) {
+    let status = gremlin.status_view();
+    watch_fixture::append_worker_log(&status.id, &status.state_dir, bytes);
+}
+
+/// Replace the worker's history with the ordered observations made by the test.
+pub fn replace_watch_usage_history(gremlin: &Gremlin, records: &[String]) {
+    let status = gremlin.status_view();
+    let history = format!("{}\n", records.join("\n"));
+    watch_fixture::overwrite_worker_history(&status.id, &status.state_dir, history.as_bytes());
+}
+
+/// Replace only the summary, leaving ledger accounting independent.
+pub fn replace_watch_usage_summary(gremlin: &Gremlin, token_usage: Value, revision: u64) {
+    let status = gremlin.status_view();
+    let (bytes, replacement) = watch_fixture::read_worker_checkpoint(&status.id, &status.state_dir);
+    let mut checkpoint: Value = serde_json::from_slice(&bytes).expect("decode Watch checkpoint");
+    checkpoint["token_usage"] = token_usage;
+    checkpoint["usage_revision"] = json!(revision);
+    replacement.write(&serde_json::to_vec(&checkpoint).expect("encode Watch summary"));
+}
+
+/// Damage only the accounting companion after a successful usage read.
+pub fn corrupt_watch_usage_companion(gremlin: &Gremlin) {
+    let status = gremlin.status_view();
+    watch_fixture::corrupt_worker_companion(&status.id, &status.state_dir);
+}
+
+/// Replace one of the fixed active-invocation discovery snapshots.
+pub fn seed_watch_active_invocation(id: &str, stage_run_id: &str) {
+    assert!(matches!(
+        (id, stage_run_id),
+        ("A", "before-outage" | "during-outage" | "one")
+            | ("B", "two")
+            | ("parent", "parent-invocation")
+            | ("parent.child", "child-invocation")
+    ));
+    let checkpoint = json!({
+        "id": id, "status": "running", "stage": "work",
+        "started_at": "2025-01-01", "pid": std::process::id(),
+        "project_root": "/tmp", "attempt": "0001",
+        "definition_path": "definition.json",
+        "active_invocations": {
+            stage_run_id: {"stage": "work", "stage_type": "agent"}
+        }
+    });
+    let bytes = serde_json::to_vec(&checkpoint).expect("encode Watch invocation snapshot");
+    watch_fixture::seed_active_invocation(id, &bytes);
+}
+
+/// Round-trip the shared-column fixtures, recording the old run's duration.
+pub fn rewrite_shared_listing_columns() {
+    for id in ["gr-old", "gr-new", "gr-zero", "gr-missing-reads"] {
+        let (bytes, replacement) = watch_fixture::read_listing_checkpoint(id);
+        let mut checkpoint: Value =
+            serde_json::from_slice(&bytes).expect("decode shared-column checkpoint");
+        if id == "gr-old" {
+            checkpoint["started_at"] = json!("2025-01-01T00:00:00Z");
+            checkpoint["ended_at"] = json!("2025-01-01T01:02:00Z");
+        }
+        replacement
+            .write(&serde_json::to_vec(&checkpoint).expect("encode shared-column checkpoint"));
+    }
+}
+
+/// Install the unfinished nested cursor used by both List and Info.
+pub fn rewrite_active_nested_listing() {
+    let (bytes, replacement) = watch_fixture::read_listing_checkpoint("gr-nested");
+    let mut checkpoint: Value = serde_json::from_slice(&bytes).expect("decode nested checkpoint");
+    checkpoint["cursor"] = json!({
+        "name": "pipeline", "type": "sequence", "done": false,
+        "child": {
+            "name": "review", "type": "sequence", "done": false,
+            "child": {"name": "work", "type": "agent", "done": false}
+        }
+    });
+    replacement.write(&serde_json::to_vec(&checkpoint).expect("encode nested checkpoint"));
+}
+
 pub use crate::executor::state::replay_types::{ReplayCleanup, ReplayLog, RunReplayLog};
 
 /// Overwrite only the requested identity checkpoint in the configured sandbox.

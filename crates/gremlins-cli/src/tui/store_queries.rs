@@ -1555,21 +1555,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        for (id, ended) in [
-            ("gr-old", Some("2025-01-01T01:02:00Z")),
-            ("gr-new", None),
-            ("gr-zero", None),
-            ("gr-missing-reads", None),
-        ] {
-            let path = gremlins::config::state_root().join(format!("{id}-0001/state.json"));
-            let mut state: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            if let Some(ended) = ended {
-                state["started_at"] = "2025-01-01T00:00:00Z".into();
-                state["ended_at"] = ended.into();
-            }
-            std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
-        }
+        gremlins::store_test_support::rewrite_shared_listing_columns();
         let mut runs = list_runs();
         runs.reverse(); // Formatting, not discovery, must impose date order.
         let expected = [
@@ -1608,17 +1594,7 @@ mod tests {
     async fn ls_and_info_display_active_nested_stage() {
         let sandbox = Sandbox::new();
         sandbox.run("gr-nested", "running", "2025-01-01", RunUsage::default());
-        let path = gremlins::config::state_root().join("gr-nested-0001/state.json");
-        let mut state: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        state["cursor"] = serde_json::json!({
-            "name": "pipeline", "type": "sequence", "done": false,
-            "child": {
-                "name": "review", "type": "sequence", "done": false,
-                "child": {"name": "work", "type": "agent", "done": false}
-            }
-        });
-        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+        gremlins::store_test_support::rewrite_active_nested_listing();
 
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let target = Target::from_run("receipt-owner");
