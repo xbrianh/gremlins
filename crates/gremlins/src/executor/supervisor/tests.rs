@@ -644,7 +644,7 @@ async fn handle_artifact_put_waits_for_claim_and_round_trips_persisted_binding()
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
     initial.insert("status".into(), Value::String("done".into()));
-    crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
+    crate::executor::state::persistent_fixture("gr-1", &initial);
     let claim = actor_tx.acquire_id_lock("gr-1").await;
     let request = serde_json::json!({
         "op": "artifact", "id": "gr-1", "artifact": "artifact://out",
@@ -839,8 +839,7 @@ async fn handle_artifact_returns_error_for_unbound_artifact() {
     let (actor_tx, _shutdown) = spawn_test_actor().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-2".into()));
-    let _store =
-        crate::executor::state::FileSystemStateStore::create("gr-2", &initial, false).unwrap();
+    let _store = crate::executor::state::persistent_fixture("gr-2", &initial);
 
     let resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-2", "artifact": "artifact://missing"}),
@@ -1361,7 +1360,7 @@ async fn exists_scopes_are_per_invocation_and_revocable() {
     let (registry, _shutdown) = spawn_test_actor().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
-    crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
+    crate::executor::state::persistent_fixture("gr-1", &initial);
 
     let uri = "artifact://out.txt";
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1420,10 +1419,9 @@ async fn artifact_exists_handler_validates_the_entire_request() {
     let _sandbox = Sandbox::new();
     let (registry, _shutdown) = spawn_test_actor().await;
     let initial = serde_json::Map::from_iter([("id".into(), "gr-1".into())]);
-    let store =
-        crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
+    let store = crate::executor::state::persistent_fixture("gr-1", &initial);
     crate::executor::gremlin::publish_bytes(
-        &store,
+        store.as_ref(),
         &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),
         b"present",
     )

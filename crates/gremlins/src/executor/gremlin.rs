@@ -1964,7 +1964,6 @@ mod tests {
     use crate::executor::supervisor::run_registry::RunRegistry;
     use crate::executor::test_harness::GremlinBuilder;
 
-    use crate::executor::state::FileSystemStateStore;
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
 
     // Sandbox guards may span awaits: these tests use current-thread runtimes.
@@ -2112,7 +2111,7 @@ mod tests {
             let _sandbox = Sandbox::new();
             let data = state::create("gr-terminal-test", &Map::new(), false).unwrap();
             assert_terminal_state(data.as_ref(), exit_code, status);
-            let memory = state::memory_store::MemoryStore::default();
+            let memory = state::directoryless_store();
             assert_terminal_state(&memory, exit_code, status);
         }
     }
@@ -2187,7 +2186,8 @@ mod tests {
         let _sandbox = Sandbox::new();
         let data = state::create("gr-terminal-test", &Map::new(), false).unwrap();
         exercise(data.as_ref());
-        exercise(&state::memory_store::MemoryStore::default());
+        let memory = state::directoryless_store();
+        exercise(&memory);
     }
 
     #[test]
@@ -2512,9 +2512,9 @@ mod tests {
         ));
     }
 
-    fn read_state(path: &Path) -> Value {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"))
+    fn first_child_checkpoint(root: &Path, child_id: &str) -> Value {
+        let text = state::first_child_checkpoint_text(root, child_id);
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{child_id}: {e}"))
     }
 
     #[tokio::test]
@@ -2849,15 +2849,11 @@ mod tests {
         .await;
 
         for (child_id, expected) in [("gr-a", ""), ("gr-b", "gr-root")] {
-            let raw = read_state(
-                &fx.join("state")
-                    .join(format!("{child_id}-0001"))
-                    .join("state.json"),
-            );
+            let raw = first_child_checkpoint(&fx.join(""), child_id);
             assert_eq!(raw["parent_id"], expected, "{child_id}");
         }
 
-        let grouped = read_state(&fx.join("state").join("gr-b-0001").join("state.json"));
+        let grouped = first_child_checkpoint(&fx.join(""), "gr-b");
         assert_eq!(grouped["group_name"], "group");
         assert_eq!(grouped["child_key"], "key");
     }
@@ -2866,7 +2862,7 @@ mod tests {
 
     struct CleanupFixture {
         _sandbox: tempfile::TempDir,
-        state_dir: PathBuf,
+        state: state::CleanupFixture,
         workdir: PathBuf,
         gremlin: Gremlin,
     }
@@ -2874,21 +2870,18 @@ mod tests {
     impl CleanupFixture {
         fn new(id: &str, workspace: Option<&str>) -> Self {
             let sandbox = tempfile::tempdir().unwrap();
-            let state_dir = sandbox.path().join("state").join(id);
+            let state = state::CleanupFixture::new(sandbox.path(), id);
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
-            std::fs::create_dir_all(state_dir.join("artifacts")).unwrap();
-            state::seed_identity_checkpoint(&state_dir, id);
             if workspace.is_some() {
                 std::fs::create_dir_all(&workdir).unwrap();
             }
-            let gremlin = GremlinBuilder::new([]).stub().id(id).at(
-                state_dir.clone(),
+            let gremlin = GremlinBuilder::new([]).stub().id(id).cleanup(
+                &state,
                 workspace.map(|_| WorkDir::Persistent(workdir.clone())),
-                PathBuf::new(),
             );
             Self {
                 _sandbox: sandbox,
-                state_dir,
+                state,
                 workdir,
                 gremlin,
             }
@@ -2901,7 +2894,7 @@ mod tests {
         std::fs::write(fx.workdir.join("file"), "data").unwrap();
         fx.gremlin.clean(true).await;
 
-        assert!(!fx.state_dir.exists(), "state dir should be gone");
+        assert!(!fx.state.exists(), "state dir should be gone");
         assert!(!fx.workdir.exists(), "workspace should be gone");
     }
 
@@ -2911,20 +2904,15 @@ mod tests {
         fx.gremlin.clean(false).await;
 
         assert!(!fx.workdir.exists(), "workspace should be gone");
-        assert!(fx.state_dir.is_dir(), "state dir should remain");
-        assert!(
-            state::marker_fixture::closed_is_file(&fx.state_dir),
-            "closed marker should be present"
-        );
+        assert!(fx.state.is_dir(), "state dir should remain");
+        assert!(fx.state.closed_is_file(), "closed marker should be present");
     }
 
     #[tokio::test]
     async fn clean_succeeds_without_a_workspace() {
         let fx = CleanupFixture::new("gr-clean-nowt", None);
         fx.gremlin.clean(true).await;
-        let state_dir = fx.state_dir;
-
-        assert!(!state_dir.exists());
+        assert!(!fx.state.exists());
     }
 
     #[tokio::test]
@@ -2948,7 +2936,7 @@ mod tests {
     struct ResumeFixture {
         sandbox: Sandbox,
         id: String,
-        state_dir: PathBuf,
+        state: state::ResumeFixture,
         project_root: PathBuf,
         workdir: PathBuf,
     }
@@ -2956,54 +2944,41 @@ mod tests {
     impl ResumeFixture {
         fn new(id: &str) -> Self {
             let sandbox = Sandbox::new();
-            let state_dir = sandbox.join("state").join(format!("{id}-0001"));
+            let state = state::ResumeFixture::new(sandbox.path(), id);
             let project_root = sandbox.join("project");
             let workdir = sandbox.join("workspace");
-            for path in [
-                state_dir.join("artifacts"),
-                project_root.clone(),
-                workdir.clone(),
-            ] {
+            for path in [project_root.clone(), workdir.clone()] {
                 std::fs::create_dir_all(path).unwrap();
             }
             Self {
                 sandbox,
                 id: id.into(),
-                state_dir,
+                state,
                 project_root,
                 workdir,
             }
         }
 
-        fn write_state(&self, source: &Path, finished: bool) {
+        fn write_state(&self, source: impl serde::Serialize, finished: bool) {
             let state = serde_json::json!({
                 "id": self.id, "kind": "demo", "project_root": self.project_root,
                 "definition_path": source, "workdir": self.workdir,
                 "status": if finished { "finished" } else { "running" }, "pid": null,
                 "exit_code": if finished { Some(0) } else { None }, "model": "", "attempt": "0001",
             });
-            std::fs::write(
-                self.state_dir.join("state.json"),
-                serde_json::to_string_pretty(&state).unwrap(),
-            )
-            .unwrap();
-            let alias = self.state_dir.join("definition.json");
-            if let Ok(bytes) = std::fs::read(&alias) {
-                std::fs::remove_file(&alias).unwrap();
-                publication::initialize(
-                    &FileSystemStateStore::from_path(self.state_dir.clone()),
-                    &bytes,
-                )
+            self.state
+                .overwrite_checkpoint(serde_json::to_string_pretty(&state).unwrap().as_bytes())
                 .unwrap();
+            if let Some((bytes, store)) = self.state.take_optional_initial_publication() {
+                publication::initialize(store.as_ref(), &bytes).unwrap();
             }
         }
 
         fn hermetic(id: &str, body: &str) -> Self {
             let mut fx = Self::new(id);
             fx.workdir = PathBuf::new();
-            let path = fx.state_dir.join("definition.json");
-            std::fs::write(&path, body).unwrap();
-            fx.write_state(&path, false);
+            fx.state.write_alias(body.as_bytes()).unwrap();
+            fx.write_state(fx.state.alias_source(), false);
             fx
         }
     }
@@ -3012,7 +2987,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn claimed_open_with_hermetic_snapshot_loads_saved_definition() {
         let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
-        assert!(fx.state_dir.join("definition.json").is_file());
+        assert!(fx.state.alias_is_file());
 
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
@@ -3032,7 +3007,6 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn claimed_open_runs_clean_cmds_before_teardown() {
         let fx = ResumeFixture::new("gr-clean-cmds");
-        let state_dir = &fx.state_dir;
 
         // A marker file that the clean command will create.
         let marker = fx.sandbox.join("clean-ran");
@@ -3042,10 +3016,9 @@ mod tests {
             r#"{{"default_model": "openai/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
             marker_path = marker.display(),
         );
-        let definition_path = state_dir.join("definition.json");
-        std::fs::write(&definition_path, &definition_json).unwrap();
+        fx.state.write_alias(definition_json.as_bytes()).unwrap();
 
-        fx.write_state(&definition_path, true);
+        fx.write_state(fx.state.alias_source(), true);
 
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
@@ -3063,7 +3036,7 @@ mod tests {
             "clean_cmds should have run and created the marker"
         );
         assert!(
-            !state_dir.exists(),
+            !fx.state.exists(),
             "state dir should be gone after clean(true)"
         );
     }
@@ -3092,7 +3065,7 @@ mod tests {
         for (name, id, expected_error) in cases {
             let fx = ResumeFixture::new(id);
             let ResumeFixture {
-                state_dir,
+                state,
                 workdir,
                 project_root,
                 ..
@@ -3110,11 +3083,9 @@ mod tests {
                 bootstrap_path = bootstrap_ran.display(),
             );
             match expected_error {
-                None => {
-                    std::fs::write(state_dir.join("definition.json"), &definition_json).unwrap()
-                }
+                None => state.write_alias(definition_json.as_bytes()).unwrap(),
                 Some("definition snapshot not found") => {}
-                Some(_) => std::fs::write(state_dir.join("definition.json"), b"\xff\xfe").unwrap(),
+                Some(_) => state.write_alias(b"\xff\xfe").unwrap(),
             }
 
             let recorded_source = if expected_error.is_none() {
@@ -3162,12 +3133,12 @@ mod tests {
             if expected_error.is_none() {
                 assert!(marker.exists(), "{name}: snapshot clean command must run");
             }
-            for (path, label) in [
-                (&bootstrap_ran, "bootstrap.env must not run"),
-                (state_dir, "state teardown must continue"),
-                (workdir, "workspace teardown must continue"),
+            for (exists, label) in [
+                (bootstrap_ran.exists(), "bootstrap.env must not run"),
+                (state.exists(), "state teardown must continue"),
+                (workdir.exists(), "workspace teardown must continue"),
             ] {
-                assert!(!path.exists(), "{name}: {label}: {}", path.display());
+                assert!(!exists, "{name}: {label}");
             }
         }
     }
@@ -3178,7 +3149,7 @@ mod tests {
         assert!(fx.gremlin.definition.is_stub());
         fx.gremlin.clean(true).await;
 
-        assert!(!fx.state_dir.exists(), "state dir should be gone");
+        assert!(!fx.state.exists(), "state dir should be gone");
     }
     #[tokio::test]
     async fn ephemeral_init_uses_temp_dirs() {

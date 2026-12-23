@@ -733,12 +733,12 @@ fn prepare_resume_model(
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
-    use state::contracts::{PreparedNamespace, StateStore};
+    use state::contracts::StateStore;
 
     #[test]
     fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
         let dir = tempfile::tempdir().unwrap();
-        let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let store = state::prepare_snapshot_fixture(dir.path());
         let snapshot = serde_json::json!({"attempt": 1})
             .as_object()
             .unwrap()
@@ -748,24 +748,26 @@ mod snapshot_tests {
             .unwrap()
             .install(&serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
-        assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
+        let store: Box<dyn StateStore + Send + Sync> = store;
+        assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
         state::marker_fixture::write_diagnostic_bytes(dir.path(), "1", b"broken json").unwrap();
-        assert!(snapshot_has_bail(&store, &snapshot).is_err());
+        assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
         state::marker_fixture::replace_diagnostic_with_directory(dir.path(), "1").unwrap();
-        assert!(snapshot_has_bail(&store, &snapshot).is_err());
+        assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
     }
 
     #[test]
     fn snapshot_bail_lookup_keeps_the_snapshot_attempt() {
         let dir = tempfile::tempdir().unwrap();
-        let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let store = state::prepare_snapshot_fixture(dir.path());
         let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
         store
             .begin_initialization()
             .unwrap()
             .install(&serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
-        stage_errors::record(&store, "other", "A detail");
+        let store: Box<dyn StateStore + Send + Sync> = store;
+        stage_errors::record(store.as_ref(), "other", "A detail");
         let predecessor = store.read_checkpoint().unwrap();
         assert_eq!(
             store
@@ -780,24 +782,30 @@ mod snapshot_tests {
                 .unwrap(),
             crate::executor::state::contracts::CheckpointWrite::Applied
         );
-        stage_errors::record(&store, "security", "B detail");
-        assert_eq!(stage_errors::current(&store).unwrap()["detail"], "B detail");
-        assert!(snapshot_has_bail(&store, &snapshot).unwrap());
+        stage_errors::record(store.as_ref(), "security", "B detail");
         assert_eq!(
-            stage_errors::read(&store, "A").unwrap().unwrap()["detail"],
+            stage_errors::current(store.as_ref()).unwrap()["detail"],
+            "B detail"
+        );
+        assert!(snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
+        assert_eq!(
+            stage_errors::read(store.as_ref(), "A").unwrap().unwrap()["detail"],
             "A detail"
         );
-        stage_errors::clear(&store, "A").unwrap();
-        stage_errors::clear(&store, "A").unwrap();
-        assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
-        assert_eq!(stage_errors::current(&store).unwrap()["detail"], "B detail");
-        assert!(!snapshot_has_bail(&store, &serde_json::Map::new()).unwrap());
+        stage_errors::clear(store.as_ref(), "A").unwrap();
+        stage_errors::clear(store.as_ref(), "A").unwrap();
+        assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
+        assert_eq!(
+            stage_errors::current(store.as_ref()).unwrap()["detail"],
+            "B detail"
+        );
+        assert!(!snapshot_has_bail(store.as_ref(), &serde_json::Map::new()).unwrap());
     }
 
     #[tokio::test]
     async fn stale_resume_snapshot_is_rejected_at_publication_boundary() {
         let dir = tempfile::tempdir().unwrap();
-        let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let store = state::prepare_snapshot_fixture(dir.path());
         let original = serde_json::json!({
             "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline"
         })
@@ -809,12 +817,13 @@ mod snapshot_tests {
             .unwrap()
             .install(&serde_json::to_vec(&original).unwrap())
             .unwrap();
-        let expected = history::materialize(&store);
+        let store: Box<dyn StateStore + Send + Sync> = store;
+        let expected = history::materialize(store.as_ref());
         assert_eq!(expected["status"], "stopped");
         assert_eq!(expected["stage"], "review");
 
-        stage_errors::record(&store, "other", "old attempt");
-        assert!(snapshot_has_bail(&store, &expected).unwrap());
+        stage_errors::record(store.as_ref(), "other", "old attempt");
+        assert!(snapshot_has_bail(store.as_ref(), &expected).unwrap());
         let predecessor = store.read_checkpoint().unwrap();
         let changed = serde_json::json!({
             "status": "running", "stage": "implement", "attempt": 2, "kind": "changed"
@@ -833,8 +842,8 @@ mod snapshot_tests {
         );
 
         // Bail lookup and all planning fields remain tied to the original attempt.
-        assert!(snapshot_has_bail(&store, &expected).unwrap());
-        assert!(stage_errors::current(&store).is_none());
+        assert!(snapshot_has_bail(store.as_ref(), &expected).unwrap());
+        assert!(stage_errors::current(store.as_ref()).is_none());
         assert_eq!(super::super::scalar_string(expected.get("attempt")), "1");
         assert_eq!(expected["kind"], "pipeline");
         let fields = serde_json::json!({"status": "running"})
@@ -842,7 +851,7 @@ mod snapshot_tests {
             .unwrap()
             .clone();
         assert!(super::super::publication::resume(
-            &store,
+            store.as_ref(),
             &expected,
             &fields,
             None,
@@ -851,13 +860,13 @@ mod snapshot_tests {
         .is_err());
         let (destination, companions) =
             prepare_rewind_destination(&expected, &expected, None).unwrap();
-        let error = publish_rewind(&store, &expected, &[], &destination, &companions)
+        let error = publish_rewind(store.as_ref(), &expected, &[], &destination, &companions)
             .await
             .unwrap_err();
         assert_eq!(
             error.to_string(),
             "resume conflict: state changed since planning"
         );
-        assert_eq!(history::materialize(&store), changed);
+        assert_eq!(history::materialize(store.as_ref()), changed);
     }
 }

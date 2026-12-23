@@ -34,6 +34,18 @@ impl ResumeFixture {
         snapshot_alias(&self.directory)
     }
 
+    pub(in crate::executor) fn alias_source(&self) -> impl serde::Serialize + '_ {
+        self.directory.join("definition.json")
+    }
+
+    pub(in crate::executor) fn alias_is_file(&self) -> bool {
+        self.directory.join("definition.json").is_file()
+    }
+
+    pub(in crate::executor) fn exists(&self) -> bool {
+        self.directory.exists()
+    }
+
     pub(in crate::executor) fn alias_inode(&self) -> Option<u64> {
         fs::metadata(self.directory.join("definition.json"))
             .ok()
@@ -59,8 +71,19 @@ impl ResumeFixture {
         &self,
     ) -> (Vec<u8>, Box<dyn StateStore + Send + Sync>) {
         let bytes = self.read_alias().unwrap();
+        (bytes, self.remove_alias_and_open())
+    }
+
+    pub(in crate::executor) fn take_optional_initial_publication(
+        &self,
+    ) -> Option<(Vec<u8>, Box<dyn StateStore + Send + Sync>)> {
+        let bytes = self.read_alias().ok()?;
+        Some((bytes, self.remove_alias_and_open()))
+    }
+
+    fn remove_alias_and_open(&self) -> Box<dyn StateStore + Send + Sync> {
         fs::remove_file(self.directory.join("definition.json")).unwrap();
-        (bytes, open_fixture_at(self.directory.clone()))
+        open_fixture_at(self.directory.clone())
     }
 
     pub(in crate::executor) fn open_history(&self) -> Box<dyn StateStore + Send + Sync> {

@@ -169,7 +169,7 @@ pub(crate) use durable::{write_first_entry_finished_marker, write_first_entry_re
 pub use fields::now_stamp;
 pub(crate) use filesystem::validate_gremlin_id_format;
 #[cfg(test)]
-pub(crate) use filesystem::FileSystemStateStore;
+use filesystem::FileSystemStateStore;
 #[cfg(test)]
 pub(in crate::executor) fn assert_definition_mirror_present(
     state: &dyn StateStore,
@@ -196,10 +196,11 @@ mod history;
 pub(crate) use harness_fixture::open_fixture_at;
 #[cfg(test)]
 pub(in crate::executor) use harness_fixture::{
-    log_reader_directory, seed_identity_checkpoint, seeded_worker_store,
+    first_child_checkpoint_text, log_reader_directory, persistent_fixture,
+    seed_identity_checkpoint, seeded_worker_store, CleanupFixture,
 };
 #[cfg(test)]
-pub(crate) mod memory_store;
+mod memory_store;
 #[cfg(test)]
 mod parallel_fixture;
 #[cfg(test)]

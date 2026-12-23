@@ -90,6 +90,15 @@ impl GremlinBuilder {
         self.assemble(state, workdir, project_root, RuntimeConfig::default())
     }
 
+    pub(super) fn cleanup(
+        self,
+        fixture: &state::CleanupFixture,
+        workdir: Option<WorkDir>,
+    ) -> Gremlin {
+        let state = fixture.open();
+        self.assemble(state, workdir, PathBuf::new(), RuntimeConfig::default())
+    }
+
     pub(in crate::executor) fn reconstruct(
         mut self,
         seed: &Gremlin,

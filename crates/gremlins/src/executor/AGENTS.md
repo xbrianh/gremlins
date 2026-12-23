@@ -152,9 +152,9 @@ runner-up. Discovery JSON does not replace subsequent consumer observations.
 
 Storage exposes backend-neutral contracts, not its concrete filesystem implementation.
 `state/filesystem` and `state/durable` remain private: roots, raw file readers,
-checkpoint locks and atomic byte writes stay within state. The concrete store is
-re-exported crate-wide only under `cfg(test)` for existing writer-side fixtures;
-explicit-path construction is test-only. Production opens use selected backings.
+checkpoint locks and atomic byte writes stay within state. Both concrete store
+implementations remain private to state; test-only fixtures provide erased
+construction and opaque physical evidence. Production opens use selected backings.
 
 Status and session query fixtures create their original persistent writer once,
 return it erased, and separately retain opaque evidence of that creator's original

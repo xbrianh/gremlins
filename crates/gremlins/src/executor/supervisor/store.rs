@@ -44,26 +44,21 @@ pub(super) async fn read_definition(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::state;
     use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::FileSystemStateStore;
     use crate::test_support::Sandbox;
     use serde_json::json;
 
-    fn fixture() -> (FileSystemStateStore, Arc<RunRegistry>) {
+    fn fixture() -> (Box<dyn StateStore + Send + Sync>, Arc<RunRegistry>) {
         let initial = json!({"id": "gr-store-definition"});
-        let store = FileSystemStateStore::create(
-            "gr-store-definition",
-            initial.as_object().unwrap(),
-            false,
-        )
-        .unwrap();
+        let store = state::persistent_fixture("gr-store-definition", initial.as_object().unwrap());
         let definition = json!({"default_model": "openai/true", "stages": [
             {"name": "build/a", "type": "exec", "options": {"cmds": ["true"]}},
             {"name": "build/ab", "type": "exec", "options": {"cmds": ["true"]}},
             {"name": "review", "type": "agent", "prompt": ["Review."]}
         ]});
         crate::executor::gremlin::publication::initialize(
-            &store,
+            store.as_ref(),
             &serde_json::to_vec(&definition).unwrap(),
         )
         .unwrap();
@@ -77,7 +72,7 @@ mod tests {
         let (store, registry) = fixture();
         for revision in [Value::Null, json!(123), json!("missing")] {
             {
-                let store = &store;
+                let store = store.as_ref();
                 let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
                 let mut candidate = checkpoint
                     .decode_object()
