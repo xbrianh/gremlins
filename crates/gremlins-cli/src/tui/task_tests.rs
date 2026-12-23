@@ -83,6 +83,7 @@ impl Harness {
             let event: EventKind = serde_json::from_value(event).unwrap();
             let turn = owner.turn_token().map(str::to_owned);
             let context = Some(ChatContext {
+                ts: chrono::DateTime::from_timestamp_millis(1).unwrap(),
                 corr_id: owner.clone(),
                 context: EventContext {
                     model: model.map(str::to_owned),
@@ -119,13 +120,13 @@ impl Harness {
         self.live.with_target_transcript(&self.target, |t, r| {
             assert_eq!(t.response_accumulator(), response);
             assert!(r.is_empty());
-            assert!(r.title_is_empty());
         });
         assert_eq!(self.app.conversations.session_chat_turn(), Some("turn"));
     }
     fn unchanged(&mut self, owner: CorrId, events: &[Value], consumed: bool) {
         let before = self.rows();
         let context = ChatContext {
+            ts: chrono::DateTime::from_timestamp_millis(1).unwrap(),
             corr_id: owner.clone(),
             context: EventContext::default(),
         };
@@ -300,6 +301,12 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
             _ => unreachable!(),
         }
         h.title_style(&format!("Scout (m)  {usage}"), true);
+        let transcript_rows = |rows: &str| {
+            rows.lines()
+                .filter(|row| !row.trim_start().starts_with('◈'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         let rows = h.rows();
         if nested {
             contains(&rows, &["parent-history", "nested thinking"]);
@@ -318,12 +325,12 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
             for event in progress() {
                 h.task(None, None, event);
             }
-            assert_eq!(h.rows(), rows);
+            assert_eq!(transcript_rows(&h.rows()), transcript_rows(&rows));
             h.clean("");
         }
         if !nested {
             h.edit(|t| t.finish_turn());
-            assert_eq!(h.rows(), rows);
+            assert_eq!(transcript_rows(&h.rows()), transcript_rows(&rows));
         }
     });
 }

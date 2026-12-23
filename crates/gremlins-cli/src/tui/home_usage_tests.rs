@@ -96,7 +96,7 @@ impl Home {
         home.app.active_request = true;
         home.live.submit_prompt("open outer turn".into());
         home.live.with_target_transcript(&target, |_, reasoning| {
-            reasoning.set_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
+            reasoning.start(chrono::Utc::now());
         });
         home
     }
@@ -130,13 +130,6 @@ impl Home {
             &[row],
         )
         .is_empty());
-    }
-
-    fn title(&mut self) -> Option<String> {
-        self.live
-            .with_target_transcript(&self.app.session_chat_target(), |_, reasoning| {
-                reasoning.title().map(str::to_owned)
-            })
     }
 
     fn rendered(&mut self) -> String {
@@ -190,7 +183,7 @@ fn idle_home_saved_usage_does_not_change_the_rendered_frame() {
             .expect("composer draft is visible");
         assert_eq!(composer_row, transcript_row + 1, "{rendered}");
         home.assert_cumulative_accounting();
-        assert_eq!(home.title(), None);
+        assert!(!home.live.has_active_reasoning());
         assert!(!home
             .live
             .target_has_current_turn(&home.app.session_chat_target()));
@@ -203,10 +196,10 @@ fn persisted_listing_recovers_home_without_frames_and_older_reads_and_duplicates
     home.snapshot(cumulative_usage(), 0);
     assert_eq!(home.seq, 0);
     assert!(!home.app.active_request);
-    assert_eq!(home.title(), None);
+    assert!(!home.live.has_active_reasoning());
     home.assert_cumulative_accounting();
     let idle_frame = home.rendered();
-    assert_eq!(home.title(), None);
+    assert!(!home.live.has_active_reasoning());
     home.snapshot(first_usage(), 1);
     home.assert_cumulative_accounting();
     assert_eq!(home.rendered(), idle_frame);

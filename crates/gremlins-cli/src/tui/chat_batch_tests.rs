@@ -62,6 +62,7 @@ fn queued_home_output_preserves_transcript_order() {
         ConversationStatus::Idle
     );
     assert!(!live.target_has_current_turn(&app.session_chat_target()));
+    assert!(!live.has_active_reasoning());
     let rendered = transcript_text(&live);
     let mut previous = 0;
     for marker in markers {

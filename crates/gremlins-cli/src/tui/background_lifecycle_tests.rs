@@ -57,6 +57,7 @@ fn route(app: &mut App, live: &mut LiveArea<TestBackend>, corr: CorrId, event: E
         corr.turn_token().map(str::to_owned),
         None,
         Some(ChatContext {
+            ts: chrono::DateTime::from_timestamp_millis(1).unwrap(),
             corr_id: corr,
             context: EventContext::default(),
         }),

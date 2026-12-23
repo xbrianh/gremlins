@@ -24,6 +24,7 @@ impl Execution {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct ChatContext {
+    pub ts: chrono::DateTime<chrono::Utc>,
     pub corr_id: CorrId,
     pub context: EventContext,
 }
@@ -31,6 +32,8 @@ pub(crate) struct ChatContext {
 impl ChatContext {
     pub(crate) fn from_record(record: &LogRecord) -> Self {
         Self {
+            ts: chrono::DateTime::from_timestamp_millis(record.ts as i64)
+                .expect("record timestamp is within the supported datetime range"),
             corr_id: record.corr_id.clone(),
             context: EventContext {
                 model: record.model.clone(),

@@ -702,32 +702,6 @@ fn committed_empty_tool_stream_keeps_call_title() {
     assert_eq!(rows[0].trim_end(), "◇ grep foo", "{rows:?}");
 }
 
-// Exercise live height, rendering, and title exposure without body output.
-#[test]
-fn empty_reasoning_stats_title_renders_live_and_exposes_title() {
-    let ctx = input_ctx("", 0);
-    let mut reasoning = StreamingWidget::reasoning(5);
-    reasoning.set_title("turn 1 stats");
-
-    assert!(reasoning.is_empty());
-    assert_eq!(reasoning.min_height(20, &ctx), 1);
-    assert_eq!(reasoning.desired_height(20, &ctx), 1);
-    assert_eq!(reasoning.max_height(20, &ctx), 1);
-
-    let area = Rect::new(0, 0, 20, 1);
-    let mut buf = Buffer::empty(area);
-    reasoning.render(area, &mut buf, &ctx);
-
-    let rows = rendered_rows(&buf, 20, 1);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].trim_end(), "◈ turn 1 stats", "{rows:?}");
-
-    let title = reasoning.title_line().expect("title should be exposed");
-    let rows = full_rendered_rows(&[title], 20);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].trim_end(), "◈ turn 1 stats", "{rows:?}");
-}
-
 #[test]
 fn transcript_tool_desired_height_caps_at_stream_max_rows() {
     let ctx = input_ctx("", 0);

@@ -1,7 +1,6 @@
 //! Shared usage parsing and presentation.
 
 use chrono::{DateTime, Utc};
-use gremlins::events::UsageStats;
 use gremlins::executor::gremlin::{GremlinStatus, RunUsage};
 
 use crate::display::ColumnSpec;
@@ -226,14 +225,6 @@ pub(crate) fn compact_tokens(value: Option<u64>) -> String {
     }
 }
 
-/// Active reasoning label shared by [`reasoning_title`] callers and the
-/// reasoning band so the placeholder→stats handoff uses the same text.
-pub(crate) const REASONING_PLACEHOLDER_TITLE: &str = "clanking";
-
-/// Finished reasoning title used when the agent calls `Done` so the
-/// active→finished handoff can never drift between two hard-coded strings.
-pub(crate) const REASONING_COMPLETED_TITLE: &str = "clawnked";
-
 /// Format per-turn prompt/cache and cumulative completion/reasoning counters.
 pub(crate) fn usage_title_from_counts(usage: &Usage, total: &Usage) -> String {
     let completion = total.completion_tokens.or(usage.completion_tokens);
@@ -247,63 +238,10 @@ pub(crate) fn usage_title_from_counts(usage: &Usage, total: &Usage) -> String {
     )
 }
 
-/// Build a reasoning title from this agent turn's usage with compact counters.
-/// Missing counters render as dashes; uncached input requires a valid subtraction.
-pub(crate) fn reasoning_title(label: &str, usage: &UsageStats) -> String {
-    let input = usage
-        .prompt_tokens
-        .zip(usage.cached_input_tokens)
-        .and_then(|(prompt, cached)| prompt.checked_sub(cached));
-    format!(
-        "{label} · ↑{} · ↓{} · ∴{} · Cached input % {} · Σ↑{} · {}{}",
-        compact_tokens(input),
-        compact_tokens(usage.completion_tokens),
-        compact_tokens(usage.reasoning_tokens),
-        format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens),
-        compact_tokens(usage.prompt_tokens),
-        USAGE_HEADERS[5],
-        usage.turns,
-    )
-}
-
-pub(crate) fn completed_reasoning_title(title: Option<&str>) -> String {
-    title.unwrap_or(REASONING_PLACEHOLDER_TITLE).replacen(
-        REASONING_PLACEHOLDER_TITLE,
-        REASONING_COMPLETED_TITLE,
-        1,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn reasoning_title_formats_full_and_missing_usage() {
-        for (usage, expected) in [
-            (
-                UsageStats {
-                    prompt_tokens: Some(10_000),
-                    cached_input_tokens: Some(2_500),
-                    completion_tokens: Some(1_200),
-                    reasoning_tokens: Some(300),
-                    turns: 4,
-                    ..UsageStats::default()
-                },
-                "clanking · ↑7.5k · ↓1.2k · ∴300 · Cached input % 25% · Σ↑10.0k · ↻4",
-            ),
-            (
-                UsageStats::default(),
-                "clanking · ↑- · ↓- · ∴- · Cached input % - · Σ↑- · ↻0",
-            ),
-        ] {
-            assert_eq!(
-                reasoning_title(REASONING_PLACEHOLDER_TITLE, &usage),
-                expected
-            );
-        }
-    }
 
     #[test]
     fn missing_and_malformed_counters_are_absent() {

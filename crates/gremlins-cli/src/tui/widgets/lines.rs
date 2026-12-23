@@ -48,25 +48,6 @@ pub(crate) fn completed_tool_line(text: &str, status: ToolStatus) -> Line<'stati
     ])
 }
 
-/// Chrome/gold reasoning header, kept separate from the shared tool-header
-/// styling. The `◈` glyph prefix stays in its own span and the title label
-/// is rendered in gold bold so it reads as a prominent art-deco header above
-/// the dim italic reasoning body.
-pub(super) fn reasoning_chrome_line(prefix: &str, text: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            prefix.to_string(),
-            Style::default().fg(DEFAULT_THEME.chrome),
-        ),
-        Span::styled(
-            text.to_string(),
-            Style::default()
-                .fg(DEFAULT_THEME.heading_primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])
-}
-
 /// Streaming styler: reasoning lines are plain nickel-italic text. The
 /// body indent is applied by [`super::StreamingWidget`] as a layout gutter.
 pub(super) fn reasoning_stream_line(text: &str, _index: usize) -> Line<'static> {
