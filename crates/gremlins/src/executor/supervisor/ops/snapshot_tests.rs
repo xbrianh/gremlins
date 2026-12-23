@@ -67,20 +67,21 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
 
 #[test]
 fn snapshot_rejects_stale_state_without_replacing_active_revision() {
-    use crate::executor::state::contracts::{PreparedNamespace, StateStore};
-    use crate::executor::state::FileSystemStateStore;
+    use crate::executor::state;
+    use crate::executor::state::contracts::StateStore;
 
     let dir = tempfile::tempdir().unwrap();
-    let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+    let store = state::prepare_snapshot_fixture(dir.path());
     store
         .begin_initialization()
         .unwrap()
         .install(&serde_json::to_vec(&json!({"status": "stopped", "attempt": 1})).unwrap())
         .unwrap();
-    crate::executor::gremlin::publication::initialize(&store, b"original").unwrap();
-    let expected = crate::executor::gremlin::materialize_history(&store);
+    let store: Box<dyn StateStore + Send + Sync> = store;
+    crate::executor::gremlin::publication::initialize(store.as_ref(), b"original").unwrap();
+    let expected = crate::executor::gremlin::materialize_history(store.as_ref());
     {
-        let store = &store;
+        let store = store.as_ref();
         let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
         let mut candidate = checkpoint
             .decode_object()
@@ -94,45 +95,42 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
             crate::executor::state::contracts::CheckpointWrite::Applied
         );
     }
-    let changed = crate::executor::gremlin::materialize_history(&store);
-    assert!(
-        crate::executor::gremlin::publication::refresh(&store, &expected, b"replacement").is_err()
-    );
+    let changed = crate::executor::gremlin::materialize_history(store.as_ref());
+    assert!(crate::executor::gremlin::publication::refresh(
+        store.as_ref(),
+        &expected,
+        b"replacement"
+    )
+    .is_err());
     assert_eq!(
-        crate::executor::gremlin::materialize_history(&store),
+        crate::executor::gremlin::materialize_history(store.as_ref()),
         changed
     );
-    assert_eq!(
-        fs::read(dir.path().join("definition.json")).unwrap(),
-        b"original"
-    );
+    assert_eq!(state::snapshot_alias(dir.path()).unwrap(), b"original");
     assert_eq!(
         crate::executor::state::read_definition_archive(
-            &store,
+            store.as_ref(),
             changed["definition_revision"].as_str().unwrap(),
         )
         .unwrap(),
         b"original"
     );
     crate::executor::state::set_resume_write_failure(Some("alias"));
-    let result = crate::executor::gremlin::publication::refresh(&store, &changed, b"committed");
+    let result =
+        crate::executor::gremlin::publication::refresh(store.as_ref(), &changed, b"committed");
     crate::executor::state::set_resume_write_failure(None);
     result.unwrap();
-    let expected = crate::executor::gremlin::materialize_history(&store);
+    let expected = crate::executor::gremlin::materialize_history(store.as_ref());
     let checkpoint = store.read_checkpoint().unwrap();
-    let files = || {
-        fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap())
-            .filter(|entry| entry.file_type().unwrap().is_file())
-            .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
-    let before = files();
-    let error = crate::executor::gremlin::publication::refresh(&store, &expected, b"replacement")
-        .unwrap_err();
+    let before = state::snapshot_files(dir.path());
+    let error =
+        crate::executor::gremlin::publication::refresh(store.as_ref(), &expected, b"replacement")
+            .unwrap_err();
     assert!(error.contains("conflict"), "{error}");
-    assert_eq!(files(), before);
+    assert_eq!(state::snapshot_files(dir.path()), before);
     assert_eq!(store.read_checkpoint().unwrap().bytes(), checkpoint.bytes());
-    assert_eq!(store.read_blob("definition.json").unwrap(), b"original");
+    assert_eq!(
+        state::snapshot_store_alias(store.as_ref()).unwrap(),
+        b"original"
+    );
 }

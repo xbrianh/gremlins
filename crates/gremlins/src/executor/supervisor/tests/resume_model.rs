@@ -5,14 +5,12 @@ use super::{spawn_test_actor, TestRegistry};
 use crate::config;
 use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::marker_fixture;
-use crate::executor::state::{self, AttemptPin};
+use crate::executor::state::{self, AttemptPin, ResumeFixture};
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 type WriteFailure = Option<&'static str>;
@@ -41,17 +39,14 @@ model-profiles:
       'pin*': openai/replacement-prefix
 "#;
 
-fn selected_path(dir: &Path) -> PathBuf {
-    let state = crate::executor::gremlin::materialize_history(
-        &state::FileSystemStateStore::from_path(dir.to_path_buf()),
-    );
-    dir.join("definition-revisions").join(format!(
-        "{}.json",
-        state["definition_revision"].as_str().unwrap()
-    ))
+fn selected_revision(fixture: &ResumeFixture) -> String {
+    let store = fixture.open_history();
+    let state = crate::executor::gremlin::materialize_history(store.as_ref());
+    drop(store);
+    state["definition_revision"].as_str().unwrap().to_owned()
 }
 
-fn seed(sandbox: &Sandbox) -> PathBuf {
+fn seed(sandbox: &Sandbox) -> ResumeFixture {
     let project = sandbox.join("project");
     fs::create_dir_all(project.join(".gremlins")).unwrap();
     let source = project.join(".gremlins/demo.json");
@@ -59,11 +54,9 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
     let definition =
         StaticDefinition::from_source_file(&source, None, &crate::config::Config::default())
             .unwrap();
-    let dir = sandbox.join(format!("state/{ID}-0001"));
-    fs::create_dir_all(dir.join("artifacts")).unwrap();
-    fs::write(dir.join("definition.json"), definition.serialize().unwrap()).unwrap();
-    state::write_state(
-        &dir,
+    let dir = ResumeFixture::new(sandbox.path(), ID);
+    dir.write_alias(&definition.serialize().unwrap()).unwrap();
+    dir.write_checkpoint(
         json!({
             "id": ID, "kind": "demo", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
@@ -76,24 +69,17 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         .unwrap(),
     )
     .unwrap();
-    let alias = dir.join("definition.json");
-    let bytes = fs::read(&alias).unwrap();
-    fs::remove_file(&alias).unwrap();
-    crate::executor::gremlin::publication::initialize(
-        &state::FileSystemStateStore::from_path(dir.clone()),
-        &bytes,
-    )
-    .unwrap();
+    super::resume_context::initialize_fixture(&dir);
     crate::executor::gremlin::Gremlin::commit_fixture_entry(
         ID,
         super::resume_context::initial_cursor(&dir, "run"),
     )
     .unwrap();
-    marker_fixture::write_finished_bytes(&dir, b"original").unwrap();
+    dir.write_finished(b"original").unwrap();
     dir
 }
 
-fn seeded_attempt() -> (Sandbox, PathBuf) {
+fn seeded_attempt() -> (Sandbox, ResumeFixture) {
     let sandbox = Sandbox::new();
     let dir = seed(&sandbox);
     (sandbox, dir)
@@ -128,10 +114,10 @@ fn settings(sandbox: &Sandbox, source: &str) {
     fs::write(sandbox.join("config/settings.yaml"), source).unwrap();
 }
 
-fn patch(dir: &Path, change: impl FnOnce(&mut Value)) {
-    let mut data = read_json(dir.join("state.json"));
+fn patch(dir: &ResumeFixture, change: impl FnOnce(&mut Value)) {
+    let mut data: Value = serde_json::from_slice(&dir.read_checkpoint()).unwrap();
     change(&mut data);
-    state::write_state(dir, data.as_object().unwrap()).unwrap();
+    dir.write_checkpoint(data.as_object().unwrap()).unwrap();
 }
 
 fn corrupt_source(sandbox: &Sandbox) {
@@ -144,20 +130,16 @@ struct AttemptBytes {
     definition: Vec<u8>,
 }
 impl AttemptBytes {
-    fn read(dir: &Path) -> Self {
+    fn read(dir: &ResumeFixture) -> Self {
         Self {
-            state: bytes(dir, "state.json"),
-            definition: bytes(dir, "definition.json"),
+            state: dir.read_checkpoint(),
+            definition: dir.read_alias().unwrap(),
         }
     }
-    fn assert_unchanged(&self, dir: &Path) {
-        assert_eq!(bytes(dir, "state.json"), self.state);
-        assert_eq!(bytes(dir, "definition.json"), self.definition);
+    fn assert_unchanged(&self, dir: &ResumeFixture) {
+        assert_eq!(dir.read_checkpoint(), self.state);
+        assert_eq!(dir.read_alias().unwrap(), self.definition);
     }
-}
-
-fn bytes(dir: &Path, file: &str) -> Vec<u8> {
-    fs::read(dir.join(file)).unwrap()
 }
 
 fn canonical(model: &str) -> String {
@@ -165,11 +147,12 @@ fn canonical(model: &str) -> String {
     uri.to_string()
 }
 
-fn assert_state_field(dir: &Path, field: &str, expected: impl Into<Value>) {
-    assert_eq!(read_json(dir.join("state.json"))[field], expected.into());
+fn assert_state_field(dir: &ResumeFixture, field: &str, expected: impl Into<Value>) {
+    let state: Value = serde_json::from_slice(&dir.read_checkpoint()).unwrap();
+    assert_eq!(state[field], expected.into());
 }
 
-fn assert_persisted_models(dir: &Path, model: &str) {
+fn assert_persisted_models(dir: &ResumeFixture, model: &str) {
     assert_state_field(dir, "model", canonical(model));
     assert_state_field(dir, "model_override", model);
 }
@@ -218,12 +201,8 @@ fn write_json(path: impl AsRef<Path>, value: &impl serde::Serialize) {
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }
 
-fn read_json(path: impl AsRef<Path>) -> Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-}
-
-fn definition(dir: &Path) -> Value {
-    read_json(dir.join("definition.json"))
+fn definition(dir: &ResumeFixture) -> Value {
+    serde_json::from_slice(&dir.read_alias().unwrap()).unwrap()
 }
 
 fn selected_definition(mut snapshot: Value, requested: &str, concrete: &str) -> Value {
@@ -238,19 +217,6 @@ fn selected_definition(mut snapshot: Value, requested: &str, concrete: &str) -> 
     snapshot
 }
 
-fn inode(path: impl AsRef<Path>) -> Option<u64> {
-    fs::metadata(path).ok().map(|metadata| metadata.ino())
-}
-
-fn entries(sandbox: &Sandbox) -> Vec<PathBuf> {
-    let mut paths: Vec<_> = fs::read_dir(sandbox.join("state"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    paths.sort();
-    paths
-}
-
 async fn drained_run(registry: &TestRegistry, id: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while registry.contains_run(id).await {
@@ -261,36 +227,32 @@ async fn drained_run(registry: &TestRegistry, id: &str) {
     .expect("resumed worker did not finish");
 }
 
-async fn reject_models(sandbox: &Sandbox, dir: &Path, model: &str, failure: WriteFailure) {
+async fn reject_models(dir: &ResumeFixture, model: &str, failure: WriteFailure) {
     for stage in [None, Some("run")] {
-        reject_attempt(sandbox, dir, request(model, stage), failure).await;
+        reject_attempt(dir, request(model, stage), failure).await;
     }
 }
 
-async fn reject_attempt(sandbox: &Sandbox, dir: &Path, request: Value, failure: WriteFailure) {
+async fn reject_attempt(dir: &ResumeFixture, request: Value, failure: WriteFailure) {
     let original = failure.map(|_| AttemptPin::select(ID));
-    let snapshot = dir.join("definition.json");
-    let before_state = bytes(dir, "state.json");
-    let before_definition = fs::read(&snapshot).ok();
-    let before_inode = inode(&snapshot);
-    let before_entries = entries(sandbox);
+    let before_state = dir.read_checkpoint();
+    let before_definition = dir.read_alias().ok();
+    let before_inode = dir.alias_inode();
+    let before_entries = dir.entries();
     let (registry, _shutdown) = spawn_test_actor().await;
     rejected(&registry, &request, failure).await;
-    assert_eq!(bytes(dir, "state.json"), before_state);
-    assert_eq!(fs::read(&snapshot).ok(), before_definition);
+    assert_eq!(dir.read_checkpoint(), before_state);
+    assert_eq!(dir.read_alias().ok(), before_definition);
     if failure == Some("metadata") {
         assert_eq!(
-            inode(&snapshot),
+            dir.alias_inode(),
             before_inode,
             "precommit metadata failure must leave the alias inode intact"
         );
     }
-    let actual = entries(sandbox);
+    let actual = dir.entries();
     assert_eq!(actual, before_entries, "unexpected attempt publication");
-    assert_eq!(
-        marker_fixture::read_finished_bytes(dir).unwrap(),
-        b"original"
-    );
+    assert_eq!(dir.read_finished().unwrap(), b"original");
     if failure.is_some() {
         let claim = registry.claim_inactive_run(ID).await.unwrap();
         let mut worker = Gremlin::open_claimed(&claim).unwrap();
@@ -343,31 +305,30 @@ async fn assert_selection_resolves(worker: &mut Gremlin, concrete: &str) {
     assert_eq!(stage.name(), "run");
 }
 
-async fn retry_unchanged(sandbox: &Sandbox, dir: &Path, registry: &TestRegistry, concrete: &str) {
-    let alias = dir.join("definition.json");
-    let snapshot = fs::read(&alias).unwrap();
-    let original_inode = inode(&alias).unwrap();
-    let recovery_pending = dir.join(".resume-model-recovery.json").exists();
+async fn retry_unchanged(dir: &ResumeFixture, registry: &TestRegistry, concrete: &str) {
+    let snapshot = dir.read_alias().unwrap();
+    let original_inode = dir.alias_inode().unwrap();
+    let recovery_pending = dir.journal_exists();
     let cursor = super::resume_context::initial_cursor(dir, "run");
     patch(dir, |data| {
         data["status"] = json!("stopped");
         data["cursor"] = cursor;
     });
     resume_with(registry, json!({"id": ID})).await;
-    assert_eq!(bytes(dir, "definition.json"), snapshot);
-    let resumed_inode = inode(&alias).unwrap();
+    assert_eq!(dir.read_alias().unwrap(), snapshot);
+    let resumed_inode = dir.alias_inode().unwrap();
     assert_eq!(
         resumed_inode != original_inode,
         recovery_pending,
         "only committed recovery must replace the alias"
     );
-    assert!(!dir.join(".resume-model-recovery.json").exists());
+    assert!(!dir.journal_exists());
     assert_state_field(dir, "model_override", concrete);
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     initialize_worker(&mut worker, concrete).await;
     assert_selection_resolves(&mut worker, concrete).await;
-    assert_eq!(entries(sandbox).len(), 1, "flagless resume must not fork");
+    assert_eq!(dir.entries().len(), 1, "flagless resume must not fork");
 }
 
 #[tokio::test]
@@ -383,19 +344,19 @@ async fn resume_model_persists_and_normal_worker_load_ignores_changed_source() {
     initialize_worker(&mut worker, REPLACEMENT).await;
     assert_eq!(worker.status_view().status, "done");
     assert_state_field(&dir, "metadata", json!({"acceptance": "keep"}));
-    assert_eq!(entries(&sandbox).len(), 1, "ordinary resume must not fork");
+    assert_eq!(dir.entries().len(), 1, "ordinary resume must not fork");
     assert_selection_resolves(&mut worker, REPLACEMENT).await;
     drop(worker);
     drop(claim);
 
     settings(&sandbox, "default-model: openai/false\n");
     config::init_global().unwrap();
-    retry_unchanged(&sandbox, &dir, &registry, REPLACEMENT).await;
+    retry_unchanged(&dir, &registry, REPLACEMENT).await;
 }
 
 #[tokio::test]
 async fn resume_padded_raw_model_persists_trimmed_without_losing_internal_spaces() {
-    let (sandbox, dir) = seeded_attempt();
+    let (_sandbox, dir) = seeded_attempt();
     let registry = resumed(request(" \topenai/replacement \n", None)).await;
     assert_persisted_models(&dir, REPLACEMENT);
     assert_eq!(definition(&dir)["default_model"], REPLACEMENT);
@@ -405,7 +366,7 @@ async fn resume_padded_raw_model_persists_trimmed_without_losing_internal_spaces
     assert_selection_resolves(&mut worker, REPLACEMENT).await;
     drop(worker);
     drop(claim);
-    retry_unchanged(&sandbox, &dir, &registry, REPLACEMENT).await;
+    retry_unchanged(&dir, &registry, REPLACEMENT).await;
 }
 
 async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>) {
@@ -418,8 +379,10 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
     let snapshot = serde_json::to_vec(&before).unwrap();
     StaticDefinition::from_expanded_bytes(&snapshot, Some("openai/true"), None)
         .expect("old override must make the default-less baked snapshot valid");
-    fs::write(selected_path(&parent), &snapshot).unwrap();
-    fs::write(parent.join("definition.json"), &snapshot).unwrap();
+    parent
+        .write_archive(&selected_revision(&parent), &snapshot)
+        .unwrap();
+    parent.write_alias(&snapshot).unwrap();
     patch(&parent, |data| data["model"] = json!("openai/true"));
     corrupt_source(&sandbox);
     let original = AttemptBytes::read(&parent);
@@ -443,15 +406,12 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
     );
     if stage.is_some() {
         assert_ne!(resumed, parent_pin);
-        assert_eq!(entries(&sandbox).len(), 2);
+        assert_eq!(parent.entries().len(), 2);
         original.assert_unchanged(&parent);
-        assert_eq!(
-            marker_fixture::read_finished_bytes(&parent).unwrap(),
-            b"original"
-        );
+        assert_eq!(parent.read_finished().unwrap(), b"original");
     } else {
         assert_eq!(resumed, parent_pin);
-        assert_eq!(entries(&sandbox).len(), 1);
+        assert_eq!(parent.entries().len(), 1);
     }
 }
 
@@ -487,7 +447,7 @@ async fn resume_profile_persists_options_and_full_task_and_stage_mappings() {
         "model-profiles:\n  replacement:\n    model: openai/false\n",
     );
     config::init_global().unwrap();
-    retry_unchanged(&sandbox, &dir, &registry, concrete).await;
+    retry_unchanged(&dir, &registry, concrete).await;
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     initialize_worker(&mut worker, concrete).await;
@@ -507,12 +467,12 @@ async fn resume_profile_persists_options_and_full_task_and_stage_mappings() {
 
 #[tokio::test]
 async fn resume_stage_model_changes_only_fork_and_preserves_parent_bytes() {
-    let (sandbox, parent) = seeded_attempt();
+    let (_sandbox, parent) = seeded_attempt();
     let original = AttemptBytes::read(&parent);
     let parent_pin = AttemptPin::select(ID);
     let registry = resumed(request("openai/fork", Some("run"))).await;
     original.assert_unchanged(&parent);
-    assert!(marker_fixture::finished_exists(&parent));
+    assert!(parent.finished_exists());
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     initialize_worker(&mut worker, "openai/fork").await;
@@ -525,12 +485,12 @@ async fn resume_stage_model_changes_only_fork_and_preserves_parent_bytes() {
         expected
     );
 
-    assert_eq!(entries(&sandbox).len(), 2);
+    assert_eq!(parent.entries().len(), 2);
 }
 
 #[tokio::test]
 async fn resume_invalid_models_and_unknown_stages_are_side_effect_free() {
-    let (sandbox, dir) = seeded_attempt();
+    let (_sandbox, dir) = seeded_attempt();
     for model in [
         "",
         "not-a-model",
@@ -538,28 +498,28 @@ async fn resume_invalid_models_and_unknown_stages_are_side_effect_free() {
         "model:/openai/oops",
         "openai/test?bad key=x",
     ] {
-        reject_models(&sandbox, &dir, model, None).await;
+        reject_models(&dir, model, None).await;
     }
     let invalid = request("openai/new", Some("missing"));
-    reject_attempt(&sandbox, &dir, invalid, None).await;
+    reject_attempt(&dir, invalid, None).await;
 }
 
 #[tokio::test]
 async fn resume_unknown_provider_is_rejected_before_mutation() {
-    let (sandbox, dir) = seeded_attempt();
+    let (_sandbox, dir) = seeded_attempt();
     for model in ["bogus/model", "model://bogus/model"] {
         assert!(crate::model_uri::ModelURI::parse(model).is_ok());
-        reject_models(&sandbox, &dir, model, None).await;
+        reject_models(&dir, model, None).await;
     }
 }
 
 #[tokio::test]
 async fn resume_ineligible_states_do_not_change_model_or_publish_attempt() {
-    let (sandbox, dir) = seeded_attempt();
+    let (_sandbox, dir) = seeded_attempt();
     for status in ["running", "done", "starting", "unknown"] {
         patch(&dir, |data| data["status"] = json!(status));
         let invalid = request("openai/new", None);
-        reject_attempt(&sandbox, &dir, invalid, None).await;
+        reject_attempt(&dir, invalid, None).await;
     }
     patch(&dir, |data| {
         data["status"] = json!("stopped");
@@ -567,60 +527,64 @@ async fn resume_ineligible_states_do_not_change_model_or_publish_attempt() {
         data.as_object_mut().unwrap().remove("cursor");
     });
     let invalid = request("openai/new", None);
-    reject_attempt(&sandbox, &dir, invalid, None).await;
+    reject_attempt(&dir, invalid, None).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn resume_model_state_write_failure_does_not_replace_snapshot_or_start_worker() {
-    let (sandbox, dir) = seeded_attempt();
-    reject_models(&sandbox, &dir, "openai/new", Some("metadata")).await;
+    let (_sandbox, dir) = seeded_attempt();
+    reject_models(&dir, "openai/new", Some("metadata")).await;
     // Ordinary resume journal cleanup happens after durable checkpoint publication.
     let (registry, _shutdown) = spawn_test_actor().await;
     state::set_resume_write_failure(Some("journal-removal"));
     resume_with(&registry, request("openai/new", None)).await;
     state::set_resume_write_failure(None);
-    let committed = bytes(&dir, "definition.json");
+    let committed = dir.read_alias().unwrap();
     assert_state_field(&dir, "model_override", "openai/new");
     let selection = &definition(&dir)["resolved_model_selection"];
     assert_eq!(selection["requested"], "openai/new");
-    assert!(dir.join(".resume-model-recovery.json").exists());
-    retry_unchanged(&sandbox, &dir, &registry, "openai/new").await;
-    assert!(!dir.join(".resume-model-recovery.json").exists());
-    assert_eq!(bytes(&dir, "definition.json"), committed);
+    assert!(dir.journal_exists());
+    retry_unchanged(&dir, &registry, "openai/new").await;
+    assert!(!dir.journal_exists());
+    assert_eq!(dir.read_alias().unwrap(), committed);
 }
 
 #[tokio::test]
 async fn resume_model_missing_or_corrupt_snapshot_never_launches_or_forks() {
-    let (sandbox, dir) = seeded_attempt();
+    let (_sandbox, dir) = seeded_attempt();
     for bytes in [
         None,
         Some(b"not json".as_slice()),
         Some(b"{stages: false}".as_slice()),
     ] {
         match bytes {
-            Some(bytes) => fs::write(selected_path(&dir), bytes).unwrap(),
-            None => fs::remove_file(selected_path(&dir)).unwrap(),
+            Some(bytes) => dir.write_archive(&selected_revision(&dir), bytes).unwrap(),
+            None => dir.remove_archive(&selected_revision(&dir)).unwrap(),
         }
-        reject_models(&sandbox, &dir, "openai/new", None).await;
+        reject_models(&dir, "openai/new", None).await;
     }
 }
 
 #[tokio::test]
 async fn flagless_stage_resume_keeps_defaultless_snapshot_validation() {
-    let (sandbox, dir) = seeded_attempt();
+    let (_sandbox, dir) = seeded_attempt();
     let mut snapshot = definition(&dir);
     snapshot.as_object_mut().unwrap().remove("default_model");
-    write_json(selected_path(&dir), &snapshot);
+    dir.write_archive(
+        &selected_revision(&dir),
+        &serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
     // A persisted override must not change the legacy stage-validation path.
     let request = json!({"id": ID, "stage": "run"});
-    reject_attempt(&sandbox, &dir, request, None).await;
+    reject_attempt(&dir, request, None).await;
 }
 
 #[tokio::test]
 async fn resume_without_model_reloads_settings_without_changing_saved_model_or_snapshot() {
     let (sandbox, dir) = seeded_attempt();
-    let before = bytes(&dir, "definition.json");
-    let original_inode = inode(dir.join("definition.json")).unwrap();
+    let before = dir.read_alias().unwrap();
+    let original_inode = dir.alias_inode().unwrap();
     settings(&sandbox, "default-model: openai/changed-default\n");
     config::clear_global();
     let registry = resumed(json!({"id": ID})).await;
@@ -628,8 +592,8 @@ async fn resume_without_model_reloads_settings_without_changing_saved_model_or_s
         config::get_global().unwrap().default_model(),
         Some("openai/changed-default")
     );
-    assert_eq!(bytes(&dir, "definition.json"), before);
-    assert_eq!(inode(dir.join("definition.json")).unwrap(), original_inode);
+    assert_eq!(dir.read_alias().unwrap(), before);
+    assert_eq!(dir.alias_inode().unwrap(), original_inode);
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let worker = Gremlin::open_claimed(&claim).unwrap();
     assert_override(&worker, "openai/true");
@@ -637,9 +601,9 @@ async fn resume_without_model_reloads_settings_without_changing_saved_model_or_s
 
 #[tokio::test(flavor = "current_thread")]
 async fn resume_snapshot_publication_failure_preserves_original_loadable_attempt() {
-    let (sandbox, dir) = seeded_attempt();
+    let (_sandbox, dir) = seeded_attempt();
     let request = request("openai/new", None);
-    reject_attempt(&sandbox, &dir, request, Some("snapshot")).await;
+    reject_attempt(&dir, request, Some("snapshot")).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -652,10 +616,10 @@ async fn resume_persistent_snapshot_replacement_failure_allows_flagless_retry() 
     state::set_resume_write_failure(Some("snapshot"));
     rejected_response(&registry, &request(REPLACEMENT, None)).await;
     original.assert_unchanged(&dir);
-    assert!(!dir.join(".resume-model-recovery.json").exists());
+    assert!(!dir.journal_exists());
     resume_with(&registry, json!({"id": ID})).await;
     state::set_resume_write_failure(None);
-    assert_eq!(bytes(&dir, "definition.json"), original.definition);
+    assert_eq!(dir.read_alias().unwrap(), original.definition);
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let mut worker = Gremlin::open_claimed(&claim).unwrap();
     initialize_worker(&mut worker, "openai/true").await;
@@ -663,18 +627,18 @@ async fn resume_persistent_snapshot_replacement_failure_allows_flagless_retry() 
 
 #[tokio::test(flavor = "current_thread")]
 async fn resume_fork_definition_write_failure_never_publishes_or_launches() {
-    let (sandbox, dir) = seeded_attempt();
+    let (_sandbox, dir) = seeded_attempt();
     let request = request(REPLACEMENT, Some("run"));
-    reject_attempt(&sandbox, &dir, request, Some("fork-definition")).await;
+    reject_attempt(&dir, request, Some("fork-definition")).await;
 }
 
 #[tokio::test]
 async fn resume_completed_run_with_explicit_stage_and_model_is_eligible() {
     let (_sandbox, dir) = seeded_attempt();
     patch(&dir, |data| data["status"] = json!("done"));
-    let before = bytes(&dir, "state.json");
+    let before = dir.read_checkpoint();
     let registry = resumed(request("openai/completed", Some("run"))).await;
-    assert_eq!(bytes(&dir, "state.json"), before);
+    assert_eq!(dir.read_checkpoint(), before);
     let claim = registry.claim_inactive_run(ID).await.unwrap();
     let worker = Gremlin::open_claimed(&claim).unwrap();
     assert_override(&worker, "openai/completed");
@@ -685,19 +649,22 @@ async fn resume_model_configuration_failure_is_side_effect_free() {
     let (sandbox, dir) = seeded_attempt();
     settings(&sandbox, "model-profiles: [broken");
     config::clear_global();
-    reject_models(&sandbox, &dir, "profile/replacement", None).await;
+    reject_models(&dir, "profile/replacement", None).await;
 }
 
 #[tokio::test]
 async fn resume_corrupt_bail_record_does_not_publish_or_dispatch() {
     let (_sandbox, dir) = seeded_attempt();
-    let before = read_json(dir.join("state.json"));
+    let before: Value = serde_json::from_slice(&dir.read_checkpoint()).unwrap();
     let attempt = before["attempt"].as_str().unwrap();
-    marker_fixture::write_diagnostic_bytes(&dir, attempt, b"corrupt").unwrap();
+    dir.write_diagnostic(attempt, b"corrupt").unwrap();
     let (registry, _shutdown) = spawn_test_actor().await;
     let response = rejected_response(&registry, &json!({"id": ID})).await;
     assert!(response.to_string().contains("failed to read bail record"));
-    assert_eq!(read_json(dir.join("state.json")), before);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&dir.read_checkpoint()).unwrap(),
+        before
+    );
 }
 
 #[tokio::test]
@@ -812,29 +779,31 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
 
 #[tokio::test]
 async fn ordinary_resume_cannot_certify_incomplete_publication_history_for_rewind() {
-    let (sandbox, dir) = seeded_attempt();
-    let mut recorded = read_json(dir.join("state.json"));
+    let (_sandbox, dir) = seeded_attempt();
+    let mut recorded: Value = serde_json::from_slice(&dir.read_checkpoint()).unwrap();
     recorded
         .as_object_mut()
         .unwrap()
         .remove("progress_history_complete");
-    write_json(dir.join("state.json"), &recorded);
+    dir.overwrite_checkpoint(&serde_json::to_vec(&recorded).unwrap())
+        .unwrap();
 
     let (registry, _shutdown) = spawn_test_actor().await;
     resume_with(&registry, json!({"id": ID})).await;
-    assert_eq!(entries(&sandbox), vec![dir.clone()]);
-    assert!(read_json(dir.join("state.json"))
+    assert_eq!(dir.entries(), dir.singleton_entries());
+    assert!(serde_json::from_slice::<Value>(&dir.read_checkpoint())
+        .unwrap()
         .get("progress_history_complete")
         .is_none());
     AttemptPin::select(ID).assert_nonempty_materialized_history();
 
     let before = AttemptBytes::read(&dir);
-    let attempts = entries(&sandbox);
+    let attempts = dir.entries();
     let response = rejected_response(&registry, &json!({"id": ID, "stage": "run"})).await;
     assert!(response["message"]
         .as_str()
         .unwrap()
         .contains("publication provenance"));
     before.assert_unchanged(&dir);
-    assert_eq!(entries(&sandbox), attempts);
+    assert_eq!(dir.entries(), attempts);
 }

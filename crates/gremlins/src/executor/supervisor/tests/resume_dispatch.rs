@@ -3,22 +3,16 @@
 
 use super::{spawn_test_actor, TestRegistry};
 use crate::executor::gremlin::{list_runs, GremlinView};
-use crate::executor::state;
-use crate::executor::state::marker_fixture;
+use crate::executor::state::ResumeFixture;
 use crate::executor::supervisor::{handle_resume, test_provider::pending_request};
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
 const ID: &str = "gr-resume-dispatch";
-
-fn read_json(path: impl AsRef<std::path::Path>) -> Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-}
 
 fn sandbox(provider: &TcpListener) -> Sandbox {
     let sandbox = Sandbox::with_providers(
@@ -50,17 +44,15 @@ fn agent(name: &str) -> Value {
     })
 }
 
-fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
+fn seed(sandbox: &Sandbox, stage: Value) -> ResumeFixture {
     let project = sandbox.join("project");
     fs::create_dir_all(project.join(".gremlins")).unwrap();
     let source = project.join(".gremlins/dispatch.json");
     // Resume must use the persisted program, never this source.
     fs::write(&source, "not a definition").unwrap();
-    let dir = sandbox.join(format!("state/{ID}-0001"));
-    fs::create_dir_all(dir.join("artifacts")).unwrap();
-    fs::write(
-        dir.join("definition.json"),
-        serde_json::to_vec(&json!({
+    let dir = ResumeFixture::new(sandbox.path(), ID);
+    dir.write_alias(
+        &serde_json::to_vec(&json!({
             "default_model": "openai/old-default",
             "default_task_models": {"Scout": "openai/old-default-scout", "Implement": "openai/old-default-implement"},
             "stages": [stage]
@@ -68,8 +60,7 @@ fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
         .unwrap(),
     )
     .unwrap();
-    state::write_state(
-        &dir,
+    dir.write_checkpoint(
         json!({
             "id": ID, "kind": "dispatch", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
@@ -82,15 +73,8 @@ fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
         .unwrap(),
     )
     .unwrap();
-    let alias = dir.join("definition.json");
-    let bytes = fs::read(&alias).unwrap();
-    fs::remove_file(&alias).unwrap();
-    crate::executor::gremlin::publication::initialize(
-        &state::FileSystemStateStore::from_path(dir.clone()),
-        &bytes,
-    )
-    .unwrap();
-    marker_fixture::write_finished_bytes(&dir, b"original").unwrap();
+    super::resume_context::initialize_fixture(&dir);
+    dir.write_finished(b"original").unwrap();
     dir
 }
 
@@ -226,7 +210,10 @@ async fn nested_replacement_dispatch(container: &str) {
     seen.sort_unstable();
     assert_eq!(seen, ["exact", "left-prefix", "right-prefix"]);
     drained(&registry).await;
-    assert_eq!(read_json(dir.join("state.json"))["status"], "done");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&dir.read_checkpoint()).unwrap()["status"],
+        "done"
+    );
 }
 
 #[tokio::test]
@@ -286,9 +273,13 @@ async fn resume_profile_dispatches_mapped_and_unmapped_tasks_ignoring_old_pins()
     assert_eq!(parent["model"], selected);
     done(stream).await;
     drained(&registry).await;
-    assert_eq!(read_json(dir.join("state.json"))["status"], "done");
     assert_eq!(
-        read_json(dir.join("definition.json"))["resolved_model_selection"]["task_models"],
+        serde_json::from_slice::<Value>(&dir.read_checkpoint()).unwrap()["status"],
+        "done"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&dir.read_alias().unwrap()).unwrap()
+            ["resolved_model_selection"]["task_models"],
         json!({"Scout": format!("openai/{scout_model}")})
     );
 }
@@ -340,7 +331,10 @@ async fn resume_parallel_children_actually_dispatch_with_replacement_selection()
     done(stream).await;
     done(right_stream).await;
     drained(&registry).await;
-    assert_eq!(read_json(dir.join("state.json"))["status"], "done");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&dir.read_checkpoint()).unwrap()["status"],
+        "done"
+    );
     for branch in ["left", "right"] {
         let child_id = format!("{ID}.enclosing.1.{branch}");
         assert!(!registry.contains_run(&child_id).await);

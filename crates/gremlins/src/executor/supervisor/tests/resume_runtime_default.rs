@@ -4,33 +4,25 @@
 use super::{spawn_test_actor, TestRegistry};
 use crate::config;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::marker_fixture;
-use crate::executor::state::{self, AttemptPin};
+use crate::executor::state::{AttemptPin, ResumeFixture};
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const ID: &str = "gr-resume-runtime-default";
 const CONFIGURED: &str = "model://openai/true";
 const REPLACEMENT: &str = "model://openai/replacement";
 
-fn read_json(path: impl AsRef<Path>) -> Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-}
-
-fn seed(sandbox: &Sandbox) -> PathBuf {
+fn seed(sandbox: &Sandbox) -> ResumeFixture {
     let project = sandbox.join("project");
     fs::create_dir_all(project.join(".gremlins")).unwrap();
     let source = project.join(".gremlins/demo.json");
     fs::write(&source, "not a definition").unwrap();
-    let dir = sandbox.join(format!("state/{ID}-0001"));
-    fs::create_dir_all(dir.join("artifacts")).unwrap();
-    fs::write(
-        dir.join("definition.json"),
-        serde_json::to_vec(&json!({
+    let dir = ResumeFixture::new(sandbox.path(), ID);
+    dir.write_alias(
+        &serde_json::to_vec(&json!({
             "default_task_models": { "Scout": "openai/original-scout" },
             "stages": [
                 { "name": "pinned", "type": "exec", "model": "openai/true",
@@ -41,8 +33,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         .unwrap(),
     )
     .unwrap();
-    state::write_state(
-        &dir,
+    dir.write_checkpoint(
         json!({
             "id": ID, "kind": "demo", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
@@ -55,20 +46,13 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         .unwrap(),
     )
     .unwrap();
-    let alias = dir.join("definition.json");
-    let bytes = fs::read(&alias).unwrap();
-    fs::remove_file(&alias).unwrap();
-    crate::executor::gremlin::publication::initialize(
-        &state::FileSystemStateStore::from_path(dir.clone()),
-        &bytes,
-    )
-    .unwrap();
+    super::resume_context::initialize_fixture(&dir);
     crate::executor::gremlin::Gremlin::commit_fixture_entry(
         ID,
         super::resume_context::initial_cursor(&dir, "run"),
     )
     .unwrap();
-    marker_fixture::write_finished_bytes(&dir, b"original").unwrap();
+    dir.write_finished(b"original").unwrap();
     dir
 }
 
@@ -87,10 +71,14 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     let settings = config::init_global().unwrap();
     let parent = seed(&sandbox);
     let parent_pin = AttemptPin::select(ID);
-    assert!(read_json(parent.join("definition.json"))
-        .get("default_model")
-        .is_none());
-    assert!(read_json(parent.join("state.json"))
+    assert!(
+        serde_json::from_slice::<Value>(&parent.read_alias().unwrap())
+            .unwrap()
+            .get("default_model")
+            .is_none()
+    );
+    assert!(serde_json::from_slice::<Value>(&parent.read_checkpoint())
+        .unwrap()
         .get("model_override")
         .is_none());
 
@@ -111,12 +99,16 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     assert_eq!(original.status_view().model, CONFIGURED);
     drop(original);
     drop(claim);
-    let parent_state = fs::read(parent.join("state.json")).unwrap();
-    let parent_definition = fs::read(parent.join("definition.json")).unwrap();
-    assert!(read_json(parent.join("definition.json"))
-        .get("default_model")
-        .is_none());
-    assert!(read_json(parent.join("state.json"))
+    let parent_state = parent.read_checkpoint();
+    let parent_definition = parent.read_alias().unwrap();
+    assert!(
+        serde_json::from_slice::<Value>(&parent.read_alias().unwrap())
+            .unwrap()
+            .get("default_model")
+            .is_none()
+    );
+    assert!(serde_json::from_slice::<Value>(&parent.read_checkpoint())
+        .unwrap()
         .get("model_override")
         .is_none());
 
@@ -171,17 +163,14 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         REPLACEMENT
     );
 
-    let attempts = fs::read_dir(sandbox.join("state")).unwrap().count();
+    let attempts = parent.entry_count();
     if stage.is_some() {
         assert_ne!(pin, parent_pin);
         assert_eq!(attempts, 2);
-        assert_eq!(fs::read(parent.join("state.json")).unwrap(), parent_state);
+        assert_eq!(parent.read_checkpoint(), parent_state);
+        assert_eq!(parent.read_alias().unwrap(), parent_definition);
         assert_eq!(
-            fs::read(parent.join("definition.json")).unwrap(),
-            parent_definition
-        );
-        assert_eq!(
-            String::from_utf8(marker_fixture::read_finished_bytes(&parent).unwrap()).unwrap(),
+            String::from_utf8(parent.read_finished().unwrap()).unwrap(),
             "original"
         );
     } else {

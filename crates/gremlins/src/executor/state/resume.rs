@@ -20,6 +20,11 @@ use crate::executor::protected_publication::{
 
 const JOURNAL: &str = ".resume-model-recovery.json";
 
+#[cfg(test)]
+pub(super) fn journal_exists(directory: &Path) -> bool {
+    directory.join(JOURNAL).exists()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Journal {
     committed_state: String,

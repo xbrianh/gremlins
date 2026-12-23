@@ -6,7 +6,7 @@ use crate::clients::agent::scripted::{named_mock, reply_turn, ScriptedBackend};
 use crate::clients::client::install_test_backend;
 use crate::definition::ExecutorStage;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::{self, AttemptPin};
+use crate::executor::state::{self, AttemptPin, ResumeFixture};
 use crate::executor::supervisor::{handle_launch, handle_resume};
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
@@ -55,9 +55,15 @@ async fn resume(registry: &TestRegistry, id: &str, model: Option<&str>) {
     drained(registry, id).await;
 }
 
-pub(super) fn initial_cursor(dir: &Path, name: &str) -> Value {
+pub(super) fn initialize_fixture(fixture: &ResumeFixture) {
+    let (bytes, store) = fixture.take_initial_publication();
+    crate::executor::gremlin::publication::initialize(store.as_ref(), &bytes).unwrap();
+    drop(store);
+}
+
+pub(super) fn initial_cursor(fixture: &ResumeFixture, name: &str) -> Value {
     let definition = crate::definition::StaticDefinition::from_expanded_bytes(
-        &fs::read(dir.join("definition.json")).unwrap(),
+        &fixture.read_alias().unwrap(),
         None,
         Some("openai/true"),
     )

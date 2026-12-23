@@ -124,6 +124,12 @@ pub(in crate::executor) use durable::log_policy_fixture;
 pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod fields;
 mod filesystem;
+#[cfg(test)]
+mod resume_fixture;
+#[cfg(test)]
+pub(in crate::executor) use resume_fixture::{
+    prepare_snapshot_fixture, snapshot_alias, snapshot_files, snapshot_store_alias, ResumeFixture,
+};
 #[cfg(any(test, feature = "store-test-support"))]
 mod query_fixture;
 #[cfg(test)]
