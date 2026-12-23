@@ -12,6 +12,73 @@ use crate::executor::state::{
 
 type Store = Box<dyn StateStore + Send + Sync>;
 
+/// Best-effort chat observations within one captured configured disk scope.
+pub struct ChatPrefetchReader {
+    root: state::SummaryRoot,
+}
+
+impl ChatPrefetchReader {
+    /// Capture the configured disk root, including its normal provisioning.
+    pub fn capture() -> Self {
+        Self {
+            root: state::SummaryRoot::capture(),
+        }
+    }
+
+    /// Read the latest exact recorded identity, then observe its facts afresh.
+    pub fn summary(&self, id: &str) -> Option<ChatAttemptSummary> {
+        let token = regex::Regex::new(r"\A[a-zA-Z][a-zA-Z0-9_]*[_-][a-fA-F0-9]{4}\z").ok()?;
+        if !token.is_match(id) {
+            return None;
+        }
+        let location = winner(id, self.root.observations(id))?;
+        let value: Value = serde_json::from_str(&location.checkpoint_text().ok()?).ok()?;
+        let bail_detail = value
+            .get("attempt")
+            .and_then(Value::as_str)
+            .filter(|suffix| !suffix.is_empty())
+            .and_then(|suffix| {
+                let slot = state::DiagnosticSlot::new(suffix);
+                let text = location.diagnostic_text(&slot).ok()?;
+                let diagnostic: Value = serde_json::from_str(&text).ok()?;
+                diagnostic.get("detail")?.as_str().map(str::to_owned)
+            });
+        let string = |key| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        Some(ChatAttemptSummary {
+            status: string("status"),
+            stage: string("stage"),
+            error: string("error"),
+            bail_detail,
+        })
+    }
+}
+
+/// Detached literal facts; no storage or I/O capability is retained.
+pub struct ChatAttemptSummary {
+    status: Option<String>,
+    stage: Option<String>,
+    error: Option<String>,
+    bail_detail: Option<String>,
+}
+
+impl ChatAttemptSummary {
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    pub fn stage(&self) -> Option<&str> {
+        self.stage.as_deref()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn bail_detail(&self) -> Option<&str> {
+        self.bail_detail.as_deref()
+    }
+}
+
 fn winner<L>(
     id: &str,
     observations: impl IntoIterator<Item = (String, Map<String, Value>, L)>,

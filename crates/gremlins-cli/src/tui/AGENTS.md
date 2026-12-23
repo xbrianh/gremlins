@@ -67,6 +67,17 @@ HOME shows eligible records from its own run’s log in order from the start of 
 
 Watch is separate from HOME and may skip events. Watch subscriptions carry lifecycle and status only. The daemon client owns reconnect and visible lagged, reconnecting, and reconnected notices. The TUI applies lifecycle boundaries immediately, without sequence cuts or replay state. The inline stream pane shows the selected stage's output, read from the run log by `watch_log.rs` (not from live record frames). Subscription IDs reject stale frames without coupling output to input ownership. `watch_seed.rs` discovers persisted active invocations on opening and reconnect; request generations reject stale reads, and boundaries received during a read win over its snapshot.
 
+### Typed chat enrichment
+
+`chat_prefetch.rs` captures one `ChatPrefetchReader` for each gremlin-ID matcher
+and requests typed `ChatAttemptSummary` values. Core owns attempt selection,
+state validation, and bail-detail reads; the TUI must not scan attempt directories
+or decode persisted state/bail JSON. The TUI owns presentation: message matching,
+deduplication, candidate limits, deadlines, summary formatting, and byte budgets.
+Keep enrichment in the existing background collection boundary; missing summaries
+silently omit candidates. Matcher tests use the fixed no-argument
+`gremlins::store_test_support` seeders, not TUI-owned storage fixtures.
+
 ### Store-backed Watch queries
 
 `store_queries.rs` opens one `GremlinView::from(id)` per saved-definition/history

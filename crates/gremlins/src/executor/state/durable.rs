@@ -299,9 +299,9 @@ pub(super) fn strip_attempt_suffix(name: &str) -> Option<String> {
 }
 
 fn physical_entries(
+    root: &Path,
     admit: impl Fn(&str) -> bool + 'static,
 ) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
-    let root = config::state_root();
     let Ok(entries) = std::fs::read_dir(root) else {
         return Box::new(std::iter::empty());
     };
@@ -329,8 +329,15 @@ pub(super) fn parent_is_state_root(dir: &Path) -> Result<bool, String> {
 }
 
 pub(super) fn physical_family(id: &str) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
+    physical_family_at(&config::state_root(), id)
+}
+
+pub(super) fn physical_family_at(
+    root: &Path,
+    id: &str,
+) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
     let prefix = format!("{id}-");
-    physical_entries(move |name| {
+    physical_entries(root, move |name| {
         name.strip_prefix(&prefix)
             .is_some_and(|suffix| suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit()))
     })
@@ -338,7 +345,10 @@ pub(super) fn physical_family(id: &str) -> Box<dyn Iterator<Item = (String, Path
 
 pub(super) fn physical_catalogue(
 ) -> impl Iterator<Item = (String, Option<String>, Map<String, Value>, PathBuf)> {
-    physical_entries(|name| !name.starts_with(".fork-to-stage-")).map(|(key, path)| {
+    physical_entries(&config::state_root(), |name| {
+        !name.starts_with(".fork-to-stage-")
+    })
+    .map(|(key, path)| {
         let base = strip_attempt_suffix(&key);
         let raw = read_state_json(Some(&path.join("state.json")));
         (key, base, raw, path)

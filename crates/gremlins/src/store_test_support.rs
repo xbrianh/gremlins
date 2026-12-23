@@ -28,6 +28,52 @@ pub fn corrupt_saved_watch_tree() {
     crate::executor::state::watch_fixture::corrupt_saved_watch_tree();
 }
 
+/// Seed the fixed completed Chat prefetch observation with a numeric attempt.
+pub fn seed_chat_prefetch_deduplicates_and_caps() {
+    let checkpoint = serde_json::to_vec(&json!({
+        "id": "local-abc1", "status": "done", "stage": "implement",
+        "error": "", "attempt": 1
+    }))
+    .expect("encode completed Chat prefetch checkpoint");
+    let diagnostic = serde_json::to_vec(&json!({
+        "class": "Bail", "detail": "must be ignored", "ts": "2025-01-01T00:00:00Z"
+    }))
+    .expect("encode ignored Chat prefetch diagnostic");
+    crate::executor::state::prefetch_fixture::seed_chat_prefetch_deduplicates_and_caps(
+        &checkpoint,
+        &diagnostic,
+    );
+}
+
+/// Seed the fixed Chat prefetch family with lower, empty, and mismatched entries.
+pub fn seed_chat_prefetch_degraded_by_bad_entry() {
+    let checkpoint = serde_json::to_vec(&json!({
+        "id": "local-c789", "status": "bailed", "stage": "review",
+        "error": "something went wrong", "attempt": "0001"
+    }))
+    .expect("encode bailed Chat prefetch checkpoint");
+    let diagnostic = serde_json::to_vec(&json!({
+        "class": "Bail", "detail": "tests failed", "ts": "2025-01-01T00:00:00Z"
+    }))
+    .expect("encode Chat prefetch diagnostic");
+    let lower = serde_json::to_vec(&json!({
+        "id": "local-c789", "status": "stopped", "stage": "implement",
+        "error": "", "attempt": "0000"
+    }))
+    .expect("encode lower Chat prefetch checkpoint");
+    let mismatched = serde_json::to_vec(&json!({
+        "id": "local-wrong", "status": "done", "stage": "finish",
+        "error": "", "attempt": "0003"
+    }))
+    .expect("encode mismatched Chat prefetch checkpoint");
+    crate::executor::state::prefetch_fixture::seed_chat_prefetch_degraded_by_bad_entry(
+        &checkpoint,
+        &diagnostic,
+        &lower,
+        &mismatched,
+    );
+}
+
 /// Persist a fixture in the configured sandbox, with a dead process for orphan tests.
 pub fn persist_run(id: &str, status: &str, date: &str, usage: RunUsage) {
     let state = listing_record(id, status, date, usage);

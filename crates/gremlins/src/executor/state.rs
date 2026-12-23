@@ -79,7 +79,7 @@ use serde_json::{Map, Value};
 mod backend;
 pub(in crate::executor) use backend::{
     catalogue_observations, create, open_candidates, resolve_edit, resolve_store, EditResolution,
-    OpeningHandoff, StoreResolution,
+    OpeningHandoff, StoreResolution, SummaryRoot,
 };
 #[cfg(any(test, feature = "store-test-support"))]
 pub(in crate::executor) use backend::{FamilyLocation, FamilyObservation};
@@ -113,6 +113,8 @@ pub(in crate::executor) use durable::log_policy_fixture;
 pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod fields;
 mod filesystem;
+#[cfg(feature = "store-test-support")]
+pub(crate) mod prefetch_fixture;
 mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]

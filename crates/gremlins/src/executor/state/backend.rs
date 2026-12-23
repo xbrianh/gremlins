@@ -79,6 +79,41 @@ pub(in crate::executor) fn resolve_edit(id: &str) -> Result<EditResolution, Stat
     )))
 }
 
+/// Configured disk spelling captured once, without pinning its contents.
+pub(in crate::executor) struct SummaryRoot(PathBuf);
+
+impl SummaryRoot {
+    pub(in crate::executor) fn capture() -> Self {
+        Self(crate::config::state_root())
+    }
+
+    pub(in crate::executor) fn observations(
+        &self,
+        id: &str,
+    ) -> impl Iterator<Item = (String, Map<String, Value>, SummaryLocation)> {
+        super::durable::physical_family_at(&self.0, id).map(|(key, path)| {
+            let raw = super::durable::read_state_json(Some(&path.join("state.json")));
+            (key, raw, SummaryLocation(path))
+        })
+    }
+}
+
+/// Read-only access to two fixed observations on the original backing.
+pub(in crate::executor) struct SummaryLocation(PathBuf);
+
+impl SummaryLocation {
+    pub(in crate::executor) fn checkpoint_text(&self) -> std::io::Result<String> {
+        std::fs::read_to_string(self.0.join("state.json"))
+    }
+
+    pub(in crate::executor) fn diagnostic_text(
+        &self,
+        slot: &super::blob_names::DiagnosticSlot,
+    ) -> std::io::Result<String> {
+        std::fs::read_to_string(self.0.join(slot.blob_name()))
+    }
+}
+
 pub(in crate::executor) struct FamilyLocation {
     path: PathBuf,
     family: String,

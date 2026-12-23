@@ -58,6 +58,24 @@ inputs for interpolation and output verification.
 | `bootstrap.rs` | Worktree bootstrap: `bootstrap.bind` source bindings, `bootstrap.launch_cmds`, per-worktree `bootstrap.cmds`, and launch-only `bootstrap.outputs` registration. |
 | `vars.rs` | `{var}` substitution. `substitute_vars` is the shared resolver used by bootstrap, exec, and agent paths; `substitute_vars_to_env` exports to environment. |
 
+## Chat prefetch summaries
+
+`gremlin::ChatPrefetchReader` captures the configured disk root once, with the
+existing provisioning and original path spelling. Each whole-ID query scans
+that scope anew through state's shared physical family predicate; it does not
+resolve registrations, acquire a store, recover, lock or write. Gremlin's shared
+winner requires an exact raw string ID before comparing full directory keys.
+
+There are two checkpoint observations: best-effort objects establish the winner,
+then only that location is reread directly as UTF-8 JSON. A failed second read
+has no fallback; a valid nonobject simply supplies no fields. The detached
+`ChatAttemptSummary` exposes only optional literal string facts. Only a nonempty
+string `attempt` from the second observation selects a diagnostic suffix,
+verbatim, via state's private name mapping at that same location. Numeric
+attempts never select a diagnostic. Missing or invalid diagnostic detail omits
+only that fact; empty strings remain present. Ordinary status and resume
+selection are separate and unchanged. The TUI owns matching and presentation.
+
 ## Architecture
 
 ### Gremlin lifecycle

@@ -21,7 +21,6 @@ impl DiagnosticSlot {
         Self(format!("bail_{suffix}.json"))
     }
 
-    #[cfg(test)]
     pub(super) fn blob_name(&self) -> &str {
         &self.0
     }

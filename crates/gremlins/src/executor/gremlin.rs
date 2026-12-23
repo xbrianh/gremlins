@@ -120,6 +120,7 @@ mod discovery;
 #[cfg(any(test, feature = "store-test-support"))]
 pub(in crate::executor) mod discovery;
 pub(in crate::executor) use discovery::{protected_source_id, protected_winner};
+pub use discovery::{ChatAttemptSummary, ChatPrefetchReader};
 mod status;
 mod view;
 mod worker_mutations;
