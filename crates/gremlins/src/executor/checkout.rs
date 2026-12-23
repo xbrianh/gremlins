@@ -4,7 +4,8 @@ use std::error::Error;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use super::state::contracts::{decode_artifact_content, ArtifactRead, MissingArtifact, StateStore};
+use super::gremlin::ArtifactReader;
+use super::state::contracts::{decode_artifact_content, ArtifactRead, MissingArtifact};
 use crate::artifacts::uri::Uri;
 
 #[derive(Debug)]
@@ -17,7 +18,7 @@ pub(super) struct Checkout {
 
 impl Checkout {
     pub(super) async fn new(
-        store: &dyn StateStore,
+        store: &ArtifactReader<'_>,
         keys: &[String],
     ) -> Result<Self, Box<dyn Error>> {
         // Validate the entire request before allocating files or exporting payloads.

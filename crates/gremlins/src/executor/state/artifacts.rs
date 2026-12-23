@@ -1,5 +1,4 @@
 //! Artifact file probes and filesystem registry, localization, and fork seeding.
-use super::bindings;
 use super::contracts::check_writer;
 use super::contracts::is_file_artifact;
 use super::contracts::{
@@ -11,7 +10,6 @@ use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// Decode the base bindings under the destination's registry writer lock.
@@ -192,10 +190,10 @@ impl FileSystemStateStore {
 
     /// Read and parse `registry.json`, returning an empty map when the file is
     /// absent or unparseable (logging the reason).
-    pub(super) async fn read_registry_json(&self) -> HashMap<String, String> {
+    pub(super) async fn forgiving_base_registry(&self) -> HashMap<String, String> {
         let rp = self.registry_path();
         let contents = self.registry_text().await;
-        let mut registry = match contents {
+        match contents {
             Ok(content) => match serde_json::from_str::<HashMap<String, String>>(&content) {
                 Ok(data) => data,
                 Err(e) => {
@@ -215,27 +213,7 @@ impl FileSystemStateStore {
                 }
                 HashMap::new()
             }
-        };
-        bindings::merge_outputs(
-            &self
-                .read_checkpoint()
-                .and_then(|snapshot| snapshot.decode_object())
-                .unwrap_or_default(),
-            &mut registry,
-        );
-        registry
-    }
-
-    // --- artifact methods (inherent, also exposed via trait) ---
-
-    pub async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        self.read_registry_json()
-            .await
-            .get(key)
-            .cloned()
-            .ok_or_else(|| MissingArtifact {
-                key: key.to_string(),
-            })
+        }
     }
 
     /// Compute the canonical filesystem path for `uri` without touching the registry.
@@ -297,62 +275,6 @@ impl FileSystemStateStore {
         Ok(path)
     }
 
-    pub(super) async fn read_bound_bytes(
-        &self,
-        key: &str,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let binding = self
-            .payload_binding(key)
-            .await?
-            .ok_or_else(|| MissingArtifact {
-                key: key.to_owned(),
-            })?;
-        let local = (|| -> std::io::Result<Option<Vec<u8>>> {
-            let Some(mut file) = self.open_local_binding(Path::new(&binding))? else {
-                return Ok(None);
-            };
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
-        })();
-        match local {
-            Ok(Some(bytes)) => return Ok(bytes),
-            Ok(None) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Box::new(MissingArtifact {
-                    key: key.to_owned(),
-                }));
-            }
-            Err(error) => return Err(error.into()),
-        }
-        read_bound_path_bytes(key, &binding).await
-    }
-
-    pub async fn keys(&self) -> Vec<String> {
-        self.read_registry_json().await.into_keys().collect()
-    }
-
-    /// Ordinary existence queries require a readable, decodable base registry
-    /// (absence is empty), but ignore checkpoint read or decode failures.
-    /// Checked namespace reads require both inputs to be readable and decodable.
-    pub(super) async fn read_registry_strict(&self) -> std::io::Result<HashMap<String, String>> {
-        let mut registry = self.read_base_registry_strict().await?;
-        let checkpoint = self
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .unwrap_or_default();
-        bindings::merge_outputs(&checkpoint, &mut registry);
-        Ok(registry)
-    }
-
-    pub(super) async fn read_namespace_registry(
-        &self,
-    ) -> Result<HashMap<String, String>, StateError> {
-        let (mut registry, checkpoint) = self.read_binding_source().await?;
-        bindings::merge_outputs(&checkpoint, &mut registry);
-        Ok(registry)
-    }
-
     pub(super) async fn read_binding_source(
         &self,
     ) -> Result<(HashMap<String, String>, Map<String, Value>), StateError> {
@@ -365,7 +287,9 @@ impl FileSystemStateStore {
         Ok((base, checkpoint))
     }
 
-    async fn read_base_registry_strict(&self) -> std::io::Result<HashMap<String, String>> {
+    pub(super) async fn read_base_registry_strict(
+        &self,
+    ) -> std::io::Result<HashMap<String, String>> {
         if let Some(bytes) = self.pinned_registry_bytes() {
             return decode_base_registry(bytes?.as_deref()).map_err(std::io::Error::other);
         }

@@ -73,7 +73,7 @@ impl Gremlin {
 
     pub(in crate::executor) async fn assert_rewind_binary_checkout_retained(&self) {
         assert_eq!(
-            self.state
+            crate::executor::gremlin::ArtifactReader::new(self.state.as_ref())
                 .read_bound_bytes("artifact://keep.bin")
                 .await
                 .unwrap(),
@@ -83,7 +83,7 @@ impl Gremlin {
 
     pub(in crate::executor) async fn assert_rewind_inline_successor_retained(&self, id: &str) {
         assert_eq!(
-            self.state
+            crate::executor::gremlin::ArtifactReader::new(self.state.as_ref())
                 .read_bound_bytes("artifact://inline.bin")
                 .await
                 .unwrap(),

@@ -1,10 +1,12 @@
 //! Physical progress and publication scenarios across storage backends.
-use super::bindings::OUTPUTS;
+use super::contracts::ArtifactRead;
 use super::contracts::{live_test_lease, PreparedNamespace, StateError, StateStore};
 use super::durable::acquire_lock;
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
+use crate::executor::gremlin::ArtifactReader;
+use crate::executor::gremlin::OUTPUTS;
 use crate::executor::gremlin::{
     commit_completion, commit_entry, materialize_history, publish_outputs, publish_sync,
     PublicationBatch,
@@ -172,7 +174,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
         .await
         .unwrap();
         let key = format!("artifact://{key}");
-        let source = local.data_uri(&key).await.unwrap();
+        let source = ArtifactReader::new(&local).data_uri(&key).await.unwrap();
         let primary = match key.as_str() {
             "artifact://fresh" => "artifact://selected/result",
             "artifact://existing" => "artifact://child/existing",
@@ -196,30 +198,51 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
         .get("artifact://child/skipped")
         .is_none());
     assert_eq!(
-        super::contracts::ArtifactRead::content(&main, "artifact://fresh", None)
-            .await
-            .unwrap(),
+        super::contracts::ArtifactRead::content(
+            &ArtifactReader::new(&main),
+            "artifact://fresh",
+            None
+        )
+        .await
+        .unwrap(),
         "fresh"
     );
     assert_eq!(
-        super::contracts::ArtifactRead::content(&main, "artifact://selected/result", None)
-            .await
-            .unwrap(),
+        super::contracts::ArtifactRead::content(
+            &ArtifactReader::new(&main),
+            "artifact://selected/result",
+            None
+        )
+        .await
+        .unwrap(),
         "fresh"
     );
     assert_eq!(
-        main.data_uri("artifact://existing").await.unwrap(),
+        ArtifactReader::new(&main)
+            .data_uri("artifact://existing")
+            .await
+            .unwrap(),
         "https://old-alias"
     );
     assert_eq!(
-        super::contracts::ArtifactRead::content(&main, "artifact://child/existing", None)
-            .await
-            .unwrap(),
+        super::contracts::ArtifactRead::content(
+            &ArtifactReader::new(&main),
+            "artifact://child/existing",
+            None
+        )
+        .await
+        .unwrap(),
         "existing"
     );
-    assert!(main.data_uri("artifact://skipped").await.is_err());
+    assert!(ArtifactReader::new(&main)
+        .data_uri("artifact://skipped")
+        .await
+        .is_err());
     assert_eq!(
-        main.data_uri("artifact://child/skipped").await.unwrap(),
+        ArtifactReader::new(&main)
+            .data_uri("artifact://child/skipped")
+            .await
+            .unwrap(),
         "https://old-primary"
     );
     std::fs::remove_dir_all(local.root_dir()).unwrap();
@@ -229,9 +252,13 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     assert_eq!(materialize_history(&main), snapshot);
     let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
     assert_eq!(
-        super::contracts::ArtifactRead::content(&reopened, "artifact://selected/result", None)
-            .await
-            .unwrap(),
+        super::contracts::ArtifactRead::content(
+            &ArtifactReader::new(&reopened),
+            "artifact://selected/result",
+            None
+        )
+        .await
+        .unwrap(),
         "fresh"
     );
 }
@@ -337,7 +364,7 @@ async fn branch_copy_failure_preserves_outputs_and_completion() {
     .await
     .is_err());
     assert_eq!(materialize_history(&main), before);
-    assert!(main.keys().await.is_empty());
+    assert!(ArtifactReader::new(&main).keys().await.is_empty());
 }
 
 #[tokio::test]
@@ -356,7 +383,10 @@ async fn dropped_registry_write_is_drained_without_committing() {
     drop(write);
     drop(lock);
     drain.await;
-    assert!(main.data_uri("artifact://key").await.is_err());
+    assert!(ArtifactReader::new(&main)
+        .data_uri("artifact://key")
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -431,9 +461,13 @@ async fn renamed_checkpoint_retains_payload_when_checkpoint_cannot_be_read() {
     assert!(result.is_err());
     std::fs::rename(moved, checkpoint).unwrap();
     assert_eq!(
-        super::contracts::ArtifactRead::content(&main, "artifact://result", None)
-            .await
-            .unwrap(),
+        super::contracts::ArtifactRead::content(
+            &ArtifactReader::new(&main),
+            "artifact://result",
+            None
+        )
+        .await
+        .unwrap(),
         "published bytes"
     );
 }
@@ -489,7 +523,10 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
         )
         .await
         .is_err());
-        assert!(main.data_uri("artifact://fresh").await.is_err());
+        assert!(ArtifactReader::new(main.as_ref())
+            .data_uri("artifact://fresh")
+            .await
+            .is_err());
         assert_eq!(materialize_history(main.as_ref()), before);
     }
 }
@@ -509,7 +546,9 @@ async fn input_only_checkout_advances_without_republishing_input() {
         json!({"name":"read", "type":"exec", "done":false}),
     )
     .unwrap();
-    let checkout = Checkout::new(&main, &[input.into()]).await.unwrap();
+    let checkout = Checkout::new(&ArtifactReader::new(&main), &[input.into()])
+        .await
+        .unwrap();
     assert_eq!(
         super::contracts::ArtifactRead::content(&checkout, input, None)
             .await
@@ -527,7 +566,10 @@ async fn input_only_checkout_advances_without_republishing_input() {
     let snapshot = materialize_history(&main);
     assert_eq!(snapshot["cursor"]["done"], true);
     assert_eq!(snapshot[OUTPUTS], json!({}));
-    assert_eq!(main.data_uri(input).await.unwrap(), original);
+    assert_eq!(
+        ArtifactReader::new(&main).data_uri(input).await.unwrap(),
+        original
+    );
 }
 
 #[tokio::test]
@@ -541,7 +583,9 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
     )
     .unwrap();
     let keys = vec!["artifact://produced".into(), "artifact://optional".into()];
-    let mut checkout = Checkout::new(&main, &keys).await.unwrap();
+    let mut checkout = Checkout::new(&ArtifactReader::new(&main), &keys)
+        .await
+        .unwrap();
     assert!(checkout.keys().await.is_empty());
     let path = checkout
         .path_for_uri(&Uri::parse(&keys[0]).unwrap())
@@ -565,12 +609,12 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
     .await
     .unwrap();
     assert_eq!(
-        super::contracts::ArtifactRead::content(&main, &keys[0], None)
+        super::contracts::ArtifactRead::content(&ArtifactReader::new(&main), &keys[0], None)
             .await
             .unwrap(),
         "output"
     );
-    assert!(main.data_uri(&keys[1]).await.is_err());
+    assert!(ArtifactReader::new(&main).data_uri(&keys[1]).await.is_err());
     assert_eq!(materialize_history(&main)["cursor"]["done"], true);
 }
 
@@ -591,7 +635,10 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
         crate::executor::gremlin::publish_bytes(&local, &Uri::parse(key).unwrap(), key.as_bytes())
             .await
             .unwrap();
-        outputs.push((key.to_owned(), local.data_uri(key).await.unwrap()));
+        outputs.push((
+            key.to_owned(),
+            ArtifactReader::new(&local).data_uri(key).await.unwrap(),
+        ));
     }
     let publishing_cursor = materialize_history(&main)["cursor"].clone();
     publish_outputs(
@@ -613,19 +660,22 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     assert_eq!(history[1]["outputs"], snapshot[OUTPUTS]);
     for key in ["artifact://one", "artifact://two"] {
         let destination = history[1]["outputs"][key].as_str().unwrap();
-        assert_eq!(destination, main.data_uri(key).await.unwrap());
+        assert_eq!(
+            destination,
+            ArtifactReader::new(&main).data_uri(key).await.unwrap()
+        );
         assert_eq!(std::fs::read_to_string(destination).unwrap(), key);
     }
     for key in ["artifact://one", "artifact://two"] {
         assert_eq!(
-            super::contracts::ArtifactRead::content(&main, key, None)
+            super::contracts::ArtifactRead::content(&ArtifactReader::new(&main), key, None)
                 .await
                 .unwrap(),
             key
         );
     }
     let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
-    assert_eq!(reopened.keys().await.len(), 2);
+    assert_eq!(ArtifactReader::new(&reopened).keys().await.len(), 2);
     assert_eq!(materialize_history(&reopened), snapshot);
     publish_outputs(
         &main,
@@ -684,7 +734,7 @@ async fn independent_branches_complete_without_lost_updates() {
         let snapshot = materialize_history(main.as_ref());
         assert_eq!(snapshot["cursor"]["branches"]["left"]["done"], true);
         assert_eq!(snapshot["cursor"]["branches"]["right"]["done"], true);
-        assert_eq!(main.keys().await.len(), 2);
+        assert_eq!(ArtifactReader::new(main.as_ref()).keys().await.len(), 2);
 
         let history = snapshot["progress_history"].as_array().unwrap();
         for name in ["left", "right"] {
@@ -721,16 +771,30 @@ async fn memory_branch_retains_binary_payload_and_empty_retry_is_unchanged() {
     std::fs::remove_file(source).unwrap();
     let expected = "data:application/octet-stream,%00%FF%41%25";
     assert_eq!(
-        main.data_uri("artifact://binary/result").await.unwrap(),
+        ArtifactReader::new(&main)
+            .data_uri("artifact://binary/result")
+            .await
+            .unwrap(),
         expected
     );
-    assert_eq!(main.data_uri("artifact://result").await.unwrap(), expected);
-    for key in ["artifact://binary/result", "artifact://result"] {
-        assert!(super::contracts::ArtifactRead::content(&main, key, None)
+    assert_eq!(
+        ArtifactReader::new(&main)
+            .data_uri("artifact://result")
             .await
-            .is_err());
+            .unwrap(),
+        expected
+    );
+    for key in ["artifact://binary/result", "artifact://result"] {
+        assert!(
+            super::contracts::ArtifactRead::content(&ArtifactReader::new(&main), key, None)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            main.read_bound_bytes(key).await.unwrap(),
+            ArtifactReader::new(&main)
+                .read_bound_bytes(key)
+                .await
+                .unwrap(),
             [0x00, 0xFF, 0x41, 0x25]
         );
     }

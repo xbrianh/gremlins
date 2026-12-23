@@ -208,6 +208,7 @@ pub(crate) async fn resolve_checkout_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::FileSystemStateStore;
     use std::fs;
     use tempfile::TempDir;
@@ -244,7 +245,7 @@ mod tests {
             r#"content("artifact://missing")"#.to_string(),
         )]);
         let result = collect_checkout_keys(
-            &store,
+            &ArtifactReader::new(&store),
             &interpolation,
             &HashMap::new(),
             &HashMap::new(),
@@ -265,7 +266,8 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("var".to_string(), "artifact://mykey".to_string());
 
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        let result =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
         assert_eq!(result.get("var").unwrap(), &path);
     }
 
@@ -276,7 +278,8 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("var".to_string(), "missing?default_val".to_string());
 
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        let result =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
         assert_eq!(result.get("var").unwrap(), "default_val");
     }
 
@@ -287,7 +290,8 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("var".to_string(), r#"content("missing.txt")?"#.to_string());
 
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        let result =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
         assert_eq!(result.get("var").unwrap(), "");
     }
 
@@ -300,7 +304,8 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("var".to_string(), "artifact://key_{loop_iter}".to_string());
 
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "1").await);
+        let result =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "1").await);
         assert_eq!(result.get("var").unwrap(), &path_1);
     }
 
@@ -317,7 +322,7 @@ mod tests {
         )]);
         let mut keys = unwrap_result(
             collect_checkout_keys(
-                &reg,
+                &ArtifactReader::new(&reg),
                 &inputs,
                 &outputs,
                 &HashMap::new(),
@@ -351,7 +356,8 @@ mod tests {
                 "artifact://{loop_iter}/note?fallback".to_owned(),
             ),
         ]);
-        let inputs = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        let inputs =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
         assert_eq!(inputs["content"], "");
         assert_eq!(inputs["path"], "fallback");
     }
@@ -366,7 +372,9 @@ mod tests {
             r#"content("artifact://{loop_iter@0-1}/verdict")?"#.to_owned(),
         )]);
         for (scope, expected) in [(first, ""), ("1~outer~4~implement~2", "RETRY")] {
-            let inputs = unwrap_result(resolve_interpolation_map(&reg, &map, scope).await);
+            let inputs = unwrap_result(
+                resolve_interpolation_map(&ArtifactReader::new(&reg), &map, scope).await,
+            );
             assert_eq!(inputs["feedback"], expected);
         }
     }
@@ -407,7 +415,8 @@ mod tests {
             "msg".to_string(),
             r#"content("artifact://padded.txt")"#.to_string(),
         );
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        let result =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
         assert_eq!(result.get("msg").unwrap(), "hello world");
     }
 
@@ -421,7 +430,8 @@ mod tests {
             "msg".to_string(),
             r#"content("artifact://padded.txt", raw=True)"#.to_string(),
         );
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        let result =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
         assert_eq!(result.get("msg").unwrap(), "  hello\n");
     }
 
@@ -435,7 +445,8 @@ mod tests {
             "val".to_string(),
             r#"content("artifact://data.json", "x", raw=True)"#.to_string(),
         );
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        let result =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
         // JSON path returns the value as-is (no extra newline from file I/O)
         assert_eq!(result.get("val").unwrap(), "  yo  ");
     }
@@ -450,7 +461,8 @@ mod tests {
             "val".to_string(),
             r#"content("artifact://data.json", "x")"#.to_string(),
         );
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        let result =
+            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
         assert_eq!(result.get("val").unwrap(), "yo");
     }
 }

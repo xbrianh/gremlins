@@ -21,8 +21,11 @@ impl Gremlin {
             .ok_or_else(|| "no default model configured for compaction".to_owned())?;
         let client = Client::from_uri(model)
             .map_err(|error| format!("failed to build backend for compaction: {error}"))?;
-        let (history, context, retained_content) =
-            read_chat_conversation_with_context(self.state.as_ref(), None).await;
+        let (history, context, retained_content) = read_chat_conversation_with_context(
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+            None,
+        )
+        .await;
         let backend = client
             .get_or_build_backend()
             .map_err(|error| format!("failed to build backend for compaction: {error}"))?;
@@ -75,7 +78,11 @@ impl Gremlin {
         move |expected| {
             Box::pin(async move {
                 assert_eq!(
-                    read_chat_conversation(backing.as_ref(), None).await,
+                    read_chat_conversation(
+                        &crate::executor::gremlin::ArtifactReader::new(backing.as_ref()),
+                        None
+                    )
+                    .await,
                     expected
                 );
             })

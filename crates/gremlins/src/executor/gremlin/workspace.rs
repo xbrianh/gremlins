@@ -192,9 +192,9 @@ impl Gremlin {
         if super::progress::cursor_done(&super::raw_checkpoint(self.state.as_ref()), branch_path) {
             return Ok(());
         }
-        let source = child.teardown.store.as_ref();
+        let source = crate::executor::gremlin::ArtifactReader::new(child.teardown.store.as_ref());
         let keys = source.keys().await;
-        let outputs = Self::resolve_publication_sources(source, &keys).await?;
+        let outputs = Self::resolve_publication_sources(&source, &keys).await?;
         let outputs = outputs
             .into_iter()
             .map(|(key, source)| {
@@ -531,7 +531,13 @@ impl WorkspaceTeardown {
                     continue;
                 }
                 let uri_str = format!("artifact://{key}");
-                match ArtifactRead::content(self.store.as_ref(), &uri_str, None).await {
+                match ArtifactRead::content(
+                    &crate::executor::gremlin::ArtifactReader::new(self.store.as_ref()),
+                    &uri_str,
+                    None,
+                )
+                .await
+                {
                     Ok(content) => {
                         let trimmed = content.trim_end_matches('\n').to_string();
                         subst_vars.insert(key.to_string(), trimmed);

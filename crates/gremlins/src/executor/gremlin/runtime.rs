@@ -1,3 +1,4 @@
+use crate::executor::state::contracts::ArtifactRead;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -32,8 +33,14 @@ impl Gremlin {
             return false;
         }
         let store = self.state.as_ref();
-        store.data_uri(&key).await.is_ok()
-            || store.data_uri(&format!("artifact://{key}")).await.is_ok()
+        crate::executor::gremlin::ArtifactReader::new(store)
+            .data_uri(&key)
+            .await
+            .is_ok()
+            || crate::executor::gremlin::ArtifactReader::new(store)
+                .data_uri(&format!("artifact://{key}"))
+                .await
+                .is_ok()
     }
 
     pub(in crate::executor) async fn run_applicable_bootstrap(

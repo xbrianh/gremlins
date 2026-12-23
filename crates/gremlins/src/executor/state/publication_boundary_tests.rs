@@ -1,5 +1,7 @@
 //! Publication-boundary coverage using the directoryless backend.
+use super::contracts::ArtifactRead;
 use super::*;
+use crate::executor::gremlin::ArtifactReader;
 use crate::executor::gremlin::{materialize_history, prepare_history_append, read_planning_state};
 use crate::executor::state::contracts::{StateStore, FINISHED_MARKER};
 use crate::executor::supervisor::{handle_resume, run_registry::RunRegistry};
@@ -547,7 +549,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 let expected = read_planning_state(source).unwrap();
                 assert_eq!(expected["progress_history"], json!([entry]));
                 let original_checkpoint = source.read_checkpoint().unwrap();
-                let original_bindings = source.read_bindings().await.unwrap();
+                let original_bindings = ArtifactReader::new(source).read_bindings().await.unwrap();
                 let original_definition = read_definition(predecessor.as_ref());
                 let original_revision = expected["definition_revision"].as_str().unwrap();
                 let reservation = source.reserve_checkpoint_writer().await.unwrap();
@@ -600,7 +602,10 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     original_checkpoint.bytes()
                 );
                 assert_eq!(
-                    reopened.as_ref().read_bindings().await.unwrap(),
+                    ArtifactReader::new(reopened.as_ref())
+                        .read_bindings()
+                        .await
+                        .unwrap(),
                     original_bindings
                 );
                 assert_eq!(read_definition(reopened.as_ref()), original_definition);
@@ -635,12 +640,24 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     read_definition_archive(successor, original_revision).unwrap(),
                     original_definition
                 );
-                assert_eq!(successor.data_uri(input).await.unwrap(), input_binding);
                 assert_eq!(
-                    successor.read_bound_bytes(input).await.unwrap(),
+                    ArtifactReader::new(successor)
+                        .data_uri(input)
+                        .await
+                        .unwrap(),
+                    input_binding
+                );
+                assert_eq!(
+                    ArtifactReader::new(successor)
+                        .read_bound_bytes(input)
+                        .await
+                        .unwrap(),
                     input_bytes
                 );
-                assert!(successor.data_uri(output).await.is_err());
+                assert!(ArtifactReader::new(successor)
+                    .data_uri(output)
+                    .await
+                    .is_err());
                 for (name, bytes) in companions {
                     assert_eq!(successor.read_blob(name).unwrap(), bytes);
                 }
@@ -666,7 +683,10 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                     source.read_checkpoint().unwrap().bytes(),
                     original_checkpoint.bytes()
                 );
-                assert_eq!(source.read_bindings().await.unwrap(), original_bindings);
+                assert_eq!(
+                    ArtifactReader::new(source).read_bindings().await.unwrap(),
+                    original_bindings
+                );
                 assert_eq!(read_definition(predecessor.as_ref()), original_definition);
                 assert_eq!(source.read_blob("finished").unwrap(), b"original");
                 let mut old_drain = std::pin::pin!(source.drain_writers());

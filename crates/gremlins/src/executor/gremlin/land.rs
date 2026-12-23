@@ -43,7 +43,7 @@ impl LandPreparation {
     pub async fn prepare(&self, exec: &Exec) -> Result<LandPrepared, RunError> {
         let framework_subs = HashMap::new();
         let (mut keys, inputs) = resolve_checkout_keys(
-            self.store.as_ref(),
+            &crate::executor::gremlin::ArtifactReader::new(self.store.as_ref()),
             &exec.interpolation_map,
             &exec.outputs_map,
             &exec.options,
@@ -53,19 +53,31 @@ impl LandPreparation {
         .await
         .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
         for key in inputs {
-            if ArtifactRead::data_uri(self.store.as_ref(), &key)
-                .await
-                .is_ok()
+            if ArtifactRead::data_uri(
+                &crate::executor::gremlin::ArtifactReader::new(self.store.as_ref()),
+                &key,
+            )
+            .await
+            .is_ok()
             {
                 keys.push(key);
             }
         }
-        let checkout = Checkout::new(self.store.as_ref(), &keys)
-            .await
-            .map_err(|error| RunError::stage_failed(&exec.name, error))?;
-        let prepared = prepare_exec(exec, self.store.as_ref(), &checkout, "", &framework_subs)
-            .await
-            .map_err(|error| exec_prepare_err(error, &exec.name))?;
+        let checkout = Checkout::new(
+            &crate::executor::gremlin::ArtifactReader::new(self.store.as_ref()),
+            &keys,
+        )
+        .await
+        .map_err(|error| RunError::stage_failed(&exec.name, error))?;
+        let prepared = prepare_exec(
+            exec,
+            &crate::executor::gremlin::ArtifactReader::new(self.store.as_ref()),
+            &checkout,
+            "",
+            &framework_subs,
+        )
+        .await
+        .map_err(|error| exec_prepare_err(error, &exec.name))?;
         Ok(LandPrepared {
             commands: prepared.cmds,
             substitution_env: prepared.substitution_env,

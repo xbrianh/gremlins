@@ -80,7 +80,7 @@ impl Gremlin {
         let state = json!({"cursor":{"name":"group", "type":"parallel", "done":false,
             "branches":{}}, "progress_history_complete":true, "progress_history":[]});
         let fresh = crate::executor::rewind::plan(
-            self.state.as_ref(),
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
             stages,
             state.as_object().unwrap(),
             "group",
@@ -89,7 +89,7 @@ impl Gremlin {
         .unwrap();
         assert_ne!(fresh.cursor["admitted"], true);
         let rewind = crate::executor::rewind::plan(
-            self.state.as_ref(),
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
             stages,
             state.as_object().unwrap(),
             "group.target",

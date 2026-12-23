@@ -142,7 +142,9 @@ impl<S> GremlinView<S> {
 
     /// Read currently registered produced artifact keys.
     pub(in crate::executor) async fn artifact_keys(&self) -> Vec<String> {
-        self.store.as_ref().keys().await
+        crate::executor::gremlin::ArtifactReader::new(self.store.as_ref())
+            .keys()
+            .await
     }
 
     /// Read current artifact content with optional JSON selection.
@@ -151,7 +153,12 @@ impl<S> GremlinView<S> {
         uri: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        ArtifactRead::content(self.store.as_ref(), uri, json_path).await
+        ArtifactRead::content(
+            &crate::executor::gremlin::ArtifactReader::new(self.store.as_ref()),
+            uri,
+            json_path,
+        )
+        .await
     }
 
     /// Read missing URIs in request order, preserving operational errors.
@@ -159,7 +166,9 @@ impl<S> GremlinView<S> {
         &self,
         uris: &[String],
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let present = self.store.as_ref().bound_regular_files(uris).await?;
+        let present = crate::executor::gremlin::ArtifactReader::new(self.store.as_ref())
+            .bound_regular_files(uris)
+            .await?;
         Ok(uris
             .iter()
             .filter(|uri| !present.contains(*uri))

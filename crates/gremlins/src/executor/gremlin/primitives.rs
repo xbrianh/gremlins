@@ -77,7 +77,7 @@ impl Gremlin {
         loop_iter: &str,
     ) -> Result<(AgentPrepared, Checkout), RunError> {
         let checkout_keys = collect_checkout_keys(
-            self.state.as_ref(),
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
             &agent.interpolation_map,
             &agent.outputs_map,
             &agent.options,
@@ -86,12 +86,15 @@ impl Gremlin {
         )
         .await
         .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
-        let checkout = Checkout::new(self.state.as_ref(), &checkout_keys)
-            .await
-            .map_err(|error| RunError::stage_failed(&agent.name, error))?;
+        let checkout = Checkout::new(
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+            &checkout_keys,
+        )
+        .await
+        .map_err(|error| RunError::stage_failed(&agent.name, error))?;
         let prepared = prepare_agent(
             agent,
-            self.state.as_ref(),
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
             &checkout,
             loop_iter,
             framework_subs,
@@ -108,7 +111,7 @@ impl Gremlin {
         loop_iter: &str,
     ) -> Result<(ExecPrepared, Checkout), RunError> {
         let checkout_keys = collect_checkout_keys(
-            self.state.as_ref(),
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
             &exec.interpolation_map,
             &exec.outputs_map,
             &exec.options,
@@ -117,12 +120,15 @@ impl Gremlin {
         )
         .await
         .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
-        let checkout = Checkout::new(self.state.as_ref(), &checkout_keys)
-            .await
-            .map_err(|error| RunError::stage_failed(&exec.name, error))?;
+        let checkout = Checkout::new(
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+            &checkout_keys,
+        )
+        .await
+        .map_err(|error| RunError::stage_failed(&exec.name, error))?;
         let prepared = prepare_exec(
             exec,
-            self.state.as_ref(),
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
             &checkout,
             loop_iter,
             framework_subs,

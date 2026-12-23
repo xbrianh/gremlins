@@ -121,7 +121,11 @@ impl Gremlin {
         path: &str,
     ) -> Result<Option<Vec<Message>>, RunError> {
         let uri = super::pipeline_conversation_uri(scope, path);
-        super::conversations::pipeline_history(self.state.as_ref(), &uri).await
+        super::conversations::pipeline_history(
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+            &uri,
+        )
+        .await
     }
 }
 
@@ -137,7 +141,7 @@ impl Gremlin {
         async move {
             use crate::executor::state::contracts::ArtifactRead;
             let saved = ArtifactRead::content(
-                store.as_ref(),
+                &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
                 &crate::executor::chat_conversation::conversation_uri(1),
                 None,
             )
@@ -147,7 +151,7 @@ impl Gremlin {
             assert_eq!(saved["retained_content"], json!(expected_retained));
             let (history, _, retained) =
                 crate::executor::chat_conversation::read_chat_conversation_with_context(
-                    store.as_ref(),
+                    &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
                     None,
                 )
                 .await;

@@ -1,16 +1,16 @@
 //! Directoryless state store shared by tests.
 
-use super::bindings;
 use super::blob_names::{replacement_blob_name, REGISTRY};
 use super::contracts::{
-    check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements,
+    check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BindingInputs,
     BindingSelection, BlockingWriters, CancellationToken, CheckpointAppend, CheckpointDestination,
     CheckpointInitialization, CheckpointObservation, CheckpointRecovery, CheckpointReplacement,
     CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DeletionCandidate,
-    DurableCheckpointReplacement, LockedCheckpoint, LockedNamespace, LockedRegistry,
-    MissingArtifact, PreparedNamespace, RegisteredCheckpointWriter, RegistryObservation,
-    ReservedStream, StagedBindingNamespace, StateError, StateStore, StreamChunk, StreamWriter,
-    WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
+    DurableCheckpointReplacement, FileMetadataAccess, LockedCheckpoint, LockedNamespace,
+    LockedRegistry, MetadataObservation, PayloadAccess, PayloadObservation, PreparedNamespace,
+    RegisteredCheckpointWriter, RegistryObservation, ReservedStream, StagedBindingNamespace,
+    StateError, StateStore, StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX,
+    STREAM_PART_SIZE,
 };
 use super::*;
 use crate::artifacts::uri::Uri;
@@ -57,12 +57,6 @@ fn read_base_registry(data: &MemoryData) -> Result<HashMap<String, String>, Stat
     }
 }
 
-fn read_namespace_registry(data: &MemoryData) -> Result<HashMap<String, String>, StateError> {
-    let mut registry = read_base_registry(data)?;
-    bindings::merge_outputs(&data.state, &mut registry);
-    Ok(registry)
-}
-
 fn append_checkpoint_locked(
     data: &mut MemoryData,
     name: &str,
@@ -88,17 +82,6 @@ fn binary_data_uri(bytes: &[u8]) -> String {
         uri.push(HEX[usize::from(byte & 15)] as char);
     }
     uri
-}
-
-fn effective_registry(data: &MemoryData) -> HashMap<String, String> {
-    let mut registry = read_base_registry(data).unwrap_or_else(|error| {
-        log::error!(
-            "failed to parse registry.json in memory: {error} — starting with empty registry"
-        );
-        HashMap::new()
-    });
-    bindings::merge_outputs(&data.state, &mut registry);
-    registry
 }
 
 fn prepare_memory_fork(
@@ -907,64 +890,41 @@ impl StateStore for MemoryStore {
             })
             .await
     }
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
+    async fn lookup_inputs(&self) -> BindingInputs {
         let data = self.0.lock().unwrap();
-        effective_registry(&data)
-            .get(key)
-            .cloned()
-            .ok_or_else(|| MissingArtifact { key: key.into() })
-    }
-    async fn copy_bound_to(
-        &self,
-        key: &str,
-        destination: &Path,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        let Ok(binding) = StateStore::data_uri(self, key).await else {
-            return Ok(false);
-        };
-        if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
-            let bytes = decode_binary_data_uri(payload)?;
-            tokio::fs::write(destination, bytes).await?;
-        } else {
-            tokio::fs::copy(&binding, destination).await?;
-        }
-        Ok(true)
+        let base = read_base_registry(&data).unwrap_or_else(|error| {
+            log::error!(
+                "failed to parse registry.json in memory: {error} — starting with empty registry"
+            );
+            HashMap::new()
+        });
+        (base, data.state.clone())
     }
 
-    async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let binding = StateStore::data_uri(self, key).await?;
-        if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
-            return Ok(decode_binary_data_uri(payload)?);
-        }
-        super::artifacts::read_bound_path_bytes(key, &binding).await
+    async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError> {
+        let data = self.0.lock().unwrap();
+        Ok((read_base_registry(&data)?, data.state.clone()))
     }
+
+    async fn observe_payload(&self) -> Result<PayloadObservation<'_>, StateError> {
+        Ok(PayloadObservation::new(self.lookup_inputs().await, self))
+    }
+
+    async fn observe_file_metadata(
+        &self,
+    ) -> Result<MetadataObservation<'_>, Box<dyn std::error::Error>> {
+        Ok(MetadataObservation::new(
+            self.checked_binding_inputs().await?,
+            self,
+        ))
+    }
+
     async fn place_bytes(
         &self,
         _uri: &Uri,
         bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>> {
         Ok(binary_data_uri(bytes))
-    }
-    async fn bound_regular_files(
-        &self,
-        keys: &[String],
-    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
-        let registry = {
-            let data = self.0.lock().unwrap();
-            let mut registry = read_base_registry(&data)?;
-            bindings::merge_outputs(&data.state, &mut registry);
-            registry.retain(|_, binding| !binding.starts_with(BINARY_DATA_URI_PREFIX));
-            registry
-        };
-        super::artifacts::bound_regular_files(keys, &registry).await
-    }
-    async fn read_bindings(&self) -> Result<HashMap<String, String>, StateError> {
-        read_namespace_registry(&self.0.lock().unwrap())
-    }
-
-    async fn keys(&self) -> Vec<String> {
-        let data = self.0.lock().unwrap();
-        effective_registry(&data).into_keys().collect()
     }
     async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
         let gate = self.3.clone().lock_owned().await;
@@ -1025,6 +985,50 @@ impl super::contracts::BindingStage for MemoryBindingStage {
             writer,
             Box::new(destination),
         ))
+    }
+}
+
+#[async_trait::async_trait]
+impl PayloadAccess for MemoryStore {
+    async fn read_payload(
+        &self,
+        key: &str,
+        binding: &str,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
+            return Ok(decode_binary_data_uri(payload)?);
+        }
+        super::artifacts::read_bound_path_bytes(key, binding).await
+    }
+
+    async fn copy_payload(
+        &self,
+        binding: &str,
+        destination: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
+            let bytes = decode_binary_data_uri(payload)?;
+            tokio::fs::write(destination, bytes).await?;
+        } else {
+            tokio::fs::copy(binding, destination).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl FileMetadataAccess for MemoryStore {
+    async fn regular_files(
+        &self,
+        keys: &[String],
+        selected: &HashMap<String, String>,
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+        let files = selected
+            .iter()
+            .filter(|(_, binding)| !binding.starts_with(BINARY_DATA_URI_PREFIX))
+            .map(|(key, binding)| (key.clone(), binding.clone()))
+            .collect();
+        super::artifacts::bound_regular_files(keys, &files).await
     }
 }
 

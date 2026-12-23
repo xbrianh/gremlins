@@ -1552,7 +1552,10 @@ async fn compacted_skills_remain_recallable_after_restore() {
     )
     .await
     .unwrap();
-    let (history, _, retained) = restore_chat_snapshot(&store, 2).await.unwrap();
+    let (history, _, retained) =
+        restore_chat_snapshot(&crate::executor::gremlin::ArtifactReader::new(&store), 2)
+            .await
+            .unwrap();
     let mut restored =
         StandardConversation::new("Continue the work", false, Some(history), None, limits);
     for item in retained {

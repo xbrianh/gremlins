@@ -408,6 +408,7 @@ pub(in crate::executor) async fn commit_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
     use crate::executor::state::FileSystemStateStore;
     use std::fs;
@@ -426,7 +427,7 @@ mod tests {
         framework_subs: &HashMap<String, String>,
     ) -> Checkout {
         let keys = crate::artifacts::resolve::collect_checkout_keys(
-            store,
+            &ArtifactReader::new(store),
             &exec.interpolation_map,
             &exec.outputs_map,
             &exec.options,
@@ -435,7 +436,9 @@ mod tests {
         )
         .await
         .unwrap();
-        Checkout::new(store, &keys).await.unwrap()
+        Checkout::new(&ArtifactReader::new(store), &keys)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -460,7 +463,7 @@ mod tests {
                 checkout_for_exec(&exec, &store, "1~outer~3~inner~2", &HashMap::new()).await;
             let prepared = prepare_exec(
                 &exec,
-                &store,
+                &ArtifactReader::new(&store),
                 &checkout,
                 "1~outer~3~inner~2",
                 &HashMap::new(),
@@ -497,9 +500,15 @@ mod tests {
             outputs_map: HashMap::from([("out?".to_string(), "artifact://out.txt".to_string())]),
         };
         let checkout = checkout_for_exec(&optional_exec, &store, "", &fw).await;
-        let prepared = prepare_exec(&optional_exec, &store, &checkout, "", &fw)
-            .await
-            .unwrap();
+        let prepared = prepare_exec(
+            &optional_exec,
+            &ArtifactReader::new(&store),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.output_uris[0].0, "out");
         assert!(prepared.output_uris[0].2);
 
@@ -511,10 +520,16 @@ mod tests {
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
         let checkout = checkout_for_exec(&non_optional_exec, &store, "", &fw).await;
-        let err = prepare_exec(&non_optional_exec, &store, &checkout, "", &fw)
-            .await
-            .err()
-            .expect("expected duplicate-producer error");
+        let err = prepare_exec(
+            &non_optional_exec,
+            &ArtifactReader::new(&store),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .err()
+        .expect("expected duplicate-producer error");
         assert!(matches!(err, ExecError::Generic { .. }));
     }
 
@@ -533,7 +548,7 @@ mod tests {
         };
         let fw = HashMap::new();
         let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
-        let prepared = prepare_exec(&exec, &store, &checkout, "", &fw)
+        let prepared = prepare_exec(&exec, &ArtifactReader::new(&store), &checkout, "", &fw)
             .await
             .unwrap();
         let err = commit_exec(&prepared, &mut checkout).await.unwrap_err();
@@ -556,7 +571,7 @@ mod tests {
         };
         let fw = HashMap::new();
         let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
-        let prepared = prepare_exec(&exec, &store, &checkout, "", &fw)
+        let prepared = prepare_exec(&exec, &ArtifactReader::new(&store), &checkout, "", &fw)
             .await
             .unwrap();
         commit_exec(&prepared, &mut checkout).await.unwrap();
@@ -578,7 +593,7 @@ mod tests {
         };
         let fw = HashMap::new();
         let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
-        let prepared = prepare_exec(&exec, &store, &checkout, "", &fw)
+        let prepared = prepare_exec(&exec, &ArtifactReader::new(&store), &checkout, "", &fw)
             .await
             .unwrap();
         fs::write(&prepared.output_paths["out"], "data").unwrap();

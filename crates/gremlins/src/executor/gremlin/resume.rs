@@ -144,7 +144,9 @@ pub(in crate::executor) async fn publish_rewind(
     if &observed != expected {
         return Err("resume conflict: state changed since planning".into());
     }
-    let outputs = observed.get(state::OUTPUTS).and_then(Value::as_object);
+    let outputs = observed
+        .get(super::artifact_reads::OUTPUTS)
+        .and_then(Value::as_object);
     let selections: Vec<_> = keys
         .iter()
         .filter_map(|key| match outputs.and_then(|outputs| outputs.get(key)) {
@@ -169,7 +171,10 @@ impl Gremlin {
         let source = state::open(id.as_str()).map_err(|e| e.to_string())?;
         let backing = source.as_ref();
         let snapshot = history::read_planning_state(backing).map_err(|e| e.to_string())?;
-        let bindings = backing.read_bindings().await.map_err(|e| e.to_string())?;
+        let bindings = crate::executor::gremlin::ArtifactReader::new(backing)
+            .read_bindings()
+            .await
+            .map_err(|e| e.to_string())?;
         crate::executor::rewind::recorded_child_seed(snapshot, bindings, path).await
     }
 
@@ -375,11 +380,21 @@ impl Gremlin {
         let RewindSeed(seed) = seed;
         // Keep a nonhistorical checkout alive until import has completed.
         let retained = if seed.source_snapshot.is_none() {
-            let keys = match Self::select_child_inputs(self.state.as_ref(), &seed.keys).await {
+            let keys = match Self::select_child_inputs(
+                &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+                &seed.keys,
+            )
+            .await
+            {
                 Ok(keys) => keys,
                 Err(error) => return Err((Box::new(self), error)),
             };
-            match Checkout::new(self.state.as_ref(), &keys).await {
+            match Checkout::new(
+                &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+                &keys,
+            )
+            .await
+            {
                 Ok(checkout) => Some(checkout),
                 Err(error) => return Err((Box::new(self), RunError::Message(error.to_string()))),
             }
@@ -440,7 +455,12 @@ impl Gremlin {
                 .localized_file(&key)
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;
-            if let Ok(existing) = ArtifactRead::data_uri(self.state.as_ref(), &key).await {
+            if let Ok(existing) = ArtifactRead::data_uri(
+                &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+                &key,
+            )
+            .await
+            {
                 return Err(RunError::Message(
                     state::contracts::DuplicateArtifact {
                         key,
@@ -542,7 +562,7 @@ impl Gremlin {
 
         let resume_stage = if let Some(target) = requested_stage {
             let plan = crate::executor::rewind::plan(
-                gremlin.state.as_ref(),
+                &crate::executor::gremlin::ArtifactReader::new(gremlin.state.as_ref()),
                 &definition.stages,
                 &expected_state,
                 &target,

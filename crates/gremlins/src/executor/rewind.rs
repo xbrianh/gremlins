@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use super::gremlin::ArtifactReader;
 use super::gremlin::Gremlin;
-use super::state::contracts::StateStore;
 use crate::stage_spec::node::StageSpec;
 
 pub(crate) struct RewindPlan {
@@ -185,8 +185,8 @@ fn retained_keys(
     result
 }
 
-pub(crate) async fn plan(
-    store: &dyn StateStore,
+pub(in crate::executor) async fn plan(
+    store: &ArtifactReader<'_>,
     stages: &[StageSpec],
     state: &Map<String, Value>,
     target: &str,
@@ -589,7 +589,7 @@ mod tests {
             .unwrap();
         }
         let rewind = plan(
-            store.as_ref(),
+            &ArtifactReader::new(store.as_ref()),
             &stages,
             state.as_object().unwrap(),
             "outer.check",
@@ -599,7 +599,7 @@ mod tests {
         assert!(!rewind.keys.contains(&target));
         assert!(rewind.keys.contains(&other));
         assert_eq!(
-            ArtifactRead::content(store.as_ref(), &target, None)
+            ArtifactRead::content(&ArtifactReader::new(store.as_ref()), &target, None)
                 .await
                 .unwrap(),
             checkpoint
@@ -620,7 +620,7 @@ mod tests {
             json!({"cursor":null,"progress_history":[]}),
         ] {
             assert!(plan(
-                store.as_ref(),
+                &ArtifactReader::new(store.as_ref()),
                 &stages,
                 state.as_object().unwrap(),
                 "outer.target"
@@ -630,7 +630,7 @@ mod tests {
         }
         let state = json!({"cursor":cursor,"progress_history":[],"progress_history_complete":true});
         assert!(plan(
-            store.as_ref(),
+            &ArtifactReader::new(store.as_ref()),
             &stages,
             state.as_object().unwrap(),
             "outer.target"
@@ -638,15 +638,18 @@ mod tests {
         .await
         .is_ok());
         for target in ["outer/target", "outer..target", ".outer", "outer.", ""] {
-            assert!(
-                plan(store.as_ref(), &stages, state.as_object().unwrap(), target)
-                    .await
-                    .is_err()
-            );
+            assert!(plan(
+                &ArtifactReader::new(store.as_ref()),
+                &stages,
+                state.as_object().unwrap(),
+                target
+            )
+            .await
+            .is_err());
         }
         super::super::state::corrupt_base_registry("gr-test");
         assert!(plan(
-            store.as_ref(),
+            &ArtifactReader::new(store.as_ref()),
             &stages,
             state.as_object().unwrap(),
             "outer.target"

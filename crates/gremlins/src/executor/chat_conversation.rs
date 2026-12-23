@@ -3,7 +3,8 @@
 use crate::artifacts::uri::Uri;
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::clients::conversation::RetainedContent;
-use crate::executor::state::contracts::{optional_content, StateStore};
+use crate::executor::gremlin::{optional_content, ArtifactReader};
+use crate::executor::state::contracts::{ArtifactRead, StateStore};
 use rig_core::completion::Message;
 
 type Conversation = (
@@ -114,7 +115,8 @@ pub(crate) async fn finalize_chat_conversation_turn(
     store: &dyn StateStore,
     turn: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(json) = optional_content(store, &conversation_uri(turn)).await? else {
+    let Some(json) = optional_content(&ArtifactReader::new(store), &conversation_uri(turn)).await?
+    else {
         return Ok(());
     };
     if !decode_conversation_artifact(&json)?.replacement {
@@ -149,7 +151,7 @@ pub(crate) async fn clear_chat_turn_artifact(store: &dyn StateStore, turn: usize
 
 #[cfg(test)]
 pub(crate) async fn read_chat_conversation(
-    store: &dyn StateStore,
+    store: &dyn ArtifactRead,
     max_turn: Option<usize>,
 ) -> Vec<Message> {
     read_chat_conversation_with_context(store, max_turn).await.0
@@ -175,7 +177,7 @@ impl ChatTurnHistory {
 /// Restore a turn from one ordered walk, keeping partial messages outside the
 /// committed prefix. Only a missing current artifact is optional.
 pub(crate) async fn restore_chat_snapshot(
-    store: &dyn StateStore,
+    store: &dyn ArtifactRead,
     current_turn: usize,
 ) -> Result<(Vec<Message>, ChatTurnHistory, Vec<RetainedContent>), crate::executor::RunError> {
     use crate::executor::RunError;
@@ -232,7 +234,7 @@ pub(crate) async fn restore_chat_snapshot(
 /// Replacements reset history and metadata. Ordinary nonempty turns append and
 /// own the metadata; empty cleared turns contribute nothing.
 pub(crate) async fn read_chat_conversation_with_context(
-    store: &dyn StateStore,
+    store: &dyn ArtifactRead,
     max_turn: Option<usize>,
 ) -> Conversation {
     let mut retained_content = Vec::new();
@@ -289,7 +291,7 @@ pub(crate) async fn persist_compacted_conversation_with_context(
         .await?;
 
     // Enumerate registered artifacts: turns are unbounded and may have gaps.
-    let keys = store.keys().await;
+    let keys = ArtifactReader::new(store).keys().await;
     for key in keys {
         let Some(name) = key.strip_prefix("artifact://conversation/") else {
             continue;
@@ -325,8 +327,12 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(restore_chat_snapshot(&store, 1).await.unwrap().0.is_empty());
-        let missing = restore_chat_snapshot(&store, 2)
+        assert!(restore_chat_snapshot(&ArtifactReader::new(&store), 1)
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+        let missing = restore_chat_snapshot(&ArtifactReader::new(&store), 2)
             .await
             .unwrap_err()
             .to_string();
@@ -335,14 +341,16 @@ mod tests {
         persist_chat_conversation_turn(&store, 1, &messages)
             .await
             .unwrap();
-        let (restored, prefix_len, _) = restore_chat_snapshot(&store, 2).await.unwrap();
+        let (restored, prefix_len, _) = restore_chat_snapshot(&ArtifactReader::new(&store), 2)
+            .await
+            .unwrap();
         assert_eq!(restored, messages);
         assert_eq!(prefix_len.committed_prefix_len(), messages.len());
         let damaged = Uri::parse(&conversation_uri(2)).unwrap();
         crate::executor::gremlin::publish_bytes(&store, &damaged, b"not json")
             .await
             .unwrap();
-        let error = restore_chat_snapshot(&store, 2)
+        let error = restore_chat_snapshot(&ArtifactReader::new(&store), 2)
             .await
             .unwrap_err()
             .to_string();
@@ -359,24 +367,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            ArtifactRead::content(&store, &conversation_uri(1001), None)
+            ArtifactRead::content(&ArtifactReader::new(&store), &conversation_uri(1001), None)
                 .await
                 .unwrap(),
             r#"{"messages":[]}"#
         );
         assert_eq!(
-            ArtifactRead::content(&store, "artifact://conversation/notes.json", None)
-                .await
-                .unwrap(),
+            ArtifactRead::content(
+                &ArtifactReader::new(&store),
+                "artifact://conversation/notes.json",
+                None
+            )
+            .await
+            .unwrap(),
             "retain"
         );
         assert_eq!(
-            serde_json::to_value(read_chat_conversation(&store, None).await).unwrap(),
+            serde_json::to_value(read_chat_conversation(&ArtifactReader::new(&store), None).await)
+                .unwrap(),
             serde_json::to_value(compacted).unwrap(),
         );
         clear_chat_turn_artifact(&store, 1).await;
         assert_eq!(
-            ArtifactRead::content(&store, &conversation_uri(1), None)
+            ArtifactRead::content(&ArtifactReader::new(&store), &conversation_uri(1), None)
                 .await
                 .unwrap(),
             r#"{"messages":[]}"#
@@ -419,25 +432,31 @@ mod tests {
             .await
             .unwrap();
 
-        let (messages, context, content) = read_chat_conversation_with_context(&store, None).await;
+        let (messages, context, content) =
+            read_chat_conversation_with_context(&ArtifactReader::new(&store), None).await;
         assert_eq!(messages, compacted);
         assert!(context.is_none());
         assert!(content.is_empty());
-        let (messages, history, content) = restore_chat_snapshot(&store, 2).await.unwrap();
+        let (messages, history, content) = restore_chat_snapshot(&ArtifactReader::new(&store), 2)
+            .await
+            .unwrap();
         assert_eq!(messages, compacted);
         assert_eq!(history, ChatTurnHistory::Replacement);
         assert_eq!(history.committed_prefix_len(), 0);
         assert!(content.is_empty());
 
         clear_chat_turn_artifact(&store, 2).await;
-        let (messages, context, content) = read_chat_conversation_with_context(&store, None).await;
+        let (messages, context, content) =
+            read_chat_conversation_with_context(&ArtifactReader::new(&store), None).await;
         assert_eq!(messages, original);
         assert_eq!(
             serde_json::to_value(context).unwrap(),
             serde_json::to_value(Some(original_context)).unwrap()
         );
         assert_eq!(content, retained);
-        let (messages, history, content) = restore_chat_snapshot(&store, 2).await.unwrap();
+        let (messages, history, content) = restore_chat_snapshot(&ArtifactReader::new(&store), 2)
+            .await
+            .unwrap();
         assert_eq!(messages, original);
         assert_eq!(history.committed_prefix_len(), original.len());
         assert_eq!(content, retained);
@@ -445,27 +464,37 @@ mod tests {
         persist_chat_conversation_replacement_with_context(&store, 2, &compacted, None, &retained)
             .await
             .unwrap();
-        let mut resumed = restore_chat_snapshot(&store, 2).await.unwrap().0;
+        let mut resumed = restore_chat_snapshot(&ArtifactReader::new(&store), 2)
+            .await
+            .unwrap()
+            .0;
         resumed.push(Message::assistant("resumed answer"));
         persist_chat_conversation_replacement_with_context(&store, 2, &resumed, None, &retained)
             .await
             .unwrap();
         finalize_chat_conversation_turn(&store, 2).await.unwrap();
-        assert!(store.keys().await.contains(&conversation_uri(1)));
-        let cleared = ArtifactRead::content(&store, &conversation_uri(1), None)
+        assert!(ArtifactReader::new(&store)
+            .keys()
             .await
-            .unwrap();
+            .contains(&conversation_uri(1)));
+        let cleared =
+            ArtifactRead::content(&ArtifactReader::new(&store), &conversation_uri(1), None)
+                .await
+                .unwrap();
         assert_eq!(cleared, r#"{"messages":[]}"#);
         let artifact = decode_conversation_artifact(&cleared).unwrap();
         assert!(artifact.messages.is_empty());
         assert!(artifact.request_context.is_none());
         assert!(artifact.retained_content.is_empty());
         assert!(!artifact.replacement);
-        let (messages, context, content) = read_chat_conversation_with_context(&store, None).await;
+        let (messages, context, content) =
+            read_chat_conversation_with_context(&ArtifactReader::new(&store), None).await;
         assert_eq!(messages, resumed);
         assert!(context.is_none());
         assert_eq!(content, retained);
-        let (messages, history, content) = restore_chat_snapshot(&store, 3).await.unwrap();
+        let (messages, history, content) = restore_chat_snapshot(&ArtifactReader::new(&store), 3)
+            .await
+            .unwrap();
         assert_eq!(messages, resumed);
         assert_eq!(history.committed_prefix_len(), resumed.len());
         assert_eq!(content, retained);
@@ -473,12 +502,13 @@ mod tests {
         persist_chat_conversation_turn_with_context(&store, 3, &next, None, &retained)
             .await
             .unwrap();
-        let replacement = ArtifactRead::content(&store, &conversation_uri(2), None)
-            .await
-            .unwrap();
+        let replacement =
+            ArtifactRead::content(&ArtifactReader::new(&store), &conversation_uri(2), None)
+                .await
+                .unwrap();
         finalize_chat_conversation_turn(&store, 3).await.unwrap();
         assert_eq!(
-            ArtifactRead::content(&store, &conversation_uri(2), None)
+            ArtifactRead::content(&ArtifactReader::new(&store), &conversation_uri(2), None)
                 .await
                 .unwrap(),
             replacement
@@ -486,10 +516,14 @@ mod tests {
         let prefix_len = resumed.len();
         resumed.extend(next);
         assert_eq!(
-            read_chat_conversation_with_context(&store, None).await.0,
+            read_chat_conversation_with_context(&ArtifactReader::new(&store), None)
+                .await
+                .0,
             resumed
         );
-        let (messages, history, content) = restore_chat_snapshot(&store, 3).await.unwrap();
+        let (messages, history, content) = restore_chat_snapshot(&ArtifactReader::new(&store), 3)
+            .await
+            .unwrap();
         assert_eq!(messages, resumed);
         assert_eq!(history.committed_prefix_len(), prefix_len);
         assert_eq!(content, retained);

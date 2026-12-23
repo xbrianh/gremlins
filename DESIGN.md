@@ -381,18 +381,32 @@ artifact URIs (`artifact://plan.md`) to filesystem paths or inline content.
 
 ### 4.1 Storage and artifact readers
 
-The `StateStore` trait is the unified storage backend. It provides both
-state.json operations (read, patch, lock) and artifact operations (content
-lookup, URI resolution, registration, path resolution, file-existence
-checks, and byte import/export) through a single backend seam. Checkout is
-not a backend: `executor/checkout.rs` owns a private temporary workspace,
-key admission and local registration, without implementing `StateStore`.
+The `StateStore` trait is the physical storage seam for checkpoint, blob and
+artifact operations. It observes owned base registry and raw checkpoint inputs,
+without interpreting published outputs. Private `gremlin/artifact_reads.rs` owns
+the shared output merge and `ArtifactReader`, borrowing only the retained backing
+without write authority. Each read observes afresh; there is no cross-call cache or
+snapshot promise. Forgiving lookup recovers base and checkpoint independently;
+strict binding reads validate the base before the optional checkpoint. Memory
+captures both under one data guard, released before I/O or await.
 
-`ArtifactRead` is the narrow shared reader (`data_uri` and `content`). Stores
-implement it through a blanket implementation; checkout reads its actual
-local bindings directly. Both use the same UTF-8 and optional dotted JSON
-selection decoder. Byte export uses `StateStore::copy_bound_to`, not text
-content decoding.
+Payload and metadata observations pair those inputs with separate borrows of the
+same physical access. Only the reader consumes them, merges once and selects the
+requested bindings. Payload reads are forgiving on ordinary disk and memory,
+strict on pinned disk. Metadata always validates the base; ordinary disk tolerates
+checkpoint failure, pinned disk requires strict checkpoint decoding. Storage owns
+pinned descriptor access, physical bytes and metadata; only memory decodes inline
+binary payloads. Live bindings are read on the retained backing, including pins;
+captured pin identity/status evidence is not a current registration lookup.
+Ordinary disk child seeding copies the artifact directory when present and relocates
+only selected registry entries, not just selected files.
+
+`ArtifactRead` is the narrow shared reader (`data_uri` and `content`), implemented
+by `ArtifactReader` and independently by checkout, not by stores. Both use the same
+UTF-8 and optional dotted JSON decoder. Byte export uses the reader's paired
+`copy_bound_to`, without text conversion. Checkout is not a backend:
+`executor/checkout.rs` owns private temporary files, key admission and actual local
+registrations, without implementing `StateStore` or retaining its source reader.
 
 Named blobs are whole values: `read_blob(name)` blocks and returns all bytes,
 with a NotFound I/O error for a missing blob. `publish_blob_if_absent(name, bytes)`
@@ -542,10 +556,11 @@ The store has two consumers with different needs:
 
 ### 4.2 Checkout as the canonical entry point for stages
 
-`Checkout::new(store, &keys)` validates the entire request before allocating
+`Checkout::new(&reader, &keys)` validates the entire request before allocating
 files or exporting bytes. It rejects unsafe paths and prepares exact-key
 slots using URI paths beneath its canonical private artifacts directory.
-It calls the source store's `copy_bound_to` exactly once per distinct key.
+It borrows the committed reader without retaining it and calls its `copy_bound_to`
+exactly once per distinct key.
 Bound payloads are copied byte-for-byte; an unbound key leaves an admitted
 output path but creates neither a placeholder file nor a binding. Missing
 bound files and other export failures fail construction and drop the workspace.

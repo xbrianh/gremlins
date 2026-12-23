@@ -24,7 +24,7 @@ impl Gremlin {
     }
 
     pub(super) async fn select_child_inputs(
-        store: &dyn StateStore,
+        store: &super::ArtifactReader<'_>,
         requested: &[String],
     ) -> Result<Vec<String>, RunError> {
         let registered = store.keys().await;
@@ -43,7 +43,9 @@ impl Gremlin {
 
     #[cfg(test)]
     pub(in crate::executor) async fn assert_registered_inputs(&self, expected: &[&str]) {
-        let mut actual = self.state.as_ref().keys().await;
+        let mut actual = crate::executor::gremlin::ArtifactReader::new(self.state.as_ref())
+            .keys()
+            .await;
         actual.sort();
         assert_eq!(actual, expected);
     }
@@ -438,7 +440,11 @@ impl Gremlin {
             })?;
             let mut expanded: Value =
                 serde_json::from_slice(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
-            let mut inherited_inputs = Self::select_child_inputs(child_state, &[]).await?;
+            let mut inherited_inputs = Self::select_child_inputs(
+                &crate::executor::gremlin::ArtifactReader::new(child_state),
+                &[],
+            )
+            .await?;
             inherited_inputs.sort();
             expanded["inherited_artifact_inputs"] = serde_json::to_value(inherited_inputs)
                 .map_err(|e| RunError::Message(e.to_string()))?;

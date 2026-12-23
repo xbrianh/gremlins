@@ -32,15 +32,18 @@ impl Gremlin {
                     .map_err(|error| output_failed(name, error.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let checkout = Checkout::new(self.state.as_ref(), &keys)
-            .await
-            .map_err(|error| RunError::BootstrapFailed {
-                exit_code: 1,
-                stderr: format!(
-                    "bootstrap outputs {:?}: {error}",
-                    outputs.keys().collect::<Vec<_>>()
-                ),
-            })?;
+        let checkout = Checkout::new(
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+            &keys,
+        )
+        .await
+        .map_err(|error| RunError::BootstrapFailed {
+            exit_code: 1,
+            stderr: format!(
+                "bootstrap outputs {:?}: {error}",
+                outputs.keys().collect::<Vec<_>>()
+            ),
+        })?;
         for (name, uri) in outputs {
             let uri = Uri::parse(uri).map_err(|error| output_failed(name, error.to_string()))?;
             let path = checkout

@@ -25,6 +25,14 @@
 //! on top afterwards — a script can shape the environment but can never
 //! redirect the harness's own paths.
 
+mod artifact_reads;
+pub(in crate::executor) use artifact_reads::optional_content;
+#[cfg(not(test))]
+pub(in crate::executor) use artifact_reads::ArtifactReader;
+#[cfg(test)]
+pub(crate) use artifact_reads::ArtifactReader;
+#[cfg(test)]
+pub(in crate::executor) use artifact_reads::{merge_outputs, OUTPUTS};
 mod binding_edits;
 #[cfg(not(test))]
 pub(in crate::executor) use binding_edits::publish_bytes;
@@ -135,7 +143,7 @@ use crate::definition::{
 };
 use crate::executor::state;
 use crate::executor::state::contracts::{
-    CheckpointSnapshot, CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS,
+    ArtifactRead, CheckpointSnapshot, CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS,
     FINISHED_MARKER,
 };
 use crate::executor::str_field;
@@ -206,7 +214,7 @@ fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
                 };
                 let store = match candidate.prepare_handoff().map_err(selection_changed)? {
                     state::OpeningHandoff::Capture(mut base, capture) => {
-                        state::merge_outputs(&raw, &mut base);
+                        artifact_reads::merge_outputs(&raw, &mut base);
                         capture.finish(base).map_err(selection_changed)?
                     }
                     #[cfg(test)]
@@ -588,7 +596,7 @@ mod result_assertions {
     impl DirectRunResult {
         pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
             assert_eq!(
-                ArtifactRead::data_uri(self.store.as_ref(), key)
+                ArtifactRead::data_uri(&ArtifactReader::new(self.store.as_ref()), key)
                     .await
                     .is_ok(),
                 expected,
@@ -597,7 +605,7 @@ mod result_assertions {
         }
 
         pub(in crate::executor) async fn assert_committed_file(&self, key: &str) {
-            let committed = ArtifactRead::data_uri(self.store.as_ref(), key)
+            let committed = ArtifactRead::data_uri(&ArtifactReader::new(self.store.as_ref()), key)
                 .await
                 .unwrap();
             assert!(
@@ -607,7 +615,7 @@ mod result_assertions {
         }
 
         pub(crate) async fn assert_checkout_differs(&self, key: &str, original: &Path) {
-            let committed = ArtifactRead::data_uri(self.store.as_ref(), key)
+            let committed = ArtifactRead::data_uri(&ArtifactReader::new(self.store.as_ref()), key)
                 .await
                 .unwrap();
             assert_ne!(committed, original.to_string_lossy());
@@ -667,7 +675,7 @@ impl Gremlin {
     ) {
         let (messages, context, retained) =
             super::chat_conversation::read_chat_conversation_with_context(
-                self.state.as_ref(),
+                &ArtifactReader::new(self.state.as_ref()),
                 None,
             )
             .await;
@@ -727,33 +735,47 @@ impl Gremlin {
 
     pub(in crate::executor) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
         assert_eq!(
-            super::state::contracts::ArtifactRead::data_uri(self.state.as_ref(), key)
-                .await
-                .is_ok(),
+            super::state::contracts::ArtifactRead::data_uri(
+                &ArtifactReader::new(self.state.as_ref()),
+                key
+            )
+            .await
+            .is_ok(),
             expected,
             "artifact: {key}"
         );
     }
 
     pub(in crate::executor) async fn assert_artifact_binding(&self, key: &str, expected: &str) {
-        let actual = super::state::contracts::ArtifactRead::data_uri(self.state.as_ref(), key)
-            .await
-            .unwrap();
+        let actual = super::state::contracts::ArtifactRead::data_uri(
+            &ArtifactReader::new(self.state.as_ref()),
+            key,
+        )
+        .await
+        .unwrap();
         assert_eq!(actual, expected, "artifact: {key}");
     }
 
     pub(in crate::executor) async fn assert_artifact_text(&self, uri: &str, expected: &str) {
-        let actual = super::state::contracts::ArtifactRead::content(self.state.as_ref(), uri, None)
-            .await
-            .unwrap();
+        let actual = super::state::contracts::ArtifactRead::content(
+            &ArtifactReader::new(self.state.as_ref()),
+            uri,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(actual, expected, "artifact: {uri}");
     }
 
     pub(in crate::executor) async fn saved_chat_conversation(&self, turn: usize) -> String {
         let uri = super::chat_conversation::conversation_uri(turn);
-        super::state::contracts::ArtifactRead::content(self.state.as_ref(), &uri, None)
-            .await
-            .unwrap()
+        super::state::contracts::ArtifactRead::content(
+            &ArtifactReader::new(self.state.as_ref()),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap()
     }
 }
 
@@ -764,8 +786,12 @@ impl DirectRunResult {
         uri_str: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        super::state::contracts::ArtifactRead::content(self.store.as_ref(), uri_str, json_path)
-            .await
+        super::state::contracts::ArtifactRead::content(
+            &ArtifactReader::new(self.store.as_ref()),
+            uri_str,
+            json_path,
+        )
+        .await
     }
 }
 
@@ -1776,7 +1802,7 @@ async fn register_stage_inputs(
             continue;
         }
         let uri_str = format!("artifact://{key}");
-        if state.data_uri(&uri_str).await.is_ok() {
+        if ArtifactReader::new(state).data_uri(&uri_str).await.is_ok() {
             continue;
         }
         match Uri::parse(&uri_str) {

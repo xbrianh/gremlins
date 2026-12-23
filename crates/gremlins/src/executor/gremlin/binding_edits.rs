@@ -1,6 +1,7 @@
 //! Explicit binding publication policy over one protected destination observation.
+use super::artifact_reads::{merge_outputs, OUTPUTS};
 use crate::artifacts::uri::Uri;
-use crate::executor::state::{self, merge_outputs, OUTPUTS};
+use crate::executor::state;
 use serde_json::{Map, Value};
 use state::contracts::{
     place_captured_binding, DuplicateArtifact, LockedRegistry, PreparedNamespace, StateError,

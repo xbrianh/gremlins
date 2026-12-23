@@ -35,9 +35,10 @@ inputs for interpolation and output verification.
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
-| `state.rs` | Storage creation and selection boundary. Re-exports executor-only `create`, `open` and `open_existing`, public storage types from `state/`, and the executor-scoped effective binding merge and checkpoint key. Gremlin privately retains the selected backing. |
+| `state.rs` | Storage creation and selection boundary. Re-exports executor-only `create`, `open` and `open_existing`, public storage types from `state/`. Effective binding selection and the output checkpoint key belong to Gremlin. Gremlin privately retains the selected backing. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `bindings` (shared effective-read merge only), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `gremlin/artifact_reads.rs` | Private retained-backing reader, effective selection and shared output merge; implements narrow `ArtifactRead` without write authority. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
 | `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
@@ -47,7 +48,7 @@ inputs for interpolation and output verification.
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
 | `agent_runner.rs` | Agent leaf execution: `prepare_agent` (resolve everything without touching the client) and `commit_agent` (verify outputs were produced). |
 | `run_agent.rs` | Agent orchestration: consumes the worker-resolved client/preparation, merges task models, runs the client, accounts usage, and invokes worker conversation/publication operations. |
-| `chat_conversation.rs` | Chat turn serialization, persistence, history reads, and compaction storage through `StateStore`. |
+| `chat_conversation.rs` | Chat turn serialization and history reads through `ArtifactRead`; persistence/compaction writes through `StateStore`. |
 | `model_resolution.rs` | Cached-client coordination through `Gremlin::resolve_agent_client`, `AgentClient` with optional retained preparation, and `stage_event_model` display over that same resolved result. Delegates worker selection and preparation without storage access. |
 | `run_exec.rs` | Exec orchestration: worker-owned preparation/log writer, `run_shell`, checkout verification and worker-owned output publication. |
 | `stage_boundary.rs` | Worker-bound `StageInvocation` guard: assigns exact execution identity, attempts registration before the active boundary and synchronously consumes opaque retirement before the inactive boundary, including cancellation. It retains no writable storage. `stage_type` is descriptive, not input authority. |
@@ -181,7 +182,7 @@ committed prefix through `locked_planning_projection`, comparing the entire map
 to the expected projection. Read errors propagate; inequality fails without retry,
 replanning or a release/relock gap. Only equality authorizes binding selection:
 Gremlin walks requested logical keys in input order, preserving repetitions, and
-classifies each from `state::OUTPUTS` on that same protected projection. A string
+classifies each from Gremlin’s private `OUTPUTS` on that same protected projection. A string
 supplies its exact opaque value, including empty; null omits that occurrence;
 missing or other cells, including a missing or non-object output map, select the
 physical base binding. It neither enumerates unrequested outputs nor classifies
@@ -485,10 +486,11 @@ blob name before reads or effects. Its opaque `BindingSource` owns one strict ba
 and raw checkpoint pair with a single-use physical continuation. Disk reads the
 strict base before the optional checkpoint; memory captures both under one guard.
 Dropping this observation does no destination work. Gremlin immediately consumes
-its executor-only parts, applies `state::merge_outputs` once, then consumes the
+its executor-only parts, applies Gremlin’s private `merge_outputs` once, then consumes the
 paired continuation with the complete effective map, including when empty. Storage
 never receives the raw object back. The continuation retires the marker only on
-the destination (even when absent), and copies/relocates only the selected bindings.
+the destination (even when absent). Ordinary disk seeding copies the artifact directory
+when present, then relocates only selected registry entries, not just selected files.
 It preserves aliases, canonical suffixes, external strings and inline independence;
 source locks never span awaits. Disk rejects source aliases and may reuse a
 persisted destination; temporary sources get temporary children. Memory gets a
@@ -543,16 +545,34 @@ it is not a production writer or trait method. `StateStore` unifies conditional 
 I/O and the artifact registry so tests can substitute an independent memory backend.
 Checkout is executor policy, not a storage backend or forwarding store.
 
-`StateStore::read_bound_bytes` owns binding lookup and exact
-payload bytes, without text interpretation or following payload contents as URIs.
-Both backends share the state-private local path reader in `state/artifacts.rs`;
-memory alone decodes its own percent-encoded binary payload format. Missing bindings
-or referenced files return `MissingArtifact` with the original key. The blanket
-`ArtifactRead::content` reads bytes once and calls the shared
-`decode_artifact_content` decoder for UTF-8 and optional dotted JSON object-key
-selection. Checkout implements `ArtifactRead` directly over its actual local
-bindings and uses that same decoder. Interpolation, run queries and content helpers
-use this narrow reader; checkout does not implement `StateStore`.
+Private `gremlin/artifact_reads.rs::ArtifactReader` borrows only the exact retained
+`&dyn StateStore`; construction does no work and gives no write authority. Each call
+observes fresh owned base/checkpoint inputs and applies the shared merge once,
+without history replay, recovery, payload probes or a cross-call snapshot promise.
+`lookup_inputs` is forgiving, including on pinned disk: base and checkpoint failures
+independently contribute empty inputs. `checked_binding_inputs` is strict: base first,
+then optional checkpoint with strict object decoding; genuine absence is empty.
+Memory captures base and raw state under one data guard, released before I/O or await.
+
+Payload and metadata observations each pair their inputs with a borrow of the same
+physical reader. Only `ArtifactReader` consumes them; their separate access traits
+prevent forgiving metadata observation from granting payload access. Payload
+observation is forgiving on ordinary disk and memory, strict on pinned disk. The
+reader resolves the key from that observation, then invokes only its paired payload
+access, with no preliminary lookup. Missing bindings or referenced files return
+`MissingArtifact` with the original key. Disk retains descriptor-pinned local reads
+and never falls back to pathname access after pin classification/traversal errors.
+Both stores share the state-private path reader; memory alone decodes its strict
+percent-encoded binary format. Payload contents are never followed as URIs.
+
+`ArtifactRead` remains the narrow `data_uri`/`content` interface, implemented by
+`ArtifactReader` and independently by checkout, never by a blanket store adapter.
+Content decodes one byte read with shared UTF-8/dotted JSON selection.
+Gremlin's `optional_content` hides only `MissingArtifact`, not generic NotFound,
+storage or decoding failures. Checkout reads actual local bindings, not run bindings.
+Live pinned bindings come from fresh reads on the retained pin; captured pin identity
+or status evidence is not a current registration lookup. Readers are constructed at
+the exact borrow, never exposed through worker, view or direct-result getters.
 
 Private `gremlin/binding_edits.rs` owns explicit byte, file and captured publication
 on a borrowed `&dyn StateStore`. Its operations return the placed binding only after
@@ -592,18 +612,18 @@ strict uppercase percent-encoded binary values are decoded and byte-placed,
 including empty bytes. Unsupported forms fail. There is no current-binding lookup,
 recursive interpretation or registration in that helper; the owner registers once.
 
-`StateStore::copy_bound_to` exports an exact bound payload to a caller-owned private
-path with an existing parent, distinct from the source. Storage looks up the effective
-binding once on its exact backing; only an unbound key returns false without touching
+`ArtifactReader::copy_bound_to` exports an exact bound payload to a caller-owned private
+path with an existing parent, distinct from the source. The reader selects once from its paired
+payload observation; only an unbound key returns false without touching
 the destination. Missing sources, invalid inline data and I/O failures are errors.
-Filesystem and memory copy local bindings directly with `tokio::fs::copy`, retaining
-relative-path interpretation and permissions; memory alone decodes its inline binary
+Pinned disk copies from its retained file descriptor with source permissions;
+ordinary disk and external files use `tokio::fs::copy`, retaining relative-path
+interpretation and permissions. Memory alone decodes its inline binary
 format and writes those bytes, without a memory guard across I/O. No remote fetching,
 text conversion, payload URI following or source registry mutation occurs.
-Publication and counting wrappers forward unchanged.
 
-`Checkout::new` validates every requested key before allocating files or exporting
-bytes, stripping leading slashes and rejecting empty filenames, traversal and
+`Checkout::new` borrows an `ArtifactReader` without retaining it and validates every
+requested key before allocating files or exporting bytes, stripping leading slashes and rejecting empty filenames, traversal and
 other unsafe paths. Exact-key slots preserve nested URI filenames beneath the
 canonical private artifacts directory. Each distinct key gets exactly one source
 `copy_bound_to` call. Successful exports become actual local bindings; unbound keys
@@ -622,12 +642,12 @@ shell access through an OS sandbox.
 and filepath substitution and never publishes edits. `LandPrepared` owns the
 checkout and must stay alive through shell completion; dropping it removes files.
 
-Private `state/bindings.rs` contains only the backend-independent effective-read
-merge and its key, re-exported as `state::{merge_outputs, OUTPUTS}` within the
-executor. Gremlin uses this same rule for ordinary child selection, explicit edits,
-progress planning and confirmed opening root selection. Strings (including empty)
-override, null removes, other cells do nothing; missing/non-object outputs contribute
-nothing. Ordinary read policies are unchanged.
+Private `gremlin/artifact_reads.rs` owns the single `OUTPUTS` key and
+`merge_outputs` rule. Gremlin shares it across ordinary reads, child selection,
+explicit edits, progress planning and confirmed opening. Strings (including empty)
+replace, null removes, other cells leave the base untouched; absent/non-object
+outputs contribute nothing. Protected rewind uses the same key but retains its own
+ordered protected selection rather than a whole-map merge.
 
 Private `gremlin/binding_edits.rs` owns conflict and reconciliation policy, separate
 from output-batch collisions. For a single binding it merges the protected raw
@@ -765,7 +785,7 @@ payloads before locking and returns ordered destinations and a consuming locked
 checkpoint capability. Gremlin pairs destinations positionally, rejecting a wrong
 count, reads the mandatory raw checkpoint and applies the shared exact-path done
 predicate for branch batches before requesting the lease/token-checked base registry.
-The private Gremlin planner calls `state::merge_outputs` once on the checked base
+The private Gremlin planner calls the shared `merge_outputs` once on the checked base
 from that locked observation, then keeps the effective map fixed during ordered
 selection. Gremlin owns collision policy: alias-bearing items skip the entire item
 when its primary is effective or already accepted, otherwise binding the primary
@@ -959,14 +979,17 @@ is the single-key registration check: an effective binding counts regardless of
 its string value or whether a referenced file exists. Checkout admission alone
 never counts as registration: its reader resolves only actual local bindings.
 
-`StateStore::bound_regular_files` owns checked binding lookup and physical file
-metadata on the exact backing. Each batch reads one current effective registry
-image, including empty requests, merging current checkpoint overrides without
-history replay. Broken registry reads and operational metadata errors propagate;
-unbound keys, missing files and non-regular files contribute nothing. Metadata
-follows symlinks, never reads payloads or probes unrequested bindings. Memory-owned
-inline binary bindings are bytes, not filenames. This is a backing-store query,
-not a checkout operation.
+`ArtifactReader::bound_regular_files` always observes metadata once, even for an
+empty request, merges once and passes only selected requested bindings plus the
+original ordered slice (including repetitions) to the paired access. Storage reads
+a strict base on all backings. Ordinary disk then tolerates checkpoint failures,
+retaining raw base I/O errors; pinned disk requires a strict checkpoint and boxes
+`StateError`. Memory observes its guarded base and raw state together. Disk retains
+the requested-key local classification and pinned regular-file pass before external
+metadata. Missing/nonregular files contribute nothing; other errors fail the batch.
+Metadata follows symlinks where allowed, never reads payloads or probes unrequested
+bindings. Memory excludes binary-prefix values without decoding or probing them.
+This is a retained-backing read, not a checkout operation.
 
 `GremlinView::missing_artifacts` awaits that single batch on its retained backing
 and subtracts the present set from the original request, preserving order and

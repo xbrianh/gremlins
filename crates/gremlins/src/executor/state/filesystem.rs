@@ -1,6 +1,9 @@
 //! Filesystem-backed state storage and attempt lifecycle.
 use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
-use super::contracts::{check_writer, BlockingWriters, WriterLease};
+use super::contracts::{
+    check_writer, BindingInputs, BlockingWriters, FileMetadataAccess, MetadataObservation,
+    PayloadAccess, PayloadObservation, WriterLease,
+};
 use super::contracts::{
     validate_replacements, BindingSelection, CheckpointAppend, CheckpointInitialization,
     CheckpointObservation, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
@@ -26,6 +29,7 @@ use super::contracts::DeletionCandidate;
 use pinned::{Pin, TemporaryRoot};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -164,13 +168,6 @@ pub struct FileSystemStateStore {
 }
 
 impl FileSystemStateStore {
-    pub(super) async fn payload_binding(&self, key: &str) -> Result<Option<String>, StateError> {
-        if self.io.is_some() {
-            return Ok(self.read_namespace_registry().await?.remove(key));
-        }
-        Ok(self.data_uri(key).await.ok())
-    }
-
     pub(super) fn open_local_binding(&self, path: &Path) -> std::io::Result<Option<std::fs::File>> {
         let Some((pin, suffix)) = self.local_binding(path)? else {
             return Ok(None);
@@ -595,31 +592,42 @@ impl StateStore for FileSystemStateStore {
 
     // --- artifact methods ---
 
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        self.data_uri(key).await
+    async fn lookup_inputs(&self) -> BindingInputs {
+        let base = self.forgiving_base_registry().await;
+        let checkpoint = self
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .unwrap_or_default();
+        (base, checkpoint)
     }
 
-    async fn copy_bound_to(
-        &self,
-        key: &str,
-        destination: &Path,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        let Some(binding) = self.payload_binding(key).await? else {
-            return Ok(false);
-        };
-        if let Some(mut source) = self.open_local_binding(Path::new(&binding))? {
-            let permissions = source.metadata()?.permissions();
-            let mut output = std::fs::File::create(destination)?;
-            std::io::copy(&mut source, &mut output)?;
-            output.set_permissions(permissions)?;
+    async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError> {
+        self.read_binding_source().await
+    }
+
+    async fn observe_payload(&self) -> Result<PayloadObservation<'_>, StateError> {
+        let inputs = if self.io.is_some() {
+            self.read_binding_source().await?
         } else {
-            tokio::fs::copy(&binding, destination).await?;
-        }
-        Ok(true)
+            self.lookup_inputs().await
+        };
+        Ok(PayloadObservation::new(inputs, self))
     }
 
-    async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        self.read_bound_bytes(key).await
+    async fn observe_file_metadata(
+        &self,
+    ) -> Result<MetadataObservation<'_>, Box<dyn std::error::Error>> {
+        let inputs = if self.io.is_some() {
+            self.read_binding_source().await?
+        } else {
+            let base = self.read_base_registry_strict().await?;
+            let checkpoint = self
+                .read_checkpoint()
+                .and_then(|snapshot| snapshot.decode_object())
+                .unwrap_or_default();
+            (base, checkpoint)
+        };
+        Ok(MetadataObservation::new(inputs, self))
     }
 
     async fn place_bytes(
@@ -636,41 +644,6 @@ impl StateStore for FileSystemStateStore {
         source: &Path,
     ) -> Result<String, Box<dyn std::error::Error>> {
         self.place_file(uri, source).await
-    }
-
-    async fn read_bindings(&self) -> Result<std::collections::HashMap<String, String>, StateError> {
-        self.read_namespace_registry().await
-    }
-
-    async fn keys(&self) -> Vec<String> {
-        self.keys().await
-    }
-
-    async fn bound_regular_files(
-        &self,
-        keys: &[String],
-    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
-        let registry = if self.io.is_some() {
-            self.read_namespace_registry().await?
-        } else {
-            self.read_registry_strict().await?
-        };
-        let mut present = std::collections::HashSet::new();
-        let mut external = std::collections::HashMap::new();
-        for key in keys {
-            let Some(binding) = registry.get(key) else {
-                continue;
-            };
-            if let Some((pin, suffix)) = self.local_binding(Path::new(binding))? {
-                if super::artifacts::regular_or_missing(pin.is_regular_file(&suffix))? {
-                    present.insert(key.clone());
-                }
-            } else {
-                external.insert(key.clone(), binding.clone());
-            }
-        }
-        present.extend(super::artifacts::bound_regular_files(keys, &external).await?);
-        Ok(present)
     }
 
     async fn observe_binding_source(
@@ -1088,6 +1061,77 @@ fn collect_blob_names(
         }
     }
     Ok(())
+}
+
+#[async_trait::async_trait]
+impl PayloadAccess for FileSystemStateStore {
+    async fn read_payload(
+        &self,
+        key: &str,
+        binding: &str,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let local = (|| -> std::io::Result<Option<Vec<u8>>> {
+            let Some(mut file) = self.open_local_binding(Path::new(binding))? else {
+                return Ok(None);
+            };
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(Some(bytes))
+        })();
+        match local {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Ok(None) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Box::new(MissingArtifact {
+                    key: key.to_owned(),
+                }));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        super::artifacts::read_bound_path_bytes(key, binding).await
+    }
+
+    async fn copy_payload(
+        &self,
+        binding: &str,
+        destination: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(mut source) = self.open_local_binding(Path::new(binding))? {
+            let permissions = source.metadata()?.permissions();
+            let mut output = std::fs::File::create(destination)?;
+            std::io::copy(&mut source, &mut output)?;
+            output.set_permissions(permissions)?;
+        } else {
+            tokio::fs::copy(binding, destination).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl FileMetadataAccess for FileSystemStateStore {
+    async fn regular_files(
+        &self,
+        keys: &[String],
+        registry: &HashMap<String, String>,
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+        let mut present = std::collections::HashSet::new();
+        let mut external = std::collections::HashMap::new();
+        for key in keys {
+            let Some(binding) = registry.get(key) else {
+                continue;
+            };
+            if let Some((pin, suffix)) = self.local_binding(Path::new(binding))? {
+                if super::artifacts::regular_or_missing(pin.is_regular_file(&suffix))? {
+                    present.insert(key.clone());
+                }
+            } else {
+                external.insert(key.clone(), binding.clone());
+            }
+        }
+        present.extend(super::artifacts::bound_regular_files(keys, &external).await?);
+        Ok(present)
+    }
 }
 
 #[cfg(test)]
@@ -1828,7 +1872,10 @@ mod namespace_deletion_tests {
         });
         let store = crate::executor::gremlin::confirmed_store_for_fixture(&id).unwrap();
         assert_eq!(
-            store.read_bound_bytes("artifact://input").await.unwrap(),
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .read_bound_bytes("artifact://input")
+                .await
+                .unwrap(),
             b"original"
         );
         assert_eq!(store.read_blob("bin/script").unwrap(), b"original script");
@@ -1844,7 +1891,12 @@ mod namespace_deletion_tests {
         std::fs::rename(&original, parent.path().join("moved")).unwrap();
         symlink(&outside, &original).unwrap();
         assert_eq!(std::fs::read(&detour).unwrap(), b"outside!");
-        assert!(store.read_bound_bytes("artifact://detour").await.is_err());
+        assert!(
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .read_bound_bytes("artifact://detour")
+                .await
+                .is_err()
+        );
         for (name, expected, mode) in [
             (
                 "mixed",
@@ -1854,9 +1906,20 @@ mod namespace_deletion_tests {
             ("neighbor", b"neighbor bytes".as_slice(), 0o604),
         ] {
             let key = format!("artifact://{name}");
-            assert_eq!(store.read_bound_bytes(&key).await.unwrap(), expected);
+            assert_eq!(
+                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                    .read_bound_bytes(&key)
+                    .await
+                    .unwrap(),
+                expected
+            );
             let destination = parent.path().join(format!("exported-{name}"));
-            assert!(store.copy_bound_to(&key, &destination).await.unwrap());
+            assert!(
+                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                    .copy_bound_to(&key, &destination)
+                    .await
+                    .unwrap()
+            );
             assert_eq!(std::fs::read(&destination).unwrap(), expected);
             assert_eq!(
                 std::fs::metadata(&destination)
@@ -1876,7 +1939,10 @@ mod namespace_deletion_tests {
             expected_metadata.insert(metadata_keys[0].clone());
         }
         assert_eq!(
-            store.bound_regular_files(&metadata_keys).await.unwrap(),
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .bound_regular_files(&metadata_keys)
+                .await
+                .unwrap(),
             expected_metadata
         );
         let live_root = if mixed_is_local {
@@ -1898,14 +1964,19 @@ mod namespace_deletion_tests {
         )
         .unwrap();
         assert_eq!(
-            store.read_bound_bytes("artifact://mixed").await.unwrap(),
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .read_bound_bytes("artifact://mixed")
+                .await
+                .unwrap(),
             b"live suffix"
         );
         let destination = parent.path().join("exported-changed");
-        assert!(store
-            .copy_bound_to("artifact://mixed", &destination)
-            .await
-            .unwrap());
+        assert!(
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .copy_bound_to("artifact://mixed", &destination)
+                .await
+                .unwrap()
+        );
         assert_eq!(std::fs::read(&destination).unwrap(), b"live suffix");
         assert_eq!(
             std::fs::metadata(&destination)
@@ -1917,7 +1988,10 @@ mod namespace_deletion_tests {
         );
         let changed_keys = ["artifact://mixed".to_owned()];
         assert_eq!(
-            store.bound_regular_files(&changed_keys).await.unwrap(),
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .bound_regular_files(&changed_keys)
+                .await
+                .unwrap(),
             changed_keys.into_iter().collect()
         );
         assert_eq!(
@@ -1927,14 +2001,28 @@ mod namespace_deletion_tests {
         assert_eq!(store.read_blob("bin/script").unwrap(), b"original script");
         assert_eq!(store.list_blobs("bin/").unwrap(), vec!["bin/script"]);
         assert_eq!(
-            store.read_bound_bytes("artifact://input").await.unwrap(),
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .read_bound_bytes("artifact://input")
+                .await
+                .unwrap(),
             b"original"
         );
         for name in ["relative", "dot"] {
             let key = format!("artifact://{name}");
-            assert_eq!(store.read_bound_bytes(&key).await.unwrap(), b"original");
+            assert_eq!(
+                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                    .read_bound_bytes(&key)
+                    .await
+                    .unwrap(),
+                b"original"
+            );
             let destination = parent.path().join(format!("exported-{name}"));
-            assert!(store.copy_bound_to(&key, &destination).await.unwrap());
+            assert!(
+                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                    .copy_bound_to(&key, &destination)
+                    .await
+                    .unwrap()
+            );
             assert_eq!(std::fs::read(&destination).unwrap(), b"original");
             assert_eq!(
                 std::fs::metadata(&destination)
@@ -1946,10 +2034,12 @@ mod namespace_deletion_tests {
             );
         }
         let destination = parent.path().join("exported");
-        assert!(store
-            .copy_bound_to("artifact://input", &destination)
-            .await
-            .unwrap());
+        assert!(
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .copy_bound_to("artifact://input", &destination)
+                .await
+                .unwrap()
+        );
         assert_eq!(std::fs::read(&destination).unwrap(), b"original");
         assert_eq!(
             std::fs::metadata(&destination)
@@ -1959,7 +2049,7 @@ mod namespace_deletion_tests {
                 & 0o777,
             0o751
         );
-        let missing = store
+        let missing = crate::executor::gremlin::ArtifactReader::new(store.as_ref())
             .read_bound_bytes("artifact://missing")
             .await
             .unwrap_err();
@@ -1974,10 +2064,18 @@ mod namespace_deletion_tests {
         let keys =
             ["unreadable", "link", "relative", "dot"].map(|name| format!("artifact://{name}"));
         assert_eq!(
-            store.bound_regular_files(&keys).await.unwrap(),
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .bound_regular_files(&keys)
+                .await
+                .unwrap(),
             keys.into_iter().collect()
         );
-        assert!(store.read_bound_bytes("artifact://link").await.is_err());
+        assert!(
+            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                .read_bound_bytes("artifact://link")
+                .await
+                .is_err()
+        );
         let mut writer = store.append_stream("command_logs/clean.log").await.unwrap();
         writer.write(b"original log").await.unwrap();
         writer.sync().await.unwrap();

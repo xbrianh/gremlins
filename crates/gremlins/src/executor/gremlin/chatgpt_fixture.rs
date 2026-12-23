@@ -1,3 +1,4 @@
+use crate::executor::state::contracts::ArtifactRead;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -32,7 +33,10 @@ impl ChatGptOutputObserver {
         let store = self.store.upgrade().expect("run still owns the state");
         for uri in self.outputs {
             assert!(
-                store.data_uri(uri).await.is_err(),
+                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                    .data_uri(uri)
+                    .await
+                    .is_err(),
                 "premature commit of {uri}"
             );
         }

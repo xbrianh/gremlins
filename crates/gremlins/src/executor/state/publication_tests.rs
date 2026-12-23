@@ -1,6 +1,8 @@
 use super::backend::{register_memory, Registration};
+use super::contracts::ArtifactRead;
 use super::memory_store::MemoryStore;
 use super::*;
+use crate::executor::gremlin::ArtifactReader;
 use crate::executor::gremlin::{
     materialize_history, prepare_history_append, prepare_rewind_destination, publish_rewind,
     read_planning_state,
@@ -70,7 +72,10 @@ fn rewind_selects_bindings_from_protected_source_outputs() {
                     .await
                     .unwrap();
                 assert_eq!(
-                    successor.read_bindings().await.unwrap(),
+                    ArtifactReader::new(successor.as_ref())
+                        .read_bindings()
+                        .await
+                        .unwrap(),
                     std::collections::HashMap::from([
                         ("override".into(), "opaque:supplied".into()),
                         ("empty".into(), "".into()),
@@ -115,7 +120,10 @@ async fn memory_namespace_resolves_base_bindings_at_publication() {
         .await
         .unwrap();
     assert_eq!(
-        successor.read_bindings().await.unwrap(),
+        ArtifactReader::new(successor.as_ref())
+            .read_bindings()
+            .await
+            .unwrap(),
         std::collections::HashMap::from([
             ("late".into(), "opaque:late-insertion".into()),
             ("supplied".into(), "opaque:selected".into()),
@@ -180,7 +188,7 @@ async fn recorded_rewind_retains_directoryless_child_binding() {
         "progress_history_complete":true, "progress_history":[]
     });
     let rewind = plan(
-        &parent,
+        &ArtifactReader::new(&parent),
         &stages,
         state.as_object().unwrap(),
         "group.branch.leaf",
@@ -636,19 +644,37 @@ fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() 
                 .await
                 .unwrap();
             for local_key in [&key[..], alias_key] {
-                assert_eq!(child.read_bound_bytes(local_key).await.unwrap(), original);
+                assert_eq!(
+                    ArtifactReader::new(child.as_ref())
+                        .read_bound_bytes(local_key)
+                        .await
+                        .unwrap(),
+                    original
+                );
             }
-            let destination_binding = child.data_uri(&key).await.unwrap();
+            let destination_binding = ArtifactReader::new(child.as_ref())
+                .data_uri(&key)
+                .await
+                .unwrap();
             assert_eq!(
-                child.data_uri(alias_key).await.unwrap(),
+                ArtifactReader::new(child.as_ref())
+                    .data_uri(alias_key)
+                    .await
+                    .unwrap(),
                 destination_binding
             );
             assert_eq!(
-                child.data_uri(external_key).await.unwrap(),
+                ArtifactReader::new(child.as_ref())
+                    .data_uri(external_key)
+                    .await
+                    .unwrap(),
                 external_binding
             );
             assert_eq!(
-                child.read_bound_bytes(external_key).await.unwrap(),
+                ArtifactReader::new(child.as_ref())
+                    .read_bound_bytes(external_key)
+                    .await
+                    .unwrap(),
                 external_bytes
             );
         });

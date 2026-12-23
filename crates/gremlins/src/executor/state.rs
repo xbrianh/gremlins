@@ -5,9 +5,9 @@
 //! to Gremlin, which retains its selected backing for deferred work or test evidence.
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! selects and constructs stores; `filesystem` implements them using `durable`
-//! persistence primitives and `artifacts` registry operations. Private `bindings`
-//! owns only shared effective-read interpretation. Gremlin owns explicit binding
-//! edits and reconciliation, as well as frame construction, cursor
+//! persistence primitives and `artifacts` physical registry operations. Gremlin owns
+//! the shared effective-binding rule and its read-only artifact reader, explicit
+//! binding edits and reconciliation, as well as frame construction, cursor
 //! transitions, ordered output selection, checkpoint candidate updates, progress
 //! append encoding, boundary interpretation and replay. Private `history` maps
 //! opaque reserved stream slots to physical names; no history meaning lives here.
@@ -27,7 +27,12 @@
 //! single-use physical continuation. Gremlin selects effective bindings before
 //! staging; the opaque staged destination then reserves its strict edit before
 //! submission. Disk copies retain source drain registration until seeding completes,
-//! while subsequent child operations use an independent writer group.
+//! while subsequent child operations use an independent writer group. Ordinary disk
+//! child seeding copies the artifact directory when present and relocates only
+//! selected registry entries, not just selected files.
+//! Ordinary artifact observations pair owned base and raw checkpoint inputs with
+//! access to the same physical backing, without interpreting published outputs.
+//! Payload and metadata access are separate; Gremlin alone selects live bindings.
 //! Confirmed opening similarly separates identity confirmation from root capture:
 //! Gremlin merges the accepted raw object with the observed base, and storage
 //! captures only those effective roots before revalidating original evidence.
@@ -55,8 +60,12 @@ pub mod contracts;
 use contracts::StateStore;
 
 mod artifacts;
-mod bindings;
-pub(in crate::executor) use bindings::{merge_outputs, OUTPUTS};
+#[cfg(test)]
+use crate::executor::gremlin::ArtifactReader;
+#[cfg(test)]
+use crate::executor::gremlin::{merge_outputs, OUTPUTS};
+#[cfg(test)]
+use contracts::ArtifactRead;
 mod durable;
 #[cfg(test)]
 pub(in crate::executor) use durable::log_policy_fixture;
@@ -929,11 +938,14 @@ mod tests {
     async fn routine_reads_skip_history_replay() {
         let (tmp, _) = setup_registry();
         let store = FileSystemStateStore::from_path(tmp.path().to_owned());
+        let output = tmp.path().join("override.bin");
+        std::fs::write(&output, b"published override").unwrap();
+        let binding = output.to_str().unwrap();
         let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":{}});
         let mut state = serde_json::json!({
             "attempt":"current",
             "cursor":{"name":"current"},
-            "published_outputs":{"artifact://out":"binding"}
+            "published_outputs":{"artifact://out":binding}
         })
         .as_object()
         .unwrap()
@@ -957,13 +969,14 @@ mod tests {
         );
 
         let before = history_replays.get();
+        let reader = ArtifactReader::new(&store);
+        assert_eq!(reader.data_uri("artifact://out").await.unwrap(), binding);
         assert_eq!(
-            store.read_registry_json().await["artifact://out"],
-            "binding"
-        );
-        assert_eq!(
-            store.read_registry_strict().await.unwrap()["artifact://out"],
-            "binding"
+            reader
+                .bound_regular_files(&["artifact://out".into()])
+                .await
+                .unwrap(),
+            std::collections::HashSet::from(["artifact://out".into()])
         );
         crate::executor::gremlin::assert_current_projection(&store);
         stage_error_record(&store, "other", "measured bail");
@@ -992,11 +1005,19 @@ mod tests {
             "inline",
         ]
         .map(|name| format!("artifact://{name}"));
-        assert!(store.bound_regular_files(&keys).await.unwrap().is_empty());
+        assert!(ArtifactReader::new(&store)
+            .bound_regular_files(&keys)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(!store.registry_path().exists());
         let memory = memory_store::MemoryStore::default();
         for backing in [&store as &dyn StateStore, &memory as &dyn StateStore] {
-            assert!(backing.bound_regular_files(&[]).await.unwrap().is_empty());
+            assert!(ArtifactReader::new(backing)
+                .bound_regular_files(&[])
+                .await
+                .unwrap()
+                .is_empty());
             let marker = tmp.path().join("non-default-marker");
             std::fs::write(&marker, []).unwrap();
             std::fs::write(artifacts.join("unbound"), []).unwrap();
@@ -1016,7 +1037,10 @@ mod tests {
             std::fs::remove_file(deleted).unwrap();
             let before = std::fs::read(store.registry_path()).unwrap();
             assert_eq!(
-                backing.bound_regular_files(&keys).await.unwrap(),
+                ArtifactReader::new(backing)
+                    .bound_regular_files(&keys)
+                    .await
+                    .unwrap(),
                 std::collections::HashSet::from([keys[1].clone()])
             );
             assert_eq!(std::fs::read(store.registry_path()).unwrap(), before);
@@ -1030,7 +1054,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(memory
+        assert!(ArtifactReader::new(&memory)
             .bound_regular_files(&[inline])
             .await
             .unwrap()
@@ -1052,15 +1076,27 @@ mod tests {
         crate::executor::gremlin::bind(&store, &keys[1], cyclic.to_str().unwrap())
             .await
             .unwrap();
-        assert!(store.bound_regular_files(&keys).await.is_err());
+        assert!(ArtifactReader::new(&store)
+            .bound_regular_files(&keys)
+            .await
+            .is_err());
         std::fs::write(store.registry_path(), "not json").unwrap();
-        assert!(store.bound_regular_files(&keys).await.is_err());
-        assert!(store.keys().await.is_empty()); // Recovery semantics of existing readers.
+        assert!(ArtifactReader::new(&store)
+            .bound_regular_files(&keys)
+            .await
+            .is_err());
+        assert!(ArtifactReader::new(&store).keys().await.is_empty()); // Recovery semantics of existing readers.
         std::fs::remove_file(store.registry_path()).unwrap();
         std::os::unix::fs::symlink("absent", store.registry_path()).unwrap();
-        assert!(store.bound_regular_files(&keys).await.is_err());
+        assert!(ArtifactReader::new(&store)
+            .bound_regular_files(&keys)
+            .await
+            .is_err());
         drop(tmp);
-        assert!(store.bound_regular_files(&keys).await.is_err());
+        assert!(ArtifactReader::new(&store)
+            .bound_regular_files(&keys)
+            .await
+            .is_err());
     }
 
     // --- FileSystemStateStore artifact tests ---
@@ -1071,7 +1107,10 @@ mod tests {
         let store = FileSystemStateStore::from_path(
             artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf(),
         );
-        let err = store.data_uri("nonexistent").await.unwrap_err();
+        let err = ArtifactReader::new(&store)
+            .data_uri("nonexistent")
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("nonexistent"));
     }
 
@@ -1087,16 +1126,37 @@ mod tests {
                 let binding = crate::executor::gremlin::publish_bytes(store, &uri, bytes)
                     .await
                     .unwrap();
-                assert_eq!(store.data_uri(key).await.unwrap(), binding);
-                assert_eq!(store.read_bound_bytes(key).await.unwrap(), bytes);
+                assert_eq!(
+                    ArtifactReader::new(store).data_uri(key).await.unwrap(),
+                    binding
+                );
+                assert_eq!(
+                    ArtifactReader::new(store)
+                        .read_bound_bytes(key)
+                        .await
+                        .unwrap(),
+                    bytes
+                );
             }
         }
-        let path = filesystem.data_uri(key).await.unwrap();
+        let path = ArtifactReader::new(&filesystem)
+            .data_uri(key)
+            .await
+            .unwrap();
         assert!(path.contains("foo.bin"));
         assert_eq!(std::fs::read(&path).unwrap(), [0xFE, 0x25]);
         let reopened = FileSystemStateStore::from_path(tmp.path().to_owned());
-        assert_eq!(reopened.data_uri(key).await.unwrap(), path);
-        assert_eq!(reopened.read_bound_bytes(key).await.unwrap(), [0xFE, 0x25]);
+        assert_eq!(
+            ArtifactReader::new(&reopened).data_uri(key).await.unwrap(),
+            path
+        );
+        assert_eq!(
+            ArtifactReader::new(&reopened)
+                .read_bound_bytes(key)
+                .await
+                .unwrap(),
+            [0xFE, 0x25]
+        );
     }
 
     #[tokio::test]
@@ -1152,7 +1212,13 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .contains_key("artifact://new"));
-            assert_eq!(store.read_bound_bytes(hidden).await.unwrap(), b"\0\xff");
+            assert_eq!(
+                ArtifactReader::new(store)
+                    .read_bound_bytes(hidden)
+                    .await
+                    .unwrap(),
+                b"\0\xff"
+            );
         }
         let (tmp, _) = setup_registry();
         let filesystem = FileSystemStateStore::from_path(tmp.path().to_owned());
@@ -1228,7 +1294,10 @@ mod tests {
         crate::executor::gremlin::bind(&store, "artifact://gone.txt", &missing.to_string_lossy())
             .await
             .unwrap();
-        assert!(store.data_uri("artifact://gone.txt").await.is_ok());
+        assert!(ArtifactReader::new(&store)
+            .data_uri("artifact://gone.txt")
+            .await
+            .is_ok());
     }
 
     #[test]
@@ -1312,7 +1381,10 @@ mod tests {
         ] {
             let output = tempfile::tempdir().unwrap();
             let destination = output.path().join("export.bin");
-            assert!(!store.copy_bound_to(key, &destination).await.unwrap());
+            assert!(!ArtifactReader::new(store)
+                .copy_bound_to(key, &destination)
+                .await
+                .unwrap());
             assert!(!destination.exists());
             std::fs::write(&src, bytes).unwrap();
             #[cfg(unix)]
@@ -1324,9 +1396,21 @@ mod tests {
                 .await
                 .unwrap();
             std::fs::remove_file(&src).unwrap();
-            assert_eq!(store.data_uri(key).await.unwrap(), binding);
-            assert_eq!(store.read_bound_bytes(key).await.unwrap(), bytes);
-            assert!(store.copy_bound_to(key, &destination).await.unwrap());
+            assert_eq!(
+                ArtifactReader::new(store).data_uri(key).await.unwrap(),
+                binding
+            );
+            assert_eq!(
+                ArtifactReader::new(store)
+                    .read_bound_bytes(key)
+                    .await
+                    .unwrap(),
+                bytes
+            );
+            assert!(ArtifactReader::new(store)
+                .copy_bound_to(key, &destination)
+                .await
+                .unwrap());
             assert_eq!(std::fs::read(&destination).unwrap(), bytes);
             #[cfg(unix)]
             if _is_filesystem {
@@ -1341,7 +1425,10 @@ mod tests {
                 );
             }
         }
-        let path = filesystem.data_uri(key).await.unwrap();
+        let path = ArtifactReader::new(&filesystem)
+            .data_uri(key)
+            .await
+            .unwrap();
         assert!(path.contains("dst.bin"));
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
@@ -1371,9 +1458,13 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                contracts::ArtifactRead::content(store, "artifact://data.json", Some("a.b"))
-                    .await
-                    .unwrap(),
+                contracts::ArtifactRead::content(
+                    &ArtifactReader::new(store),
+                    "artifact://data.json",
+                    Some("a.b")
+                )
+                .await
+                .unwrap(),
                 "c"
             );
         }
@@ -1386,9 +1477,13 @@ mod tests {
         let store = FileSystemStateStore::from_path(state_dir);
         write_file(&store, "range", "git://range/abc..def").await;
         assert_eq!(
-            contracts::ArtifactRead::content(&store, "artifact://range", None)
-                .await
-                .unwrap(),
+            contracts::ArtifactRead::content(
+                &ArtifactReader::new(&store),
+                "artifact://range",
+                None
+            )
+            .await
+            .unwrap(),
             "git://range/abc..def",
         );
     }
@@ -1399,9 +1494,15 @@ mod tests {
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
         let store = FileSystemStateStore::from_path(state_dir);
         let path = write_file(&store, "dead.txt", "data").await;
-        assert!(store.data_uri("artifact://dead.txt").await.is_ok());
+        assert!(ArtifactReader::new(&store)
+            .data_uri("artifact://dead.txt")
+            .await
+            .is_ok());
         std::fs::remove_file(&path).unwrap();
-        assert!(store.data_uri("artifact://dead.txt").await.is_ok());
+        assert!(ArtifactReader::new(&store)
+            .data_uri("artifact://dead.txt")
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -1411,7 +1512,7 @@ mod tests {
         let store = FileSystemStateStore::from_path(state_dir);
         write_file(&store, "a", "").await;
         write_file(&store, "b", "").await;
-        let mut keys = store.keys().await;
+        let mut keys = ArtifactReader::new(&store).keys().await;
         keys.sort();
         assert_eq!(keys, vec!["artifact://a", "artifact://b"]);
     }
@@ -1451,7 +1552,9 @@ mod tests {
                     .iter()
                     .map(|key| format!("artifact://{key}"))
                     .collect();
-                let mut checkout = Checkout::new(store, &keys).await.unwrap();
+                let mut checkout = Checkout::new(&ArtifactReader::new(store), &keys)
+                    .await
+                    .unwrap();
                 let mut actual = checkout.keys().await;
                 actual.sort();
                 assert_eq!(actual, keys, "{name}: exact selected registrations");
@@ -1473,7 +1576,10 @@ mod tests {
                             .starts_with(std::fs::canonicalize(checkout.artifact_dir()).unwrap()));
                         std::fs::write(path, b"changed locally").unwrap();
                         assert_eq!(
-                            store.read_bound_bytes(&uri).await.unwrap(),
+                            ArtifactReader::new(store)
+                                .read_bound_bytes(&uri)
+                                .await
+                                .unwrap(),
                             bytes,
                             "{name}: source isolation {key}"
                         );
@@ -1494,7 +1600,10 @@ mod tests {
                     .await
                     .is_err());
                 assert!(checkout.data_uri(&denied.to_string()).await.is_err());
-                assert!(store.data_uri(&denied.to_string()).await.is_err());
+                assert!(ArtifactReader::new(store)
+                    .data_uri(&denied.to_string())
+                    .await
+                    .is_err());
                 let mut after = checkout.keys().await;
                 after.sort();
                 assert_eq!(
@@ -1542,6 +1651,27 @@ mod tests {
                     crate::executor::gremlin::bind(source, "artifact://opaque", "opaque:value")
                         .await
                         .unwrap();
+                    let reader = ArtifactReader::new(source);
+                    let mut expected = HashMap::from([
+                        (uri.to_string(), binary),
+                        ("artifact://removed".into(), "opaque:base".into()),
+                        ("artifact://override".into(), "opaque:base".into()),
+                        ("artifact://ignored".into(), "opaque:base".into()),
+                        ("artifact://opaque".into(), "opaque:value".into()),
+                    ]);
+                    assert_eq!(reader.read_bindings().await.unwrap(), expected);
+                    assert_eq!(
+                        reader
+                            .keys()
+                            .await
+                            .into_iter()
+                            .collect::<std::collections::HashSet<_>>(),
+                        expected.keys().cloned().collect()
+                    );
+                    assert_eq!(
+                        reader.data_uri("artifact://override").await.unwrap(),
+                        expected["artifact://override"]
+                    );
                     let predecessor = source.read_checkpoint().unwrap().version().clone();
                     assert_checkpoint_replaced(
                         source,
@@ -1554,14 +1684,20 @@ mod tests {
                         .as_object()
                         .unwrap(),
                     );
+                    expected.remove("artifact://removed");
+                    expected.insert("artifact://override".into(), "opaque:override".into());
+                    assert_eq!(reader.read_bindings().await.unwrap(), expected);
                     assert_eq!(
-                        source.read_bindings().await.unwrap(),
-                        HashMap::from([
-                            (uri.to_string(), binary),
-                            ("artifact://opaque".into(), "opaque:value".into()),
-                            ("artifact://override".into(), "opaque:override".into()),
-                            ("artifact://ignored".into(), "opaque:base".into()),
-                        ])
+                        reader
+                            .keys()
+                            .await
+                            .into_iter()
+                            .collect::<std::collections::HashSet<_>>(),
+                        expected.keys().cloned().collect()
+                    );
+                    assert_eq!(
+                        reader.data_uri("artifact://override").await.unwrap(),
+                        expected["artifact://override"]
                     );
                     let destination = crate::executor::gremlin::prepare_binding_namespace(
                         source,
@@ -1574,22 +1710,31 @@ mod tests {
                         .await
                         .unwrap();
                     assert_eq!(
-                        destination
+                        ArtifactReader::new(destination.as_ref())
                             .read_bound_bytes(&uri.to_string())
                             .await
                             .unwrap(),
                         original
                     );
                     assert_eq!(
-                        destination.data_uri("artifact://opaque").await.unwrap(),
+                        ArtifactReader::new(destination.as_ref())
+                            .data_uri("artifact://opaque")
+                            .await
+                            .unwrap(),
                         "opaque:value"
                     );
                     assert_eq!(
-                        destination.read_bindings().await.unwrap(),
+                        ArtifactReader::new(destination.as_ref())
+                            .read_bindings()
+                            .await
+                            .unwrap(),
                         HashMap::from([
                             (
                                 uri.to_string(),
-                                destination.data_uri(&uri.to_string()).await.unwrap(),
+                                ArtifactReader::new(destination.as_ref())
+                                    .data_uri(&uri.to_string())
+                                    .await
+                                    .unwrap(),
                             ),
                             ("artifact://opaque".into(), "opaque:value".into()),
                             ("artifact://override".into(), "opaque:override".into()),
@@ -1673,18 +1818,36 @@ mod tests {
                     .await
                     .unwrap();
                 for key in [uri.to_string(), "artifact://alias".into()] {
-                    assert_eq!(child.read_bound_bytes(&key).await.unwrap(), original);
+                    assert_eq!(
+                        ArtifactReader::new(child.as_ref())
+                            .read_bound_bytes(&key)
+                            .await
+                            .unwrap(),
+                        original
+                    );
                 }
                 assert_eq!(
-                    child.data_uri(&uri.to_string()).await.unwrap(),
-                    child.data_uri("artifact://alias").await.unwrap()
+                    ArtifactReader::new(child.as_ref())
+                        .data_uri(&uri.to_string())
+                        .await
+                        .unwrap(),
+                    ArtifactReader::new(child.as_ref())
+                        .data_uri("artifact://alias")
+                        .await
+                        .unwrap()
                 );
                 assert_eq!(
-                    child.read_bound_bytes("artifact://external").await.unwrap(),
+                    ArtifactReader::new(child.as_ref())
+                        .read_bound_bytes("artifact://external")
+                        .await
+                        .unwrap(),
                     external_bytes
                 );
                 assert_eq!(
-                    child.data_uri("artifact://external").await.unwrap(),
+                    ArtifactReader::new(child.as_ref())
+                        .data_uri("artifact://external")
+                        .await
+                        .unwrap(),
                     external.to_str().unwrap()
                 );
             });
@@ -1743,18 +1906,26 @@ mod tests {
                     assert_eq!(store.read_blob(&name).unwrap(), bytes, "{name}");
                 }
                 assert_eq!(
-                    contracts::ArtifactRead::content(store.as_ref(), "artifact://kept", None)
-                        .await
-                        .unwrap(),
+                    contracts::ArtifactRead::content(
+                        &ArtifactReader::new(store.as_ref()),
+                        "artifact://kept",
+                        None
+                    )
+                    .await
+                    .unwrap(),
                     "preserved"
                 );
                 let reopened: Box<dyn StateStore + Send + Sync> =
                     Box::new(FileSystemStateStore::open(id).unwrap());
                 assert_eq!(materialize_history(reopened.as_ref()), before);
                 assert_eq!(
-                    contracts::ArtifactRead::content(reopened.as_ref(), "artifact://kept", None)
-                        .await
-                        .unwrap(),
+                    contracts::ArtifactRead::content(
+                        &ArtifactReader::new(reopened.as_ref()),
+                        "artifact://kept",
+                        None
+                    )
+                    .await
+                    .unwrap(),
                     "preserved"
                 );
             });
@@ -1935,19 +2106,19 @@ mod tests {
                         "{name}: parent invocations"
                     );
                     assert_eq!(
-                        forked.keys().await,
+                        ArtifactReader::new(forked.as_ref()).keys().await,
                         vec!["artifact://a".to_string()],
                         "{name}: keys"
                     );
                     assert_eq!(
-                        contracts::ArtifactRead::content(forked.as_ref(), "artifact://a", None)
+                        contracts::ArtifactRead::content(&ArtifactReader::new(forked.as_ref()), "artifact://a", None)
                             .await
                             .unwrap(),
                         "A",
                         "{name}: content"
                     );
                     assert!(
-                        forked.data_uri("artifact://b").await.is_err(),
+                        ArtifactReader::new(forked.as_ref()).data_uri("artifact://b").await.is_err(),
                         "{name}: excluded key"
                     );
                     let reopened = FileSystemStateStore::open(id).unwrap();
@@ -2035,15 +2206,23 @@ mod tests {
                     original
                 );
                 assert_eq!(
-                    contracts::ArtifactRead::content(forked.as_ref(), "artifact://kept", None)
-                        .await
-                        .unwrap(),
+                    contracts::ArtifactRead::content(
+                        &ArtifactReader::new(forked.as_ref()),
+                        "artifact://kept",
+                        None
+                    )
+                    .await
+                    .unwrap(),
                     "preserved"
                 );
                 assert_eq!(
-                    contracts::ArtifactRead::content(&store, "artifact://kept", None)
-                        .await
-                        .unwrap(),
+                    contracts::ArtifactRead::content(
+                        &ArtifactReader::new(&store),
+                        "artifact://kept",
+                        None
+                    )
+                    .await
+                    .unwrap(),
                     "preserved"
                 );
                 assert_eq!(read_state_json(Some(&store.state_file())), source);
@@ -2200,9 +2379,13 @@ mod tests {
                     );
                     assert_eq!(read_state_json(Some(&reopened.state_file())), source);
                     assert_eq!(
-                        contracts::ArtifactRead::content(&reopened, "artifact://kept", None)
-                            .await
-                            .unwrap(),
+                        contracts::ArtifactRead::content(
+                            &ArtifactReader::new(&reopened),
+                            "artifact://kept",
+                            None
+                        )
+                        .await
+                        .unwrap(),
                         "preserved"
                     );
                 }
@@ -2320,9 +2503,13 @@ mod tests {
                         "{name}"
                     );
                     assert_eq!(
-                        contracts::ArtifactRead::content(&store, "artifact://kept", None)
-                            .await
-                            .unwrap(),
+                        contracts::ArtifactRead::content(
+                            &ArtifactReader::new(&store),
+                            "artifact://kept",
+                            None
+                        )
+                        .await
+                        .unwrap(),
                         "preserved",
                         "{name}"
                     );
@@ -2767,10 +2954,12 @@ mod native_storage_tests {
             let checkout_writers = checkout.writers.clone();
             let registry_writers = registry_checkout.writers.clone();
             let publication_writers = publication_checkout.writers.clone();
-            let mut source_checkout =
-                crate::executor::checkout::Checkout::new(&parent, &["artifact://produced".into()])
-                    .await
-                    .unwrap();
+            let mut source_checkout = crate::executor::checkout::Checkout::new(
+                &ArtifactReader::new(&parent),
+                &["artifact://produced".into()],
+            )
+            .await
+            .unwrap();
             let source_path = source_checkout.artifact_dir().to_owned();
             let source_binding = source_checkout
                 .path_for_uri(&Uri::parse("artifact://produced").unwrap())

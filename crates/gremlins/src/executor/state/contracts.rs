@@ -102,18 +102,6 @@ pub struct DuplicateArtifact {
     pub incoming: String,
 }
 
-/// Read an optional artifact without hiding storage or decoding failures.
-pub(crate) async fn optional_content(
-    store: &dyn StateStore,
-    uri: &str,
-) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    match ArtifactRead::content(store, uri, None).await {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if error.is::<MissingArtifact>() => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// An immutable read of the exact checkpoint bytes, without history replay.
 #[derive(Debug, Clone)]
 pub struct CheckpointSnapshot {
@@ -780,6 +768,72 @@ pub(crate) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
 // Artifact reads
 // ---------------------------------------------------------------------------
 
+/// Owned physical base bindings followed by the unprojected checkpoint object.
+pub type BindingInputs = (HashMap<String, String>, Map<String, Value>);
+
+/// Physical payload access, usable only through its paired observation.
+#[async_trait::async_trait]
+pub(in crate::executor) trait PayloadAccess: Send + Sync {
+    async fn read_payload(
+        &self,
+        key: &str,
+        binding: &str,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
+    async fn copy_payload(
+        &self,
+        binding: &str,
+        destination: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+}
+
+/// Physical file metadata access, separate from payload access.
+#[async_trait::async_trait]
+pub(in crate::executor) trait FileMetadataAccess: Send + Sync {
+    async fn regular_files(
+        &self,
+        keys: &[String],
+        selected: &HashMap<String, String>,
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>>;
+}
+
+/// Physical inputs and the exact backing that observed them, without write authority.
+pub struct PayloadObservation<'a> {
+    inputs: BindingInputs,
+    access: &'a dyn PayloadAccess,
+}
+
+impl<'a> PayloadObservation<'a> {
+    pub(in crate::executor::state) fn new(
+        inputs: BindingInputs,
+        access: &'a dyn PayloadAccess,
+    ) -> Self {
+        Self { inputs, access }
+    }
+
+    pub(in crate::executor) fn into_parts(self) -> (BindingInputs, &'a dyn PayloadAccess) {
+        (self.inputs, self.access)
+    }
+}
+
+/// Metadata inputs and their exact backing, without payload or write authority.
+pub struct MetadataObservation<'a> {
+    inputs: BindingInputs,
+    access: &'a dyn FileMetadataAccess,
+}
+
+impl<'a> MetadataObservation<'a> {
+    pub(in crate::executor::state) fn new(
+        inputs: BindingInputs,
+        access: &'a dyn FileMetadataAccess,
+    ) -> Self {
+        Self { inputs, access }
+    }
+
+    pub(in crate::executor) fn into_parts(self) -> (BindingInputs, &'a dyn FileMetadataAccess) {
+        (self.inputs, self.access)
+    }
+}
+
 /// Read-only artifact access for interpolation and other lookup consumers.
 #[async_trait::async_trait]
 pub trait ArtifactRead: Send + Sync {
@@ -791,21 +845,6 @@ pub trait ArtifactRead: Send + Sync {
         uri: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>>;
-}
-
-#[async_trait::async_trait]
-impl<T: StateStore + ?Sized> ArtifactRead for T {
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        StateStore::data_uri(self, key).await
-    }
-    async fn content(
-        &self,
-        uri: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let bytes = StateStore::read_bound_bytes(self, uri).await?;
-        decode_artifact_content(bytes, uri, json_path)
-    }
 }
 
 /// Shared text decoding for storage and executor-local artifact readers.
@@ -1015,27 +1054,28 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- artifact registry ---
 
-    /// Return the effective data URI binding (storage path or external URI) for `key`.
-    /// A binding succeeds regardless of its string value or referenced file availability.
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
+    /// Observe physical base bindings followed by the raw checkpoint, without history,
+    /// recovery or payload probes. Read/decode failures independently contribute empty
+    /// inputs, including on pinned disk. Memory clones both under one data guard.
+    async fn lookup_inputs(&self) -> BindingInputs;
 
-    /// Read the exact bound payload for `key`, without text interpretation or
-    /// following its contents as another URI. An absent binding or missing
-    /// referenced file returns [`MissingArtifact`] with the original key;
-    /// other failures are propagated unchanged.
-    async fn read_bound_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
+    /// Observe strict physical base bindings before the optional raw checkpoint.
+    /// Genuine absence contributes empty inputs; malformed or inaccessible present
+    /// inputs remain errors on every backing. No history, recovery or payload probes.
+    async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError>;
 
-    /// Export the exact bound payload to a caller-owned private path whose parent
-    /// exists and which is distinct from the source. Look up the effective binding
-    /// once on this backing. Only an unbound key returns false without touching the
-    /// destination; missing sources, invalid inline data and I/O failures are errors.
-    /// Copy local files with their permissions; only memory decodes its inline bytes.
-    /// Do not fetch remote URIs, interpret payload contents or mutate the registry.
-    async fn copy_bound_to(
+    /// Observe payload inputs paired with this same physical backing.
+    /// Ordinary disk and memory use forgiving inputs; pinned disk requires strict
+    /// inputs. Retain no locks while the owner selects bindings or accesses payloads.
+    async fn observe_payload(&self) -> Result<PayloadObservation<'_>, StateError>;
+
+    /// Observe strict-base metadata inputs paired with this same physical backing,
+    /// even for an empty later request. Ordinary disk ignores checkpoint failures
+    /// but preserves raw base I/O errors; pinned disk boxes strict StateError.
+    /// Memory observes strict base and raw state together under one released guard.
+    async fn observe_file_metadata(
         &self,
-        key: &str,
-        destination: &Path,
-    ) -> Result<bool, Box<dyn std::error::Error>>;
+    ) -> Result<MetadataObservation<'_>, Box<dyn std::error::Error>>;
 
     /// Place exact bytes under `uri`, returning the exact opaque binding without
     /// reading or editing the registry. Text callers own UTF-8 encoding. Placement
@@ -1057,29 +1097,6 @@ pub trait StateStore: Send + Sync + Debug {
         let bytes = tokio::fs::read(source).await?;
         self.place_bytes(uri, &bytes).await
     }
-
-    /// Read one owned effective binding image, without probing payloads or replaying history.
-    /// Missing base metadata is empty; a missing checkpoint adds no overrides.
-    /// Unreadable or malformed present metadata is an error. String overrides replace
-    /// bindings, null removes them, and other override values are ignored.
-    async fn read_bindings(&self) -> Result<HashMap<String, String>, StateError>;
-
-    /// All artifact URIs currently registered.
-    async fn keys(&self) -> Vec<String>;
-
-    /// Return only requested keys whose current effective bindings refer to
-    /// existing regular files. Read one checked registry image per batch, even
-    /// for an empty request, merging current checkpoint overrides without history
-    /// replay. Follow symlinks for metadata; unbound keys, missing files and
-    /// non-regular files contribute nothing. Memory-owned inline bytes are not
-    /// files. Propagate registry and other metadata errors without a partial set.
-    /// Do not read payloads, synthesize paths or probe unrequested bindings.
-    /// Storage owns lookup and file metadata; callers own missing-list ordering
-    /// and repetitions.
-    async fn bound_regular_files(
-        &self,
-        keys: &[String],
-    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>>;
 
     /// Observe one checked base and raw checkpoint for ordinary child seeding.
     /// Validate `name` then `remove_blob` before reads or effects; retain validated

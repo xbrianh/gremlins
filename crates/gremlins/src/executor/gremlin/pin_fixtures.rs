@@ -1,4 +1,5 @@
 use super::Gremlin;
+use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::state::AttemptPin;
 
 impl Gremlin {
@@ -35,7 +36,12 @@ impl Gremlin {
                 super::history::materialize(store.as_ref())["cursor"]["done"],
                 false
             );
-            assert!(store.data_uri("artifact://branch/out").await.is_err());
+            assert!(
+                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                    .data_uri("artifact://branch/out")
+                    .await
+                    .is_err()
+            );
         }
     }
 }
