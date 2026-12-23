@@ -1,19 +1,23 @@
-use super::super::state::FileSystemStateStore;
 use super::*;
 use crate::events::emit_corr_event;
 use crate::executor::accounting::journal::NativeJournal;
 use crate::executor::accounting::projection::projection_path;
+use crate::executor::accounting_test_support::read_summary;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::run_log::RunLog;
 use crate::executor::state::accounting_fixture as physical;
 use crate::executor::state::contracts::{AppendSlot, CheckpointWrite, ReservedBlob, StateStore};
-use crate::executor::state::memory_store::MemoryStore;
 use crate::executor::test_harness::GremlinBuilder;
 use serde_json::{json, Value};
 use std::path::Path;
 
-fn memory_seed(initial: &Value) -> Arc<MemoryStore> {
-    let store = Arc::new(MemoryStore::default());
+fn memory_seed(
+    initial: &Value,
+) -> (
+    Arc<dyn StateStore + Send + Sync>,
+    physical::AccountingControl,
+) {
+    let (store, control) = physical::accounting_memory();
     let snapshot = store.read_checkpoint().unwrap();
     assert_eq!(
         store
@@ -21,22 +25,18 @@ fn memory_seed(initial: &Value) -> Arc<MemoryStore> {
             .unwrap(),
         CheckpointWrite::Applied
     );
-    store
+    (store, control)
 }
 
-fn seed(initial: Value) -> (tempfile::TempDir, Arc<FileSystemStateStore>) {
+fn seed(initial: Value) -> (tempfile::TempDir, Arc<dyn StateStore + Send + Sync>) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("state.json"), initial.to_string()).unwrap();
-    let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    physical::overwrite_summary(dir.path(), initial.to_string().as_bytes()).unwrap();
+    let store = physical::open_disk(dir.path());
     (dir, store)
 }
 
-fn read_json(dir: &Path, name: &str) -> Value {
-    serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
-}
-
 fn totals(dir: &Path) -> Value {
-    read_json(dir, "state.json")["token_usage"].clone()
+    read_summary(dir)["token_usage"].clone()
 }
 
 fn checkpoint_records(dir: &Path) -> usize {
@@ -128,27 +128,6 @@ impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
                 .project(self.clone(), true, None)
                 .await
         })
-    }
-}
-
-impl AccountingEventFixture for Arc<FileSystemStateStore> {
-    fn account_event(&self, entry: &UsageRecord) -> Result<crate::usage::RunUsage, StateError> {
-        let store: Arc<dyn StateStore + Send + Sync> = self.clone();
-        store.account_event(entry)
-    }
-
-    fn account_line(
-        &self,
-        entry: &UsageRecord,
-        line: &[u8],
-    ) -> Result<crate::usage::RunUsage, StateError> {
-        let store: Arc<dyn StateStore + Send + Sync> = self.clone();
-        store.account_line(entry, line)
-    }
-
-    fn recover_usage(&self) -> Result<crate::usage::RunUsage, StateError> {
-        let store: Arc<dyn StateStore + Send + Sync> = self.clone();
-        store.recover_usage()
     }
 }
 
@@ -595,9 +574,7 @@ fn shared_execution_projects_each_corr_path_independently_of_record_order() {
             assert_eq!(&before, expected);
         }
         physical::remove_checkpoint(dir.path()).unwrap();
-        Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()))
-            .recover_usage()
-            .unwrap();
+        physical::open_disk(dir.path()).recover_usage().unwrap();
         assert_eq!(physical::disk_rows_bytes(dir.path()).unwrap(), before);
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
         expected = Some(before);
@@ -737,12 +714,8 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     let log = physical::disk_log_bytes(dir.path()).unwrap();
     let resumed = AccountingCollector::start(
         run,
-        Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf())).clone(),
-        RunLog::start(
-            Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf())),
-            run.to_string(),
-            None,
-        ),
+        physical::open_disk(dir.path()).clone(),
+        RunLog::start(physical::open_disk(dir.path()), run.to_string(), None),
     )
     .unwrap();
     emit_corr_event(
@@ -833,10 +806,10 @@ fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
     let log = log_line(&pending);
     physical::overwrite_log(dir.path(), &log).unwrap();
 
-    let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    let reopened = physical::open_disk(dir.path());
     reopened.recover_usage().unwrap();
     assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
-    assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
+    assert_eq!(read_summary(dir.path())["cmd"], "keep");
     let projected = rows(dir.path());
     assert_eq!(projected.len(), 1);
     let journal =
@@ -851,7 +824,7 @@ fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
     assert!(logged.get("accounting_stage_path").is_none());
     let before = physical::projection_bytes(dir.path());
     physical::remove_checkpoint(dir.path()).unwrap();
-    let recovered = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    let recovered = physical::open_disk(dir.path());
     recovered.recover_usage().unwrap();
     assert_eq!(physical::projection_bytes(dir.path()), before);
     assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
@@ -879,7 +852,7 @@ fn recovery_replays_complete_log_ahead_of_both_projections() {
         physical::overwrite_log(dir.path(), &interrupted).unwrap();
         store.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
-        assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
+        assert_eq!(read_summary(dir.path())["cmd"], "keep");
         assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), interrupted);
         assert_eq!(rows(dir.path()).len(), 1);
         assert_eq!(rows(dir.path())[0]["prompt_tokens"], 9);
@@ -939,7 +912,7 @@ fn different_append_does_not_charge_valid_unterminated_usage_tail() {
     let appended = physical::disk_log_bytes(dir.path()).unwrap();
     assert!(appended.starts_with(&tail));
     for _ in 0..2 {
-        let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let reopened = physical::open_disk(dir.path());
         reopened.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 3, "turns": 1}));
         assert_eq!(rows(dir.path()).len(), 1);
@@ -1027,7 +1000,7 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     physical::overwrite_log(dir.path(), &log).unwrap();
     drop(store);
     for _ in 0..2 {
-        let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let reopened = physical::open_disk(dir.path());
         reopened.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
         assert_eq!(checkpoint_records(dir.path()), 2);
@@ -1087,7 +1060,7 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
     for _ in 0..2 {
         // Simulate a crash after projections but before advancing the checkpoint.
         physical::overwrite_checkpoint(dir.path(), &checkpoint).unwrap();
-        let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let reopened = physical::open_disk(dir.path());
         reopened.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
         let projected = rows(dir.path());
@@ -1162,7 +1135,7 @@ fn durable_dedup_survives_store_reopen() {
     store.account_event(&first).unwrap();
     let before = physical::disk_rows_bytes(dir.path()).unwrap();
     drop(store);
-    let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    let reopened = physical::open_disk(dir.path());
     reopened.account_event(&first).unwrap();
     reopened.recover_usage().unwrap();
     assert_eq!(totals(dir.path())["prompt_tokens"], 11);
@@ -1181,7 +1154,7 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
     let first = record("run", "execution", "unique-request", 11);
     store.account_event(&first).unwrap();
     drop(store);
-    let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    let store = physical::open_disk(dir.path());
     let before = physical::ledger_bytes(dir.path());
     let mut changed_path = first.clone();
     changed_path.corr_id = changed_path.corr_id.with_stage("other.agent");
@@ -1218,7 +1191,7 @@ fn completed_unreported_request_counts_turn_without_inventing_tokens() {
     unreported_failure.usage.usage.turns = 99;
     store.account_event(&unreported_failure).unwrap();
     drop(store);
-    let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    let store = physical::open_disk(dir.path());
     store.account_event(&entry).unwrap();
     assert_eq!(totals(dir.path()), json!({"prompt_tokens": 3, "turns": 1}));
     let rows = rows(dir.path());
@@ -1246,7 +1219,7 @@ fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
         .account_event(&record("interrupted", "execution", "next", 3))
         .unwrap();
     store.recover_usage().unwrap();
-    let summary = read_json(dir.path(), "state.json");
+    let summary = read_summary(dir.path());
     assert_eq!(
         summary["token_usage"],
         json!({"prompt_tokens": 12, "turns": 2})
@@ -1453,16 +1426,13 @@ async fn corrupt_journal_failure_is_visible_at_barrier() {
     )
     .unwrap();
     assert!(collector.flush().await.is_err());
-    assert_eq!(
-        read_json(dir.path(), "state.json"),
-        json!({"cmd": "unchanged"})
-    );
+    assert_eq!(read_summary(dir.path()), json!({"cmd": "unchanged"}));
 }
 
 #[tokio::test]
 async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     let initial = json!({"cmd": ["sh", "-c", "echo hello"], "stage": "cmd", "attempt": 3});
-    let store = memory_seed(&initial);
+    let (store, control) = memory_seed(&initial);
     let mut competing = initial.as_object().unwrap().clone();
     competing.insert("cmd".into(), json!(["sh", "-c", "echo concurrent"]));
     let (_subscriber, mut commits) = crate::events::subscribe_run("accounting-interleaving");
@@ -1472,7 +1442,7 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         RunLog::start(store.clone(), "accounting-interleaving".to_string(), None),
     )
     .unwrap();
-    store.compete_on_next_replacement(competing);
+    control.compete_on_next_replacement(competing);
     for (execution, request, tokens) in [
         ("left", "left-request", 2),
         ("right", "right-request", 3),
@@ -1527,7 +1497,7 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     assert_eq!(notifications, 4);
     let log = String::from_utf8(physical::log_bytes(store.as_ref()).unwrap()).unwrap();
     assert_eq!(log.lines().count(), 4);
-    assert_eq!(store.replacement_attempts(), Some(6));
+    assert_eq!(control.replacement_attempts(), Some(6));
     let journal: Value =
         serde_json::from_slice(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap()).unwrap();
     let records = journal["records"].as_array().unwrap();
@@ -1571,7 +1541,7 @@ async fn guarded_changes_and_uncertain_errors_do_not_retry_projection() {
         Some(json!({"cmd": "keep", "usage_revision": null})),
         None,
     ] {
-        let store = memory_seed(&seed);
+        let (store, control) = memory_seed(&seed);
         let entry = record("publication-failure", "execution", "request", 7);
         let line = log_line(&entry);
         let mut journal = NativeJournal::load(store.clone()).await.unwrap();
@@ -1580,16 +1550,16 @@ async fn guarded_changes_and_uncertain_errors_do_not_retry_projection() {
         log.durable_append(line.clone()).await.unwrap();
         log.close().await.unwrap();
         if let Some(checkpoint) = &competing {
-            store.compete_on_next_replacement(checkpoint.as_object().unwrap().clone());
+            control.compete_on_next_replacement(checkpoint.as_object().unwrap().clone());
         } else {
-            store.fail_after_next_replacement();
+            control.fail_after_next_replacement();
         }
         let error = journal
             .project(store.clone(), true, Some("request"))
             .await
             .unwrap_err();
         assert!(!error.to_string().is_empty());
-        assert_eq!(store.replacement_attempts(), Some(1));
+        assert_eq!(control.replacement_attempts(), Some(1));
         assert_eq!(physical::log_bytes(store.as_ref()).unwrap(), line);
         let state = store.read_checkpoint().unwrap().decode_object().unwrap();
         assert_eq!(state["cmd"], "keep");
@@ -1625,7 +1595,7 @@ async fn guarded_changes_and_uncertain_errors_do_not_retry_projection() {
 async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     use crate::clients::backends::anthropic::capture_compaction;
     use crate::clients::request_usage::RequestUsage;
-    use crate::executor::accounting_test_support::{accounting_run, read_json, usage_rows};
+    use crate::executor::accounting_test_support::{accounting_run, read_summary, usage_rows};
     use rig_core::completion::Usage;
 
     let (dir, run, collector) = accounting_run();
@@ -1655,7 +1625,7 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     drop(agent);
     collector.flush().await.unwrap();
 
-    let run = read_json(dir.path(), "state.json");
+    let run = read_summary(dir.path());
     let execution = usage_rows(dir.path()).remove(0);
     for summary in [&run["token_usage"], &execution] {
         assert_eq!(summary["turns"], 1);
@@ -1704,27 +1674,27 @@ fn usage_revision_tracks_unique_requests_and_duplicates_return_current_snapshot(
     assert_eq!(current.prompt_tokens, Some(14));
     assert_eq!(current.turns, Some(2));
     assert_eq!(store.account_event(&first).unwrap(), current);
-    assert_eq!(read_json(dir.path(), "state.json")["usage_revision"], 2);
+    assert_eq!(read_summary(dir.path())["usage_revision"], 2);
 
     let conflict = record("revision", "execution", "first", 99);
     assert!(store.account_event(&conflict).is_err());
-    assert_eq!(read_json(dir.path(), "state.json")["usage_revision"], 2);
+    assert_eq!(read_summary(dir.path())["usage_revision"], 2);
     assert_eq!(store.account_event(&first).unwrap(), current);
 
-    let projected_bytes = std::fs::read(dir.path().join("state.json")).unwrap();
+    let projected_bytes = physical::read_summary_bytes(dir.path()).unwrap();
     drop(store);
-    let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+    let reopened = physical::open_disk(dir.path());
     reopened.recover_usage().unwrap();
     assert_eq!(store_snapshot(dir.path()), current);
     assert_eq!(
-        std::fs::read(dir.path().join("state.json")).unwrap(),
+        physical::read_summary_bytes(dir.path()).unwrap(),
         projected_bytes
     );
     assert_eq!(reopened.account_event(&first).unwrap(), current);
 }
 
 fn store_snapshot(dir: &Path) -> super::super::gremlin::RunUsage {
-    super::super::gremlin::RunUsage::from_tree(read_json(dir, "state.json").as_object().unwrap())
+    super::super::gremlin::RunUsage::from_tree(read_summary(dir).as_object().unwrap())
 }
 
 #[test]
@@ -1739,12 +1709,12 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
         drop(store);
 
         // Neither summary nor stage projection survived, but the checkpoint and log did.
-        std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+        physical::overwrite_summary(dir.path(), b"{}").unwrap();
         physical::remove_rows(dir.path()).unwrap();
         // Interrupt publication after its optional checkpoint, before rows and state.
         physical::obstruct_rows(dir.path());
         physical::seed_orphans(dir.path());
-        let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let reopened = physical::open_disk(dir.path());
         let log_before = physical::disk_log_bytes(dir.path()).unwrap();
         let checkpoint_before = physical::disk_checkpoint_bytes(dir.path()).unwrap();
         fixture_block_on(async {
@@ -1755,7 +1725,7 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
                 .await
                 .is_err());
         });
-        assert_eq!(read_json(dir.path(), "state.json"), json!({}));
+        assert_eq!(read_summary(dir.path()), json!({}));
         physical::assert_rows_obstructed(dir.path());
         assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log_before);
         if checkpoint {

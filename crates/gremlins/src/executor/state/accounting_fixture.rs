@@ -1,7 +1,76 @@
 //! Physical interventions and byte evidence for exact accounting fixture roots.
 use super::blob_names::replacement_blob_name;
 use super::contracts::{ReservedBlob, StateError, StateStore, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
+use super::filesystem::FileSystemStateStore;
+use super::memory_store::MemoryStore;
+use serde_json::{Map, Value};
 use std::path::Path;
+use std::sync::Arc;
+
+pub(in crate::executor) fn open_disk(root: &Path) -> Arc<dyn StateStore + Send + Sync> {
+    Arc::new(FileSystemStateStore::from_path(root.to_owned()))
+}
+
+pub(in crate::executor) fn create_ephemeral_log(
+    id: &str,
+) -> Result<Arc<dyn StateStore + Send + Sync>, StateError> {
+    Ok(Arc::new(FileSystemStateStore::create(
+        id,
+        &Default::default(),
+        true,
+    )?))
+}
+
+pub(in crate::executor) fn read_summary_bytes(root: &Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(root.join("state.json"))
+}
+
+pub(in crate::executor) fn overwrite_summary(root: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(root.join("state.json"), bytes)
+}
+
+pub(in crate::executor) struct AccountingControl {
+    store: Arc<MemoryStore>,
+}
+
+impl AccountingControl {
+    pub(in crate::executor) fn compete_on_next_replacement(&self, checkpoint: Map<String, Value>) {
+        self.store.compete_on_next_replacement(checkpoint);
+    }
+
+    pub(in crate::executor) fn fail_after_next_replacement(&self) {
+        self.store.fail_after_next_replacement();
+    }
+
+    pub(in crate::executor) fn replacement_attempts(&self) -> Option<usize> {
+        self.store.replacement_attempts()
+    }
+}
+
+pub(in crate::executor) fn accounting_memory(
+) -> (Arc<dyn StateStore + Send + Sync>, AccountingControl) {
+    let store = Arc::new(MemoryStore::default());
+    (store.clone(), AccountingControl { store })
+}
+
+pub(in crate::executor) struct StreamControl {
+    store: Arc<MemoryStore>,
+}
+
+impl StreamControl {
+    pub(in crate::executor) fn fail_stream_write_after(&self, bytes: usize) {
+        self.store.fail_stream_write_after(bytes);
+    }
+
+    pub(in crate::executor) fn resume_stream_writes(&self) {
+        self.store.resume_stream_writes();
+    }
+}
+
+pub(in crate::executor) fn stream_memory() -> (Arc<dyn StateStore + Send + Sync>, StreamControl) {
+    let store = Arc::new(MemoryStore::default());
+    (store.clone(), StreamControl { store })
+}
 
 pub(in crate::executor) fn log_bytes(store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
     store.read_blob(RUN_LOG_BLOB)

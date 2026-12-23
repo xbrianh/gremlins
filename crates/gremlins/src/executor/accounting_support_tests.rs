@@ -4,7 +4,6 @@ use super::gremlin::TEST_ACTIVE_INVOCATIONS as ACTIVE_INVOCATIONS;
 use super::run_log::RunLog;
 use super::state::accounting_fixture as physical;
 use super::state::contracts::{AppendSlot, CheckpointWrite, MarkerSlot, ReservedBlob, StateStore};
-use super::state::FileSystemStateStore;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
@@ -32,10 +31,9 @@ fn parse_records(input: &str) -> Vec<UsageRecord> {
 
 pub(crate) fn accounting_run() -> (tempfile::TempDir, String, Arc<AccountingCollector>) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+    physical::overwrite_summary(dir.path(), b"{}").unwrap();
     let run = uuid::Uuid::new_v4().to_string();
-    let store: Arc<dyn StateStore + Send + Sync> =
-        Arc::new(FileSystemStateStore::from_path(dir.path().to_owned()));
+    let store = physical::open_disk(dir.path());
     let collector = AccountingCollector::start(
         &run,
         store.clone(),
@@ -45,8 +43,8 @@ pub(crate) fn accounting_run() -> (tempfile::TempDir, String, Arc<AccountingColl
     (dir, run, collector)
 }
 
-pub(crate) fn read_json(dir: &Path, name: &str) -> Value {
-    serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+pub(crate) fn read_summary(dir: &Path) -> Value {
+    serde_json::from_slice(&physical::read_summary_bytes(dir).unwrap()).unwrap()
 }
 
 pub(crate) fn usage_rows(dir: &Path) -> Vec<Value> {
@@ -185,8 +183,8 @@ impl PinnedAccounting {
 }
 
 pub(crate) async fn wait_for_projection(case: &str, dir: &Path, count: usize, turns: u64) {
-    let store = FileSystemStateStore::from_path(dir.to_owned());
-    poll_projection(case, &store, count, turns).await;
+    let store = physical::open_disk(dir);
+    poll_projection(case, store.as_ref(), count, turns).await;
 }
 
 async fn poll_projection(case: &str, store: &dyn StateStore, count: usize, turns: u64) {

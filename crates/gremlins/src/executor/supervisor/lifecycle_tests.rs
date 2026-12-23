@@ -1,8 +1,8 @@
 use super::*;
 use crate::events::{emit_corr_event, init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
 use crate::executor::state;
+use crate::executor::state::accounting_fixture as physical;
 use crate::executor::test_harness::GremlinBuilder;
-use std::sync::Arc;
 
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
@@ -215,8 +215,7 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         .with_stage_run_id("stage-instance")
         .with_turn_token("turn-token")
         .with_stage_type("agent");
-    let store =
-        Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
+    let store = physical::create_ephemeral_log(&id).unwrap();
     let run_corr = CorrId::new().with_run(&id);
     let (sub, rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(run_corr.clone()))
@@ -326,8 +325,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
         .unwrap();
     let mut writers = Vec::new();
     for id in &ids {
-        let store =
-            Arc::new(state::FileSystemStateStore::create(id, &Default::default(), true).unwrap());
+        let store = physical::create_ephemeral_log(id).unwrap();
         let (sub, rx) = init_bus()
             .subscribe(SubscriberRegistration::lossless(CorrId::new().with_run(id)))
             .unwrap();
@@ -400,8 +398,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
 #[tokio::test]
 async fn log_writer_close_drains_and_joins() {
     let id = format!("log-close-{}", state::token_hex(8));
-    let store =
-        Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
+    let store = physical::create_ephemeral_log(&id).unwrap();
     let (sub, rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(
             CorrId::new().with_run(&id),

@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use crate::clients::agent::scripted::{done, held_model, named_mock, usage, ReportedFailureWire};
 use crate::executor::accounting_test_support::{
-    accounting_run, assert_totals, read_json, records, usage_rows, wait_for_projection,
+    accounting_run, assert_totals, read_summary, records, usage_rows, wait_for_projection,
 };
 
 fn task(id: &str, kind: &str) -> Event {
@@ -178,7 +178,7 @@ fn assert_live_totals(case: &str, dir: &Path) {
 }
 
 fn assert_projected_totals(case: &str, dir: &Path, execution: &str, expected: [u64; 4]) {
-    let state = read_json(dir, "state.json");
+    let state = read_summary(dir);
     let rows = usage_rows(dir);
     assert_eq!(rows.len(), 1, "{case}: usage row count");
     assert_eq!(rows[0]["stage"], "plan", "{case}: stage");

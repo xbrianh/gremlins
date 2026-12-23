@@ -312,8 +312,8 @@ mod tests {
     use super::*;
     use crate::events::{Bus, CorrId, DispatchEvent, SubscriberRegistration};
     use crate::executor::accounting::journal::NativeJournal;
+    use crate::executor::state::accounting_fixture as physical;
     use crate::executor::state::contracts::AppendSlot;
-    use crate::executor::state::FileSystemStateStore;
     use crate::log_record::{encode_usage_line, LogRecord};
 
     fn usage(request: usize, tokens: u64) -> DispatchEvent<EventKind> {
@@ -336,9 +336,7 @@ mod tests {
 
     #[tokio::test]
     async fn partial_display_write_retries_without_losing_or_repeating_records() {
-        use crate::executor::state::memory_store::MemoryStore;
-
-        let store = Arc::new(MemoryStore::default());
+        let (store, control) = physical::stream_memory();
         let bus = Bus::new();
         let subscription = bus
             .subscribe(SubscriberRegistration::lossless(
@@ -346,7 +344,7 @@ mod tests {
             ))
             .unwrap();
         let log = RunLog::start(store.clone(), "batch".into(), Some(subscription));
-        store.fail_stream_write_after(23);
+        control.fail_stream_write_after(23);
         let kinds = vec![
             EventKind::info("first"),
             EventKind::info("second"),
@@ -378,7 +376,7 @@ mod tests {
             .durable_append(b"outage-append\n".to_vec())
             .await
             .is_err());
-        store.resume_stream_writes();
+        control.resume_stream_writes();
         let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let bytes = AppendSlot::SLOT_0
@@ -393,7 +391,6 @@ mod tests {
         })
         .await
         .unwrap();
-        log.close().await.unwrap();
         let records: Vec<LogRecord> = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
@@ -406,6 +403,7 @@ mod tests {
                 serde_json::to_value(expected).unwrap()
             );
         }
+        log.close().await.unwrap();
         assert_eq!(
             AppendSlot::SLOT_0
                 .read(store.as_ref(), 0..u64::MAX)
@@ -418,7 +416,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bus_events_and_concurrent_durable_lines_are_readable_and_complete_once() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let store = physical::open_disk(dir.path());
         let bus = Arc::new(Bus::new());
         let subscription = bus
             .subscribe(SubscriberRegistration::lossless(
@@ -513,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn lazy_worker_drains_and_finishes_when_last_handle_drops_with_active_bus() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let store = physical::open_disk(dir.path());
         let bus = Bus::new();
         let subscription = bus
             .subscribe(SubscriberRegistration::lossless(
@@ -560,7 +558,7 @@ mod tests {
     #[tokio::test]
     async fn complete_unterminated_usage_tail_is_sealed_and_only_new_usage_is_counted() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let store = physical::open_disk(dir.path());
         let mut tail = encode_usage_line(&usage(0, 999)).unwrap().into_bytes();
         assert_eq!(tail.pop(), Some(b'\n'));
         let mut seed = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();

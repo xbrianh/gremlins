@@ -656,19 +656,19 @@ impl MemoryStore {
         })
     }
 
-    pub(in crate::executor) fn compete_on_next_replacement(&self, checkpoint: Map<String, Value>) {
+    pub(super) fn compete_on_next_replacement(&self, checkpoint: Map<String, Value>) {
         let mut data = self.0.lock().unwrap();
         data.replacement_attempts = Some(0);
         data.replacement_fault = Some(ReplacementFault::Competing(checkpoint));
     }
 
-    pub(in crate::executor) fn fail_after_next_replacement(&self) {
+    pub(super) fn fail_after_next_replacement(&self) {
         let mut data = self.0.lock().unwrap();
         data.replacement_attempts = Some(0);
         data.replacement_fault = Some(ReplacementFault::Uncertain);
     }
 
-    pub(in crate::executor) fn replacement_attempts(&self) -> Option<usize> {
+    pub(super) fn replacement_attempts(&self) -> Option<usize> {
         self.0.lock().unwrap().replacement_attempts
     }
 
@@ -686,11 +686,11 @@ impl MemoryStore {
         }
     }
 
-    pub(crate) fn fail_stream_write_after(&self, bytes: usize) {
+    pub(super) fn fail_stream_write_after(&self, bytes: usize) {
         self.0.lock().unwrap().partial_stream_failure = Some(bytes);
     }
 
-    pub(crate) fn resume_stream_writes(&self) {
+    pub(super) fn resume_stream_writes(&self) {
         self.0.lock().unwrap().stream_writes_blocked = false;
     }
 }
