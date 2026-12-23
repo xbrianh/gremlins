@@ -230,13 +230,9 @@ mod progress_tests;
 #[cfg(test)]
 mod publication_tests;
 #[cfg(test)]
-pub(in crate::executor) use parallel_fixture::{
-    assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop,
-    assert_terminal_cursor, committed_revision, inner_done_published, outer_done_published,
-    remove_checkpoint, remove_cursor, remove_parallel_loop_iter, set_invalid_cursor_type,
-    set_numeric_parallel_loop_iter, stopped_parallel_frame, write_invalid_checkpoint_json,
-    write_invalid_definition_archive_json, PreparationCopyBarrier, StoppedParallelFrame,
-};
+pub(in crate::executor::ownership) use parallel_fixture::fixture_family_observations;
+#[cfg(test)]
+pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
 mod resume;
 #[cfg(test)]
 mod resume_history_fixture;

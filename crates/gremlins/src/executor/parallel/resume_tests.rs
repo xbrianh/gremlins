@@ -4,10 +4,9 @@ use crate::builders::artifacts::output;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::builders::exec::ExecBuilder;
 use crate::definition::StageSpec;
-use crate::executor::gremlin::GremlinView;
-use crate::executor::state::{
+use crate::executor::gremlin::{
     assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop, committed_revision,
-    inner_done_published, outer_done_published, stopped_parallel_frame,
+    inner_done_published, outer_done_published, stopped_parallel_frame, GremlinView,
 };
 use crate::executor::supervisor::run_registry::StoppedRun;
 use crate::executor::test_harness::{exec, GremlinBuilder};

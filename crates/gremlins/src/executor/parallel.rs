@@ -761,37 +761,42 @@ mod tests {
 
     #[tokio::test]
     async fn recorded_child_missing_state_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(state::remove_checkpoint).await;
+        assert_recorded_child_rejected(crate::executor::gremlin::remove_checkpoint).await;
     }
 
     #[tokio::test]
     async fn recorded_child_corrupt_state_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(state::write_invalid_checkpoint_json).await;
+        assert_recorded_child_rejected(crate::executor::gremlin::write_invalid_checkpoint_json)
+            .await;
     }
 
     #[tokio::test]
     async fn recorded_child_missing_cursor_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(state::remove_cursor).await;
+        assert_recorded_child_rejected(crate::executor::gremlin::remove_cursor).await;
     }
 
     #[tokio::test]
     async fn recorded_child_corrupt_cursor_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(state::set_invalid_cursor_type).await;
+        assert_recorded_child_rejected(crate::executor::gremlin::set_invalid_cursor_type).await;
     }
 
     #[tokio::test]
     async fn recorded_child_missing_iteration_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(state::remove_parallel_loop_iter).await;
+        assert_recorded_child_rejected(crate::executor::gremlin::remove_parallel_loop_iter).await;
     }
 
     #[tokio::test]
     async fn recorded_child_malformed_iteration_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(state::set_numeric_parallel_loop_iter).await;
+        assert_recorded_child_rejected(crate::executor::gremlin::set_numeric_parallel_loop_iter)
+            .await;
     }
 
     #[tokio::test]
     async fn recorded_child_corrupt_definition_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(state::write_invalid_definition_archive_json).await;
+        assert_recorded_child_rejected(
+            crate::executor::gremlin::write_invalid_definition_archive_json,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1148,7 +1153,7 @@ mod tests {
         // Use the real terminal snapshot, not a manufactured done cursor.
         assert!(child.is_finished());
         assert_eq!(child.exit_code(), Some(0));
-        state::assert_terminal_cursor(id.as_str().unwrap());
+        crate::executor::gremlin::assert_terminal_cursor(id.as_str().unwrap());
         // Reconstruct the crash window after child completion but before fan-in.
         cursor["branches"]["writer"]["done"] = false.into();
         cursor["finalized"] = false.into();
