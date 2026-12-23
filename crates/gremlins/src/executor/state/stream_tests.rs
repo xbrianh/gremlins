@@ -7,6 +7,18 @@ fn blob_listing_for_filesystem_and_memory() {
     let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
     let memory = MemoryStore::empty();
     for store in [&filesystem as &dyn StateStore, &memory] {
+        let descriptions = [
+            store.state_uri_display(),
+            store.artifact_uri_display(),
+            store.blob_uri_display("bin/a"),
+            store.blob_uri_display("bin/nested/a"),
+        ];
+        for (index, description) in descriptions.iter().enumerate() {
+            assert!(!description.trim().is_empty());
+            for other in &descriptions[..index] {
+                assert_ne!(description, other);
+            }
+        }
         assert!(store.list_blobs("").unwrap().is_empty());
         for name in [
             "bin/z",
@@ -20,6 +32,8 @@ fn blob_listing_for_filesystem_and_memory() {
         ] {
             store.publish_blob_if_absent(name, b"blob").unwrap();
         }
+        assert_eq!(store.blob_uri_display("bin/a"), descriptions[2]);
+        assert_eq!(store.blob_uri_display("bin/nested/a"), descriptions[3]);
         assert_eq!(
             store.list_blobs("bin/").unwrap(),
             [

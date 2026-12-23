@@ -985,12 +985,12 @@ pub trait DeletionCandidate: Send {
     fn remove(self: Box<Self>) -> Result<(), StateError>;
 }
 
-/// The set of operations that the executor runtime requires from a storage
-/// backend: state.json reads/writes, blob I/O, and artifact registry
-/// operations.
+/// Physical operations on a selected backing: a versioned object checkpoint,
+/// a reserved stream, blobs and base artifact bindings. Reads stay on that exact
+/// backing without reselection, journal replay or checkpoint field interpretation.
 ///
 /// Generic mutations (`publish_blob_if_absent`, `delete_blob`, `append_stream`)
-/// reject the base registry and reserved history stream before any side effects,
+/// reject the base registry and reserved stream before any side effects,
 /// even when absent. `blob_names` owns this physical reservation: after ordinary
 /// name validation, compare the first non-current-directory component using ASCII
 /// case-insensitive equality, including descendants but not unrelated nested names
@@ -1015,7 +1015,7 @@ pub trait StateStore: Send + Sync + Debug {
     /// NotFound. Ranges past EOF and empty ranges return empty bytes.
     fn read_stream(&self, name: &str, range: Range<u64>) -> Result<StreamChunk, StateError>;
 
-    // --- state.json ---
+    // --- versioned object checkpoint ---
 
     /// Capture one immutable checkpoint and read bounded prefixes on this backing.
     /// The read-only observation need not be Send and must be dropped before
@@ -1023,7 +1023,7 @@ pub trait StateStore: Send + Sync + Debug {
     fn observe_checkpoint(&self) -> Result<Box<dyn CheckpointObservation + '_>, StateError>;
 
     /// Read owned, unprojected checkpoint bytes and their version in one observation.
-    /// Does not load history, select another attempt or interpret run semantics.
+    /// Reads this exact backing without reselection, journal replay or field interpretation.
     /// Missing or unreadable checkpoints are errors.
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
 
@@ -1044,7 +1044,7 @@ pub trait StateStore: Send + Sync + Debug {
     /// Conflict changes neither value. Errors may leave a suffix or a visible new
     /// checkpoint; they are never conflicts and do not promise rollback.
     /// Generic blob/stream reads expose raw bytes, including uncommitted suffixes;
-    /// only checkpoint-aware history readers restrict visibility to the boundary.
+    /// callers using checkpoint-bounded reads restrict visibility to their supplied boundary.
     /// Generic mutation of reserved streams must be rejected. Backends map known
     /// [`ReservedStream`] constants by equality, not by inspecting opaque values.
     fn replace_checkpoint_with_append(
@@ -1059,23 +1059,35 @@ pub trait StateStore: Send + Sync + Debug {
     async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError>;
 
     /// Begin a single-use protected handoff for a complete checkpoint and payload.
-    /// Under one writer lock, refuse pending recovery before yielding observations.
-    /// Gremlin alone authorizes the protected identity winner. Installation validates
-    /// current then replacement objects and compares the original exact version before
+    /// Keep protection continuous from protected source observations through the
+    /// authorized decision and installation. Disk acquires its writer lock before
+    /// checking for pending recovery, refuses it before yielding observations, and
+    /// retains the original lock through direct or numbered placement, including
+    /// any immediate failed-precommit settlement. Memory hands off no protected
+    /// observations or lock at construction; installation checks selection, then
+    /// locks data under that selection and retains both protections through placement.
+    /// Only the private publication authorizer can consume this handoff and authorize
+    /// the selected source. Installation validates current then replacement objects
+    /// and compares the original exact version before
     /// presenting the sealed input and physical evidence to single-use authorization.
     /// Its checked result gates installation after any requested exact archive check.
     /// A conflict changes nothing and does not consume recovery.
     /// The supplied checkpoint bytes are installed unchanged; storage never replans.
     /// Success includes durable retirement of the optional reserved deletion. Errors
     /// may be indeterminate or committed and must never be retried implicitly.
+    /// Dropping the unopened handoff releases protection without publication or settlement.
     fn begin_durable_replacement<'a>(
         &'a self,
         replacement: &'a DurableCheckpointReplacement,
     ) -> Result<crate::executor::protected_publication::DurablePublication<'a>, StateError>;
 
     /// Retain protected physical recovery evidence on this exact backing.
-    /// Only Gremlin can interpret and settle it; dropping grants no authority
-    /// and performs no settlement. Protection covers decisions and physical work.
+    /// Only the private recovery authorizer can interpret and settle it; merely
+    /// holding the handoff grants no such authority. Disk retains its original
+    /// writer lock from journal inspection through the authorized decision and any
+    /// physical settlement. Atomic memory installation leaves no pending journal;
+    /// its clean answer holds no lock. Dropping releases any retained protection
+    /// without settlement.
     fn begin_checkpoint_recovery(
         &self,
     ) -> Result<crate::executor::protected_publication::ProtectedRecovery<'_>, StateError>;
@@ -1155,14 +1167,16 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- artifact registry ---
 
-    /// Observe physical base bindings followed by the raw checkpoint, without history,
-    /// recovery or payload probes. Read/decode failures independently contribute empty
-    /// inputs, including on pinned disk. Memory clones both under one data guard.
+    /// Observe physical base bindings followed by the raw checkpoint on this exact
+    /// backing, without reselection, journal replay, recovery, field interpretation
+    /// or payload probes. Read/decode failures independently contribute empty inputs, including
+    /// on pinned disk. Memory clones both under one data guard.
     async fn lookup_inputs(&self) -> BindingInputs;
 
-    /// Observe strict physical base bindings before the optional raw checkpoint.
-    /// Genuine absence contributes empty inputs; malformed or inaccessible present
-    /// inputs remain errors on every backing. No history, recovery or payload probes.
+    /// Observe strict physical base bindings before the optional raw checkpoint on
+    /// this exact backing. Genuine absence contributes empty inputs; malformed or
+    /// inaccessible present inputs remain errors on every backing. No reselection,
+    /// journal replay, recovery, field interpretation or payload probes.
     async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError>;
 
     /// Observe payload inputs paired with this same physical backing.
@@ -1199,16 +1213,19 @@ pub trait StateStore: Send + Sync + Debug {
         self.place_bytes(uri, &bytes).await
     }
 
-    /// Observe one checked base and raw checkpoint for ordinary child seeding.
-    /// Validate `name` as a literal physical key, then `remove_blob`, before reads
-    /// or effects. Keys are nonempty ASCII alphanumerics, `_`, `-` and `.`, with
-    /// no leading dot; adjacent and trailing dots are allowed, without hierarchy
-    /// interpretation. This admits physical components, not logical run identities.
-    /// Retain validated arguments and exact backing in an opaque single-use
-    /// continuation. Source locks never span awaits. Dropping the observation does
-    /// no destination work.
+    /// Observe inputs for copying bindings between namespaces.
+    /// Validate destination `name` as a literal physical key, then `remove_blob` as
+    /// a writable blob name, before reads or effects. Keys are nonempty ASCII
+    /// alphanumerics, `_`, `-` and `.`, with no leading dot; adjacent and trailing
+    /// dots are allowed, without hierarchy interpretation. The destination key is
+    /// checked even if unnamed storage needs no key thereafter.
+    /// Read strict base bindings before the optional raw checkpoint on the exact
+    /// backing. Genuine absence supplies empty inputs; malformed or inaccessible
+    /// present inputs fail. The opaque single-use continuation keeps the exact
+    /// backing and validated inputs needed for the copy. Source locks never span
+    /// awaits. Dropping the unopened observation does no destination work.
     /// Only the executor can select effective bindings and consume the continuation;
-    /// staging neither initializes a checkpoint nor grants initialization authority.
+    /// preparing bindings neither initializes a checkpoint nor grants initialization authority.
     async fn observe_binding_source(
         &self,
         name: &str,
@@ -1216,8 +1233,16 @@ pub trait StateStore: Send + Sync + Debug {
     ) -> Result<BindingSource, Box<dyn std::error::Error>>;
 
     /// Begin protected acquisition on this exact backing without reselection.
-    /// Only Gremlin can settle the paired recovery evidence and consume the
-    /// post-settlement capture. Failure yields no namespace or successor authority.
+    /// Only the private recovery authorizer can interpret and settle the paired
+    /// evidence and consume the continuation that delivers a namespace on this backing;
+    /// holding the handoff grants no settlement authority. Disk retains its original
+    /// writer lock from journal inspection through settlement and subsequent deferred
+    /// capture. Memory checks selection and captures the checkpoint under protection
+    /// before returning a handoff containing a ready namespace with its gate retained;
+    /// the capture's data lock has already been released. Delivery transfers that
+    /// gated namespace. Dropping an unopened handoff releases retained protection
+    /// without settlement or yielding a namespace, even if capture already occurred.
+    /// Failure yields no namespace or successor authority.
     async fn begin_namespace(
         &self,
     ) -> Result<crate::executor::protected_publication::ProtectedNamespace<'_>, StateError>;
@@ -1230,15 +1255,23 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- locality ---
 
-    /// Opaque, human-readable description of the store's state location.
-    /// Not a path — callers must not parse this into a path and perform I/O.
+    /// Independent, nonblank, opaque human-readable label for this backing's state location.
+    /// Rendering creates no entries and is not a presence query. Not a path for I/O;
+    /// no global uniqueness, canonical spelling or persistence is promised.
     fn state_uri_display(&self) -> String;
 
-    /// Opaque, human-readable description of the store's artifact location.
-    /// Not a path — callers must not parse this into a path and perform I/O.
+    /// Independent, nonblank, opaque human-readable label for this backing's artifact location.
+    /// The label differs from the state label and from labels for ordinary blobs at other locations.
+    /// It is not derived from those labels.
+    /// Rendering creates no entries and is not a presence query. Not a path for I/O;
+    /// no global uniqueness, canonical spelling or persistence is promised.
     fn artifact_uri_display(&self) -> String;
 
-    /// Presentation-only description of a named blob on this backing.
-    /// Rendering does not probe presence; callers must not use it for I/O.
+    /// Independent, nonblank, opaque human-readable label for a named blob on this backing.
+    /// Even before publication, distinct ordinary blob locations have distinguishable labels.
+    /// A blob label differs from the state or artifact label when the locations differ.
+    /// Publishing there does not change the label.
+    /// Rendering creates no entries or presence probes. Not a path for I/O;
+    /// no global uniqueness, canonical spelling or persistence is promised.
     fn blob_uri_display(&self, name: &str) -> String;
 }

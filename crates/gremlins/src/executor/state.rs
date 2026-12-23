@@ -1786,6 +1786,14 @@ mod tests {
                         reader.data_uri("artifact://override").await.unwrap(),
                         expected["artifact://override"]
                     );
+                    for name in ["a..b", "a."] {
+                        drop(
+                            source
+                                .observe_binding_source(name, "discard-me")
+                                .await
+                                .unwrap(),
+                        );
+                    }
                     let destination = crate::executor::gremlin::prepare_binding_namespace(
                         source,
                         "gr-binding-child",
