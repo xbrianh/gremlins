@@ -46,7 +46,7 @@ pub(in crate::executor) fn write_closed(directory: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-pub(in crate::executor::state) fn closed_is_file(directory: &Path) -> bool {
+pub(in crate::executor::ownership::state) fn closed_is_file(directory: &Path) -> bool {
     directory.join(MarkerSlot::SLOT_1.blob_name()).is_file()
 }
 

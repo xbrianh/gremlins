@@ -2,9 +2,9 @@
 
 mod writers;
 #[cfg(test)]
-pub(in crate::executor::state) use writers::live_test_lease;
+pub(in crate::executor::ownership::state) use writers::live_test_lease;
 pub(in crate::executor) use writers::storage_work_scope;
-pub(in crate::executor::state) use writers::{check_writer, submit_blocking};
+pub(in crate::executor::ownership::state) use writers::{check_writer, submit_blocking};
 pub use writers::{BlockingWriters, RegisteredCheckpointWriter, WriterLease};
 
 use std::collections::HashMap;
@@ -21,8 +21,8 @@ use crate::artifacts::uri::Uri;
 pub type CancellationToken = Arc<crate::clients::CancelToken>;
 
 /// Physical completion entry shared by live and durable storage operations.
-pub(in crate::executor::state) const FINISHED_MARKER: &str = "finished";
-pub(in crate::executor::state) const RUN_LOG_BLOB: &str = "log";
+pub(in crate::executor::ownership::state) const FINISHED_MARKER: &str = "finished";
+pub(in crate::executor::ownership::state) const RUN_LOG_BLOB: &str = "log";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkerAddress {
@@ -38,7 +38,7 @@ impl MarkerSlot {
     pub(in crate::executor) const SLOT_0: Self = Self(MarkerAddress::Finished);
     pub(in crate::executor) const SLOT_1: Self = Self(MarkerAddress::Closed);
 
-    pub(in crate::executor::state) fn blob_name(self) -> &'static str {
+    pub(in crate::executor::ownership::state) fn blob_name(self) -> &'static str {
         match self.0 {
             MarkerAddress::Finished => FINISHED_MARKER,
             MarkerAddress::Closed => "closed",
@@ -733,14 +733,14 @@ pub trait LockedNamespace: Send {
 ///
 /// Returns `true` for absolute paths (`/…`).
 /// Returns `false` for non-file URIs (`http://`, `s3://`, `data:`, etc.).
-pub(in crate::executor::state) fn is_file_artifact(data_uri: &str) -> bool {
+pub(in crate::executor::ownership::state) fn is_file_artifact(data_uri: &str) -> bool {
     data_uri.starts_with('/')
 }
 
-pub(in crate::executor::state) const BINARY_DATA_URI_PREFIX: &str =
+pub(in crate::executor::ownership::state) const BINARY_DATA_URI_PREFIX: &str =
     "data:application/octet-stream,";
 
-pub(in crate::executor::state) fn decode_binary_data_uri(
+pub(in crate::executor::ownership::state) fn decode_binary_data_uri(
     payload: &str,
 ) -> std::io::Result<Vec<u8>> {
     let invalid =
@@ -870,7 +870,7 @@ pub struct StreamChunk {
 }
 
 /// Name of the replaced JSONL companion that records per-stage token usage.
-pub(in crate::executor::state) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
+pub(in crate::executor::ownership::state) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
 
 // ---------------------------------------------------------------------------
 // Artifact reads
@@ -911,7 +911,7 @@ pub struct PayloadObservation<'a> {
 }
 
 impl<'a> PayloadObservation<'a> {
-    pub(in crate::executor::state) fn new(
+    pub(in crate::executor::ownership::state) fn new(
         inputs: BindingInputs,
         access: &'a dyn PayloadAccess,
     ) -> Self {
@@ -930,7 +930,7 @@ pub struct MetadataObservation<'a> {
 }
 
 impl<'a> MetadataObservation<'a> {
-    pub(in crate::executor::state) fn new(
+    pub(in crate::executor::ownership::state) fn new(
         inputs: BindingInputs,
         access: &'a dyn FileMetadataAccess,
     ) -> Self {

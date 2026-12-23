@@ -120,14 +120,14 @@ pub(in crate::executor) use stage_errors::{
 #[cfg(not(any(test, feature = "store-test-support")))]
 mod discovery;
 #[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor) mod discovery;
+pub(in crate::executor::ownership) mod discovery;
 pub(in crate::executor) use discovery::{protected_source_id, protected_winner};
 pub use discovery::{ChatAttemptSummary, ChatPrefetchReader};
 mod status;
 mod view;
 mod worker_mutations;
 mod workspace;
-pub use super::accounting::UsageLedger;
+pub use crate::executor::accounting::UsageLedger;
 pub use crate::usage::RunUsage;
 pub(crate) use definition_read::definition_bytes_from_store;
 pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
@@ -144,10 +144,6 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
-use super::chat_conversation::{
-    chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
-};
-use super::run::RunCompletion;
 use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
 use crate::clients::execution_input::InputRegistry;
@@ -157,6 +153,10 @@ use crate::core::env_file;
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
+use crate::executor::chat_conversation::{
+    chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
+};
+use crate::executor::run::RunCompletion;
 use crate::executor::state;
 use crate::executor::state::contracts::{
     ArtifactRead, CheckpointSnapshot, CheckpointWrite, MarkerSlot, StateError, StateStore,
@@ -248,7 +248,7 @@ fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn confirmed_store_for_fixture(
+pub(in crate::executor::ownership) fn confirmed_store_for_fixture(
     id: &str,
 ) -> Result<Box<dyn StateStore + Send + Sync>, RunError> {
     let id = validate_gremlin_id(id).map_err(RunError::Message)?;
@@ -577,8 +577,9 @@ pub struct Gremlin {
     /// alive in process until [`Gremlin::init_runtime`] installs it.
     pub(crate) native_definition: Option<StaticDefinition>,
     /// Shared with registered completion so abort cannot drop queued native usage.
-    pub(crate) accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
-    pub(crate) run_log: Option<super::run_log::RunLog>,
+    pub(crate) accounting:
+        Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
+    pub(crate) run_log: Option<crate::executor::run_log::RunLog>,
 }
 
 /// Completed direct execution, retaining its exact backing and temporary resources.
@@ -689,7 +690,7 @@ impl Gremlin {
         ),
     ) {
         let (messages, context, retained) =
-            super::chat_conversation::read_chat_conversation_with_context(
+            crate::executor::chat_conversation::read_chat_conversation_with_context(
                 &ArtifactReader::new(self.state.as_ref()),
                 None,
             )
@@ -783,7 +784,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) async fn saved_chat_conversation(&self, turn: usize) -> String {
-        let uri = super::chat_conversation::conversation_uri(turn);
+        let uri = crate::executor::chat_conversation::conversation_uri(turn);
         super::state::contracts::ArtifactRead::content(
             &ArtifactReader::new(self.state.as_ref()),
             &uri,
@@ -838,9 +839,9 @@ impl TerminalFinish {
 }
 
 enum TerminalMode {
-    Registered(super::run_log::RunLog),
+    Registered(crate::executor::run_log::RunLog),
     Direct {
-        run_log: Option<super::run_log::RunLog>,
+        run_log: Option<crate::executor::run_log::RunLog>,
         accounting_result: Result<(), RunError>,
     },
 }
@@ -850,7 +851,7 @@ pub(in crate::executor) struct ChatTurnCleanup {
     turn: Option<usize>,
     id: GremlinId,
     store: Arc<dyn StateStore + Send + Sync>,
-    accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
+    accounting: Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
 }
 
 impl ChatTurnCleanup {
@@ -884,7 +885,7 @@ impl ChatTurnCleanup {
 pub(in crate::executor) struct TerminalOwner {
     id: GremlinId,
     store: Arc<dyn StateStore + Send + Sync>,
-    accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
+    accounting: Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
     mode: TerminalMode,
 }
 
@@ -902,7 +903,7 @@ impl Gremlin {
     pub(in crate::executor) async fn effective_chat_model(
         session_key: &str,
         parked: Option<&Self>,
-        registry: &super::supervisor::run_registry::RunRegistry,
+        registry: &crate::executor::supervisor::run_registry::RunRegistry,
     ) -> Option<String> {
         if let Some(model) = parked.and_then(|worker| recorded_model_label(worker.state.as_ref())) {
             return Some(model);
@@ -1395,7 +1396,7 @@ fn exit_code(store: &dyn StateStore) -> Option<i32> {
 }
 
 fn usage_ledger(store: &dyn StateStore) -> Result<UsageLedger, StateError> {
-    super::accounting::journal::NativeJournal::snapshot(store)
+    crate::executor::accounting::journal::NativeJournal::snapshot(store)
         .map(|journal| UsageLedger::new(journal.into_records()))
 }
 
@@ -1465,9 +1466,11 @@ impl Gremlin {
                 .is_ok_and(|marker| marker.is_empty())
     }
 
-    pub(in crate::executor) fn install_registered_run_log(&mut self) -> super::run_log::RunLog {
+    pub(in crate::executor) fn install_registered_run_log(
+        &mut self,
+    ) -> crate::executor::run_log::RunLog {
         let subscription = crate::events::subscribe_run(self.id.as_str());
-        let log = super::run_log::RunLog::start(
+        let log = crate::executor::run_log::RunLog::start(
             self.state.clone(),
             self.id.to_string(),
             Some(subscription),
@@ -1476,23 +1479,29 @@ impl Gremlin {
         log
     }
 
-    pub(crate) fn ensure_run_log(&mut self) -> super::run_log::RunLog {
+    pub(crate) fn ensure_run_log(&mut self) -> crate::executor::run_log::RunLog {
         self.run_log
             .get_or_insert_with(|| {
-                super::run_log::RunLog::start(self.state.clone(), self.id.as_str().to_owned(), None)
+                crate::executor::run_log::RunLog::start(
+                    self.state.clone(),
+                    self.id.as_str().to_owned(),
+                    None,
+                )
             })
             .clone()
     }
 
     pub(crate) fn ensure_accounting(
         &mut self,
-    ) -> Result<Arc<super::accounting::AccountingCollector>, super::state::contracts::StateError>
-    {
+    ) -> Result<
+        Arc<crate::executor::accounting::AccountingCollector>,
+        super::state::contracts::StateError,
+    > {
         if let Some(collector) = self.accounting.get() {
             return Ok(collector.clone());
         }
         let log = self.ensure_run_log();
-        let collector = super::accounting::AccountingCollector::start(
+        let collector = crate::executor::accounting::AccountingCollector::start(
             self.id.as_str(),
             self.state.clone(),
             log,
@@ -2633,7 +2642,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "executor::gremlin::tests::claimed_removal_purges_without_running",
+                    "executor::ownership::gremlin::tests::claimed_removal_purges_without_running",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
@@ -2653,7 +2662,9 @@ mod tests {
             }
             fn log(&self, record: &log::Record<'_>) {
                 if self.enabled(record.metadata())
-                    && record.target().starts_with("gremlins::executor::gremlin")
+                    && record
+                        .target()
+                        .starts_with("gremlins::executor::ownership::gremlin")
                 {
                     self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }

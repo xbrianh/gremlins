@@ -17,6 +17,20 @@ Runners orchestrate execution through those operations; they do not accept a sto
 to reconstruct worker policy. Leaf helpers retain narrow `ArtifactRead`/checkout
 inputs for interpolation and output verification.
 
+`gremlin` and `state` are the only children of private `ownership`, a visibility
+boundary with no logic or state. Their public paths remain `executor::gremlin`
+and `executor::state`, including `state::contracts`. Every other executor module
+stays outside that boundary. State owns physical construction, observations,
+resolver selection and consuming handoff; Gremlin owns logical run selection and
+retains backing authority. Backend creation, writable/editable resolution and
+confirmed-opening capture are confined to this subtree, including fixture
+extractors. Catalogue and summary observations remain read-only.
+
+Executor callers use named claimed operations such as `Gremlin::open_claimed`,
+`Gremlin::put_claimed_artifact` and `Gremlin::remove_claimed`, not raw backend acquisition.
+The registry still issues the unique inactive claim; visibility alone is neither
+a reservation nor a claim. Views and projection consumers need no new claims.
+
 ## File map
 
 | File | Role |

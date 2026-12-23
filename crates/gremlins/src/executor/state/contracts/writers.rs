@@ -56,7 +56,7 @@ impl<W> StorageSubmission<W> {
 /// Capture on the submitting task, not the blocking thread. The completion owns
 /// the same hold continuously, but normal delivery unwraps it within state under
 /// the caller's still-active scope. No hold escapes with the returned value.
-pub(in crate::executor::state) async fn submit_blocking<R: Send + 'static>(
+pub(in crate::executor::ownership::state) async fn submit_blocking<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, tokio::task::JoinError> {
     let submission = StorageSubmission {
@@ -89,7 +89,9 @@ impl WriterLease {
     }
 }
 
-pub(in crate::executor::state) fn check_writer(lease: &WriterLease) -> Result<(), StateError> {
+pub(in crate::executor::ownership::state) fn check_writer(
+    lease: &WriterLease,
+) -> Result<(), StateError> {
     if lease.0.is_closed() {
         return Err(StateError::Other("state write cancelled".into()));
     }
@@ -97,7 +99,7 @@ pub(in crate::executor::state) fn check_writer(lease: &WriterLease) -> Result<()
 }
 
 #[cfg(test)]
-pub(in crate::executor::state) fn live_test_lease(
+pub(in crate::executor::ownership::state) fn live_test_lease(
 ) -> (WriterLease, tokio::sync::oneshot::Receiver<()>) {
     let (lease, owner) = tokio::sync::oneshot::channel();
     (WriterLease(lease), owner)
@@ -173,7 +175,7 @@ impl BlockingWriters {
         }
     }
 
-    pub(in crate::executor::state) async fn run<R: Send + 'static>(
+    pub(in crate::executor::ownership::state) async fn run<R: Send + 'static>(
         &self,
         write: impl FnOnce(&WriterLease) -> Result<R, StateError> + Send + 'static,
     ) -> Result<R, StateError> {

@@ -566,7 +566,7 @@ mod tests {
         let stages = vec![sequence("outer", vec![agent])];
         let _sandbox = Sandbox::new();
         let initial = json!({"id":"gr-test", "attempt":"test-0001", "stage":"starting", "model":"openai/true"});
-        let store = state::create("gr-test", initial.as_object().unwrap(), false).unwrap();
+        let store = state::persistent_fixture("gr-test", initial.as_object().unwrap());
         let state = json!({
             "cursor": {"name":"outer", "type":"sequence", "done":true, "iteration":1,"child_index":0},
             "progress_history":[], "progress_history_complete":true,
@@ -612,7 +612,7 @@ mod tests {
         let stages = vec![sequence("outer", vec![exec("target", "true")])];
         let _sandbox = Sandbox::new();
         let initial = json!({"id":"gr-test", "attempt":"test-0001", "stage":"starting", "model":"openai/true"});
-        let store = state::create("gr-test", initial.as_object().unwrap(), false).unwrap();
+        let store = state::persistent_fixture("gr-test", initial.as_object().unwrap());
         let cursor = json!({"name":"outer", "type":"sequence", "done":false, "iteration":1, "child_index":0});
         for state in [
             json!({}),

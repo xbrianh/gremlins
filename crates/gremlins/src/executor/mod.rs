@@ -1,7 +1,14 @@
 //! The executor runtime layer.
 //!
-//! [`state`] owns backing creation and `state.json` I/O; [`gremlin`] owns
-//! the [`gremlin::Gremlin`] handle — id validation, environment resolution,
+//! A private `ownership` parent confines writable backing acquisition to its
+//! two children, publicly available as `executor::gremlin` and `executor::state`.
+//! [`state`] owns physical construction, observations, resolver selection and
+//! handoff; [`gremlin`] owns logical run selection and retains backing authority.
+//! Callers use named claimed operations such as `open_claimed`, `put_claimed_artifact`
+//! and `remove_claimed`; the registry alone issues the inactive claim. Visibility
+//! is not a reservation or claim, and views and projections remain read-only.
+//!
+//! [`gremlin`] owns the [`gremlin::Gremlin`] handle — id validation, environment resolution,
 //! fresh launch, claimed reopening, and claimed child construction. Parallel
 //! retains the destination claim through setup and hands it with the prepared
 //! worker to the issuing registry for registration. [`run`] owns the sequential
@@ -172,7 +179,12 @@ mod checkout;
 pub mod daemon_log_level;
 pub(crate) mod dsl_done;
 pub mod exec_runner;
-pub mod gremlin;
+#[path = "."]
+mod ownership {
+    pub mod gremlin;
+    pub mod state;
+}
+pub use ownership::{gremlin, state};
 pub(crate) mod model_resolution;
 pub mod parallel;
 mod project_guidance;
@@ -187,7 +199,6 @@ pub mod socket;
 pub(crate) mod stage_boundary;
 #[cfg(test)]
 mod stage_invocation_tests;
-pub mod state;
 pub mod supervisor;
 pub mod vars;
 

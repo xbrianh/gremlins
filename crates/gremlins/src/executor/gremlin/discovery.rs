@@ -181,7 +181,7 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
 }
 
 #[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor) fn disk_winner(
+pub(in crate::executor::ownership) fn disk_winner(
     id: &str,
     candidates: impl IntoIterator<Item = state::FamilyObservation>,
 ) -> Option<state::FamilyLocation> {
@@ -189,17 +189,19 @@ pub(in crate::executor) fn disk_winner(
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn required_for_fixture(id: &str) -> Result<Store, StateError> {
+pub(in crate::executor::ownership) fn required_for_fixture(id: &str) -> Result<Store, StateError> {
     required(id)
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn optional_for_fixture(id: &str) -> Result<Option<Store>, StateError> {
+pub(in crate::executor::ownership) fn optional_for_fixture(
+    id: &str,
+) -> Result<Option<Store>, StateError> {
     optional(id)
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn catalogue_evidence() -> Vec<(String, Map<String, Value>)> {
+pub(in crate::executor::ownership) fn catalogue_evidence() -> Vec<(String, Map<String, Value>)> {
     catalogue()
         .into_iter()
         .map(|entry| (entry.id, entry.snapshot))

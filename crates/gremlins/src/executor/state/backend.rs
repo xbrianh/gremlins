@@ -1,4 +1,13 @@
-//! Composition boundary for backend construction and test-only selection.
+//! Physical backend construction, observation and consuming handoff boundary.
+//!
+//! Acquisition is confined to the private `ownership` composition subtree;
+//! public `executor::state` and `executor::gremlin` paths are unchanged. State
+//! owns physical construction, resolver selection and handoff. Gremlin selects
+//! logical runs and retains authority behind named operations such as `open_claimed`,
+//! `put_claimed_artifact` and `remove_claimed`. The registry issues inactive claims;
+//! this visibility boundary neither reserves nor claims a run. Physical candidates
+//! carry no identity or winner policy. Read-only summary and catalogue observations
+//! remain executor-scoped.
 
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -25,7 +34,7 @@ fn resolvers() -> &'static RwLock<BTreeMap<String, Arc<BackendResolver>>> {
 }
 
 /// Create a store using the default backend.
-pub(in crate::executor) fn create(
+pub(in crate::executor::ownership) fn create(
     gremlin_id: &str,
     initial: &Map<String, Value>,
     ephemeral: bool,
@@ -44,19 +53,21 @@ fn open_registered(gremlin_id: &str) -> Option<Result<Option<RegisteredStore>, S
 }
 
 /// Resolve scoped ownership before exposing default physical observations.
-pub(in crate::executor) enum StoreResolution {
+pub(in crate::executor::ownership) enum StoreResolution {
     #[cfg(test)]
     Resolved(Option<Store>),
     Candidates(Box<dyn Iterator<Item = FamilyObservation>>),
 }
 
-pub(in crate::executor) enum EditResolution {
+pub(in crate::executor::ownership) enum EditResolution {
     #[cfg(test)]
     Resolved(Option<Box<dyn EditableCheckpoint>>),
     Candidates(Box<dyn Iterator<Item = (String, Map<String, Value>, EditLocation)>>),
 }
 
-pub(in crate::executor) fn resolve_store(id: &str) -> Result<StoreResolution, StateError> {
+pub(in crate::executor::ownership) fn resolve_store(
+    id: &str,
+) -> Result<StoreResolution, StateError> {
     #[cfg(test)]
     if let Some(owned) = open_registered(id) {
         return Ok(StoreResolution::Resolved(
@@ -66,7 +77,7 @@ pub(in crate::executor) fn resolve_store(id: &str) -> Result<StoreResolution, St
     Ok(StoreResolution::Candidates(family_observations(id)?))
 }
 
-pub(in crate::executor) fn resolve_edit(id: &str) -> Result<EditResolution, StateError> {
+pub(in crate::executor::ownership) fn resolve_edit(id: &str) -> Result<EditResolution, StateError> {
     #[cfg(test)]
     if let Some(owned) = open_registered(id) {
         return Ok(EditResolution::Resolved(
@@ -114,12 +125,13 @@ impl SummaryLocation {
     }
 }
 
-pub(in crate::executor) struct FamilyLocation {
+pub(in crate::executor::ownership) struct FamilyLocation {
     path: PathBuf,
     family: String,
 }
 
-pub(in crate::executor) type FamilyObservation = (String, Map<String, Value>, FamilyLocation);
+pub(in crate::executor::ownership) type FamilyObservation =
+    (String, Map<String, Value>, FamilyLocation);
 
 pub(super) fn family_observations(
     id: &str,
@@ -142,7 +154,7 @@ pub(super) fn family_observations(
 }
 
 impl FamilyLocation {
-    pub(in crate::executor) fn into_store(self) -> Result<Store, StateError> {
+    pub(in crate::executor::ownership) fn into_store(self) -> Result<Store, StateError> {
         Ok(Box::new(self.into_managed_store()))
     }
 
@@ -156,9 +168,9 @@ impl FamilyLocation {
     }
 }
 
-pub(in crate::executor) struct EditLocation(PathBuf);
+pub(in crate::executor::ownership) struct EditLocation(PathBuf);
 impl EditLocation {
-    pub(in crate::executor) fn into_edit(
+    pub(in crate::executor::ownership) fn into_edit(
         self,
     ) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
         Ok(FileSystemStateStore::checkpoint_edit(self.0))
@@ -238,7 +250,7 @@ pub(super) fn register_memory(id: &str, memory: &super::memory_store::MemoryStor
 }
 
 /// An observed backing, whose identity and version are revalidated at handoff.
-pub(in crate::executor) struct OpeningCandidate(OpeningBacking);
+pub(in crate::executor::ownership) struct OpeningCandidate(OpeningBacking);
 
 enum OpeningBacking {
     Filesystem(super::filesystem::OpeningCandidate),
@@ -247,7 +259,9 @@ enum OpeningBacking {
 }
 
 impl OpeningCandidate {
-    pub(in crate::executor) fn checkpoint(&self) -> &super::contracts::CheckpointSnapshot {
+    pub(in crate::executor::ownership) fn checkpoint(
+        &self,
+    ) -> &super::contracts::CheckpointSnapshot {
         match &self.0 {
             OpeningBacking::Filesystem(candidate) => candidate.checkpoint(),
             #[cfg(test)]
@@ -255,7 +269,9 @@ impl OpeningCandidate {
         }
     }
 
-    pub(in crate::executor) fn prepare_handoff(self) -> Result<OpeningHandoff, StateError> {
+    pub(in crate::executor::ownership) fn prepare_handoff(
+        self,
+    ) -> Result<OpeningHandoff, StateError> {
         match self.0 {
             OpeningBacking::Filesystem(candidate) => {
                 let (base, pending) = candidate.prepare_handoff()?;
@@ -267,18 +283,18 @@ impl OpeningCandidate {
     }
 }
 
-/// Physical handoff after the executor has confirmed the observed identity.
-pub(in crate::executor) enum OpeningHandoff {
+/// Physical handoff after Gremlin has confirmed the observed identity.
+pub(in crate::executor::ownership) enum OpeningHandoff {
     #[cfg(test)]
     Ready(Store),
     Capture(HashMap<String, String>, RootCapture),
 }
 
 /// Single-use authority to capture roots on the original observed backing.
-pub(in crate::executor) struct RootCapture(super::filesystem::PendingRootCapture);
+pub(in crate::executor::ownership) struct RootCapture(super::filesystem::PendingRootCapture);
 
 impl RootCapture {
-    pub(in crate::executor) fn finish(
+    pub(in crate::executor::ownership) fn finish(
         self,
         bindings: HashMap<String, String>,
     ) -> Result<Store, StateError> {
@@ -286,7 +302,7 @@ impl RootCapture {
     }
 }
 
-pub(in crate::executor) fn open_candidates(
+pub(in crate::executor::ownership) fn open_candidates(
     id: &str,
 ) -> Box<dyn Iterator<Item = Result<OpeningCandidate, StateError>>> {
     #[cfg(test)]

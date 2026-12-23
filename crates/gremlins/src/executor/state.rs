@@ -1,5 +1,13 @@
 //! Backend-neutral storage contracts, backend selection and private persistence.
 //!
+//! State and Gremlin share a private `ownership` visibility boundary; their public
+//! paths remain `executor::state` and `executor::gremlin`. State owns physical
+//! construction, observations, resolver selection and consuming handoffs. Gremlin
+//! owns logical run selection and retains backing authority. Executor callers use
+//! named operations such as `Gremlin::open_claimed`, `Gremlin::put_claimed_artifact`
+//! and `Gremlin::remove_claimed`; only the registry issues the inactive claim.
+//! Visibility is not a reservation or claim. Read-only physical observations
+//! remain executor-scoped.
 //! Gremlin owns run identity, shared ordinary/protected attempt selection and retained
 //! worker backings; storage enumerates physical observations and creates new stores.
 //! Gremlin's shared winner rule first requires an exact raw string ID match, then
@@ -81,15 +89,16 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 mod backend;
-pub(in crate::executor) use backend::{
-    catalogue_observations, create, open_candidates, resolve_edit, resolve_store, EditResolution,
-    OpeningHandoff, StoreResolution, SummaryRoot,
+pub(in crate::executor) use backend::{catalogue_observations, SummaryRoot};
+pub(super) use backend::{
+    create, open_candidates, resolve_edit, resolve_store, EditResolution, OpeningHandoff,
+    StoreResolution,
 };
 #[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor) use backend::{FamilyLocation, FamilyObservation};
+pub(super) use backend::{FamilyLocation, FamilyObservation};
 mod blob_names;
 mod command_storage;
-pub(super) use blob_names::{
+pub(in crate::executor) use blob_names::{
     checkpoint_entry_present, definition_alias_present, read_checkpoint_bytes,
     read_definition_archive, DiagnosticSlot,
 };

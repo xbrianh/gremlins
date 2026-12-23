@@ -14,16 +14,16 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 #[derive(Debug)]
-pub(in crate::executor::state) struct FileEvidence {
+pub(in crate::executor::ownership::state) struct FileEvidence {
     file: std::fs::File,
 }
 
 #[derive(Debug)]
-pub(in crate::executor::state) struct Pin {
+pub(in crate::executor::ownership::state) struct Pin {
     parent: Arc<OwnedFd>,
     directory: Arc<OwnedFd>,
     parent_path: PathBuf,
-    pub(in crate::executor::state) name: OsString,
+    pub(in crate::executor::ownership::state) name: OsString,
     binding_roots: Option<Arc<BindingRoots>>,
 }
 
@@ -114,7 +114,7 @@ fn capture_alias(path: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
     let _ = path;
     Ok(None)
 }
-pub(in crate::executor::state) fn open_directory(path: &Path) -> io::Result<OwnedFd> {
+pub(in crate::executor::ownership::state) fn open_directory(path: &Path) -> io::Result<OwnedFd> {
     let path = trusted_alias(&absolute_path(path)?);
     let mut directory = fs::open("/", DIRECTORY, Mode::empty())?;
     for component in path.components() {
@@ -365,7 +365,7 @@ impl BindingRoots {
 }
 
 impl Pin {
-    pub(in crate::executor::state) fn capture(path: &Path) -> io::Result<Self> {
+    pub(in crate::executor::ownership::state) fn capture(path: &Path) -> io::Result<Self> {
         let path = absolute_path(path)?;
         let parent_path = path.parent().ok_or_else(stale)?.to_owned();
         let parent = Arc::new(open_directory(&parent_path)?);
@@ -375,7 +375,7 @@ impl Pin {
             path.file_name().ok_or_else(stale)?.to_owned(),
         )
     }
-    pub(in crate::executor::state) fn at(
+    pub(in crate::executor::ownership::state) fn at(
         parent: Arc<OwnedFd>,
         parent_path: PathBuf,
         name: OsString,
@@ -391,10 +391,13 @@ impl Pin {
         pin.validate()?;
         Ok(pin)
     }
-    pub(in crate::executor::state) fn sibling(&self, name: OsString) -> io::Result<Self> {
+    pub(in crate::executor::ownership::state) fn sibling(
+        &self,
+        name: OsString,
+    ) -> io::Result<Self> {
         Self::at(self.parent.clone(), self.parent_path.clone(), name)
     }
-    pub(in crate::executor::state) fn promoted(&self, name: OsString) -> Self {
+    pub(in crate::executor::ownership::state) fn promoted(&self, name: OsString) -> Self {
         Self {
             parent: self.parent.clone(),
             directory: self.directory.clone(),
@@ -403,7 +406,7 @@ impl Pin {
             binding_roots: None,
         }
     }
-    pub(in crate::executor::state) fn validate(&self) -> io::Result<()> {
+    pub(in crate::executor::ownership::state) fn validate(&self) -> io::Result<()> {
         let current_parent = open_directory(&self.parent_path)?;
         if !same(&fs::fstat(&current_parent)?, &fs::fstat(&*self.parent)?) {
             return Err(stale());
@@ -416,7 +419,7 @@ impl Pin {
         }
         Ok(())
     }
-    pub(in crate::executor::state) fn staging_authority(
+    pub(in crate::executor::ownership::state) fn staging_authority(
         &self,
         original_parent: &Path,
     ) -> io::Result<Self> {
@@ -430,7 +433,7 @@ impl Pin {
         pin.validate()?;
         Ok(pin)
     }
-    pub(in crate::executor::state) fn capture_binding_roots(
+    pub(in crate::executor::ownership::state) fn capture_binding_roots(
         &self,
         bindings: &[PathBuf],
     ) -> io::Result<Self> {
@@ -517,11 +520,11 @@ impl Pin {
         })
     }
 
-    pub(in crate::executor::state) fn sync_directory(&self) -> io::Result<()> {
+    pub(in crate::executor::ownership::state) fn sync_directory(&self) -> io::Result<()> {
         fs::fsync(&*self.directory)?;
         Ok(())
     }
-    pub(in crate::executor::state) fn binding_suffix(
+    pub(in crate::executor::ownership::state) fn binding_suffix(
         &self,
         path: &Path,
         logical_root: &Path,
@@ -605,7 +608,10 @@ impl Pin {
     /// Follow links for metadata only, relative to the selected directory.
     /// Unlike blob/script opens, this permits intermediate and final symlinks.
     /// Missing entries remain errors for the caller to handle.
-    pub(in crate::executor::state) fn is_regular_file(&self, child: &Path) -> io::Result<bool> {
+    pub(in crate::executor::ownership::state) fn is_regular_file(
+        &self,
+        child: &Path,
+    ) -> io::Result<bool> {
         if child
             .components()
             .any(|part| !matches!(part, Component::Normal(_)))
@@ -621,7 +627,9 @@ impl Pin {
         Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
     }
 
-    pub(in crate::executor::state) fn entries(&self) -> io::Result<Vec<io::Result<OsString>>> {
+    pub(in crate::executor::ownership::state) fn entries(
+        &self,
+    ) -> io::Result<Vec<io::Result<OsString>>> {
         self.validate()?;
         entries(&self.parent)
     }
@@ -646,7 +654,7 @@ impl Pin {
         }
         Ok((directory, leaf))
     }
-    pub(in crate::executor::state) fn file(
+    pub(in crate::executor::ownership::state) fn file(
         &self,
         name: &str,
         flags: OFlags,
@@ -673,7 +681,7 @@ impl Pin {
         }
         Ok(fd.into())
     }
-    pub(in crate::executor::state) fn observe(
+    pub(in crate::executor::ownership::state) fn observe(
         &self,
         name: &str,
     ) -> io::Result<(Vec<u8>, FileEvidence)> {
@@ -683,7 +691,7 @@ impl Pin {
         self.validate_file_name(name, &file, &metadata)?;
         Ok((bytes, FileEvidence { file }))
     }
-    pub(in crate::executor::state) fn revalidate(
+    pub(in crate::executor::ownership::state) fn revalidate(
         &self,
         evidence: &FileEvidence,
         bytes: &[u8],
@@ -716,12 +724,12 @@ impl Pin {
         }
         Ok(())
     }
-    pub(in crate::executor::state) fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+    pub(in crate::executor::ownership::state) fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.file(name, OFlags::RDONLY)?.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
-    pub(in crate::executor::state) fn try_exists(&self, name: &str) -> io::Result<bool> {
+    pub(in crate::executor::ownership::state) fn try_exists(&self, name: &str) -> io::Result<bool> {
         let (parent, leaf) = match self.containing(name, false) {
             Ok(containing) => containing,
             Err(error) if error.raw_os_error() == Some(rustix::io::Errno::NOENT.raw_os_error()) => {
@@ -736,7 +744,10 @@ impl Pin {
             Err(error) => Err(error.into()),
         }
     }
-    pub(in crate::executor::state) fn optional(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+    pub(in crate::executor::ownership::state) fn optional(
+        &self,
+        name: &str,
+    ) -> io::Result<Option<Vec<u8>>> {
         match self.read(name) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -749,7 +760,11 @@ impl Pin {
             Err(error) => Err(error),
         }
     }
-    pub(in crate::executor::state) fn publish(&self, name: &str, bytes: &[u8]) -> io::Result<bool> {
+    pub(in crate::executor::ownership::state) fn publish(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> io::Result<bool> {
         let (parent, leaf) = self.containing(name, true)?;
         let (mut file, mut temporary) = loop {
             let name = OsString::from(format!(
@@ -803,7 +818,10 @@ impl Pin {
             Err(error) => Err(error.into()),
         }
     }
-    pub(in crate::executor::state) fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+    pub(in crate::executor::ownership::state) fn list(
+        &self,
+        prefix: &str,
+    ) -> io::Result<Vec<String>> {
         let (complete, partial) = prefix
             .rsplit_once('/')
             .map_or(("", prefix), |(base, tail)| (base, tail));
@@ -828,11 +846,11 @@ impl Pin {
         names.sort();
         Ok(names)
     }
-    pub(in crate::executor::state) fn remove(&self) -> io::Result<()> {
+    pub(in crate::executor::ownership::state) fn remove(&self) -> io::Result<()> {
         self.validate()?;
         self.remove_validated()
     }
-    pub(in crate::executor::state) fn remove_validated(&self) -> io::Result<()> {
+    pub(in crate::executor::ownership::state) fn remove_validated(&self) -> io::Result<()> {
         clear(&self.directory)?;
         self.validate()?;
         fs::unlinkat(&*self.parent, &self.name, AtFlags::REMOVEDIR)?;
@@ -926,7 +944,7 @@ fn clear(directory: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-pub(in crate::executor::state) fn entries(
+pub(in crate::executor::ownership::state) fn entries(
     directory: &OwnedFd,
 ) -> io::Result<Vec<io::Result<OsString>>> {
     let fresh = fs::openat(directory, ".", DIRECTORY, Mode::empty())?;
@@ -962,7 +980,7 @@ fn stable_read(file: &mut std::fs::File) -> io::Result<(Vec<u8>, std::fs::Metada
     Ok((bytes, after))
 }
 
-pub(in crate::executor::state) struct TemporaryRoot {
+pub(in crate::executor::ownership::state) struct TemporaryRoot {
     path: PathBuf,
     pin: Arc<Pin>,
 }
