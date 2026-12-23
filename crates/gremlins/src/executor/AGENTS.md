@@ -245,11 +245,20 @@ lock-release fixtures stay in `state/durable`, with no file or guard escaping.
 The feature-only compact-usage listing bridge installs its fixed record through
 persistent creation and returns no storage authority or completion marker.
 
-State resolves scoped test ownership before default validation and enumeration,
-releasing the resolver lock before invocation. Owned presence transfers that exact
-capability; owned absence or error is final, even with usable disk evidence.
-Unowned requests alone reach physical enumeration. Ordinary store handoff retains
-managed family authority and captures deletion failures without rejecting reads;
+Gremlin owns logical ID syntax: nonempty dot-separated segments of ASCII letters,
+digits, underscores or hyphens, preserved verbatim. Syntax proves neither ownership
+nor permission. State independently admits literal physical keys: nonempty ASCII
+alphanumerics, underscores, hyphens and dots, with leading dots reserved for hidden
+entries. Adjacent and trailing dots are safe physical bytes, not valid logical IDs.
+
+State snapshots scoped test resolvers and releases the lock before invoking them
+once in order. Owned presence transfers that exact capability; owned absence or
+error is final, even with usable disk evidence. Unowned requests return opaque,
+single-use store or edit family requests bound to the same borrowed key. Gremlin
+checks logical syntax only on that default branch, before consuming the request
+to start physical enumeration, including root capture or provisioning. Ordinary
+store handoff retains managed family authority and captures deletion failures
+without rejecting reads;
 editable handoff has no namespace authority and cannot yield a general store.
 Confirmed purge remains a separate pinned observation and handoff protocol.
 
@@ -735,9 +744,11 @@ remain unregistered. Preserve launch-only substitution, shell quoting, pre-creat
 parents and normalized-name conflict checks. Later consumers use artifact bindings,
 never saved slot paths. Storage only places bytes or copies files.
 
-Ordinary child seeding belongs to private `gremlin/binding_edits.rs`. Storage's
-required `StateStore::observe_binding_source` validates the child name then removal
-blob name before reads or effects. Its opaque `BindingSource` owns one strict base
+Ordinary child seeding belongs to private `gremlin/binding_edits.rs`, which checks
+logical destination syntax before observation. Storage's required
+`StateStore::observe_binding_source` independently validates the physical destination
+key, then removal blob name before reads or effects. Raw observation grants no
+staging authority. Its opaque `BindingSource` owns one strict base
 and raw checkpoint pair with a single-use physical continuation. Disk reads the
 strict base before the optional checkpoint; memory decodes them in that order under
 one data guard. Only genuine checkpoint absence supplies an empty object; malformed

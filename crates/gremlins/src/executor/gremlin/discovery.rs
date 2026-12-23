@@ -1,4 +1,5 @@
-//! Gremlin's shared persisted identity winner and separate catalogue policy.
+//! Logical request admission after scoped resolution, persisted identity selection,
+//! and separate catalogue policy. Default enumeration starts only after validation.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -115,9 +116,12 @@ pub(super) fn optional(id: &str) -> Result<Option<Store>, StateError> {
     match state::resolve_store(id)? {
         #[cfg(test)]
         state::StoreResolution::Resolved(store) => Ok(store),
-        state::StoreResolution::Candidates(candidates) => winner(id, candidates)
-            .map(|location| location.into_store())
-            .transpose(),
+        state::StoreResolution::Default(request) => {
+            super::check_gremlin_id(id)?;
+            winner(id, request.candidates()?)
+                .map(|location| location.into_store())
+                .transpose()
+        }
     }
 }
 
@@ -125,10 +129,13 @@ pub(super) fn editable(id: &str) -> Result<Option<Box<dyn EditableCheckpoint>>, 
     match state::resolve_edit(id)? {
         #[cfg(test)]
         state::EditResolution::Resolved(edit) => Ok(edit),
-        state::EditResolution::Candidates(candidates) => match winner(id, candidates) {
-            Some(location) => location.into_edit(),
-            None => Ok(None),
-        },
+        state::EditResolution::Default(request) => {
+            super::check_gremlin_id(id)?;
+            match winner(id, request.candidates()?) {
+                Some(location) => location.into_edit(),
+                None => Ok(None),
+            }
+        }
     }
 }
 

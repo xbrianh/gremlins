@@ -1,7 +1,7 @@
 //! Opaque physical interventions for cross-crate replay fixtures.
 use std::{fs, io::Write, path::PathBuf};
 
-use super::{attempt_dir_path, contracts::RUN_LOG_BLOB, validate_gremlin_id_format};
+use super::{attempt_dir_path, contracts::RUN_LOG_BLOB, validate_namespace_key};
 
 struct AppendWriter(fs::File);
 
@@ -89,7 +89,7 @@ pub(crate) fn seed(id: &str, checkpoint: &[u8]) -> ReplayLog {
     log
 }
 
-pub(super) fn require_sandbox() {
+pub(crate) fn require_sandbox() {
     let root =
         std::env::var("GREMLINS_SANDBOX_ROOT").expect("replay fixture requires a UTF-8 sandbox");
     assert!(
@@ -100,7 +100,7 @@ pub(super) fn require_sandbox() {
 
 fn capture(id: &str) -> ReplayLog {
     require_sandbox();
-    validate_gremlin_id_format(id).unwrap();
+    validate_namespace_key(id).unwrap();
     ReplayLog {
         directory: std::path::absolute(attempt_dir_path(id, 1)).unwrap(),
     }
@@ -168,7 +168,7 @@ fn reserve(prefix: &str) -> (String, ReplayReservation) {
         .to_str()
         .unwrap()
         .to_owned();
-    validate_gremlin_id_format(&id).unwrap();
+    validate_namespace_key(&id).unwrap();
     let directory = root.join(format!("{id}-0001"));
     fs::create_dir(&directory).unwrap();
     (
@@ -203,7 +203,7 @@ impl RunReplayLog {
 
 pub(crate) fn capture_run(id: &str, log: PathBuf) -> RunReplayLog {
     require_sandbox();
-    validate_gremlin_id_format(id).unwrap();
+    validate_namespace_key(id).unwrap();
     assert_eq!(log, attempt_dir_path(id, 1).join(RUN_LOG_BLOB));
     RunReplayLog {
         log: std::path::absolute(log).unwrap(),

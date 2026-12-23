@@ -97,29 +97,6 @@ fn replace_checkpoint_locked(
     Ok(CheckpointWrite::Applied)
 }
 
-/// Validate that a gremlin id conforms to the format rules.
-///
-/// Accepts only `.` hierarchy separators between `[A-Za-z0-9_-]+`
-/// components. Empty components, colons, and other characters are rejected.
-/// Valid ids are safe as raw filesystem path components.
-///
-/// Shared validation for storage creation/selection and
-/// [`crate::executor::gremlin::validate_gremlin_id`]; Gremlin owns run identity.
-pub(crate) fn validate_gremlin_id_format(id: &str) -> Result<(), StateError> {
-    if !id
-        .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
-        .all(|comp| {
-            !comp.is_empty()
-                && comp
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-    {
-        return Err(StateError::Other(format!("invalid gremlin id {id:?}")));
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // StateRoot — backing ownership and lifecycle
 // ---------------------------------------------------------------------------
@@ -248,7 +225,7 @@ impl FileSystemStateStore {
         initial: &Map<String, Value>,
         ephemeral: bool,
     ) -> Result<Self, StateError> {
-        validate_gremlin_id_format(gremlin_id)?;
+        super::validate_namespace_key(gremlin_id)?;
         let root = if ephemeral {
             StateRoot::Temp(Arc::new(TemporaryRoot::new(tempfile::TempDir::new()?)?))
         } else {
@@ -648,7 +625,7 @@ impl StateStore for FileSystemStateStore {
         name: &str,
         remove_blob: &str,
     ) -> Result<super::contracts::BindingSource, Box<dyn std::error::Error>> {
-        validate_gremlin_id_format(name)?;
+        super::validate_namespace_key(name)?;
         validate_blob_write_name(remove_blob)?;
         let (base, checkpoint) = self.read_binding_source().await?;
         let source = Self {

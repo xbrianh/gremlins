@@ -13,12 +13,12 @@ use super::{
     blob_names::replacement_blob_name,
     contracts::{ReservedBlob, RUN_LOG_BLOB},
     replay_fixture::require_sandbox,
-    validate_gremlin_id_format,
+    validate_namespace_key,
 };
 
 fn first_entry(id: &str) -> PathBuf {
     require_sandbox();
-    validate_gremlin_id_format(id).expect("valid Watch fixture ID");
+    validate_namespace_key(id).expect("valid Watch fixture ID");
     attempt_dir_path(id, 1)
 }
 

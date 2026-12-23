@@ -67,6 +67,7 @@ pub(in crate::executor) async fn prepare_binding_namespace(
     source: &dyn StateStore,
     name: &str,
 ) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>> {
+    super::check_gremlin_id(name)?;
     let (mut bindings, checkpoint, stage) = super::FINISHED_SLOT
         .observe_binding_source(source, name)
         .await?

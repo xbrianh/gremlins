@@ -332,10 +332,8 @@ fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<WorkDir> {
 
 /// A validated gremlin id.
 ///
-/// The only way to obtain one is [`validate_gremlin_id`], so a `GremlinId` in
-/// hand is proof that the value is safe for use as a path component without
-/// encoding: each dot-separated component is `[A-Za-z0-9_-]+`. The string is
-/// never empty, never starts or ends with `.`, and never contains `..` or `:`.
+/// Each dot-separated segment is `[A-Za-z0-9_-]+`, with spelling preserved.
+/// Validation proves logical syntax only, not ownership or permission.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GremlinId(String);
 
@@ -370,9 +368,30 @@ impl std::fmt::Display for GremlinId {
 /// Leading, trailing, and consecutive dots are rejected, as are colons and
 /// the empty string.
 pub fn validate_gremlin_id(id: &str) -> Result<GremlinId, String> {
-    state::validate_gremlin_id_format(id)
+    check_gremlin_id(id)
         .map_err(|e| format!("gremlin_id contains illegal characters: {id:?}: {e}"))?;
     Ok(GremlinId(id.to_string()))
+}
+
+fn check_gremlin_id(id: &str) -> Result<(), StateError> {
+    if id
+        .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
+        .all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+    {
+        Ok(())
+    } else {
+        Err(StateError::Other(format!("invalid gremlin id {id:?}")))
+    }
+}
+
+#[cfg(feature = "store-test-support")]
+pub(crate) fn check_fixture_gremlin_id(id: &str) -> Result<(), StateError> {
+    check_gremlin_id(id)
 }
 
 /// Run-owned settings and environment needed by the run loop.
@@ -2248,21 +2267,37 @@ mod tests {
 
     #[test]
     fn gremlin_id_cases() {
-        let cases: [(&str, &[&str], bool); 7] = [
-            ("accepts_safe_ids", &["abc", "a-b_c9", "A1", "a.b"], true),
+        let cases: [(&str, &[&str], bool); 6] = [
+            (
+                "accepts_safe_ids",
+                &["abc", "a-b_c9", "A1", "a.b", "_", "a-0001"],
+                true,
+            ),
             (
                 "rejects_traversal_and_junk",
-                &["", "..", "a..b", "a/b", "a b", ".a", "a."],
+                &[
+                    "", ".", "..", "a..b", "a/b", "a\\b", "a b", ".a", "a.", "a=b", "é", "a\nb",
+                ],
                 false,
             ),
             (
                 "accepts_hierarchical_ids",
-                &["parent.child", "a.b.c", "plan.build", "x.x.x.x"],
+                &[
+                    "parent.child",
+                    "a.b.c",
+                    "plan.build",
+                    "x.x.x.x",
+                    "parent.group.child",
+                    "P.C",
+                    "parent.0001",
+                ],
                 true,
             ),
             (
                 "rejects_colon_at_boundaries_or_doubled",
-                &[":bad", "bad:", "a::b", ":", "a:b::c"],
+                &[
+                    ":bad", "bad:", "a::b", ":", "a:b::c", ":a", "a:", "a.:b", "a:.b",
+                ],
                 false,
             ),
             (
@@ -2270,7 +2305,6 @@ mod tests {
                 &["a:..:b", "..:a", "a:.."],
                 false,
             ),
-            ("rejects_empty_component", &[".a", "a..b", "a."], false),
             ("rejects_colon_ids", &["P:C", "a:b:c", "a.b:c"], false),
         ];
         for (name, ids, accepted) in cases {
@@ -2281,9 +2315,10 @@ mod tests {
                     assert_eq!(validated.as_str(), id, "{name}: {id:?}");
                 } else {
                     let error = validate_gremlin_id(id).expect_err(&format!("{name}: {id:?}"));
-                    assert!(
-                        error.contains(&format!("{id:?}")),
-                        "{name}: message should name the id {id:?}: {error}"
+                    assert_eq!(
+                        error,
+                        format!("gremlin_id contains illegal characters: {id:?}: invalid gremlin id {id:?}"),
+                        "{name}: {id:?}"
                     );
                 }
             }

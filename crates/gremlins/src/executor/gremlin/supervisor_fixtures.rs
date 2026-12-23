@@ -77,6 +77,7 @@ impl Gremlin {
         workspace: &Path,
         marker: &Path,
     ) -> AttemptPin {
+        super::check_gremlin_id(id).unwrap();
         let initial = json!({"id": id, "status": "stopped", "workdir": workspace});
         let state = state::create(id, initial.as_object().unwrap(), false).unwrap();
         let pin = AttemptPin::select(id);

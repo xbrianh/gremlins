@@ -1200,9 +1200,13 @@ pub trait StateStore: Send + Sync + Debug {
     }
 
     /// Observe one checked base and raw checkpoint for ordinary child seeding.
-    /// Validate `name` then `remove_blob` before reads or effects; retain validated
-    /// arguments and exact backing in an opaque single-use continuation. Source
-    /// locks never span awaits. Dropping the observation does no destination work.
+    /// Validate `name` as a literal physical key, then `remove_blob`, before reads
+    /// or effects. Keys are nonempty ASCII alphanumerics, `_`, `-` and `.`, with
+    /// no leading dot; adjacent and trailing dots are allowed, without hierarchy
+    /// interpretation. This admits physical components, not logical run identities.
+    /// Retain validated arguments and exact backing in an opaque single-use
+    /// continuation. Source locks never span awaits. Dropping the observation does
+    /// no destination work.
     /// Only the executor can select effective bindings and consume the continuation;
     /// staging neither initializes a checkpoint nor grants initialization authority.
     async fn observe_binding_source(

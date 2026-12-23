@@ -3,7 +3,7 @@ use super::{
     blob_names::definition_archive_name,
     contracts::{MarkerSlot, FINISHED_MARKER, RUN_LOG_BLOB},
     marker_fixture::write_finished_marker,
-    validate_gremlin_id_format,
+    validate_namespace_key,
 };
 use std::{fmt, fs, io, path::PathBuf};
 use tempfile::TempDir;
@@ -15,7 +15,7 @@ pub(crate) struct Location<'a> {
 
 impl<'a> Location<'a> {
     pub(crate) fn first(root: &'a TempDir, id: &str) -> Self {
-        validate_gremlin_id_format(id).unwrap();
+        validate_namespace_key(id).unwrap();
         Self {
             _root: root,
             directory: root.path().join("state").join(format!("{id}-0001")),

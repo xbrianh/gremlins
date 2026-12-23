@@ -12,6 +12,9 @@
 //! worker backings; storage enumerates physical observations and creates new stores.
 //! Gremlin's shared winner rule first requires an exact raw string ID match, then
 //! compares full keys by Rust string order, replacing only on strict increase.
+//! State admits literal physical keys using a nonempty ASCII alphanumeric, `_`,
+//! `-`, `.` allowlist, reserving leading dots for hidden entries. It does not
+//! interpret hierarchy; Gremlin independently owns logical syntax and diagnostics.
 //! Storage has no protected ID or winner policy. Worker authority stays private
 //! to Gremlin, which retains its selected backing for deferred work.
 //! Consumers import backend-neutral types from [`contracts`]; filesystem roots, raw
@@ -158,8 +161,8 @@ pub(crate) mod prefetch_fixture;
 mod replay_fixture;
 #[cfg(feature = "store-test-support")]
 pub(crate) use replay_fixture::{
-    capture_reconnect, capture_run, reserve_arrival, reserve_failure, seed as seed_replay,
-    seed_completed, seed_deleted, seed_unfinished,
+    capture_reconnect, capture_run, require_sandbox as require_replay_sandbox, reserve_arrival,
+    reserve_failure, seed as seed_replay, seed_completed, seed_deleted, seed_unfinished,
 };
 #[cfg(feature = "store-test-support")]
 pub(crate) mod replay_types {
@@ -187,7 +190,6 @@ pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attemp
 #[cfg(feature = "store-test-support")]
 pub(crate) use durable::{write_first_entry_finished_marker, write_first_entry_record};
 pub use fields::now_stamp;
-pub(crate) use filesystem::validate_gremlin_id_format;
 #[cfg(test)]
 use filesystem::FileSystemStateStore;
 #[cfg(test)]
@@ -241,6 +243,20 @@ mod resume_history_fixture;
 #[cfg(test)]
 pub(in crate::executor) use resume_history_fixture::AttemptPin;
 mod revision;
+
+fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
+    if key.is_empty()
+        || key.starts_with('.')
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(contracts::StateError::Other(format!(
+            "invalid namespace key {key:?}"
+        )));
+    }
+    Ok(())
+}
 
 fn encode_registry(registry: HashMap<String, String>) -> Result<Vec<u8>, contracts::StateError> {
     let object: Map<String, Value> = registry
@@ -515,23 +531,6 @@ mod tests {
         )
         .unwrap();
         sf
-    }
-
-    // -----------------------------------------------------------------------
-    // Gremlin id validation
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn gremlin_id_components_accept_only_dot_hierarchies() {
-        for id in ["parent.group.child", "a-b_c9", "P.C", "a.b.c"] {
-            assert!(validate_gremlin_id_format(id).is_ok(), "{id:?}");
-        }
-        for id in [
-            "", ".", "..", ".a", "a.", "a..b", ":a", "a:", "a::b", "a.:b", "a:.b", "a/b", "a\\b",
-            "a=b", "a b", "é", "a\nb", "P:C", "a:b:c", "a.b:c",
-        ] {
-            assert!(validate_gremlin_id_format(id).is_err(), "{id:?}");
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -2998,9 +2997,9 @@ mod tests {
         stage_error_clear(&store, "historical").unwrap();
         stage_error_clear(&store, "historical").unwrap();
         assert!(stage_error_read(&store, "historical").unwrap().is_none());
-        let _registration = backend::register_memory("virtual-only", &store);
+        let _registration = backend::register_memory("virtual:only", &store);
         let opened =
-            crate::executor::gremlin::discovery::required_for_fixture("virtual-only").unwrap();
+            crate::executor::gremlin::discovery::required_for_fixture("virtual:only").unwrap();
         assert_eq!(
             stage_error_current(opened.as_ref()).unwrap()["detail"],
             "structured bail"

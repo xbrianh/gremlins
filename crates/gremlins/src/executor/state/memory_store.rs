@@ -1013,7 +1013,7 @@ impl StateStore for MemoryStore {
         name: &str,
         remove_blob: &str,
     ) -> Result<super::contracts::BindingSource, Box<dyn std::error::Error>> {
-        super::validate_gremlin_id_format(name)?;
+        super::validate_namespace_key(name)?;
         blob_names::validate_blob_write_name(remove_blob)?;
         let (base, checkpoint) = {
             let data = self.0.lock().unwrap();

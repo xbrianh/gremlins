@@ -94,6 +94,8 @@ pub use crate::executor::state::replay_types::{ReplayCleanup, ReplayLog, RunRepl
 
 /// Overwrite only the requested identity checkpoint in the configured sandbox.
 pub fn seed_replay_log(id: &str) -> ReplayLog {
+    crate::executor::state::require_replay_sandbox();
+    crate::executor::gremlin::check_fixture_gremlin_id(id).unwrap();
     seed_replay_checkpoint(id, json!({"id": id}))
 }
 
@@ -129,6 +131,7 @@ pub fn seed_completed_replay() -> (ReplayLog, ReplayCleanup) {
 /// Reserve a unique arrival scenario and seed its unfinished checkpoint.
 pub fn reserve_replay_arrival() -> (String, ReplayCleanup) {
     let (id, reservation) = crate::executor::state::reserve_arrival();
+    crate::executor::gremlin::check_fixture_gremlin_id(&id).unwrap();
     let cleanup =
         reservation.seed(&serde_json::to_vec(&json!({"id":id,"exit_code":null})).unwrap());
     (id, cleanup)
@@ -137,6 +140,7 @@ pub fn reserve_replay_arrival() -> (String, ReplayCleanup) {
 /// Reserve a unique read-failure scenario and seed its unfinished checkpoint.
 pub fn reserve_replay_failure() -> (String, ReplayCleanup) {
     let (id, reservation) = crate::executor::state::reserve_failure();
+    crate::executor::gremlin::check_fixture_gremlin_id(&id).unwrap();
     let cleanup =
         reservation.seed(&serde_json::to_vec(&json!({"id":id,"exit_code":null})).unwrap());
     (id, cleanup)
@@ -435,6 +439,7 @@ pub struct CliChatObservation<'a> {
 }
 
 pub fn capture_cli_chat<'a>(root: &'a TempDir, id: &str) -> CliChatObservation<'a> {
+    crate::executor::gremlin::check_fixture_gremlin_id(id).unwrap();
     CliChatObservation {
         location: cli_fixture::Location::first(root, id),
     }
@@ -468,6 +473,7 @@ pub struct CliLevelObservation<'a> {
 }
 
 pub fn capture_cli_level<'a>(root: &'a TempDir, id: &str) -> CliLevelObservation<'a> {
+    crate::executor::gremlin::check_fixture_gremlin_id(id).unwrap();
     CliLevelObservation {
         location: cli_fixture::Location::first(root, id),
     }

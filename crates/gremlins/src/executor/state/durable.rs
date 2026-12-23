@@ -287,7 +287,7 @@ pub(super) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
 
 /// Exclusively create the first entry of a validated persisted family.
 pub(in crate::executor) fn create_first_entry(key: &str) -> std::io::Result<()> {
-    super::filesystem::validate_gremlin_id_format(key).map_err(|error| {
+    super::validate_namespace_key(key).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
     })?;
     std::fs::create_dir(attempt_dir_path(key, 1))

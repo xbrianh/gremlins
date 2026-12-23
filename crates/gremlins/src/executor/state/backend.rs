@@ -6,8 +6,11 @@
 //! logical runs and retains authority behind named operations such as `open_claimed`,
 //! `put_claimed_artifact` and `remove_claimed`. The registry issues inactive claims;
 //! this visibility boundary neither reserves nor claims a run. Physical candidates
-//! carry no identity or winner policy. Read-only summary and catalogue observations
-//! remain executor-scoped.
+//! carry no identity or winner policy. Ordinary resolution returns scoped ownership
+//! or a single-use default family request without capturing roots. Gremlin checks
+//! logical syntax before consuming that request; state independently checks physical
+//! keys before enumeration. Read-only summary and catalogue observations remain
+//! executor-scoped.
 
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -53,41 +56,64 @@ fn open_registered(gremlin_id: &str) -> Option<Result<Option<RegisteredStore>, S
 }
 
 /// Resolve scoped ownership before exposing default physical observations.
-pub(in crate::executor::ownership) enum StoreResolution {
+pub(in crate::executor::ownership) enum StoreResolution<'a> {
     #[cfg(test)]
     Resolved(Option<Store>),
-    Candidates(Box<dyn Iterator<Item = FamilyObservation>>),
+    Default(DefaultStoreFamily<'a>),
 }
 
-pub(in crate::executor::ownership) enum EditResolution {
+pub(in crate::executor::ownership) enum EditResolution<'a> {
     #[cfg(test)]
     Resolved(Option<Box<dyn EditableCheckpoint>>),
-    Candidates(Box<dyn Iterator<Item = (String, Map<String, Value>, EditLocation)>>),
+    Default(DefaultEditFamily<'a>),
 }
 
 pub(in crate::executor::ownership) fn resolve_store(
     id: &str,
-) -> Result<StoreResolution, StateError> {
+) -> Result<StoreResolution<'_>, StateError> {
     #[cfg(test)]
     if let Some(owned) = open_registered(id) {
         return Ok(StoreResolution::Resolved(
             owned?.map(RegisteredStore::erase),
         ));
     }
-    Ok(StoreResolution::Candidates(family_observations(id)?))
+    Ok(StoreResolution::Default(DefaultStoreFamily(id)))
 }
 
-pub(in crate::executor::ownership) fn resolve_edit(id: &str) -> Result<EditResolution, StateError> {
+pub(in crate::executor::ownership) fn resolve_edit(
+    id: &str,
+) -> Result<EditResolution<'_>, StateError> {
     #[cfg(test)]
     if let Some(owned) = open_registered(id) {
         return Ok(EditResolution::Resolved(
             owned?.and_then(RegisteredStore::editable),
         ));
     }
-    Ok(EditResolution::Candidates(Box::new(
-        family_observations(id)?
-            .map(|(key, raw, location)| (key, raw, EditLocation(location.path))),
-    )))
+    Ok(EditResolution::Default(DefaultEditFamily(id)))
+}
+
+/// A single-use default request bound to the resolver's borrowed storage key.
+pub(in crate::executor::ownership) struct DefaultStoreFamily<'a>(&'a str);
+
+impl DefaultStoreFamily<'_> {
+    pub(in crate::executor::ownership) fn candidates(
+        self,
+    ) -> Result<Box<dyn Iterator<Item = FamilyObservation>>, StateError> {
+        family_observations(self.0)
+    }
+}
+
+/// Editable requests cannot be upgraded to a store capability.
+pub(in crate::executor::ownership) struct DefaultEditFamily<'a>(&'a str);
+
+impl DefaultEditFamily<'_> {
+    pub(in crate::executor::ownership) fn candidates(
+        self,
+    ) -> Result<Box<dyn Iterator<Item = EditObservation>>, StateError> {
+        Ok(Box::new(family_observations(self.0)?.map(
+            |(key, raw, location)| (key, raw, EditLocation(location.path)),
+        )))
+    }
 }
 
 /// Configured disk spelling captured once, without pinning its contents.
@@ -136,7 +162,7 @@ pub(in crate::executor::ownership) type FamilyObservation =
 pub(super) fn family_observations(
     id: &str,
 ) -> Result<Box<dyn Iterator<Item = FamilyObservation>>, StateError> {
-    super::filesystem::validate_gremlin_id_format(id)?;
+    super::validate_namespace_key(id)?;
     let family = id.to_owned();
     Ok(Box::new(super::durable::physical_family(id).map(
         move |(key, path)| {
@@ -167,6 +193,9 @@ impl FamilyLocation {
         self.path
     }
 }
+
+pub(in crate::executor::ownership) type EditObservation =
+    (String, Map<String, Value>, EditLocation);
 
 pub(in crate::executor::ownership) struct EditLocation(PathBuf);
 impl EditLocation {
