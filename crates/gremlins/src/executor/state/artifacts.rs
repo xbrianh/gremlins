@@ -8,14 +8,33 @@ use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// Decode the base bindings under the destination's registry writer lock.
 pub(super) fn read_base_registry(path: &Path) -> Result<HashMap<String, String>, StateError> {
-    match read_optional_bytes(path)? {
-        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        None => Ok(HashMap::new()),
-    }
+    decode_base_registry(read_optional_bytes(path)?.as_deref())
+}
+
+pub(super) fn decode_base_registry(
+    bytes: Option<&[u8]>,
+) -> Result<HashMap<String, String>, StateError> {
+    Ok(bytes
+        .map(serde_json::from_slice)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(super) fn decode_namespace_registry(
+    mut registry: HashMap<String, String>,
+    checkpoint: Option<&[u8]>,
+) -> Result<HashMap<String, String>, StateError> {
+    let checkpoint = checkpoint
+        .map(serde_json::from_slice)
+        .transpose()?
+        .unwrap_or_default();
+    bindings::merge_outputs(&checkpoint, &mut registry);
+    Ok(registry)
 }
 
 fn read_optional_checkpoint(path: &Path) -> Result<Map<String, Value>, StateError> {
@@ -38,6 +57,13 @@ pub(super) async fn read_bound_path_bytes(
     Ok(tokio::fs::read(&path).await?)
 }
 
+pub(super) fn regular_or_missing(result: std::io::Result<bool>) -> std::io::Result<bool> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result,
+    }
+}
+
 pub(super) async fn bound_regular_files(
     keys: &[String],
     registry: &HashMap<String, String>,
@@ -47,13 +73,8 @@ pub(super) async fn bound_regular_files(
         let Some(path) = registry.get(key) else {
             continue;
         };
-        match tokio::fs::metadata(path).await {
-            Ok(meta) if meta.is_file() => {
-                present.insert(key.clone());
-            }
-            Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(Box::new(e)),
+        if regular_or_missing(tokio::fs::metadata(path).await.map(|meta| meta.is_file()))? {
+            present.insert(key.clone());
         }
     }
     Ok(present)
@@ -125,7 +146,8 @@ impl FileSystemStateStore {
     /// absent or unparseable (logging the reason).
     pub(super) async fn read_registry_json(&self) -> HashMap<String, String> {
         let rp = self.registry_path();
-        let mut registry = match tokio::fs::read_to_string(&rp).await {
+        let contents = self.registry_text().await;
+        let mut registry = match contents {
             Ok(content) => match serde_json::from_str::<HashMap<String, String>>(&content) {
                 Ok(data) => data,
                 Err(e) => {
@@ -287,7 +309,30 @@ impl FileSystemStateStore {
         &self,
         key: &str,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let binding = self.data_uri(key).await?;
+        let binding = self
+            .payload_binding(key)
+            .await?
+            .ok_or_else(|| MissingArtifact {
+                key: key.to_owned(),
+            })?;
+        let local = (|| -> std::io::Result<Option<Vec<u8>>> {
+            let Some(mut file) = self.open_local_binding(Path::new(&binding))? else {
+                return Ok(None);
+            };
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(Some(bytes))
+        })();
+        match local {
+            Ok(Some(bytes)) => return Ok(bytes),
+            Ok(None) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Box::new(MissingArtifact {
+                    key: key.to_owned(),
+                }));
+            }
+            Err(error) => return Err(error.into()),
+        }
         read_bound_path_bytes(key, &binding).await
     }
 
@@ -295,51 +340,33 @@ impl FileSystemStateStore {
         self.read_registry_json().await.into_keys().collect()
     }
 
-    /// Strict registry read for existence queries: an absent registry is
-    /// empty, anything else unreadable is an error.
+    /// Ordinary existence queries require a readable, decodable base registry
+    /// (absence is empty), but ignore checkpoint read or decode failures.
+    /// Checked namespace reads require both inputs to be readable and decodable.
     pub(super) async fn read_registry_strict(&self) -> std::io::Result<HashMap<String, String>> {
         let mut registry = self.read_base_registry_strict().await?;
-        bindings::merge_outputs(
-            &self
-                .read_checkpoint()
-                .and_then(|snapshot| snapshot.decode_object())
-                .unwrap_or_default(),
-            &mut registry,
-        );
+        let checkpoint = self
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .unwrap_or_default();
+        bindings::merge_outputs(&checkpoint, &mut registry);
         Ok(registry)
     }
 
     pub(super) async fn read_namespace_registry(
         &self,
     ) -> Result<HashMap<String, String>, StateError> {
-        let mut registry = self.read_base_registry_strict().await?;
-        let checkpoint = read_optional_checkpoint(&self.state_file())?;
-        bindings::merge_outputs(&checkpoint, &mut registry);
-        Ok(registry)
+        decode_namespace_registry(
+            self.read_base_registry_strict().await?,
+            self.optional_checkpoint()?.as_deref(),
+        )
     }
 
     async fn read_base_registry_strict(&self) -> std::io::Result<HashMap<String, String>> {
-        match tokio::fs::read_to_string(self.registry_path()).await {
-            Ok(content) => serde_json::from_str(&content).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "artifact registry is corrupt",
-                )
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Only a missing registry in an existing store is empty. A
-                // dangling registry symlink or vanished store is a broken query.
-                match tokio::fs::symlink_metadata(self.registry_path()).await {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        tokio::fs::metadata(self.root_dir()).await?;
-                        Ok(HashMap::new())
-                    }
-                    Err(err) => Err(err),
-                    Ok(_) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
+        if let Some(bytes) = self.pinned_registry_bytes() {
+            return decode_base_registry(bytes?.as_deref()).map_err(std::io::Error::other);
         }
+        Ok(self.optional_registry_by_path().await?.unwrap_or_default())
     }
 
     /// Seed relocated bindings through the destination's ordinary registry edit.

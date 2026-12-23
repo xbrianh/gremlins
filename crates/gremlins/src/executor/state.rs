@@ -30,7 +30,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 mod backend;
-pub(in crate::executor) use backend::{create, open, open_existing};
+pub(in crate::executor) use backend::{create, open, open_candidates, open_existing};
 mod blob_names;
 pub(super) use blob_names::{
     checkpoint_entry_present, definition_alias_present, delete_stage_error_bytes,
@@ -88,7 +88,7 @@ mod harness_fixture;
 mod history;
 #[cfg(test)]
 pub(in crate::executor) use harness_fixture::{
-    exact_worker_store, log_reader_directory, seed_log_reader_checkpoint, seeded_worker_store,
+    exact_worker_store, log_reader_directory, seed_identity_checkpoint, seeded_worker_store,
 };
 #[cfg(test)]
 pub(crate) mod memory_store;
@@ -181,8 +181,9 @@ mod view_fixtures {
         // Discovery cannot select malformed checkpoints; use the explicit private root.
         backend::register("view-invalid-state", move |id| {
             (id == "gr-invalid-state").then(|| {
-                Ok(Box::new(FileSystemStateStore::from_path(root.clone()))
-                    as Box<dyn StateStore + Send + Sync>)
+                Ok(Some(backend::RegisteredStore::Filesystem(
+                    FileSystemStateStore::from_path(root.clone()),
+                )))
             })
         })
     }
@@ -210,7 +211,7 @@ mod view_fixtures {
         );
         let pinned = memory.clone();
         let registration = backend::register("active-invocations-directoryless", move |id| {
-            (id == ID).then(|| Ok(Box::new(pinned.clone()) as Box<dyn StateStore + Send + Sync>))
+            (id == ID).then(|| Ok(Some(backend::RegisteredStore::Memory(pinned.clone()))))
         });
         DirectorylessStatusFixture {
             _registration: registration,

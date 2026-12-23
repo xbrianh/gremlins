@@ -386,7 +386,7 @@ description lives in the CLI dispatch table.
 | `resume` | Re-spawn an existing gremlin from its recorded stage |
 | `stop` | Send SIGTERM to a running gremlin and wait for it to exit |
 | `land` | Execute a committed land block from the caller's directory |
-| `rm` | Ask the daemon to remove a gremlin's workspace and scratchpad; `--purge` also deletes state |
+| `rm` | Ask the daemon to remove a gremlin's workspace and scratchpad; `--purge` also best-effort deletes confirmed state attempts |
 | `close` | Mark a gremlin as closed (hidden from default view) |
 | `log RUN [--corr PREFIX]` | Read recorded log history with optional correlation filtering; does not change capture verbosity |
 | `log-level [LEVEL]` | Query the daemon level, or set it to `off`, `error`, `warn`, `info`, `debug` without restarting |
@@ -406,7 +406,11 @@ run first. Both use the same daemon teardown operation, serialized against other
 mutations for that run ID. Clean commands from the recorded definition run before
 the workspace and scratchpad are removed. By default, `rm` retains state with a
 `closed` marker, while `clean` purges state; use `rm --purge` or `clean --keep` to
-change that choice. Connection failures and unconfirmed replies are errors: neither
+change that choice. Purge removes only namespaces whose checkpoint unambiguously
+confirms the requested ID. Ambiguous, unsafe, or changed entries are retained;
+physical failures are best-effort and reported as warnings in the daemon log.
+Cleanup commands are acquired only from a safely confirmed attempt. Connection
+failures and unconfirmed replies are errors: neither
 command cleans up locally or reports success without daemon confirmation.
 `rm --all` continues past ineligible runs and individual removal errors.
 

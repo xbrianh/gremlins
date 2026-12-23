@@ -140,6 +140,71 @@ fn raw_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+fn confirmed_checkpoint(
+    id: &GremlinId,
+    snapshot: &CheckpointSnapshot,
+) -> Result<Map<String, Value>, String> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Map<String, Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a checkpoint object with one identity field")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut source: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut object = Map::new();
+            while let Some((key, value)) = source.next_entry::<String, Value>()? {
+                if key == "id" && object.contains_key(&key) {
+                    return Err(serde::de::Error::custom("duplicate checkpoint identity"));
+                }
+                object.insert(key, value);
+            }
+            Ok(object)
+        }
+    }
+    use serde::de::Deserializer;
+    let mut decoder = serde_json::Deserializer::from_slice(snapshot.bytes());
+    let object = (&mut decoder)
+        .deserialize_map(Object)
+        .map_err(|e| e.to_string())?;
+    decoder.end().map_err(|e| e.to_string())?;
+    match object.get("id").and_then(Value::as_str) {
+        Some(recorded) if !recorded.is_empty() && recorded == id.as_str() => Ok(object),
+        _ => Err("checkpoint does not unambiguously identify the requested gremlin".into()),
+    }
+}
+
+type ConfirmedStore = (Box<dyn StateStore + Send + Sync>, Map<String, Value>);
+
+fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
+    for candidate in state::open_candidates(id.as_str()) {
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                log::warn!("gremlin {id}: unsafe purge observation: {error}");
+                continue;
+            }
+        };
+        match confirmed_checkpoint(id, candidate.checkpoint()) {
+            Ok(raw) => {
+                let store = candidate.into_store().map_err(|error| {
+                    log::warn!("gremlin {id}: purge selection changed before handoff: {error}");
+                    RunError::from(error)
+                })?;
+                return Ok((store, raw));
+            }
+            Err(error) => log::warn!("gremlin {id}: retained ambiguous namespace: {error}"),
+        }
+    }
+    log::warn!("gremlin {id}: no confirmed namespace for purge");
+    Err(RunError::Message(format!(
+        "no state directory for {:?}",
+        id.as_str()
+    )))
+}
+
 fn scalar_string(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(value)) => value.clone(),
@@ -1413,7 +1478,44 @@ impl Gremlin {
     /// [`Gremlin::init_runtime`], where a missing or unloadable snapshot becomes
     /// a hard error.
     pub(in crate::executor) fn open_claimed(claim: &InactiveRunClaim) -> Result<Gremlin, RunError> {
-        let (gremlin_id, store, raw) = view::open_run_state(claim.id())?;
+        let (_, store, raw) = view::open_run_state(claim.id())?;
+        let stage_inputs = raw_checkpoint(store.as_ref()).remove("stage_inputs");
+        Self::assemble_claimed(claim, store, raw, stage_inputs)
+    }
+
+    fn open_confirmed_claimed(claim: &InactiveRunClaim) -> Result<Gremlin, RunError> {
+        let requested = validate_gremlin_id(claim.id()).map_err(RunError::Message)?;
+        let (store, raw) = confirmed_store(&requested)?;
+        let stage_inputs = raw.get("stage_inputs").cloned();
+        let mut gremlin = Self::assemble_claimed(claim, store, raw.clone(), stage_inputs)?;
+        let attachment = gremlin
+            .pinned_definition_bytes(&raw)
+            .map_err(RunError::from)
+            .and_then(|bytes| gremlin.attach_clean_bytes(&bytes));
+        if let Err(error) = attachment {
+            log::warn!(
+                "gremlin {requested}: could not load definition for clean commands: {error}"
+            );
+        }
+        if !gremlin.definition.clean_cmds().is_empty() {
+            match scripts::materialize_confirmed_scripts(gremlin.state.as_ref()) {
+                Ok(scripts) => gremlin.scripts = Some(scripts),
+                Err(error) => {
+                    log::warn!("gremlin {requested}: could not load cleanup scripts: {error}");
+                    gremlin.definition = Box::new(StaticDefinition::stub());
+                }
+            }
+        }
+        Ok(gremlin)
+    }
+
+    fn assemble_claimed(
+        claim: &InactiveRunClaim,
+        store: Box<dyn StateStore + Send + Sync>,
+        raw: Map<String, Value>,
+        stage_inputs: Option<Value>,
+    ) -> Result<Gremlin, RunError> {
+        let gremlin_id = validate_gremlin_id(claim.id()).map_err(RunError::Message)?;
         let selected_store = Arc::<dyn StateStore + Send + Sync>::from(store);
         let project_root = view::project_root_from_tree(&raw);
         let recorded_path = str_field(&raw, "definition_path");
@@ -1429,12 +1531,7 @@ impl Gremlin {
             .map(|path| path.canonicalize().unwrap_or(path));
 
         // `stage_inputs` is what this worker's `bind_argument` resolves against.
-        let stage_inputs: HashMap<String, String> = selected_store
-            .as_ref()
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .ok()
-            .and_then(|mut checkpoint| checkpoint.remove("stage_inputs"))
+        let stage_inputs: HashMap<String, String> = stage_inputs
             .and_then(|value| match value {
                 Value::Object(map) => Some(
                     map.into_iter()
@@ -1549,8 +1646,11 @@ impl Gremlin {
     /// continue teardown without clean commands.
     fn attach_clean_cmds(&mut self) -> Result<(), RunError> {
         let bytes = self.live_worker_definition_bytes("definition snapshot not found")?;
+        self.attach_clean_bytes(&bytes)
+    }
 
-        let definition = StaticDefinition::from_expanded_bytes(&bytes, None, None)
+    fn attach_clean_bytes(&mut self, bytes: &[u8]) -> Result<(), RunError> {
+        let definition = StaticDefinition::from_expanded_bytes(bytes, None, None)
             .map_err(|error| RunError::Message(error.to_string()))?;
 
         let clean_cmds = definition.clean_cmds().to_vec();
@@ -2445,12 +2545,49 @@ mod tests {
 
     #[tokio::test]
     async fn claimed_removal_purges_without_running() {
-        let (_fx, created) = git_fixture!(false);
+        const CHILD: &str = "GREMLINS_PURGE_WARNINGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "executor::gremlin::tests::claimed_removal_purges_without_running",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "purge child failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        struct Warnings(std::sync::atomic::AtomicUsize);
+        impl log::Log for Warnings {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() == log::Level::Warn
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata())
+                    && record.target().starts_with("gremlins::executor::gremlin")
+                {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            fn flush(&self) {}
+        }
+        static WARNINGS: Warnings = Warnings(std::sync::atomic::AtomicUsize::new(0));
+        log::set_logger(&WARNINGS).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+        let fx = git_fixture!();
+        let created = init_definition(&fx, "gr-purge1234", &load_definition(&fx), false).unwrap();
         let id = created.id.to_string();
         let workdir = workspace_path(&created);
         let scratchpad = created.ensure_scratchpad().unwrap();
         let attempt = state::AttemptPin::select(&id);
         attempt.assert_worker_backing(created.state.as_ref());
+        let family = attempt.mixed_purge_family(&id);
         assert!(created.definition.is_stub());
         drop(created);
 
@@ -2460,6 +2597,8 @@ mod tests {
         registry.remove_run(&id, true).await.unwrap();
 
         attempt.assert_removed();
+        family.assert_confirmed_only_removed();
+        assert!(WARNINGS.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert!(!workdir.exists(), "workspace should be gone");
         assert!(!scratchpad.exists(), "scratchpad should be gone");
     }
@@ -2499,18 +2638,33 @@ mod tests {
                 "stages": [],
                 "land": {
                     "land_cmds": ["touch parent-land-ran"],
-                    "clean_cmds": ["touch \"$GREMLINS_PROJECT_ROOT/child-clean-ran\""]
+                    "clean_cmds": ["\"$GREMLINS_BIN/cleanup\" > \"$GREMLINS_PROJECT_ROOT/child-clean-ran\""]
                 }
             }"#,
         );
         if fx.is_skipped() {
             return;
         }
+        let bin = StaticDefinition::overlay_for(fx.definition_path()).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join("cleanup"),
+            "#!/bin/sh\nprintf 'ancestor script\\n'\n",
+        )
+        .unwrap();
         let definition = load_definition(&fx);
         let parent = init_definition(&fx, "gr-clean-parent", &definition, false).unwrap();
         let branch = definition.clone_with_stages(Vec::new());
         assert!(branch.land.is_none());
-        let child = fork_child(&parent, "gr-clean-child", branch).await;
+        let child = fork_grouped_child(
+            &parent,
+            "gr-clean-child",
+            parent.id.as_str(),
+            "",
+            "",
+            branch,
+        )
+        .await;
         let snapshot = definition_snapshot(&child);
         assert!(snapshot["land"].get("land_cmds").is_none());
         assert_eq!(snapshot["land"]["clean_cmds"].as_array().unwrap().len(), 1);
@@ -2520,7 +2674,10 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         registry.remove_run(&id, true).await.unwrap();
-        assert!(fx.repo_path().join("child-clean-ran").exists());
+        assert_eq!(
+            std::fs::read_to_string(fx.repo_path().join("child-clean-ran")).unwrap(),
+            "ancestor script\n"
+        );
         assert!(!fx.repo_path().join("parent-land-ran").exists());
     }
 
@@ -2655,14 +2812,12 @@ mod tests {
     }
 
     impl CleanupFixture {
-        fn new(id: &str, workspace: Option<&str>, state: bool) -> Self {
+        fn new(id: &str, workspace: Option<&str>) -> Self {
             let sandbox = tempfile::tempdir().unwrap();
             let state_dir = sandbox.path().join("state").join(id);
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
             std::fs::create_dir_all(state_dir.join("artifacts")).unwrap();
-            if state {
-                std::fs::write(state_dir.join("state.json"), "{}").unwrap();
-            }
+            state::seed_identity_checkpoint(&state_dir, id);
             if workspace.is_some() {
                 std::fs::create_dir_all(&workdir).unwrap();
             }
@@ -2682,7 +2837,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_true_removes_everything() {
-        let fx = CleanupFixture::new("gr-clean", Some("workspace"), true);
+        let fx = CleanupFixture::new("gr-clean", Some("workspace"));
         std::fs::write(fx.workdir.join("file"), "data").unwrap();
         fx.gremlin.clean(true).await;
 
@@ -2692,7 +2847,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_false_leaves_state_dir_with_closed_marker() {
-        let fx = CleanupFixture::new("gr-clean-keep", Some("workspace-keep"), true);
+        let fx = CleanupFixture::new("gr-clean-keep", Some("workspace-keep"));
         fx.gremlin.clean(false).await;
 
         assert!(!fx.workdir.exists(), "workspace should be gone");
@@ -2705,7 +2860,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_succeeds_without_a_workspace() {
-        let fx = CleanupFixture::new("gr-clean-nowt", None, false);
+        let fx = CleanupFixture::new("gr-clean-nowt", None);
         fx.gremlin.clean(true).await;
         let state_dir = fx.state_dir;
 
@@ -2714,7 +2869,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_falls_back_to_rmtree_outside_a_git_repo() {
-        let mut fx = CleanupFixture::new("gr-clean-nogit", Some("workspace-nogit"), false);
+        let mut fx = CleanupFixture::new("gr-clean-nogit", Some("workspace-nogit"));
         let workdir = fx.workdir;
         std::fs::write(workdir.join("file"), "data").unwrap();
         fx.gremlin.project_root = fx._sandbox.path().join("not-a-repo");
@@ -2959,7 +3114,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_skips_cmds_for_stub_definition() {
-        let fx = CleanupFixture::new("gr-clean-stub", Some("workspace"), true);
+        let fx = CleanupFixture::new("gr-clean-stub", Some("workspace"));
         assert!(fx.gremlin.definition.is_stub());
         fx.gremlin.clean(true).await;
 
@@ -3124,12 +3279,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ephemeral_clean_is_noop() {
+    async fn ephemeral_clean_removes_confirmed_state_before_last_owner_drops() {
         let (_fx, gremlin) = git_fixture!(true);
-
-        // clean() on an ephemeral gremlin is harmless — TempDir destructor
-        // handles actual cleanup.
+        let backing = gremlin.state.clone();
+        assert!(state::checkpoint_entry_present(backing.as_ref()));
         gremlin.clean(true).await;
+        assert!(!state::checkpoint_entry_present(backing.as_ref()));
     }
 
     #[tokio::test]

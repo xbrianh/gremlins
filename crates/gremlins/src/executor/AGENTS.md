@@ -879,7 +879,27 @@ Raw ID locks serialize stop but cannot authorize reconstruction.
 and fresh creation remain separate. Callers keep the worker inside the claim's
 operation, including recovery reloads under the same claim. Snapshot, removal,
 artifact publication and resume retain authority through publication, teardown
-notification or awaited registration. Parallel callers hold it through preparation
+notification or awaited registration. Claimed purge alone selects through
+`state::open_candidates`: Gremlin confirms an unambiguous, nonempty string `id`
+matching the claim in each raw checkpoint, then consumes a revalidated opaque
+candidate. It reconstructs from that accepted object without another selection
+or lossy history materialization. Definition revision and cleanup inputs are read
+through the handed-off pinned store; unsafe archive or script ancestry reads warn
+and suppress commands, without initializing the runtime. Ordinary claimed opens
+retain their existing selection and history reads.
+
+Teardown marks `closed` first, runs best-effort cleanup commands with scripts and
+checkout alive, then removes workspace and persistent scratchpad. Purge finally
+requests fresh `StateStore::deletion_candidates` from the retained backing and
+independently confirms each checkpoint before consuming conditional removal.
+Storage owns physical identities and no-follow descriptor traversal; Gremlin owns
+identity policy. Ambiguous, linked, stale, foreign, or unreadable entries remain,
+with daemon warnings; one failure does not hide other confirmed attempts.
+Non-purge cleanup never enumerates deletion candidates. The inactive claim stays
+held through teardown and the single `RunRemoved` notification; rejected selection
+produces no teardown or removal event.
+
+Parallel callers hold it through preparation
 and `launch_claimed_child(claim, gremlin)` registration, or through completed-child
 publication when no launch is needed. Launch consumes the claim and checks both
 the Gremlin identity and issuing registry. Claim acquisition is a cancellable

@@ -219,9 +219,16 @@ impl Gremlin {
         purge: bool,
     ) -> Result<(), String> {
         let id = claim.id();
-        let mut gremlin = Self::open_claimed(claim).map_err(|e| format!("gremlin {id}: {e}"))?;
-        if let Err(e) = gremlin.attach_clean_cmds() {
-            log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
+        let mut gremlin = if purge {
+            Self::open_confirmed_claimed(claim)
+        } else {
+            Self::open_claimed(claim)
+        }
+        .map_err(|error| format!("gremlin {id}: {error}"))?;
+        if !purge {
+            if let Err(e) = gremlin.attach_clean_cmds() {
+                log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
+            }
         }
         gremlin.clean(purge).await;
         Ok(())
@@ -398,8 +405,9 @@ impl Gremlin {
         Ok(())
     }
 
-    /// Remove every filesystem asset this gremlin owns: its workspace and —
-    /// when `remove_state_dir` is set — its state directory.
+    /// Remove this gremlin's workspace and scratchpad. When `remove_state_dir`
+    /// is set, best-effort purge every retained namespace whose fresh checkpoint
+    /// unambiguously confirms this ID; ambiguous or unsafe entries survive with warnings.
     ///
     /// Before removing anything, runs `clean_cmds` from the definition (if
     /// loaded and non-empty). Clean commands are best-effort: a non-zero exit
@@ -446,7 +454,28 @@ impl WorkspaceTeardown {
         }
 
         if remove_state_dir {
-            self.store.clean();
+            for candidate in self.store.deletion_candidates() {
+                let candidate = match candidate {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        log::warn!(
+                            "gremlin {}: could not observe purge namespace: {error}",
+                            self.id
+                        );
+                        continue;
+                    }
+                };
+                if let Err(error) = super::confirmed_checkpoint(&self.id, candidate.checkpoint()) {
+                    log::warn!("gremlin {}: retained ambiguous namespace: {error}", self.id);
+                    continue;
+                }
+                if let Err(error) = candidate.remove() {
+                    log::warn!(
+                        "gremlin {}: could not remove confirmed namespace: {error}",
+                        self.id
+                    );
+                }
+            }
         }
     }
 

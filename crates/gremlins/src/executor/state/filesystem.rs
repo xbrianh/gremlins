@@ -10,8 +10,8 @@ use super::contracts::{
 };
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
-    existing_attempt_dir, latest_attempt_dir, read_state_json, recorded_attempt_id,
-    strip_attempt_suffix, RemoveOnDrop,
+    existing_attempt_dir, latest_attempt_dir, recorded_attempt_id, strip_attempt_suffix,
+    RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -20,7 +20,12 @@ use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
 use super::{history, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
+#[path = "pinned.rs"]
+pub(super) mod pinned;
+use super::contracts::DeletionCandidate;
+use pinned::{Pin, TemporaryRoot};
 use serde_json::{Map, Value};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -120,7 +125,7 @@ pub(crate) fn validate_gremlin_id_format(id: &str) -> Result<(), StateError> {
 #[derive(Clone)]
 pub(super) enum StateRoot {
     Path(PathBuf),
-    Temp(Arc<tempfile::TempDir>),
+    Temp(Arc<TemporaryRoot>),
 }
 
 impl StateRoot {
@@ -153,9 +158,76 @@ impl std::fmt::Debug for StateRoot {
 pub struct FileSystemStateStore {
     pub(super) writers: BlockingWriters,
     pub(super) root: StateRoot,
+    authority: Arc<Result<Authority, String>>,
+    io: Option<Arc<Pin>>,
 }
 
 impl FileSystemStateStore {
+    pub(super) async fn payload_binding(&self, key: &str) -> Result<Option<String>, StateError> {
+        if self.io.is_some() {
+            return Ok(self.read_namespace_registry().await?.remove(key));
+        }
+        Ok(self.data_uri(key).await.ok())
+    }
+
+    pub(super) fn open_local_binding(&self, path: &Path) -> std::io::Result<Option<std::fs::File>> {
+        let Some((pin, suffix)) = self.local_binding(path)? else {
+            return Ok(None);
+        };
+        let name = suffix
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("non-UTF8 local binding"))?;
+        pin.file(name, rustix::fs::OFlags::RDONLY).map(Some)
+    }
+
+    fn local_binding(&self, path: &Path) -> std::io::Result<Option<(&Pin, PathBuf)>> {
+        let Some(pin) = &self.io else { return Ok(None) };
+        let suffix = pin.binding_suffix(path, self.root.path())?;
+        Ok(suffix.map(|suffix| (pin.as_ref(), suffix)))
+    }
+
+    pub(super) async fn registry_text(&self) -> std::io::Result<String> {
+        if let Some(pin) = &self.io {
+            return String::from_utf8(pin.read("registry.json")?).map_err(std::io::Error::other);
+        }
+        tokio::fs::read_to_string(self.registry_path()).await
+    }
+
+    pub(super) fn pinned_registry_bytes(&self) -> Option<std::io::Result<Option<Vec<u8>>>> {
+        self.io.as_ref().map(|pin| pin.optional("registry.json"))
+    }
+
+    pub(super) async fn optional_registry_by_path(
+        &self,
+    ) -> std::io::Result<Option<std::collections::HashMap<String, String>>> {
+        match tokio::fs::read_to_string(self.registry_path()).await {
+            Ok(content) => serde_json::from_str(&content).map(Some).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "artifact registry is corrupt",
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match tokio::fs::symlink_metadata(self.registry_path()).await {
+                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::fs::metadata(self.root_dir()).await?;
+                        Ok(None)
+                    }
+                    Err(other) => Err(other),
+                    Ok(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn optional_checkpoint(&self) -> std::io::Result<Option<Vec<u8>>> {
+        if let Some(pin) = &self.io {
+            return pin.optional("state.json");
+        }
+        super::durable::read_optional_bytes(&self.state_file())
+    }
+
     pub(super) fn state_file(&self) -> PathBuf {
         self.root.path().join("state.json")
     }
@@ -182,7 +254,7 @@ impl FileSystemStateStore {
     ) -> Result<Self, StateError> {
         validate_gremlin_id_format(gremlin_id)?;
         let root = if ephemeral {
-            StateRoot::Temp(Arc::new(tempfile::TempDir::new()?))
+            StateRoot::Temp(Arc::new(TemporaryRoot::new(tempfile::TempDir::new()?)?))
         } else {
             StateRoot::Path(attempt_dir_path(gremlin_id, 1))
         };
@@ -190,7 +262,9 @@ impl FileSystemStateStore {
         std::fs::create_dir_all(root.path().join("artifacts"))?;
         let store = Self {
             writers: Default::default(),
+            authority: capture(&root, (!ephemeral).then(|| gremlin_id.to_owned())),
             root,
+            io: None,
         };
         let initialization = store.begin_initialization()?;
         initialization.install(&serde_json::to_vec(initial)?)?;
@@ -209,15 +283,23 @@ impl FileSystemStateStore {
     /// Open an existing store without writing, or return `None` when absent.
     pub(super) fn open_existing(gremlin_id: &str) -> Result<Option<Self>, StateError> {
         validate_gremlin_id_format(gremlin_id)?;
-        Ok(existing_attempt_dir(gremlin_id)?.map(Self::from_path))
+        Ok(existing_attempt_dir(gremlin_id)?
+            .map(|path| Self::selected(path, Some(gremlin_id.to_owned()))))
     }
 
     /// Open a store from an explicit path (for callers that already have a
     /// state directory path, e.g. the CLI).
     pub fn from_path(state_dir: PathBuf) -> Self {
-        FileSystemStateStore {
+        Self::selected(state_dir, None)
+    }
+
+    fn selected(path: PathBuf, family: Option<String>) -> Self {
+        let root = StateRoot::Path(path);
+        Self {
             writers: Default::default(),
-            root: StateRoot::Path(state_dir),
+            authority: capture(&root, family),
+            root,
+            io: None,
         }
     }
 
@@ -225,12 +307,27 @@ impl FileSystemStateStore {
         let parent = destination.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
         })?;
+        let physical_parent = std::fs::canonicalize(parent)?;
         let temporary = tempfile::Builder::new()
             .prefix(".fork-to-stage-")
-            .tempdir_in(parent)?;
+            .tempdir_in(physical_parent)?;
+        let owner = Arc::new(TemporaryRoot::new(temporary)?);
+        let authority = Arc::new(
+            owner
+                .pin()
+                .staging_authority(parent)
+                .map(|pin| Authority {
+                    pin: Arc::new(pin),
+                    family: None,
+                })
+                .map_err(|error| error.to_string()),
+        );
+        let root = StateRoot::Temp(owner);
         Ok(Self {
             writers: self.writers.clone(),
-            root: StateRoot::Temp(Arc::new(temporary)),
+            authority,
+            root,
+            io: None,
         })
     }
 
@@ -241,13 +338,6 @@ impl FileSystemStateStore {
     /// display-only paths — it is not part of the `StateStore` trait.
     pub fn root_dir(&self) -> &Path {
         self.root.path()
-    }
-
-    /// The gremlin id embedded in this store's directory name (the directory
-    /// name with the trailing `-NNNN` attempt suffix removed).
-    fn gremlin_id_from_dir(&self) -> Option<String> {
-        let name = self.root.path().file_name()?.to_string_lossy().into_owned();
-        strip_attempt_suffix(&name)
     }
 
     /// The numeric attempt suffix of this store's directory, if present.
@@ -262,14 +352,23 @@ impl FileSystemStateStore {
 impl StateStore for FileSystemStateStore {
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         validate_blob_write_name(name)?;
-        let root = self.root.path().to_path_buf();
-        let path = root.join(name);
+        let root = self.root.path().to_owned();
+        let owner = match &self.root {
+            StateRoot::Temp(owner) => Some(owner.clone()),
+            StateRoot::Path(_) => None,
+        };
+        let io = self.io.clone();
+        let name = name.to_owned();
         let writers = self.writers.clone();
         let writer = self
             .writers
             .run(move |lease| {
                 check_writer(lease)?;
-                super::streams::AppendWriter::new(path, root, writers)
+                if let Some(pin) = io {
+                    return super::streams::AppendWriter::pinned(pin, &name, writers, root, owner);
+                }
+                let path = root.join(&name);
+                super::streams::AppendWriter::new_owned(path, root, writers, owner)
             })
             .await?;
         Ok(Box::new(writer))
@@ -281,6 +380,9 @@ impl StateStore for FileSystemStateStore {
         range: std::ops::Range<u64>,
     ) -> Result<StreamChunk, StateError> {
         validate_blob_name(name)?;
+        if let Some(pin) = &self.io {
+            return super::streams::read_file(pin.file(name, rustix::fs::OFlags::RDONLY)?, range);
+        }
         super::streams::read(self.root.path().join(name), range)
     }
 
@@ -293,12 +395,17 @@ impl StateStore for FileSystemStateStore {
     async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError> {
         let destination = Self {
             root: self.root.clone(),
+            authority: self.authority.clone(),
+            io: self.io.clone(),
             writers: self.writers.clone(),
         };
         Ok(self.writers.reserve(Box::new(destination)).await)
     }
 
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        if let Some(pin) = &self.io {
+            return Ok(CheckpointSnapshot::from_bytes(pin.read("state.json")?));
+        }
         Ok(CheckpointSnapshot::from_bytes(std::fs::read(
             self.state_file(),
         )?))
@@ -358,11 +465,17 @@ impl StateStore for FileSystemStateStore {
 
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
         validate_blob_name(name)?;
+        if let Some(pin) = &self.io {
+            return Ok(pin.read(name)?);
+        }
         Ok(std::fs::read(self.root.path().join(name))?)
     }
 
     fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError> {
         validate_blob_name(prefix)?;
+        if let Some(pin) = &self.io {
+            return Ok(pin.list(prefix)?);
+        }
         let mut names = Vec::new();
         collect_blob_names(self.root.path(), "", prefix, &mut names)?;
         names.sort();
@@ -371,12 +484,18 @@ impl StateStore for FileSystemStateStore {
 
     fn try_exists(&self, name: &str) -> Result<bool, StateError> {
         validate_blob_name(name)?;
+        if let Some(pin) = &self.io {
+            return Ok(pin.try_exists(name)?);
+        }
         Ok(self.root.path().join(name).try_exists()?)
     }
 
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
         use std::io::Write;
         validate_blob_write_name(name)?;
+        if let Some(pin) = &self.io {
+            return Ok(pin.publish(name, bytes)?);
+        }
         #[cfg(test)]
         super::resume_history_fixture::observe_publication(self.root.path(), name)?;
         let path = self.root.path().join(name);
@@ -484,10 +603,17 @@ impl StateStore for FileSystemStateStore {
         key: &str,
         destination: &Path,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        let Ok(binding) = self.data_uri(key).await else {
+        let Some(binding) = self.payload_binding(key).await? else {
             return Ok(false);
         };
-        tokio::fs::copy(&binding, destination).await?;
+        if let Some(mut source) = self.open_local_binding(Path::new(&binding))? {
+            let permissions = source.metadata()?.permissions();
+            let mut output = std::fs::File::create(destination)?;
+            std::io::copy(&mut source, &mut output)?;
+            output.set_permissions(permissions)?;
+        } else {
+            tokio::fs::copy(&binding, destination).await?;
+        }
         Ok(true)
     }
 
@@ -527,8 +653,27 @@ impl StateStore for FileSystemStateStore {
         &self,
         keys: &[String],
     ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
-        let registry = self.read_registry_strict().await?;
-        super::artifacts::bound_regular_files(keys, &registry).await
+        let registry = if self.io.is_some() {
+            self.read_namespace_registry().await?
+        } else {
+            self.read_registry_strict().await?
+        };
+        let mut present = std::collections::HashSet::new();
+        let mut external = std::collections::HashMap::new();
+        for key in keys {
+            let Some(binding) = registry.get(key) else {
+                continue;
+            };
+            if let Some((pin, suffix)) = self.local_binding(Path::new(binding))? {
+                if super::artifacts::regular_or_missing(pin.is_regular_file(&suffix))? {
+                    present.insert(key.clone());
+                }
+            } else {
+                external.insert(key.clone(), binding.clone());
+            }
+        }
+        present.extend(super::artifacts::bound_regular_files(keys, &external).await?);
+        Ok(present)
     }
 
     async fn prepare_binding_namespace(
@@ -541,6 +686,8 @@ impl StateStore for FileSystemStateStore {
         let registry = self.read_namespace_registry().await?;
         let source = Self {
             root: self.root.clone(),
+            authority: self.authority.clone(),
+            io: self.io.clone(),
             writers: self.writers.clone(),
         };
         let name = name.to_owned();
@@ -549,18 +696,20 @@ impl StateStore for FileSystemStateStore {
             .writers
             .run(move |lease| {
                 let root = if source.root.is_temp() {
-                    StateRoot::Temp(Arc::new(tempfile::TempDir::new()?))
+                    StateRoot::Temp(Arc::new(TemporaryRoot::new(tempfile::TempDir::new()?)?))
                 } else {
                     let destination = attempt_dir_path(&name, 1);
                     reject_source_alias(source.root.path(), &destination)?;
                     StateRoot::Path(destination)
                 };
+                check_writer(lease)?;
+                std::fs::create_dir_all(root.path())?;
                 let child = Self {
                     writers: source.writers.clone(),
+                    authority: capture(&root, (!root.is_temp()).then(|| name.clone())),
                     root,
+                    io: None,
                 };
-                check_writer(lease)?;
-                std::fs::create_dir_all(child.root.path())?;
                 child.delete_blob(&remove_blob)?;
                 let parent_ad = source.artifact_dir();
                 let child_ad = child.artifact_dir();
@@ -587,88 +736,10 @@ impl StateStore for FileSystemStateStore {
         }))
     }
 
-    fn clean(&self) {
-        // Temp-backed stores remove only their own directory.
-        if self.root.is_temp() {
-            if let Err(error) = std::fs::remove_dir_all(self.root.path()) {
-                log::warn!(
-                    "clean: could not remove state dir {}: {error}",
-                    self.root.path().display()
-                );
-            }
-            return;
-        }
-
-        // Persistent stores own every attempt directory under the same
-        // gremlin id.  Resolve the id from recorded state (falling back to
-        // the directory name) and remove every `<id>-NNNN` attempt dir — no
-        // per-sibling JSON I/O.
-        let id = read_state_json(Some(&self.state_file()))
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .or_else(|| self.gremlin_id_from_dir());
-        let Some(id) = id else {
-            if let Err(error) = std::fs::remove_dir_all(self.root.path()) {
-                log::warn!(
-                    "clean: could not remove state dir {}: {error}",
-                    self.root.path().display()
-                );
-            }
-            return;
-        };
-
-        let root = config::state_root();
-
-        // Remove every `<id>-NNNN` attempt directory.
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                if !name.starts_with(&id) || name.as_bytes().get(id.len()) != Some(&b'-') {
-                    continue;
-                }
-                // Only match `<id>-NNNN` (four-digit suffix), not arbitrary
-                // `<id>-something` that could belong to a different gremlin.
-                let suffix = &name.as_bytes()[id.len() + 1..];
-                if suffix.len() != 4 || !suffix.iter().all(|b| b.is_ascii_digit()) {
-                    // But still clean up tmp dirs from failed forks.
-                    if !name[id.len() + 1..].starts_with('.') {
-                        continue;
-                    }
-                }
-                // Defence-in-depth: verify the recorded gremlin id in
-                // state.json matches `id` so that a stale directory whose
-                // id happens to share a prefix never gets removed
-                // accidentally. Skip only when a readable, non-empty
-                // recorded id positively identifies a different gremlin —
-                // a malformed or absent `id` field is not disqualifying.
-                let state_json = path.join("state.json");
-                if state_json.is_file() {
-                    let tree = read_state_json(Some(&state_json));
-                    let recorded = tree
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty());
-                    if let Some(recorded) = recorded {
-                        if recorded != id {
-                            continue;
-                        }
-                    }
-                }
-                if let Err(error) = std::fs::remove_dir_all(&path) {
-                    log::warn!(
-                        "clean: could not remove state dir {}: {error}",
-                        path.display()
-                    );
-                }
-            }
-        }
+    fn deletion_candidates(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_> {
+        self.deletions()
     }
 
     fn state_uri_display(&self) -> String {
@@ -904,9 +975,24 @@ impl LockedNamespace for FileSystemNamespace<'_> {
             durable_replace(&tmp_dir.join("state.json"), checkpoint)?;
         }
 
+        let promoted_authority = child_store
+            .authority
+            .as_ref()
+            .as_ref()
+            .map(|authority| Authority {
+                pin: Arc::new(
+                    authority
+                        .pin
+                        .promoted(child_dir.file_name().expect("attempt name").to_owned()),
+                ),
+                family: Some(gremlin_id.clone()),
+            })
+            .map_err(Clone::clone);
         let successor: Box<dyn StateStore + Send + Sync> = Box::new(FileSystemStateStore {
             writers: Default::default(),
             root: StateRoot::Path(child_dir.clone()),
+            authority: Arc::new(promoted_authority),
+            io: None,
         });
         // Selection is the final operation: no suspension or fallible work follows.
         std::fs::rename(&tmp_dir, &child_dir)?;
@@ -1217,5 +1303,742 @@ mod replacement_durability_tests {
             CheckpointWrite::Applied
         );
         case.assert_contents(b"checkpoint-new", b"rows-new", NEW);
+    }
+}
+
+#[derive(Debug)]
+struct Authority {
+    pin: Arc<Pin>,
+    family: Option<String>,
+}
+fn capture(root: &StateRoot, family: Option<String>) -> Arc<Result<Authority, String>> {
+    let pin = match root {
+        StateRoot::Path(path) => Pin::capture(path)
+            .map(Arc::new)
+            .map_err(|error| error.to_string()),
+        StateRoot::Temp(owner) => Ok(owner.pin().clone()),
+    };
+    Arc::new(pin.map(|pin| Authority { pin, family }))
+}
+fn physical_error(context: &str, error: impl std::fmt::Display) -> StateError {
+    StateError::Other(format!("{context}: {error}"))
+}
+fn matches_family(name: &std::ffi::OsStr, key: &str, dotted: bool) -> bool {
+    let Some(suffix) = name
+        .as_bytes()
+        .strip_prefix(key.as_bytes())
+        .and_then(|tail| tail.strip_prefix(b"-"))
+    else {
+        return false;
+    };
+    (suffix.len() == 4 && suffix.iter().all(u8::is_ascii_digit))
+        || (dotted && suffix.starts_with(b"."))
+}
+struct PhysicalObservation {
+    pin: Arc<Pin>,
+    checkpoint: CheckpointSnapshot,
+    evidence: pinned::FileEvidence,
+}
+impl PhysicalObservation {
+    fn observe(pin: Arc<Pin>) -> Result<Self, StateError> {
+        let (bytes, evidence) = pin
+            .observe("state.json")
+            .map_err(|error| physical_error(&format!("read state entry {:?}", pin.name), error))?;
+        Ok(Self {
+            pin,
+            checkpoint: CheckpointSnapshot::from_bytes(bytes),
+            evidence,
+        })
+    }
+    fn revalidate(&self) -> Result<(), StateError> {
+        self.pin
+            .revalidate(&self.evidence, self.checkpoint.bytes())
+            .map_err(|error| physical_error("revalidate observed state namespace", error))
+    }
+}
+impl DeletionCandidate for PhysicalObservation {
+    fn checkpoint(&self) -> &CheckpointSnapshot {
+        &self.checkpoint
+    }
+    fn remove(self: Box<Self>) -> Result<(), StateError> {
+        self.revalidate()?;
+        self.pin
+            .remove_validated()
+            .map_err(|error| physical_error("remove observed state namespace", error))
+    }
+}
+impl FileSystemStateStore {
+    fn deletions(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_> {
+        let authority = match self.authority.as_ref() {
+            Ok(authority) => authority,
+            Err(error) => {
+                return Box::new(std::iter::once(Err(physical_error(
+                    "state deletion authority unavailable",
+                    error,
+                ))))
+            }
+        };
+        if let Err(error) = authority.pin.validate() {
+            return Box::new(std::iter::once(Err(physical_error(
+                "state deletion authority stale",
+                error,
+            ))));
+        }
+        let mut names = match &authority.family {
+            None => vec![Ok(authority.pin.name.clone())],
+            Some(key) => match authority.pin.entries() {
+                Ok(names) => names
+                    .into_iter()
+                    .filter(|name| match name {
+                        Ok(name) => matches_family(name, key, true),
+                        Err(_) => true,
+                    })
+                    .collect(),
+                Err(error) => {
+                    return Box::new(std::iter::once(Err(physical_error(
+                        "enumerate state family",
+                        error,
+                    ))))
+                }
+            },
+        };
+        names.sort_by_key(|name| name.as_ref().ok() == Some(&authority.pin.name));
+        Box::new(names.into_iter().map(move |name| {
+            let name =
+                name.map_err(|error| physical_error("enumerate state family entry", error))?;
+            let pin = if name == authority.pin.name {
+                authority
+                    .pin
+                    .validate()
+                    .map_err(|error| physical_error("selected state entry changed", error))?;
+                authority.pin.clone()
+            } else {
+                Arc::new(authority.pin.sibling(name.clone()).map_err(|error| {
+                    physical_error(&format!("observe state entry {name:?}"), error)
+                })?)
+            };
+            Ok(Box::new(PhysicalObservation::observe(pin)?) as Box<dyn DeletionCandidate>)
+        }))
+    }
+    #[cfg(test)]
+    pub(super) fn opening_candidate(self) -> Result<OpeningCandidate, StateError> {
+        let authority = self
+            .authority
+            .as_ref()
+            .as_ref()
+            .map_err(|error| physical_error("opening authority unavailable", error))?;
+        authority
+            .pin
+            .validate()
+            .map_err(|error| physical_error("opening authority stale", error))?;
+        let pin = authority.pin.clone();
+        let observation = PhysicalObservation::observe(pin)?;
+        Ok(OpeningCandidate {
+            store: self,
+            observation,
+        })
+    }
+}
+
+pub(super) struct OpeningCandidate {
+    store: FileSystemStateStore,
+    observation: PhysicalObservation,
+}
+impl OpeningCandidate {
+    pub(super) fn checkpoint(&self) -> &CheckpointSnapshot {
+        &self.observation.checkpoint
+    }
+    pub(super) fn into_store(mut self) -> Result<Box<dyn StateStore + Send + Sync>, StateError> {
+        self.observation.revalidate()?;
+        let registry = self
+            .observation
+            .pin
+            .optional("registry.json")
+            .ok()
+            .flatten();
+        let base = super::artifacts::decode_base_registry(registry.as_deref()).unwrap_or_default();
+        let bindings = super::artifacts::decode_namespace_registry(
+            base,
+            Some(self.observation.checkpoint.bytes()),
+        )
+        .unwrap_or_default()
+        .into_values()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+        let pin = self
+            .observation
+            .pin
+            .capture_binding_roots(&bindings)
+            .map_err(|error| physical_error("capture artifact root identities", error))?;
+        self.observation.revalidate()?;
+        self.store.io = Some(Arc::new(pin));
+        Ok(Box::new(self.store))
+    }
+}
+
+pub(super) fn open_candidates(
+    id: &str,
+) -> Box<dyn Iterator<Item = Result<OpeningCandidate, StateError>>> {
+    let parent_path = config::state_root_path();
+    let physical_parent = match pinned::absolute_path(&parent_path) {
+        Ok(path) => path,
+        Err(error) => {
+            return Box::new(std::iter::once(Err(physical_error(
+                "bind state root",
+                error,
+            ))))
+        }
+    };
+    let parent = match pinned::open_directory(&physical_parent) {
+        Ok(parent) => Arc::new(parent),
+        Err(error) => {
+            return Box::new(std::iter::once(Err(physical_error(
+                "open protected state root",
+                error,
+            ))))
+        }
+    };
+    let names = match pinned::entries(&parent) {
+        Ok(names) => names,
+        Err(error) => {
+            return Box::new(std::iter::once(Err(physical_error(
+                "enumerate protected state root",
+                error,
+            ))))
+        }
+    };
+    let mut names: Vec<_> = names
+        .into_iter()
+        .filter(|name| match name {
+            Ok(name) => matches_family(name, id, true),
+            Err(_) => true,
+        })
+        .collect();
+    names.sort_by(|left, right| match (left, right) {
+        (Err(_), Err(_)) => std::cmp::Ordering::Equal,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+        (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+        (Ok(left), Ok(right)) => right.cmp(left),
+    });
+    let id = id.to_owned();
+    Box::new(names.into_iter().map(move |name| {
+        let name =
+            name.map_err(|error| physical_error("enumerate protected state entry", error))?;
+        if !matches_family(&name, &id, false) {
+            return Err(physical_error(
+                "unselectable state leftover",
+                format!("{name:?}"),
+            ));
+        }
+        let pin = Arc::new(
+            Pin::at(parent.clone(), physical_parent.clone(), name.clone())
+                .map_err(|error| physical_error(&format!("observe state entry {name:?}"), error))?,
+        );
+        let observation = PhysicalObservation::observe(pin.clone())?;
+        let store = FileSystemStateStore {
+            writers: Default::default(),
+            root: StateRoot::Path(parent_path.join(name)),
+            authority: Arc::new(Ok(Authority {
+                pin: pin.clone(),
+                family: Some(id.clone()),
+            })),
+            io: None,
+        };
+        Ok(OpeningCandidate { store, observation })
+    }))
+}
+
+#[cfg(test)]
+mod namespace_deletion_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn retained_family_rejects_substitution_and_unsafe_configured_root() {
+        let sandbox = crate::test_support::Sandbox::new();
+        let id = "worker1234";
+        let initial = serde_json::json!({"id": id});
+        FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+        let configured = config::state_root();
+        let subdir = sandbox.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        // The sandbox owns the environment lock; its guard restores this value.
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for _ in cwd
+            .components()
+            .filter(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            relative.push("..");
+        }
+        #[cfg(target_os = "macos")]
+        let relative_target = Path::new("/private/var").join(subdir.strip_prefix("/var").unwrap());
+        #[cfg(not(target_os = "macos"))]
+        let relative_target = subdir.clone();
+        relative.push(relative_target.strip_prefix("/").unwrap());
+        relative.push("..");
+        unsafe { std::env::set_var("GREMLINS_SANDBOX_ROOT", relative) };
+        let selected = open_candidates(id)
+            .next()
+            .unwrap()
+            .unwrap()
+            .into_store()
+            .unwrap();
+        assert_eq!(selected.deletion_candidates().count(), 1);
+        let observed = selected.deletion_candidates().next().unwrap().unwrap();
+        std::fs::remove_dir(&subdir).unwrap();
+        symlink(sandbox.path(), &subdir).unwrap();
+        assert!(open_candidates(id).all(|entry| entry.is_err()));
+        assert!(observed.remove().is_err());
+        assert!(configured.join(format!("{id}-0001/state.json")).exists());
+        std::fs::remove_file(&subdir).unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+        selected
+            .deletion_candidates()
+            .next()
+            .unwrap()
+            .unwrap()
+            .remove()
+            .unwrap();
+        assert!(!configured.join(format!("{id}-0001")).exists());
+        let store = FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+        let other = sandbox.join("other-state");
+        std::fs::create_dir(&other).unwrap();
+        let outside = other.join(format!("{id}-0001"));
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(
+            outside.join("state.json"),
+            serde_json::to_vec(&initial).unwrap(),
+        )
+        .unwrap();
+        let retained = sandbox.join("retained-state");
+        std::fs::rename(&configured, &retained).unwrap();
+        symlink(&other, &configured).unwrap();
+        assert!(FileSystemStateStore::open(id).is_ok());
+        assert!(store.deletion_candidates().next().unwrap().is_err());
+        let ordinary = FileSystemStateStore::open(id).unwrap();
+        assert!(ordinary.deletion_candidates().next().unwrap().is_err());
+        assert!(open_candidates(id).all(|entry| entry.is_err()));
+        assert!(outside.join("state.json").exists());
+        assert!(retained.join(format!("{id}-0001/state.json")).exists());
+
+        let linked_prefix = sandbox.join("linked-parent");
+        symlink(&other, &linked_prefix).unwrap();
+        unsafe { std::env::set_var("GREMLINS_SANDBOX_ROOT", linked_prefix.join("missing-state")) };
+        assert!(open_candidates(id).all(|entry| entry.is_err()));
+        assert!(!other.join("missing-state").exists());
+    }
+
+    #[tokio::test]
+    async fn handed_off_namespace_never_reads_substitute_bytes() {
+        #[cfg(target_os = "macos")]
+        let parent = tempfile::tempdir_in("/private/tmp").unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::create_dir(parent.path().join("subdir")).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for _ in cwd
+            .components()
+            .filter(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            relative.push("..");
+        }
+        relative.push(parent.path().strip_prefix("/").unwrap());
+        relative.push("subdir/../Runs/k-0001");
+        let original = cwd.join(&relative);
+        let outside = parent.path().join("outside");
+        let mixed = parent.path().join("runs/K-0001");
+        let neighbor = parent.path().join("neighbor");
+        let detour = parent
+            .path()
+            .join("..")
+            .join(parent.path().file_name().unwrap())
+            .join("Runs/k-0001/artifacts/input");
+        for root in [&original, &outside] {
+            std::fs::create_dir_all(root.join("definition-revisions")).unwrap();
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            std::fs::write(
+                root.join("state.json"),
+                br#"{"id":"worker","definition_revision":"same"}"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            original.join("definition-revisions/same.json"),
+            b"original archive",
+        )
+        .unwrap();
+        std::fs::write(original.join("bin/script"), b"original script").unwrap();
+        std::fs::write(
+            outside.join("definition-revisions/same.json"),
+            b"outside archive",
+        )
+        .unwrap();
+        std::fs::write(outside.join("bin/script"), b"outside script").unwrap();
+        for root in [&original, &outside] {
+            std::fs::create_dir(root.join("artifacts")).unwrap();
+            std::fs::write(
+                root.join("artifacts/input"),
+                if root == &original {
+                    b"original"
+                } else {
+                    b"outside!"
+                },
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                root.join("artifacts/input"),
+                std::fs::Permissions::from_mode(if root == &original { 0o751 } else { 0o600 }),
+            )
+            .unwrap();
+            symlink("input", root.join("artifacts/link")).unwrap();
+            let binding = parent.path().join("Runs/k-0001/artifacts/input");
+            #[cfg(target_os = "macos")]
+            let binding = Path::new("/tmp").join(binding.strip_prefix("/private/tmp").unwrap());
+            let registry = serde_json::json!({
+                "artifact://input": binding.to_str().unwrap(),
+                "artifact://detour": detour,
+                "artifact://missing": original.join("artifacts/missing"),
+                "artifact://unreadable": original.join("artifacts/unreadable"),
+                "artifact://link": original.join("artifacts/link"),
+                "artifact://relative": relative.join("artifacts/input"),
+                "artifact://dot": Path::new(".").join(&relative).join("artifacts/input"),
+            });
+            std::fs::write(
+                root.join("registry.json"),
+                serde_json::to_vec(&registry).unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::write(original.join("artifacts/unreadable"), b"metadata only").unwrap();
+        std::fs::set_permissions(
+            original.join("artifacts/unreadable"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        std::fs::create_dir(outside.join("artifacts/unreadable")).unwrap();
+        std::fs::create_dir_all(&mixed).unwrap();
+        let identity = |path: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(path).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let mixed_is_local = identity(&mixed) == identity(&original);
+        std::fs::create_dir_all(neighbor.join("artifacts")).unwrap();
+        if !mixed_is_local {
+            std::fs::create_dir(mixed.join("artifacts")).unwrap();
+            std::fs::write(mixed.join("artifacts/input"), b"case sibling").unwrap();
+            std::fs::set_permissions(
+                mixed.join("artifacts/input"),
+                std::fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+            std::fs::create_dir(mixed.join("artifacts/marker")).unwrap();
+        }
+        std::fs::write(original.join("artifacts/marker"), b"original metadata").unwrap();
+        std::fs::create_dir(outside.join("artifacts/marker")).unwrap();
+        std::fs::write(neighbor.join("artifacts/input"), b"neighbor bytes").unwrap();
+        std::fs::set_permissions(
+            neighbor.join("artifacts/input"),
+            std::fs::Permissions::from_mode(0o604),
+        )
+        .unwrap();
+        std::fs::write(neighbor.join("artifacts/marker"), b"neighbor metadata").unwrap();
+        let mut registry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(original.join("registry.json")).unwrap())
+                .unwrap();
+        registry["artifact://mixed"] = serde_json::json!(outside.join("artifacts/input"));
+        registry["artifact://mixed-marker"] = serde_json::json!(mixed.join("artifacts/marker"));
+        registry["artifact://neighbor"] = serde_json::json!(neighbor.join("artifacts/input"));
+        registry["artifact://neighbor-marker"] =
+            serde_json::json!(neighbor.join("artifacts/marker"));
+        std::fs::write(
+            original.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        let mut checkpoint = serde_json::json!({
+            "id": "worker",
+            "definition_revision": "same",
+            "published_outputs": {"artifact://mixed": mixed.join("artifacts/input")}
+        });
+        std::fs::write(
+            original.join("state.json"),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
+        let store = FileSystemStateStore::from_path(original.clone())
+            .opening_candidate()
+            .unwrap()
+            .into_store()
+            .unwrap();
+        assert_eq!(
+            store.read_bound_bytes("artifact://input").await.unwrap(),
+            b"original"
+        );
+        assert_eq!(store.read_blob("bin/script").unwrap(), b"original script");
+        assert_eq!(
+            super::super::blob_names::read_definition_archive(store.as_ref(), "same").unwrap(),
+            b"original archive"
+        );
+        let mixed_bytes: &[u8] = if mixed_is_local {
+            b"original"
+        } else {
+            b"case sibling"
+        };
+        std::fs::rename(&original, parent.path().join("moved")).unwrap();
+        symlink(&outside, &original).unwrap();
+        assert_eq!(std::fs::read(&detour).unwrap(), b"outside!");
+        assert!(store.read_bound_bytes("artifact://detour").await.is_err());
+        for (name, expected, mode) in [
+            (
+                "mixed",
+                mixed_bytes,
+                if mixed_is_local { 0o751 } else { 0o640 },
+            ),
+            ("neighbor", b"neighbor bytes".as_slice(), 0o604),
+        ] {
+            let key = format!("artifact://{name}");
+            assert_eq!(store.read_bound_bytes(&key).await.unwrap(), expected);
+            let destination = parent.path().join(format!("exported-{name}"));
+            assert!(store.copy_bound_to(&key, &destination).await.unwrap());
+            assert_eq!(std::fs::read(&destination).unwrap(), expected);
+            assert_eq!(
+                std::fs::metadata(&destination)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                mode
+            );
+        }
+        let metadata_keys = [
+            "artifact://mixed-marker".to_owned(),
+            "artifact://neighbor-marker".to_owned(),
+        ];
+        let mut expected_metadata = std::collections::HashSet::from([metadata_keys[1].clone()]);
+        if mixed_is_local {
+            expected_metadata.insert(metadata_keys[0].clone());
+        }
+        assert_eq!(
+            store.bound_regular_files(&metadata_keys).await.unwrap(),
+            expected_metadata
+        );
+        let live_root = if mixed_is_local {
+            parent.path().join("moved")
+        } else {
+            mixed.clone()
+        };
+        std::fs::write(live_root.join("artifacts/changed"), b"live suffix").unwrap();
+        std::fs::set_permissions(
+            live_root.join("artifacts/changed"),
+            std::fs::Permissions::from_mode(0o710),
+        )
+        .unwrap();
+        checkpoint["published_outputs"]["artifact://mixed"] =
+            serde_json::json!(mixed.join("artifacts/changed"));
+        std::fs::write(
+            parent.path().join("moved/state.json"),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.read_bound_bytes("artifact://mixed").await.unwrap(),
+            b"live suffix"
+        );
+        let destination = parent.path().join("exported-changed");
+        assert!(store
+            .copy_bound_to("artifact://mixed", &destination)
+            .await
+            .unwrap());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"live suffix");
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o710
+        );
+        let changed_keys = ["artifact://mixed".to_owned()];
+        assert_eq!(
+            store.bound_regular_files(&changed_keys).await.unwrap(),
+            changed_keys.into_iter().collect()
+        );
+        assert_eq!(
+            store.read_blob("definition-revisions/same.json").unwrap(),
+            b"original archive"
+        );
+        assert_eq!(store.read_blob("bin/script").unwrap(), b"original script");
+        assert_eq!(store.list_blobs("bin/").unwrap(), vec!["bin/script"]);
+        assert_eq!(
+            store.read_bound_bytes("artifact://input").await.unwrap(),
+            b"original"
+        );
+        for name in ["relative", "dot"] {
+            let key = format!("artifact://{name}");
+            assert_eq!(store.read_bound_bytes(&key).await.unwrap(), b"original");
+            let destination = parent.path().join(format!("exported-{name}"));
+            assert!(store.copy_bound_to(&key, &destination).await.unwrap());
+            assert_eq!(std::fs::read(&destination).unwrap(), b"original");
+            assert_eq!(
+                std::fs::metadata(&destination)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o751
+            );
+        }
+        let destination = parent.path().join("exported");
+        assert!(store
+            .copy_bound_to("artifact://input", &destination)
+            .await
+            .unwrap());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"original");
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o751
+        );
+        let missing = store
+            .read_bound_bytes("artifact://missing")
+            .await
+            .unwrap_err();
+        assert!(missing.is::<MissingArtifact>());
+        assert_eq!(
+            missing.to_string(),
+            MissingArtifact {
+                key: "artifact://missing".to_owned()
+            }
+            .to_string()
+        );
+        let keys =
+            ["unreadable", "link", "relative", "dot"].map(|name| format!("artifact://{name}"));
+        assert_eq!(
+            store.bound_regular_files(&keys).await.unwrap(),
+            keys.into_iter().collect()
+        );
+        assert!(store.read_bound_bytes("artifact://link").await.is_err());
+        let mut writer = store.append_stream("command_logs/clean.log").await.unwrap();
+        writer.write(b"original log").await.unwrap();
+        writer.sync().await.unwrap();
+        writer.close().await.unwrap();
+        assert!(!outside.join("command_logs").exists());
+        assert!(store.try_exists("artifacts").unwrap());
+        assert!(store.try_exists("artifacts/unreadable").unwrap());
+        assert!(!store.try_exists("absent/child").unwrap());
+        let blob = "definition-revisions/nested/complete.json";
+        let moved = parent.path().join("moved");
+        let containing = moved.join("definition-revisions/nested");
+        assert!(
+            super::super::durable::with_blob_fault(BlobFault::BeforeLink, || {
+                store.publish_blob_if_absent(blob, b"complete winner")
+            })
+            .is_err()
+        );
+        assert!(!moved.join(blob).exists());
+        assert_eq!(std::fs::read_dir(&containing).unwrap().count(), 0);
+        assert!(store
+            .publish_blob_if_absent(blob, b"complete winner")
+            .unwrap());
+        assert!(!store.publish_blob_if_absent(blob, b"loser").unwrap());
+        assert_eq!(std::fs::read(moved.join(blob)).unwrap(), b"complete winner");
+        assert_eq!(store.read_blob(blob).unwrap(), b"complete winner");
+        assert_eq!(std::fs::read_dir(&containing).unwrap().count(), 1);
+        assert!(!outside.join("definition-revisions/nested").exists());
+        store.publish_blob_if_absent("closed", b"").unwrap();
+        assert_eq!(std::fs::read(moved.join("closed")).unwrap(), b"");
+        assert!(!outside.join("closed").exists());
+        assert!(store.deletion_candidates().next().unwrap().is_err());
+    }
+
+    #[test]
+    fn exact_root_deletion_spares_siblings_and_replacements() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("selected-0001");
+        let sibling = parent.path().join("selected-0002");
+        let checkpoint = br#"{"id":"selected"}"#;
+        for directory in [&root, &sibling] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(directory.join("state.json"), checkpoint).unwrap();
+        }
+        let store = FileSystemStateStore::from_path(root.clone());
+        for candidate in store.deletion_candidates() {
+            candidate.unwrap().remove().unwrap();
+        }
+        assert!(!root.exists());
+        assert_eq!(
+            std::fs::read(sibling.join("state.json")).unwrap(),
+            checkpoint
+        );
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("state.json"), checkpoint).unwrap();
+        assert!(store.deletion_candidates().next().unwrap().is_err());
+        for directory in [&root, &sibling] {
+            assert_eq!(
+                std::fs::read(directory.join("state.json")).unwrap(),
+                checkpoint
+            );
+        }
+    }
+
+    #[test]
+    fn temporary_state_last_owner_removes_only_original() {
+        let initial = serde_json::json!({"id": "temporary"});
+        let owner = Arc::new(
+            FileSystemStateStore::create("temporary", initial.as_object().unwrap(), true).unwrap(),
+        );
+        let path = owner.root_dir().to_owned();
+        let clone = owner.clone();
+        drop(owner);
+        assert!(path.exists());
+        drop(clone);
+        assert!(!path.exists());
+
+        let owner = Arc::new(
+            FileSystemStateStore::create("temporary", initial.as_object().unwrap(), true).unwrap(),
+        );
+        let path = owner.root_dir().to_owned();
+        let moved = path.with_extension("moved");
+        let clone = owner.clone();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("sentinel"), b"replacement").unwrap();
+        drop(owner);
+        drop(clone);
+        assert_eq!(
+            std::fs::read(path.join("sentinel")).unwrap(),
+            b"replacement"
+        );
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
+
+        let owner = Arc::new(
+            FileSystemStateStore::create("temporary", initial.as_object().unwrap(), true).unwrap(),
+        );
+        let path = owner.root_dir().to_owned();
+        owner
+            .deletion_candidates()
+            .next()
+            .unwrap()
+            .unwrap()
+            .remove()
+            .unwrap();
+        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("sentinel"), b"replacement").unwrap();
+        drop(owner);
+        assert_eq!(
+            std::fs::read(path.join("sentinel")).unwrap(),
+            b"replacement"
+        );
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

@@ -33,6 +33,8 @@ pub(super) struct AppendWriter {
     directory: PathBuf,
     root: PathBuf,
     directory_synced: bool,
+    pinned: Option<Arc<super::filesystem::pinned::Pin>>,
+    owner: Option<Arc<super::filesystem::pinned::TemporaryRoot>>,
     #[cfg(test)]
     hook: Option<WriteHook>,
     #[cfg(test)]
@@ -67,8 +69,52 @@ impl AppendWriter {
             close_observation: super::resume_history_fixture::command_close(&root, &path),
             root,
             directory_synced: false,
+            pinned: None,
+            owner: None,
             #[cfg(test)]
             hook: None,
+        })
+    }
+
+    pub(super) fn new_owned(
+        path: PathBuf,
+        root: PathBuf,
+        writers: BlockingWriters,
+        owner: Option<Arc<super::filesystem::pinned::TemporaryRoot>>,
+    ) -> Result<Self, StateError> {
+        let mut writer = Self::new(path, root, writers)?;
+        writer.owner = owner;
+        Ok(writer)
+    }
+
+    pub(super) fn pinned(
+        pin: Arc<super::filesystem::pinned::Pin>,
+        name: &str,
+        writers: BlockingWriters,
+        root: PathBuf,
+        owner: Option<Arc<super::filesystem::pinned::TemporaryRoot>>,
+    ) -> Result<Self, StateError> {
+        use rustix::fs::OFlags;
+        let file = pin.file(name, OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self {
+            file: Arc::new(LockedFile(file)),
+            writers,
+            pending: Vec::new(),
+            flushing: None,
+            poisoned: false,
+            directory: root.clone(),
+            root,
+            directory_synced: false,
+            pinned: Some(pin),
+            owner,
+            #[cfg(test)]
+            hook: None,
+            #[cfg(test)]
+            close_observation: None,
         })
     }
 
@@ -108,11 +154,13 @@ impl StreamWriter for AppendWriter {
             let bytes = std::mem::take(&mut self.pending);
             let file = self.file.clone();
             let writers = self.writers.clone();
+            let owner = self.owner.clone();
             #[cfg(test)]
             let hook = self.hook.take();
             self.flushing = Some(Box::pin(async move {
                 writers
                     .run(move |lease| {
+                        let _owner = owner;
                         let result = (|| {
                             check_writer(lease)?;
                             let mut file = &file.0;
@@ -151,11 +199,18 @@ impl StreamWriter for AppendWriter {
         let directories =
             (!self.directory_synced).then(|| (self.directory.clone(), self.root.clone()));
         let writers = self.writers.clone();
+        let pin = self.pinned.clone();
+        let owner = self.owner.clone();
         self.flushing = Some(Box::pin(async move {
             writers
                 .run(move |lease| {
+                    let _owner = owner;
                     check_writer(lease)?;
                     crate::core::durable::sync(&file.0)?;
+                    if let Some(pin) = pin {
+                        pin.sync_directory()?;
+                        return Ok(());
+                    }
                     if let Some((directory, root)) = directories {
                         // Persist each directory entry that makes the stream reachable,
                         // including shared directories created by another writer.
@@ -197,8 +252,14 @@ impl StreamWriter for AppendWriter {
 }
 
 pub(super) fn read(path: PathBuf, range: std::ops::Range<u64>) -> Result<StreamChunk, StateError> {
+    read_file(std::fs::File::open(path)?, range)
+}
+
+pub(super) fn read_file(
+    mut file: std::fs::File,
+    range: std::ops::Range<u64>,
+) -> Result<StreamChunk, StateError> {
     let max_bytes = range.end.saturating_sub(range.start);
-    let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let mut bytes = Vec::new();
     if range.start < len && max_bytes != 0 {

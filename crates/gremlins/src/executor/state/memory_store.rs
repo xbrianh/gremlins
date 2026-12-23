@@ -6,10 +6,10 @@ use super::contracts::{
     check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BlockingWriters,
     CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointInitialization,
     CheckpointObservation, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement, LockedCheckpoint,
-    LockedNamespace, MissingArtifact, PreparedNamespace, RegisteredCheckpointWriter,
-    ReservedStream, StateError, StateStore, StreamChunk, StreamWriter, WriterLease,
-    BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
+    CheckpointVersion, CheckpointWrite, DeletionCandidate, DurableCheckpointReplacement,
+    LockedCheckpoint, LockedNamespace, MissingArtifact, PreparedNamespace,
+    RegisteredCheckpointWriter, ReservedStream, StateError, StateStore, StreamChunk, StreamWriter,
+    WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
 };
 use super::*;
 use crate::artifacts::uri::Uri;
@@ -226,7 +226,7 @@ struct MemoryBacking {
 pub(crate) struct MemoryStore(
     Arc<Mutex<MemoryData>>,
     BlockingWriters,
-    Arc<Mutex<MemoryBacking>>,
+    Arc<Mutex<Option<MemoryBacking>>>,
     Arc<PublicationGate<()>>,
 );
 
@@ -239,7 +239,7 @@ impl Default for MemoryStore {
         Self(
             backing.data.clone(),
             backing.writers.clone(),
-            Arc::new(Mutex::new(backing)),
+            Arc::new(Mutex::new(Some(backing))),
             Arc::new(PublicationGate::new(())),
         )
     }
@@ -317,8 +317,14 @@ struct MemoryNamespace<'a> {
 }
 
 impl MemoryNamespace<'_> {
-    fn validate(&self, selection: &MemoryBacking, data: &MemoryData) -> Result<(), StateError> {
-        if !Arc::ptr_eq(&selection.data, &self.store.0)
+    fn validate(
+        &self,
+        selection: &Option<MemoryBacking>,
+        data: &MemoryData,
+    ) -> Result<(), StateError> {
+        if !selection
+            .as_ref()
+            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &self.store.0))
             || !self
                 .checkpoint
                 .version()
@@ -389,7 +395,7 @@ impl LockedNamespace for MemoryNamespace<'_> {
             self.store.2.clone(),
             self.store.3.clone(),
         ));
-        *selection = backing;
+        *selection = Some(backing);
         Ok(successor)
     }
 }
@@ -522,7 +528,74 @@ impl StreamWriter for MemoryStreamWriter {
     }
 }
 
+pub(super) struct OpeningCandidate {
+    store: MemoryStore,
+    checkpoint: CheckpointSnapshot,
+}
+
+impl OpeningCandidate {
+    pub(super) fn checkpoint(&self) -> &CheckpointSnapshot {
+        &self.checkpoint
+    }
+
+    fn validate(
+        &self,
+        selection: &Option<MemoryBacking>,
+        data: &MemoryData,
+    ) -> Result<(), StateError> {
+        if !selection
+            .as_ref()
+            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &self.store.0))
+            || !self
+                .checkpoint
+                .version()
+                .matches(data.checkpoint()?.bytes())
+        {
+            return Err(namespace_conflict());
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_store(self) -> Result<Box<dyn StateStore + Send + Sync>, StateError> {
+        {
+            let selection = self.store.2.lock().unwrap();
+            let data = self.store.0.lock().unwrap();
+            self.validate(&selection, &data)?;
+        }
+        Ok(Box::new(self.store))
+    }
+}
+
+impl DeletionCandidate for OpeningCandidate {
+    fn checkpoint(&self) -> &CheckpointSnapshot {
+        &self.checkpoint
+    }
+
+    fn remove(self: Box<Self>) -> Result<(), StateError> {
+        let mut selection = self.store.2.lock().unwrap();
+        let data = self.store.0.lock().unwrap();
+        self.validate(&selection, &data)?;
+        selection.take();
+        Ok(())
+    }
+}
+
 impl MemoryStore {
+    pub(super) fn opening_candidate(&self) -> Result<OpeningCandidate, StateError> {
+        let selection = self.2.lock().unwrap();
+        if !selection
+            .as_ref()
+            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &self.0))
+        {
+            return Err(namespace_conflict());
+        }
+        let checkpoint = self.0.lock().unwrap().checkpoint()?;
+        Ok(OpeningCandidate {
+            store: self.clone(),
+            checkpoint,
+        })
+    }
+
     pub(in crate::executor) fn compete_on_next_replacement(&self, checkpoint: Map<String, Value>) {
         let mut data = self.0.lock().unwrap();
         data.replacement_attempts = Some(0);
@@ -539,17 +612,17 @@ impl MemoryStore {
         self.0.lock().unwrap().replacement_attempts
     }
 
-    pub(super) fn fresh_opener(&self) -> impl Fn() -> Self + Send + Sync + 'static {
+    pub(super) fn fresh_opener(&self) -> impl Fn() -> Option<Self> + Send + Sync + 'static {
         let selection = self.2.clone();
         let gate = self.3.clone();
         move || {
-            let backing = selection.lock().unwrap().clone();
-            Self(
+            let backing = selection.lock().unwrap().clone()?;
+            Some(Self(
                 backing.data,
                 backing.writers,
                 selection.clone(),
                 gate.clone(),
-            )
+            ))
         }
     }
 
@@ -585,6 +658,15 @@ impl MemoryStore {
 
 #[async_trait::async_trait]
 impl StateStore for MemoryStore {
+    fn deletion_candidates(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_> {
+        let candidate = self
+            .opening_candidate()
+            .map(|candidate| Box::new(candidate) as Box<dyn DeletionCandidate>);
+        Box::new(std::iter::once(candidate))
+    }
+
     async fn drain_writers(&self) {
         self.1.drain().await;
     }
@@ -635,7 +717,10 @@ impl StateStore for MemoryStore {
         replacement: &DurableCheckpointReplacement,
     ) -> Result<CheckpointWrite, StateError> {
         let selection = self.2.lock().unwrap();
-        if !Arc::ptr_eq(&selection.data, &self.0) {
+        if !selection
+            .as_ref()
+            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &self.0))
+        {
             return Ok(CheckpointWrite::Conflict);
         }
         let mut data = self.0.lock().unwrap();
@@ -892,7 +977,10 @@ impl StateStore for MemoryStore {
         let gate = self.3.clone().lock_owned().await;
         let checkpoint = {
             let selection = self.2.lock().unwrap();
-            if !Arc::ptr_eq(&selection.data, &self.0) {
+            if !selection
+                .as_ref()
+                .is_some_and(|backing| Arc::ptr_eq(&backing.data, &self.0))
+            {
                 return Err(namespace_conflict());
             }
             self.0.lock().unwrap().checkpoint()?
@@ -922,5 +1010,19 @@ impl StateStore for MemoryStore {
             })
             .await?;
         Ok(Box::new(destination))
+    }
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn opening_observes_without_acquiring_the_publication_gate() {
+        let memory = MemoryStore::default();
+        let _busy = memory.lock_namespace().await.unwrap();
+        let candidate = memory.opening_candidate().unwrap();
+        assert_eq!(candidate.checkpoint().bytes(), b"{}");
+        assert!(candidate.into_store().is_ok());
     }
 }

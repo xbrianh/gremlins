@@ -685,6 +685,13 @@ pub(in crate::executor) fn decode_artifact_content(
 // StateStore trait — the unified storage backend seam
 // ---------------------------------------------------------------------------
 
+/// Single-use authority over one observed physical namespace.
+/// Removal refuses a changed namespace or checkpoint; dropping has no effect.
+pub trait DeletionCandidate: Send {
+    fn checkpoint(&self) -> &CheckpointSnapshot;
+    fn remove(self: Box<Self>) -> Result<(), StateError>;
+}
+
 /// The set of operations that the executor runtime requires from a storage
 /// backend: state.json reads/writes, blob I/O, and artifact registry
 /// operations.
@@ -946,14 +953,11 @@ pub trait StateStore: Send + Sync + Debug {
     /// Acquisition must not select a different source backing.
     async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError>;
 
-    /// Remove the store's private state directory. Best-effort: a failed
-    /// removal logs a warning and never aborts teardown.
-    ///
-    /// Defaults to a no-op so backends without a removable directory (or
-    /// whose directory is owned elsewhere) are unaffected.
-    fn clean(&self) {
-        // Default no-op.
-    }
+    /// Observe removable physical namespaces retained by this backing.
+    /// Each entry is independent; observing or dropping it never mutates storage.
+    fn deletion_candidates(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_>;
 
     // --- locality ---
 

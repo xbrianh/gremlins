@@ -218,7 +218,8 @@ enum Cmds {
         #[arg(long, value_name = "ID")]
         stage_run_id: Option<String>,
     },
-    /// Remove a gremlin's filesystem assets.
+    /// Remove a gremlin's assets and best-effort purge confirmed state attempts.
+    /// Ambiguous or unsafe entries remain; see daemon warnings.
     Clean {
         /// Gremlin id to clean.
         id: String,
@@ -226,7 +227,7 @@ enum Cmds {
         #[arg(long)]
         keep: bool,
     },
-    /// Remove a gremlin and all its filesystem assets.
+    /// Remove a gremlin's workspace and scratchpad, preserving closed state by default.
     Rm {
         /// Gremlin id to remove.
         #[arg(required_unless_present = "all")]
@@ -234,7 +235,8 @@ enum Cmds {
         /// Remove every gremlin in a terminal state (done/stopped/orphaned).
         #[arg(long, conflicts_with = "id")]
         all: bool,
-        /// Fully delete the state directory (default: preserve state with a closed marker).
+        /// Best-effort delete confirmed state attempts; retain ambiguous or unsafe entries.
+        /// See daemon warnings (default: preserve state with a closed marker).
         #[arg(long)]
         purge: bool,
     },

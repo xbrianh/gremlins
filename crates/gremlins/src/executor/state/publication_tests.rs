@@ -134,8 +134,9 @@ fn publication_contract_for_filesystem_and_memory() {
             let root = dir.path().to_path_buf();
             backend::register(&id, move |candidate| {
                 (candidate == resolver_id).then(|| {
-                    Ok(Box::new(FileSystemStateStore::from_path(root.clone()))
-                        as Box<dyn StateStore + Send + Sync>)
+                    Ok(Some(backend::RegisteredStore::Filesystem(
+                        FileSystemStateStore::from_path(root.clone()),
+                    )))
                 })
             })
         } else {
@@ -846,4 +847,114 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
             }
         });
     });
+}
+
+#[test]
+fn namespace_deletion_requires_fresh_evidence_for_both_stores() {
+    crate::test_support::with_sandbox(None, |_| {
+        for filesystem in [false, true] {
+            let id = format!("deletion-contract-{}", secure_token_hex(8).unwrap());
+            let initial = serde_json::json!({"id":id});
+            let disk =
+                FileSystemStateStore::create(&id, initial.as_object().unwrap(), false).unwrap();
+            let memory = MemoryStore::default();
+            assert_checkpoint_replaced(
+                &memory,
+                memory.read_checkpoint().unwrap().version(),
+                initial.as_object().unwrap(),
+            );
+            let _registration = (!filesystem).then(|| register_memory(&id, &memory));
+            let store: &dyn StateStore = if filesystem { &disk } else { &memory };
+            drop(store.deletion_candidates().next().unwrap().unwrap());
+            assert!(open_existing(&id).unwrap().is_some());
+            let stale = store.deletion_candidates().next().unwrap().unwrap();
+            let opening = open_candidates(&id).next().unwrap().unwrap();
+            let before = store.read_checkpoint().unwrap();
+            let changed = serde_json::json!({"id":id,"changed":true});
+            assert_checkpoint_replaced(store, before.version(), changed.as_object().unwrap());
+            assert!(stale.remove().is_err());
+            assert!(opening.into_store().is_err());
+            assert!(open_existing(&id).unwrap().is_some());
+            let fresh = store.deletion_candidates().next().unwrap().unwrap();
+            fresh.remove().unwrap();
+            assert!(open_existing(&id).unwrap().is_none());
+            assert!(open(&id).is_err());
+            assert!(open_candidates(&id).next().is_none());
+            if !filesystem {
+                assert!(
+                    disk.state_file().is_file(),
+                    "owned absence must not fall back to disk"
+                );
+                drop(_registration);
+                let requested = id.clone();
+                let invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let observed = invocations.clone();
+                let _failure = super::backend::register(&id, move |candidate| {
+                    (candidate == requested).then(|| {
+                        observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Err(contracts::StateError::Other(
+                            "owned backing unavailable".into(),
+                        ))
+                    })
+                });
+                assert!(open_existing(&id).is_err());
+                assert!(open(&id).is_err());
+                let mut candidates = open_candidates(&id);
+                assert!(candidates.next().unwrap().is_err());
+                assert!(candidates.next().is_none());
+                assert_eq!(invocations.load(std::sync::atomic::Ordering::Relaxed), 3);
+                assert!(disk.state_file().is_file());
+            }
+        }
+    });
+}
+
+#[tokio::test]
+async fn memory_deletion_cannot_unlink_a_promoted_successor() {
+    let memory = MemoryStore::default();
+    let candidate = memory.deletion_candidates().next().unwrap().unwrap();
+    let opening = memory.opening_candidate().unwrap();
+    let successor = memory
+        .lock_namespace()
+        .await
+        .unwrap()
+        .publish(
+            &[],
+            b"{}",
+            &contracts::NamespaceCompanions::new(None, None, Vec::new()),
+        )
+        .await
+        .unwrap();
+    assert!(candidate.remove().is_err());
+    assert!(
+        opening.into_store().is_err(),
+        "equal bytes cannot authorize a successor"
+    );
+    assert!(memory.opening_candidate().is_err());
+    assert!(memory.lock_namespace().await.is_err());
+    assert_eq!(
+        memory
+            .replace_checkpoint_durable(&contracts::DurableCheckpointReplacement::new(
+                memory.read_checkpoint().unwrap().version().clone(),
+                b"{}".to_vec(),
+                None,
+                None,
+            ))
+            .unwrap(),
+        contracts::CheckpointWrite::Conflict,
+    );
+    let reopened = memory.fresh_opener()().unwrap();
+    let successor_bytes = successor.read_checkpoint().unwrap().bytes().to_vec();
+    assert_eq!(successor_bytes, reopened.read_checkpoint().unwrap().bytes());
+    successor
+        .deletion_candidates()
+        .next()
+        .unwrap()
+        .unwrap()
+        .remove()
+        .unwrap();
+    assert!(memory.fresh_opener()().is_none());
+    assert!(reopened.lock_namespace().await.is_err());
+    assert!(reopened.opening_candidate().is_err());
+    assert_eq!(reopened.read_checkpoint().unwrap().bytes(), successor_bytes);
 }

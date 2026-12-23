@@ -177,7 +177,7 @@ pub(in crate::executor) fn log_reader() -> Gremlin {
             .stub()
             .id(id)
             .at(dir.clone(), None, crate::config::project_root());
-    state::seed_log_reader_checkpoint(&dir, id);
+    state::seed_identity_checkpoint(&dir, id);
     gremlin
 }
 

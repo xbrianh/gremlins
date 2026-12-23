@@ -12,7 +12,8 @@ use super::filesystem::FileSystemStateStore;
 
 type Store = Box<dyn StateStore + Send + Sync>;
 #[cfg(test)]
-type BackendResolver = dyn Fn(&str) -> Option<Result<Store, StateError>> + Send + Sync;
+type BackendResolver =
+    dyn Fn(&str) -> Option<Result<Option<RegisteredStore>, StateError>> + Send + Sync;
 
 #[cfg(test)]
 fn resolvers() -> &'static RwLock<BTreeMap<String, Arc<BackendResolver>>> {
@@ -32,7 +33,7 @@ pub(in crate::executor) fn create(
 }
 
 #[cfg(test)]
-fn open_registered(gremlin_id: &str) -> Option<Result<Store, StateError>> {
+fn open_registered(gremlin_id: &str) -> Option<Result<Option<RegisteredStore>, StateError>> {
     let snapshot: Vec<_> = resolvers().read().unwrap().values().cloned().collect();
     snapshot
         .into_iter()
@@ -43,7 +44,9 @@ fn open_registered(gremlin_id: &str) -> Option<Result<Store, StateError>> {
 pub(in crate::executor) fn open(gremlin_id: &str) -> Result<Store, StateError> {
     #[cfg(test)]
     if let Some(store) = open_registered(gremlin_id) {
-        return store;
+        return store?
+            .map(RegisteredStore::erase)
+            .ok_or_else(|| StateError::Other(format!("no state directory for {gremlin_id:?}")));
     }
     Ok(Box::new(FileSystemStateStore::open(gremlin_id)?))
 }
@@ -52,7 +55,7 @@ pub(in crate::executor) fn open(gremlin_id: &str) -> Result<Store, StateError> {
 pub(in crate::executor) fn open_existing(gremlin_id: &str) -> Result<Option<Store>, StateError> {
     #[cfg(test)]
     if let Some(store) = open_registered(gremlin_id) {
-        return store.map(Some);
+        return store.map(|store| store.map(RegisteredStore::erase));
     }
     Ok(FileSystemStateStore::open_existing(gremlin_id)?.map(|store| Box::new(store) as Store))
 }
@@ -74,7 +77,10 @@ impl Drop for Registration {
 #[cfg(test)]
 pub(super) fn register(
     name: &str,
-    resolver: impl Fn(&str) -> Option<Result<Store, StateError>> + Send + Sync + 'static,
+    resolver: impl Fn(&str) -> Option<Result<Option<RegisteredStore>, StateError>>
+        + Send
+        + Sync
+        + 'static,
 ) -> Registration {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -90,6 +96,69 @@ pub(super) fn register_memory(id: &str, memory: &super::memory_store::MemoryStor
     let open = memory.fresh_opener();
     let resolver_id = id.to_owned();
     register(id, move |candidate| {
-        (candidate == resolver_id).then(|| Ok(Box::new(open()) as Store))
+        (candidate == resolver_id).then(|| Ok(open().map(RegisteredStore::Memory)))
     })
+}
+
+/// An observed backing, whose identity and version are revalidated at handoff.
+pub(in crate::executor) struct OpeningCandidate(OpeningBacking);
+
+enum OpeningBacking {
+    Filesystem(super::filesystem::OpeningCandidate),
+    #[cfg(test)]
+    Memory(super::memory_store::OpeningCandidate),
+}
+
+impl OpeningCandidate {
+    pub(in crate::executor) fn checkpoint(&self) -> &super::contracts::CheckpointSnapshot {
+        match &self.0 {
+            OpeningBacking::Filesystem(candidate) => candidate.checkpoint(),
+            #[cfg(test)]
+            OpeningBacking::Memory(candidate) => candidate.checkpoint(),
+        }
+    }
+
+    pub(in crate::executor) fn into_store(self) -> Result<Store, StateError> {
+        match self.0 {
+            OpeningBacking::Filesystem(candidate) => candidate.into_store(),
+            #[cfg(test)]
+            OpeningBacking::Memory(candidate) => candidate.into_store(),
+        }
+    }
+}
+
+pub(in crate::executor) fn open_candidates(
+    id: &str,
+) -> Box<dyn Iterator<Item = Result<OpeningCandidate, StateError>>> {
+    #[cfg(test)]
+    if let Some(owned) = open_registered(id) {
+        return Box::new(owned.transpose().into_iter().map(|store| store?.observe()));
+    }
+    Box::new(super::filesystem::open_candidates(id).map(|candidate| {
+        candidate.map(|candidate| OpeningCandidate(OpeningBacking::Filesystem(candidate)))
+    }))
+}
+
+#[cfg(test)]
+pub(super) enum RegisteredStore {
+    Filesystem(FileSystemStateStore),
+    Memory(super::memory_store::MemoryStore),
+}
+
+#[cfg(test)]
+impl RegisteredStore {
+    fn erase(self) -> Store {
+        match self {
+            Self::Filesystem(store) => Box::new(store),
+            Self::Memory(store) => Box::new(store),
+        }
+    }
+
+    fn observe(self) -> Result<OpeningCandidate, StateError> {
+        let backing = match self {
+            Self::Filesystem(store) => OpeningBacking::Filesystem(store.opening_candidate()?),
+            Self::Memory(store) => OpeningBacking::Memory(store.opening_candidate()?),
+        };
+        Ok(OpeningCandidate(backing))
+    }
 }

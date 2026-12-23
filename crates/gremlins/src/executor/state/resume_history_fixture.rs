@@ -839,3 +839,113 @@ fn collect(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, TreeEn
         entries.insert(path.strip_prefix(root).unwrap().to_path_buf(), value);
     }
 }
+
+pub(in crate::executor) struct PurgeFamilyEvidence {
+    removed: Vec<PathBuf>,
+    retained: Vec<PathBuf>,
+    outside: Vec<PathBuf>,
+    _targets: tempfile::TempDir,
+}
+
+impl AttemptPin {
+    pub(in crate::executor) fn mixed_purge_family(&self, id: &str) -> PurgeFamilyEvidence {
+        use std::os::unix::fs::symlink;
+        let parent = self.directory.parent().unwrap();
+        let targets = tempfile::tempdir().unwrap();
+        let checkpoint = fs::read(self.directory.join("state.json")).unwrap();
+        let mut removed = vec![self.directory.clone()];
+        let mut retained = Vec::new();
+        let names = vec![
+            std::ffi::OsString::from(format!("{id}-0002")),
+            format!("{id}-0003").into(),
+            format!("{id}-.leftover").into(),
+        ];
+        // macOS filesystems reject invalid UTF-8 filenames.
+        #[cfg(target_os = "linux")]
+        let names = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut names = names;
+            let mut leftover = format!("{id}-.leftover").into_bytes();
+            leftover.push(0xff);
+            names.push(std::ffi::OsString::from_vec(leftover));
+            names
+        };
+        for name in names {
+            let path = parent.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("state.json"), &checkpoint).unwrap();
+            removed.push(path);
+        }
+        for (suffix, bytes) in [
+            ("0004", b"{malformed".as_slice()),
+            ("0005", b"{}".as_slice()),
+            ("0006", b"{\"id\":\"another-run\"}".as_slice()),
+            (
+                "0007",
+                b"{\"id\":\"foreign\",\"id\":\"foreign\"}".as_slice(),
+            ),
+        ] {
+            let path = parent.join(format!("{id}-{suffix}"));
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("state.json"), bytes).unwrap();
+            retained.push(path);
+        }
+        fs::write(
+            parent.join(format!("{id}-0007")).join("state.json"),
+            format!(r#"{{"id":"foreign","id":"{id}"}}"#),
+        )
+        .unwrap();
+        let missing = parent.join(format!("{id}-0008"));
+        fs::create_dir(&missing).unwrap();
+        retained.push(missing);
+        let prefix = parent.join(format!("{id}-prefix-0001"));
+        fs::create_dir(&prefix).unwrap();
+        fs::write(prefix.join("state.json"), &checkpoint).unwrap();
+        retained.push(prefix);
+        let mut outside = Vec::new();
+        for suffix in ["9998", "9999"] {
+            let target = targets.path().join(suffix);
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("state.json"), &checkpoint).unwrap();
+            let entry = parent.join(format!("{id}-{suffix}"));
+            if suffix == "9999" {
+                symlink(&target, &entry).unwrap();
+            } else {
+                fs::create_dir(&entry).unwrap();
+                symlink(target.join("state.json"), entry.join("state.json")).unwrap();
+            }
+            retained.push(entry);
+            outside.push(target);
+        }
+        PurgeFamilyEvidence {
+            removed,
+            retained,
+            outside,
+            _targets: targets,
+        }
+    }
+}
+
+impl PurgeFamilyEvidence {
+    pub(in crate::executor) fn assert_confirmed_only_removed(&self) {
+        for path in &self.removed {
+            assert!(
+                !path.exists(),
+                "confirmed namespace survived: {}",
+                path.display()
+            );
+        }
+        for path in &self.retained {
+            assert!(
+                fs::symlink_metadata(path).is_ok(),
+                "unsafe entry removed: {}",
+                path.display()
+            );
+            assert!(!path.join("closed").exists());
+        }
+        for path in &self.outside {
+            assert!(path.join("state.json").is_file());
+            assert!(!path.join("closed").exists());
+        }
+    }
+}

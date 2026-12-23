@@ -29,7 +29,7 @@ pub(in crate::executor) fn log_reader_directory(id: &str) -> PathBuf {
     directory
 }
 
-pub(in crate::executor) fn seed_log_reader_checkpoint(directory: &Path, id: &str) {
+pub(in crate::executor) fn seed_identity_checkpoint(directory: &Path, id: &str) {
     let checkpoint = serde_json::json!({"id": id});
     durable::write_state(directory, checkpoint.as_object().unwrap()).unwrap();
 }

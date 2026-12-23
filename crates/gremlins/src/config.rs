@@ -1630,23 +1630,25 @@ pub fn resolve_user_config_root(overrides: Option<&PathOverrides>) -> PathBuf {
         .join("gremlins")
 }
 
-pub fn resolve_state_root(overrides: Option<&PathOverrides>) -> PathBuf {
+/// Choose the state root without creating it.
+fn resolve_state_root_path(overrides: Option<&PathOverrides>) -> PathBuf {
     if let Some(sandbox) = sandbox_override("state") {
-        let p = sandbox;
-        std::fs::create_dir_all(&p).ok();
-        return p;
+        return sandbox;
     }
     if let Some(o) = overrides {
         if let Some(ref p) = o.state_root {
-            std::fs::create_dir_all(p).ok();
             return p.clone();
         }
     }
-    let p = dirs::state_dir()
+    dirs::state_dir()
         .or_else(dirs::data_local_dir)
         .or_else(dirs::data_dir)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("gremlins");
+        .join("gremlins")
+}
+
+pub fn resolve_state_root(overrides: Option<&PathOverrides>) -> PathBuf {
+    let p = resolve_state_root_path(overrides);
     std::fs::create_dir_all(&p).ok();
     p
 }
@@ -1693,6 +1695,12 @@ fn resolve_project_overlay_dir(overrides: Option<&PathOverrides>, project_root: 
 // ---------------------------------------------------------------------------
 // Public entry points — use the process-global config's overrides
 // ---------------------------------------------------------------------------
+
+/// Return the configured state root without creating it.
+pub(crate) fn state_root_path() -> PathBuf {
+    let overrides = get_global().map(|c| c.path_overrides().clone());
+    resolve_state_root_path(overrides.as_ref())
+}
 
 pub fn state_root() -> PathBuf {
     let overrides = get_global().map(|c| c.path_overrides().clone());
@@ -2731,7 +2739,9 @@ model-profiles:
     #[test]
     fn test_state_root_env_override() {
         let sandbox = Sandbox::new();
-        let result = resolve_state_root(None);
+        assert_eq!(state_root_path(), sandbox.path().join("state"));
+        assert!(!state_root_path().exists());
+        let result = state_root();
         assert_eq!(result, sandbox.path().join("state"));
         assert!(result.exists());
     }
