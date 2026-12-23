@@ -7,7 +7,7 @@
 //! Operations that spawn tasks (launch) take `&Arc<Self>` so they can clone the
 //! Arc into spawned tasks. Read-only ops take `&self`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -29,34 +29,6 @@ use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
 use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
 use crate::events::{emit_corr_event, CorrId, EventKind};
-
-fn persisted_chat_ids(root: &std::path::Path) -> std::io::Result<HashSet<String>> {
-    let mut ids = HashSet::new();
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some((id, suffix)) = name.to_str().and_then(|name| name.rsplit_once('-')) else {
-            continue;
-        };
-        if !id.starts_with("chat-")
-            || suffix.len() != 4
-            || !suffix.bytes().all(|b| b.is_ascii_digit())
-        {
-            continue;
-        }
-        // Follow links as the previous directory check did, but preserve errors.
-        let metadata = std::fs::metadata(entry.path())?;
-        if metadata.is_dir() {
-            ids.insert(id.to_owned());
-        }
-    }
-    Ok(ids)
-}
 
 #[cfg(test)]
 #[path = "launch_wait_tests.rs"]
@@ -524,11 +496,10 @@ impl RunRegistry {
     /// The monotonic sequence reserves identity only; no run or disk state is
     /// created. Callers track session ownership through `chat_ids`.
     pub(crate) async fn reserve_chat_id(&self) -> Result<String, String> {
-        let persisted =
-            tokio::task::spawn_blocking(|| persisted_chat_ids(&crate::config::state_root()))
-                .await
-                .map_err(|error| format!("chat ID scan task failed: {error}"))?
-                .map_err(|error| format!("chat ID scan failed: {error}"))?;
+        let persisted = tokio::task::spawn_blocking(|| state::occupied_families("chat-"))
+            .await
+            .map_err(|error| format!("chat ID scan task failed: {error}"))?
+            .map_err(|error| format!("chat ID scan failed: {error}"))?;
         loop {
             let candidate = {
                 let mut seq = self.chat_seq.write().await;
@@ -1118,51 +1089,6 @@ fn insert_run_entry_inner(
         },
     );
     state_rx
-}
-
-#[cfg(test)]
-mod chat_id_scan_tests {
-    use super::*;
-
-    #[test]
-    fn scan_collects_only_chat_attempt_directories() {
-        let root = tempfile::tempdir().unwrap();
-        for name in ["chat-0001-0001", "chat-0001-0002", "chat-000a-9999"] {
-            std::fs::create_dir(root.path().join(name)).unwrap();
-        }
-        for name in ["other-0001", "chat-0002-001", "chat-0003-abcd"] {
-            std::fs::create_dir(root.path().join(name)).unwrap();
-        }
-        std::fs::write(root.path().join("chat-0004-0001"), b"").unwrap();
-        assert_eq!(
-            persisted_chat_ids(root.path()).unwrap(),
-            HashSet::from(["chat-0001".to_string(), "chat-000a".to_string()])
-        );
-    }
-
-    #[test]
-    fn missing_root_is_empty_but_other_root_errors_propagate() {
-        let root = tempfile::tempdir().unwrap();
-        assert!(persisted_chat_ids(&root.path().join("missing"))
-            .unwrap()
-            .is_empty());
-        let file = root.path().join("file");
-        std::fs::write(&file, b"").unwrap();
-        assert!(persisted_chat_ids(&file).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn entry_metadata_errors_propagate() {
-        use std::os::unix::fs::symlink;
-        let root = tempfile::tempdir().unwrap();
-        let link = root.path().join("chat-0001-0001");
-        symlink("missing", &link).unwrap();
-        assert!(persisted_chat_ids(root.path()).is_err());
-        std::fs::remove_file(&link).unwrap();
-        symlink("chat-0001-0001", &link).unwrap();
-        assert!(persisted_chat_ids(root.path()).is_err());
-    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Persisted fixtures for cross-crate query tests. Serialization details stay here.
 use crate::definition::StaticDefinition;
 use crate::executor::gremlin::RunUsage;
-use crate::executor::state::{attempt_dir_path, write_state};
+use crate::executor::state::{write_first_entry_finished_marker, write_first_entry_record};
 use serde_json::{json, Map, Value};
 
 /// Write empty completion evidence in the supplied fixture directory.
@@ -109,16 +109,10 @@ fn listing_record(id: &str, status: &str, date: &str, usage: RunUsage) -> Map<St
 }
 
 fn write_listing(id: &str, status: &str, state: &Map<String, Value>) {
-    write_record(id, state);
+    write_first_entry_record(id, state);
     if status == "done" {
-        write_finished_marker(&attempt_dir_path(id, 1)).unwrap();
+        write_first_entry_finished_marker(id);
     }
-}
-
-fn write_record(id: &str, state: &Map<String, Value>) {
-    let dir = attempt_dir_path(id, 1);
-    std::fs::create_dir_all(&dir).unwrap();
-    write_state(&dir, state).expect("write complete fixture record");
 }
 
 fn info_active_entries() -> Value {
@@ -133,7 +127,7 @@ fn persist_info_active(status: &str) {
         "id": "gr-info-active", "status": status, "kind": "test",
         "active_invocations": info_active_entries()
     });
-    write_record("gr-info-active", state.as_object().unwrap());
+    write_first_entry_record("gr-info-active", state.as_object().unwrap());
 }
 
 /// Seed the running observation without orphan classification or a finished marker.

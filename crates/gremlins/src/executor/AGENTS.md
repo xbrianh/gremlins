@@ -80,9 +80,18 @@ selection are separate and unchanged. The TUI owns matching and presentation.
 
 ### Gremlin lifecycle
 
-- `Gremlin::init` starts a fresh pipeline run (generates id, reserves state dir,
-  creates workdir, writes `state.json` and the hermetic
-  `definition.json`).
+- `Gremlin::init` validates before reserving a fresh pipeline identity through
+  executor-only `state::create_first_entry`. Storage validates the component and
+  exclusively creates the first directory; Gremlin alone generates candidates and
+  retries `AlreadyExists`. Other I/O errors stop before workspace creation. Success
+  precedes project resolution, workspace creation, backing initialization, saved
+  scripts and the hermetic snapshot; downstream failure leaves the reservation.
+  Ephemeral IDs use process-local uniqueness without disk reservation.
+- `state::occupied_families(prefix)` strictly observes occupied physical families,
+  including empty attempts and linked directories, without reading checkpoints.
+  Only root-open `NotFound` means empty; iterator and qualifying metadata errors
+  propagate. This is separate from discovery and exclusive first-entry creation.
+  Storage keeps paths and attempt-name parsing private; callers own ID policy.
 - `Gremlin::init_chat` accepts the supervisor's reserved ID and resolved model,
   prompt, project root, environment and config. It validates identity, initializes
   progress and writes persistent state before runtime-config snapshot, model-client

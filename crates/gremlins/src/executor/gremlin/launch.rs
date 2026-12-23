@@ -266,7 +266,7 @@ fn reserve_launch(definition_name: &str, config: &GremlinConfig) -> Result<Greml
         loop {
             let hex = state::token_hex(2);
             let candidate = format!("{definition_name}-{hex}");
-            match std::fs::create_dir(state::attempt_dir_path(&candidate, 1)) {
+            match state::create_first_entry(&candidate) {
                 Ok(()) => break GremlinId(candidate),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {

@@ -128,7 +128,8 @@ mod streams;
 pub(crate) mod watch_fixture;
 #[cfg(test)]
 use contracts::PreparedNamespace;
-pub(crate) use durable::attempt_dir_path;
+#[cfg(any(test, feature = "store-test-support"))]
+use durable::attempt_dir_path;
 #[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
 #[cfg(any(test, feature = "store-test-support"))]
@@ -137,8 +138,13 @@ pub use durable::{
     acquire_lock, acquire_lock_async, atomic_write_json, atomic_write_json_async, read_json_map,
     read_state_json,
 };
+pub(in crate::executor) use durable::{create_first_entry, occupied_families};
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
+#[cfg(test)]
+pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attempt};
+#[cfg(feature = "store-test-support")]
+pub(crate) use durable::{write_first_entry_finished_marker, write_first_entry_record};
 pub use fields::now_stamp;
 pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::FileSystemStateStore;

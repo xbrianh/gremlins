@@ -1029,16 +1029,13 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0002");
     assert_eq!(pin.record_snapshot(), bytes);
     // An incomplete first attempt must not be overwritten either.
-    std::fs::create_dir_all(crate::executor::state::attempt_dir_path("chat-0003", 1)).unwrap();
+    crate::executor::state::seed_empty_attempt("chat-0003", 1);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0004");
-    let later = crate::executor::state::attempt_dir_path("chat-0005", 2);
-    std::fs::create_dir_all(&later).unwrap();
-    std::fs::write(later.join("state.json"), br#"{"id":"chat-0005"}"#).unwrap();
+    crate::executor::state::seed_checkpoint_attempt("chat-0005", 2, br#"{"id":"chat-0005"}"#);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0006");
-    let empty = crate::executor::state::attempt_dir_path("chat-0007", 7);
-    std::fs::create_dir_all(&empty).unwrap();
+    let empty = crate::executor::state::seed_empty_attempt("chat-0007", 7);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0008");
-    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    empty.assert_empty();
 }
 
 // ── handle_compact ──────────────────────────────────────────

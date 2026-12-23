@@ -43,6 +43,18 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
    the session listener and dispatcher for sideline sockets (log, watch,
    input).
 
+### Chat identity allocation
+
+`RunRegistry::reserve_chat_id` runs one blocking `state::occupied_families("chat-")`
+scan before touching its sequence, with no registry lock held. Storage owns strict
+occupancy and physical naming; scan failures consume no sequence number. The
+registry owns the checked monotonic sequence, lowercase hexadecimal candidates,
+live membership and ID admission. It neither rescans skipped candidates nor caches
+occupancy across requests. Allocation creates no attempt, run, claim or membership;
+sessions retain ownership separately. This differs from fresh persistent pipeline
+launch, where Gremlin retries exclusive `state::create_first_entry` collisions.
+Neither caller receives a storage root or path.
+
 ### Run map
 
 The shared `RunRegistry` owns a lock-protected `HashMap<String, RunHandle>`

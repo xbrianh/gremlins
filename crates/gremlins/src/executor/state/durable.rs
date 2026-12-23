@@ -2,6 +2,7 @@
 use super::contracts::StateError;
 use crate::config;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -279,9 +280,87 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
     .map_err(ReplaceError::AfterRename)
 }
 
-/// The first attempt directory for `gremlin_id` under the state root.
-pub(crate) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
+/// The supplied attempt directory for `gremlin_id` under the state root.
+pub(super) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
     config::state_root().join(format!("{gremlin_id}-{attempt:04}"))
+}
+
+/// Exclusively create the first entry of a validated persisted family.
+pub(in crate::executor) fn create_first_entry(key: &str) -> std::io::Result<()> {
+    super::filesystem::validate_gremlin_id_format(key).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
+    std::fs::create_dir(attempt_dir_path(key, 1))
+}
+
+/// Observe occupied families without requiring a checkpoint or opening a backing.
+pub(in crate::executor) fn occupied_families(prefix: &str) -> std::io::Result<HashSet<String>> {
+    occupied_families_at(&config::state_root(), prefix)
+}
+
+fn occupied_families_at(root: &Path, prefix: &str) -> std::io::Result<HashSet<String>> {
+    let mut families = HashSet::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(families),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(base) = strip_attempt_suffix(&name) else {
+            continue;
+        };
+        if !base.starts_with(prefix) {
+            continue;
+        }
+        if std::fs::metadata(entry.path())?.is_dir() {
+            families.insert(base);
+        }
+    }
+    Ok(families)
+}
+
+#[cfg(test)]
+pub(in crate::executor) struct EmptyAttemptEvidence(PathBuf);
+
+#[cfg(test)]
+impl EmptyAttemptEvidence {
+    pub(in crate::executor) fn assert_empty(&self) {
+        assert_eq!(std::fs::read_dir(&self.0).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn seed_empty_attempt(id: &str, number: u32) -> EmptyAttemptEvidence {
+    let directory = attempt_dir_path(id, number);
+    std::fs::create_dir_all(&directory).unwrap();
+    EmptyAttemptEvidence(directory)
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn seed_checkpoint_attempt(
+    id: &str,
+    number: u32,
+    bytes: &[u8],
+) -> EmptyAttemptEvidence {
+    let evidence = seed_empty_attempt(id, number);
+    std::fs::write(evidence.0.join("state.json"), bytes).unwrap();
+    evidence
+}
+
+#[cfg(feature = "store-test-support")]
+pub(crate) fn write_first_entry_record(id: &str, record: &Map<String, Value>) {
+    let directory = attempt_dir_path(id, 1);
+    std::fs::create_dir_all(&directory).unwrap();
+    write_state(&directory, record).expect("write complete fixture record");
+}
+
+#[cfg(feature = "store-test-support")]
+pub(crate) fn write_first_entry_finished_marker(id: &str) {
+    super::marker_fixture::write_finished_marker(&attempt_dir_path(id, 1)).unwrap();
 }
 
 /// Strip a trailing `-NNNN` attempt suffix from a state directory name.
@@ -649,4 +728,61 @@ pub(super) fn rand_hex(n_bytes: usize) -> String {
         }
     }
     buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod chat_id_scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_collects_only_chat_attempt_directories() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["chat-0001-0001", "chat-0001-0002", "chat-000a-9999"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        for name in ["other-0001", "chat-0002-001", "chat-0003-abcd"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        std::fs::write(root.path().join("chat-0004-0001"), b"").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("chat-0001-0001", root.path().join("chat-000b-0001")).unwrap();
+        assert_eq!(
+            occupied_families_at(root.path(), "chat-").unwrap(),
+            HashSet::from([
+                "chat-0001".to_string(),
+                "chat-000a".to_string(),
+                #[cfg(unix)]
+                "chat-000b".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn missing_root_is_empty_but_other_root_errors_propagate() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(occupied_families_at(&root.path().join("missing"), "chat-")
+            .unwrap()
+            .is_empty());
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(occupied_families_at(&file, "chat-").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_metadata_errors_propagate() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        symlink("missing", root.path().join("other-0001-0001")).unwrap();
+        assert!(occupied_families_at(root.path(), "chat-")
+            .unwrap()
+            .is_empty());
+        std::fs::create_dir(root.path().join("chat-0001-0002")).unwrap();
+        let link = root.path().join("chat-0001-0001");
+        symlink("missing", &link).unwrap();
+        assert!(occupied_families_at(root.path(), "chat-").is_err());
+        std::fs::remove_file(&link).unwrap();
+        symlink("chat-0001-0001", &link).unwrap();
+        assert!(occupied_families_at(root.path(), "chat-").is_err());
+    }
 }
