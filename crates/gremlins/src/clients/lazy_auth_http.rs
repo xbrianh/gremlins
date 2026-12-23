@@ -9,10 +9,8 @@
 //!
 //! A single generic [`LazyAuthHttpClient<H>`] is parameterized by a
 //! [`HeaderStrategy`]:
-//! - [`BearerStrategy`] — Anthropic dynamic auth: strips `x-api-key`,
+//! - [`BearerStrategy`] — strips `x-api-key`,
 //!   injects `Authorization: Bearer <token>`.
-//! - [`ApiKeyStrategy`] — Azure OpenAI dynamic auth: injects/overrides
-//!   `api-key` with the acquired token.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -65,29 +63,6 @@ impl HeaderStrategy for BearerStrategy {
 
     fn strip_headers(headers: &mut HeaderMap) {
         headers.remove("x-api-key");
-    }
-}
-
-// ── ApiKeyStrategy ──────────────────────────────────────────────────────
-
-/// API-key strategy: injects/overrides `api-key` with the bare token.
-#[derive(Clone)]
-pub(crate) struct ApiKeyStrategy;
-
-impl HeaderStrategy for ApiKeyStrategy {
-    fn header_name() -> HeaderName {
-        HeaderName::from_static("api-key")
-    }
-
-    fn header_value(token: &str) -> std::result::Result<HeaderValue, String> {
-        let mut v =
-            HeaderValue::from_str(token).map_err(|e| format!("invalid api-key token: {e}"))?;
-        v.set_sensitive(true);
-        Ok(v)
-    }
-
-    fn strip_headers(_headers: &mut HeaderMap) {
-        // no-op
     }
 }
 
@@ -293,15 +268,6 @@ mod tests {
     fn bearer_strategy_header_value_is_bearer_token() {
         let val = BearerStrategy::header_value("abc123").unwrap();
         assert_eq!(val.to_str().unwrap(), "Bearer abc123");
-        assert!(val.is_sensitive());
-    }
-
-    // ── ApiKeyStrategy ──────────────────────────────────────────────────────
-
-    #[test]
-    fn apikey_strategy_header_value_is_bare_token() {
-        let val = ApiKeyStrategy::header_value("secret").unwrap();
-        assert_eq!(val.to_str().unwrap(), "secret");
         assert!(val.is_sensitive());
     }
 
@@ -585,104 +551,5 @@ mod tests {
             .iter()
             .any(|h| h.to_lowercase().starts_with("content-type:"));
         assert!(has_content_type, "unrelated headers must survive");
-    }
-
-    // ── async regression: ApiKeyStrategy ──────────────────────────────
-
-    #[test]
-    fn apikey_send_acquires_fresh_token_on_every_request() {
-        let (listener, port) = bind_ephemeral();
-        let provider = Arc::new(RotatingProvider::new(vec![
-            Ok("key-1".into()),
-            Ok("key-2".into()),
-        ]));
-        let client = LazyAuthHttpClient::<ApiKeyStrategy>::new(
-            test_dyn_http(),
-            provider.clone(),
-            "my-scope".into(),
-        );
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .unwrap();
-
-        let headers1 = {
-            let jh = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                read_headers(&mut stream)
-            });
-            let req = Request::builder()
-                .uri(format!("http://127.0.0.1:{port}/"))
-                .body("{}")
-                .unwrap();
-            let _ = rt.block_on(client.send::<_, bytes::Bytes>(req));
-            jh.join().unwrap()
-        };
-
-        let (listener2, port2) = bind_ephemeral();
-        let headers2 = {
-            let jh = std::thread::spawn(move || {
-                let (mut stream, _) = listener2.accept().unwrap();
-                read_headers(&mut stream)
-            });
-            let req = Request::builder()
-                .uri(format!("http://127.0.0.1:{port2}/"))
-                .body("{}")
-                .unwrap();
-            let _ = rt.block_on(client.send::<_, bytes::Bytes>(req));
-            jh.join().unwrap()
-        };
-
-        assert_eq!(auth_header(&headers1, "api-key"), Some("key-1".into()));
-        assert_eq!(auth_header(&headers2, "api-key"), Some("key-2".into()));
-    }
-
-    #[test]
-    fn apikey_send_streaming_acquires_fresh_token_on_every_request() {
-        let (listener, port) = bind_ephemeral();
-        let provider = Arc::new(RotatingProvider::new(vec![
-            Ok("ak-a".into()),
-            Ok("ak-b".into()),
-        ]));
-        let client =
-            LazyAuthHttpClient::<ApiKeyStrategy>::new(test_dyn_http(), provider, "s".into());
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .unwrap();
-
-        let headers1 = {
-            let jh = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                read_headers(&mut stream)
-            });
-            let req = Request::builder()
-                .uri(format!("http://127.0.0.1:{port}/"))
-                .body("{}")
-                .unwrap();
-            let _ = rt.block_on(client.send_streaming(req));
-            jh.join().unwrap()
-        };
-
-        let (listener2, port2) = bind_ephemeral();
-        let headers2 = {
-            let jh = std::thread::spawn(move || {
-                let (mut stream, _) = listener2.accept().unwrap();
-                read_headers(&mut stream)
-            });
-            let req = Request::builder()
-                .uri(format!("http://127.0.0.1:{port2}/"))
-                .body("{}")
-                .unwrap();
-            let _ = rt.block_on(client.send_streaming(req));
-            jh.join().unwrap()
-        };
-
-        assert_eq!(auth_header(&headers1, "api-key"), Some("ak-a".into()));
-        assert_eq!(auth_header(&headers2, "api-key"), Some("ak-b".into()));
     }
 }

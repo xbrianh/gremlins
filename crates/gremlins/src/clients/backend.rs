@@ -209,7 +209,7 @@ pub trait Backend: Send + Sync {
             .await?
             .map(|model| TaskModelSelection {
                 model,
-                preserve_reasoning: matches!(self.name(), "azure-openai" | "anthropic"),
+                preserve_reasoning: matches!(self.name(), "foundry" | "anthropic"),
             }))
     }
 

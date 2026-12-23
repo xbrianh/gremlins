@@ -14,46 +14,6 @@ pub(crate) fn tool_filter(native_block: &HashMap<String, Vec<String>>) -> Option
 }
 
 // ---------------------------------------------------------------------------
-// ProviderAuth
-// ---------------------------------------------------------------------------
-
-/// Resolved provider authentication method.
-#[derive(Debug, Clone)]
-pub(crate) enum ProviderAuth {
-    ApiKey(String),
-    Token(String),
-    ClientSecret,
-    Cli,
-    ManagedIdentity,
-    DefaultAzure,
-}
-
-fn parse_provider_auth(v: &str) -> Result<ProviderAuth, String> {
-    match v {
-        "client-secret" => Ok(ProviderAuth::ClientSecret),
-        "cli" => Ok(ProviderAuth::Cli),
-        "managed-identity" => Ok(ProviderAuth::ManagedIdentity),
-        "default" => Ok(ProviderAuth::DefaultAzure),
-        other => Err(format!(
-            "unknown auth value {other:?}: expected \"client-secret\", \"cli\", \"managed-identity\", or \"default\"",
-        )),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Azure entry (nested under a provider in providers.yaml)
-// ---------------------------------------------------------------------------
-
-/// The `azure:` block nested under a provider entry in providers.yaml.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub(crate) struct AzureEntry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    auth: Option<StrictString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    scope: Option<StrictString>,
-}
-
-// ---------------------------------------------------------------------------
 // Providers — loaded from providers.yaml
 // ---------------------------------------------------------------------------
 
@@ -63,22 +23,35 @@ pub struct Providers {
     api_keys: HashMap<String, String>,
     base_urls: HashMap<String, String>,
     tokens: HashMap<String, String>,
-    endpoints: HashMap<String, String>,
-    api_versions: HashMap<String, String>,
-    azure_auth_methods: HashMap<String, String>,
-    azure_auth_scopes: HashMap<String, String>,
     client_ids: HashMap<String, String>,
     refresh_tokens: HashMap<String, String>,
     github_tokens: HashMap<String, String>,
 }
 
 /// Typed structure for providers.yaml — a newtype over the provider map.
+/// The reserved `foundry` section is excluded when reading provider entries.
 ///
 /// Uses `StrictString` for credential fields so non-string values (e.g.
 /// integers) are rejected at the deserialization layer rather than silently
 /// coerced by serde_yaml.
-#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[derive(Debug, Serialize, Clone, Default)]
 pub struct ProvidersFile(pub HashMap<String, ProviderEntry>);
+
+impl<'de> Deserialize<'de> for ProvidersFile {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut entries = HashMap::<String, serde_yaml::Value>::deserialize(deserializer)?;
+        entries.remove("foundry");
+        entries
+            .into_iter()
+            .map(|(name, value)| {
+                serde_yaml::from_value(value)
+                    .map_err(|error| serde::de::Error::custom(format!("{name}: {error}")))
+                    .map(|entry| (name, entry))
+            })
+            .collect::<Result<HashMap<_, _>, _>>()
+            .map(Self)
+    }
+}
 
 /// Typed structure for a single provider entry in providers.yaml.
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -89,16 +62,6 @@ pub struct ProviderEntry {
     base_url: Option<StrictString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<StrictString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    endpoint: Option<StrictString>,
-    #[serde(
-        rename = "api-version",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    api_version: Option<StrictString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    azure: Option<AzureEntry>,
     #[serde(rename = "client-id", default, skip_serializing_if = "Option::is_none")]
     client_id: Option<StrictString>,
     #[serde(
@@ -168,9 +131,6 @@ impl ProviderEntry {
         self.api_key.is_none()
             && self.base_url.is_none()
             && self.token.is_none()
-            && self.endpoint.is_none()
-            && self.api_version.is_none()
-            && self.azure.is_none()
             && self.client_id.is_none()
             && self.refresh_token.is_none()
             && self.github_token.is_none()
@@ -212,38 +172,6 @@ impl Providers {
     /// Get the auth token for a provider name.
     pub(crate) fn token(&self, provider: &str) -> Option<&str> {
         self.tokens
-            .get(provider)
-            .map(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-    }
-
-    /// Get the endpoint for a provider name.
-    pub(crate) fn endpoint(&self, provider: &str) -> Option<&str> {
-        self.endpoints
-            .get(provider)
-            .map(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-    }
-
-    /// Get the api-version for a provider name.
-    pub(crate) fn api_version(&self, provider: &str) -> Option<&str> {
-        self.api_versions
-            .get(provider)
-            .map(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-    }
-
-    /// Get the Azure auth method from the nested `azure.auth` for a provider.
-    pub(crate) fn azure_auth_method(&self, provider: &str) -> Option<&str> {
-        self.azure_auth_methods
-            .get(provider)
-            .map(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-    }
-
-    /// Get the Azure auth scope from the nested `azure.scope` for a provider.
-    pub(crate) fn azure_auth_scope(&self, provider: &str) -> Option<&str> {
-        self.azure_auth_scopes
             .get(provider)
             .map(|s| s.as_str())
             .filter(|s| !s.trim().is_empty())
@@ -297,10 +225,6 @@ fn parse_api_keys(path: &Path) -> Result<Providers, ProvidersError> {
     let mut api_keys = HashMap::new();
     let mut base_urls = HashMap::new();
     let mut tokens = HashMap::new();
-    let mut endpoints = HashMap::new();
-    let mut api_versions = HashMap::new();
-    let mut azure_auth_methods = HashMap::new();
-    let mut azure_auth_scopes = HashMap::new();
     let mut client_ids = HashMap::new();
     let mut refresh_tokens = HashMap::new();
     let mut github_tokens = HashMap::new();
@@ -313,20 +237,6 @@ fn parse_api_keys(path: &Path) -> Result<Providers, ProvidersError> {
         }
         if let Some(token) = normalize(v.token) {
             tokens.insert(k.clone(), token);
-        }
-        if let Some(endpoint) = normalize(v.endpoint) {
-            endpoints.insert(k.clone(), endpoint);
-        }
-        if let Some(api_version) = normalize(v.api_version) {
-            api_versions.insert(k.clone(), api_version);
-        }
-        if let Some(azure) = v.azure {
-            if let Some(auth) = normalize(azure.auth) {
-                azure_auth_methods.insert(k.clone(), auth);
-            }
-            if let Some(scope) = normalize(azure.scope) {
-                azure_auth_scopes.insert(k.clone(), scope);
-            }
         }
         // Validate: refresh-token without client-id is an error — skip OAuth
         // fields for this entry but keep any non-OAuth fields that were
@@ -351,10 +261,6 @@ fn parse_api_keys(path: &Path) -> Result<Providers, ProvidersError> {
         if !api_keys.contains_key(&k)
             && !base_urls.contains_key(&k)
             && !tokens.contains_key(&k)
-            && !endpoints.contains_key(&k)
-            && !api_versions.contains_key(&k)
-            && !azure_auth_methods.contains_key(&k)
-            && !azure_auth_scopes.contains_key(&k)
             && !client_ids.contains_key(&k)
             && !refresh_tokens.contains_key(&k)
             && !github_tokens.contains_key(&k)
@@ -366,10 +272,6 @@ fn parse_api_keys(path: &Path) -> Result<Providers, ProvidersError> {
         api_keys,
         base_urls,
         tokens,
-        endpoints,
-        api_versions,
-        azure_auth_methods,
-        azure_auth_scopes,
         client_ids,
         refresh_tokens,
         github_tokens,
@@ -429,80 +331,6 @@ pub(crate) fn static_token(env_var_name: &str, provider_name: &str) -> Option<St
         })
 }
 
-/// Resolve auth token for a provider. Checks env var first, then providers.yaml.
-pub(crate) fn auth_token(env_var_name: &str, provider_name: &str) -> Option<String> {
-    static_token(env_var_name, provider_name).map(|found| found.secret)
-}
-
-/// Resolve endpoint for a provider. Checks env var first, then providers.yaml.
-pub(crate) fn endpoint(env_var_name: &str, provider_name: &str) -> Option<String> {
-    if let Some(val) = env_value(env_var_name) {
-        return Some(val);
-    }
-    Providers::load()
-        .endpoint(provider_name)
-        .map(|s| s.trim().to_string())
-}
-
-/// Resolve api-version for a provider. Checks env var first, then providers.yaml, then default.
-pub(crate) fn api_version(env_var_name: &str, provider_name: &str, default: &str) -> String {
-    if let Some(val) = env_value(env_var_name) {
-        return val;
-    }
-    Providers::load()
-        .api_version(provider_name)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| default.to_string())
-}
-
-/// Resolve the Azure auth method for a provider from the nested `azure:` key.
-///
-/// Precedence: env var → providers.yaml `provider.azure.auth` → fallback to
-/// token → api-key.
-pub(crate) fn azure_auth_method(
-    env_var_name: &str,
-    provider_name: &str,
-    token_env_var_name: &str,
-    api_key_env_var_name: &str,
-) -> Result<ProviderAuth, String> {
-    // 1. env var
-    if let Some(env_val) = env_value(env_var_name) {
-        return parse_provider_auth(&env_val);
-    }
-
-    // 2. providers.yaml provider.azure.auth
-    if let Some(auth) = Providers::load().azure_auth_method(provider_name) {
-        let v = auth.trim();
-        return parse_provider_auth(v);
-    }
-
-    // 3. Fall back to token → api-key
-    if let Some(token) = auth_token(token_env_var_name, provider_name) {
-        return Ok(ProviderAuth::Token(token));
-    }
-    if let Some(key) = api_key(api_key_env_var_name, provider_name) {
-        return Ok(ProviderAuth::ApiKey(key));
-    }
-
-    Err(format!(
-        "no credentials for provider {provider_name:?}: set {env_var_name}, \
-         or add {provider_name}.azure.auth / {provider_name}.token / {provider_name}.api-key in providers.yaml"
-    ))
-}
-
-/// Resolve the Azure auth scope for a provider from the nested `azure:` key.
-///
-/// Precedence: env var → providers.yaml `provider.azure.scope` → default.
-pub(crate) fn azure_auth_scope(env_var_name: &str, provider_name: &str, default: &str) -> String {
-    if let Some(val) = env_value(env_var_name) {
-        return val;
-    }
-    Providers::load()
-        .azure_auth_scope(provider_name)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| default.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // providers.yaml read/write helpers
 // ---------------------------------------------------------------------------
@@ -510,6 +338,17 @@ pub(crate) fn azure_auth_scope(env_var_name: &str, provider_name: &str, default:
 /// Path to `providers.yaml` under the user config root.
 pub fn providers_path() -> std::path::PathBuf {
     crate::config::user_config_root().join("providers.yaml")
+}
+
+/// Read the reserved Foundry section without interpreting its contents.
+pub(crate) fn read_foundry_section() -> Result<Option<serde_yaml::Value>, ProvidersError> {
+    let content = match std::fs::read_to_string(providers_path()) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let root: serde_yaml::Value = serde_yaml::from_str(&content)?;
+    Ok(root.get("foundry").cloned())
 }
 
 /// Path to the advisory lock file for cross-process coordination of
@@ -598,7 +437,9 @@ pub fn save_providers_file(file: &ProvidersFile) -> Result<(), ProvidersError> {
     // Patch individual known fields so unknown keys in each provider
     // entry are preserved.  Fully-empty entries are removed.
     for (provider, entry) in &file.0 {
-        patch_provider_entry(mapping, provider, entry);
+        if provider != "foundry" {
+            patch_provider_entry(mapping, provider, entry);
+        }
     }
 
     let yaml = serde_yaml::to_string(&root)?;
@@ -615,9 +456,6 @@ fn patch_provider_entry(mapping: &mut serde_yaml::Mapping, provider: &str, entry
     let has_fields = entry.api_key.is_some()
         || entry.base_url.is_some()
         || entry.token.is_some()
-        || entry.endpoint.is_some()
-        || entry.api_version.is_some()
-        || entry.azure.is_some()
         || entry.client_id.is_some()
         || entry.refresh_token.is_some()
         || entry.github_token.is_some();
@@ -656,16 +494,6 @@ fn patch_provider_entry(mapping: &mut serde_yaml::Mapping, provider: &str, entry
     );
     upsert_string(
         prov_map,
-        "endpoint",
-        entry.endpoint.as_ref().map(|s| s.0.as_str()),
-    );
-    upsert_string(
-        prov_map,
-        "api-version",
-        entry.api_version.as_ref().map(|s| s.0.as_str()),
-    );
-    upsert_string(
-        prov_map,
         "client-id",
         entry.client_id.as_ref().map(|s| s.0.as_str()),
     );
@@ -679,18 +507,6 @@ fn patch_provider_entry(mapping: &mut serde_yaml::Mapping, provider: &str, entry
         "github-token",
         entry.github_token.as_ref().map(|s| s.0.as_str()),
     );
-
-    // azure is a nested mapping — replace it wholesale when present,
-    // remove when absent.
-    match &entry.azure {
-        Some(azure) => {
-            let az_val = serde_yaml::to_value(azure).unwrap_or_default();
-            prov_map.insert(serde_yaml::Value::String("azure".to_string()), az_val);
-        }
-        None => {
-            prov_map.remove(serde_yaml::Value::String("azure".to_string()));
-        }
-    }
 }
 
 /// Upsert or remove a string field in a YAML mapping.
@@ -796,6 +612,32 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn provider_updates_preserve_the_reserved_foundry_section() {
+        let _sandbox = Sandbox::with_providers(
+            "copilot:\n  github-token: before\nfoundry:\n  opaque: [one, two]\n  nested:\n    value: true\n",
+        );
+        let original = read_foundry_section().unwrap().unwrap();
+        let mut file = load_providers_file().unwrap();
+        assert!(!file.0.contains_key("foundry"));
+        file.0
+            .get_mut("copilot")
+            .unwrap()
+            .set_github_token("after".into());
+        file.0.insert("foundry".into(), ProviderEntry::default());
+        save_providers_file(&file).unwrap();
+        assert_eq!(read_foundry_section().unwrap(), Some(original.clone()));
+        let mut injected = ProviderEntry::default();
+        injected.set_github_token("must-not-write".into());
+        file.0.insert("foundry".into(), injected);
+        save_providers_file(&file).unwrap();
+        assert_eq!(read_foundry_section().unwrap(), Some(original));
+        assert_eq!(
+            load_providers_file().unwrap().0["copilot"].github_token(),
+            Some("after")
+        );
+    }
+
+    #[test]
     fn test_providers_load_missing() {
         let _sandbox = Sandbox::new();
         let keys = Providers::load();
@@ -849,28 +691,6 @@ mod tests {
         let _sandbox = Sandbox::with_providers(r#"{"openai": "sk-test"}"#);
         let keys = Providers::load();
         assert!(keys.get("openai").is_none());
-    }
-
-    #[test]
-    fn test_providers_azure_auth_method() {
-        let _sandbox = Sandbox::with_providers(
-            r#"{"anthropic": {"azure": {"auth": "cli", "scope": "https://example.com/.default"}}}"#,
-        );
-        let keys = Providers::load();
-        assert_eq!(keys.azure_auth_method("anthropic"), Some("cli"));
-        assert_eq!(
-            keys.azure_auth_scope("anthropic"),
-            Some("https://example.com/.default")
-        );
-    }
-
-    #[test]
-    fn test_providers_azure_auth_empty_ignored() {
-        let _sandbox =
-            Sandbox::with_providers(r#"{"anthropic": {"azure": {"auth": "", "scope": ""}}}"#);
-        let keys = Providers::load();
-        assert!(keys.azure_auth_method("anthropic").is_none());
-        assert!(keys.azure_auth_scope("anthropic").is_none());
     }
 
     #[test]
@@ -954,218 +774,6 @@ mod tests {
         assert_eq!(result, "https://default.example.com");
     }
 
-    #[test]
-    fn test_auth_token_env_precedence() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.yaml"),
-            r#"{"anthropic": {"token": "file-token"}}"#,
-        )
-        .unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        env.set("TEST_TOKEN", "env-token");
-        let result = auth_token("TEST_TOKEN", "anthropic");
-        assert_eq!(result, Some("env-token".to_string()));
-    }
-
-    #[test]
-    fn test_auth_token_fallback_to_file() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.yaml"),
-            r#"{"anthropic": {"token": "file-token"}}"#,
-        )
-        .unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        let result = auth_token("TEST_TOKEN_NONEXISTENT", "anthropic");
-        assert_eq!(result, Some("file-token".to_string()));
-    }
-
-    #[test]
-    fn test_azure_auth_method_env_precedence() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.yaml"),
-            r#"{"anthropic": {"azure": {"auth": "cli"}}}"#,
-        )
-        .unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        env.set("TEST_AZURE_AUTH", "managed-identity");
-        let result =
-            azure_auth_method("TEST_AZURE_AUTH", "anthropic", "TEST_TOKEN", "TEST_API_KEY")
-                .unwrap();
-        assert!(matches!(result, ProviderAuth::ManagedIdentity));
-    }
-
-    #[test]
-    fn test_azure_auth_method_fallback_to_file() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.yaml"),
-            r#"{"anthropic": {"azure": {"auth": "client-secret"}}}"#,
-        )
-        .unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        let result = azure_auth_method(
-            "TEST_AZURE_AUTH_NONEXISTENT",
-            "anthropic",
-            "TEST_TOKEN_NONEXISTENT",
-            "TEST_API_KEY_NONEXISTENT",
-        )
-        .unwrap();
-        assert!(matches!(result, ProviderAuth::ClientSecret));
-    }
-
-    #[test]
-    fn test_azure_auth_method_fallback_to_token_trims_env_whitespace() {
-        let mut env = EnvGuard::lock();
-        env.set("TEST_TOKEN", "  fallback-token  ");
-        let result = azure_auth_method(
-            "TEST_AZURE_AUTH_NONEXISTENT",
-            "anthropic",
-            "TEST_TOKEN",
-            "TEST_API_KEY_NONEXISTENT",
-        )
-        .unwrap();
-        assert!(matches!(result, ProviderAuth::Token(t) if t == "fallback-token"));
-    }
-
-    #[test]
-    fn test_azure_auth_method_fallback_to_token_trims_yaml_whitespace() {
-        let _sandbox = Sandbox::with_providers(r#"{"anthropic": {"token": "  fallback-token  "}}"#);
-        let result = azure_auth_method(
-            "TEST_AZURE_AUTH_NONEXISTENT",
-            "anthropic",
-            "TEST_TOKEN_NONEXISTENT",
-            "TEST_API_KEY_NONEXISTENT",
-        )
-        .unwrap();
-        assert!(matches!(result, ProviderAuth::Token(t) if t == "fallback-token"));
-    }
-
-    #[test]
-    fn test_azure_auth_method_fallback_to_api_key_trims_env_whitespace() {
-        let mut env = EnvGuard::lock();
-        env.set("TEST_API_KEY", "  fallback-key  ");
-        let result = azure_auth_method(
-            "TEST_AZURE_AUTH_NONEXISTENT",
-            "anthropic",
-            "TEST_TOKEN_NONEXISTENT",
-            "TEST_API_KEY",
-        )
-        .unwrap();
-        assert!(matches!(result, ProviderAuth::ApiKey(k) if k == "fallback-key"));
-    }
-
-    #[test]
-    fn test_azure_auth_method_fallback_to_api_key_trims_yaml_whitespace() {
-        let _sandbox = Sandbox::with_providers(r#"{"anthropic": {"api-key": "  fallback-key  "}}"#);
-        let result = azure_auth_method(
-            "TEST_AZURE_AUTH_NONEXISTENT",
-            "anthropic",
-            "TEST_TOKEN_NONEXISTENT",
-            "TEST_API_KEY_NONEXISTENT",
-        )
-        .unwrap();
-        assert!(matches!(result, ProviderAuth::ApiKey(k) if k == "fallback-key"));
-    }
-
-    #[test]
-    fn test_azure_auth_method_error_when_nothing_set() {
-        let _env = EnvGuard::lock();
-        let result = azure_auth_method(
-            "TEST_AZURE_AUTH_NONEXISTENT",
-            "anthropic",
-            "TEST_TOKEN_NONEXISTENT",
-            "TEST_API_KEY_NONEXISTENT",
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_azure_auth_scope_env_precedence() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.yaml"),
-            r#"{"anthropic": {"azure": {"scope": "https://file.example.com/.default"}}}"#,
-        )
-        .unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        env.set("TEST_AZURE_SCOPE", "https://env.example.com/.default");
-        let result = azure_auth_scope(
-            "TEST_AZURE_SCOPE",
-            "anthropic",
-            "https://default.example.com/.default",
-        );
-        assert_eq!(result, "https://env.example.com/.default");
-    }
-
-    #[test]
-    fn test_azure_auth_scope_fallback_to_file() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.yaml"),
-            r#"{"anthropic": {"azure": {"scope": "https://file.example.com/.default"}}}"#,
-        )
-        .unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        let result = azure_auth_scope(
-            "TEST_AZURE_SCOPE_NONEXISTENT",
-            "anthropic",
-            "https://default.example.com/.default",
-        );
-        assert_eq!(result, "https://file.example.com/.default");
-    }
-
-    #[test]
-    fn test_azure_auth_scope_fallback_to_default() {
-        let _env = EnvGuard::lock();
-        let result = azure_auth_scope(
-            "TEST_AZURE_SCOPE_NONEXISTENT",
-            "anthropic",
-            "https://default.example.com/.default",
-        );
-        assert_eq!(result, "https://default.example.com/.default");
-    }
-
-    #[test]
-    fn test_parse_provider_auth_valid() {
-        assert!(matches!(
-            parse_provider_auth("client-secret").unwrap(),
-            ProviderAuth::ClientSecret
-        ));
-        assert!(matches!(
-            parse_provider_auth("cli").unwrap(),
-            ProviderAuth::Cli
-        ));
-        assert!(matches!(
-            parse_provider_auth("managed-identity").unwrap(),
-            ProviderAuth::ManagedIdentity
-        ));
-        assert!(matches!(
-            parse_provider_auth("default").unwrap(),
-            ProviderAuth::DefaultAzure
-        ));
-    }
-
     // --- ProviderEntry github-token round-trip ---
 
     #[test]
@@ -1179,11 +787,5 @@ mod tests {
         let serialized = serde_yaml::to_string(&entry).unwrap();
         let round: ProviderEntry = serde_yaml::from_str(&serialized).unwrap();
         assert_eq!(round.github_token(), Some("gho_static123"));
-    }
-
-    #[test]
-    fn test_parse_provider_auth_invalid() {
-        assert!(parse_provider_auth("bogus").is_err());
-        assert!(parse_provider_auth("").is_err());
     }
 }

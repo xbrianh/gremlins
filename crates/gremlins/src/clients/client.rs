@@ -454,6 +454,7 @@ mod tests {
         for spec in [
             "openai/gpt-4o",
             "model://anthropic/claude-sonnet-4-20250514",
+            "model://foundry/some-deployment",
             "openrouter/deepseek/deepseek-v4-pro?reasoning=high",
         ] {
             let uri = validate_task_model_spec(spec).unwrap();

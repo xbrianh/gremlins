@@ -92,25 +92,44 @@ browser, complete a ChatGPT run, run `status`, then `logout`; repeat with
 `login --device-code`. With no static credentials, a fresh run after logout should
 say to run `gremlins auth chatgpt login`. This is not an automated test.
 
-**Azure OpenAI / Azure AI Foundry** uses `azure-openai/<deployment>` as the model
-specifier. Set `GREMLINS_AZURE_OPENAI_ENDPOINT` (required) and one of
-`GREMLINS_AZURE_OPENAI_TOKEN` (Entra ID bearer token) or `GREMLINS_AZURE_OPENAI_API_KEY`
-(API key). Optionally set `GREMLINS_AZURE_OPENAI_API_VERSION` (defaults to
-`2024-10-21`).
+### Microsoft Foundry
 
-Alternatively, configure Azure in `~/.config/gremlins/providers.yaml` under an
-`azure-openai` key:
+Configure one Microsoft Foundry resource in `~/.config/gremlins/providers.yaml`
+to use both Claude and GPT deployments through Entra ID:
 
 ```yaml
-azure-openai:
-  endpoint: "https://example.openai.azure.com"
-  api-version: "2025-01-01"   # optional; defaults to "2024-10-21"
-  token: "<entra-id-bearer-token>"
-  api-key: "<api-key>"
+foundry:
+  resource: my-resource        # or endpoint: https://... (exactly one)
+  auth: cli                    # cli | client-secret | managed-identity | default
+  deployments:
+    claude-sonnet: anthropic-messages
+    gpt-5: openai-responses
 ```
 
-Environment variables take precedence over the corresponding
-`providers.yaml` values.
+`auth` selects Entra ID authentication: `cli` uses Azure CLI credentials,
+`client-secret` uses service-principal credentials, `managed-identity` uses a
+managed identity, and `default` uses the default credential chain. Omitting
+`auth` selects `default`. Foundry supports Entra ID only, not API keys or pasted
+tokens. There are no Foundry environment-variable overrides; the selected
+credential provider may read its usual environment, such as `AZURE_CLIENT_ID`.
+
+Supply exactly one of `resource` or `endpoint`. A resource name expands to
+`https://<resource>.services.ai.azure.com`; an endpoint URL is normalized to its
+origin. The connection derives the Messages and Responses routes from it.
+
+Reference deployments as `foundry/<deployment>` (or
+`model://foundry/<deployment>`). Deployment names are arbitrary: each one must be
+mapped explicitly under `deployments` to either `anthropic-messages` or
+`openai-responses`. The deployment name never determines its protocol.
+
+```sh
+gremlins list-models foundry
+```
+
+This lists the configured deployment names in sorted order without contacting
+the resource. Parsing and validating pipeline model references requires neither
+this configuration nor Azure credentials; the connection is loaded when a backend
+is built for execution.
 
 ## Dev install
 
@@ -945,7 +964,7 @@ to isolate worktrees rather than letting agents edit the same checkout.
 Model selections accept `model://provider/model` or `provider/model`, with
 optional `?key=value,...` parameters. Use `profile/<name>` for a settings profile.
 Supported providers include `openai`, `chatgpt`, `xai`, `openrouter`, `anthropic`,
-`azure-openai`, and `copilot`.
+`foundry`, and `copilot`.
 
 At launch, model precedence is: per-stage model, enclosing composite's explicit
 model, selected default profile's `model-by-stage`, settings
@@ -1533,8 +1552,8 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 |---|---|---|
 | `temperature` | `f64` (e.g. `0.7`) | all native backends |
 | `max_tokens` | `u64` (e.g. `4096`) | all native backends |
-| `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `azure-openai` |
-| `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic`, `openrouter` |
+| `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `foundry` (`openai-responses`) |
+| `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic`, `openrouter`, `foundry` (`anthropic-messages`) |
 | `intent` | `edits` / `panel` | `copilot` |
 | `route` | `responses` / `chat` (default: automatic discovery) | `copilot` |
 | `strict_tools` | `bool` | `copilot` |
@@ -1542,15 +1561,17 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 
 `temperature` and `max_tokens` are emitted as typed top-level request fields
 (never into `additional_params`). `max_tokens` defaults to `128_000` on
-`anthropic` and is opt-in elsewhere. `temperature` is opt-in only — it is
+`anthropic` and `foundry` deployments mapped to `anthropic-messages`, and is
+opt-in elsewhere. `temperature` is opt-in only — it is
 emitted solely from a resolved `temperature`, with no default re-introduced.
 
 **Override precedence:** a typed model-spec key overrides the backend or
 harness default for that key; the default applies only when the key is omitted.
 Passthrough keys are forwarded as supplied, with JSON-coerced typing.
 
-On `openai`, `azure-openai`, `openrouter`, and `xai`, `reasoning` is an ordinary
-passthrough key, not a typed key. Its value is JSON-coerced into
+On `openai`, `foundry` deployments mapped to `openai-responses`, `openrouter`,
+and `xai`, `reasoning` is an ordinary passthrough key, not a typed key. Its value
+is JSON-coerced into
 `additional_params`: `reasoning={"effort":"high","summary":"auto"}` forwards
 that object without adding fields or validating its shape or effort value.
 Omitting `reasoning` leaves reasoning behavior to the provider; it does not
