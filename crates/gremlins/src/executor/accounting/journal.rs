@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::projection::{add, counters, projection_path};
+use super::AccountingError;
 use crate::executor::state::contracts::{
     AppendSlot, CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, ReservedBlob,
     StateError, StateStore,
@@ -51,19 +52,19 @@ impl NativeJournal {
     fn validate_candidate(
         &self,
         record: &UsageRecord,
-    ) -> Result<Option<PendingUpdate>, StateError> {
+    ) -> Result<Option<PendingUpdate>, AccountingError> {
         if record.usage.request_id.is_empty()
             || record.corr_id.run().is_none()
             || record.corr_id.stage_run_id().is_none()
         {
-            return Err(StateError::Other(
+            return Err(AccountingError::Other(
                 "native usage requires run, stage_run_id and request_id".into(),
             ));
         }
         let path = projection_path(&record.corr_id)?;
         if let Some(index) = self.index.get(&record.usage.request_id) {
             if serde_json::to_value(&self.records[*index])? != serde_json::to_value(record)? {
-                return Err(StateError::AccountingConflict {
+                return Err(AccountingError::RequestConflict {
                     request_id: record.usage.request_id.clone(),
                 });
             }
@@ -82,7 +83,7 @@ impl NativeJournal {
         Ok(Some(PendingUpdate { key, stage, totals }))
     }
 
-    fn index_record(&mut self, record: &UsageRecord) -> Result<bool, StateError> {
+    fn index_record(&mut self, record: &UsageRecord) -> Result<bool, AccountingError> {
         let Some(update) = self.validate_candidate(record)? else {
             return Ok(false);
         };
@@ -98,18 +99,18 @@ impl NativeJournal {
         self.records.len() as u64
     }
 
-    pub(crate) async fn load(store: Store) -> Result<Self, StateError> {
+    pub(crate) async fn load(store: Store) -> Result<Self, AccountingError> {
         tokio::task::spawn_blocking(move || Self::snapshot(store.as_ref()))
             .await
             .map_err(join_error)?
     }
 
     /// Read checkpoint and complete log records without updating projections.
-    pub(crate) fn snapshot(store: &dyn StateStore) -> Result<Self, StateError> {
+    pub(crate) fn snapshot(store: &dyn StateStore) -> Result<Self, AccountingError> {
         let bytes = match ReservedBlob::SLOT_0.read(store) {
             Ok(bytes) => Some(bytes),
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         let checkpoint_exists = bytes.is_some();
         let mut journal: Self = match bytes {
@@ -130,14 +131,14 @@ impl NativeJournal {
         &mut self,
         store: &dyn StateStore,
         durable_request: Option<&str>,
-    ) -> Result<(), StateError> {
+    ) -> Result<(), AccountingError> {
         let offset = self.scan_offset;
         let chunk = match AppendSlot::SLOT_0.read(store, offset..u64::MAX) {
             Ok(chunk) => chunk,
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(())
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         let complete = chunk
             .bytes
@@ -169,7 +170,7 @@ impl NativeJournal {
         store: Store,
         record: &UsageRecord,
         line: &[u8],
-    ) -> Result<bool, StateError> {
+    ) -> Result<bool, AccountingError> {
         let mut journal = std::mem::take(self);
         let record = record.clone();
         let line = line.to_vec();
@@ -195,7 +196,7 @@ impl NativeJournal {
         store: Store,
         checkpoint: bool,
         durable_request: Option<&str>,
-    ) -> Result<RunUsage, StateError> {
+    ) -> Result<RunUsage, AccountingError> {
         let durable_request = durable_request.map(str::to_owned);
         let folding_store = store.clone();
         let mut journal = std::mem::take(self);
@@ -215,7 +216,10 @@ impl NativeJournal {
         Ok(usage)
     }
 
-    async fn publish(store: &Store, prepared: PreparedProjection) -> Result<RunUsage, StateError> {
+    async fn publish(
+        store: &Store,
+        prepared: PreparedProjection,
+    ) -> Result<RunUsage, AccountingError> {
         let mut snapshot = Self::read_checkpoint(store).await?;
         let mut candidate = snapshot.decode_object()?;
         let fields = ["id", "attempt", "token_usage", "usage_revision"];
@@ -234,7 +238,7 @@ impl NativeJournal {
                 .zip(&guards)
                 .any(|(field, original)| candidate.get(*field) != original.as_ref())
             {
-                return Err(StateError::Other(
+                return Err(AccountingError::Other(
                     "accounting publication guard changed".into(),
                 ));
             }
@@ -259,14 +263,15 @@ impl NativeJournal {
         }
     }
 
-    async fn read_checkpoint(store: &Store) -> Result<CheckpointSnapshot, StateError> {
+    async fn read_checkpoint(store: &Store) -> Result<CheckpointSnapshot, AccountingError> {
         let store = store.clone();
         tokio::task::spawn_blocking(move || store.read_checkpoint())
             .await
             .map_err(join_error)?
+            .map_err(AccountingError::from)
     }
 
-    fn project_sync(&self, checkpoint: bool) -> Result<PreparedProjection, StateError> {
+    fn project_sync(&self, checkpoint: bool) -> Result<PreparedProjection, AccountingError> {
         let mut rows = Vec::new();
         for ((run, execution, path), usage) in &self.stages {
             let mut row = serde_json::to_value(usage)?.as_object().unwrap().clone();
@@ -290,29 +295,29 @@ impl NativeJournal {
     }
 }
 
-fn join_error(error: tokio::task::JoinError) -> StateError {
-    StateError::Other(error.to_string())
+fn join_error(error: tokio::task::JoinError) -> AccountingError {
+    AccountingError::Other(error.to_string())
 }
 
-fn validate_usage_line(record: &UsageRecord, line: &[u8]) -> Result<(), StateError> {
+fn validate_usage_line(record: &UsageRecord, line: &[u8]) -> Result<(), AccountingError> {
     if !line.ends_with(b"\n") || line[..line.len() - 1].contains(&b'\n') {
-        return Err(StateError::Other(
+        return Err(AccountingError::Other(
             "native usage requires one complete log line".into(),
         ));
     }
     let parts = crate::log_record::decode_usage_line(line)?
-        .ok_or_else(|| StateError::Other("native usage event kind mismatch".into()))?;
+        .ok_or_else(|| AccountingError::Other("native usage event kind mismatch".into()))?;
     if parts.corr_id != record.corr_id
         || serde_json::to_value(&parts.usage)? != serde_json::to_value(&record.usage)?
     {
-        return Err(StateError::Other(
+        return Err(AccountingError::Other(
             "native usage event payload mismatch".into(),
         ));
     }
     Ok(())
 }
 
-pub(crate) async fn recover(store: Store) -> Result<RunUsage, StateError> {
+pub(crate) async fn recover(store: Store) -> Result<RunUsage, AccountingError> {
     NativeJournal::load(store.clone())
         .await?
         .project(store, true, None)

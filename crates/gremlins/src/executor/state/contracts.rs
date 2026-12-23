@@ -104,20 +104,8 @@ pub enum StateError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Other(String),
-    #[error("conflicting duplicate native usage request: {request_id}")]
-    AccountingConflict { request_id: String },
     #[error(transparent)]
     Shared(std::sync::Arc<StateError>),
-}
-
-impl StateError {
-    pub(crate) fn accounting_conflict_request_id(&self) -> Option<&str> {
-        match self {
-            Self::AccountingConflict { request_id } => Some(request_id),
-            Self::Shared(error) => error.accounting_conflict_request_id(),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

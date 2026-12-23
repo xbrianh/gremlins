@@ -82,17 +82,21 @@ fn fixture_block_on<T: Send>(future: impl std::future::Future<Output = T> + Send
 }
 
 trait AccountingEventFixture {
-    fn account_event(&self, entry: &UsageRecord) -> Result<crate::usage::RunUsage, StateError>;
+    fn account_event(&self, entry: &UsageRecord)
+        -> Result<crate::usage::RunUsage, AccountingError>;
     fn account_line(
         &self,
         entry: &UsageRecord,
         line: &[u8],
-    ) -> Result<crate::usage::RunUsage, StateError>;
-    fn recover_usage(&self) -> Result<crate::usage::RunUsage, StateError>;
+    ) -> Result<crate::usage::RunUsage, AccountingError>;
+    fn recover_usage(&self) -> Result<crate::usage::RunUsage, AccountingError>;
 }
 
 impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
-    fn account_event(&self, entry: &UsageRecord) -> Result<crate::usage::RunUsage, StateError> {
+    fn account_event(
+        &self,
+        entry: &UsageRecord,
+    ) -> Result<crate::usage::RunUsage, AccountingError> {
         self.account_line(entry, &log_line(entry))
     }
 
@@ -100,7 +104,7 @@ impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
         &self,
         entry: &UsageRecord,
         line: &[u8],
-    ) -> Result<crate::usage::RunUsage, StateError> {
+    ) -> Result<crate::usage::RunUsage, AccountingError> {
         fixture_block_on(async {
             let mut journal = NativeJournal::load(self.clone()).await?;
             let accepted = journal.prepare(self.clone(), entry, line).await?;
@@ -121,7 +125,7 @@ impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
         })
     }
 
-    fn recover_usage(&self) -> Result<crate::usage::RunUsage, StateError> {
+    fn recover_usage(&self) -> Result<crate::usage::RunUsage, AccountingError> {
         fixture_block_on(async {
             NativeJournal::load(self.clone())
                 .await?
@@ -1166,6 +1170,10 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
     ] {
         let error = store.account_event(&conflict).unwrap_err();
         assert!(error.to_string().contains("conflicting duplicate"));
+        assert_eq!(
+            error.accounting_conflict_request_id(),
+            Some("unique-request")
+        );
         assert_eq!(physical::ledger_bytes(dir.path()), before);
     }
     store.account_event(&first).unwrap();
@@ -1407,9 +1415,14 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
         &event.corr_id,
         EventKind::ModelCallUsage { usage: event.usage },
     );
-    assert!(collector.flush().await.is_err());
+    let first = collector.flush().await.unwrap_err();
     physical::restore_rows(dir.path());
-    assert!(collector.flush().await.is_err());
+    let second = collector.flush().await.unwrap_err();
+    let (AccountingError::Shared(first), AccountingError::Shared(second)) = (first, second) else {
+        panic!("failed barriers must retain a shared accounting cause");
+    };
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(matches!(first.as_ref(), AccountingError::Storage(_)));
     while let Ok(event) = receiver.try_recv() {
         assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
     }

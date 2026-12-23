@@ -6,6 +6,7 @@ use super::{
 };
 use crate::config;
 use crate::definition::StaticDefinition;
+use crate::executor::accounting::AccountingError;
 use crate::executor::state;
 use crate::executor::state::contracts::{
     AppendSlot, ArtifactRead, StateError, StateStore, StreamReader,
@@ -196,7 +197,8 @@ impl<S> GremlinView<S> {
     }
 
     /// Read current native accounting without recovery, writes, or runtime initialization.
-    pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
+    /// Accounting errors retain typed request conflicts and underlying storage failures.
+    pub fn usage_ledger(&self) -> Result<UsageLedger, AccountingError> {
         super::usage_ledger(self.store.as_ref())
     }
 

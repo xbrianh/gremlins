@@ -17,6 +17,31 @@ pub use ledger::UsageLedger;
 
 pub use crate::usage_record::UsageRecord;
 
+/// Native usage validation, codec, and retained storage failures.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountingError {
+    #[error("conflicting duplicate native usage request: {request_id}")]
+    RequestConflict { request_id: String },
+    #[error(transparent)]
+    Storage(#[from] StateError),
+    #[error(transparent)]
+    Shared(Arc<AccountingError>),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl AccountingError {
+    pub(super) fn accounting_conflict_request_id(&self) -> Option<&str> {
+        match self {
+            Self::RequestConflict { request_id } => Some(request_id),
+            Self::Shared(error) => error.accounting_conflict_request_id(),
+            _ => None,
+        }
+    }
+}
+
 type Registry = Mutex<HashMap<String, Weak<AccountingCollector>>>;
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -26,8 +51,9 @@ fn registry() -> &'static Registry {
 /// One lossless subscription per exact run. The task does not own this handle;
 /// dropping the last handle unsubscribes. Keep it for the whole run if possible.
 pub struct AccountingCollector {
-    commands:
-        tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), StateError>>>,
+    commands: tokio::sync::mpsc::UnboundedSender<
+        tokio::sync::oneshot::Sender<Result<(), AccountingError>>,
+    >,
     _subscriber: Subscriber<EventKind>,
 }
 
@@ -44,7 +70,7 @@ impl AccountingCollector {
         }
         let (subscriber, mut receiver) = crate::events::subscribe_run(run_id);
         let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel::<
-            tokio::sync::oneshot::Sender<Result<(), StateError>>,
+            tokio::sync::oneshot::Sender<Result<(), AccountingError>>,
         >();
         let handle = Arc::new(Self {
             commands,
@@ -53,7 +79,7 @@ impl AccountingCollector {
         registry.insert(run_id.to_owned(), Arc::downgrade(&handle));
         let run_id = run_id.to_owned();
         tokio::spawn(async move {
-            let mut failure: Option<Arc<StateError>> = None;
+            let mut failure: Option<Arc<AccountingError>> = None;
             let mut journal = None;
             // Readable failed bytes are not durable until a later append syncs the log.
             let mut unresolved_append = false;
@@ -71,7 +97,7 @@ impl AccountingCollector {
                             let result = checkpoint(&store, &mut journal).await;
                             remember_failure(result, &mut journal, &mut failure);
                         }
-                        let result = failure.as_ref().map_or(Ok(()), |e| Err(StateError::Shared(e.clone())));
+                        let result = failure.as_ref().map_or(Ok(()), |e| Err(AccountingError::Shared(e.clone())));
                         let _ = reply.send(result);
                     }
                     event = receiver.recv() => {
@@ -80,7 +106,7 @@ impl AccountingCollector {
                                 let result = capture(&run_id, &store, &log, &event, &mut journal, &mut unresolved_append).await;
                                 remember_failure(result, &mut journal, &mut failure);
                             }
-                            _ => { failure.get_or_insert_with(|| Arc::new(StateError::Other("native accounting subscription closed or lagged".into()))); break; }
+                            _ => { failure.get_or_insert_with(|| Arc::new(AccountingError::Other("native accounting subscription closed or lagged".into()))); break; }
                         }
                     }
                 }
@@ -89,20 +115,20 @@ impl AccountingCollector {
         Ok(handle)
     }
 
-    pub async fn flush(&self) -> Result<(), StateError> {
+    pub async fn flush(&self) -> Result<(), AccountingError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.commands
             .send(tx)
-            .map_err(|_| StateError::Other("accounting collector stopped".into()))?;
+            .map_err(|_| AccountingError::Other("accounting collector stopped".into()))?;
         rx.await
-            .map_err(|_| StateError::Other("accounting barrier lost".into()))?
+            .map_err(|_| AccountingError::Other("accounting barrier lost".into()))?
     }
 }
 
 fn remember_failure(
-    result: Result<(), StateError>,
+    result: Result<(), AccountingError>,
     journal: &mut Option<NativeJournal>,
-    failure: &mut Option<Arc<StateError>>,
+    failure: &mut Option<Arc<AccountingError>>,
 ) {
     if let Err(error) = result {
         *journal = None;
@@ -113,7 +139,7 @@ fn remember_failure(
 async fn load_journal<'a>(
     store: &Arc<dyn StateStore + Send + Sync>,
     journal: &'a mut Option<NativeJournal>,
-) -> Result<&'a mut NativeJournal, StateError> {
+) -> Result<&'a mut NativeJournal, AccountingError> {
     if journal.is_none() {
         *journal = Some(NativeJournal::load(store.clone()).await?);
     }
@@ -123,7 +149,7 @@ async fn load_journal<'a>(
 async fn checkpoint(
     store: &Arc<dyn StateStore + Send + Sync>,
     journal: &mut Option<NativeJournal>,
-) -> Result<(), StateError> {
+) -> Result<(), AccountingError> {
     load_journal(store, journal)
         .await?
         .project(store.clone(), true, None)
@@ -138,7 +164,7 @@ async fn capture(
     event: &DispatchEvent<EventKind>,
     journal: &mut Option<NativeJournal>,
     unresolved_append: &mut bool,
-) -> Result<(), StateError> {
+) -> Result<(), AccountingError> {
     if !event
         .corr_id()
         .run()
@@ -155,7 +181,7 @@ async fn capture(
         usage: usage.clone(),
     };
     let line = crate::log_record::encode_usage_line(event)
-        .map_err(|error| StateError::Other(error.to_string()))?;
+        .map_err(|error| AccountingError::Other(error.to_string()))?;
     let journal = load_journal(store, journal).await?;
     let accepted = journal
         .prepare(store.clone(), &record, line.as_bytes())
@@ -163,7 +189,7 @@ async fn capture(
     if accepted {
         if let Err(error) = log.durable_append(line.into_bytes()).await {
             *unresolved_append = true;
-            return Err(error);
+            return Err(error.into());
         }
         *unresolved_append = false;
     } else if *unresolved_append {

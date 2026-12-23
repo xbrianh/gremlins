@@ -154,6 +154,7 @@ use crate::core::env_file;
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
+use crate::executor::accounting::AccountingError;
 use crate::executor::chat_conversation::{
     chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
 };
@@ -856,7 +857,7 @@ pub(in crate::executor) struct ChatTurnCleanup {
 }
 
 impl ChatTurnCleanup {
-    pub(in crate::executor) async fn flush_accounting(&self) -> Result<(), StateError> {
+    pub(in crate::executor) async fn flush_accounting(&self) -> Result<(), AccountingError> {
         match self.accounting.get() {
             Some(collector) => collector.flush().await,
             None => Ok(()),
@@ -1396,7 +1397,7 @@ fn exit_code(store: &dyn StateStore) -> Option<i32> {
     stored_exit_code(store).and_then(|code| i32::try_from(code).ok())
 }
 
-fn usage_ledger(store: &dyn StateStore) -> Result<UsageLedger, StateError> {
+fn usage_ledger(store: &dyn StateStore) -> Result<UsageLedger, AccountingError> {
     crate::executor::accounting::journal::NativeJournal::snapshot(store)
         .map(|journal| UsageLedger::new(journal.into_records()))
 }
@@ -1438,7 +1439,8 @@ impl Gremlin {
     }
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
-    pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
+    /// Accounting errors retain typed request conflicts and underlying storage failures.
+    pub fn usage_ledger(&self) -> Result<UsageLedger, AccountingError> {
         usage_ledger(self.state.as_ref())
     }
 
@@ -1511,7 +1513,7 @@ impl Gremlin {
         Ok(collector)
     }
 
-    pub(crate) async fn flush_accounting(&self) -> Result<(), super::state::contracts::StateError> {
+    pub(crate) async fn flush_accounting(&self) -> Result<(), AccountingError> {
         if let Some(collector) = self.accounting.get() {
             collector.flush().await?;
         }

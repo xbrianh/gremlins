@@ -56,7 +56,7 @@ a reservation nor a claim. Views and projection consumers need no new claims.
 | `gremlin/artifact_reads.rs` | Private retained-backing reader, effective selection and shared output merge; implements narrow `ArtifactRead` without write authority. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
-| `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
+| `accounting.rs` | `AccountingError` owns native request conflicts, diagnostics, direct JSON errors and retained storage causes. `AccountingCollector`: lossless usage collection, collector-owned lazy journal cache, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
 | `accounting/` | `journal` owns checkpoint format and inclusion, validation, deduplication, replay, complete state encoding, RunUsage and guarded conflict retries over generic storage; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns announcement, dispatch and `loop_iter` bookkeeping. Gremlin owns stage attempt setup and bail retirement. `run_stage` dispatches by `ExecutorStage` variant. |
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `LaunchResult::wait`, applies `ErrorPolicy`, publishes child outputs through the parent, and consumes terminal results for workspace cleanup. |
@@ -1548,7 +1548,7 @@ batch error; close reports final stream close errors, not prior batch failures.
 `AccountingCollector` owns the lazy `NativeJournal`, not `RunLog`. It validates
 and prepares usage, durably appends accepted records, projects usage, and emits
 committed totals. Flush drains queued usage and checkpoints the journal. Only
-collector accounting failures are sticky at later barriers; a failure discards
+collector accounting failures are sticky at later barriers: every failed barrier shares the same first `Arc<AccountingError>`, even after repair. A failure discards
 the cached journal so later work reloads persisted state. Accounting's journal and
 projection modules own validation, request deduplication, complete-line replay,
 revision and counter/path rules. Accounting reads a fresh checkpoint on the blocking pool, preserves unrelated fields, edits only token usage and revision, and submits opaque checkpoint/rows companions in that order before state. Only explicit version conflicts retry with original raw id, attempt, token usage and revision guards and the same prepared projection. Errors never retry. Storage compares under its writer lock before any cleanup, then durably replaces each companion and state last; errors may leave a completed prefix without rollback. Omitted journal checkpoint companions retain their bytes while owned orphan temps are still cleaned after version acceptance. Immutable ledger reads and writable startup
@@ -1637,9 +1637,10 @@ the Python executor distinguished:
 
 - `Bail` — the definition asked to bail; operator-facing reason.
 - `BootstrapFailed` — a bootstrap command exited non-zero.
-- `StageFailed` — a stage failed, named for the operator.
-- `Git`, `Message`, `Io`, `Client`, `State` — lower-layer errors passed
-  through unchanged.
+- `StageFailed` — a stage failed, named for the operator; post-client accounting failures retain a boxed `AccountingError` source, while ordinary stage failures have no source.
+- `Accounting` — accounting's typed request conflict, transparent storage/shared causes, direct JSON error or plain diagnostic. Accounting alone owns request identity; storage retains physical `StateError` causes, including shared RunLog failures.
+- `Git`, `Message`, `Io`, `Client`, `State` — independent lower-layer errors passed through unchanged.
+- `TerminalPublication` and `Finalization` — executor wrappers retaining typed causes. Conflict lookup traverses accounting and attributed stages through these wrappers, never storage or diagnostic text. Completion preserves stage attribution only for matching present request IDs; compound or terminal finish failures take precedence.
 
 Leaf runners additionally have their own error types (`AgentError`,
 `ExecError`) that wrap resolution and artifact-verification failures;

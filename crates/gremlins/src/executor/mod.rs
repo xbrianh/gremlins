@@ -22,6 +22,7 @@ pub(crate) mod accounting_test_support;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use self::accounting::AccountingError;
 use crate::clients::backend::ClientError;
 use crate::executor::state::contracts::StateError;
 
@@ -57,7 +58,7 @@ pub enum RunError {
         stage: String,
         message: String,
         #[source]
-        source: Option<Box<StateError>>,
+        source: Option<Box<AccountingError>>,
     },
 
     /// A git operation failed.
@@ -91,6 +92,10 @@ pub enum RunError {
         secondary: Box<RunError>,
     },
 
+    /// Native usage accounting failed.
+    #[error(transparent)]
+    Accounting(#[from] AccountingError),
+
     /// `state.json` I/O failed.
     #[error(transparent)]
     State(#[from] StateError),
@@ -110,7 +115,7 @@ impl RunError {
                 source: Some(error),
                 ..
             } => error.accounting_conflict_request_id(),
-            Self::State(error) => error.accounting_conflict_request_id(),
+            Self::Accounting(error) => error.accounting_conflict_request_id(),
             Self::TerminalPublication(error) => error.accounting_conflict_request_id(),
             Self::Finalization { primary, secondary } => primary
                 .accounting_conflict_request_id()
@@ -119,7 +124,7 @@ impl RunError {
         }
     }
 
-    pub(crate) fn accounting_failed(stage: &str, error: StateError) -> Self {
+    pub(crate) fn accounting_failed(stage: &str, error: AccountingError) -> Self {
         Self::StageFailed {
             stage: stage.to_owned(),
             message: error.to_string(),
