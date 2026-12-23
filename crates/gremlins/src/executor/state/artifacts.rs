@@ -2,7 +2,7 @@
 use super::bindings;
 use super::contracts::check_writer;
 use super::contracts::is_file_artifact;
-use super::contracts::{MissingArtifact, StateError, StateStore};
+use super::contracts::{BindingSelection, MissingArtifact, StateError, StateStore};
 use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
@@ -396,25 +396,23 @@ impl FileSystemStateStore {
             .await
     }
 
-    /// Seed a new attempt's registry with only the given keys, copying file
-    /// artifacts from the parent attempt into the child attempt's artifact
-    /// directory.
-    pub(super) async fn seed_fork_registry_keys(
+    /// Resolve ordered physical selections and relocate local payloads into the
+    /// hidden child, with bindings pointing at its final artifact directory.
+    pub(super) async fn seed_fork_registry_selections(
         &self,
         child: &FileSystemStateStore,
         final_ad: &Path,
-        keys: &[String],
+        selections: &[BindingSelection],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let parent_registry = self.read_namespace_registry().await?;
+        let base = self.read_base_registry_strict().await?;
         let source = ArtifactSource::resolve(self.artifact_dir())?;
-        let selected = keys
+        let selected = selections
             .iter()
-            .filter_map(|key| {
-                parent_registry.get(key).map(|binding| {
-                    source
-                        .suffix(binding)
-                        .map(|suffix| (key.clone(), binding.clone(), suffix))
-                })
+            .filter_map(|selection| selection.resolve(&base))
+            .map(|(key, binding)| {
+                source
+                    .suffix(binding)
+                    .map(|suffix| (key.to_owned(), binding.to_owned(), suffix))
             })
             .collect::<std::io::Result<Vec<_>>>()?;
 

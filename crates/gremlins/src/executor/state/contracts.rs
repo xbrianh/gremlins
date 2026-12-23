@@ -448,6 +448,27 @@ pub trait CheckpointObservation {
     fn read_prefix(&self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError>;
 }
 
+/// One ordered physical binding instruction for successor publication.
+#[derive(Debug, Clone)]
+pub enum BindingSelection {
+    Base { key: String },
+    Supplied { key: String, binding: String },
+}
+
+impl BindingSelection {
+    pub(super) fn resolve<'a>(
+        &'a self,
+        base: &'a HashMap<String, String>,
+    ) -> Option<(&'a str, &'a str)> {
+        match self {
+            Self::Base { key } => base
+                .get(key)
+                .map(|binding| (key.as_str(), binding.as_str())),
+            Self::Supplied { key, binding } => Some((key, binding)),
+        }
+    }
+}
+
 /// Single-use storage authority over an immutable recovered source observation.
 /// Backends retain physical exclusion or pin the observation and atomically validate
 /// every observed byte and the source identity before selecting a successor.
@@ -463,12 +484,17 @@ pub trait LockedNamespace: Send {
     fn read_prefix(&mut self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError>;
 
     /// Validate a complete object and install the supplied checkpoint bytes exactly.
+    /// Read the strict physical base once during staging, even for empty or supplied-only
+    /// instructions: absence is empty; malformed data and read failures are errors.
+    /// Never merge checkpoint overrides into this base. Process instructions in order,
+    /// preserving repetitions and final map insertion semantics. Base skips missing keys;
+    /// Supplied uses only its opaque string, regardless of the base entry.
     /// Select once from the still-current source and return precisely the complete,
     /// independent successor backing. No suspension or fallible work is permitted
     /// between selection and return. Failure before selection leaves it unchanged.
     async fn publish(
         self: Box<Self>,
-        keys: &[String],
+        selections: &[BindingSelection],
         checkpoint: &[u8],
         companions: &NamespaceCompanions,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;

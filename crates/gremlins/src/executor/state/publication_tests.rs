@@ -5,7 +5,9 @@ use crate::executor::gremlin::{
     materialize_history, prepare_history_append, prepare_rewind_destination, publish_rewind,
     read_planning_state,
 };
-use crate::executor::state::contracts::{CheckpointRecovery, StateStore, FINISHED_MARKER};
+use crate::executor::state::contracts::{
+    BindingSelection, CheckpointRecovery, StateStore, FINISHED_MARKER,
+};
 
 #[path = "publication_boundary_tests.rs"]
 mod boundary;
@@ -15,6 +17,107 @@ use std::sync::Barrier;
 
 fn read_definition(store: &dyn StateStore) -> Vec<u8> {
     crate::executor::gremlin::definition_bytes_from_store(store).unwrap()
+}
+
+#[test]
+fn rewind_selects_bindings_from_protected_source_outputs() {
+    crate::test_support::with_sandbox(None, |_| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for filesystem in [false, true] {
+                let id = format!("rewind-bindings-{}", secure_token_hex(8).unwrap());
+                let initial = serde_json::json!({
+                    "id": id, "progress_history_complete": true, "progress_history": []
+                });
+                let disk =
+                    FileSystemStateStore::create(&id, initial.as_object().unwrap(), false).unwrap();
+                let memory = MemoryStore::default();
+                assert_checkpoint_replaced(
+                    &memory,
+                    memory.read_checkpoint().unwrap().version(),
+                    initial.as_object().unwrap(),
+                );
+                let store: &dyn StateStore = if filesystem { &disk } else { &memory };
+                for (key, binding) in [
+                    ("override", "opaque:base-override"),
+                    ("removed", "opaque:base-removed"),
+                    ("ignored", "opaque:base-ignored"),
+                    ("plain", "opaque:base-plain"),
+                ] {
+                    store.commit(key, binding).await.unwrap();
+                }
+                let before = store.read_checkpoint().unwrap();
+                let mut source = initial.as_object().unwrap().clone();
+                source.insert(
+                    "published_outputs".into(),
+                    serde_json::json!({
+                        "override": "opaque:supplied", "empty": "", "removed": null,
+                        "ignored": {"not": "a binding"}, "unrequested": "opaque:unrequested"
+                    }),
+                );
+                assert_checkpoint_replaced(store, before.version(), &source);
+                let expected = read_planning_state(store).unwrap();
+                let mut planned = expected.clone();
+                planned.remove("published_outputs");
+                let (checkpoint, companions) =
+                    prepare_rewind_destination(&expected, &planned, None).unwrap();
+                let keys = [
+                    "override", "empty", "removed", "ignored", "plain", "plain", "missing",
+                ]
+                .map(String::from);
+                let successor = publish_rewind(store, &expected, &keys, &checkpoint, &companions)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    successor.read_bindings().await.unwrap(),
+                    std::collections::HashMap::from([
+                        ("override".into(), "opaque:supplied".into()),
+                        ("empty".into(), "".into()),
+                        ("ignored".into(), "opaque:base-ignored".into()),
+                        ("plain".into(), "opaque:base-plain".into()),
+                    ]),
+                    "filesystem={filesystem}"
+                );
+            }
+        });
+    });
+}
+
+#[tokio::test]
+async fn memory_namespace_resolves_base_bindings_at_publication() {
+    let memory = MemoryStore::default();
+    memory.commit("supplied", "opaque:physical").await.unwrap();
+    let selections = [
+        BindingSelection::Base { key: "late".into() },
+        BindingSelection::Supplied {
+            key: "supplied".into(),
+            binding: "opaque:selected".into(),
+        },
+    ];
+    let namespace = memory.lock_namespace().await.unwrap();
+    let checkpoint = namespace.read_checkpoint().unwrap();
+    memory
+        .commit("late", "opaque:late-insertion")
+        .await
+        .unwrap();
+    assert_eq!(
+        memory.read_checkpoint().unwrap().bytes(),
+        checkpoint.bytes()
+    );
+    let successor = namespace
+        .publish(
+            &selections,
+            b"{}",
+            &contracts::NamespaceCompanions::new(None, None, Vec::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        successor.read_bindings().await.unwrap(),
+        std::collections::HashMap::from([
+            ("late".into(), "opaque:late-insertion".into()),
+            ("supplied".into(), "opaque:selected".into()),
+        ])
+    );
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use crate::config;
 use crate::definition::{ResolvedModelSelection, StaticDefinition};
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
-use crate::executor::state::contracts::ArtifactRead;
+use crate::executor::state::contracts::{ArtifactRead, BindingSelection};
 use crate::executor::RunError;
 use crate::stage_spec::node::StageSpec;
 
@@ -144,7 +144,19 @@ pub(in crate::executor) async fn publish_rewind(
     if &observed != expected {
         return Err("resume conflict: state changed since planning".into());
     }
-    namespace.publish(keys, checkpoint, companions).await
+    let outputs = observed.get(state::OUTPUTS).and_then(Value::as_object);
+    let selections: Vec<_> = keys
+        .iter()
+        .filter_map(|key| match outputs.and_then(|outputs| outputs.get(key)) {
+            Some(Value::String(binding)) => Some(BindingSelection::Supplied {
+                key: key.clone(),
+                binding: binding.clone(),
+            }),
+            Some(Value::Null) => None,
+            _ => Some(BindingSelection::Base { key: key.clone() }),
+        })
+        .collect();
+    namespace.publish(&selections, checkpoint, companions).await
 }
 
 impl Gremlin {

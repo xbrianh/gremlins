@@ -179,10 +179,18 @@ then `publish_rewind` acquires `StateStore::lock_namespace` on that exact borrow
 backing. Gremlin decodes the protected checkpoint once and replays only its
 committed prefix through `locked_planning_projection`, comparing the entire map
 to the expected projection. Read errors propagate; inequality fails without retry,
-replanning or a release/relock gap. Only equality authorizes consuming that same
-`LockedNamespace` to publish the prepared bytes and companions. Storage never
-compares plans. Explicit rewind consumes an unstarted worker under the borrowed
-exact-ID claim and constructs a distinct worker only around the backing returned
+replanning or a release/relock gap. Only equality authorizes binding selection:
+Gremlin walks requested logical keys in input order, preserving repetitions, and
+classifies each from `state::OUTPUTS` on that same protected projection. A string
+supplies its exact opaque value, including empty; null omits that occurrence;
+missing or other cells, including a missing or non-object output map, select the
+physical base binding. It neither enumerates unrequested outputs nor classifies
+from the destination, a fresh read or the planning snapshot. Gremlin consumes that
+same `LockedNamespace` with transient ordered `BindingSelection` instructions and
+the prepared destination bytes and companions. Storage never compares plans or
+interprets source outputs for this publication. Explicit rewind consumes an
+unstarted worker under the borrowed exact-ID claim and constructs a distinct
+worker only around the backing returned
 by successful successor publication. Without an intervening await, it moves
 runtime resources without reopening by ID, releases predecessor state, and starts
 with empty accounting, no log, no transferred completion and no cached cursor.
@@ -248,8 +256,10 @@ namespaces. It pins the selected data identity and exact checkpoint version unde
 selection-then-data locks. Bounded reads remember only observed prefixes, including
 short-read evidence, never the uncommitted suffix. Ordinary edits remain possible;
 publication revalidates identity, checkpoint version and every observed range under
-the same synchronous lock order before one selection swap. Any race is a conflict,
-not permission to choose a new source. The complete independent data/writer pair
+the same synchronous lock order before one selection swap. A replaced or deselected
+source, changed checkpoint or changed observed prefix is a conflict, not permission
+to choose a new source; completed registry-only edits remain eligible for the
+publication-time base read. The complete independent data/writer pair
 and exact pinned successor exist before selection; no await or fallible work follows
 selection. Neither backend interprets history or receives a planning expectation.
 
@@ -610,7 +620,33 @@ then the optional checkpoint with no intervening cancellation point. Disk failur
 propagate and can leave partial persistence; there is no rollback or retry.
 Reconciliation updates only existing override keys to strings or null tombstones;
 ordinary new registry keys do not create overrides. `bindings` has no storage,
-staging or cursor dependencies; callers do not interpret overrides.
+staging or cursor dependencies. Ordinary effective reads and explicit edits keep
+using this shared merge and reconciliation; protected rewind selection instead
+belongs to Gremlin, as described under claimed resume.
+
+`state::contracts::BindingSelection` is the physical publication vocabulary:
+`Base { key }` uses only the checked base map and skips a missing key;
+`Supplied { key, binding }` uses only the opaque supplied string, regardless of
+base presence or value. Its shared state-private resolver has no checkpoint,
+JSON, I/O or retained state. Both backends read their strict physical base once
+at staging time before resolving any instructions, even for empty, entirely
+omitted or supplied-only selections. Absence is empty; malformed data and read
+failures abort publication. No checkpoint overrides are merged into this read.
+Instructions retain input order and repetitions through physical processing,
+with existing final map insertion semantics.
+
+Filesystem staging reads the base after hidden setup and final artifact-root
+calculation, before resolving artifact sources. It retains checkpoint exclusion
+without acquiring a source registry lock: explicit edits take registry before
+checkpoint. Both instruction kinds undergo the same suffix validation, local
+copy and alias relocation rules; external spellings remain untouched. Memory
+reads the current base inside its selection-then-data critical section after
+source identity, exact checkpoint, observed-prefix and destination-object
+validation. Completed registry-only edits remain visible without a new version
+check, retry or earlier registry snapshot; opaque values, including inline
+binary bindings, remain unchanged. Backends own protection, physical payloads
+and promotion, returning the exact prepared successor without fallible work or
+suspension after selection.
 
 `read_checkpoint()` returns a fallible snapshot with an exact-content version;
 `replace_checkpoint(&version, bytes)` conditionally replaces that checkpoint only

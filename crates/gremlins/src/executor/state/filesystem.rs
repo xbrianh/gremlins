@@ -2,11 +2,11 @@
 use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
 use super::contracts::{check_writer, BlockingWriters, WriterLease};
 use super::contracts::{
-    validate_replacements, CheckpointAppend, CheckpointInitialization, CheckpointObservation,
-    CheckpointReplacement, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
-    DurableCheckpointReplacement, LockedNamespace, MissingArtifact, NamespaceCompanions,
-    PreparedNamespace, RegisteredCheckpointWriter, ReservedStream, StateError, StateStore,
-    StreamChunk, StreamWriter,
+    validate_replacements, BindingSelection, CheckpointAppend, CheckpointInitialization,
+    CheckpointObservation, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
+    CheckpointWrite, DurableCheckpointReplacement, LockedNamespace, MissingArtifact,
+    NamespaceCompanions, PreparedNamespace, RegisteredCheckpointWriter, ReservedStream, StateError,
+    StateStore, StreamChunk, StreamWriter,
 };
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
@@ -822,7 +822,7 @@ impl LockedNamespace for FileSystemNamespace<'_> {
 
     async fn publish(
         self: Box<Self>,
-        keys: &[String],
+        selections: &[BindingSelection],
         checkpoint: &[u8],
         companions: &NamespaceCompanions,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
@@ -921,7 +921,7 @@ impl LockedNamespace for FileSystemNamespace<'_> {
         .join(child_dir.file_name().expect("attempt has a file name"))
         .join("artifacts");
         source
-            .seed_fork_registry_keys(&child_store, &child_ad_final, keys)
+            .seed_fork_registry_selections(&child_store, &child_ad_final, selections)
             .await?;
 
         for name in source.list_blobs("bin/")? {

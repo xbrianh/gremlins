@@ -3,13 +3,13 @@
 use super::bindings;
 use super::blob_names::{replacement_blob_name, REGISTRY};
 use super::contracts::{
-    check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements, BlockingWriters,
-    CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointInitialization,
-    CheckpointObservation, CheckpointRecovery, CheckpointReplacement, CheckpointSnapshot,
-    CheckpointVersion, CheckpointWrite, DeletionCandidate, DurableCheckpointReplacement,
-    LockedCheckpoint, LockedNamespace, MissingArtifact, PreparedNamespace,
-    RegisteredCheckpointWriter, ReservedStream, StateError, StateStore, StreamChunk, StreamWriter,
-    WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
+    check_writer, decode_binary_data_uri, is_file_artifact, validate_replacements,
+    BindingSelection, BlockingWriters, CancellationToken, CheckpointAppend, CheckpointDestination,
+    CheckpointInitialization, CheckpointObservation, CheckpointRecovery, CheckpointReplacement,
+    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DeletionCandidate,
+    DurableCheckpointReplacement, LockedCheckpoint, LockedNamespace, MissingArtifact,
+    PreparedNamespace, RegisteredCheckpointWriter, ReservedStream, StateError, StateStore,
+    StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
 };
 use super::*;
 use crate::artifacts::uri::Uri;
@@ -102,19 +102,16 @@ fn effective_registry(data: &MemoryData) -> HashMap<String, String> {
 
 fn prepare_memory_fork(
     source: &MemoryData,
-    keys: &[String],
+    selections: &[BindingSelection],
     state: Map<String, Value>,
     encoding: &[u8],
     companions: &super::contracts::NamespaceCompanions,
 ) -> Result<MemoryData, StateError> {
-    let registry = read_namespace_registry(source)?;
-    let retained: HashMap<_, _> = keys
+    let registry = read_base_registry(source)?;
+    let retained: HashMap<_, _> = selections
         .iter()
-        .filter_map(|key| {
-            registry
-                .get(key)
-                .map(|binding| (key.clone(), binding.clone()))
-        })
+        .filter_map(|selection| selection.resolve(&registry))
+        .map(|(key, binding)| (key.to_owned(), binding.to_owned()))
         .collect();
     let mut destination = MemoryData {
         state,
@@ -376,7 +373,7 @@ impl LockedNamespace for MemoryNamespace<'_> {
 
     async fn publish(
         self: Box<Self>,
-        keys: &[String],
+        selections: &[BindingSelection],
         checkpoint: &[u8],
         companions: &super::contracts::NamespaceCompanions,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
@@ -384,7 +381,7 @@ impl LockedNamespace for MemoryNamespace<'_> {
         let source = self.store.0.lock().unwrap();
         self.validate(&selection, &source)?;
         let state = serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
-        let data = prepare_memory_fork(&source, keys, state, checkpoint, companions)?;
+        let data = prepare_memory_fork(&source, selections, state, checkpoint, companions)?;
         let backing = MemoryBacking {
             data: Arc::new(Mutex::new(data)),
             writers: BlockingWriters::default(),
