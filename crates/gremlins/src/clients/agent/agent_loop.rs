@@ -1449,7 +1449,7 @@ pub(crate) fn loop_opts_preserve_reasoning(filter: Option<&[String]>) -> LoopOpt
 #[cfg(test)]
 pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
     use crate::clients::tools::command_streams::CommandStreams;
-    use crate::executor::state::memory_store::MemoryStore;
+    use crate::executor::state::memory_tool_streams;
 
     let conv: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(crate::clients::conversation::ConversationStub::new("hi"));
@@ -1464,7 +1464,7 @@ pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
                 cwd,
                 base_env: None,
                 extra_env: None,
-                command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+                command_streams: Some(CommandStreams::new(memory_tool_streams())),
                 background_commands: None,
                 max_tool_output_bytes: 0,
             }),
@@ -1482,14 +1482,14 @@ pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
 #[cfg(test)]
 pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     use crate::clients::tools::command_streams::CommandStreams;
-    use crate::executor::state::memory_store::MemoryStore;
+    use crate::executor::state::memory_tool_streams;
 
     crate::clients::tools::AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: crate::config::RunLimits::default().max_landscape_tool_tokens,
         command_context: tools::CommandContext {
             cwd: None,
-            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            command_streams: Some(CommandStreams::new(memory_tool_streams())),
             background_commands: None,
             extra_env: None,
             base_env: None,

@@ -84,10 +84,17 @@ pub(in crate::executor) use backend::{
 #[cfg(any(test, feature = "store-test-support"))]
 pub(in crate::executor) use backend::{FamilyLocation, FamilyObservation};
 mod blob_names;
+mod command_storage;
 pub(super) use blob_names::{
     checkpoint_entry_present, definition_alias_present, read_checkpoint_bytes,
     read_definition_archive, DiagnosticSlot,
 };
+pub(crate) use command_storage::ToolStreams;
+#[cfg(test)]
+pub(crate) use command_storage::{
+    assert_disk_tool_stream, disk_tool_streams, memory_tool_streams, ProcessStreamFixture,
+};
+pub(in crate::executor) use command_storage::{SavedEntry, WorkspaceAppend};
 pub mod contracts;
 #[cfg(any(test, feature = "store-test-support"))]
 pub(in crate::executor) mod marker_fixture;

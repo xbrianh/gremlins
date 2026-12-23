@@ -1363,7 +1363,7 @@ impl Gremlin {
             base_env: Some(self.env.clone()),
             extra_env,
             command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
-                self.state.clone(),
+                crate::executor::state::ToolStreams::new(self.state.clone()),
             )),
             background_commands: self.background_commands.clone(),
             max_tool_output_bytes: self.runtime_config.limits.max_tool_output_bytes,

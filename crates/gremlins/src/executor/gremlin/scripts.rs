@@ -5,6 +5,7 @@ use super::Gremlin;
 use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::state::contracts::StateStore;
+use crate::executor::state::SavedEntry;
 use crate::executor::RunError;
 
 pub(super) fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), RunError> {
@@ -37,14 +38,10 @@ fn save_directory(root: &Path, directory: &Path, store: &dyn StateStore) -> Resu
         {
             let bytes = std::fs::read(&path).map_err(|e| path_error(&path, e))?;
             let relative = path.strip_prefix(root).unwrap();
-            let name = format!(
-                "bin/{}",
-                relative
-                    .to_str()
-                    .ok_or_else(|| path_error(&path, "non-UTF-8 path"))?
-            );
-            if !store
-                .publish_blob_if_absent(&name, &bytes)
+            let relative = relative
+                .to_str()
+                .ok_or_else(|| path_error(&path, "non-UTF-8 path"))?;
+            if !SavedEntry::publish_if_absent(store, relative, &bytes)
                 .map_err(|e| path_error(&path, e))?
             {
                 return Err(path_error(&path, "blob already exists"));
@@ -113,19 +110,13 @@ fn write_scripts(store: &dyn StateStore) -> Result<Arc<tempfile::TempDir>, RunEr
     let directory = tempfile::Builder::new()
         .prefix("gremlins-bin-")
         .tempdir_in(root)?;
-    for name in store.list_blobs("bin/")? {
-        let relative = Path::new(&name)
-            .strip_prefix("bin")
-            .map_err(|e| path_error(Path::new(&name), e))?;
-        if relative
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            return Err(path_error(Path::new(&name), "invalid script path"));
-        }
+    for entry in SavedEntry::list(store)? {
+        let relative = entry
+            .relative()
+            .map_err(|error| RunError::Message(format!("scripts {error}")))?;
         let path = directory.path().join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| path_error(&path, e))?;
-        std::fs::write(&path, store.read_blob(&name)?).map_err(|e| path_error(&path, e))?;
+        std::fs::write(&path, entry.read(store)?).map_err(|e| path_error(&path, e))?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| path_error(&path, e))?;

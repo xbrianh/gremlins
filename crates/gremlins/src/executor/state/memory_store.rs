@@ -110,7 +110,7 @@ fn prepare_memory_fork(
         .blobs
         .insert(REGISTRY.into(), serde_json::to_vec(&retained)?);
     for (name, bytes) in &source.blobs {
-        if name.starts_with("bin/") {
+        if name.starts_with(super::command_storage::SAVED_PREFIX) {
             destination.blobs.insert(name.clone(), bytes.clone());
         }
     }

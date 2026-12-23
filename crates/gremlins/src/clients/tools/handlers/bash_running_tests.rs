@@ -5,8 +5,7 @@ use crate::clients::tools::dispatch::{invoke, invoke_with_conversation};
 use crate::clients::tools::runtime::SandboxMode;
 use crate::clients::tools::CommandContext;
 use crate::events::{CorrId, EventContext, EventRoute};
-use crate::executor::state::memory_store::MemoryStore;
-use std::sync::Arc;
+use crate::executor::state::memory_tool_streams;
 
 fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime {
     AgentLoopRuntime {
@@ -21,7 +20,7 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
             cwd: Some(std::env::temp_dir()),
             base_env: None,
             extra_env: None,
-            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            command_streams: Some(CommandStreams::new(memory_tool_streams())),
             background_commands,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
@@ -117,9 +116,9 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
     let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
-    ctx.command_context.command_streams = Some(CommandStreams::new(Arc::new(
-        crate::executor::state::FileSystemStateStore::from_path(dir.path().join("store")),
-    )));
+    ctx.command_context.command_streams = Some(CommandStreams::new(
+        crate::executor::state::disk_tool_streams(&dir.path().join("store")),
+    ));
     let outcome = bash_invoke(
         &ctx,
         &serde_json::json!({

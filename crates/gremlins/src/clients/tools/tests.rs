@@ -23,9 +23,8 @@ use crate::events::{
     subscribe_run, CorrId, DispatchEvent, EventContext, EventKind, EventRoute, ReceiverHalf, Recv,
     ToolStatus,
 };
-use crate::executor::state::contracts::StateStore;
-use crate::executor::state::memory_store::MemoryStore;
 use crate::executor::state::FileSystemStateStore;
+use crate::executor::state::{assert_disk_tool_stream, disk_tool_streams, memory_tool_streams};
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -94,7 +93,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             cwd: Some(cwd.to_path_buf()),
             base_env: None,
             extra_env: None,
-            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            command_streams: Some(CommandStreams::new(memory_tool_streams())),
             background_commands: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
@@ -509,10 +508,7 @@ async fn bash_interleaved_stdout_stderr_preserves_observed_order() {
     let _env = EnvGuard::lock();
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let stores: [Arc<dyn StateStore>; 2] = [
-        Arc::new(FileSystemStateStore::from_path(state.path().to_path_buf())),
-        Arc::new(MemoryStore::default()),
-    ];
+    let stores = [disk_tool_streams(state.path()), memory_tool_streams()];
     for store in stores {
         let mut c = ctx(dir.path());
         c.command_context.command_streams = Some(CommandStreams::new(store));
@@ -529,10 +525,7 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
     let _env = EnvGuard::lock();
     let worktree = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let stores: [Arc<dyn StateStore>; 2] = [
-        Arc::new(FileSystemStateStore::from_path(state.path().to_path_buf())),
-        Arc::new(MemoryStore::default()),
-    ];
+    let stores = [disk_tool_streams(state.path()), memory_tool_streams()];
     let mut body = "HEAD sentinel\n".to_string();
     for line in 1..=4000 {
         body.push_str(&format!("payload line {line:04}\n"));
@@ -570,16 +563,18 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
         assert!(!id.is_empty(), "{result}");
         assert_ne!(id, "overcap-tool-id");
         let uri = format!("bash://{id}");
-        let name = format!("command_logs/bash-{id}.log");
         assert_eq!(
-            store.read_stream(&name, 0..u64::MAX).unwrap().bytes,
+            c.command_context
+                .command_streams
+                .as_ref()
+                .unwrap()
+                .read(&id, 0..u64::MAX)
+                .unwrap()
+                .bytes,
             body.as_bytes()
         );
         if index == 0 {
-            assert_eq!(
-                std::fs::read(state.path().join(&name)).unwrap(),
-                body.as_bytes()
-            );
+            assert_disk_tool_stream(state.path(), &id, body.as_bytes());
         }
         let mut reader = ctx(worktree.path());
         reader.command_context.command_streams = Some(CommandStreams::new(store));

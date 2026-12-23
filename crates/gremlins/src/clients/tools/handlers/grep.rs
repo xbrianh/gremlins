@@ -390,13 +390,10 @@ mod tests {
 
     #[tokio::test]
     async fn command_context_matches_file_context_across_buffer_boundaries() {
-        use crate::executor::state::FileSystemStateStore;
-        use std::sync::Arc;
+        use crate::executor::state::disk_tool_streams;
 
         let dir = tempfile::tempdir().unwrap();
-        let streams = CommandStreams::new(Arc::new(FileSystemStateStore::from_path(
-            dir.path().join("state"),
-        )));
+        let streams = CommandStreams::new(disk_tool_streams(&dir.path().join("state")));
         let mut body = "x".repeat(65535);
         body.push_str("é\r\nhit one\r\ncontext\nhit two\ntail\nhit three");
         let file = dir.path().join("log.txt");

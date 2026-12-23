@@ -983,7 +983,7 @@ impl SuccessorPlacement for FileSystemSuccessor<'_> {
             .seed_fork_registry_selections(&child_store, &child_ad_final, selections)
             .await?;
 
-        for name in source.list_blobs("bin/")? {
+        for name in source.list_blobs(super::command_storage::SAVED_PREFIX)? {
             child_store.publish_blob_if_absent(&name, &source.read_blob(&name)?)?;
         }
 

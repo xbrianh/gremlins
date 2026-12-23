@@ -5,8 +5,9 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::{system_env, Gremlin, GremlinId, InactiveRunClaim, WorkDir};
-use crate::core::proc::{run_logged_commands, sanitize_log_filename};
+use crate::core::proc::run_logged_commands;
 use crate::executor::state::contracts::{ArtifactRead, StateStore, StreamWriter};
+use crate::executor::state::WorkspaceAppend;
 use crate::executor::{vars, RunError};
 
 enum CommandLog<'a> {
@@ -19,21 +20,14 @@ enum CommandLog<'a> {
 
 impl CommandLog<'_> {
     async fn open(self, store: &dyn StateStore) -> Option<Box<dyn StreamWriter>> {
-        let name = match self {
-            Self::Exec(stage) => format!("command_logs/exec-{}.log", sanitize_log_filename(stage)),
-            Self::Bootstrap => "command_logs/bootstrap.log".to_string(),
-            Self::Fork(child_key) => {
-                format!("command_logs/fork-{}.log", sanitize_log_filename(child_key))
-            }
-            Self::Join(child_name) => {
-                format!(
-                    "command_logs/join-{}.log",
-                    sanitize_log_filename(child_name)
-                )
-            }
-            Self::Clean => "command_logs/clean.log".to_string(),
+        let address = match self {
+            Self::Exec(stage) => WorkspaceAppend::exec(stage),
+            Self::Bootstrap => WorkspaceAppend::bootstrap(),
+            Self::Fork(child_key) => WorkspaceAppend::fork(child_key),
+            Self::Join(child_name) => WorkspaceAppend::join(child_name),
+            Self::Clean => WorkspaceAppend::clean(),
         };
-        store.append_stream(&name).await.ok()
+        address.append(store).await.ok()
     }
 }
 
@@ -966,7 +960,6 @@ mod shell_tests {
         let result = run_shell(&prepared, writer).await.unwrap();
         assert!(result.output.contains("ok"));
 
-        let safe = crate::core::proc::sanitize_log_filename("../../../etc/passwd");
-        pin.assert_exec_log_contained(&safe);
+        pin.assert_exec_log_contained();
     }
 }

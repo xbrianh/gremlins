@@ -760,22 +760,6 @@ async fn write_log_footer(writer: &mut dyn StreamWriter, rc: i32, elapsed: f64) 
     write_stream(writer, footer.as_bytes()).await;
 }
 
-/// Sanitize a name for use as a log filename component.
-///
-/// Replaces path separators, `..`, and other dangerous characters with `_`.
-/// The result is safe to embed in a file path without escaping the parent
-/// directory.
-pub(crate) fn sanitize_log_filename(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '/' | '\\' | '\0' => '_',
-            _ if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' => c,
-            _ => '_',
-        })
-        .collect::<String>()
-        .replace("..", "__")
-}
-
 /// Returns true for environment variable names that commonly carry secrets.
 fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_uppercase();
@@ -1795,21 +1779,12 @@ mod tests {
         }
     }
 
-    fn stream_test_store(dir: &tempfile::TempDir) -> crate::executor::state::FileSystemStateStore {
-        std::fs::write(dir.path().join("state.json"), "{}").unwrap();
-        crate::executor::state::FileSystemStateStore::from_path(dir.path().to_path_buf())
-    }
-
-    fn stream_text(store: &dyn crate::executor::state::contracts::StateStore) -> String {
-        String::from_utf8(store.read_stream("stream.log", 0..u64::MAX).unwrap().bytes).unwrap()
-    }
-
     #[tokio::test]
     async fn test_run_shell_async_stream_to_file() {
-        use crate::executor::state::contracts::StateStore;
+        use crate::executor::state::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
-        let store = stream_test_store(&dir);
-        let mut writer = store.append_stream("stream.log").await.unwrap();
+        let store = ProcessStreamFixture::new(dir.path());
+        let mut writer = store.append().await.unwrap();
         let handle = tokio::spawn(async move {
             let result = run_shell_async(
                 "echo marker1 && sleep 2 && echo marker2",
@@ -1827,7 +1802,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let contents = stream_text(&store);
+                let contents = store.text();
                 if contents.contains("marker1") {
                     assert!(!contents.contains("marker2"));
                     break;
@@ -1838,17 +1813,17 @@ mod tests {
         .await
         .expect("marker1 was not published during execution");
         assert_eq!(handle.await.unwrap().returncode, 0);
-        let written = stream_text(&store);
+        let written = store.text();
         assert!(written.contains("marker1"));
         assert!(written.contains("marker2"));
     }
 
     #[tokio::test]
     async fn test_dropped_logged_command_drain_and_reopen() {
-        use crate::executor::state::contracts::StateStore;
+        use crate::executor::state::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
-        let store = stream_test_store(&dir);
-        let writer = store.append_stream("stream.log").await.unwrap();
+        let store = ProcessStreamFixture::new(dir.path());
+        let writer = store.append().await.unwrap();
         let cwd = dir.path().to_path_buf();
         let handle = tokio::spawn(async move {
             run_logged_commands(
@@ -1865,7 +1840,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if stream_text(&store).ends_with("published\n") {
+                if store.text().ends_with("published\n") {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1876,23 +1851,23 @@ mod tests {
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         store.drain_writers().await;
-        let before = stream_text(&store);
+        let before = store.text();
         assert!(!before.contains("--- exit:"));
-        let mut reopened = store.append_stream("stream.log").await.unwrap();
+        let mut reopened = store.append().await.unwrap();
         reopened.write(b"sentinel\n").await.unwrap();
         reopened.close().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         store.drain_writers().await;
-        assert_eq!(stream_text(&store), format!("{before}sentinel\n"));
+        assert_eq!(store.text(), format!("{before}sentinel\n"));
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn test_child_holding_stdout_drain_partial_and_reopen() {
-        use crate::executor::state::contracts::StateStore;
+        use crate::executor::state::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
-        let store = stream_test_store(&dir);
-        let writer = store.append_stream("stream.log").await.unwrap();
+        let store = ProcessStreamFixture::new(dir.path());
+        let writer = store.append().await.unwrap();
         // The background child inherits both pipes after its parent exits.
         // Record its late attempt independently of the now-closed stdout pipe.
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1935,13 +1910,13 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_secs(5));
         assert!(!dir.path().join("late-attempt").exists());
         store.drain_writers().await;
-        let before = stream_text(&store);
+        let before = store.text();
         let output = before.replace(cmd, "");
         assert!(output.contains("partial-out"));
         assert!(output.contains("partial-err"));
         assert!(before.ends_with("s) ---\n"));
         assert!(before.contains("--- exit: 0 (duration:"));
-        let mut reopened = store.append_stream("stream.log").await.unwrap();
+        let mut reopened = store.append().await.unwrap();
         reopened.write(b"sentinel\n").await.unwrap();
         reopened.close().await.unwrap();
         tokio::time::timeout(Duration::from_secs(4), async {
@@ -1953,7 +1928,7 @@ mod tests {
         .expect("background child did not attempt late output");
         tokio::time::sleep(Duration::from_millis(100)).await;
         store.drain_writers().await;
-        assert_eq!(stream_text(&store), format!("{before}sentinel\n"));
+        assert_eq!(store.text(), format!("{before}sentinel\n"));
     }
 
     struct GatedStreamWriter {

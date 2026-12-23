@@ -62,8 +62,14 @@ status through output capping. Cached Landscape outlines are `Succeeded`.
 ### Shell commands
 
 `CommandContext` contains only command execution resources; it has no conversation,
-sandbox, hooks, skills, or event route. Nested tasks share its stream store but clear
-their own background table. The Bash handler validates arguments and sandbox policy,
+sandbox, hooks, skills, or event route. Nested tasks share its narrow command-stream
+authority but clear their own background table. Only Gremlin constructs that authority
+from its exact worker backing; clones retain the backing, not a worker or general store
+access. State owns physical stream addresses. Tools generate UUID v4 identifiers and
+validate external IDs as exactly 32 lowercase ASCII hex digits before decoding.
+Writers open before spawn and stay owned by the running command through live flush,
+background handoff, draining and close. Readers use a fixed visible-length snapshot.
+The Bash handler validates arguments and sandbox policy,
 then calls `shell_command::run_shell_command`. An optional live target is separate
 from the context; omitting it suppresses live events without losing stored output.
 Hooks retain their separate process runner.

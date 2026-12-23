@@ -1069,11 +1069,18 @@ select from the supplied state object. State's `read_definition_archive` validat
 an explicit revision ID and reads its immutable bytes, without selecting a run
 revision or consulting the editable `definition.json` alias.
 
+State's private `command_storage` owns saved-entry and command-stream physical
+addresses. Gremlin selects saved-script ancestry and workspace log slots; saved
+entries retain their exact listed keys for reads and validate relative destinations
+lazily. Hidden successor copies share state's saved prefix without materialization
+filtering. Tool runtimes retain only cloneable `ToolStreams` authority on the exact
+worker backing, not a worker or a general store; tools own UUID generation and validation.
+
 Command logs are append-only streams.
-Exec, bootstrap, fork, clean, and parallel join callers await
-`store.append_stream(name)` and pass `Option<Box<dyn StreamWriter>>` to
-`run_logged_commands`; failure to open the log remains nonfatal. Keep existing
-`command_logs/` names. The runner owns one stream for header → live output →
+Exec, bootstrap, fork, clean, and parallel join callers select an opaque workspace
+append address and pass `Option<Box<dyn StreamWriter>>` to
+`run_logged_commands`; failure to open the log remains nonfatal. State alone maps
+these addresses to stored names. The runner owns one stream for header → live output →
 footer, flushes output for concurrent `read_stream` byte-range readers, and
 awaits close before returning. `write` may buffer; `flush` publishes; `close`
 flushes and releases. One writer owns each stream. Drop keeps flushed bytes and

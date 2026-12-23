@@ -100,12 +100,11 @@ fn render_excerpt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::memory_store::MemoryStore;
-    use std::sync::Arc;
+    use crate::executor::state::memory_tool_streams;
 
     #[tokio::test]
     async fn stored_metadata_honors_five_byte_budget() {
-        let streams = CommandStreams::new(Arc::new(MemoryStore::default()));
+        let streams = CommandStreams::new(memory_tool_streams());
         let (id, _writer) = streams.open().await.unwrap();
         for (prefix, end) in [("[timeout]\n", 0), ("", 100)] {
             let text = stored_result(&streams, &id, prefix, Some(end), 5);

@@ -209,8 +209,8 @@ impl AttemptPin {
         assert!(!self.exec_log_path("resilient").exists());
     }
 
-    pub(in crate::executor) fn assert_exec_log_contained(&self, stem: &str) {
-        let path = self.exec_log_path(stem);
+    pub(in crate::executor) fn assert_exec_log_contained(&self) {
+        let path = self.exec_log_path("_________etc_passwd");
         assert!(path.exists());
         let directory = self.directory.join("command_logs").canonicalize().unwrap();
         assert!(path.canonicalize().unwrap().starts_with(directory));
