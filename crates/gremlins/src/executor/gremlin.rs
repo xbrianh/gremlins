@@ -304,13 +304,13 @@ pub struct GremlinConfig {
 }
 
 /// Private enum for workspace storage: persistent path or temp dir.
-pub enum WorkDir {
+enum WorkDir {
     Persistent(PathBuf),
     Temp(tempfile::TempDir),
 }
 
 impl WorkDir {
-    pub fn path(&self) -> &Path {
+    fn path(&self) -> &Path {
         match self {
             WorkDir::Persistent(p) => p.as_path(),
             WorkDir::Temp(t) => t.path(),
@@ -319,7 +319,7 @@ impl WorkDir {
 }
 
 /// Allocate run-local temporary storage without persisting its location.
-pub(crate) fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<WorkDir> {
+fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<WorkDir> {
     if ephemeral {
         tempfile::TempDir::new().map(WorkDir::Temp)
     } else {
@@ -527,8 +527,8 @@ pub struct Gremlin {
     /// definition is finally loaded.
     pub model_override: Option<String>,
     pub definition: Box<dyn GremlinDefinition>,
-    pub workdir: Option<WorkDir>,
-    pub(crate) scratchpad: WorkDir,
+    workdir: Option<WorkDir>,
+    scratchpad: WorkDir,
     pub project_root: PathBuf,
     state: Arc<dyn StateStore + Send + Sync>,
     pub env: HashMap<String, String>,
@@ -1747,6 +1747,13 @@ impl Gremlin {
         Ok(())
     }
 
+    /// Borrow the worker-owned workspace path, or `None` when no workspace is owned.
+    ///
+    /// This does not select an execution directory or transfer directory ownership.
+    pub fn workdir(&self) -> Option<&Path> {
+        self.workdir.as_ref().map(WorkDir::path)
+    }
+
     /// The directory commands run in: the workspace, else the project root, else
     /// the CWD.
     pub fn cwd(&self) -> PathBuf {
@@ -1969,12 +1976,7 @@ mod tests {
     }
 
     fn workspace_path(gremlin: &Gremlin) -> PathBuf {
-        gremlin
-            .workdir
-            .as_ref()
-            .expect("a workspace")
-            .path()
-            .to_path_buf()
+        gremlin.workdir().expect("a workspace").to_path_buf()
     }
 
     use super::*;
@@ -2021,7 +2023,6 @@ mod tests {
         assert_eq!(view.exit_code(), Some(17));
         let other = GremlinBuilder::new([]).stub().id("gr-other-reader").at(
             config::state_root().join("gr-other-reader-0001"),
-            None,
             config::project_root(),
         );
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);

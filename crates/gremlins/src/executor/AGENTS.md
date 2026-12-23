@@ -94,6 +94,17 @@ selection are separate and unchanged. The TUI owns matching and presentation.
 
 ### Gremlin lifecycle
 
+`Gremlin` privately owns its optional workspace and its separate scratchpad,
+including their temporary-directory lifetimes. Only Gremlin and its descendants
+construct, replace or transfer these owners; storage and the supervisor do not
+select the worker's cleanup path. `Gremlin::workdir()` lends the original workspace
+path without allocation, conversion, I/O or fallback, returning `None` only when
+there is no workspace owner. It does not expose ownership or allow replacement.
+This borrow differs from `cwd()`, which selects a command directory with project-root
+and process-directory fallbacks, and from `status_view()`, which projects an owned
+path snapshot. Scratchpad access remains operational through `ensure_scratchpad`
+and `clear_scratchpad`, not an owner or path getter.
+
 `Gremlin` owns its validated identity paired with its backing for the worker's
 lifetime. `Gremlin::id() -> &GremlinId` lends that fixed value for observation;
 it grants neither mutation nor authority to open a run. Validation proves ID

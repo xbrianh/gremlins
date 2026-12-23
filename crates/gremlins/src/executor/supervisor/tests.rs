@@ -968,7 +968,7 @@ async fn chat_launch_seeds_project_root() {
         "gremlin.cwd() must resolve to the project root"
     );
     assert!(
-        gremlin.worker().workdir.is_none(),
+        gremlin.worker().workdir().is_none(),
         "chat gremlins must not have a worktree"
     );
 }

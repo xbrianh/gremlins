@@ -402,7 +402,7 @@ impl<'a> ParallelGroup<'a> {
                 child_name,
                 gremlin.id().as_str(),
                 group_name,
-                child.workdir.as_ref().unwrap().path(),
+                child.workdir().unwrap(),
                 fork.map(|f| f.cmds.as_slice()),
             )
             .await
@@ -524,9 +524,8 @@ async fn run_join_commands(
     // --- Run join commands for each child (best-effort) ---
     if let Some(join_spec) = join {
         let parent_workdir = gremlin
-            .workdir
-            .as_ref()
-            .map(|w| w.path().to_string_lossy().into_owned())
+            .workdir()
+            .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let join_cwd = if parent_workdir.is_empty() {
             gremlin.project_root.clone()
@@ -744,12 +743,7 @@ mod tests {
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         let claim = registry.claim_inactive_run(&child_id).await.unwrap();
         let child = Gremlin::open_claimed(&claim).unwrap();
-        let sentinel = child
-            .workdir
-            .as_ref()
-            .unwrap()
-            .path()
-            .join("resume-sentinel");
+        let sentinel = child.workdir().unwrap().join("resume-sentinel");
         std::fs::write(&sentinel, "preserved").unwrap();
         damage(&child_id);
         drop(child);

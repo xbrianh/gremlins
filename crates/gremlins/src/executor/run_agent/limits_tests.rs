@@ -81,11 +81,9 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     )
     .unwrap();
     let large_settings = reload(4096);
-    let mut large = GremlinBuilder::new([]).id("gr-large-limits").at(
-        large_dir,
-        None,
-        sandbox.path().to_path_buf(),
-    );
+    let mut large = GremlinBuilder::new([])
+        .id("gr-large-limits")
+        .at(large_dir, sandbox.path().to_path_buf());
     large.runtime_config = RuntimeConfig::snapshot(large_settings, None);
 
     let payload = format!("cap-probe-{}", "x".repeat(1024));

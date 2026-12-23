@@ -347,11 +347,9 @@ mod tests {
         let run = format!("failed-persistence-{}", super::super::state::token_hex(16));
         let initial = format!(r#"{{"id":"{run}","attempt":"test-0001","stage":"pipeline"}}"#);
         super::super::state::obstruct_boundary_checkpoint(dir.path(), &initial);
-        let worker = GremlinBuilder::new([]).id(&run).at(
-            dir.path().to_path_buf(),
-            None,
-            dir.path().to_path_buf(),
-        );
+        let worker = GremlinBuilder::new([])
+            .id(&run)
+            .at(dir.path().to_path_buf(), dir.path().to_path_buf());
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
         let guard = StageInvocation::new(&worker, "pipeline/worker", "agent", Some("turn-token"));
         let identity = guard.input_identity();

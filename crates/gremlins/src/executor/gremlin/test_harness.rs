@@ -80,14 +80,9 @@ impl GremlinBuilder {
         (sandbox, gremlin)
     }
     /// Use an existing store without replacing its contents.
-    pub(crate) fn at(
-        self,
-        dir: PathBuf,
-        workdir: Option<WorkDir>,
-        project_root: PathBuf,
-    ) -> Gremlin {
+    pub(crate) fn at(self, dir: PathBuf, project_root: PathBuf) -> Gremlin {
         let state = state::open_fixture_at(dir);
-        self.assemble(state, workdir, project_root, RuntimeConfig::default())
+        self.assemble(state, None, project_root, RuntimeConfig::default())
     }
 
     pub(super) fn cleanup(
@@ -181,11 +176,10 @@ impl GremlinBuilder {
 pub(in crate::executor) fn log_reader() -> Gremlin {
     let id = "gr-log-reader";
     let dir = state::log_reader_directory(id);
-    let gremlin =
-        GremlinBuilder::new([])
-            .stub()
-            .id(id)
-            .at(dir.clone(), None, crate::config::project_root());
+    let gremlin = GremlinBuilder::new([])
+        .stub()
+        .id(id)
+        .at(dir.clone(), crate::config::project_root());
     state::seed_identity_checkpoint(&dir, id);
     gremlin
 }
