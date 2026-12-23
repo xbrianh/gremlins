@@ -74,7 +74,7 @@ pub(super) struct CatalogueEntry {
     pub(super) finished_marker_absent: bool,
 }
 
-pub(super) fn catalogue(blob: &str) -> Vec<CatalogueEntry> {
+pub(super) fn catalogue() -> Vec<CatalogueEntry> {
     let mut latest = HashMap::new();
     for (key, base, raw, location) in state::catalogue_observations() {
         let id = raw
@@ -99,7 +99,7 @@ pub(super) fn catalogue(blob: &str) -> Vec<CatalogueEntry> {
             }
             let finished_marker_absent = location.finished_marker_absent();
             let (display_state_dir, display_artifact_dir, display_blob) =
-                location.display_locations(blob);
+                location.display_locations();
             Some(CatalogueEntry {
                 id,
                 snapshot,
@@ -132,7 +132,7 @@ pub(in crate::executor) fn optional_for_fixture(id: &str) -> Result<Option<Store
 
 #[cfg(test)]
 pub(in crate::executor) fn catalogue_evidence() -> Vec<(String, Map<String, Value>)> {
-    catalogue(crate::executor::state::contracts::RUN_LOG_BLOB)
+    catalogue()
         .into_iter()
         .map(|entry| (entry.id, entry.snapshot))
         .collect()

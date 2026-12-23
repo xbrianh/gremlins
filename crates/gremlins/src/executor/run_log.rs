@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::state::contracts::{StateError, StateStore, StreamWriter, RUN_LOG_BLOB};
+use super::state::contracts::{AppendSlot, StateError, StateStore, StreamWriter};
 use crate::events::{EventKind, ReceiverHalf, Recv, Subscriber};
 
 type Outcome = Result<(), Arc<StateError>>;
@@ -81,11 +81,11 @@ impl RunLog {
 }
 
 async fn open(store: &Arc<dyn StateStore>) -> Result<(Box<dyn StreamWriter>, bool), StateError> {
-    let writer = store.append_stream(RUN_LOG_BLOB).await?;
+    let writer = AppendSlot::SLOT_0.append(store.as_ref()).await?;
     let store = store.clone();
     let tail = tokio::task::spawn_blocking(move || {
-        let len = store.read_stream(RUN_LOG_BLOB, 0..0)?.len;
-        store.read_stream(RUN_LOG_BLOB, len.saturating_sub(1)..len)
+        let len = AppendSlot::SLOT_0.read(store.as_ref(), 0..0)?.len;
+        AppendSlot::SLOT_0.read(store.as_ref(), len.saturating_sub(1)..len)
     })
     .await
     .map_err(|e| StateError::Other(e.to_string()))??;
@@ -99,9 +99,11 @@ struct DisplayBatch {
 
 async fn visible_len(store: &Arc<dyn StateStore>) -> Result<u64, StateError> {
     let store = store.clone();
-    tokio::task::spawn_blocking(move || store.read_stream(RUN_LOG_BLOB, 0..0).map(|c| c.len))
-        .await
-        .map_err(|e| StateError::Other(e.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        AppendSlot::SLOT_0.read(store.as_ref(), 0..0).map(|c| c.len)
+    })
+    .await
+    .map_err(|e| StateError::Other(e.to_string()))?
 }
 
 async fn write_display(
@@ -112,7 +114,7 @@ async fn write_display(
     let offset = if let Some(start) = batch.start {
         // A failed write may have published any prefix, even before returning an error.
         // Reopen without sealing: these bytes belong to the batch we still own.
-        *writer = Some(store.append_stream(RUN_LOG_BLOB).await?);
+        *writer = Some(AppendSlot::SLOT_0.append(store.as_ref()).await?);
         visible_len(store).await?.saturating_sub(start) as usize
     } else {
         if writer.is_none() {
@@ -310,6 +312,7 @@ mod tests {
     use super::*;
     use crate::events::{Bus, CorrId, DispatchEvent, SubscriberRegistration};
     use crate::executor::accounting::journal::NativeJournal;
+    use crate::executor::state::contracts::AppendSlot;
     use crate::executor::state::FileSystemStateStore;
     use crate::log_record::{encode_usage_line, LogRecord};
 
@@ -360,8 +363,8 @@ mod tests {
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if store
-                    .read_stream(RUN_LOG_BLOB, 0..u64::MAX)
+                if AppendSlot::SLOT_0
+                    .read(store.as_ref(), 0..u64::MAX)
                     .is_ok_and(|chunk| chunk.bytes.len() == 23)
                 {
                     break;
@@ -378,7 +381,10 @@ mod tests {
         store.resume_stream_writes();
         let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let bytes = store.read_stream(RUN_LOG_BLOB, 0..u64::MAX).unwrap().bytes;
+                let bytes = AppendSlot::SLOT_0
+                    .read(store.as_ref(), 0..u64::MAX)
+                    .unwrap()
+                    .bytes;
                 if bytes.iter().filter(|byte| **byte == b'\n').count() == kinds.len() {
                     break bytes;
                 }
@@ -401,7 +407,10 @@ mod tests {
             );
         }
         assert_eq!(
-            store.read_stream(RUN_LOG_BLOB, 0..u64::MAX).unwrap().bytes,
+            AppendSlot::SLOT_0
+                .read(store.as_ref(), 0..u64::MAX)
+                .unwrap()
+                .bytes,
             bytes
         );
     }
@@ -440,7 +449,10 @@ mod tests {
                 let event = usage(n, 7);
                 let line = encode_usage_line(&event).unwrap().into_bytes();
                 log.durable_append(line.clone()).await.unwrap();
-                let bytes = store.read_stream(RUN_LOG_BLOB, 0..u64::MAX).unwrap().bytes;
+                let bytes = AppendSlot::SLOT_0
+                    .read(store.as_ref(), 0..u64::MAX)
+                    .unwrap()
+                    .bytes;
                 assert_eq!(
                     bytes
                         .windows(line.len())
@@ -460,7 +472,10 @@ mod tests {
         a.unwrap();
         b.unwrap();
         assert!(log.durable_append(b"late\n".to_vec()).await.is_err());
-        let bytes = store.read_stream(RUN_LOG_BLOB, 0..u64::MAX).unwrap().bytes;
+        let bytes = AppendSlot::SLOT_0
+            .read(store.as_ref(), 0..u64::MAX)
+            .unwrap()
+            .bytes;
         assert_eq!(bytes.last(), Some(&b'\n'));
         let records: Vec<LogRecord> = bytes
             .split(|b| *b == b'\n')
@@ -486,8 +501,8 @@ mod tests {
             ledger.totals(&[crate::events::CorrId::new()]).prompt_tokens,
             Some(112)
         );
-        store
-            .append_stream(RUN_LOG_BLOB)
+        AppendSlot::SLOT_0
+            .append(store.as_ref())
             .await
             .unwrap()
             .close()
@@ -506,7 +521,9 @@ mod tests {
             ))
             .unwrap();
         let log = RunLog::start(store.clone(), "batch".into(), Some(subscription));
-        assert!(!dir.path().join(RUN_LOG_BLOB).exists());
+        assert!(!crate::executor::state::accounting_fixture::log_exists(
+            dir.path()
+        ));
         let seed = encode_usage_line(&usage(0, 7)).unwrap().into_bytes();
         log.durable_append(seed.clone()).await.unwrap();
         let event =
@@ -518,7 +535,7 @@ mod tests {
         drop(log);
         let writer = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                match store.append_stream(RUN_LOG_BLOB).await {
+                match AppendSlot::SLOT_0.append(store.as_ref()).await {
                     Ok(writer) => break writer,
                     Err(StateError::Io(error))
                         if error.kind() == std::io::ErrorKind::WouldBlock =>
@@ -532,7 +549,10 @@ mod tests {
         .await
         .expect("run log worker did not release its writer");
         writer.close().await.unwrap();
-        let bytes = store.read_stream(RUN_LOG_BLOB, 0..u64::MAX).unwrap().bytes;
+        let bytes = AppendSlot::SLOT_0
+            .read(store.as_ref(), 0..u64::MAX)
+            .unwrap()
+            .bytes;
         assert_eq!(bytes, [seed.as_slice(), event_line.as_bytes()].concat());
         drop(bus);
     }
@@ -543,7 +563,7 @@ mod tests {
         let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
         let mut tail = encode_usage_line(&usage(0, 999)).unwrap().into_bytes();
         assert_eq!(tail.pop(), Some(b'\n'));
-        let mut seed = store.append_stream(RUN_LOG_BLOB).await.unwrap();
+        let mut seed = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();
         seed.write(&tail).await.unwrap();
         seed.close().await.unwrap();
         assert_eq!(
@@ -554,7 +574,10 @@ mod tests {
         let line = encode_usage_line(&usage(1, 7)).unwrap().into_bytes();
         log.durable_append(line.clone()).await.unwrap();
         log.close().await.unwrap();
-        let bytes = store.read_stream(RUN_LOG_BLOB, 0..u64::MAX).unwrap().bytes;
+        let bytes = AppendSlot::SLOT_0
+            .read(store.as_ref(), 0..u64::MAX)
+            .unwrap()
+            .bytes;
         assert_eq!(bytes, [tail, b"!\n".to_vec(), line].concat());
         let journal = NativeJournal::load(store).await.unwrap();
         assert_eq!(journal.revision(), 1);

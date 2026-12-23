@@ -6,8 +6,9 @@ use super::{
 };
 use crate::config;
 use crate::definition::StaticDefinition;
+use crate::executor::state;
 use crate::executor::state::contracts::{
-    ArtifactRead, StateError, StateStore, StreamReader, RUN_LOG_BLOB,
+    AppendSlot, ArtifactRead, StateError, StateStore, StreamReader,
 };
 use crate::executor::{str_field, RunError};
 use serde_json::{Map, Value};
@@ -60,7 +61,7 @@ impl RegisteredObservation {
                 &tree,
                 store.state_uri_display().into(),
                 store.artifact_uri_display().into(),
-                store.blob_uri_display(RUN_LOG_BLOB).into(),
+                AppendSlot::SLOT_0.display(store.as_ref()).into(),
                 super::stage_errors::current(store.as_ref()),
             ))
         };
@@ -95,10 +96,10 @@ impl<S> GremlinView<S> {
     /// Open the live, seekable run log. A run that has not logged returns NotFound;
     /// a removed run returns a run-state error instead.
     pub fn open_log(&self) -> Result<StreamReader, StateError> {
-        match StreamReader::new(self.store.clone(), RUN_LOG_BLOB) {
+        match AppendSlot::SLOT_0.reader(self.store.clone()) {
             Err(StateError::Io(error))
                 if error.kind() == std::io::ErrorKind::NotFound
-                    && !self.store.as_ref().exists("state.json") =>
+                    && !state::checkpoint_entry_present(self.store.as_ref()) =>
             {
                 Err(StateError::Other("run state no longer exists".into()))
             }

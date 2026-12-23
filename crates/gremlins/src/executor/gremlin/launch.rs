@@ -469,10 +469,8 @@ impl Gremlin {
         let observation = state::AttemptPin::select("chat-persist");
         self.assert_attempt_pin(&observation);
         observation.assert_first_attempt("chat-persist");
-        let mut log = self
-            .state
-            .as_ref()
-            .append_stream(state::contracts::RUN_LOG_BLOB)
+        let mut log = state::contracts::AppendSlot::SLOT_0
+            .append(self.state.as_ref())
             .await
             .unwrap();
         log.write(b"persisted log\n").await.unwrap();

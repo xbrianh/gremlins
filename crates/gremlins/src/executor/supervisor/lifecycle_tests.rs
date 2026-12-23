@@ -1,6 +1,6 @@
 use super::*;
 use crate::events::{emit_corr_event, init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
-use crate::executor::state::{self, contracts::StateStore};
+use crate::executor::state;
 use crate::executor::test_harness::GremlinBuilder;
 use std::sync::Arc;
 
@@ -270,8 +270,8 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
     }
     assert!(persistence_flags.next().is_none(), "missing dispatches");
     let content = String::from_utf8(
-        store
-            .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+        state::contracts::AppendSlot::SLOT_0
+            .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes,
     )
@@ -376,8 +376,8 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
 
     for (level, store) in stores.iter().enumerate() {
         let content = String::from_utf8(
-            store
-                .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+            state::contracts::AppendSlot::SLOT_0
+                .read(store.as_ref(), 0..u64::MAX)
                 .unwrap()
                 .bytes,
         )
@@ -421,8 +421,8 @@ async fn log_writer_close_drains_and_joins() {
     writer.close().await.unwrap();
     clone.close().await.unwrap();
     let content = String::from_utf8(
-        store
-            .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+        state::contracts::AppendSlot::SLOT_0
+            .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes,
     )

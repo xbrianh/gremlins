@@ -1,9 +1,9 @@
 //! Disk fixtures and projection assertions for accounting tests.
 use super::accounting::{AccountingCollector, UsageRecord};
 use super::run_log::RunLog;
+use super::state::accounting_fixture as physical;
 use super::state::contracts::{
-    CheckpointWrite, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER, RUN_LOG_BLOB,
-    TOKEN_USAGE_JSONL,
+    AppendSlot, CheckpointWrite, ReservedBlob, StateStore, ACTIVE_INVOCATIONS, FINISHED_MARKER,
 };
 use super::state::FileSystemStateStore;
 use serde_json::Value;
@@ -11,7 +11,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) fn records(dir: &Path) -> Vec<UsageRecord> {
-    parse_records(&std::fs::read_to_string(dir.join("log")).unwrap_or_default())
+    parse_records(
+        &physical::disk_log_bytes(dir)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+            .unwrap_or_default(),
+    )
 }
 
 fn parse_records(input: &str) -> Vec<UsageRecord> {
@@ -47,7 +51,7 @@ pub(crate) fn read_json(dir: &Path, name: &str) -> Value {
 }
 
 pub(crate) fn usage_rows(dir: &Path) -> Vec<Value> {
-    parse_usage_rows(&std::fs::read_to_string(dir.join("token_usage.jsonl")).unwrap())
+    parse_usage_rows(&String::from_utf8(physical::disk_rows_bytes(dir).unwrap()).unwrap())
 }
 
 fn parse_usage_rows(input: &str) -> Vec<Value> {
@@ -59,10 +63,10 @@ fn parse_usage_rows(input: &str) -> Vec<Value> {
 
 pub(super) async fn finished_accounting(id: &str) -> (Vec<UsageRecord>, Vec<Value>) {
     let (store, _) = super::state::AttemptPin::accounting_writer(id);
-    let writer = store.append_stream(RUN_LOG_BLOB).await.unwrap();
+    let writer = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();
     writer.close().await.unwrap();
-    let log = String::from_utf8(store.read_blob(RUN_LOG_BLOB).unwrap()).unwrap();
-    let rows = String::from_utf8(store.read_blob(TOKEN_USAGE_JSONL).unwrap()).unwrap();
+    let log = String::from_utf8(physical::log_bytes(store.as_ref()).unwrap()).unwrap();
+    let rows = String::from_utf8(ReservedBlob::SLOT_1.read(store.as_ref()).unwrap()).unwrap();
     (parse_records(&log), parse_usage_rows(&rows))
 }
 
@@ -90,12 +94,8 @@ impl PinnedAccounting {
     }
 
     fn log_text(&self) -> String {
-        String::from_utf8(
-            self.store
-                .read_blob(RUN_LOG_BLOB)
-                .expect("read accounting log"),
-        )
-        .expect("UTF-8 accounting log")
+        String::from_utf8(physical::log_bytes(self.store.as_ref()).expect("read accounting log"))
+            .expect("UTF-8 accounting log")
     }
 
     pub(super) fn prompt_tokens(&self) -> Value {
@@ -127,13 +127,11 @@ impl PinnedAccounting {
                 "accounting checkpoint restoration must apply"
             );
             assert!(
-                self.store
-                    .try_exists(TOKEN_USAGE_JSONL)
+                physical::rows_present(self.store.as_ref())
                     .expect("look up accounting rows before interruption"),
                 "accounting rows must exist before interruption"
             );
-            self.store
-                .delete_blob(TOKEN_USAGE_JSONL)
+            physical::delete_rows(self.store.as_ref())
                 .expect("delete interrupted accounting rows projection");
         }
     }
@@ -144,8 +142,8 @@ impl PinnedAccounting {
 
     pub(super) fn rows(&self) -> Vec<Value> {
         let text = String::from_utf8(
-            self.store
-                .read_blob(TOKEN_USAGE_JSONL)
+            ReservedBlob::SLOT_1
+                .read(self.store.as_ref())
                 .expect("read accounting rows"),
         )
         .expect("UTF-8 accounting rows");
@@ -202,13 +200,12 @@ async fn poll_projection(case: &str, store: &dyn StateStore, count: usize, turns
                 .ok()
                 .and_then(|snapshot| snapshot.decode_object().ok())
                 .map(Value::Object);
-            let log = store
-                .read_blob(RUN_LOG_BLOB)
+            let log = physical::log_bytes(store)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok());
             let records = log.as_deref().map(parse_records);
-            let rows = store
-                .read_blob(TOKEN_USAGE_JSONL)
+            let rows = ReservedBlob::SLOT_1
+                .read(store)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .and_then(|text| {
@@ -251,4 +248,9 @@ pub(crate) fn assert_totals(case: &str, totals: &Value, expected: [u64; 4]) {
     {
         assert_eq!(totals[field], expected, "{case}: {field}");
     }
+}
+
+pub(crate) fn log_text(dir: &Path) -> String {
+    String::from_utf8(physical::disk_log_bytes(dir).expect("read complete persisted log"))
+        .expect("UTF-8 persisted log")
 }

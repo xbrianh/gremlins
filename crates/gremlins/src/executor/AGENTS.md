@@ -1014,6 +1014,17 @@ The registry only serializes operations and activates the prepared result after
 persistence succeeds; it does not merge checkpoint fields or activate on failed
 persistence.
 
+RunLog, accounting and Gremlin readers select opaque executor-only slots; state
+alone resolves their physical names. `AppendSlot::SLOT_0` identifies the ordinary
+log stream, not authority or a stored writer. It delegates append, exact range
+reads, live readers and display to the supplied store. Reserved replacement slots
+select the accounting checkpoint and rows; namespace copy slots remain copy-only,
+ordered log then rows if present. Protected history slots never grant ordinary
+append access. RunLog owns lazy writer acquisition, tail sealing, batching and
+durable acknowledgements. Accounting owns record interpretation, replay offsets
+and projection policy; slot resolution interprets no records or missing-data policy.
+Catalogue locations resolve display names inside state without opening a store.
+
 Named blobs are whole values, never file-like handles. `read_blob(name)` blocks
 and returns all bytes; a missing blob is a NotFound I/O error.
 `publish_blob_if_absent(name, bytes)` validates the name and atomically publishes

@@ -6,13 +6,12 @@ use serde_json::Value;
 
 use super::projection::{add, counters, projection_path};
 use crate::executor::state::contracts::{
-    CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, ReservedBlob, StateError,
-    StateStore, RUN_LOG_BLOB,
+    AppendSlot, CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, ReservedBlob,
+    StateError, StateStore,
 };
 use crate::usage::RunUsage;
 use crate::usage_record::UsageRecord;
 
-const USAGE_CHECKPOINT: &str = "usage_checkpoint.json";
 type Store = Arc<dyn StateStore + Send + Sync>;
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -107,7 +106,7 @@ impl NativeJournal {
 
     /// Read checkpoint and complete log records without updating projections.
     pub(crate) fn snapshot(store: &dyn StateStore) -> Result<Self, StateError> {
-        let bytes = match store.read_blob(USAGE_CHECKPOINT) {
+        let bytes = match ReservedBlob::SLOT_0.read(store) {
             Ok(bytes) => Some(bytes),
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -133,7 +132,7 @@ impl NativeJournal {
         durable_request: Option<&str>,
     ) -> Result<(), StateError> {
         let offset = self.scan_offset;
-        let chunk = match store.read_stream(RUN_LOG_BLOB, offset..u64::MAX) {
+        let chunk = match AppendSlot::SLOT_0.read(store, offset..u64::MAX) {
             Ok(chunk) => chunk,
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(())

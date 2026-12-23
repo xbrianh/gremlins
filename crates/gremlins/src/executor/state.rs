@@ -20,9 +20,10 @@
 //! settlement operations, not checkpoint field interpretation.
 //! Read-only checkpoint observations retain one checkpoint and bounded access to
 //! the same backing until the caller owns its required prefix. Accounting owns
-//! usage journal reads, folding and publication planning over generic blob and
-//! stream reads. Storage conditionally publishes opaque reserved-blob replacements
-//! before a complete checkpoint under one writer lock, retaining cancellation
+//! usage journal reads, folding and publication planning over opaque append and
+//! replacement slots; storage alone resolves their physical names. Storage
+//! conditionally publishes opaque reserved-blob replacements before a complete
+//! checkpoint under one writer lock, retaining cancellation
 //! leases and drain registration through every queued or running blocking write.
 //! Payload placement returns an opaque binding without registry access. Gremlin
 //! reserves the exact destination only after placement and supplies final binding
@@ -91,6 +92,9 @@ pub(super) use blob_names::{
 pub mod contracts;
 #[cfg(test)]
 use contracts::StateStore;
+
+#[cfg(test)]
+pub(in crate::executor) mod accounting_fixture;
 
 mod artifacts;
 #[cfg(test)]

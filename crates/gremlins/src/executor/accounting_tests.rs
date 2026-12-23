@@ -5,9 +5,8 @@ use crate::executor::accounting::journal::NativeJournal;
 use crate::executor::accounting::projection::projection_path;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::run_log::RunLog;
-use crate::executor::state::contracts::{
-    CheckpointWrite, StateStore, RUN_LOG_BLOB, TOKEN_USAGE_JSONL,
-};
+use crate::executor::state::accounting_fixture as physical;
+use crate::executor::state::contracts::{AppendSlot, CheckpointWrite, ReservedBlob, StateStore};
 use crate::executor::state::memory_store::MemoryStore;
 use crate::executor::test_harness::GremlinBuilder;
 use serde_json::{json, Value};
@@ -41,14 +40,15 @@ fn totals(dir: &Path) -> Value {
 }
 
 fn checkpoint_records(dir: &Path) -> usize {
-    read_json(dir, "usage_checkpoint.json")["records"]
+    serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir).unwrap()).unwrap()
+        ["records"]
         .as_array()
         .unwrap()
         .len()
 }
 
 fn rows(dir: &Path) -> Vec<Value> {
-    std::fs::read_to_string(dir.join("token_usage.jsonl"))
+    String::from_utf8(physical::disk_rows_bytes(dir).unwrap())
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -204,9 +204,7 @@ impl LedgerFixture {
     }
 
     fn log_bytes(&self) -> Vec<u8> {
-        self.writer
-            .read_blob(super::super::state::contracts::RUN_LOG_BLOB)
-            .unwrap()
+        physical::log_bytes(self.writer.as_ref()).unwrap()
     }
 
     fn overwrite_log(&self, bytes: &[u8]) {
@@ -243,20 +241,6 @@ fn with_ledger_seed(initial: Value, body: impl FnOnce(LedgerFixture)) {
     let fixture = LedgerFixture { writer, id, pin };
     fixture.replace_summary(initial);
     body(fixture);
-}
-
-fn ledger_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(Result::unwrap)
-        .filter(|entry| entry.file_type().unwrap().is_file())
-        .map(|entry| {
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                std::fs::read(entry.path()).unwrap(),
-            )
-        })
-        .collect()
 }
 
 #[test]
@@ -606,18 +590,15 @@ fn shared_execution_projects_each_corr_path_independently_of_record_order() {
             assert_eq!(row["prompt_tokens"], tokens);
         }
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
-        let before = std::fs::read(dir.path().join("token_usage.jsonl")).unwrap();
+        let before = physical::disk_rows_bytes(dir.path()).unwrap();
         if let Some(expected) = &expected {
             assert_eq!(&before, expected);
         }
-        std::fs::remove_file(dir.path().join("usage_checkpoint.json")).unwrap();
+        physical::remove_checkpoint(dir.path()).unwrap();
         Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()))
             .recover_usage()
             .unwrap();
-        assert_eq!(
-            std::fs::read(dir.path().join("token_usage.jsonl")).unwrap(),
-            before
-        );
+        assert_eq!(physical::disk_rows_bytes(dir.path()).unwrap(), before);
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
         expected = Some(before);
     }
@@ -654,10 +635,13 @@ async fn descendant_usage_is_journaled_and_committed_without_setup() {
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0]["run_id"], nested);
     assert_eq!(projected[0]["stage"], "pipeline.agent");
-    let journal = read_json(dir.path(), "usage_checkpoint.json");
+    let journal =
+        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
+            .unwrap();
     assert_eq!(checkpoint_records(dir.path()), 1);
     assert!(journal["records"][0].get("stage_path").is_none());
-    let log = read_json(dir.path(), "log");
+    let log =
+        serde_json::from_slice::<Value>(&physical::disk_log_bytes(dir.path()).unwrap()).unwrap();
     assert!(log.get("accounting_stage_path").is_none());
 }
 
@@ -735,7 +719,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     assert_eq!(nested_row["stage"], "pipeline.agent");
     assert_eq!(nested_row["stage_run_id"], "grandchild-execution");
     assert_eq!(checkpoint_records(dir.path()), 2);
-    let logged: Vec<Value> = std::fs::read_to_string(dir.path().join("log"))
+    let logged: Vec<Value> = String::from_utf8(physical::disk_log_bytes(dir.path()).unwrap())
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -750,7 +734,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         assert!(entry["seq"].as_u64().is_some());
     }
     drop(collector);
-    let log = std::fs::read(dir.path().join("log")).unwrap();
+    let log = physical::disk_log_bytes(dir.path()).unwrap();
     let resumed = AccountingCollector::start(
         run,
         Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf())).clone(),
@@ -777,7 +761,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     assert_eq!(totals(dir.path())["prompt_tokens"], 30);
     assert_eq!(checkpoint_records(dir.path()), 2);
     assert_eq!(rows(dir.path()), projected);
-    assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
+    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
 }
 
 #[test]
@@ -847,7 +831,7 @@ fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
     let mut pending = record("mixed-parent.child", "execution", "pending", 7);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
-    std::fs::write(dir.path().join("log"), &log).unwrap();
+    physical::overwrite_log(dir.path(), &log).unwrap();
 
     let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
     reopened.recover_usage().unwrap();
@@ -855,7 +839,9 @@ fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
     assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
     let projected = rows(dir.path());
     assert_eq!(projected.len(), 1);
-    let journal = read_json(dir.path(), "usage_checkpoint.json");
+    let journal =
+        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
+            .unwrap();
     assert_eq!(checkpoint_records(dir.path()), 1);
     assert_eq!(projected[0]["stage"], "inspect.plan");
     assert_eq!(projected[0]["run_id"], "mixed-parent.child");
@@ -863,27 +849,25 @@ fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
     assert!(journal["records"][0].get("stage_path").is_none());
     let logged: Value = serde_json::from_slice(&log).unwrap();
     assert!(logged.get("accounting_stage_path").is_none());
-    let files = ["state.json", "token_usage.jsonl", "usage_checkpoint.json"];
-    let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
-    std::fs::remove_file(dir.path().join("usage_checkpoint.json")).unwrap();
+    let before = physical::projection_bytes(dir.path());
+    physical::remove_checkpoint(dir.path()).unwrap();
     let recovered = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
     recovered.recover_usage().unwrap();
-    for (name, bytes) in files.iter().zip(before) {
-        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
-    }
-    assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
+    assert_eq!(physical::projection_bytes(dir.path()), before);
+    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
 }
 
 #[test]
 fn recovery_replays_complete_log_ahead_of_both_projections() {
     for partial_tail in [false, true] {
         let (dir, store) = seed(json!({"cmd": "keep"}));
-        std::fs::write(
-            dir.path().join("usage_checkpoint.json"),
+        physical::overwrite_checkpoint(
+            dir.path(),
             json!({
                 "records": [], "log_offset": 0
             })
-            .to_string(),
+            .to_string()
+            .as_bytes(),
         )
         .unwrap();
         let pending = record("log-recovery", "execution", "pending", 9);
@@ -892,11 +876,11 @@ fn recovery_replays_complete_log_ahead_of_both_projections() {
         if partial_tail {
             interrupted.extend_from_slice(b"{\"usage\":");
         }
-        std::fs::write(dir.path().join("log"), &interrupted).unwrap();
+        physical::overwrite_log(dir.path(), &interrupted).unwrap();
         store.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
         assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
-        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), interrupted);
+        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), interrupted);
         assert_eq!(rows(dir.path()).len(), 1);
         assert_eq!(rows(dir.path())[0]["prompt_tokens"], 9);
         store.account_event(&pending).unwrap();
@@ -913,22 +897,23 @@ fn recovery_replays_complete_log_ahead_of_both_projections() {
 #[test]
 fn recovery_ignores_torn_log_tail_without_truncation() {
     let (dir, store) = seed(json!({}));
-    std::fs::write(
-        dir.path().join("usage_checkpoint.json"),
+    physical::overwrite_checkpoint(
+        dir.path(),
         json!({
             "records": [], "log_offset": 0
         })
-        .to_string(),
+        .to_string()
+        .as_bytes(),
     )
     .unwrap();
     let pending = record("partial", "execution", "pending", 9);
     let mut partial = log_line(&pending);
     partial.pop();
-    std::fs::write(dir.path().join("log"), &partial).unwrap();
+    physical::overwrite_log(dir.path(), &partial).unwrap();
     store.recover_usage().unwrap();
-    assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), partial);
+    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), partial);
     store.account_event(&pending).unwrap();
-    assert!(std::fs::read(dir.path().join("log"))
+    assert!(physical::disk_log_bytes(dir.path())
         .unwrap()
         .starts_with(&partial));
     store.recover_usage().unwrap();
@@ -943,15 +928,15 @@ fn different_append_does_not_charge_valid_unterminated_usage_tail() {
     let mut tail = log_line(&record("tail", "execution", "uncommitted", 90));
     assert_eq!(tail.pop(), Some(b'\n'));
     assert!(serde_json::from_slice::<Value>(&tail).is_ok());
-    std::fs::write(dir.path().join("log"), &tail).unwrap();
+    physical::overwrite_log(dir.path(), &tail).unwrap();
     store.recover_usage().unwrap();
     assert_eq!(checkpoint_records(dir.path()), 0);
-    assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), tail);
+    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), tail);
 
     store
         .account_event(&record("tail", "execution", "new", 3))
         .unwrap();
-    let appended = std::fs::read(dir.path().join("log")).unwrap();
+    let appended = physical::disk_log_bytes(dir.path()).unwrap();
     assert!(appended.starts_with(&tail));
     for _ in 0..2 {
         let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
@@ -961,10 +946,11 @@ fn different_append_does_not_charge_valid_unterminated_usage_tail() {
         assert_eq!(rows(dir.path())[0]["prompt_tokens"], 3);
         assert_eq!(checkpoint_records(dir.path()), 1);
         assert_eq!(
-            read_json(dir.path(), "usage_checkpoint.json")["records"][0]["usage"]["request_id"],
+            serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
+                .unwrap()["records"][0]["usage"]["request_id"],
             "new"
         );
-        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), appended);
+        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), appended);
     }
 }
 
@@ -987,17 +973,7 @@ fn mismatched_record_and_log_event_rejected_without_disk_changes() {
                 _ => unreachable!(),
             }
             drop(super::super::state::acquire_lock(&dir.path().join("state.json")).unwrap());
-            let snapshot = || {
-                let mut files: Vec<_> = std::fs::read_dir(dir.path())
-                    .unwrap()
-                    .map(|entry| {
-                        let entry = entry.unwrap();
-                        (entry.file_name(), std::fs::read(entry.path()).unwrap())
-                    })
-                    .collect();
-                files.sort();
-                files
-            };
+            let snapshot = || physical::directory_bytes(dir.path());
             let before = snapshot();
             assert!(
                 store.account_line(&entry, &log_line(&other)).is_err(),
@@ -1014,18 +990,15 @@ fn malformed_usage_log_record_does_not_rewrite_projections() {
     store
         .account_event(&record("malformed", "execution", "first", 3))
         .unwrap();
-    let files = ["state.json", "usage_checkpoint.json", "token_usage.jsonl"];
-    let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
-    let mut log = std::fs::read(dir.path().join("log")).unwrap();
+    let before = physical::projection_bytes(dir.path());
+    let mut log = physical::disk_log_bytes(dir.path()).unwrap();
     let mut malformed = record("malformed", "execution", "invalid", 9);
     malformed.usage.request_id.clear();
     log.extend_from_slice(&log_line(&malformed));
-    std::fs::write(dir.path().join("log"), &log).unwrap();
+    physical::overwrite_log(dir.path(), &log).unwrap();
     assert!(store.recover_usage().is_err());
-    for (name, bytes) in files.iter().zip(before) {
-        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
-    }
-    assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
+    assert_eq!(physical::projection_bytes(dir.path()), before);
+    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
 }
 
 #[test]
@@ -1033,9 +1006,9 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     let (dir, store) = seed(json!({}));
     let first = record("offset", "execution", "first", 3);
     store.account_event(&first).unwrap();
-    let prefix = std::fs::read(dir.path().join("log")).unwrap();
+    let prefix = physical::disk_log_bytes(dir.path()).unwrap();
     fixture_block_on(async {
-        let mut stream = store.append_stream("log").await.unwrap();
+        let mut stream = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();
         // This display-only tail is visible, but has not crossed a sync barrier.
         stream
             .write(format!("{}\n", "display".repeat(200)).as_bytes())
@@ -1047,18 +1020,20 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
         stream.close().await.unwrap();
     });
     // Model a crash losing only the unsynced display tail.
-    std::fs::write(dir.path().join("log"), &prefix).unwrap();
+    physical::overwrite_log(dir.path(), &prefix).unwrap();
     let second = record("offset", "execution", "next", 9);
     let mut log = prefix;
     log.extend_from_slice(&log_line(&second));
-    std::fs::write(dir.path().join("log"), log).unwrap();
+    physical::overwrite_log(dir.path(), &log).unwrap();
     drop(store);
     for _ in 0..2 {
         let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
         reopened.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
         assert_eq!(checkpoint_records(dir.path()), 2);
-        let checkpoint = read_json(dir.path(), "usage_checkpoint.json");
+        let checkpoint =
+            serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
+                .unwrap();
         let requests: Vec<_> = checkpoint["records"]
             .as_array()
             .unwrap()
@@ -1074,8 +1049,10 @@ fn recovery_skips_checkpointed_log_prefix_and_invalid_json_without_rewriting_log
     let (dir, store) = seed(json!({}));
     let first = record("offset", "execution", "first", 3);
     store.account_event(&first).unwrap();
-    let checkpoint = read_json(dir.path(), "usage_checkpoint.json");
-    let mut log = std::fs::read(dir.path().join("log")).unwrap();
+    let checkpoint =
+        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
+            .unwrap();
+    let mut log = physical::disk_log_bytes(dir.path()).unwrap();
     assert_eq!(checkpoint["log_offset"], log.len() as u64);
     // A conflicting record before the offset must not be replayed.
     let text = String::from_utf8(log.clone()).unwrap();
@@ -1088,13 +1065,13 @@ fn recovery_skips_checkpointed_log_prefix_and_invalid_json_without_rewriting_log
     prefix.extend_from_slice(&log_line(&record("offset", "execution", "next", 9)));
     prefix.extend_from_slice(b"{\"torn\":");
     log = prefix;
-    std::fs::write(dir.path().join("log"), &log).unwrap();
+    physical::overwrite_log(dir.path(), &log).unwrap();
     for _ in 0..2 {
         store.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
         assert_eq!(rows(dir.path())[0]["prompt_tokens"], 12);
         assert_eq!(checkpoint_records(dir.path()), 2);
-        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
+        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
     }
 }
 
@@ -1105,20 +1082,11 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
     let mut pending = record("parent.group.1.child", "execution", "pending", 9);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.path().join("log"))
-            .unwrap();
-        file.write_all(&log).unwrap();
-        file.sync_all().unwrap();
-    }
-    let checkpoint = std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap();
+    physical::append_synced_log(dir.path(), &log);
+    let checkpoint = physical::disk_checkpoint_bytes(dir.path()).unwrap();
     for _ in 0..2 {
         // Simulate a crash after projections but before advancing the checkpoint.
-        std::fs::write(dir.path().join("usage_checkpoint.json"), &checkpoint).unwrap();
+        physical::overwrite_checkpoint(dir.path(), &checkpoint).unwrap();
         let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
         reopened.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
@@ -1128,23 +1096,18 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
         assert_eq!(projected[0]["run_id"], "parent.group.1.child");
         assert_eq!(projected[0]["prompt_tokens"], 9);
         assert_eq!(checkpoint_records(dir.path()), 1);
-        assert!(read_json(dir.path(), "usage_checkpoint.json")["records"][0]
+        assert!(serde_json::from_slice::<Value>(
+            &physical::disk_checkpoint_bytes(dir.path()).unwrap()
+        )
+        .unwrap()["records"][0]
             .get("stage_path")
             .is_none());
         assert_eq!(projection_path(&pending.corr_id).unwrap(), "inspect/plan");
-        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
-        let files = [
-            "state.json",
-            "token_usage.jsonl",
-            "usage_checkpoint.json",
-            "log",
-        ];
-        let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
+        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
+        let before = physical::ledger_bytes(dir.path());
         reopened.account_event(&pending).unwrap();
         reopened.recover_usage().unwrap();
-        for (name, bytes) in files.iter().zip(before) {
-            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
-        }
+        assert_eq!(physical::ledger_bytes(dir.path()), before);
     }
 }
 
@@ -1197,16 +1160,13 @@ fn durable_dedup_survives_store_reopen() {
     let (dir, store) = seed(json!({}));
     let first = record("dedup", "execution", "request-1", 11);
     store.account_event(&first).unwrap();
-    let before = std::fs::read(dir.path().join("token_usage.jsonl")).unwrap();
+    let before = physical::disk_rows_bytes(dir.path()).unwrap();
     drop(store);
     let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
     reopened.account_event(&first).unwrap();
     reopened.recover_usage().unwrap();
     assert_eq!(totals(dir.path())["prompt_tokens"], 11);
-    assert_eq!(
-        std::fs::read(dir.path().join("token_usage.jsonl")).unwrap(),
-        before
-    );
+    assert_eq!(physical::disk_rows_bytes(dir.path()).unwrap(), before);
     assert_eq!(checkpoint_records(dir.path()), 1);
     // Another request in the same model turn is not a duplicate.
     let second = record("dedup", "execution", "request-2", 3);
@@ -1222,13 +1182,7 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
     store.account_event(&first).unwrap();
     drop(store);
     let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
-    let files = [
-        "state.json",
-        "usage_checkpoint.json",
-        "token_usage.jsonl",
-        "log",
-    ];
-    let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
+    let before = physical::ledger_bytes(dir.path());
     let mut changed_path = first.clone();
     changed_path.corr_id = changed_path.corr_id.with_stage("other.agent");
     for conflict in [
@@ -1239,9 +1193,7 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
     ] {
         let error = store.account_event(&conflict).unwrap_err();
         assert!(error.to_string().contains("conflicting duplicate"));
-        for (name, bytes) in files.iter().zip(&before) {
-            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), *bytes);
-        }
+        assert_eq!(physical::ledger_bytes(dir.path()), before);
     }
     store.account_event(&first).unwrap();
     assert_eq!(totals(dir.path())["prompt_tokens"], 11);
@@ -1279,12 +1231,13 @@ fn completed_unreported_request_counts_turn_without_inventing_tokens() {
 fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
     let (dir, store) = seed(json!({}));
     let first = record("interrupted", "execution", "first", 9);
-    std::fs::write(
-        dir.path().join("usage_checkpoint.json"),
+    physical::overwrite_checkpoint(
+        dir.path(),
         json!({
             "records": [first.clone()], "log_offset": 0
         })
-        .to_string(),
+        .to_string()
+        .as_bytes(),
     )
     .unwrap();
     // Replay the duplicate directly, with neither projection committed.
@@ -1331,7 +1284,9 @@ async fn corr_id_alone_attributes_nested_usage() {
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0]["stage"], "outer.inner");
     assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
-    let journal = read_json(dir.path(), "usage_checkpoint.json");
+    let journal =
+        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
+            .unwrap();
     assert!(journal["records"][0].get("stage_path").is_none());
     assert_eq!(projection_path(&corr).unwrap(), "outer/inner");
     let source = receiver.try_recv().unwrap();
@@ -1365,8 +1320,7 @@ async fn missing_corr_segments_fail_stickily_without_committing() {
             let error = collector.flush().await.unwrap_err().to_string();
             assert!(error.contains(missing), "{error}");
         }
-        let rows_path = dir.path().join("token_usage.jsonl");
-        assert!(!rows_path.exists() || std::fs::read_to_string(rows_path).unwrap().is_empty());
+        physical::assert_rows_absent_or_empty(dir.path());
         while let Ok(event) = receiver.try_recv() {
             assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
         }
@@ -1408,7 +1362,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
     assert_committed_snapshot(committed.kind(), dir.path());
     assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
     assert!(committed.seq() > source.seq());
-    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    let log = String::from_utf8(physical::disk_log_bytes(dir.path()).unwrap()).unwrap();
     let persisted = crate::log_record::LogRecord::decode(log.trim_end()).unwrap();
     assert_eq!(persisted.corr_id, *source.corr_id());
     assert_eq!(persisted.seq, source.seq());
@@ -1474,18 +1428,14 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
 
     collector.flush().await.unwrap();
     let (_subscriber, mut receiver) = crate::events::subscribe_run("accounting-write-failure");
-    let journal = dir.path().join("token_usage.jsonl");
-    if journal.exists() {
-        std::fs::remove_file(&journal).unwrap();
-    }
-    std::fs::create_dir(&journal).unwrap();
+    physical::obstruct_rows(dir.path());
     let event = record("accounting-write-failure", "execution", "request", 5);
     emit_corr_event(
         &event.corr_id,
         EventKind::ModelCallUsage { usage: event.usage },
     );
     assert!(collector.flush().await.is_err());
-    std::fs::remove_dir(&journal).unwrap();
+    physical::restore_rows(dir.path());
     assert!(collector.flush().await.is_err());
     while let Ok(event) = receiver.try_recv() {
         assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
@@ -1495,7 +1445,7 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
 #[tokio::test]
 async fn corrupt_journal_failure_is_visible_at_barrier() {
     let (dir, store) = seed(json!({"cmd": "unchanged"}));
-    std::fs::write(dir.path().join("usage_checkpoint.json"), b"not-json").unwrap();
+    physical::overwrite_checkpoint(dir.path(), b"not-json").unwrap();
     let collector = AccountingCollector::start(
         "accounting-corrupt-start",
         store.clone(),
@@ -1575,11 +1525,11 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
         .count();
     assert_eq!(notifications, 4);
-    let log = String::from_utf8(store.read_blob(RUN_LOG_BLOB).unwrap()).unwrap();
+    let log = String::from_utf8(physical::log_bytes(store.as_ref()).unwrap()).unwrap();
     assert_eq!(log.lines().count(), 4);
     assert_eq!(store.replacement_attempts(), Some(6));
     let journal: Value =
-        serde_json::from_slice(&store.read_blob("usage_checkpoint.json").unwrap()).unwrap();
+        serde_json::from_slice(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap()).unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 4);
     for entry in records {
@@ -1592,11 +1542,12 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         };
         assert_eq!(projection_path(&entry.corr_id).unwrap(), expected);
     }
-    let projected: Vec<Value> = String::from_utf8(store.read_blob(TOKEN_USAGE_JSONL).unwrap())
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let projected: Vec<Value> =
+        String::from_utf8(ReservedBlob::SLOT_1.read(store.as_ref()).unwrap())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
     assert_eq!(projected.len(), 3);
     for (execution, path, tokens, turns) in [
         ("left", "parallel/left/agent", 7, 2),
@@ -1639,13 +1590,13 @@ async fn guarded_changes_and_uncertain_errors_do_not_retry_projection() {
             .unwrap_err();
         assert!(!error.to_string().is_empty());
         assert_eq!(store.replacement_attempts(), Some(1));
-        assert_eq!(store.read_blob(RUN_LOG_BLOB).unwrap(), line);
+        assert_eq!(physical::log_bytes(store.as_ref()).unwrap(), line);
         let state = store.read_checkpoint().unwrap().decode_object().unwrap();
         assert_eq!(state["cmd"], "keep");
         if let Some(checkpoint) = competing {
             assert_eq!(state, *checkpoint.as_object().unwrap());
-            assert!(!store.try_exists(TOKEN_USAGE_JSONL).unwrap());
-            assert!(!store.try_exists("usage_checkpoint.json").unwrap());
+            assert!(!physical::rows_present(store.as_ref()).unwrap());
+            assert!(!physical::checkpoint_present(store.as_ref()).unwrap());
         } else {
             assert_eq!(state["usage_revision"], 1);
             assert_eq!(
@@ -1653,10 +1604,12 @@ async fn guarded_changes_and_uncertain_errors_do_not_retry_projection() {
                 json!({"prompt_tokens": 7, "turns": 1})
             );
             let checkpoint: Value =
-                serde_json::from_slice(&store.read_blob("usage_checkpoint.json").unwrap()).unwrap();
+                serde_json::from_slice(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap())
+                    .unwrap();
             assert_eq!(checkpoint["records"], json!([entry]));
             assert_eq!(checkpoint["log_offset"], line.len());
-            let rows = String::from_utf8(store.read_blob(TOKEN_USAGE_JSONL).unwrap()).unwrap();
+            let rows =
+                String::from_utf8(ReservedBlob::SLOT_1.read(store.as_ref()).unwrap()).unwrap();
             let rows: Vec<Value> = rows
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
@@ -1711,7 +1664,9 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
         assert_eq!(summary["cached_input_tokens"], 40);
         assert_eq!(summary["cache_creation_input_tokens"], 10);
     }
-    let journal = read_json(dir.path(), "usage_checkpoint.json");
+    let journal =
+        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
+            .unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 2);
     assert_ne!(
@@ -1780,30 +1735,18 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
         store.account_event(&first).unwrap();
         store.recover_usage().unwrap();
         let second = record("revision-recovery", "execution", "second", 3);
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(dir.path().join("log"))
-            .unwrap()
-            .write_all(&log_line(&second))
-            .unwrap();
+        physical::append_existing_log(dir.path(), &log_line(&second));
         drop(store);
 
         // Neither summary nor stage projection survived, but the checkpoint and log did.
         std::fs::write(dir.path().join("state.json"), "{}").unwrap();
-        std::fs::remove_file(dir.path().join("token_usage.jsonl")).unwrap();
+        physical::remove_rows(dir.path()).unwrap();
         // Interrupt publication after its optional checkpoint, before rows and state.
-        std::fs::create_dir(dir.path().join("token_usage.jsonl")).unwrap();
-        let orphans = ["state", "usage_checkpoint", "token_usage"].map(|stem| {
-            let path = dir
-                .path()
-                .join(format!("{stem}.0123456789abcdef01234567.tmp"));
-            std::fs::write(&path, b"orphan").unwrap();
-            path
-        });
+        physical::obstruct_rows(dir.path());
+        physical::seed_orphans(dir.path());
         let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
-        let log_before = std::fs::read(dir.path().join("log")).unwrap();
-        let checkpoint_before = std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap();
+        let log_before = physical::disk_log_bytes(dir.path()).unwrap();
+        let checkpoint_before = physical::disk_checkpoint_bytes(dir.path()).unwrap();
         fixture_block_on(async {
             assert!(NativeJournal::load(reopened.clone())
                 .await
@@ -1813,35 +1756,31 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
                 .is_err());
         });
         assert_eq!(read_json(dir.path(), "state.json"), json!({}));
-        assert!(dir.path().join("token_usage.jsonl").is_dir());
-        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log_before);
+        physical::assert_rows_obstructed(dir.path());
+        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log_before);
         if checkpoint {
-            let published = read_json(dir.path(), "usage_checkpoint.json");
+            let published = serde_json::from_slice::<Value>(
+                &physical::disk_checkpoint_bytes(dir.path()).unwrap(),
+            )
+            .unwrap();
             assert_eq!(published["records"], json!([first.clone(), second.clone()]));
             assert_ne!(
-                std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
+                physical::disk_checkpoint_bytes(dir.path()).unwrap(),
                 checkpoint_before
             );
         } else {
             // Omitted replacement must not reformat or advance the checkpoint blob.
             assert_eq!(
-                std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
+                physical::disk_checkpoint_bytes(dir.path()).unwrap(),
                 checkpoint_before
             );
         }
-        for orphan in &orphans {
-            assert!(!orphan.exists(), "orphan not cleaned: {orphan:?}");
-        }
+        physical::assert_orphans_absent(dir.path());
 
-        std::fs::remove_dir(dir.path().join("token_usage.jsonl")).unwrap();
+        physical::restore_rows(dir.path());
         reopened.recover_usage().unwrap();
-        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log_before);
-        for name in ledger_files(dir.path()).keys() {
-            assert!(
-                !name.contains(".tmp"),
-                "temporary publication file leaked: {name}"
-            );
-        }
+        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log_before);
+        physical::assert_no_temps(dir.path());
         let recovered = store_snapshot(dir.path());
         assert_eq!(recovered.revision, 2);
         assert_eq!(recovered.prompt_tokens, Some(12));
@@ -1851,11 +1790,11 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
         assert_eq!(projected[0]["prompt_tokens"], 12);
         assert_eq!(projected[0]["turns"], 2);
 
-        let recovered_files = ledger_files(dir.path());
+        let recovered_files = physical::directory_bytes(dir.path());
         reopened.recover_usage().unwrap();
         assert_eq!(reopened.account_event(&first).unwrap(), recovered);
         assert_eq!(reopened.account_event(&second).unwrap(), recovered);
-        assert_eq!(ledger_files(dir.path()), recovered_files);
+        assert_eq!(physical::directory_bytes(dir.path()), recovered_files);
         let third = record("revision-recovery", "execution", "third", 1);
         assert_eq!(reopened.account_event(&third).unwrap().revision, 3);
     }

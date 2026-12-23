@@ -37,11 +37,7 @@ impl Backend for BailBackend {
         let corr = &params.output_corr_id;
         if self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
-            let journal = config::state_root().join("gr-test-0001/usage_checkpoint.json");
-            if journal.exists() {
-                std::fs::remove_file(&journal).unwrap();
-            }
-            std::fs::create_dir(journal).unwrap();
+            crate::executor::state::accounting_fixture::obstruct_bail_checkpoint();
         }
         emit_corr_event(
             corr,
@@ -181,10 +177,11 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
                 if let EventKind::Ended { reason } = event.kind() {
                     assert_eq!(reason, "bailed");
                     assert_eq!(event.corr_id(), &invocation.corr_id());
-                    let rows = std::fs::read_to_string(
-                        config::state_root().join("gr-test-0001/token_usage.jsonl"),
+                    let rows = String::from_utf8(
+                        crate::executor::state::accounting_fixture::bail_rows_bytes()
+                            .expect("charge must be durable when terminal is received"),
                     )
-                    .expect("charge must be durable when terminal is received");
+                    .unwrap();
                     let row: serde_json::Value =
                         serde_json::from_str(rows.lines().next().unwrap()).unwrap();
                     assert_eq!(row["prompt_tokens"], 17);

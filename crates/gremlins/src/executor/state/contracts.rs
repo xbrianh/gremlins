@@ -46,7 +46,7 @@ pub type CancellationToken = Arc<crate::clients::CancelToken>;
 /// data behind a marker requires a writer-side fix and a regression case in
 /// `finished_marker_is_last_write`.
 pub(crate) const FINISHED_MARKER: &str = "finished";
-pub(crate) const RUN_LOG_BLOB: &str = "log";
+pub(in crate::executor::state) const RUN_LOG_BLOB: &str = "log";
 pub(crate) const ACTIVE_INVOCATIONS: &str = "active_invocations";
 
 // ---------------------------------------------------------------------------
@@ -273,6 +273,47 @@ impl DurableCheckpointReplacement {
     }
 }
 
+/// Executor-only append selection; names and representation stay inside state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::executor) struct AppendSlot(u8);
+
+impl AppendSlot {
+    pub(in crate::executor) const SLOT_0: Self = Self(0);
+
+    fn blob_name(self) -> &'static str {
+        match self {
+            Self::SLOT_0 => RUN_LOG_BLOB,
+            _ => unreachable!("closed append slot"),
+        }
+    }
+
+    pub(in crate::executor) async fn append(
+        self,
+        store: &dyn StateStore,
+    ) -> Result<Box<dyn StreamWriter>, StateError> {
+        store.append_stream(self.blob_name()).await
+    }
+
+    pub(in crate::executor) fn read(
+        self,
+        store: &dyn StateStore,
+        range: Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        store.read_stream(self.blob_name(), range)
+    }
+
+    pub(in crate::executor) fn reader(
+        self,
+        store: Arc<dyn StateStore>,
+    ) -> Result<StreamReader, StateError> {
+        StreamReader::new(store, self.blob_name())
+    }
+
+    pub(in crate::executor) fn display(self, store: &dyn StateStore) -> String {
+        store.blob_uri_display(self.blob_name())
+    }
+}
+
 /// Opaque identity for an executor-reserved append stream, not a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReservedStream(u8);
@@ -289,6 +330,10 @@ pub struct ReservedBlob(u8);
 impl ReservedBlob {
     pub const SLOT_0: Self = Self(0);
     pub const SLOT_1: Self = Self(1);
+
+    pub(in crate::executor) fn read(self, store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
+        store.read_blob(super::blob_names::replacement_blob_name(self)?)
+    }
 }
 
 /// Executor-prepared complete bytes for one reserved companion blob.
@@ -792,8 +837,8 @@ pub struct StreamChunk {
     pub len: u64,
 }
 
-/// Name of the append-only JSONL file that records per-stage token usage.
-pub(crate) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
+/// Name of the replaced JSONL companion that records per-stage token usage.
+pub(in crate::executor::state) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
 
 // ---------------------------------------------------------------------------
 // Artifact reads

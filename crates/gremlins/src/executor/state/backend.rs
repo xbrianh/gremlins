@@ -138,8 +138,12 @@ impl CatalogueLocation {
     pub(in crate::executor) fn finished_marker_absent(&self) -> bool {
         super::finished_marker_absent(&self.0)
     }
-    pub(in crate::executor) fn display_locations(&self, blob: &str) -> (PathBuf, PathBuf, PathBuf) {
-        (self.0.clone(), self.0.join("artifacts"), self.0.join(blob))
+    pub(in crate::executor) fn display_locations(&self) -> (PathBuf, PathBuf, PathBuf) {
+        (
+            self.0.clone(),
+            self.0.join("artifacts"),
+            self.0.join(super::contracts::RUN_LOG_BLOB),
+        )
     }
 }
 

@@ -293,7 +293,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
     assert_eq!(view.pid(), Some(123));
     assert_eq!(view.ended_at(), Some("end"));
     assert_eq!(view.artifact_dir(), store.root_dir().join("artifacts"));
-    assert_eq!(view.log_file(), store.root_dir().join("log"));
+    state::accounting_fixture::assert_log_display(store.root_dir(), &view.log_file());
     assert_eq!(
         view.info_json()["log_file"],
         view.log_file().to_string_lossy().as_ref()

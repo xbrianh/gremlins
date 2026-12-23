@@ -182,10 +182,8 @@ pub(in crate::executor) fn log_reader() -> Gremlin {
 }
 
 pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
-    let bytes = gremlin
-        .state
-        .as_ref()
-        .read_blob("token_usage.jsonl")
+    let bytes = state::contracts::ReservedBlob::SLOT_1
+        .read(gremlin.state.as_ref())
         .unwrap();
     let text = String::from_utf8(bytes).unwrap();
     text.lines()

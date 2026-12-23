@@ -1968,7 +1968,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_log_and_finished_read_the_store() {
-        use crate::executor::state::contracts::RUN_LOG_BLOB;
+        use crate::executor::state::contracts::AppendSlot;
         use std::io::{Read, Seek, SeekFrom};
 
         let _sandbox = Sandbox::new();
@@ -1977,10 +1977,8 @@ mod tests {
         assert_eq!(view.id().as_str(), "gr-log-reader");
         assert!(matches!(view.open_log(), Err(StateError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound));
-        let mut writer = gremlin
-            .state
-            .clone()
-            .append_stream(RUN_LOG_BLOB)
+        let mut writer = AppendSlot::SLOT_0
+            .append(gremlin.state.as_ref())
             .await
             .unwrap();
         writer.write(b"first\nsecond\n").await.unwrap();
