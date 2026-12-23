@@ -1257,18 +1257,29 @@ wait; parallel callers must keep it responsive to parent cancellation. Standalon
 parallel groups use the same registry for claiming and launching, including nested
 children. Registration transfers exclusion to live membership; release the claim
 before waiting for child completion.
-`RunRegistry::launch_claimed_child` registers a run and spawns its task;
+Pipeline launch acquires the run-map write lock before any `launch_common`
+effects. Under that single guard it synchronously activates persisted policy,
+sets up channels and the lossless run-prefix subscription, transfers terminal
+authority, spawns the go-gated task, inserts membership and installs the optional
+first-launch receipt. There is no await after acquiring the lock in this launch
+path. Unlock, emit `RunStarted`, release the child claim (if any), then send go.
+Do not split setup, spawn, insertion or receipt installation across lock scopes.
+
 `handle_run_finished` acquires the map write lock and removes the winning entry,
 then retains that same continuous lock through owner finish and launch-receipt
 resolution. It releases the lock before publishing terminal `RunState` and the
 terminal bus event; observers cannot see an inactive gap before persistence.
 Terminal-publication failure yields a failed receipt, stopped watch state and
-one failure event. Stop instead selects its registration before waiting for the
-ID gate: plain, child and retirement entry points retain the registration's fresh
-`aborted` Arc under a short map read, release the map, await the gate and remove
-only an `Arc::ptr_eq` match under one map write. Cancel tokens may change within
-that registration. Initial absence is a direct/child no-op; disappearance or
-replacement is a lost race, never permission to stop a successor or inspect disk.
+one failure event. Direct `stop_run` and retirement snapshot the registration's
+fresh `aborted` Arc under a short map read before waiting for the ID gate.
+Child cleanup instead retains a launch-bound `ChildStop` issued at insertion,
+carrying that exact `aborted` Arc identity, separate from observation-only
+`LaunchResult`; it must not rediscover authority by ID at cleanup time. After
+waiting for the gate, removal requires `Arc::ptr_eq` under one map write.
+Cancel tokens may change within a registration; neither they nor the aborted
+boolean value identify it. Initial direct absence and stale child capabilities
+are no-ops; disappearance or replacement never permits stopping a successor or
+inspecting disk.
 Control alone targets the ID after waiting for resume, using its original gate
 without a snapshot or reacquisition; only its failed removal permits orphan stop.
 
@@ -1285,7 +1296,7 @@ failure event. Closed receivers never suppress later effects. Writer drain, log
 close and marker-last publication remain inside `TerminalOwner`.
 
 Plain `stop_run` returns `Option<StoppedRun>` without reap or success event.
-`stop_and_reap` reaps once on either live publication outcome. Control and live
+Launch-bound `ChildStop` cleanup reaps once on either winning live publication outcome. Control and live
 retirement reap once on either outcome and emit one correlated `RunStopped` only
 for `Published`. The task performs these fixed effects before answer delivery,
 using the captured model verbatim, including empty; lifecycle owns parsing and
@@ -1319,7 +1330,13 @@ turn-done afterward; live cleanup never awaits turn-done. Both parallel cleanup
 survives parent abort. Abort/join the executor, not inline child-stop futures or
 child-result transport.
 
-`LaunchResult` keeps its watch and result transport private. `current_status()`
+Parallel scheduling assigns a unique ticket to every launch, even when child IDs
+are reused. Track running entries and retire completions by launch ticket, not
+ID, so stale completion cannot remove a successor's `ChildStop`. Cancellation
+and both cleanup paths use the retained launch-bound capabilities, never ID-only
+stop lookups.
+
+`LaunchResult` is observation-only and keeps its watch and result transport private. `current_status()`
 returns a cloned live observation; consuming `wait()` joins terminal status and
 optional `ChildResult` delivery. The result is not a writable worker: it exposes
 stored-exit assessment, workspace path, and consuming workspace cleanup only.

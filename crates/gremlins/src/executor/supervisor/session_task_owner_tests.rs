@@ -432,7 +432,7 @@ async fn nested_stage_input_requires_exact_path() {
         .claim_inactive_run(gremlin.id().as_str())
         .await
         .unwrap();
-    let launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
+    let (launched, _) = registry.launch_claimed_child(claim, gremlin).await.unwrap();
     // Backend readiness follows the executor's real inbox registration.
     let events = bus
         .until(

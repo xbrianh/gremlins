@@ -401,8 +401,8 @@ pub(crate) struct RuntimeConfig {
     /// The base process environment captured at startup, before any
     /// bootstrap or system vars are layered on.
     pub base_process_env: HashMap<String, String>,
-    /// The run registry: `launch_claimed_child` / `stop_child` and the agent loop
-    /// reach through this to register/stop runs without a global lock.
+    /// Shared registry for claimed child launches and agent-loop coordination.
+    /// Child cleanup uses launch-bound `ChildStop`, not an ID-only registry lookup.
     pub registry: Option<Arc<crate::executor::supervisor::run_registry::RunRegistry>>,
 }
 

@@ -42,10 +42,14 @@ shared writer.
 5. On persistence failure, awaits `clean(true)` and returns the existing
    `failed to persist launch options` error. It never registers, sends a receipt
    or activates policy on this path.
-6. On success, awaits `RunRegistry::launch_run_with_outcome`. The registry reads
-   and activates persisted policy, wires up channels, registers the live run,
-   spawns its task, and emits a lifecycle event. Launch and launch-wait share
-   this ordering.
+6. On success, awaits `RunRegistry::launch_run_with_outcome`. Pipeline launch
+   acquires the run-map write lock before any `launch_common` effects. Under that
+   one guard it synchronously activates persisted policy, sets up channels and the
+   lossless run-prefix subscription, transfers terminal authority, spawns the
+   go-gated task, inserts membership and installs the optional first-launch receipt.
+   No await follows lock acquisition in this launch path. Unlock, emit `RunStarted`,
+   release the child claim if present, then send go. Launch and launch-wait share
+   this ordering; no separate awaited insertion or receipt installation is allowed.
 
 ### Stop flow
 
@@ -62,7 +66,12 @@ captured model, even if empty, and emits one correlated `RunStopped` only on
 successful publication. These effects survive cancellation of `handle_stop`.
 The handler only replies `stopping` for live success or returns the publication
 failure diagnostic without persisted fallback. Control targets the ID after
-waiting for any resume, without a pre-wait registration snapshot. A dropped
+waiting for any resume, without a pre-wait registration snapshot. Direct stops
+instead snapshot the exact registration before the gate; child cleanup uses a
+launch-bound `ChildStop` retaining the exact `aborted` Arc identity, separate from
+observation-only `LaunchResult`. Neither may stop a successor by ID. Parallel
+schedulers keep stop capabilities and retire completions by unique launch tickets,
+not reused child IDs. A dropped
 waiter or cleanup-task failure never authorizes orphan handling. On absence, Gremlin's
 claimed operation owns raw terminal eligibility, identity validation and the
 protected latest-object edit. Private Gremlin discovery requests only the editable

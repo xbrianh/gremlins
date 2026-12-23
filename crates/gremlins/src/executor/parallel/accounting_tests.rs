@@ -280,7 +280,14 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     }
     assert_projection(&accounting, 10, &[("a", format!("{id}.group.1.a"))]);
     let original = accounting.records()[0].clone();
-    registry.stop_and_reap(&format!("{id}.group.1.a")).await;
+    let child_id = format!("{id}.group.1.a");
+    if let Some(
+        supervisor::run_registry::StoppedRun::Published { model }
+        | supervisor::run_registry::StoppedRun::PublicationFailed { model, .. },
+    ) = registry.stop_run(&child_id).await
+    {
+        supervisor::lifecycle::reap_client_for(&child_id, &model);
+    }
     drop(gremlin);
 
     // Reconstruct the parent from disk, rather than reusing its collector or handle.

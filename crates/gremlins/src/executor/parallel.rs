@@ -28,7 +28,7 @@ use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed, TerminalCursorObservation};
 use crate::executor::stage_boundary::stage_key;
-use crate::executor::supervisor::run_registry::InactiveRunClaim;
+use crate::executor::supervisor::run_registry::{ChildStop, InactiveRunClaim};
 use crate::executor::supervisor::{self, LaunchResult};
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
@@ -167,7 +167,10 @@ impl<'a> ParallelGroup<'a> {
     ) -> Result<(Vec<ChildOutcome>, Option<RunError>), RunError> {
         let group_name = self.name;
         let registry = &self.registry;
-        let mut active: HashSet<String> = HashSet::new();
+        // A recorded ID can have multiple outstanding waits; only its own wait
+        // retires a launch's stop authority. Recovered outcomes have no ticket.
+        let mut active: HashMap<usize, ChildStop> = HashMap::new();
+        let mut next_launch_key = 0;
         let mut futs = FuturesUnordered::new();
         let mut child_results = Vec::new();
         let mut first_error = None;
@@ -230,7 +233,7 @@ impl<'a> ParallelGroup<'a> {
                                 "child terminal publication was not successful".into()
                             });
                             recovered = Some((
-                                child_id,
+                                None,
                                 ChildOutcome {
                                     outcome: Err(RunError::StageFailed {
                                         stage: child_name.clone(),
@@ -245,9 +248,12 @@ impl<'a> ParallelGroup<'a> {
                             break;
                         }
                         PreparedChild::Launch(child) => {
-                            let launched = registry.launch_claimed_child(claim, *child).await?;
-                            active.insert(child_id.clone());
-                            futs.push(wait_child(child_name, child_id, launched));
+                            let (launched, stop) =
+                                registry.launch_claimed_child(claim, *child).await?;
+                            let launch_key = next_launch_key;
+                            next_launch_key += 1;
+                            active.insert(launch_key, stop);
+                            futs.push(wait_child(child_name, launch_key, launched));
                         }
                     }
                 }
@@ -266,10 +272,12 @@ impl<'a> ParallelGroup<'a> {
                         }
                     }
                 };
-                let Some((child_id, result)) = next else {
+                let Some((launch_key, result)) = next else {
                     break;
                 };
-                active.remove(&child_id);
+                if let Some(launch_key) = launch_key {
+                    active.remove(&launch_key);
+                }
                 if result.outcome.is_ok() {
                     let child = result.gremlin.as_ref().expect("successful child handle");
                     self.publish_child_outputs(gremlin, child, &result.child_name)
@@ -287,8 +295,7 @@ impl<'a> ParallelGroup<'a> {
                         source: None,
                     });
                     pending.clear();
-                    futures::future::join_all(active.iter().map(|id| registry.stop_and_reap(id)))
-                        .await;
+                    futures::future::join_all(active.values().map(ChildStop::stop_and_reap)).await;
                 }
                 child_results.push(result);
             }
@@ -298,7 +305,7 @@ impl<'a> ParallelGroup<'a> {
         }
         .await;
         if let Err(error) = dispatch {
-            futures::future::join_all(active.iter().map(|id| registry.stop_and_reap(id))).await;
+            futures::future::join_all(active.values().map(ChildStop::stop_and_reap)).await;
             return Err(error);
         }
 
@@ -602,9 +609,9 @@ struct ChildOutcome {
 
 async fn wait_child(
     child_name: String,
-    child_id: String,
+    launch_key: usize,
     launched: LaunchResult,
-) -> (String, ChildOutcome) {
+) -> (Option<usize>, ChildOutcome) {
     let (terminal, gremlin) = launched.wait().await;
     let outcome = match &gremlin {
         Some(child) => {
@@ -630,7 +637,7 @@ async fn wait_child(
         ))),
     };
     (
-        child_id,
+        Some(launch_key),
         ChildOutcome {
             child_name,
             outcome,
@@ -1300,7 +1307,7 @@ mod tests {
             .claim_inactive_run(gremlin.id().as_str())
             .await
             .unwrap();
-        let launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
+        let (launched, _) = registry.launch_claimed_child(claim, gremlin).await.unwrap();
         let ids = [&child, &grandchild];
         let paths = [&child_gate, &grandchild_gate];
         let mut injected = [false; 2];

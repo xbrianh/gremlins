@@ -98,6 +98,13 @@ owner. Standalone parallel execution must share the same registry for claims and
 launches, including nested children. Registration hands exclusion to live
 membership and releases the claim before callers await child completion.
 
+Child launch returns separate authorities: a launch-bound `ChildStop` retains
+exact registration identity (the fresh `aborted` Arc), while `LaunchResult` is
+observation-only and keeps both receivers private. Child cleanup uses that retained
+capability, never a fresh ID lookup. Parallel schedulers assign unique launch
+tickets and retire running entries by ticket, not reused child IDs; stale
+completion must not discard a successor's stop capability.
+
 Child transport is narrow: `LaunchResult` keeps both receivers private.
 `current_status()` clones a read-only status snapshot; consuming `wait()` gates
 its optional `ChildResult` on a terminal watch notification or disconnection. Executor completion
@@ -208,6 +215,15 @@ Each `RunHandle` carries:
 - An `InteractiveHandle` for observation and exact execution inbox lookup
 - An optional shared `BackgroundCommands` table (session chat only)
 
+Pipeline launch acquires the run-map write lock before any `launch_common`
+effects. Under one guard it synchronously activates persisted policy, installs
+channels and the lossless run-prefix subscription, transfers `TerminalOwner`,
+spawns the go-gated task, inserts membership and installs the optional first-launch
+receipt. No await follows lock acquisition in this launch path. Release the map,
+emit `RunStarted`, release the child claim if present, then send go. Setup or spawn
+before lock acquisition, or separate awaited insertion/receipt installation,
+would leave cancellation gaps and is forbidden.
+
 After `setup_gremlin_channels` installs interactive channels and the run log,
 `launch_common` asks Gremlin to transfer one `TerminalOwner`, before
 worker dispatch or chat parking. Gremlin defines this non-cloneable owner and
@@ -238,13 +254,14 @@ authority. Stop cancels producers before waiting on the admitted-lifetime barrie
 so blocked setup and execution can wake and release their lifetimes.
 
 Live stop entry points operate on the owning `Arc<RunRegistry>`. Plain
-`stop_run`, child `stop_and_reap`, and supervisor-only `stop_for_retirement`
-first observe the registration under a short map read, retaining its fresh
-`aborted` Arc as identity, not its boolean value or replaceable cancel token.
-They release the map before awaiting the exact-ID gate, then compare identity
-with `Arc::ptr_eq` and remove only that registration under one map write.
-Initial absence is a no-op for direct and child stops, without waiting for a
-future launch. Disappearance or replacement while queued is a lost race: it
+`stop_run` and supervisor-only `stop_for_retirement` first snapshot the
+registration under a short map read, retaining its fresh `aborted` Arc as identity,
+not its boolean value or replaceable cancel token. Child cleanup instead uses
+`ChildStop`, bound to that exact Arc at launch insertion; it never snapshots a
+possibly newer registration by ID. Release the map before awaiting the exact-ID
+gate, then compare identity with `Arc::ptr_eq` and remove only that registration
+under one map write. Initial direct absence and stale child capabilities are
+no-ops, without waiting for a future launch. Disappearance or replacement while queued is a lost race: it
 never permits stopping a successor, inspecting disk or reaping.
 
 Control intentionally targets the ID after waiting for any resume. Its
@@ -331,7 +348,7 @@ live membership: watch receives
 failure event. Closed watch, receipt or result receivers never skip effects.
 
 Live effects are fixed privately by the registry entry point, not callbacks or
-caller flags. Plain stop neither reaps nor emits success. Child `stop_and_reap`
+caller flags. Plain stop neither reaps nor emits success. Launch-bound `ChildStop` cleanup
 reaps once on either publication outcome, without a success event. Control and
 live retirement reap once on either outcome, then emit one correlated
 `RunStopped` only for `Published`. All use the captured model verbatim, even
@@ -549,7 +566,7 @@ Retired-run events and stale replies must be ignored.
 | You want to … | Look at |
 |---|---|
 | Add a new op handler | Add a function in the appropriate `ops/` sub-module, wire it in `dispatch_op` (`mod.rs`). |
-| Change child preparation/launch/stop | `run_registry.rs::RunRegistry::claim_inactive_run` / `launch_claimed_child` / `stop_and_reap` |
+| Change child preparation/launch/stop | `run_registry.rs::RunRegistry::claim_inactive_run` / `launch_claimed_child` / `ChildStop` |
 | Change claimed resume | `run_registry.rs::RunRegistry::resume_run`, `../gremlin/resume.rs::Gremlin::prepare_resume_claimed` |
 | Change the event bus | `gremlins::events` (`events/concrete.rs`: `init_bus`, subscriptions, emitters); generic routing in `gremlins-magic-bus` |
 | Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |

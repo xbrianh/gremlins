@@ -9,6 +9,7 @@ use crate::executor::state::{
     assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop, committed_revision,
     inner_done_published, outer_done_published, stopped_parallel_frame,
 };
+use crate::executor::supervisor::run_registry::StoppedRun;
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::Value;
 use std::path::Path;
@@ -121,7 +122,7 @@ async fn regression(nested: bool) {
         .await
         .unwrap();
     parent.cancel_token = Some(crate::clients::CancelToken::new());
-    let launched = registry.launch_claimed_child(claim, parent).await.unwrap();
+    let (launched, stop) = registry.launch_claimed_child(claim, parent).await.unwrap();
     until(|| {
         assert_eq!(launched.current_status().status, "running");
         count(root, "leaf") == 2
@@ -129,13 +130,21 @@ async fn regression(nested: bool) {
             && (!nested || inner_done_published(&format!("{id}.fanout.2.slow")))
     })
     .await;
-    registry.stop_and_reap(&id).await;
+    stop.stop_and_reap().await;
     if nested {
-        registry
-            .stop_and_reap(&format!("{id}.fanout.2.slow.inner.1.leaf"))
-            .await;
+        let child_id = format!("{id}.fanout.2.slow.inner.1.leaf");
+        if let Some(StoppedRun::Published { model } | StoppedRun::PublicationFailed { model, .. }) =
+            registry.stop_run(&child_id).await
+        {
+            supervisor::lifecycle::reap_client_for(&child_id, &model);
+        }
     }
-    registry.stop_and_reap(&format!("{id}.fanout.2.slow")).await;
+    let child_id = format!("{id}.fanout.2.slow");
+    if let Some(StoppedRun::Published { model } | StoppedRun::PublicationFailed { model, .. }) =
+        registry.stop_run(&child_id).await
+    {
+        supervisor::lifecycle::reap_client_for(&child_id, &model);
+    }
     let (stopped, _payload) = tokio::time::timeout(Duration::from_secs(20), launched.wait())
         .await
         .expect("stopped parent did not complete");
@@ -237,7 +246,7 @@ async fn regression(nested: bool) {
     resumed.admit_relaunch_claimed(&claim).unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
     resumed.runtime_config.registry = Some(registry.clone());
-    let launched = registry.launch_claimed_child(claim, resumed).await.unwrap();
+    let (launched, _) = registry.launch_claimed_child(claim, resumed).await.unwrap();
     let (terminal, finished) = tokio::time::timeout(Duration::from_secs(20), launched.wait())
         .await
         .expect("resumed parent did not complete");

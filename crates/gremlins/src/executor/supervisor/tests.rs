@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+use super::run_registry::StoppedRun;
 use super::session_task::SessionTaskHandle;
 
 fn model(spec: &str) -> ModelURI {
@@ -346,7 +347,11 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
         "relative filepath under project_root must launch: {resp}"
     );
     let id = resp["id"].as_str().unwrap().to_string();
-    actor_tx.stop_and_reap(&id).await;
+    if let Some(StoppedRun::Published { model } | StoppedRun::PublicationFailed { model, .. }) =
+        actor_tx.stop_run(&id).await
+    {
+        super::lifecycle::reap_client_for(&id, &model);
+    }
 
     // A relative `filepath` value that exists nowhere under `project_root`
     // must fail validation with the existing error; the daemon cwd is not

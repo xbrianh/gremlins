@@ -658,8 +658,17 @@ impl RunRegistry {
         let Some(identity) = identity else {
             return ObservedStop::Absent;
         };
+        self.stop_registration(id, &identity, effects).await
+    }
+
+    async fn stop_registration(
+        self: &Arc<Self>,
+        id: &str,
+        identity: &Arc<AtomicBool>,
+        effects: StopEffects,
+    ) -> ObservedStop {
         let claim = self.acquire_id_lock(id).await;
-        match self.take_stop(claim, Some(&identity), effects).await {
+        match self.take_stop(claim, Some(identity), effects).await {
             Ok(task) => {
                 let (stopped, _) = task.await.expect("registry stop cleanup task failed");
                 ObservedStop::Live(stopped)
@@ -748,12 +757,6 @@ impl RunRegistry {
         }
     }
 
-    /// Stop a child run and reap its captured recorded model after either live
-    /// publication outcome. A no-op when the id was not live.
-    pub(crate) async fn stop_and_reap(self: &Arc<Self>, id: &str) {
-        self.stop_observed(id, StopEffects::Child).await;
-    }
-
     /// Retirement alone may inspect an initially absent run, under its ID gate.
     pub(super) async fn stop_for_retirement(self: &Arc<Self>, id: &str) {
         if !matches!(
@@ -805,6 +808,7 @@ impl RunRegistry {
     ) -> String {
         let id = gremlin.id().to_string();
         let corr_id = CorrId::new().with_run(&id);
+        let mut runs = self.runs.write().await;
         let common = launch_common(self, &mut gremlin);
         let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
         gremlin.cancel_token = Some(Arc::clone(&cancel));
@@ -827,8 +831,9 @@ impl RunRegistry {
             stage: stage_label.clone(),
             started_at: state::now_stamp(),
         };
-        self.insert_run_entry(
-            &id,
+        insert_run_entry_inner(
+            &mut runs,
+            id.clone(),
             cancel,
             Some(task),
             common.aborted,
@@ -836,9 +841,9 @@ impl RunRegistry {
             common.owner,
             common.background_commands,
             initial,
-            outcome,
-        )
-        .await;
+        );
+        runs.get_mut(&id).expect("registered launch").launch_outcome = outcome;
+        drop(runs);
 
         emit_corr_event(
             &corr_id,
@@ -857,7 +862,7 @@ impl RunRegistry {
         self: &Arc<Self>,
         claim: InactiveRunClaim,
         mut gremlin: Gremlin,
-    ) -> Result<LaunchResult, crate::executor::RunError> {
+    ) -> Result<(LaunchResult, ChildStop), crate::executor::RunError> {
         if !Arc::ptr_eq(self, &claim.registry) || gremlin.id().as_str() != claim.id() {
             return Err(crate::executor::RunError::Message(
                 "child preparation authority does not match registration".into(),
@@ -865,7 +870,13 @@ impl RunRegistry {
         }
         let id = claim.id().to_owned();
         let corr_id = CorrId::new().with_run(&id);
+        let mut runs = self.runs.write().await;
         let common = launch_common(self, &mut gremlin);
+        let stop = ChildStop {
+            registry: Arc::clone(self),
+            id: id.clone(),
+            identity: Arc::clone(&common.aborted),
+        };
         let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
         let definition_name = common.owner.definition_name();
 
@@ -889,19 +900,18 @@ impl RunRegistry {
             stage: "starting".to_string(),
             started_at: state::now_stamp(),
         };
-        let state_rx = self
-            .insert_run_entry(
-                &id,
-                cancel,
-                Some(task),
-                common.aborted,
-                common.interactive,
-                common.owner,
-                common.background_commands,
-                initial,
-                None,
-            )
-            .await;
+        let state_rx = insert_run_entry_inner(
+            &mut runs,
+            id.clone(),
+            cancel,
+            Some(task),
+            common.aborted,
+            common.interactive,
+            common.owner,
+            common.background_commands,
+            initial,
+        );
+        drop(runs);
 
         emit_corr_event(
             &corr_id,
@@ -913,7 +923,7 @@ impl RunRegistry {
 
         drop(claim);
         let _ = go_tx.send(());
-        Ok(LaunchResult { state_rx, child_rx })
+        Ok((LaunchResult { state_rx, child_rx }, stop))
     }
 
     /// Re-drive only a still-registered chat, preserving its run-owned resources.
@@ -1034,40 +1044,33 @@ impl RunRegistry {
             self.check_idle();
         }
     }
+}
 
-    // ── Private helpers ─────────────────────────────────────────────────
+/// Launch-bound stop authority, independent of child result observation.
+pub(in crate::executor) struct ChildStop {
+    registry: Arc<RunRegistry>,
+    id: String,
+    identity: Arc<AtomicBool>,
+}
 
-    #[allow(clippy::too_many_arguments)]
-    async fn insert_run_entry(
-        &self,
-        id: &str,
-        cancel: Arc<CancelToken>,
-        task: Option<tokio::task::JoinHandle<()>>,
-        aborted: Arc<AtomicBool>,
-        interactive: InteractiveHandle,
-        owner: TerminalOwner,
-        background_commands: Option<crate::clients::tools::BackgroundCommands>,
-        initial_state: RunState,
-        outcome: Option<oneshot::Sender<LaunchOutcome>>,
-    ) -> watch::Receiver<RunState> {
-        let mut runs = self.runs.write().await;
-        let rx = insert_run_entry_inner(
-            &mut runs,
-            id.to_string(),
-            cancel,
-            task,
-            aborted,
-            interactive,
-            owner,
-            background_commands,
-            initial_state,
-        );
-        runs.get_mut(id).expect("registered launch").launch_outcome = outcome;
-        rx
+impl ChildStop {
+    pub(in crate::executor) async fn stop_and_reap(&self) {
+        let matches = {
+            let runs = self.registry.runs.read().await;
+            runs.get(&self.id)
+                .is_some_and(|handle| Arc::ptr_eq(&self.identity, &handle.aborted))
+        };
+        if matches {
+            self.registry
+                .stop_registration(&self.id, &self.identity, StopEffects::Child)
+                .await;
+        }
     }
 }
 
-/// Shared setup extracted from the three launch methods
+/// Shared synchronous setup under the registration map guard.
+/// Subscription and terminal transfer precede membership, unlock, event and go.
+/// Extracted from the three launch methods
 /// (`launch_run`, `launch_claimed_child`, `register_chat_gremlin`).
 struct LaunchCommon {
     cancel: Option<Arc<CancelToken>>,
@@ -1448,6 +1451,61 @@ mod accounting_barrier_tests {
             .unwrap()
             .unwrap();
         drop(claim);
+    }
+
+    #[tokio::test]
+    async fn delayed_child_stop_cannot_take_a_replacement_launch() {
+        use crate::executor::test_harness::{exec, GremlinBuilder};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        let (sandbox_a, worker_a) = GremlinBuilder::new([]).random_id().build();
+        let id = worker_a.id().to_string();
+        let registry = worker_a.runtime_config.registry.clone().unwrap();
+        let claim = registry.claim_inactive_run(&id).await.unwrap();
+        let (launched_a, stop_a) = registry
+            .launch_claimed_child(claim, worker_a)
+            .await
+            .unwrap();
+        let (status, child) = tokio::time::timeout(Duration::from_secs(10), launched_a.wait())
+            .await
+            .unwrap();
+        assert_eq!(status.status, "done");
+        assert!(child.unwrap().assessment().is_ok());
+        drop(sandbox_a);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let command =
+            format!("bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port} && IFS= read -r -t 30 line <&3'");
+        let (_sandbox_b, worker_b) = GremlinBuilder::new([exec("barrier", &command)])
+            .id(&id)
+            .build();
+        let claim = registry.claim_inactive_run(&id).await.unwrap();
+        let (launched_b, _) = registry
+            .launch_claimed_child(claim, worker_b)
+            .await
+            .unwrap();
+        let mut readiness = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
+        drop(listener);
+        let stopped = tokio::time::timeout(Duration::from_secs(2), stop_a.stop_and_reap()).await;
+        let registered =
+            tokio::time::timeout(Duration::from_secs(2), registry.contains_run(&id)).await;
+        // Release before asserting, including when a bounded observation failed.
+        let release = if let Ok(Ok((stream, _))) = &mut readiness {
+            Some(tokio::time::timeout(Duration::from_secs(2), stream.write_all(b"\n")).await)
+        } else {
+            None
+        };
+        let readiness = readiness.map(|accepted| accepted.map(|_| ()));
+        let result_b = tokio::time::timeout(Duration::from_secs(10), launched_b.wait()).await;
+        readiness.unwrap().unwrap();
+        release.unwrap().unwrap().unwrap();
+        stopped.unwrap();
+        assert!(registered.unwrap());
+        let (status, child) = result_b.unwrap();
+        assert_eq!(status.status, "done");
+        assert!(child.unwrap().assessment().is_ok());
     }
 
     #[tokio::test]
