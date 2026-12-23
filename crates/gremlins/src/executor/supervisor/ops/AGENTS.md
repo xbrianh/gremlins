@@ -47,6 +47,23 @@ shared writer.
    spawns its task, and emits a lifecycle event. Launch and launch-wait share
    this ordering.
 
+### Stop flow
+
+`handle_stop` validates the ID first and awaits `RunRegistry::stop_for_control`.
+It retains the entire opaque guarded result through reaping, event and response
+construction, borrowing only the live-or-persisted outcome. The registry owns one
+exact-ID gate across live removal or synchronous persisted stop and the reply; only
+failed map removal authorizes its same-gate inactive claim. Control never receives
+a claim or opens/interprets storage.
+
+Both live outcomes reap using the captured model, even if empty. Only successful
+publication emits correlated `RunStopped` and replies `stopping`; publication
+failure returns its diagnostic without persisted fallback. On absence, Gremlin's
+claimed operation owns raw terminal eligibility, identity validation and the
+protected latest-object edit; storage owns selection, exclusion and atomic bytes.
+Persisted terminal/marked replies and unknown/update errors are translated without
+live side effects. Session stop keeps its session cleanup before delegation.
+
 ### Resume flow
 
 `handle_resume` only validates the ID, decodes the optional stage and typed
@@ -164,7 +181,7 @@ local-fallback explanation.
 |---|---|
 | Add a new op handler | Add the function in the appropriate sub-module, re-export via `mod.rs`, wire in `supervisor/mod.rs::dispatch_op`. |
 | Change launch behavior / inputs | `control.rs::handle_launch`, `parse_stage_inputs`, `validate_launch_inputs` |
-| Change stop behavior | `control.rs::handle_stop`, `stop_session_chat_gremlin` |
+| Change stop behavior | `control.rs::handle_stop` (wire/live notifications), `../run_registry.rs::RunRegistry::stop_for_control` (gate/membership), `../../gremlin/orphan_stop.rs` (persisted policy); `stop_session_chat_gremlin` retains session retirement |
 | Change resume behavior | `control.rs::handle_resume` (wire only), `../run_registry.rs::RunRegistry::resume_run`, `../../gremlin/resume.rs::Gremlin::prepare_resume_claimed` |
 | Change status output fields | `query.rs::handle_status` |
 | Change model resolution for TUI | `model.rs::handle_model`, `handle_chat_model` |

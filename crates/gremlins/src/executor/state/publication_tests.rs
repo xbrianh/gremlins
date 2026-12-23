@@ -22,6 +22,66 @@ fn read_definition(store: &dyn StateStore) -> Vec<u8> {
 }
 
 #[test]
+fn control_stop_updates_only_the_selected_orphan_checkpoint() {
+    use crate::executor::supervisor::{handle_stop, run_registry::RunRegistry};
+    use serde_json::json;
+
+    crate::test_support::with_sandbox(None, |_| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for filesystem in [false, true] {
+                let id = format!("orphan-stop-{}", secure_token_hex(8).unwrap());
+                let initial = json!({
+                    "id": id, "status": "running", "attempt": 3,
+                    "stage": "worker-progress", "cost": 99,
+                    "progress": {"completed": ["prepare"], "current": "work"}
+                });
+                let disk =
+                    FileSystemStateStore::create(&id, initial.as_object().unwrap(), false).unwrap();
+                let disk_before = disk.read_checkpoint().unwrap();
+                let memory = MemoryStore::default();
+                assert_checkpoint_replaced(
+                    &memory,
+                    memory.read_checkpoint().unwrap().version(),
+                    initial.as_object().unwrap(),
+                );
+                let _registration = (!filesystem).then(|| register_memory(&id, &memory));
+                let selected: &dyn StateStore = if filesystem { &disk } else { &memory };
+                let (shutdown, _) = tokio::sync::watch::channel(false);
+                let registry = Arc::new(RunRegistry::new(shutdown));
+                let request = json!({"id": id});
+
+                assert_eq!(
+                    handle_stop(&request, &registry).await,
+                    json!({"type": "ok", "id": id, "status": "stopped",
+                        "message": "orphaned gremlin marked stopped"})
+                );
+                let stopped = selected.read_checkpoint().unwrap();
+                let mut expected = initial.as_object().unwrap().clone();
+                let stopped_object = stopped.decode_object().unwrap();
+                let ended_at = stopped_object["ended_at"].as_str().unwrap();
+                assert!(!ended_at.is_empty());
+                expected.insert("status".into(), json!("stopped"));
+                expected.insert("ended_at".into(), json!(ended_at));
+                assert_eq!(stopped_object, expected);
+                if !filesystem {
+                    assert_eq!(disk.read_checkpoint().unwrap().bytes(), disk_before.bytes());
+                }
+
+                assert_eq!(
+                    handle_stop(&request, &registry).await,
+                    json!({"type": "ok", "id": id, "status": "stopped",
+                        "message": "already terminal"})
+                );
+                assert_eq!(selected.read_checkpoint().unwrap().bytes(), stopped.bytes());
+                if !filesystem {
+                    assert_eq!(disk.read_checkpoint().unwrap().bytes(), disk_before.bytes());
+                }
+            }
+        });
+    });
+}
+
+#[test]
 fn rewind_selects_bindings_from_protected_source_outputs() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {

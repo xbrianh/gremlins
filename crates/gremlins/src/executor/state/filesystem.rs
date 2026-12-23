@@ -25,7 +25,7 @@ use crate::artifacts::uri::Uri;
 use crate::config;
 #[path = "pinned.rs"]
 pub(super) mod pinned;
-use super::contracts::DeletionCandidate;
+use super::contracts::{DeletionCandidate, EditableCheckpoint, ProtectedCheckpointEdit};
 use pinned::{Pin, TemporaryRoot};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -280,9 +280,34 @@ impl FileSystemStateStore {
 
     /// Open an existing store without writing, or return `None` when absent.
     pub(super) fn open_existing(gremlin_id: &str) -> Result<Option<Self>, StateError> {
-        validate_gremlin_id_format(gremlin_id)?;
-        Ok(existing_attempt_dir(gremlin_id)?
+        Ok(Self::select_existing(gremlin_id)?
             .map(|path| Self::selected(path, Some(gremlin_id.to_owned()))))
+    }
+
+    fn select_existing(gremlin_id: &str) -> Result<Option<PathBuf>, StateError> {
+        validate_gremlin_id_format(gremlin_id)?;
+        existing_attempt_dir(gremlin_id)
+    }
+
+    pub(super) fn open_checkpoint_edit(
+        gremlin_id: &str,
+    ) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
+        let Some(path) = Self::select_existing(gremlin_id)? else {
+            return Ok(None);
+        };
+        let store = Self {
+            writers: Default::default(),
+            root: StateRoot::Path(path),
+            authority: Arc::new(Err("checkpoint edit has no namespace authority".into())),
+            io: None,
+        };
+        Ok(store.into_checkpoint_edit())
+    }
+
+    pub(super) fn into_checkpoint_edit(self) -> Option<Box<dyn EditableCheckpoint>> {
+        self.state_file()
+            .is_file()
+            .then(|| Box::new(self) as Box<dyn EditableCheckpoint>)
     }
 
     /// Open a store from an explicit path (for callers that already have a
@@ -754,6 +779,40 @@ impl super::contracts::BindingStage for FileSystemBindingStage {
             writer,
             Box::new(child),
         ))
+    }
+}
+
+impl EditableCheckpoint for FileSystemStateStore {
+    fn read_snapshot(&self) -> Result<CheckpointSnapshot, StateError> {
+        self.read_checkpoint()
+    }
+
+    fn begin_edit(&self) -> Result<Box<dyn ProtectedCheckpointEdit + '_>, StateError> {
+        let path = self.state_file();
+        let lock = acquire_lock(&path)?;
+        let bytes = std::fs::read_to_string(&path)?.into_bytes();
+        Ok(Box::new(FileSystemCheckpointEdit {
+            path,
+            _lock: lock,
+            checkpoint: CheckpointSnapshot::from_bytes(bytes),
+        }))
+    }
+}
+
+struct FileSystemCheckpointEdit {
+    path: PathBuf,
+    _lock: std::fs::File,
+    checkpoint: CheckpointSnapshot,
+}
+
+impl ProtectedCheckpointEdit for FileSystemCheckpointEdit {
+    fn snapshot(&self) -> &CheckpointSnapshot {
+        &self.checkpoint
+    }
+
+    fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
+        let _: Map<String, Value> = serde_json::from_slice(bytes)?;
+        super::durable::atomic_write_bytes(&self.path, bytes)
     }
 }
 

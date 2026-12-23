@@ -130,6 +130,22 @@ impl CheckpointSnapshot {
     }
 }
 
+/// Raw observation and exclusive editing of one selected existing checkpoint.
+/// This narrow capability performs no recovery or backing reselection.
+pub(in crate::executor) trait EditableCheckpoint: Send + Sync {
+    fn read_snapshot(&self) -> Result<CheckpointSnapshot, StateError>;
+    fn begin_edit(&self) -> Result<Box<dyn ProtectedCheckpointEdit + '_>, StateError>;
+}
+
+/// A successful strict read paired with continuous writer protection.
+/// Never await or call the backing while held. Dropping publishes nothing;
+/// consuming installation validates an object and atomically installs its exact
+/// bytes, without a durability promise or a subsequent fallible operation.
+pub(in crate::executor) trait ProtectedCheckpointEdit {
+    fn snapshot(&self) -> &CheckpointSnapshot;
+    fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError>;
+}
+
 /// Opaque exact-content precondition, not authority or a backing locator.
 /// Equal bytes compare equal even after an intervening change and change back.
 /// Backends compare the bytes they yield, not caller formatting.

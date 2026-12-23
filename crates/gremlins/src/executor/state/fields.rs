@@ -1,6 +1,4 @@
-//! UTC timestamps and test-only field conversion.
-#[cfg(test)]
-use serde_json::Value;
+//! UTC timestamps.
 
 fn now_utc() -> libc::tm {
     let mut t: libc::time_t = 0;
@@ -24,16 +22,4 @@ pub fn now_stamp() -> String {
         tm.tm_min,
         tm.tm_sec,
     )
-}
-
-#[cfg(test)]
-pub(super) fn as_i64(v: &Value) -> i64 {
-    match v {
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .unwrap_or(0),
-        Value::String(s) => s.parse().unwrap_or(0),
-        _ => 0,
-    }
 }

@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-use super::contracts::{StateError, StateStore};
+use super::contracts::{EditableCheckpoint, StateError, StateStore};
 use super::filesystem::FileSystemStateStore;
 
 type Store = Box<dyn StateStore + Send + Sync>;
@@ -55,10 +55,21 @@ pub(in crate::executor) fn open(gremlin_id: &str) -> Result<Store, StateError> {
 /// Resolve existence using the backend's own identity selection, without reopening.
 pub(in crate::executor) fn open_existing(gremlin_id: &str) -> Result<Option<Store>, StateError> {
     #[cfg(test)]
-    if let Some(store) = open_registered(gremlin_id) {
-        return store.map(|store| store.map(RegisteredStore::erase));
+    if let Some(owned) = open_registered(gremlin_id) {
+        return Ok(owned?.map(RegisteredStore::erase));
     }
     Ok(FileSystemStateStore::open_existing(gremlin_id)?.map(|store| Box::new(store) as Store))
+}
+
+/// Select once, retaining only raw observation and protected existing-object editing.
+pub(in crate::executor) fn open_checkpoint_edit(
+    gremlin_id: &str,
+) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
+    #[cfg(test)]
+    if let Some(owned) = open_registered(gremlin_id) {
+        return Ok(owned?.and_then(RegisteredStore::editable));
+    }
+    FileSystemStateStore::open_checkpoint_edit(gremlin_id)
 }
 
 /// A test selection remains installed until its owner is dropped.
@@ -174,6 +185,13 @@ impl RegisteredStore {
         match self {
             Self::Filesystem(store) => Box::new(store),
             Self::Memory(store) => Box::new(store),
+        }
+    }
+
+    fn editable(self) -> Option<Box<dyn EditableCheckpoint>> {
+        match self {
+            Self::Filesystem(store) => store.into_checkpoint_edit(),
+            Self::Memory(store) => Some(Box::new(store)),
         }
     }
 

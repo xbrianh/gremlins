@@ -1011,7 +1011,24 @@ interactive handle, and exclusive `TerminalOwner`).
 `RunRegistry::claim_inactive_run(id)` on the owning `Arc` grants an exact-ID
 `InactiveRunClaim` after excluding live membership under the ID mutex. The registry
 alone constructs this non-cloneable token, retaining its issuing registry privately.
-Raw ID locks serialize stop but cannot authorize reconstruction.
+Raw ID locks cannot authorize reconstruction. Control stop uses
+`RunRegistry::stop_for_control`, which acquires one exact-ID gate before live
+removal. A removed run follows the existing terminal-owner cleanup path. Only
+failed removal proves inactivity: the registry binds that same gate and issuing
+Arc into an `InactiveRunClaim` and synchronously lends it to
+`Gremlin::stop_orphan_claimed`. No second lookup or gate acquisition intervenes.
+The opaque result retains the original gate through control's client reaping,
+notification and response construction; it exposes only a borrowed outcome.
+
+Persisted stop constructs no worker. Gremlin alone opens the selected ordinary
+checkpoint by claim identity through `state::open_checkpoint_edit`, observes raw
+state forgivingly, and accepts literal `done`/`stopped` only with a matching string
+ID, without acquiring a writer lock. Otherwise storage acquires continuous writer
+protection and strictly rereads the existing image; Gremlin validates identity,
+changes only `status` and `ended_at` on that latest object, and consumes the edit.
+Storage owns selection, exclusion and exact-byte atomic installation, without a
+durability promise, recovery or initialization. No marker, replay, reap or live
+notification belongs to persisted stop; control only translates its typed result.
 `Gremlin::open_claimed(&claim)` owns lazy writable reconstruction; read-only views
 and fresh creation remain separate. Callers keep the worker inside the claim's
 operation, including recovery reloads under the same claim. Snapshot, removal,

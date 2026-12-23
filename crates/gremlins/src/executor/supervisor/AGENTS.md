@@ -57,7 +57,7 @@ Writable reconstruction requires `Gremlin::open_claimed(&claim)`. The owning
 registry's `Arc` issues the non-cloneable `InactiveRunClaim` through
 `RunRegistry::claim_inactive_run(id)`, checking inactive membership while holding
 the exact ID mutex. The token privately retains both the guard and issuer; IDs
-and raw stop locks cannot authorize an open. Callers retain one claim through
+and raw ID locks cannot authorize an open. Callers retain one claim through
 snapshot/artifact publication, removal notification, resume registration, and
 recovery reloads, dropping stale workers before reopening.
 
@@ -197,7 +197,25 @@ and cancel-token identity and grants exclusion against stop; an ID alone is not
 authority. Stop cancels producers before waiting on the admitted-lifetime barrier,
 so blocked setup and execution can wake and release their lifetimes.
 
-Stop removes membership and takes its completion owner under the map write
+Control stop enters `RunRegistry::stop_for_control`, acquiring exactly one
+exact-ID gate before calling `stop_run` on the gate's key. A live result retains
+that gate through control's reaping, event and response construction. Only failed
+map removal proves inactivity: the registry immediately binds the same gate and
+issuing Arc into `InactiveRunClaim`, synchronously lends it to
+`Gremlin::stop_orphan_claimed`, then retains the original inner gate in the opaque
+result. No claim or writable backing escapes; no second lookup, reacquisition or
+extra cancellation point intervenes. Ordinary future/guard drop cancels the wait
+or releases authority. Direct live callers still use `stop_run`/`stop_and_reap`.
+
+Persisted stop uses only the claimed identity and the selected ordinary checkpoint.
+Gremlin owns literal terminal eligibility and matching string-ID checks; terminal
+reads need no writer lock. Nonterminal edits strictly reread under continuous
+storage protection, preserving the latest siblings while changing only status and
+end time. Storage owns selection and exact-byte atomic replacement, not lifecycle
+policy or durability here. This path has no worker, recovery, marker, live finish,
+model lookup, client reap or notification. Control only formats the typed outcome.
+
+Live stop removes membership and takes its completion owner under the map write
 lock, then releases the lock before cancelling/aborting and joining the active
 run task and joining admitted chat producers. Never join them under the map
 lock: completion callbacks also acquire it. Stop then stops table-owned commands.

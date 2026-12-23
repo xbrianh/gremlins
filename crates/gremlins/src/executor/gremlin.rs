@@ -75,6 +75,8 @@ pub(in crate::executor) use invocations::InvocationRegistration;
 mod fork;
 mod land;
 mod launch;
+mod orphan_stop;
+pub(in crate::executor) use orphan_stop::PersistedStop;
 mod progress;
 mod projection;
 #[cfg(test)]

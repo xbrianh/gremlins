@@ -16,8 +16,8 @@ use tokio::sync::{oneshot, watch, RwLock};
 use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::gremlin::{
-    validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, ResumeModelInput,
-    TerminalOwner,
+    validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop,
+    ResumeModelInput, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
 use crate::executor::state;
@@ -120,6 +120,23 @@ pub(crate) struct RunState {
 pub(crate) enum StoppedRun {
     Published { model: String },
     PublicationFailed { model: String, message: String },
+}
+
+/// Control observes the outcome but cannot extract the retained ID authority.
+pub(super) struct GuardedControlStop {
+    _claim: RunIdClaim,
+    outcome: ControlStop,
+}
+
+pub(super) enum ControlStop {
+    Live(StoppedRun),
+    Persisted(PersistedStop),
+}
+
+impl GuardedControlStop {
+    pub(super) fn outcome(&self) -> &ControlStop {
+        &self.outcome
+    }
 }
 
 // ── LaunchResult ──────────────────────────────────────────────────────
@@ -577,6 +594,26 @@ impl RunRegistry {
     }
 
     // ── Stop ────────────────────────────────────────────────────────────
+
+    /// Serialize live cleanup or an inactive persisted edit through control's reply.
+    pub(super) async fn stop_for_control(self: &Arc<Self>, id: &str) -> GuardedControlStop {
+        let claim = self.acquire_id_lock(id).await;
+        let (claim, outcome) = match self.stop_run(&claim.id).await {
+            Some(stopped) => (claim, ControlStop::Live(stopped)),
+            None => {
+                let inactive = InactiveRunClaim {
+                    claim,
+                    registry: Arc::clone(self),
+                };
+                let stopped = Gremlin::stop_orphan_claimed(&inactive);
+                (inactive.claim, ControlStop::Persisted(stopped))
+            }
+        };
+        GuardedControlStop {
+            _claim: claim,
+            outcome,
+        }
+    }
 
     /// Remove membership, cancel/join tasks and admitted turns, stop commands,
     /// flush accounting, drain writers/logs, then publish terminal state.

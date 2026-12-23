@@ -14,10 +14,9 @@ use crate::config;
 use crate::definition::StageSpec;
 use crate::definition::StaticDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind, RunLogLevel};
-use crate::executor::gremlin::{Gremlin, GremlinConfig, ResumeModelInput};
-use crate::executor::state;
+use crate::executor::gremlin::{Gremlin, GremlinConfig, PersistedStop, ResumeModelInput};
 
-use super::super::run_registry::{RunRegistry, StoppedRun};
+use super::super::run_registry::{ControlStop, RunRegistry, StoppedRun};
 use super::super::session_task::SessionTaskHandle;
 use super::super::{error_response, ok_response, valid_id, SessionRegistry};
 
@@ -255,58 +254,40 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
         Err(resp) => return resp,
     };
 
-    let _id_guard = registry.acquire_id_lock(id).await;
-
-    // The registry owns the run map: it removes the entry, cancels the task,
-    // publishes the terminal state and releases the log subscription. A
-    // `Some` reply means the id was live and the reap below is still ours.
-    let stopped = registry.stop_run(id).await;
-
-    if let Some(stopped) = stopped {
-        return match stopped {
-            StoppedRun::Published { model } => {
-                super::super::lifecycle::reap_client_for(id, &model);
-                emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
-                ok_response(serde_json::json!({"id": id, "status": "stopping"}))
-            }
-            StoppedRun::PublicationFailed { model, message } => {
-                super::super::lifecycle::reap_client_for(id, &model);
-                error_response(&message)
-            }
-        };
-    }
-
-    let state_store = match state::FileSystemStateStore::open(id) {
-        Ok(store) => store,
-        Err(_) => return error_response(&format!("unknown gremlin {id:?}")),
-    };
-    let state_dir = state_store.root_dir().to_path_buf();
-    let state_file = state_dir.join("state.json");
-    if state_file.is_file() {
-        let raw = state::read_state_json(Some(&state_file));
-        let status = raw.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        if status == "done" || status == "stopped" {
-            return ok_response(serde_json::json!({
+    let stopped = registry.stop_for_control(id).await;
+    match stopped.outcome() {
+        ControlStop::Live(StoppedRun::Published { model }) => {
+            super::super::lifecycle::reap_client_for(id, model);
+            emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
+            ok_response(serde_json::json!({"id": id, "status": "stopping"}))
+        }
+        ControlStop::Live(StoppedRun::PublicationFailed { model, message }) => {
+            super::super::lifecycle::reap_client_for(id, model);
+            error_response(message)
+        }
+        ControlStop::Persisted(PersistedStop::AlreadyDone | PersistedStop::AlreadyStopped) => {
+            let status = match stopped.outcome() {
+                ControlStop::Persisted(PersistedStop::AlreadyDone) => "done",
+                _ => "stopped",
+            };
+            ok_response(serde_json::json!({
                 "id": id,
                 "status": status,
                 "message": "already terminal"
-            }));
+            }))
         }
-        if let Err(e) = state::locked_update(&state_file, |data| {
-            data.insert("status".to_string(), Value::String("stopped".to_string()));
-            data.insert("ended_at".to_string(), Value::String(state::now_stamp()));
-        }) {
-            return error_response(&format!(
-                "failed to update state for orphaned gremlin {id}: {e}"
-            ));
-        }
-        return ok_response(serde_json::json!({
+        ControlStop::Persisted(PersistedStop::MarkedStopped) => ok_response(serde_json::json!({
             "id": id,
             "status": "stopped",
             "message": "orphaned gremlin marked stopped"
-        }));
+        })),
+        ControlStop::Persisted(PersistedStop::Unknown) => {
+            error_response(&format!("unknown gremlin {id:?}"))
+        }
+        ControlStop::Persisted(PersistedStop::UpdateFailed(error)) => error_response(&format!(
+            "failed to update state for orphaned gremlin {id}: {error}"
+        )),
     }
-    error_response(&format!("unknown gremlin {id:?}"))
 }
 
 // ---------------------------------------------------------------------------

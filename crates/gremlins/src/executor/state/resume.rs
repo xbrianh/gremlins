@@ -435,10 +435,10 @@ mod tests {
                 assert_eq!(materialize_history(&store)["status"], "running");
                 assert_eq!(store.exists("finished"), fault == "terminal-marker");
                 // Worker patches do not invalidate the journal's commit evidence.
-                super::super::locked_update(&dir.path().join("state.json"), |state| {
-                    state.insert("cost".into(), json!(99));
-                })
-                .unwrap();
+                let snapshot = store.read_checkpoint().unwrap();
+                let mut state = snapshot.decode_object().unwrap();
+                state.insert("cost".into(), json!(99));
+                super::super::assert_checkpoint_replaced(&store, snapshot.version(), &state);
                 let committed = materialize_history(&store);
                 set_resume_write_failure(Some("terminal-marker"));
                 let recovery = store.recover_checkpoint();
@@ -770,11 +770,11 @@ mod tests {
             }
         );
 
-        super::super::locked_update(&dir.path().join("state.json"), |state| {
-            state.insert("cost".into(), json!(99));
-            state.insert("stage".into(), json!("worker-progress"));
-        })
-        .unwrap();
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut state = snapshot.decode_object().unwrap();
+        state.insert("cost".into(), json!(99));
+        state.insert("stage".into(), json!("worker-progress"));
+        super::super::assert_checkpoint_replaced(&store, snapshot.version(), &state);
         let updated = fs::read(dir.path().join("state.json")).unwrap();
         drop(store);
 
@@ -831,10 +831,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        super::super::locked_update(&dir.path().join("state.json"), |state| {
-            state.insert("cost".into(), json!(99));
-        })
-        .unwrap();
+        let snapshot = store.read_checkpoint().unwrap();
+        let mut state = snapshot.decode_object().unwrap();
+        state.insert("cost".into(), json!(99));
+        super::super::assert_checkpoint_replaced(&store, snapshot.version(), &state);
 
         assert_eq!(
             store.recover_checkpoint().unwrap(),

@@ -12,6 +12,7 @@ use super::contracts::{
     StateError, StateStore, StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX,
     STREAM_PART_SIZE,
 };
+use super::contracts::{EditableCheckpoint, ProtectedCheckpointEdit};
 use super::*;
 use crate::artifacts::uri::Uri;
 use std::sync::{Mutex, MutexGuard};
@@ -244,6 +245,36 @@ fn bounded_prefix(data: &MemoryData, slot: ReservedStream, end: u64) -> Result<&
         .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
     let end = usize::try_from(end).unwrap_or(usize::MAX).min(bytes.len());
     Ok(&bytes[..end])
+}
+
+impl EditableCheckpoint for MemoryStore {
+    fn read_snapshot(&self) -> Result<CheckpointSnapshot, StateError> {
+        self.read_checkpoint()
+    }
+
+    fn begin_edit(&self) -> Result<Box<dyn ProtectedCheckpointEdit + '_>, StateError> {
+        let data = self.0.lock().unwrap();
+        let checkpoint = data.checkpoint()?;
+        Ok(Box::new(MemoryCheckpointEdit { data, checkpoint }))
+    }
+}
+
+struct MemoryCheckpointEdit<'a> {
+    data: MutexGuard<'a, MemoryData>,
+    checkpoint: CheckpointSnapshot,
+}
+
+impl ProtectedCheckpointEdit for MemoryCheckpointEdit<'_> {
+    fn snapshot(&self) -> &CheckpointSnapshot {
+        &self.checkpoint
+    }
+
+    fn install(mut self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
+        let state: Map<String, Value> = serde_json::from_slice(bytes)?;
+        self.data.state = state;
+        self.data.checkpoint_encoding = Some(bytes.to_vec());
+        Ok(())
+    }
 }
 
 impl PreparedNamespace for MemoryStore {

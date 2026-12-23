@@ -48,7 +48,7 @@ use serde_json::{Map, Value};
 
 mod backend;
 pub(in crate::executor) use backend::{
-    create, open, open_candidates, open_existing, OpeningHandoff,
+    create, open, open_candidates, open_checkpoint_edit, open_existing, OpeningHandoff,
 };
 mod blob_names;
 pub(super) use blob_names::{
@@ -85,8 +85,8 @@ pub(crate) use durable::validate_resume_attempt;
 #[cfg(any(test, feature = "store-test-support"))]
 pub(crate) use durable::write_state;
 pub use durable::{
-    acquire_lock, acquire_lock_async, atomic_write_json, atomic_write_json_async, locked_update,
-    read_json_map, read_state_json,
+    acquire_lock, acquire_lock_async, atomic_write_json, atomic_write_json_async, read_json_map,
+    read_state_json,
 };
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
@@ -363,7 +363,6 @@ pub fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::contracts::{CheckpointWrite, StateError, StateStore, ACTIVE_INVOCATIONS};
-    use super::fields::as_i64;
     use super::*;
     use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::{
@@ -889,21 +888,6 @@ mod tests {
             assert!(state_dir.join("bail_a1.json").exists());
             stage_error_clear(store.as_ref(), "a1").unwrap();
             assert!(!state_dir.join("bail_a1.json").exists());
-        });
-    }
-
-    #[test]
-    fn locked_update_read_modify_write() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            locked_update(&sf, |data| {
-                let n = data.get("counter").map(as_i64).unwrap_or(0) + 1;
-                data.insert("counter".into(), Value::from(n));
-            })
-            .unwrap();
-            assert_eq!(read_state_json(Some(&sf)).get("counter").unwrap(), 1);
-            let state_dir = sf.parent().unwrap();
-            assert!(state_dir.join("state.json.lock").exists());
         });
     }
 

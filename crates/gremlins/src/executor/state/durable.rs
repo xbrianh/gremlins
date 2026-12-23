@@ -683,12 +683,16 @@ pub(crate) fn resume_write_failure(point: &str) -> std::io::Result<()> {
 }
 
 pub fn atomic_write_json(sf: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
+    atomic_write_bytes(sf, &serde_json::to_vec(data)?)
+}
+
+pub(super) fn atomic_write_bytes(sf: &Path, bytes: &[u8]) -> Result<(), StateError> {
     let name = sf
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("state.json");
     let tmp = sf.with_file_name(format!("{name}.{}.{}.tmp", std::process::id(), rand_hex(8)));
-    std::fs::write(&tmp, serde_json::to_string(data)?)?;
+    std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, sf)?;
     Ok(())
 }
@@ -707,17 +711,6 @@ pub async fn atomic_write_json_async(
     tokio::fs::write(&tmp, serde_json::to_string(data)?).await?;
     tokio::fs::rename(&tmp, sf).await?;
     Ok(())
-}
-
-/// Exclusive-lock, read, apply, atomically replace.
-pub fn locked_update(
-    sf: &Path,
-    apply: impl FnOnce(&mut Map<String, Value>),
-) -> Result<(), StateError> {
-    let _lock = acquire_lock(sf)?;
-    let mut data = read_json_map(sf)?;
-    apply(&mut data);
-    atomic_write_json(sf, &data)
 }
 
 /// Recursively copy `src` into `dst`, creating directories as needed.
