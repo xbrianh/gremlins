@@ -803,7 +803,7 @@ impl RunRegistry {
         notify_shutdown: bool,
         outcome: Option<oneshot::Sender<LaunchOutcome>>,
     ) -> String {
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let corr_id = CorrId::new().with_run(&id);
         let common = launch_common(self, &mut gremlin);
         let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
@@ -858,7 +858,7 @@ impl RunRegistry {
         claim: InactiveRunClaim,
         mut gremlin: Gremlin,
     ) -> Result<LaunchResult, crate::executor::RunError> {
-        if !Arc::ptr_eq(self, &claim.registry) || gremlin.id.as_str() != claim.id() {
+        if !Arc::ptr_eq(self, &claim.registry) || gremlin.id().as_str() != claim.id() {
             return Err(crate::executor::RunError::Message(
                 "child preparation authority does not match registration".into(),
             ));
@@ -940,7 +940,7 @@ impl RunRegistry {
         mut gremlin: Gremlin,
         cancel: Arc<CancelToken>,
     ) -> Gremlin {
-        assert_eq!(id, gremlin.id.as_str(), "chat registration id mismatch");
+        assert_eq!(id, gremlin.id().as_str(), "chat registration id mismatch");
         let corr_id = CorrId::new().with_run(&id);
         {
             let mut runs = self.runs.write().await;
@@ -1102,9 +1102,9 @@ fn has_active_producers(handle: &mut RunHandle) -> bool {
 fn apply_persisted_log_level(gremlin: &Gremlin) {
     let level = gremlin.persisted_log_level();
     if let Some(level) = level {
-        crate::events::set_run_log_level(&gremlin.id, level);
+        crate::events::set_run_log_level(gremlin.id(), level);
     } else {
-        crate::events::remove_run_log_level(&gremlin.id);
+        crate::events::remove_run_log_level(gremlin.id());
     }
 }
 
@@ -1303,7 +1303,7 @@ mod lifecycle_event_tests {
                 std::sync::Arc::new(crate::config::Config::default()),
             )
             .unwrap();
-            let id = gremlin.id.to_string();
+            let id = gremlin.id().to_string();
             let corr_id = CorrId::new().with_run(&id);
             let (subscription, mut events) = crate::events::subscribe_run(&id);
             let (shutdown_tx, _) = watch::channel(false);
@@ -1374,7 +1374,7 @@ mod accounting_barrier_tests {
         .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let cancel = CancelToken::new();
         let gremlin = registry
             .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
@@ -1468,7 +1468,7 @@ mod accounting_barrier_tests {
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let worker_a = make_worker();
-        let id = worker_a.id.to_string();
+        let id = worker_a.id().to_string();
         let cancel_a = CancelToken::new();
         let worker_a = registry
             .register_chat_gremlin(id.clone(), worker_a, cancel_a.clone())
@@ -1482,7 +1482,7 @@ mod accounting_barrier_tests {
             .await;
         drop(worker_a);
         let worker_b = make_worker();
-        assert_eq!(worker_b.id.as_str(), id);
+        assert_eq!(worker_b.id().as_str(), id);
         let cancel_b = CancelToken::new();
         let worker_b = registry
             .register_chat_gremlin(id.clone(), worker_b, cancel_b.clone())
@@ -1515,7 +1515,7 @@ mod accounting_barrier_tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let pin = crate::executor::state::AttemptPin::select(&id);
         gremlin.assert_attempt_pin(&pin);
         let publication = gremlin.bind_aborted_branch_publication();
@@ -1585,7 +1585,7 @@ mod accounting_barrier_tests {
         .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let _gremlin = registry
             .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
             .await;

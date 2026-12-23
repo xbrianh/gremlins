@@ -884,7 +884,7 @@ mod tests {
             std::sync::Arc::new(gremlins::config::Config::default()),
         )
         .unwrap();
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let fixture = capture_run_replay_log(&gremlin);
         let (mut follow, initial) = LogFollow::start(&id, None, Format::Text, None).unwrap();
         assert!(initial.is_empty());

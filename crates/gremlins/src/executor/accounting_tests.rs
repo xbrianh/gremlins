@@ -213,7 +213,7 @@ impl LedgerFixture {
 
 fn with_ledger_seed(initial: Value, body: impl FnOnce(LedgerFixture)) {
     let (_sandbox, gremlin) = GremlinBuilder::new([]).random_id().build();
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
     let pin = super::super::state::AttemptPin::select(&id);
     let (writer, selected_pin) = super::super::state::AttemptPin::accounting_writer(&id);
     assert_eq!(pin, selected_pin);

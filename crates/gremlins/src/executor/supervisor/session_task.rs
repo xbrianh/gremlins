@@ -930,7 +930,7 @@ async fn run_session_task(
                 // Pin registry membership through the synchronous parking commit.
                 let reinserted = if membership.is_some()
                     && state.owns_active_chat(&id)
-                    && gremlin.id.as_str() == id
+                    && gremlin.id().as_str() == id
                     && !state.chat_gremlins.contains_key(&id)
                 {
                     // Commit the session chat identity only once registration succeeds.
@@ -1185,7 +1185,7 @@ mod retirement_tests {
         .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let gremlin = registry
             .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
             .await;

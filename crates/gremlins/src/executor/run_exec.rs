@@ -50,7 +50,7 @@ pub(crate) async fn run_exec(
     prepared.artifact_dir = checkout.artifact_dir().to_path_buf();
     prepared.env = gremlin.env.clone();
     prepared.base_env = gremlin.runtime_config.base_process_env.clone();
-    prepared.gremlin_id = Some(gremlin.id.to_string());
+    prepared.gremlin_id = Some(gremlin.id().to_string());
     prepared.output_corr_id = invocation.corr_id();
 
     if !prepared.cmds.is_empty() {

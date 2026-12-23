@@ -29,7 +29,7 @@ impl Gremlin {
             .expect("decode agent fixture checkpoint");
         assert_eq!(
             candidate.get("id").and_then(Value::as_str),
-            Some(self.id.as_str())
+            Some(self.id().as_str())
         );
         match arrangement {
             AgentArrangement::Chat => {
@@ -106,7 +106,7 @@ impl Gremlin {
             .expect("decode agent fixture identity");
         assert_eq!(
             state.get("id").and_then(Value::as_str),
-            Some(self.id.as_str())
+            Some(self.id().as_str())
         );
         let uri =
             Uri::parse(&super::pipeline_conversation_uri(scope, path)).expect("agent fixture URI");
@@ -182,7 +182,7 @@ impl Gremlin {
             .expect("decode agent fixture identity");
         assert_eq!(
             state.get("id").and_then(Value::as_str),
-            Some(self.id.as_str())
+            Some(self.id().as_str())
         );
     }
 

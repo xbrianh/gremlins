@@ -113,7 +113,7 @@ impl Fixture {
         };
         let bus = Subscription::for_run(&g);
         let assert_invocations = Box::new(g.bind_active_invocations_assertion());
-        let trace = Trace::new(g.id.to_string(), Vec::new());
+        let trace = Trace::new(g.id().to_string(), Vec::new());
         Self {
             _sandbox: sandbox,
             gremlin: Some(g),
@@ -483,14 +483,14 @@ async fn sequence_paths_match_boundary_payloads_and_isolate_prefix_subscriptions
     let mut bus = Subscription::for_run(&g);
     let mut inspect = Subscription::new(
         CorrId::new()
-            .with_run(g.id.to_string())
+            .with_run(g.id().to_string())
             .with_stage("inspect"),
     );
     for _ in 0..2 {
         let node = g.definition.next_stage().await.unwrap();
         run_stage(&node, &mut g).await.unwrap();
     }
-    let events = Trace::new(g.id.to_string(), bus.drain());
+    let events = Trace::new(g.id().to_string(), bus.drain());
     events.pairs(&[
         (0, 3, "inspect", "sequence"),
         (1, 2, "inspect.plan", "exec"),

@@ -162,7 +162,7 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
     .unwrap();
     // Direct Gremlin::run does not start the supervisor's run-log writer.
     // Capture its public run subscription and encode the same LogRecord format.
-    let (_subscription, receiver) = gremlins::events::subscribe_run(run.id.as_str());
+    let (_subscription, receiver) = gremlins::events::subscribe_run(run.id().as_str());
     let gremlins::events::ReceiverHalf::Lossless(mut receiver) = receiver else {
         unreachable!()
     };

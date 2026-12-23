@@ -153,8 +153,8 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         unreachable!()
     };
     *model = Some(ModelURI::parse(spec).unwrap());
-    let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-    let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
+    let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent");
+    let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id().as_str());
     let observe = async {
         backend.bailed.notified().await;
         // The real interactive function has returned Bail, but the executor

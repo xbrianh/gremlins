@@ -289,7 +289,8 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
             .unwrap();
         chat.set_pending(prompt, &model, "Answer the operator.", None);
         let node = fixture.gremlin.definition.next_stage().await.unwrap();
-        let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
+        let invocation =
+            StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
         let result = fixture.execute(&node, &invocation).await;
         if prompt == CHAT_A {
             assert_contains(
@@ -342,7 +343,7 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
         .unwrap();
     chat.set_pending(CHAT_C, &model, "Answer the operator.", None);
     let node = fixture.gremlin.definition.next_stage().await.unwrap();
-    let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
+    let invocation = StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
     fixture.execute(&node, &invocation).await.unwrap();
     assert_eq!(
         backend.server_attempts.load(Ordering::Relaxed),
@@ -450,7 +451,8 @@ async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_d
         chat.set_pending(prompt, &model, "Answer the operator.", None);
         let node = chat.next_stage().await.unwrap();
         fixture.gremlin.definition = Box::new(chat.clone());
-        let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
+        let invocation =
+            StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
         fixture.execute(&node, &invocation).await.unwrap();
     }
     let requests = backend.requests.lock().unwrap();

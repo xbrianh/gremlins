@@ -193,8 +193,8 @@ async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
     use crate::events::{init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
 
     let (_sandbox, mut gremlin, stage) = fixture(group([agent("a", native(10), false)])).await;
-    let accounting = PinnedAccounting::open(gremlin.id.as_str());
-    let id = gremlin.id.to_string();
+    let accounting = PinnedAccounting::open(gremlin.id().as_str());
+    let id = gremlin.id().to_string();
     let (_observer, mut observed) = init_bus()
         .subscribe(SubscriberRegistration::lossless(
             CorrId::new().with_run(&id),
@@ -265,8 +265,8 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(supervisor::run_registry::RunRegistry::new(shutdown_tx));
     gremlin.runtime_config.registry = Some(registry.clone());
-    let accounting = PinnedAccounting::open(gremlin.id.as_str());
-    let id = gremlin.id.to_string();
+    let accounting = PinnedAccounting::open(gremlin.id().as_str());
+    let id = gremlin.id().to_string();
     gremlin.initialize_parallel_accounting_snapshot(&snapshot);
     let interrupted = async {
         gate.reached.notified().await;
@@ -334,11 +334,11 @@ async fn parent_commits_native_usage_while_child_is_still_gated() {
         false,
     )]))
     .await;
-    let accounting = PinnedAccounting::open(gremlin.id.as_str());
-    let id = gremlin.id.to_string();
+    let accounting = PinnedAccounting::open(gremlin.id().as_str());
+    let id = gremlin.id().to_string();
     let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = commits.clone();
-    let corr = crate::events::CorrId::new().with_run(gremlin.id.as_str());
+    let corr = crate::events::CorrId::new().with_run(gremlin.id().as_str());
     let expected = corr.clone();
     let (_subscription, _receiver) = crate::events::init_bus()
         .subscribe_filtered(
@@ -390,12 +390,12 @@ async fn failing_native_child_keeps_billed_usage_and_stage_row() {
         false,
     )]))
     .await;
-    let accounting = PinnedAccounting::open(gremlin.id.as_str());
+    let accounting = PinnedAccounting::open(gremlin.id().as_str());
     assert!(run(&stage, &mut gremlin).await.is_err());
     assert_projection(
         &accounting,
         15,
-        &[("bad", format!("{}.group.1.bad", gremlin.id))],
+        &[("bad", format!("{}.group.1.bad", gremlin.id()))],
     );
 }
 
@@ -418,7 +418,7 @@ async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
         .build()
         .unwrap();
     let (_sandbox, mut gremlin, stage) = fixture(outer).await;
-    let accounting = PinnedAccounting::open(gremlin.id.as_str());
+    let accounting = PinnedAccounting::open(gremlin.id().as_str());
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
         crate::executor::run::run_stage(&stage, &mut gremlin),
@@ -430,13 +430,13 @@ async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
         &accounting,
         30,
         &[
-            ("c", format!("{}.g.1.c", gremlin.id)),
-            ("c", format!("{}.g.2.c", gremlin.id)),
+            ("c", format!("{}.g.1.c", gremlin.id())),
+            ("c", format!("{}.g.2.c", gremlin.id())),
         ],
     );
     let rows = accounting.rows();
     for (ordinal, tokens) in [(1, 10), (2, 20)] {
-        let id = format!("{}.g.{ordinal}.c", gremlin.id);
+        let id = format!("{}.g.{ordinal}.c", gremlin.id());
         let row = rows.iter().find(|row| row["run_id"] == id).unwrap();
         assert_eq!(row["prompt_tokens"], tokens);
     }
@@ -462,7 +462,7 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
         .unwrap();
     let (_sandbox, mut gremlin, stage) = fixture(stage).await;
     gremlin.ensure_accounting().unwrap();
-    let accounting = PinnedAccounting::open(gremlin.id.as_str());
+    let accounting = PinnedAccounting::open(gremlin.id().as_str());
     let sabotage = async {
         gate.reached.notified().await;
         // Only the parent's WAL is unwritable; the child can still persist normally.

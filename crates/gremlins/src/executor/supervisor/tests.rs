@@ -701,7 +701,7 @@ async fn removal_waits_for_claim_runs_cleanup_and_publishes_once() {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let registered_id = registered.id.to_string();
+    let registered_id = registered.id().to_string();
     let registered = registry
         .register_chat_gremlin(registered_id.clone(), registered, super::CancelToken::new())
         .await;
@@ -769,7 +769,7 @@ async fn handle_artifact_reads_live_run_map_store() {
 
     let gremlin =
         crate::executor::gremlin::Gremlin::arrange_registered_artifact_chat(&project_root).await;
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
     let live_display = gremlin.status_view().state_dir.display().to_string();
 
     // Register the gremlin so the actor installs a live run-map entry, then
@@ -1006,7 +1006,7 @@ async fn chat_launch_persists_state_log_and_artifacts_after_drop() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    assert_eq!(gremlin.id.as_str(), "chat-persist");
+    assert_eq!(gremlin.id().as_str(), "chat-persist");
     let assert_persisted = gremlin.arrange_chat_launch_persistence().await;
     drop(gremlin);
 
@@ -1078,7 +1078,7 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
     let gremlin = actor_tx
         .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
         .await;
@@ -1166,7 +1166,7 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
         Message::assistant("short answer"),
     ];
     let assert_history = gremlin.arrange_short_chat(&original).await;
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
     let gremlin = registry
         .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
         .await;

@@ -101,7 +101,7 @@ async fn saved_scripts_init_to_completion_uses_snapshot_and_makes_nonexec_runnab
     }
     scripts(&fixture, "original");
     let run = init(&fixture);
-    let id = run.id.to_string();
+    let id = run.id().to_string();
     scripts(&fixture, "project-edited");
     let result = run.run(None).await.into_outcome();
     assert_eq!(result.unwrap(), 0);
@@ -117,7 +117,7 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
     }
     scripts(&fixture, "original");
     let run = init(&fixture);
-    let id = run.id.to_string();
+    let id = run.id().to_string();
     let result = run.run(None).await.into_outcome();
     assert!(result.is_err());
     assert!(GremlinView::from(&id).unwrap().is_finished());
@@ -159,7 +159,7 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
     }
     scripts(&fixture, "parent-saved");
     let mut parent = init(&fixture);
-    let id = parent.id.to_string();
+    let id = parent.id().to_string();
     let (registry, _shutdown) = registry();
     parent.runtime_config.registry = Some(registry.clone());
     scripts(&fixture, "project-edited");

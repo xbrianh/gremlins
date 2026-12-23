@@ -53,7 +53,7 @@ async fn execute(gremlin: &mut Gremlin, spec: &str) {
             .build()
             .unwrap(),
     );
-    let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
+    let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent");
     run_agent(&node, gremlin, &invocation, None, None)
         .await
         .unwrap();

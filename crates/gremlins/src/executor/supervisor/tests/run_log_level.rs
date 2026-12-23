@@ -256,7 +256,7 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
     gremlin.arrange_running_resume();
     let (registry, _shutdown) = spawn_test_actor().await;
     let resume_guard = registry.acquire_id_lock(&id).await;

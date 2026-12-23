@@ -69,13 +69,13 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
 #[tokio::test]
 async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
     let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
-    let child_id = format!("{}.new", parent.id);
+    let child_id = format!("{}.new", parent.id());
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
     let mut child = parent
         .fork_with_context(
             &claim,
-            parent.id.as_str(),
+            parent.id().as_str(),
             "group",
             "target",
             None,
@@ -118,13 +118,13 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let source_claim = registry
-        .claim_inactive_run(&format!("{}.old", parent.id))
+        .claim_inactive_run(&format!("{}.old", parent.id()))
         .await
         .unwrap();
     let source = parent
         .fork_with_context(
             &source_claim,
-            parent.id.as_str(),
+            parent.id().as_str(),
             "group",
             "target",
             None,
@@ -147,12 +147,12 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     .await
     .unwrap();
     let competing_rewind = source.competing_rewind(keep);
-    let child_id = format!("{}.new", parent.id);
+    let child_id = format!("{}.new", parent.id());
     let claim = registry.claim_inactive_run(&child_id).await.unwrap();
     let mut child = parent
         .fork_with_context(
             &claim,
-            parent.id.as_str(),
+            parent.id().as_str(),
             "group",
             "target",
             None,
@@ -187,7 +187,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let assert_source_unchanged = competing_rewind.await;
     let (assert_rejected, assert_admitted) = child.assert_rewind_admission_checkpoint();
     let other_claim = registry
-        .claim_inactive_run(&format!("{}.other", parent.id))
+        .claim_inactive_run(&format!("{}.other", parent.id()))
         .await
         .unwrap();
     assert!(child
@@ -210,7 +210,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     child.assert_artifact_text(keep, "source").await;
     assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
     assert_source_unchanged(&source);
-    let latest = GremlinView::from(source.id.as_str()).unwrap();
+    let latest = GremlinView::from(source.id().as_str()).unwrap();
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     child.mutate_selected_rewind_child().await;
     let selected = GremlinView::from(&child_id).unwrap();

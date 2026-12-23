@@ -213,7 +213,7 @@ async fn launch_initialized_with_outcome(
         return error_response(&format!("failed to persist launch options: {error}"));
     }
 
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
 
     registry
         .launch_run_with_outcome(

@@ -646,15 +646,11 @@ fn load_definition_snapshot(
     let bytes = gremlin.selected_definition_bytes(snapshot).map_err(|e| {
         format!(
             "gremlin {}: failed to read definition snapshot: {e}",
-            gremlin.id.as_str()
+            gremlin.id()
         )
     })?;
-    StaticDefinition::from_expanded_bytes(&bytes, None, None).map_err(|e| {
-        format!(
-            "gremlin {}: invalid definition snapshot: {e}",
-            gremlin.id.as_str()
-        )
-    })
+    StaticDefinition::from_expanded_bytes(&bytes, None, None)
+        .map_err(|e| format!("gremlin {}: invalid definition snapshot: {e}", gremlin.id()))
 }
 
 fn prepare_resume_model(

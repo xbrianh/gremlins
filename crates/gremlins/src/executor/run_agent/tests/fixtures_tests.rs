@@ -59,7 +59,7 @@ pub(super) fn request_backend(turns: usize) -> Arc<RequestBackend> {
 }
 
 pub(super) async fn execute_node(fixture: &mut RunFixture, node: &ExecutorStage) {
-    let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
+    let invocation = StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
     fixture.execute(node, &invocation).await.unwrap();
 }
 

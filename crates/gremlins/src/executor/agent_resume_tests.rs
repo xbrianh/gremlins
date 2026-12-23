@@ -103,7 +103,7 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
             .await;
     }
     gremlin.cancel_token = Some(crate::clients::cancel::CancelToken::new());
-    let invocation = StageInvocation::enter(gremlin.id.as_str(), "outer/inner/check", "agent");
+    let invocation = StageInvocation::enter(gremlin.id().as_str(), "outer/inner/check", "agent");
     let result = run_agent(&node, &mut gremlin, &invocation, None, None).await;
     if save {
         assert!(matches!(result, Err(RunError::Cancelled)), "{result:?}");
@@ -149,7 +149,8 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         ("1~outer~2~inner~3", "different/inner/check"),
     ] {
         gremlin.arrange_agent_attempt_cursor("review-new", scope, if scoped { path } else { "" });
-        let invocation = StageInvocation::enter(gremlin.id.as_str(), "outer/inner/check", "agent");
+        let invocation =
+            StageInvocation::enter(gremlin.id().as_str(), "outer/inner/check", "agent");
         let error = run_agent(&node, &mut gremlin, &invocation, None, None)
             .await
             .unwrap_err();

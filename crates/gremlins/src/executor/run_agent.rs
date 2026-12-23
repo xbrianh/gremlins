@@ -231,7 +231,7 @@ pub(crate) async fn run_agent_with_client(
             if !required_uris.is_empty() {
                 artifact_check = Some(crate::executor::dsl_done::dsl_artifact_check(
                     crate::executor::dsl_done::ArtifactParams {
-                        run_id: gremlin.id.to_string(),
+                        run_id: gremlin.id().to_string(),
                         pending_scopes: registry.pending_scopes(),
                         env: gremlin.env.clone(),
                         checkout_root: artifact_dir.canonicalize()?,
@@ -253,7 +253,7 @@ pub(crate) async fn run_agent_with_client(
         gremlin
             .usage_ledger()
             .map_err(|error| RunError::Message(format!("session_chat usage journal: {error}")))?
-            .conversational_records(gremlin.id.as_str())
+            .conversational_records(gremlin.id().as_str())
     } else {
         Vec::new()
     };
@@ -291,7 +291,7 @@ pub(crate) async fn run_agent_with_client(
         expected_artifact_paths: Vec::new(),
         done: done_assessment,
         system_prompt: Some(system_prompt),
-        gremlin_id: Some(gremlin.id.to_string()),
+        gremlin_id: Some(gremlin.id().to_string()),
         base_env: None,
         allow_all: prepared.allow_all,
         task_models,
@@ -323,7 +323,7 @@ pub(crate) async fn run_agent_with_client(
     log::debug!(
         "agent stage '{}' (gremlin={}): invoking client.run (model={})",
         prepared.name,
-        gremlin.id.as_str(),
+        gremlin.id(),
         params.model.as_deref().unwrap_or("default")
     );
 
@@ -620,7 +620,7 @@ mod tests {
             registry.clone(),
             None,
         );
-        let id = fixture.gremlin.id.to_string();
+        let id = fixture.gremlin.id().to_string();
         let assert_compacted = fixture.gremlin.bind_agent_compacted_chat_assertion(
             serde_json::from_value(interrupted["retained_content"].clone()).unwrap(),
             SUMMARY,
@@ -732,7 +732,7 @@ mod tests {
                 *model = Some(ModelURI::parse(spec).unwrap());
             }
             let invocation = StageInvocation::enter(
-                self.gremlin.id.as_str(),
+                self.gremlin.id().as_str(),
                 &crate::executor::stage_boundary::stage_path(&[], node.name()),
                 "agent",
             );
@@ -810,7 +810,7 @@ mod tests {
         let records = gremlin
             .usage_ledger()
             .unwrap()
-            .conversational_records(gremlin.id.as_str());
+            .conversational_records(gremlin.id().as_str());
         records
             .iter()
             .filter_map(|record| record.usage.prompt_tokens)
@@ -947,7 +947,7 @@ mod tests {
                 }
                 _ => {}
             }
-            let run_id = fixture.gremlin.id.to_string();
+            let run_id = fixture.gremlin.id().to_string();
             crate::events::set_run_log_level(&run_id, crate::events::RunLogLevel::Off);
             let result = crate::executor::run::run_stage(&node, &mut fixture.gremlin).await;
             crate::events::remove_run_log_level(&run_id);
@@ -1224,7 +1224,7 @@ mod tests {
                 );
                 let events = usage_events(&fixture.rx.drain());
                 let inputs = &gremlin.execution_inputs;
-                let id = gremlin.id.as_str();
+                let id = gremlin.id().as_str();
                 let pending = inputs.resolve(id, &invocation.stage_run_id, Some(node.name()));
                 assert!(
                     pending.is_none(),
@@ -1292,7 +1292,7 @@ mod tests {
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         fixture.backend("anthropic/session-chat-corrupt-history", backend.clone());
         let accounting = crate::executor::accounting_test_support::PinnedAccounting::open(
-            fixture.gremlin.id.as_str(),
+            fixture.gremlin.id().as_str(),
         );
         accounting.corrupt_journal();
         let error = fixture.run(1).await.unwrap_err();
@@ -1436,7 +1436,7 @@ mod tests {
         install_backend(&spec, backend.clone());
         let node = gremlin.definition.next_stage().await.unwrap();
         let invocation = StageInvocation::enter(
-            gremlin.id.as_str(),
+            gremlin.id().as_str(),
             &crate::executor::stage_boundary::stage_path(&[], node.name()),
             "agent",
         );

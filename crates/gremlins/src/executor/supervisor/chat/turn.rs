@@ -85,7 +85,7 @@ async fn spawn_chat_gremlin_inner(
         gremlin.clear_stale_active_invocations();
     }
 
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
     let cancel = CancelToken::new();
     let finished = Arc::new(AtomicBool::new(false));
     let (prompt_tx, prompt_rx) = mpsc::channel::<PromptMsg>(1);

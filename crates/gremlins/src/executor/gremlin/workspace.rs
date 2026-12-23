@@ -735,8 +735,8 @@ mod shell_tests {
         use crate::events::{subscribe_run, EventKind};
 
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = AttemptPin::select(worker.id.as_str());
-        let id = worker.id.to_string();
+        let pin = AttemptPin::select(worker.id().as_str());
+        let id = worker.id().to_string();
         let (_subscription, mut rx) = subscribe_run(&id);
         let command = format!(
             "for ((i=0; i<4096; i++)); do printf 'out-%s\\n' \"$i\"; done; \
@@ -815,7 +815,7 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_resolves_env_vars_in_command_line() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = AttemptPin::select(worker.id.as_str());
+        let pin = AttemptPin::select(worker.id().as_str());
 
         let mut substitution_env = HashMap::new();
         substitution_env.insert("GREMLINS_INPUT".to_string(), "/tmp/input.md".to_string());
@@ -839,7 +839,7 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_writes_header_and_footer() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = AttemptPin::select(worker.id.as_str());
+        let pin = AttemptPin::select(worker.id().as_str());
 
         let prepared = make_prepared("hello", vec!["echo UNIQUE_OUTPUT_MARKER"]);
         let writer = worker.exec_log_writer(&prepared.name).await;
@@ -888,7 +888,7 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_footer_shows_nonzero_exit_code() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = AttemptPin::select(worker.id.as_str());
+        let pin = AttemptPin::select(worker.id().as_str());
 
         let prepared = make_prepared("failing", vec!["exit 42"]);
 
@@ -906,7 +906,7 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_repeated_invocations_append() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = AttemptPin::select(worker.id.as_str());
+        let pin = AttemptPin::select(worker.id().as_str());
 
         let prepared1 = make_prepared("repeat", vec!["echo RUN_ONE"]);
         let prepared2 = make_prepared("repeat", vec!["echo RUN_TWO"]);
@@ -936,7 +936,7 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_succeeds_when_log_dir_cannot_be_created() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = AttemptPin::select(worker.id.as_str());
+        let pin = AttemptPin::select(worker.id().as_str());
         pin.obstruct_command_logs();
 
         let prepared = make_prepared("resilient", vec!["echo still-works"]);
@@ -950,7 +950,7 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_sanitizes_dangerous_stage_name() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = AttemptPin::select(worker.id.as_str());
+        let pin = AttemptPin::select(worker.id().as_str());
 
         let prepared = make_prepared("../../../etc/passwd", vec!["echo ok"]);
         let writer = worker.exec_log_writer(&prepared.name).await;

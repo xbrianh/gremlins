@@ -424,7 +424,7 @@ async fn run_producer(
         ChatGptBackend::build_with(spec.model(), &HashMap::new(), &IndexMap::new(), transport)
             .unwrap();
     install_test_backend(&spec.to_string(), backend);
-    let (_subscription, mut events) = subscribe_run(gremlin.id.as_str());
+    let (_subscription, mut events) = subscribe_run(gremlin.id().as_str());
     let result = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
         .await
         .expect("producer timed out");
@@ -547,7 +547,7 @@ async fn drive(
         ChatGptBackend::build_with(spec.model(), &HashMap::new(), &IndexMap::new(), transport)
             .unwrap();
     install_test_backend(&spec.to_string(), backend);
-    let (_subscription, mut events) = subscribe_run(gremlin.id.as_str());
+    let (_subscription, mut events) = subscribe_run(gremlin.id().as_str());
     let result = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
         .await
         .expect("run timed out")

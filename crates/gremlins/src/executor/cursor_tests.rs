@@ -109,7 +109,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     {
         let execution = run_stage(&stage, &mut gremlin);
         tokio::pin!(execution);
@@ -191,7 +191,7 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     let execution = run_stage(&stage, &mut gremlin);
     tokio::pin!(execution);
     tokio::select! {
@@ -270,7 +270,7 @@ async fn nested_repeat_cursor_records_iteration_and_zero_based_child() {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     {
         let execution = run_stage(&stage, &mut gremlin);
         tokio::pin!(execution);
@@ -313,7 +313,7 @@ async fn duplicate_publication(agent: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     assert!(run_stage(&stage, &mut gremlin).await.is_err());
     let keys = view.artifact_keys().await;
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
@@ -358,7 +358,7 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(15), run_stage(&stage, &mut gremlin))
             .await
@@ -431,7 +431,7 @@ async fn retrying_failed_agent_publishes_outputs_and_completes_cursor() {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     let result = run_stage(&stage, &mut gremlin).await;
     assert!(
         matches!(result, Err(super::RunError::StageFailed { .. })),

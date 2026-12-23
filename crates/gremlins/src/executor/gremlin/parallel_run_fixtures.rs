@@ -22,7 +22,7 @@ impl Gremlin {
             .expect("decode parallel fixture checkpoint");
         assert_eq!(
             candidate.get("id").and_then(Value::as_str),
-            Some(self.id.as_str())
+            Some(self.id().as_str())
         );
         candidate.insert("attempt".into(), serde_json::json!("entirely-new-attempt"));
         let bytes = serde_json::to_vec(&candidate).unwrap();

@@ -68,7 +68,7 @@ async fn stage(run: &mut Gremlin, name: &str) -> Result<(), super::RunError> {
             .build()
             .unwrap(),
     );
-    let invocation = StageInvocation::enter(run.id.as_str(), name, "agent");
+    let invocation = StageInvocation::enter(run.id().as_str(), name, "agent");
     run_agent(&node, run, &invocation, None, None).await
 }
 

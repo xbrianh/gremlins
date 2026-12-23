@@ -99,7 +99,7 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
         finish: finish.clone(),
     });
     install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
     let (_guard, mut rx) = crate::events::subscribe_run(&id);
     let observe = async {
         started.notified().await;

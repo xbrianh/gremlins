@@ -56,7 +56,7 @@ impl StageInvocation {
     #[cfg(test)]
     pub(crate) fn new(worker: &Gremlin, name: &str, stage_type: &str, turn: Option<&str>) -> Self {
         Self::new_inner(
-            worker.id.as_str(),
+            worker.id().as_str(),
             name,
             stage_type,
             turn,
@@ -76,7 +76,7 @@ impl StageInvocation {
             .then_some(model)
             .flatten();
         Self::new_inner(
-            worker.id.as_str(),
+            worker.id().as_str(),
             name,
             stage.stage_type(),
             turn,

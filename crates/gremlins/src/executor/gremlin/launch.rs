@@ -458,7 +458,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn assert_chat_project_root(&self, expected: &str) {
-        let pin = state::AttemptPin::select(&self.id);
+        let pin = state::AttemptPin::select(self.id());
         pin.assert_worker_backing(self.state.as_ref());
         pin.assert_recorded_project_root(expected);
     }

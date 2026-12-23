@@ -98,7 +98,7 @@ fn register_compaction_route(
     let stage_run_id = uuid::Uuid::new_v4().to_string();
     gremlin.ensure_accounting()?;
     Ok(CorrId::new()
-        .with_run(gremlin.id.as_str())
+        .with_run(gremlin.id().as_str())
         .with_stage("compact")
         .with_stage_run_id(stage_run_id))
 }
@@ -327,7 +327,7 @@ mod tests {
             .random_id()
             .build();
         let evidence =
-            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id.as_str());
+            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str());
         // A prior chat turn left the collector live.
         let collector = gremlin.ensure_accounting().unwrap();
         let corr = register_compaction_route(&mut gremlin).unwrap();

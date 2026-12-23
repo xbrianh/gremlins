@@ -104,13 +104,13 @@ async fn regression(nested: bool) {
         .unwrap();
     let definition = GremlinBuilder::new([program, counted(root, "top_tail")]).into_definition();
     // Fork gives the parent the same durable definition/context snapshot as its children.
-    let id = format!("{}.program", seed.id);
+    let id = format!("{}.program", seed.id());
     let registry = seed.runtime_config.registry.clone().unwrap();
     let claim = registry.claim_inactive_run(&id).await.unwrap();
     let mut parent = seed
         .fork_with_context(
             &claim,
-            seed.id.as_str(),
+            seed.id().as_str(),
             "fixture",
             "program",
             None,
@@ -390,13 +390,13 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     let definition = GremlinBuilder::new([group])
         .model("openai/parallel-resume-rejected")
         .into_definition();
-    let id = format!("{}.program", seed.id);
+    let id = format!("{}.program", seed.id());
     let registry = seed.runtime_config.registry.clone().unwrap();
     let initial_claim = registry.claim_inactive_run(&id).await.unwrap();
     let mut parent = seed
         .fork_with_context(
             &initial_claim,
-            seed.id.as_str(),
+            seed.id().as_str(),
             "fixture",
             "program",
             None,

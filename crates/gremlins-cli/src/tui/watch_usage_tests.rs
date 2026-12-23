@@ -96,7 +96,7 @@ impl Fixture {
             std::sync::Arc::new(gremlins::config::Config::default()),
         )
         .unwrap();
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let view = GremlinView::from(&id).unwrap();
         let child = format!("{id}.fork.1.worker");
         let mut tree = StageTree::new(id.clone());
@@ -194,7 +194,7 @@ impl Fixture {
 
     fn apply(&mut self, usage: WatchUsage) {
         self.app
-            .apply_watch_usage(true, &self.gremlin.id.to_string(), Ok(usage));
+            .apply_watch_usage(true, self.gremlin.id().as_str(), Ok(usage));
     }
 
     fn pushed(&mut self, run: &str, usage: RunUsage) {
@@ -248,7 +248,7 @@ fn task_log(run: &str, id: &str, outcome: Option<TaskOutcome>) -> LogRecord {
 fn task_usage_is_inclusive_and_survives_completion() {
     with_sandbox(|| {
         let mut f = execution_fixture();
-        let id = f.gremlin.id.to_string();
+        let id = f.gremlin.id().to_string();
         f.tree()
             .observe_record(&boundary(&id, "loop.work", "a", "agent", true));
         for (task, tokens) in [("1.aaaa", 100), ("1.aaaa.3.bbbb", 10)] {
@@ -338,7 +338,7 @@ fn boundary(run: &str, path: &str, invocation: &str, kind: &str, active: bool) -
 fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
     with_sandbox(|| {
         let mut f = execution_fixture();
-        let id = f.gremlin.id.to_string();
+        let id = f.gremlin.id().to_string();
         for (invocation, active) in [("a", true), ("a", false), ("b", true)] {
             f.tree()
                 .observe_record(&boundary(&id, "loop.work", invocation, "agent", active));
@@ -402,7 +402,7 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             gremlins::config::init_global().unwrap();
             let mut f = execution_fixture();
-            let id = f.gremlin.id.to_string();
+            let id = f.gremlin.id().to_string();
             let definition = f.gremlin.definition_snapshot().unwrap();
             let mut records = Vec::new();
             for (path, invocation, kind, active) in [
@@ -629,7 +629,7 @@ fn rendered_usage(app: &App, width: u16) -> Vec<String> {
 fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     with_sandbox(|| {
         let mut f = execution_fixture();
-        let id = f.gremlin.id.to_string();
+        let id = f.gremlin.id().to_string();
         f.tree()
             .observe_record(&boundary(&id, "loop.work", "a", "agent", true));
         let task = task_log(&id, "1.aaaa", None);
@@ -765,7 +765,7 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
 fn parallel_total_includes_both_children_and_its_own_usage() {
     with_sandbox(|| {
         let mut f = Fixture::new();
-        let id = f.gremlin.id.to_string();
+        let id = f.gremlin.id().to_string();
         let right = format!("{id}.fork.1.right");
         f.tree().observe_record(&bus_record(
             &right,
@@ -794,7 +794,7 @@ fn parallel_total_includes_both_children_and_its_own_usage() {
 fn child_stage_paths_do_not_leak_into_unrelated_parent_rows() {
     with_sandbox(|| {
         let mut f = Fixture::new();
-        let id = f.gremlin.id.to_string();
+        let id = f.gremlin.id().to_string();
         f.commit(&id, "inspect.agent", "parent", 100);
         f.commit(&f.child, "inspect.agent", "child", 800);
         f.apply(f.read());
@@ -811,7 +811,7 @@ fn child_stage_paths_do_not_leak_into_unrelated_parent_rows() {
 fn descendant_commit_refreshes_and_stale_snapshot_cannot_regress_rows() {
     with_sandbox(|| {
         let mut f = Fixture::new();
-        let id = f.gremlin.id.to_string();
+        let id = f.gremlin.id().to_string();
         f.commit(&id, "inspect.agent", "a", 12000);
         assert!(f.tree().take_usage_request().is_some());
         let stale = f.read();
@@ -844,7 +844,7 @@ fn switched_follow_subscription_and_closed_results_are_dropped() {
     with_sandbox(|| {
         for mode in ["follow", "subscription", "closed"] {
             let mut f = Fixture::new();
-            let id = f.gremlin.id.to_string();
+            let id = f.gremlin.id().to_string();
             f.commit(&id, "inspect.agent", "a", 12000);
             assert!(f.tree().take_usage_request().is_some());
             let result = f.read();
@@ -879,7 +879,7 @@ fn switched_follow_subscription_and_closed_results_are_dropped() {
 fn failed_read_preserves_totals_and_releases_inflight_request() {
     with_sandbox(|| {
         let mut f = Fixture::new();
-        let id = f.gremlin.id.to_string();
+        let id = f.gremlin.id().to_string();
         f.commit(&id, "inspect.agent", "a", 12000);
         assert!(f.tree().take_usage_request().is_some());
         f.apply(f.read());

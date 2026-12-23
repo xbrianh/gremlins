@@ -87,7 +87,7 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     let mut gremlin = reopen(&seed, stages.clone(), root);
     let stage = next(&mut gremlin).await;
     interrupt(&stage, &mut gremlin, root, 2).await;
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     let cursor = view.saved_cursor();
     assert_eq!(cursor["child_index"], 1);
     assert_eq!(cursor["child"]["iteration"], 2);
@@ -165,7 +165,7 @@ async fn reopening_between_top_stages_retains_completed_root_without_replaying_i
     let mut gremlin = reopen(&seed, stages.clone(), root);
     let stage = next(&mut gremlin).await;
     run_stage(&stage, &mut gremlin).await.unwrap();
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     let completed = view.saved_cursor();
     assert_eq!(completed["name"], "first_root");
     assert_eq!(completed["done"], true);
@@ -174,7 +174,7 @@ async fn reopening_between_top_stages_retains_completed_root_without_replaying_i
     assert_eq!(count(root, "second_root"), 0);
 
     let resumed = reopen(&gremlin, stages, root);
-    let id = resumed.id.to_string();
+    let id = resumed.id().to_string();
     assert_eq!(resumed.resume_cursor.as_ref(), Some(&completed));
     assert_eq!(resumed.run(None).await.into_outcome().unwrap(), 0);
     assert_eq!(count(root, "first_child"), 1);
@@ -217,7 +217,7 @@ async fn committed_last_child_boundary_finishes_parent_without_replaying_child()
     run_stage(&sibling, &mut resumed).await.unwrap();
     assert_eq!(count(root, "child"), 1);
     assert_eq!(count(root, "sibling"), 1);
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     assert!(view
         .artifact_keys()
         .await
@@ -242,7 +242,7 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
     let stage = next(&mut fresh).await;
     run_stage(&stage, &mut fresh).await.unwrap();
     assert_eq!(count(root, "child"), 0);
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     assert_eq!(view.saved_cursor()["done"], true);
 
     fresh
@@ -282,7 +282,7 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "child"), 0);
-    let view = GremlinView::from(seed.id.as_str()).unwrap();
+    let view = GremlinView::from(seed.id().as_str()).unwrap();
     assert_eq!(view.saved_cursor()["done"], true);
 
     let mut pending = frame;
@@ -321,7 +321,7 @@ async fn admitted_exec_retry_runs_even_after_guard_is_registered() {
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "runs"), 2);
-    let view = GremlinView::from(seed.id.as_str()).unwrap();
+    let view = GremlinView::from(seed.id().as_str()).unwrap();
     assert_eq!(view.saved_cursor()["done"], true);
 }
 
@@ -413,7 +413,7 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     assert_eq!(count(root, "consumer"), 0);
     assert_eq!(count(root, "before"), 1);
     assert_eq!(count(root, "after"), 0);
-    let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     let cursor = view.saved_cursor();
     assert_eq!(cursor["child_index"], 1);
     assert_eq!(cursor["child"]["name"], "consumer");

@@ -292,7 +292,7 @@ mod tests {
     fn concurrent_registrations_preserve_siblings() {
         let (_sandbox, worker) = GremlinBuilder::new([]).build();
         let backing = worker.state.clone();
-        let id = worker.id.as_str();
+        let id = worker.id().as_str();
         let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for index in 0..8 {
@@ -330,7 +330,7 @@ mod tests {
         let (_sandbox, worker) = GremlinBuilder::new([]).build();
         let backing = worker.state.clone();
         let (owner, observed) =
-            InvocationOwner::observe(backing.clone(), worker.id.as_str()).unwrap();
+            InvocationOwner::observe(backing.clone(), worker.id().as_str()).unwrap();
         let mut competing = observed.tree.clone();
         competing.insert(
             ACTIVE_INVOCATIONS.into(),
@@ -366,7 +366,7 @@ mod tests {
         assert_eq!(tree["journal_boundary"], competing["journal_boundary"]);
 
         let (reset_owner, before_reset) =
-            InvocationOwner::observe(backing.clone(), worker.id.as_str()).unwrap();
+            InvocationOwner::observe(backing.clone(), worker.id().as_str()).unwrap();
         let reset_map = before_reset.tree.get(ACTIVE_INVOCATIONS).cloned();
         let mut replacement = before_reset.tree.clone();
         replacement

@@ -14,7 +14,7 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
 
     let sandbox = Sandbox::with_config(None);
     let (gremlin, source, original) = launch_fixture(&sandbox);
-    let id = gremlin.id.to_string();
+    let id = gremlin.id().to_string();
     gremlin.arrange_terminal_snapshot();
     let pin = state::AttemptPin::select(&id);
     gremlin.assert_attempt_pin(&pin);

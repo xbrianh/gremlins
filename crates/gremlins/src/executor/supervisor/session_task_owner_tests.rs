@@ -429,7 +429,7 @@ async fn nested_stage_input_requires_exact_path() {
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let claim = registry
-        .claim_inactive_run(gremlin.id.as_str())
+        .claim_inactive_run(gremlin.id().as_str())
         .await
         .unwrap();
     let launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();

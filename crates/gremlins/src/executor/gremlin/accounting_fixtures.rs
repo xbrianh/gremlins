@@ -80,7 +80,7 @@ impl Gremlin {
         line: String,
     ) {
         let store = self.state.clone();
-        let log = RunLog::start(store.clone(), self.id.to_string(), None);
+        let log = RunLog::start(store.clone(), self.id().to_string(), None);
         let mut journal = NativeJournal::load(store.clone()).await.unwrap();
         assert!(journal
             .prepare(store.clone(), record, line.as_bytes())

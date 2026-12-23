@@ -530,7 +530,7 @@ struct ExecutedRun {
 impl Gremlin {
     /// Construct a fresh run-only correlation envelope for the current scope.
     fn run_corr_id(&self) -> CorrId {
-        CorrId::new().with_run(self.id.as_str())
+        CorrId::new().with_run(self.id().as_str())
     }
 
     fn stage_corr_id(&self, stage: &ExecutorStage) -> CorrId {
@@ -705,7 +705,7 @@ impl Gremlin {
             .cloned()
             .and_then(|model| crate::clients::client::Client::from_uri(model).ok())
         {
-            client.reap_all(self.id.as_str());
+            client.reap_all(self.id().as_str());
         }
 
         if accounting_result.is_ok() {
@@ -767,7 +767,7 @@ mod tests {
 
         let (_sandbox, mut gremlin) = stage_fixture([]);
         assert!(gremlin.run_log.is_none());
-        let view = GremlinView::from(gremlin.id.as_str()).unwrap();
+        let view = GremlinView::from(gremlin.id().as_str()).unwrap();
         let (release, probe) = gremlin.arrange_cancelled_checkpoint_writer().await;
         let (exit, accounting) = gremlin.worker_cut(0).await;
         let mut finish = Box::pin(gremlin.finish(Ok(RunCompletion::Exit(0)), exit, accounting));
@@ -792,7 +792,7 @@ mod tests {
             .unwrap(),
         );
         let accounting =
-            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id.as_str());
+            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str());
         accounting.corrupt_journal();
 
         assert!(gremlin.run(None).await.into_outcome().is_err());
@@ -815,10 +815,10 @@ mod tests {
         gremlin.flush_accounting().await.unwrap();
         // Make checkpoint persistence fail even though the journal is cached.
         let accounting =
-            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id.as_str());
+            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str());
         accounting.obstruct_journal_checkpoint();
         let mut subscription = Subscription::for_run(&gremlin);
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let (exit, accounting) = gremlin.worker_cut(0).await;
         assert!(gremlin
             .finish(Ok(RunCompletion::Exit(0)), exit, accounting)
@@ -844,7 +844,7 @@ mod tests {
         gremlin.flush_accounting().await.unwrap();
         let mut subscription = Subscription::for_run(&gremlin);
 
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let corr = gremlin.run_corr_id();
         let (exit, accounting) = gremlin.worker_cut(0).await;
         gremlin
@@ -1062,8 +1062,8 @@ mod tests {
                 .unwrap(),
         ];
         let (_sandbox, gremlin) = stage_fixture(stages);
-        let id = gremlin.id.clone();
-        let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
+        let id = gremlin.id().clone();
+        let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id().as_str());
         assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
         let events = drain_events(&mut rx);
         let boundaries: Vec<_> = events
@@ -1101,7 +1101,7 @@ mod tests {
                 .unwrap(),
         ];
         let (_sandbox, gremlin) = stage_fixture(stages);
-        let run_corr = CorrId::new().with_run(gremlin.id.as_str());
+        let run_corr = CorrId::new().with_run(gremlin.id().as_str());
         let mut run_events = Subscription::new(run_corr.clone());
         let mut first_events = Subscription::new(run_corr.clone().with_stage("first"));
         let mut poll_events = Subscription::new(run_corr.clone().with_stage("poll"));
@@ -1176,7 +1176,7 @@ mod tests {
             ];
             let (_sandbox, gremlin) = stage_fixture(stages);
             gremlin.seed_run_done_artifact().await;
-            let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
+            let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id().as_str());
             assert!(gremlin.run(None).await.into_outcome().is_err());
             let events = drain_events(&mut rx);
             assert!(has_log(
@@ -1823,7 +1823,7 @@ test "{result}" = "{seed}" && printf '%s' "{result}" > {checked}
 "#;
         let (_sandbox, gremlin) =
             markdown_fixture(caller, &[("forward", forward), ("worker", worker)]);
-        let id = gremlin.id.clone();
+        let id = gremlin.id().clone();
         let result = gremlin.run(None).await;
         assert_eq!(result.outcome().as_ref().unwrap(), &0);
         for pass in 1..=2 {
@@ -1879,7 +1879,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 ```
 "#;
         let (sandbox, gremlin) = markdown_fixture(source, &[]);
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         gremlin.arrange_feedback_resume_paths();
         let result = gremlin.run(None).await.into_outcome();
@@ -1920,11 +1920,11 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         dispatch_first(&mut gremlin).await.unwrap();
 
         let events = drain_events(&mut event_rx);
-        let child_ids = parallel_child_starts(&events, gremlin.id.as_str(), "tick");
+        let child_ids = parallel_child_starts(&events, gremlin.id().as_str(), "tick");
         assert_eq!(
             child_ids,
             (1..=2)
-                .map(|ordinal| format!("{}.fanout.{ordinal}.tick", gremlin.id))
+                .map(|ordinal| format!("{}.fanout.{ordinal}.tick", gremlin.id()))
                 .collect::<Vec<_>>()
         );
         let cursor = gremlin.saved_cursor().unwrap();
@@ -1961,7 +1961,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     #[tokio::test]
     async fn run_walks_every_stage_and_writes_terminal_state() {
         let (_sandbox, gremlin) = stage_fixture([exec("one", "true"), exec("two", "true")]);
-        let id = gremlin.id.clone();
+        let id = gremlin.id().clone();
         let pin = AttemptPin::select(id.as_str());
 
         assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 0);
@@ -1986,7 +1986,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         gremlin.initialize_run_definition();
         gremlin.definition = Box::new(StaticDefinition::stub());
 
-        let id = gremlin.id.clone();
+        let id = gremlin.id().clone();
         let pin = AttemptPin::select(id.as_str());
         let result = gremlin.run(None).await;
         assert_contains(
@@ -2039,7 +2039,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     #[tokio::test]
     async fn run_records_a_bail_and_returns_one() {
         let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
-        let id = gremlin.id.clone();
+        let id = gremlin.id().clone();
         let pin = AttemptPin::select(id.as_str());
         assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
         let status = fresh_pinned_view(id.as_str(), &pin).status_view();
@@ -2056,7 +2056,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         // must appear in the child's own log and in the parent relay channel.
         let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
 
-        let id = gremlin.id.clone();
+        let id = gremlin.id().clone();
         let pin = AttemptPin::select(id.as_str());
         // Subscribe to the event bus before running so we see the Bail and log lines.
         let (_event_sub, mut event_rx) = crate::events::subscribe_all();
@@ -2118,11 +2118,11 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     #[tokio::test]
     async fn run_exec_only_resume_reconciles_interrupted_native_accounting() {
         let (sandbox, gremlin) = stage_fixture([exec("resume", "touch resumed.marker")]);
-        let accounting = PinnedAccounting::open(gremlin.id.as_str());
+        let accounting = PinnedAccounting::open(gremlin.id().as_str());
         let interrupt = accounting.arrange_projection_interruption();
         let record = crate::executor::accounting::UsageRecord {
             corr_id: CorrId::new()
-                .with_run(gremlin.id.as_str())
+                .with_run(gremlin.id().as_str())
                 .with_stage("pipeline.agent")
                 .with_stage_run_id("interrupted-execution")
                 .with_turn(1),
@@ -2166,7 +2166,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         // child identity on resume, independently of the stage attempt.
         let stages = [parallel([exec("good", "true"), exec("bad", "false")])];
         let (_sandbox, gremlin) = stage_fixture(stages);
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let pin = AttemptPin::select(&id);
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         gremlin.arrange_parallel_retry_project_root();
@@ -2293,7 +2293,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     #[tokio::test]
     async fn run_propagates_a_non_bail_failure() {
         let (_sandbox, gremlin) = broken_fixture();
-        let id = gremlin.id.clone();
+        let id = gremlin.id().clone();
         let pin = AttemptPin::select(id.as_str());
 
         assert_stage_failed(gremlin.run(None).await.into_outcome(), "broken");
@@ -2310,7 +2310,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn run_fails_the_bootstrap_and_records_a_bail() {
         let (sandbox, gremlin) = bootstrap_fixture(exec("never", "touch never.marker"), "exit 5");
         let worktree = sandbox.path().join("worktree");
-        let id = gremlin.id.clone();
+        let id = gremlin.id().clone();
         let pin = AttemptPin::select(id.as_str());
 
         assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
@@ -2389,7 +2389,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let id = gremlin.id.clone();
+        let id = gremlin.id().clone();
         let result = gremlin.run(None).await;
         let code = result.into_outcome().unwrap();
         let status = GremlinView::from(id.as_str()).unwrap().status_view();

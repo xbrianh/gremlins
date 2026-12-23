@@ -16,7 +16,7 @@ use crate::test_support::Subscription;
 
 impl Subscription {
     pub(crate) fn for_run(gremlin: &Gremlin) -> Self {
-        Self::new(crate::events::CorrId::new().with_run(gremlin.id.as_str()))
+        Self::new(crate::events::CorrId::new().with_run(gremlin.id().as_str()))
     }
 }
 
@@ -104,7 +104,7 @@ impl GremlinBuilder {
         seed: &Gremlin,
         project_root: PathBuf,
     ) -> Gremlin {
-        self.id = seed.id.to_string();
+        self.id = seed.id().to_string();
         let store = super::discovery::required(&self.id).expect("fixture state must open");
         let checkpoint = store
             .read_checkpoint()

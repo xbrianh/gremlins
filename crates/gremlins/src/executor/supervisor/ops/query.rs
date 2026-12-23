@@ -71,7 +71,7 @@ mod query_tests {
     async fn registry_view_keeps_running_even_when_persisted_status_is_terminal() {
         let sandbox = Sandbox::new();
         let (gremlin, _, _) = launch_fixture(&sandbox);
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         gremlin.arrange_succeeded_query();
         let state_location = gremlin.status_view().state_dir.display().to_string();
         let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -106,7 +106,7 @@ mod query_tests {
     async fn status_reports_dead_persisted_process_as_orphan_unless_tracked() {
         let sandbox = Sandbox::new();
         let (gremlin, _, _) = launch_fixture(&sandbox);
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let mut child = std::process::Command::new("sh")
             .args(["-c", "exit 0"])
             .spawn()

@@ -44,7 +44,7 @@ fn install(script: &ScriptedModel) -> String {
 #[tokio::test]
 async fn markdown_pre_tool_use_exit_two_blocks_bash_but_run_can_finish() {
     let (sandbox, mut run) = GremlinBuilder::new([]).random_id().build();
-    let id = run.id.to_string();
+    let id = run.id().to_string();
     let side_effect = sandbox.join("must-not-exist");
     let script = ScriptedModel::from_turns(
         "markdown-blocked-bash",
@@ -85,7 +85,7 @@ async fn markdown_pre_tool_use_exit_two_blocks_bash_but_run_can_finish() {
 #[tokio::test]
 async fn markdown_broken_hook_in_task_fails_run_without_retry_and_cancels_sibling() {
     let (sandbox, mut run) = GremlinBuilder::new([]).random_id().build();
-    let id = run.id.to_string();
+    let id = run.id().to_string();
     let side_effect = sandbox.join("worker-must-not-exist");
     let worker_started = Arc::new(Notify::new());
     let sibling_started = Arc::new(Notify::new());

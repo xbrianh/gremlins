@@ -517,7 +517,7 @@ impl RuntimeConfig {
 
 /// The writable runtime handle for one gremlin run.
 pub struct Gremlin {
-    pub id: GremlinId,
+    id: GremlinId,
     /// Where the definition source lives, resolved at construction time but not
     /// read until [`Gremlin::init_runtime`]. `None` means no definition could be
     /// located — a handle that reaches `init_runtime` without one is an error.
@@ -651,7 +651,7 @@ impl Gremlin {
         let mut candidate = checkpoint
             .decode_object()
             .expect("decode fixture checkpoint");
-        assert_eq!(candidate["id"].as_str(), Some(self.id.as_str()));
+        assert_eq!(candidate["id"].as_str(), Some(self.id().as_str()));
         for key in removals {
             candidate.remove(*key);
         }
@@ -894,6 +894,11 @@ fn recorded_model_label(store: &dyn StateStore) -> Option<String> {
 }
 
 impl Gremlin {
+    /// Borrow this worker's fixed identity, not authority to open a run.
+    pub fn id(&self) -> &GremlinId {
+        &self.id
+    }
+
     pub(in crate::executor) async fn effective_chat_model(
         session_key: &str,
         parked: Option<&Self>,
@@ -2001,7 +2006,7 @@ mod tests {
 
         assert!(!view.is_finished());
         assert_eq!(view.exit_code(), None);
-        Gremlin::publish_terminal_state(gremlin.id.as_str(), gremlin.state.as_ref(), 17).unwrap();
+        Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 17).unwrap();
         assert!(view.is_finished());
         assert_eq!(view.exit_code(), Some(17));
         let other = GremlinBuilder::new([]).stub().id("gr-other-reader").at(
@@ -2012,7 +2017,7 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         let other_claim = registry
-            .claim_inactive_run(other.id.as_str())
+            .claim_inactive_run(other.id().as_str())
             .await
             .unwrap();
         assert!(gremlin.admit_relaunch_claimed(&other_claim).is_err());
@@ -2021,7 +2026,7 @@ mod tests {
             "a different run's claim must preserve completion"
         );
         let claim = registry
-            .claim_inactive_run(gremlin.id.as_str())
+            .claim_inactive_run(gremlin.id().as_str())
             .await
             .unwrap();
         gremlin.admit_relaunch_claimed(&claim).unwrap();
@@ -2547,7 +2552,7 @@ mod tests {
             .unwrap()
             .decode_object()
             .unwrap();
-        assert_eq!(raw["id"], gremlin.id.as_str());
+        assert_eq!(raw["id"], gremlin.id().as_str());
         assert_eq!(raw["status"], "running");
         assert_eq!(raw["pid"].as_i64().unwrap(), std::process::id() as i64);
         assert!(raw["definition_path"]
@@ -2567,7 +2572,7 @@ mod tests {
         // Lazy init is what fills in the runtime fields.
         gremlin.init_runtime(None).await.unwrap();
         assert_eq!(gremlin.definition.name(), "demo");
-        assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id.as_str());
+        assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id().as_str());
         assert!(gremlin
             .status_view()
             .artifact_dir()
@@ -2592,7 +2597,7 @@ mod tests {
     #[tokio::test]
     async fn create_then_claimed_open_roundtrips() {
         let (_fx, mut launched) = git_fixture!(false);
-        let id = launched.id.to_string();
+        let id = launched.id().to_string();
         let scratchpad = launched.scratchpad.path().to_path_buf();
         let state_display = launched.status_view().state_dir.display().to_string();
         let project_root = launched.project_root.clone();
@@ -2606,7 +2611,7 @@ mod tests {
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         let claim = registry.claim_inactive_run(&id).await.unwrap();
         let mut opened = Gremlin::open_claimed(&claim).unwrap();
-        assert_eq!(opened.id.as_str(), id);
+        assert_eq!(opened.id().as_str(), id);
         assert_eq!(opened.scratchpad.path(), scratchpad);
         assert_eq!(
             opened.status_view().state_dir.display().to_string(),
@@ -2660,7 +2665,7 @@ mod tests {
         log::set_max_level(log::LevelFilter::Warn);
         let fx = git_fixture!();
         let created = init_definition(&fx, "gr-purge1234", &load_definition(&fx), false).unwrap();
-        let id = created.id.to_string();
+        let id = created.id().to_string();
         let workdir = workspace_path(&created);
         let scratchpad = created.ensure_scratchpad().unwrap();
         let attempt = state::AttemptPin::select(&id);
@@ -2685,7 +2690,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn claimed_open_then_run_triggers_lazy_init() {
         let (fx, launched) = git_fixture!(false);
-        let id = launched.id.to_string();
+        let id = launched.id().to_string();
         let assert_revision_retained = definition_read::assert_launch_revision_retained(&launched);
         let attempt = state::AttemptPin::select(&id);
         attempt.assert_worker_backing(launched.state.as_ref());
@@ -2737,11 +2742,11 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         let claim = registry.claim_inactive_run("gr-clean-child").await.unwrap();
-        let child = fork_grouped_child(&parent, &claim, parent.id.as_str(), "", "", branch).await;
+        let child = fork_grouped_child(&parent, &claim, parent.id().as_str(), "", "", branch).await;
         let snapshot = definition_snapshot(&child);
         assert!(snapshot["land"].get("land_cmds").is_none());
         assert_eq!(snapshot["land"]["clean_cmds"].as_array().unwrap().len(), 1);
-        let id = child.id.to_string();
+        let id = child.id().to_string();
         drop(child);
         drop(claim);
 
@@ -3186,13 +3191,13 @@ mod tests {
             (config::work_root(), "workdir"),
         ] {
             assert!(
-                !root.join(gremlin.id.as_str()).exists(),
+                !root.join(gremlin.id().as_str()).exists(),
                 "no {label} under config root"
             );
         }
 
         // A live temporary run is not discoverable through persisted state.
-        assert!(GremlinView::from(gremlin.id.as_str()).is_err());
+        assert!(GremlinView::from(gremlin.id().as_str()).is_err());
 
         // Drop the gremlin — TempDirs clean up.
         drop(gremlin);

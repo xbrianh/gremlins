@@ -189,11 +189,11 @@ impl<'a> ParallelGroup<'a> {
                     let child_name = entry.0.first_stage_name().to_owned();
                     let child_id = match &entry.1 {
                         Either::Left(_) => {
-                            child_id(gremlin.id.as_str(), group_name, ordinal, &child_name)
+                            child_id(gremlin.id().as_str(), group_name, ordinal, &child_name)
                         }
                         Either::Right((id, _)) => id.clone(),
                     };
-                    if child_id == gremlin.id.as_str() {
+                    if child_id == gremlin.id().as_str() {
                         return Err(RunError::Message(format!(
                             "parallel branch '{child_name}' has invalid parent target '{child_id}'"
                         )));
@@ -372,7 +372,7 @@ impl<'a> ParallelGroup<'a> {
         let mut child = gremlin
             .fork_with_context(
                 claim,
-                gremlin.id.as_str(),
+                gremlin.id().as_str(),
                 group_name,
                 child_name,
                 None,
@@ -386,7 +386,7 @@ impl<'a> ParallelGroup<'a> {
             .run_fork_cmds(
                 child_id,
                 child_name,
-                gremlin.id.as_str(),
+                gremlin.id().as_str(),
                 group_name,
                 child.workdir.as_ref().unwrap().path(),
                 fork.map(|f| f.cmds.as_slice()),
@@ -933,7 +933,7 @@ mod tests {
             .build()
             .unwrap()];
         let (_sandbox, mut gremlin, mut stage) = fixture(stages).await;
-        let id = child_id(gremlin.id.as_str(), "group", 1, "a");
+        let id = child_id(gremlin.id().as_str(), "group", 1, "a");
 
         assert!(run_group(&stage, &mut gremlin).await.is_err());
         let cursor = gremlin.saved_cursor().unwrap();
@@ -966,7 +966,7 @@ mod tests {
     }
 
     fn assert_child_workspace(gremlin: &Gremlin, name: &str, retained: bool) {
-        let id = child_id(gremlin.id.as_str(), "group", 1, name);
+        let id = child_id(gremlin.id().as_str(), "group", 1, name);
         let child = GremlinView::from(&id).unwrap();
         let workdir = &child.status_view().workdir;
         assert!(!workdir.as_os_str().is_empty());
@@ -1177,7 +1177,7 @@ mod tests {
             .unwrap()];
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
         let registry = gremlin.runtime_config.registry.clone().unwrap();
-        let id = child_id(gremlin.id.as_str(), "group", 1, "writer");
+        let id = child_id(gremlin.id().as_str(), "group", 1, "writer");
         let claim = registry.claim_inactive_run(&id).await.unwrap();
         {
             let dispatch = run_group(&stage, &mut gremlin);
@@ -1297,7 +1297,7 @@ mod tests {
             ))
             .unwrap();
         let claim = registry
-            .claim_inactive_run(gremlin.id.as_str())
+            .claim_inactive_run(gremlin.id().as_str())
             .await
             .unwrap();
         let launched = registry.launch_claimed_child(claim, gremlin).await.unwrap();
@@ -1420,7 +1420,7 @@ mod tests {
 
         let lines = descendant_lines(
             &mut parent_log_rx,
-            gremlin.id.as_str(),
+            gremlin.id().as_str(),
             &[".group.1.a ", ".group.1.bad "],
         )
         .await;
@@ -1451,8 +1451,12 @@ mod tests {
         let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_err(), "expected failing child, got Ok");
 
-        let lines =
-            descendant_lines(&mut parent_log_rx, gremlin.id.as_str(), &[".group.1.bad "]).await;
+        let lines = descendant_lines(
+            &mut parent_log_rx,
+            gremlin.id().as_str(),
+            &[".group.1.bad "],
+        )
+        .await;
 
         // Descendant events preserve the raw, un-timestamped payload.
         // Routing adds no synthetic parent events or payload prefixes.
@@ -1477,7 +1481,7 @@ mod tests {
 
         // Failed children keep their state for forensics; their own log file
         // must stay unprefixed and timestamped.
-        let child_log = persisted_log_text(&child_id(gremlin.id.as_str(), "group", 1, "bad"));
+        let child_log = persisted_log_text(&child_id(gremlin.id().as_str(), "group", 1, "bad"));
         assert!(
             child_log.contains("exec: running"),
             "child log should contain its own log lines: {child_log}"

@@ -66,6 +66,14 @@ operation; snapshot refresh uses the same serialization. The registry alone
 constructs claims, binding the exact map key to the owned mutex guard after
 releasing the lock-table lock before waiting.
 
+`Gremlin::id() -> &GremlinId` borrows the worker's fixed construction identity,
+paired with its backing for the worker's lifetime. The borrowed validated value
+is not authority to open a run, an inactive-run claim, or live registration
+identity. The registry alone owns claims, gate exclusion and registration identity.
+At registration, it checks independently supplied IDs against the worker’s ID.
+For a child, the receiving registry also verifies that it issued the claim itself.
+Live operations retain their registration-identity checks.
+
 Writable reconstruction requires `Gremlin::open_claimed(&claim)`. The owning
 registry's `Arc` issues the non-cloneable `InactiveRunClaim` through
 `RunRegistry::claim_inactive_run(id)`, checking inactive membership while holding

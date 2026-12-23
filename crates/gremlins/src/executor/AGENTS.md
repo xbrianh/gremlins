@@ -80,6 +80,14 @@ selection are separate and unchanged. The TUI owns matching and presentation.
 
 ### Gremlin lifecycle
 
+`Gremlin` owns its validated identity paired with its backing for the worker's
+lifetime. `Gremlin::id() -> &GremlinId` lends that fixed value for observation;
+it grants neither mutation nor authority to open a run. Validation proves ID
+syntax only. Writable reopen requires a registry-issued `InactiveRunClaim`;
+the registry alone owns claims, gate exclusion and live registration identity.
+Parallel child selection and event/client consumers borrow the worker's identity,
+while child construction derives destination identity from its existing claim.
+
 - `Gremlin::init` validates before reserving a fresh pipeline identity through
   executor-only `state::create_first_entry`. Storage validates the component and
   exclusively creates the first directory; Gremlin alone generates candidates and

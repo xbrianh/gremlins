@@ -2749,7 +2749,7 @@ mod tests {
     fn land_definition_reads_initialized_gremlin_snapshot() {
         let sandbox = LandSandbox::new();
         let gremlin = sandbox.gremlin(true);
-        let preparation = LandPreparation::open(&gremlin.id).unwrap();
+        let preparation = LandPreparation::open(gremlin.id()).unwrap();
         let bytes = preparation.definition_bytes().unwrap();
         assert!(StaticDefinition::from_expanded_bytes(&bytes, None, None)
             .unwrap()
@@ -2818,7 +2818,7 @@ mod tests {
         }))
         .unwrap();
         let gremlin = sandbox.gremlin_with_definition(&bytes);
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let run_result = runtime.block_on(gremlin.run(None));
         run_result.outcome().as_ref().unwrap();
@@ -2901,7 +2901,7 @@ mod tests {
         }))
         .unwrap();
         let gremlin = sandbox.gremlin_with_definition(&bytes);
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let run_result = runtime.block_on(gremlin.run(None));
         run_result.outcome().as_ref().unwrap();
@@ -2956,7 +2956,7 @@ mod tests {
         }))
         .unwrap();
         let gremlin = sandbox.gremlin_with_definition(&bytes);
-        let id = gremlin.id.to_string();
+        let id = gremlin.id().to_string();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(gremlin.run(None)).into_outcome().unwrap();
         runtime.block_on(land(&id)).unwrap();

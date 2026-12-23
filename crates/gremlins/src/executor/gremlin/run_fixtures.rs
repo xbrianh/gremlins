@@ -23,7 +23,7 @@ impl Gremlin {
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
         assert_eq!(
             candidate.get("id").and_then(Value::as_str),
-            Some(self.id.as_str())
+            Some(self.id().as_str())
         );
         candidate.insert("parent_id".into(), Value::from(parent_id));
         let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
