@@ -620,7 +620,9 @@ pub trait LockedNamespace: Send {
     /// Propagate failures and preserve short reads for the caller to detect.
     fn read_prefix(&mut self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError>;
 
-    /// Validate a complete object and install the supplied checkpoint bytes exactly.
+    /// Transfer this protection and borrowed inputs to a single-use opaque handoff.
+    /// Gremlin alone authorizes its physical continuation; dropping publishes nothing.
+    /// Promotion validates and installs the supplied checkpoint bytes exactly.
     /// Read the strict physical base once during staging, even for empty or supplied-only
     /// instructions: absence is empty; malformed data and read failures are errors.
     /// Never merge checkpoint overrides into this base. Process instructions in order,
@@ -629,12 +631,17 @@ pub trait LockedNamespace: Send {
     /// Select once from the still-current source and return precisely the complete,
     /// independent successor backing. No suspension or fallible work is permitted
     /// between selection and return. Failure before selection leaves it unchanged.
-    async fn publish(
+    fn begin_successor<'a>(
         self: Box<Self>,
-        selections: &[BindingSelection],
-        checkpoint: &[u8],
-        companions: &NamespaceCompanions,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
+        selections: &'a [BindingSelection],
+        checkpoint: &'a [u8],
+        companions: &'a NamespaceCompanions,
+    ) -> Result<
+        crate::executor::protected_publication::SuccessorPublication<'a>,
+        Box<dyn std::error::Error>,
+    >
+    where
+        Self: 'a;
 }
 
 /// Whether `data_uri` points to a filesystem path that can be copied.
@@ -978,17 +985,18 @@ pub trait StateStore: Send + Sync + Debug {
     /// Wrappers forward unchanged; reservation carries no path or publication policy.
     async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError>;
 
-    /// Conditionally publish a complete checkpoint and its assigned immutable payload.
-    /// Under one writer lock, refuse pending recovery, validate the selected attempt,
-    /// compare the exact checkpoint version and validate physical predecessors before
+    /// Begin a single-use protected handoff for a complete checkpoint and payload.
+    /// Under one writer lock, refuse pending recovery before yielding observations.
+    /// Gremlin alone authorizes the protected identity winner; installation then
+    /// compares the exact checkpoint version and validates physical predecessors before
     /// writing anything. A conflict changes nothing and does not consume recovery.
     /// The supplied checkpoint bytes are installed unchanged; storage never replans.
     /// Success includes durable retirement of the optional reserved deletion. Errors
     /// may be indeterminate or committed and must never be retried implicitly.
-    fn replace_checkpoint_durable(
-        &self,
-        replacement: &DurableCheckpointReplacement,
-    ) -> Result<CheckpointWrite, StateError>;
+    fn begin_durable_replacement<'a>(
+        &'a self,
+        replacement: &'a DurableCheckpointReplacement,
+    ) -> Result<crate::executor::protected_publication::DurablePublication<'a>, StateError>;
 
     /// Settle interrupted durable checkpoint publication on this exact backing.
     /// `Recovered` invalidates observations predating recovery; errors imply

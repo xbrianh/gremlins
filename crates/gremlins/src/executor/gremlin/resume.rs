@@ -158,7 +158,8 @@ pub(in crate::executor) async fn publish_rewind(
             _ => Some(BindingSelection::Base { key: key.clone() }),
         })
         .collect();
-    namespace.publish(&selections, checkpoint, companions).await
+    let publication = namespace.begin_successor(&selections, checkpoint, companions)?;
+    Gremlin::publish_successor(publication).await
 }
 
 impl Gremlin {

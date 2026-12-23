@@ -86,10 +86,10 @@ fn publish(
         payload,
         deletion,
     );
-    match store
-        .replace_checkpoint_durable(&replacement)
-        .map_err(|error| error.to_string())?
-    {
+    let publication = store
+        .begin_durable_replacement(&replacement)
+        .map_err(|error| error.to_string())?;
+    match super::Gremlin::publish_durable(publication).map_err(|error| error.to_string())? {
         CheckpointWrite::Applied => Ok(()),
         CheckpointWrite::Conflict => Err(
             "resume conflict: checkpoint changed, a newer attempt exists or recovery is pending"

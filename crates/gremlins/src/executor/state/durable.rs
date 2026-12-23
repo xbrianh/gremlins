@@ -298,46 +298,6 @@ pub(super) fn strip_attempt_suffix(name: &str) -> Option<String> {
     }
 }
 
-/// Resolve the latest attempt directory for `gremlin_id` as the
-/// lexicographically largest valid `<gremlin_id>-NNNN` directory.
-///
-/// Scans the entire state root; only considers directories whose state.json
-/// records the matching gremlin id.
-pub(super) fn latest_attempt_dir(gremlin_id: &str) -> Result<PathBuf, StateError> {
-    existing_attempt_dir(gremlin_id)?
-        .ok_or_else(|| StateError::Other(format!("no state directory for {gremlin_id:?}")))
-}
-
-pub(super) fn recorded_attempt_id(directory: &Path) -> Option<String> {
-    read_state_json(Some(&directory.join("state.json")))
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn existing_attempt_dir(gremlin_id: &str) -> Result<Option<PathBuf>, StateError> {
-    // Scan all `<gremlin_id>-NNNN` directories and pick the
-    // lexicographically largest valid one. Only considers directories
-    // whose state.json contains the matching recorded gremlin id.
-    let mut best: Option<(String, PathBuf)> = None;
-
-    for (name, path) in physical_family(gremlin_id) {
-        // Verify the gremlin id recorded inside matches so that a
-        // stale or mis-planted directory is never selected, and so
-        // that gremlin ids that themselves end in four digits are not
-        // mistaken for attempt directories of a different gremlin.
-        let recorded_id = recorded_attempt_id(&path);
-        if recorded_id.as_deref() != Some(gremlin_id) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(best_name, _)| name > *best_name) {
-            best = Some((name, path));
-        }
-    }
-
-    Ok(best.map(|(_, path)| path))
-}
-
 fn physical_entries(
     admit: impl Fn(&str) -> bool + 'static,
 ) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
@@ -353,6 +313,19 @@ fn physical_entries(
         let path = entry.path();
         (path.is_dir() && path.join("state.json").is_file()).then_some((name, path))
     }))
+}
+
+pub(super) fn parent_is_state_root(dir: &Path) -> Result<bool, String> {
+    let root = match config::state_root().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    let parent = dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(parent.canonicalize().map_err(|error| error.to_string())? == root)
 }
 
 pub(super) fn physical_family(id: &str) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
@@ -417,34 +390,6 @@ pub(crate) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result
     std::fs::write(&tmp, serde_json::to_string(data)?)?;
     std::fs::rename(&tmp, &sf)?;
     Ok(())
-}
-
-pub(crate) fn validate_resume_attempt(dir: &Path) -> Result<bool, String> {
-    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
-        return Ok(true);
-    };
-    let Some(id) = strip_attempt_suffix(name) else {
-        return Ok(true);
-    };
-    let state = read_state_json(Some(&dir.join("state.json")));
-    // Arbitrary backend paths are not part of persisted attempt discovery.
-    if state.get("id").and_then(Value::as_str) != Some(id.as_str()) {
-        return Ok(true);
-    }
-    let root = match config::state_root().canonicalize() {
-        Ok(root) => root,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error.to_string()),
-    };
-    let parent = dir
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if parent.canonicalize().map_err(|error| error.to_string())? != root {
-        return Ok(true);
-    }
-    let selected = latest_attempt_dir(&id).map_err(|error| error.to_string())?;
-    Ok(selected.file_name() == dir.file_name())
 }
 
 fn lock_path(sf: &Path) -> PathBuf {

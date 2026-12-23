@@ -1,7 +1,10 @@
 //! Backend selection, creation and the public surface of storage modules.
 //!
-//! Gremlin owns run identity, ordinary attempt selection and retained worker backings;
-//! storage enumerates physical observations and creates new stores. Worker authority stays private
+//! Gremlin owns run identity, shared ordinary/protected attempt selection and retained
+//! worker backings; storage enumerates physical observations and creates new stores.
+//! Gremlin's shared winner rule first requires an exact raw string ID match, then
+//! compares full keys by Rust string order, replacing only on strict increase.
+//! Storage has no protected ID or winner policy. Worker authority stays private
 //! to Gremlin, which retains its selected backing for deferred work or test evidence.
 //! Consumers should import backend-neutral types from [`contracts`]. `backend`
 //! resolves registrations and composes physical handoffs; `filesystem` uses `durable`
@@ -38,6 +41,17 @@
 //! captures only those effective roots before revalidating original evidence.
 //! This evidence protects identity, not a frozen payload or registry snapshot;
 //! later lookups remain live reads through the installed pin.
+//!
+//! Protected publication's `begin_successor` and `begin_durable_replacement`
+//! return opaque `protected_publication` envelopes with raw source/family
+//! observations and single-use storage placements.
+//! Only a private Gremlin child unpacks them, applies the shared identity/winner
+//! rule and consumes an admitted placement. Storage retains locks, journal ordering,
+//! physical namespace admission, numbering/exhaustion checks, exact predecessor
+//! protection and exclusion through promotion; it does not call back into Gremlin.
+//! Disk successor source equality compares the full path without canonicalization.
+//! Durable replacement instead checks canonical configured root/parent scope, then
+//! compares filenames for source equality. Neither physical check owns ID policy.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -87,7 +101,6 @@ use contracts::PreparedNamespace;
 pub(crate) use durable::attempt_dir_path;
 #[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
-pub(crate) use durable::validate_resume_attempt;
 #[cfg(any(test, feature = "store-test-support"))]
 pub(crate) use durable::write_state;
 pub use durable::{

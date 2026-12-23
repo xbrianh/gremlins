@@ -13,7 +13,7 @@ use super::contracts::{
 };
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
-    latest_attempt_dir, recorded_attempt_id, strip_attempt_suffix, RemoveOnDrop,
+    physical_family, read_state_json, strip_attempt_suffix, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -22,6 +22,9 @@ use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
 use super::{history, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
+use crate::executor::protected_publication::{
+    DurablePublication, FamilyScan, SuccessorPlacement, SuccessorPublication,
+};
 #[path = "pinned.rs"]
 pub(super) mod pinned;
 use super::contracts::{DeletionCandidate, EditableCheckpoint, ProtectedCheckpointEdit};
@@ -442,11 +445,11 @@ impl StateStore for FileSystemStateStore {
         }))
     }
 
-    fn replace_checkpoint_durable(
-        &self,
-        replacement: &DurableCheckpointReplacement,
-    ) -> Result<CheckpointWrite, StateError> {
-        resume::replace_checkpoint(self.root.path(), replacement)
+    fn begin_durable_replacement<'a>(
+        &'a self,
+        replacement: &'a DurableCheckpointReplacement,
+    ) -> Result<DurablePublication<'a>, StateError> {
+        resume::begin_durable_replacement(self.root.path(), replacement)
     }
 
     fn recover_checkpoint(&self) -> Result<super::contracts::CheckpointRecovery, StateError> {
@@ -848,14 +851,16 @@ impl LockedNamespace for FileSystemNamespace<'_> {
         Ok(self.source.read_stream(name, 0..end)?.bytes)
     }
 
-    async fn publish(
+    fn begin_successor<'a>(
         self: Box<Self>,
-        selections: &[BindingSelection],
-        checkpoint: &[u8],
-        companions: &NamespaceCompanions,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        selections: &'a [BindingSelection],
+        checkpoint: &'a [u8],
+        companions: &'a NamespaceCompanions,
+    ) -> Result<SuccessorPublication<'a>, Box<dyn std::error::Error>>
+    where
+        Self: 'a,
+    {
         let source = self.source;
-        let _protection = self;
         serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
         if source.root.is_temp() {
             return Err(Box::new(std::io::Error::new(
@@ -876,54 +881,77 @@ impl LockedNamespace for FileSystemNamespace<'_> {
                 )
             })?
             .to_string();
-        let (gremlin_id, current) = {
-            let dir_base = strip_attempt_suffix(&dir_name).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("directory {dir_name:?} does not use padded attempt naming",),
-                )
-            })?;
-            let gremlin_id = dir_base;
-            // Verify the gremlin id embedded in the directory matches the
-            // recorded id in state.json so that a gremlin id that itself ends
-            // in four decimal digits (e.g. `demo-1234`) is never mistaken for
-            // an attempt directory of `demo`.
-            let recorded_id = recorded_attempt_id(source.root.path());
-            if recorded_id.as_deref() != Some(&gremlin_id) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "directory {dir_name:?} appears to be attempt {gremlin_id:?}-* but the \
-                         recorded gremlin id is {recorded_id:?}",
-                    ),
-                )));
-            }
-            let current = source.attempt_number().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "namespace source must use a padded attempt directory name",
-                )
-            })?;
-            (gremlin_id, current)
-        };
-        // Attempt discovery and strip_attempt_suffix require exactly four digits,
-        // and latest_attempt_dir orders those names lexicographically. Publishing
-        // 10000 would create an invisible attempt, not extend the usable range.
-        // Keep this guard until the naming/discovery contract is migrated together.
-        let next = current
-            .checked_add(1)
-            .filter(|next| *next <= 9999)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "namespace attempt numbering exhausted at 9999",
-                )
-            })?;
+        let gremlin_id = strip_attempt_suffix(&dir_name).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("directory {dir_name:?} does not use padded attempt naming"),
+            )
+        })?;
+        let raw = read_state_json(Some(&source.state_file()));
+        Ok(SuccessorPublication::numbered(
+            gremlin_id.clone(),
+            raw,
+            dir_name,
+            move || {
+                let current = source.attempt_number().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "namespace source must use a padded attempt directory name",
+                    )
+                })?;
+                // Discovery requires exactly four digits; 10000 is invisible.
+                let next = current
+                    .checked_add(1)
+                    .filter(|next| *next <= 9999)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "namespace attempt numbering exhausted at 9999",
+                        )
+                    })?;
+                let child_dir = attempt_dir_path(&gremlin_id, next);
+                let scan: FamilyScan<'a> =
+                    Box::new(physical_family(&gremlin_id).map(move |(leaf, path)| {
+                        let raw = read_state_json(Some(&path.join("state.json")));
+                        (leaf, raw, path == source.root.path())
+                    }));
+                let placement: Box<dyn SuccessorPlacement + 'a> = Box::new(FileSystemSuccessor {
+                    namespace: self,
+                    child_dir,
+                    gremlin_id,
+                    selections,
+                    checkpoint,
+                    companions,
+                });
+                Ok((placement, scan))
+            },
+        ))
+    }
+}
 
-        let child_dir = attempt_dir_path(&gremlin_id, next);
-        if latest_attempt_dir(&gremlin_id)?.as_path() != source.root.path() {
-            return Err("resume conflict: a newer attempt exists".into());
-        }
+struct FileSystemSuccessor<'a> {
+    namespace: Box<FileSystemNamespace<'a>>,
+    child_dir: PathBuf,
+    gremlin_id: String,
+    selections: &'a [BindingSelection],
+    checkpoint: &'a [u8],
+    companions: &'a NamespaceCompanions,
+}
+
+#[async_trait::async_trait]
+impl SuccessorPlacement for FileSystemSuccessor<'_> {
+    async fn promote(
+        self: Box<Self>,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        let Self {
+            namespace: _protection,
+            child_dir,
+            gremlin_id,
+            selections,
+            checkpoint,
+            companions,
+        } = *self;
+        let source = _protection.source;
 
         // Prepare everything out of view, with automatic cleanup on error or
         // cancellation. Keep it on the same filesystem for atomic publication.

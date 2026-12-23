@@ -174,6 +174,7 @@ pub mod gremlin;
 pub(crate) mod model_resolution;
 pub mod parallel;
 mod project_guidance;
+pub mod protected_publication;
 pub mod run;
 pub mod run_agent;
 pub mod run_exec;

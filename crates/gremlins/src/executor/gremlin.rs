@@ -113,6 +113,7 @@ pub(in crate::executor) use stage_errors::{
 mod discovery;
 #[cfg(any(test, feature = "store-test-support"))]
 pub(in crate::executor) mod discovery;
+pub(in crate::executor) use discovery::{protected_source_id, protected_winner};
 mod status;
 mod view;
 mod worker_mutations;

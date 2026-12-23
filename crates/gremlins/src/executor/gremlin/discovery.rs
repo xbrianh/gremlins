@@ -1,4 +1,4 @@
-//! Gremlin's ordinary persisted identity and catalogue selection policy.
+//! Gremlin's shared persisted identity winner and separate catalogue policy.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ fn winner<L>(
 ) -> Option<L> {
     let mut best: Option<(String, L)> = None;
     for (key, raw, location) in observations {
-        if raw.get("id").and_then(Value::as_str) != Some(id) {
+        if protected_source_id(&raw) != Some(id) {
             continue;
         }
         if best.as_ref().is_none_or(|(previous, _)| key > *previous) {
@@ -26,6 +26,18 @@ fn winner<L>(
         }
     }
     best.map(|(_, location)| location)
+}
+
+pub(in crate::executor) fn protected_source_id(raw: &Map<String, Value>) -> Option<&str> {
+    raw.get("id").and_then(Value::as_str)
+}
+
+pub(in crate::executor) fn protected_winner(
+    id: &str,
+    observations: impl IntoIterator<Item = (String, Map<String, Value>, bool)>,
+) -> Result<bool, StateError> {
+    winner(id, observations)
+        .ok_or_else(|| StateError::Other(format!("no state directory for {id:?}")))
 }
 
 pub(super) fn required(id: &str) -> Result<Store, StateError> {

@@ -15,6 +15,9 @@ use super::contracts::{
 use super::contracts::{EditableCheckpoint, ProtectedCheckpointEdit};
 use super::*;
 use crate::artifacts::uri::Uri;
+use crate::executor::protected_publication::{
+    DurablePlacement, DurablePublication, SuccessorPlacement, SuccessorPublication,
+};
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::{Mutex as PublicationGate, OwnedMutexGuard};
 
@@ -386,15 +389,47 @@ impl LockedNamespace for MemoryNamespace<'_> {
         Ok(bytes)
     }
 
-    async fn publish(
+    fn begin_successor<'a>(
         self: Box<Self>,
-        selections: &[BindingSelection],
-        checkpoint: &[u8],
-        companions: &super::contracts::NamespaceCompanions,
+        selections: &'a [BindingSelection],
+        checkpoint: &'a [u8],
+        companions: &'a super::contracts::NamespaceCompanions,
+    ) -> Result<SuccessorPublication<'a>, Box<dyn std::error::Error>>
+    where
+        Self: 'a,
+    {
+        Ok(SuccessorPublication::direct(Box::new(
+            MemorySuccessorPlacement {
+                namespace: self,
+                selections,
+                checkpoint,
+                companions,
+            },
+        )))
+    }
+}
+
+struct MemorySuccessorPlacement<'a> {
+    namespace: Box<MemoryNamespace<'a>>,
+    selections: &'a [BindingSelection],
+    checkpoint: &'a [u8],
+    companions: &'a super::contracts::NamespaceCompanions,
+}
+
+#[async_trait::async_trait]
+impl SuccessorPlacement for MemorySuccessorPlacement<'_> {
+    async fn promote(
+        self: Box<Self>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let mut selection = self.store.2.lock().unwrap();
-        let source = self.store.0.lock().unwrap();
-        self.validate(&selection, &source)?;
+        let Self {
+            namespace,
+            selections,
+            checkpoint,
+            companions,
+        } = *self;
+        let mut selection = namespace.store.2.lock().unwrap();
+        let source = namespace.store.0.lock().unwrap();
+        namespace.validate(&selection, &source)?;
         let state = serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
         let data = prepare_memory_fork(&source, selections, state, checkpoint, companions)?;
         let backing = MemoryBacking {
@@ -404,8 +439,8 @@ impl LockedNamespace for MemoryNamespace<'_> {
         let successor = Box::new(MemoryStore(
             backing.data.clone(),
             backing.writers.clone(),
-            self.store.2.clone(),
-            self.store.3.clone(),
+            namespace.store.2.clone(),
+            namespace.store.3.clone(),
         ));
         *selection = Some(backing);
         Ok(successor)
@@ -741,53 +776,16 @@ impl StateStore for MemoryStore {
         data.install_checkpoint(next);
         Ok(CheckpointWrite::Applied)
     }
-    fn replace_checkpoint_durable(
-        &self,
-        replacement: &DurableCheckpointReplacement,
-    ) -> Result<CheckpointWrite, StateError> {
-        let selection = self.2.lock().unwrap();
-        if !selection
-            .as_ref()
-            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &self.0))
-        {
-            return Ok(CheckpointWrite::Conflict);
-        }
-        let mut data = self.0.lock().unwrap();
-        let next: Map<String, Value> = serde_json::from_slice(replacement.checkpoint())?;
-        if !replacement.expected().matches(data.checkpoint()?.bytes()) {
-            return Ok(CheckpointWrite::Conflict);
-        }
-        validate_predecessor(&data)?;
-        let archive = replacement
-            .payload()
-            .map(|payload| {
-                let (id, bytes) = payload.contents();
-                let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
-                if data.blobs.contains_key(&name) {
-                    return Err(StateError::Other(
-                        "definition revision already exists".into(),
-                    ));
-                }
-                Ok((name, bytes))
-            })
-            .transpose()?;
-        if archive.is_some() {
-            resume_write_failure("snapshot")?;
-        }
-        resume_write_failure("metadata")?;
-        if replacement.deletion().is_some() {
-            resume_write_failure("terminal-marker")?;
-            resume_write_failure("terminal-marker-sync")?;
-        }
-        if let Some((name, bytes)) = archive {
-            data.blobs.insert(name, bytes.to_vec());
-            data.blobs.insert("definition.json".into(), bytes.to_vec());
-        }
-        data.install_checkpoint(next);
-        if replacement.deletion().is_some() {
-            data.blobs.remove(super::contracts::FINISHED_MARKER);
-        }
-        Ok(CheckpointWrite::Applied)
+    fn begin_durable_replacement<'a>(
+        &'a self,
+        replacement: &'a DurableCheckpointReplacement,
+    ) -> Result<DurablePublication<'a>, StateError> {
+        Ok(DurablePublication::direct(Box::new(
+            MemoryDurablePlacement {
+                store: self,
+                replacement,
+            },
+        )))
     }
     fn recover_checkpoint(&self) -> Result<CheckpointRecovery, StateError> {
         Ok(CheckpointRecovery::Clean)
@@ -995,6 +993,60 @@ impl StateStore for MemoryStore {
                 remove_blob: remove_blob.to_owned(),
             }),
         ))
+    }
+}
+
+struct MemoryDurablePlacement<'a> {
+    store: &'a MemoryStore,
+    replacement: &'a DurableCheckpointReplacement,
+}
+
+impl DurablePlacement for MemoryDurablePlacement<'_> {
+    fn install(self: Box<Self>) -> Result<CheckpointWrite, StateError> {
+        let Self { store, replacement } = *self;
+        let selection = store.2.lock().unwrap();
+        if !selection
+            .as_ref()
+            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &store.0))
+        {
+            return Ok(CheckpointWrite::Conflict);
+        }
+        let mut data = store.0.lock().unwrap();
+        let next: Map<String, Value> = serde_json::from_slice(replacement.checkpoint())?;
+        if !replacement.expected().matches(data.checkpoint()?.bytes()) {
+            return Ok(CheckpointWrite::Conflict);
+        }
+        validate_predecessor(&data)?;
+        let archive = replacement
+            .payload()
+            .map(|payload| {
+                let (id, bytes) = payload.contents();
+                let name = blob_names::definition_archive_name(id).map_err(StateError::Other)?;
+                if data.blobs.contains_key(&name) {
+                    return Err(StateError::Other(
+                        "definition revision already exists".into(),
+                    ));
+                }
+                Ok((name, bytes))
+            })
+            .transpose()?;
+        if archive.is_some() {
+            resume_write_failure("snapshot")?;
+        }
+        resume_write_failure("metadata")?;
+        if replacement.deletion().is_some() {
+            resume_write_failure("terminal-marker")?;
+            resume_write_failure("terminal-marker-sync")?;
+        }
+        if let Some((name, bytes)) = archive {
+            data.blobs.insert(name, bytes.to_vec());
+            data.blobs.insert("definition.json".into(), bytes.to_vec());
+        }
+        data.install_checkpoint(next);
+        if replacement.deletion().is_some() {
+            data.blobs.remove(super::contracts::FINISHED_MARKER);
+        }
+        Ok(CheckpointWrite::Applied)
     }
 }
 

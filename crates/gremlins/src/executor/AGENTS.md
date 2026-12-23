@@ -35,7 +35,8 @@ inputs for interpolation and output verification.
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
-| `state.rs` | Storage creation, physical observation and consuming handoff boundary. State resolves scoped test registrations once and otherwise supplies opaque family/catalogue observations; private `gremlin/discovery.rs` owns ordinary identity and winner selection. Effective binding selection and the output checkpoint key belong to Gremlin, which privately retains the selected backing. |
+| `state.rs` | Storage creation, physical observation and consuming handoff boundary. State resolves scoped test registrations once and otherwise supplies opaque family/catalogue observations; private Gremlin discovery owns shared ordinary and protected identity and winner selection. Effective binding selection and the output checkpoint key belong to Gremlin, which privately retains the selected backing. |
+| `protected_publication` | Opaque protected-publication envelopes, family observations and single-use storage placements. Only a private Gremlin child unpacks envelopes and applies Gremlin's shared identity/winner rule before consuming a placement. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (registration resolution, physical observation composition and exact handoff), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `gremlin/artifact_reads.rs` | Private retained-backing reader, effective selection and shared output merge; implements narrow `ArtifactRead` without write authority. |
@@ -111,12 +112,13 @@ are independent presentation-only values rendered by the selected backing; never
 infer one from another or probe a displayed path. Listings retain the locations and
 confirmed-absence fact captured by their single discovery selection.
 
-Private `gremlin/discovery.rs` selects ordinary persisted attempts for required,
-optional and editable lookup. State captures the configured root once per physical
+Private Gremlin discovery owns one shared winner rule for ordinary persisted
+required, optional and editable lookup and protected publication. State captures the configured root once per physical
 scan, filters exact family names before reading checkpoints, and pairs each full
 UTF-8 leaf key and best-effort raw object with its own opaque location. Gremlin
-accepts only a raw string `id` exactly equal to the requested ID and retains the
-greatest full key by Rust string order, replacing only on strict increase. Attempt
+first accepts only a raw string `id` exactly equal to the requested ID, then
+compares the full key by Rust string order, replacing only on strict increase.
+Ordinary and protected selection use this same ID-before-key rule. Attempt
 fields, timestamps and closed/finished markers do not affect this choice. Only the
 winner is consumed; failed handoff or a vanished editable target never selects a
 runner-up. Discovery JSON does not replace subsequent consumer observations.
@@ -139,12 +141,20 @@ successful `try_exists() == false` establishes finished-marker absence. Listing
 opens no store by ID and performs no blob read, history replay, bail lookup, lock,
 recovery or write. Status retains defaults and oldest-first ordering with ID ties.
 
-Protected publication is not ordinary discovery. Under the existing writer lock,
-state's storage-private latest selector still checks recorded identity and physical
-namespace admission before checkpoint replacement or hidden successor staging.
-Journal ordering, canonical parent/root checks, filename comparison, numbering and
-exhaustion checks, exact predecessor protection, and exclusion through promotion
-remain storage responsibilities; no registration or Gremlin callback participates.
+Protected publication retains its physical protection rather than reopening through
+ordinary discovery. `begin_successor` and `begin_durable_replacement` return
+opaque `protected_publication` envelopes.
+Storage supplies raw source/family observations and single-use physical placements;
+only a private Gremlin child unpacks the envelopes, applies the shared exact raw
+string ID-before-full-key strict-increase winner rule, and consumes an admitted
+placement. Storage has no protected ID or winner policy. Journal ordering,
+physical namespace admission, numbering and exhaustion checks, exact predecessor
+protection, and exclusion through promotion remain storage responsibilities.
+Disk successor admission compares the winner's full source path for exact equality,
+without canonicalization. Durable replacement first checks canonical configured
+root/parent scope, then compares filenames for source equality. These distinct
+physical checks do not interpret recorded identity; no registration or callback
+into Gremlin runs under storage protection.
 
 `usage_ledger()` snapshots accounting's `NativeJournal` through generic blob and stream reads without recovery,
 projection writes or runtime setup; it shares a private helper with the executor's
@@ -223,8 +233,11 @@ supplies its exact opaque value, including empty; null omits that occurrence;
 missing or other cells, including a missing or non-object output map, select the
 physical base binding. It neither enumerates unrequested outputs nor classifies
 from the destination, a fresh read or the planning snapshot. Gremlin consumes that
-same `LockedNamespace` with transient ordered `BindingSelection` instructions and
-the prepared destination bytes and companions. Storage never compares plans or
+same `LockedNamespace` through `begin_successor` with transient ordered
+`BindingSelection` instructions and the prepared destination bytes and companions.
+The private Gremlin publication child alone unpacks the returned opaque envelope,
+admits the source using shared identity/winner policy and consumes its single-use
+storage placement. Storage never compares plans or
 interprets source outputs for this publication. Explicit rewind consumes an
 unstarted worker under the borrowed exact-ID claim and constructs a distinct
 worker only around the backing returned
@@ -245,11 +258,23 @@ expectation it performs one plain checkpoint read and no replay.
 Conditional live publication compares the entire supplied expectation, merges only
 supplied edits into the raw object, appends one assigned revision when replacing
 definition bytes, and always assigns a fresh publication ID. Definition initialization
-and resume recover the exact backing before observation; refresh never recovers.
-The required durable replacement accepts the exact version, complete encoded
-checkpoint, optional immutable payload and optional reserved finished deletion.
-Storage compares versions and refuses pending recovery under its writer lock
-before checking the unedited predecessor and persisting supplied bytes unchanged.
+and resume recover the exact backing before observation; refresh does not request
+recovery before publication.
+`begin_durable_replacement` accepts the exact version, complete encoded checkpoint,
+optional immutable payload and optional reserved finished deletion, returning an
+opaque protected-publication envelope. Only the private Gremlin child unpacks it
+and applies shared identity/winner policy before consuming its single-use storage
+placement. For every caller, disk admission refuses an already present journal
+under its writer lock without settling it. Storage compares versions before
+checking the unedited predecessor and persisting supplied bytes unchanged.
+If publication fails after this placement installs its journal but before successful
+checkpoint rename, disk storage preserves that journal, replacing and syncing it
+if missing, then immediately settles it once through local recovery while retaining
+the same writer lock through return. Preservation failure stops without settlement;
+preservation or recovery failure is reported alongside the publication error.
+Successful settlement still returns the publication error, not a second publication
+attempt. This failure cleanup is distinct from caller recovery before observation
+and from the committed marker barrier and deferred alias repair described below.
 Neither conflicts nor errors trigger replanning or retries.
 
 Rewind prepares its successor entirely in memory before calling storage: it clears
@@ -267,9 +292,11 @@ the complete destination object once into owned JSON bytes for storage.
 Filesystem namespace protection binds the exact borrowed store to its acquired
 source file lock, recovering before capturing the immutable checkpoint. It retains
 physical exclusion through bounded prefix reads, every staging await and synchronous
-promotion. After Gremlin's comparison, publication checks the physical source's
-recorded identity, persistent padded namespace and latest selection before staging;
-temporary roots have no selected lineage. It checks the supplied predecessor ID
+promotion. After Gremlin's planning comparison, `begin_successor` checks the
+persistent padded namespace and supplies raw identity/family evidence in an opaque
+envelope. The private Gremlin child applies shared recorded-ID and latest-winner
+policy before consuming the placement for staging. Disk successor source equality
+uses the full path without canonicalization; temporary roots have no selected lineage. It checks the supplied predecessor ID
 physically and reads its archive even for replacements; no predecessor requires an
 absent alias. Storage never chooses from run fields or reads alias contents as input.
 It maps only the supplied copy slots to files and copies each present source unchanged
@@ -327,8 +354,8 @@ error conversions preserve each caller's diagnostics without exposing recovery
 outcomes. General opens and views do not recover; fresh child admission retains
 its newly prepared backing without reopening. Definition initialization, resume publication
 and fresh admission require successful settlement before reading their retained
-backing; neither outcome permits switching it. Refresh and observer reads never
-recover.
+backing; neither outcome permits switching it. Refresh does not request recovery
+before publication; observer reads do not recover.
 
 Parallel owns scheduling, not worker invalidation; the registry alone creates
 claims and owns exclusion. Parallel child recovery keeps the same inactive-run

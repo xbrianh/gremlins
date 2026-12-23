@@ -2,11 +2,11 @@ use super::backend::{register_memory, Registration};
 use super::contracts::ArtifactRead;
 use super::memory_store::MemoryStore;
 use super::*;
-use crate::executor::gremlin::ArtifactReader;
 use crate::executor::gremlin::{
     materialize_history, prepare_history_append, prepare_rewind_destination, publish_rewind,
     read_planning_state,
 };
+use crate::executor::gremlin::{ArtifactReader, Gremlin};
 use crate::executor::state::contracts::{
     BindingSelection, CheckpointRecovery, StateStore, FINISHED_MARKER,
 };
@@ -171,14 +171,17 @@ async fn memory_namespace_resolves_base_bindings_at_publication() {
         memory.read_checkpoint().unwrap().bytes(),
         checkpoint.bytes()
     );
-    let successor = namespace
-        .publish(
-            &selections,
-            b"{}",
-            &contracts::NamespaceCompanions::new(None, None, Vec::new()),
-        )
-        .await
-        .unwrap();
+    let successor = Gremlin::publish_successor(
+        namespace
+            .begin_successor(
+                &selections,
+                b"{}",
+                &contracts::NamespaceCompanions::new(None, None, Vec::new()),
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         ArtifactReader::new(successor.as_ref())
             .read_bindings()
@@ -564,6 +567,16 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                 let initial = serde_json::json!({"id": id, "attempt": 1});
                 let store =
                     FileSystemStateStore::create(&id, initial.as_object().unwrap(), false).unwrap();
+                let sibling = super::attempt_dir_path(&id, 9);
+                std::fs::create_dir_all(&sibling).unwrap();
+                std::fs::write(
+                    sibling.join("state.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "id": "different-publication-id", "attempt": 9
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
                 crate::executor::gremlin::publication::initialize(&store, b"A").unwrap();
                 let expected = materialize_history(&store);
                 let mut child_fields = expected.clone();
@@ -941,10 +954,13 @@ fn committed_history_publication_rejects_stale_observations() {
             fixture.assert_observation(locked.as_mut(), &fixture.original);
             install_history_bytes(&memory, &fixture.raw, 0, &fixture.changed);
             assert_eq!(memory.read_checkpoint().unwrap().bytes(), fixture.raw);
-            let error = locked
-                .publish(&[], &fixture.padded, &companions)
-                .await
-                .unwrap_err();
+            let error = Gremlin::publish_successor(
+                locked
+                    .begin_successor(&[], &fixture.padded, &companions)
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
             assert!(error.to_string().contains("conflict"));
             fixture.verify_changed(&memory).await;
             let fresh = crate::executor::gremlin::discovery::required_for_fixture(id).unwrap();
@@ -1145,17 +1161,18 @@ async fn memory_deletion_cannot_unlink_a_promoted_successor() {
     let memory = MemoryStore::default();
     let candidate = memory.deletion_candidates().next().unwrap().unwrap();
     let opening = memory.opening_candidate().unwrap();
-    let successor = memory
-        .lock_namespace()
-        .await
-        .unwrap()
-        .publish(
-            &[],
-            b"{}",
-            &contracts::NamespaceCompanions::new(None, None, Vec::new()),
-        )
-        .await
-        .unwrap();
+    let namespace = memory.lock_namespace().await.unwrap();
+    let successor = Gremlin::publish_successor(
+        namespace
+            .begin_successor(
+                &[],
+                b"{}",
+                &contracts::NamespaceCompanions::new(None, None, Vec::new()),
+            )
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(candidate.remove().is_err());
     assert!(
         opening.into_store().is_err(),
@@ -1163,15 +1180,14 @@ async fn memory_deletion_cannot_unlink_a_promoted_successor() {
     );
     assert!(memory.opening_candidate().is_err());
     assert!(memory.lock_namespace().await.is_err());
+    let replacement = contracts::DurableCheckpointReplacement::new(
+        memory.read_checkpoint().unwrap().version().clone(),
+        b"{}".to_vec(),
+        None,
+        None,
+    );
     assert_eq!(
-        memory
-            .replace_checkpoint_durable(&contracts::DurableCheckpointReplacement::new(
-                memory.read_checkpoint().unwrap().version().clone(),
-                b"{}".to_vec(),
-                None,
-                None,
-            ))
-            .unwrap(),
+        Gremlin::publish_durable(memory.begin_durable_replacement(&replacement).unwrap()).unwrap(),
         contracts::CheckpointWrite::Conflict,
     );
     let reopened = memory.fresh_opener()().unwrap();
