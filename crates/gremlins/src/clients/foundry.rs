@@ -213,17 +213,32 @@ pub(crate) fn normalize_endpoint(input: &str) -> Result<String, String> {
     {
         return Err(invalid());
     }
-    let path = url.path();
-    if !path.is_empty()
-        && path != "/"
-        && !matches!(
-            path.split('/').nth(1),
-            Some("openai" | "anthropic" | "models" | "api")
-        )
-    {
+    if !recognized_endpoint_path(url.path()) {
         return Err(invalid());
     }
     Ok(url.origin().ascii_serialization())
+}
+
+fn recognized_endpoint_path(path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    match path {
+        ""
+        | "/openai"
+        | "/openai/v1"
+        | "/openai/v1/responses"
+        | "/openai/v1/chat/completions"
+        | "/openai/responses"
+        | "/anthropic"
+        | "/anthropic/v1"
+        | "/anthropic/v1/messages"
+        | "/models"
+        | "/models/chat/completions" => true,
+        _ => match path.split('/').collect::<Vec<_>>().as_slice() {
+            ["", "openai", "deployments", name, "chat", "completions"]
+            | ["", "api", "projects", name] => !name.is_empty(),
+            _ => false,
+        },
+    }
 }
 
 pub(crate) fn is_configured() -> Result<bool, String> {
@@ -384,6 +399,8 @@ mod tests {
             ("my-res", "https://my-res.services.ai.azure.com"),
             ("https://my-res.services.ai.azure.com/", "https://my-res.services.ai.azure.com"),
             ("https://my-res.openai.azure.com/openai", "https://my-res.openai.azure.com"),
+            ("https://my-res.openai.azure.com/openai/v1/", "https://my-res.openai.azure.com"),
+            ("https://my-res.services.ai.azure.com/models", "https://my-res.services.ai.azure.com"),
             ("https://my-res.services.ai.azure.com/api/projects/p1", "https://my-res.services.ai.azure.com"),
             ("https://my-res.services.ai.azure.com/anthropic/v1/messages", "https://my-res.services.ai.azure.com"),
             ("https://my-res.openai.azure.com/openai/deployments/gpt/chat/completions?api-version=2024-10-21", "https://my-res.openai.azure.com"),
@@ -400,6 +417,9 @@ mod tests {
             "https://my-\tres",
             "http://my-res.services.ai.azure.com",
             "https://my-res.services.ai.azure.com/foo",
+            "https://gateway.example.com/api/custom/v1",
+            "https://my-res.services.ai.azure.com/anthropic/extra",
+            "https://my-res.openai.azure.com/openai/deployments/gpt",
             "-invalid",
         ] {
             let error = normalize_endpoint(input).unwrap_err();

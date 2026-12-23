@@ -280,6 +280,8 @@ fn parse_api_keys(path: &Path) -> Result<Providers, ProvidersError> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProvidersError {
+    #[error("providers lock error: {0}")]
+    Lock(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -477,6 +479,7 @@ pub fn load_providers_file() -> Result<ProvidersFile, ProvidersError> {
 /// from the mapping.  A provider whose entry is fully empty is removed
 /// from the file.
 pub fn save_providers_file(file: &ProvidersFile) -> Result<(), ProvidersError> {
+    let _lock = acquire_providers_lock().map_err(ProvidersError::Lock)?;
     let path = providers_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -735,6 +738,49 @@ mod tests {
         assert_eq!(
             read_foundry_section().unwrap(),
             Some(serde_yaml::from_str("opaque: [one, two]").unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_save_waits_for_lock_and_preserves_foundry_updates() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _sandbox = Sandbox::with_providers("copilot:\n  github-token: before\n");
+        let mut file = load_providers_file().unwrap();
+        file.0
+            .get_mut("copilot")
+            .unwrap()
+            .set_github_token("after".into());
+        let lock = acquire_providers_lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            save_providers_file(&file).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        write_atomic(
+            &providers_path(),
+            "copilot:\n  github-token: before\nfoundry:\n  opaque: [one, two]\n",
+        )
+        .unwrap();
+        drop(lock);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            read_foundry_section().unwrap(),
+            Some(serde_yaml::from_str("opaque: [one, two]").unwrap())
+        );
+        assert_eq!(
+            load_providers_file().unwrap().0["copilot"].github_token(),
+            Some("after")
         );
     }
 
