@@ -42,21 +42,8 @@ async fn arrivals_during_disk_read_preserve_raw_boundary_and_same_key_payloads()
     use super::super::replay_reader::scripted_reader;
     use gremlins::{executor::gremlin::GremlinView, log_record::LogRecord};
 
-    let root = gremlins::config::state_root();
-    std::fs::create_dir_all(&root).unwrap();
-    let dir = tempfile::Builder::new()
-        .prefix("gr-replay-arrival-")
-        .tempdir_in(&root)
-        .unwrap();
-    let run = dir.path().file_name().unwrap().to_str().unwrap();
-    let state = root.join(format!("{run}-0001"));
-    std::fs::create_dir(&state).unwrap();
-    std::fs::write(
-        state.join("state.json"),
-        json!({"id":run,"exit_code":null}).to_string(),
-    )
-    .unwrap();
-    let gremlin = GremlinView::from(run).unwrap();
+    let (run, cleanup) = gremlins::store_test_support::reserve_replay_arrival();
+    let gremlin = GremlinView::from(run.as_str()).unwrap();
     let record = |seq| json!({"seq":seq,"ts":seq,"corr_id":format!("r:{run}"),"event":{"type":"log_line","level":"info","line":"disk"}});
     let history = vec![record(1), record(2)];
     let mut boundary = record(3);
@@ -94,7 +81,7 @@ async fn arrivals_during_disk_read_preserve_raw_boundary_and_same_key_payloads()
     assert!(matches!(receiver.recv().await,
         Some(SessionEvent::Subscription { id: 7, frames }) if frames == vec![boundary, subsequent]));
     assert!(receiver.try_recv().is_err());
-    std::fs::remove_dir_all(state).unwrap();
+    cleanup.remove();
 }
 
 #[tokio::test]
@@ -103,21 +90,7 @@ async fn catchup_failure_flushes_history() {
     use gremlins::{events::CorrId, log_record::LogRecord};
     use std::sync::Arc;
 
-    // Unique state, no process-global environment mutation or child test binary.
-    let root = gremlins::config::state_root();
-    std::fs::create_dir_all(&root).unwrap();
-    let dir = tempfile::Builder::new()
-        .prefix("gr-replay-failure-")
-        .tempdir_in(&root)
-        .unwrap();
-    let run = dir.path().file_name().unwrap().to_str().unwrap();
-    let state = root.join(format!("{run}-0001"));
-    std::fs::create_dir(&state).unwrap();
-    std::fs::write(
-        state.join("state.json"),
-        json!({"id":run,"exit_code":null}).to_string(),
-    )
-    .unwrap();
+    let (run, cleanup) = gremlins::store_test_support::reserve_replay_failure();
     let record = |seq| json!({"seq":seq,"ts":seq,"corr_id":format!("r:{run}"),"event":{"type":"log_line","level":"info","line":"collected"}});
     let history = vec![record(1), record(2)];
     let decode = |value: &serde_json::Value| LogRecord::from_value(value).unwrap();
@@ -134,7 +107,7 @@ async fn catchup_failure_flushes_history() {
     });
     let replay = super::run(
         (7, json!("replay")),
-        CorrId::new().with_run(run),
+        CorrId::new().with_run(&run),
         10,
         transport,
         events,
@@ -179,5 +152,5 @@ async fn catchup_failure_flushes_history() {
     })
     .await
     .expect("timed out waiting for production replay failure");
-    std::fs::remove_dir_all(state).unwrap();
+    cleanup.remove();
 }

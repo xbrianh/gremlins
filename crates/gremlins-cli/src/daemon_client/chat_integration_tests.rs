@@ -118,16 +118,8 @@ fn record(run: &str, turn: &str, event: Value) -> Value {
     json!({"ts":1,"seq":1,"corr_id":format!("r:{run}:x:execution:q:{turn}:y:agent"),"event":event})
 }
 fn append_bytes(run: &str, bytes: &[u8]) {
-    let dir = gremlins::config::state_root().join(format!("{run}-0001"));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("state.json"), json!({"id":run}).to_string()).unwrap();
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("log"))
-        .unwrap()
-        .write_all(bytes)
-        .unwrap();
+    let log = gremlins::store_test_support::seed_replay_log(run);
+    log.append_create().write_all(bytes).unwrap();
 }
 fn append(run: &str, records: &[Value]) {
     append_bytes(

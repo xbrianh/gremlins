@@ -301,6 +301,7 @@ mod tests {
     use crate::tui::stream_pane::WATCH_STREAM_MAX_LINES;
     use crate::tui::{screen_app, stage_tree::StageTree};
     use gremlins::log_record::LogRecord;
+    use gremlins::store_test_support::{seed_replay_log, ReplayLog};
     use ratatui::backend::TestBackend;
     use serde_json::json;
     use std::{fs, io::Write, process::Command, time::Duration};
@@ -342,13 +343,10 @@ mod tests {
         serde_json::to_string(&LogRecord::decode(&value.to_string()).unwrap()).unwrap()
     }
 
-    fn log_fixture(records: &[String]) -> std::path::PathBuf {
-        let dir = gremlins::config::state_root().join("R-0001");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("state.json"), r#"{"id":"R"}"#).unwrap();
-        let path = dir.join("log");
-        fs::write(&path, format!("{}\n", records.join("\n"))).unwrap();
-        path
+    fn log_fixture(records: &[String]) -> ReplayLog {
+        let log = seed_replay_log("R");
+        log.write(format!("{}\n", records.join("\n")).as_bytes());
+        log
     }
 
     fn selection(row: RowKey) -> Selection {
@@ -466,9 +464,7 @@ mod tests {
                 .unwrap()
             };
             let own = invocation(source, "build:debug\\x", "attempt", "branch-a-output");
-            let source_dir = gremlins::config::state_root().join("R.branch-a-0001");
-            fs::create_dir_all(&source_dir).unwrap();
-            fs::write(source_dir.join("state.json"), r#"{"id":"R.branch-a"}"#).unwrap();
+            let source_log = seed_replay_log(source);
             let mut source_records = vec![own.clone()];
             source_records.extend(
                 (0..WATCH_STREAM_MAX_LINES).map(|_| {
@@ -482,11 +478,7 @@ mod tests {
                 "other-attempt",
             ));
             source_records.push(invocation(source, "publish", "attempt", "other-stage"));
-            fs::write(
-                source_dir.join("log"),
-                format!("{}\n", source_records.join("\n")),
-            )
-            .unwrap();
+            source_log.write(format!("{}\n", source_records.join("\n")).as_bytes());
             let (_, lines) = Selection {
                 run: source.into(),
                 row: RowKey::Execution {
@@ -544,7 +536,7 @@ mod tests {
             records.extend(
                 (0..WATCH_STREAM_MAX_LINES + 5).map(|i| excluded[i % excluded.len()].clone()),
             );
-            let path = log_fixture(&records);
+            let log = log_fixture(&records);
             let (mut execution_follow, execution_lines) = selection(RowKey::Execution {
                 path: "inspect:debug\\x".into(),
                 stage_run_id: "invocation:1\\x".into(),
@@ -617,7 +609,7 @@ mod tests {
             let (mut child_follow, child_lines) =
                 selection(tree.cursor.clone()).start(2010).unwrap();
             assert_eq!(child_lines, vec![history[2].clone(), history[4].clone()]);
-            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            let mut writer = log.append_existing();
             let mut appended = Vec::new();
             for (i, (matching, nonmatching)) in
                 matching.iter().zip(nonmatching.iter().cycle()).enumerate()
@@ -706,7 +698,7 @@ mod tests {
                     if row != RowKey::Root {
                         records.push(excluded.clone());
                     }
-                    let path = log_fixture(&records);
+                    let log = log_fixture(&records);
                     let selected = selection(row);
                     let (mut follow, lines) = selected.start(2010).unwrap();
                     assert_eq!(lines, vec![initial], "{:?}", selected.row);
@@ -715,7 +707,7 @@ mod tests {
                         live.push_watch_line(line);
                     }
                     assert!(rendered(&app, &mut live).contains("retained-before-accounting"));
-                    let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    let mut writer = log.append_existing();
                     for line in &hidden {
                         writeln!(writer, "{line}").unwrap();
                     }
@@ -818,8 +810,8 @@ mod tests {
                     records.push(task_record("A", "middle-match\n"));
                     records.extend(std::iter::repeat_n(filler, count));
                     records.push(task_record("B", &"x".repeat(2 * 1024 * 1024)));
-                    let path = log_fixture(&records);
-                    assert!(fs::metadata(&path).unwrap().len() > 1024 * 1024);
+                    let log = log_fixture(&records);
+                    assert!(log.byte_len() > 1024 * 1024);
                     let (_, mut live) = fixture();
                     let selected = selection(RowKey::Task {
                         path: "inspect".into(),
@@ -837,7 +829,7 @@ mod tests {
                         &mut live,
                     );
                     assert_rows(&mut live, &["older-match", "middle-match"]);
-                    let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    let mut writer = log.append_existing();
                     writeln!(writer, "{}", task_record("A", "new-match")).unwrap();
                     watch.tick(&mut live);
                     assert_rows(&mut live, &["older-match", "middle-match", "new-match"]);
@@ -935,20 +927,16 @@ mod tests {
                     let (mut app, mut live) = fixture();
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     let mut watch = WatchLog::default();
-                    // Persist discoverable attempts, just like log_fixture's R-0001.
                     for run in ["A", "B"] {
-                        let dir = gremlins::config::state_root().join(format!("{run}-0001"));
-                        fs::create_dir_all(&dir).unwrap();
-                        fs::write(dir.join("state.json"), json!({"id": run}).to_string()).unwrap();
-                        fs::write(
-                            dir.join("log"),
+                        let log = seed_replay_log(run);
+                        log.write(
                             format!(
                                 "{}\n{}\n",
                                 record(run, "inspect", &format!("{run}-inspect-preview")),
                                 record(run, "publish", &format!("{run}-publish-preview"))
-                            ),
-                        )
-                        .unwrap();
+                            )
+                            .as_bytes(),
+                        );
                         app.on_run_started(run.into(), "saved".into(), String::new());
                     }
 
@@ -1085,9 +1073,9 @@ mod tests {
         sandbox(
             "sandbox_oversized_unfinished_end_resumes_after_newline_once",
             || {
-                let path = log_fixture(&[chunk("older\n")]);
+                let log = log_fixture(&[chunk("older\n")]);
                 let oversized = chunk(&"x".repeat(1024 * 1024 + 8192));
-                let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                let mut writer = log.append_existing();
                 write!(writer, "{oversized}").unwrap();
                 let (_, mut live) = fixture();
                 let mut watch = start_watch(&mut live, 3);
@@ -1107,10 +1095,10 @@ mod tests {
     #[test]
     fn sandbox_small_retained_partial_completes_once() {
         sandbox("sandbox_small_retained_partial_completes_once", || {
-            let path = log_fixture(&[chunk("seed\n")]);
+            let log = log_fixture(&[chunk("seed\n")]);
             let partial = chunk("completed-partial");
             let split = partial.len() / 2;
-            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            let mut writer = log.append_existing();
             write!(writer, "{}", &partial[..split]).unwrap();
             let (_, mut live) = fixture();
             let mut watch = start_watch(&mut live, 3);
@@ -1130,8 +1118,8 @@ mod tests {
         sandbox(
             "sandbox_initially_missing_file_retries_on_worker_from_tick",
             || {
-                let path = log_fixture(&[]);
-                fs::remove_file(&path).unwrap();
+                let log = log_fixture(&[]);
+                log.remove();
                 let (_, mut live) = fixture();
                 let mut watch = start_watch(&mut live, 2);
                 assert_rows(&mut live, &[]);
@@ -1140,7 +1128,7 @@ mod tests {
                 records.extend(std::iter::repeat_n(wrong, 256));
                 records.extend([chunk("discarded\none\ntw"), chunk("o\nthree")]);
                 log_fixture(&records);
-                assert!(fs::metadata(&path).unwrap().len() > 1024 * 1024);
+                assert!(log.byte_len() > 1024 * 1024);
                 tokio::runtime::Runtime::new().unwrap().block_on(async {
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     watch.sender = Some(tx);
@@ -1170,7 +1158,7 @@ mod tests {
                     assert!(!watch.pending);
                     assert!(watch.follow.as_ref().unwrap().has_reader());
                     assert_rows(&mut live, &["two", "three"]);
-                    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                    let mut writer = log.append_existing();
                     writeln!(writer, "{}", chunk("\nappend-marker")).unwrap();
                     watch.tick(&mut live);
                     assert_rows(&mut live, &["two", "three", "append-marker"]);
@@ -1218,10 +1206,9 @@ mod tests {
     #[test]
     fn sandbox_ended_missing_file_does_not_retry() {
         sandbox("sandbox_ended_missing_file_does_not_retry", || {
-            let path = log_fixture(&[]);
-            fs::remove_file(&path).unwrap();
-            // Completion is represented by a marker, not a state.json status.
-            gremlins::store_test_support::write_finished_marker(path.parent().unwrap()).unwrap();
+            let log = log_fixture(&[]);
+            log.remove();
+            log.finish();
             let (_, mut live) = fixture();
             let mut watch = start_watch(&mut live, 2);
             assert!(!watch.follow.as_ref().unwrap().has_reader());
@@ -1244,7 +1231,7 @@ mod tests {
                 }
                 assert!(rx.try_recv().is_err());
                 assert_rows(&mut live, &[]);
-                assert!(!path.exists());
+                assert!(!log.exists());
             });
         });
     }
@@ -1252,7 +1239,7 @@ mod tests {
     #[test]
     fn sandbox_tick_appends_once() {
         sandbox("sandbox_tick_appends_once", || {
-            let path = log_fixture(&[record("R", "inspect.plan", "initial-marker")]);
+            let log = log_fixture(&[record("R", "inspect.plan", "initial-marker")]);
             let selected = selection(RowKey::Stage("inspect".into()));
             let result = selected.start(45);
             let mut watch = WatchLog {
@@ -1273,7 +1260,7 @@ mod tests {
                 },
                 &mut live,
             );
-            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            let mut writer = log.append_existing();
             for line in [
                 record("R", "inspect.plan", "append-marker"),
                 record("R", "publish", "excluded-publish"),

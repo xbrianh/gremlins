@@ -41,14 +41,8 @@ async fn finished_attachment() {
     gremlins::config::init_global().unwrap();
     let root = gremlins::config::state_root();
     fs::create_dir_all(&root).unwrap();
-    let dir = root.join("gr-tui-replay-0001");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("state.json"),
-        json!({"id":"gr-tui-replay","exit_code":0}).to_string(),
-    )
-    .unwrap();
-    gremlins::store_test_support::write_finished_marker(&dir).unwrap();
+    let fixture = gremlins::store_test_support::seed_tui_replay();
+    fixture.finish();
     let events = [
         json!({"type":"stream_chunk","text":"finished replay answer"}),
         json!({"type":"turn_complete","turn":1,"text":"finished replay answer","tool_calls":[]}),
@@ -63,7 +57,7 @@ async fn finished_attachment() {
                 + "\n"
         })
         .collect::<String>();
-    fs::write(dir.join("log"), log).unwrap();
+    fixture.write(log.as_bytes());
 
     let control = UnixListener::bind(socket::socket_path(&root)).unwrap();
     let session_listener =

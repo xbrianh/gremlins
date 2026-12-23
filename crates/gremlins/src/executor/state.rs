@@ -104,8 +104,6 @@ pub mod contracts;
 pub(in crate::executor) mod marker_fixture;
 #[cfg(test)]
 use contracts::StateStore;
-#[cfg(feature = "store-test-support")]
-pub(crate) use marker_fixture::write_finished_marker;
 
 #[cfg(test)]
 pub(in crate::executor) mod accounting_fixture;
@@ -145,6 +143,17 @@ pub(in crate::executor) use query_fixture::{
 };
 #[cfg(feature = "store-test-support")]
 pub(crate) mod prefetch_fixture;
+#[cfg(feature = "store-test-support")]
+mod replay_fixture;
+#[cfg(feature = "store-test-support")]
+pub(crate) use replay_fixture::{
+    capture_reconnect, capture_run, reserve_arrival, reserve_failure, seed as seed_replay,
+    seed_completed, seed_deleted, seed_unfinished,
+};
+#[cfg(feature = "store-test-support")]
+pub(crate) mod replay_types {
+    pub use super::replay_fixture::{ReplayCleanup, ReplayLog, RunReplayLog};
+}
 mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]

@@ -3,9 +3,12 @@ use super::{
     test_transport::{bounded, FakeTransport, Opening},
     DaemonSession, SessionEvent,
 };
-use gremlins::events::CorrId;
+use gremlins::{
+    events::CorrId,
+    store_test_support::{seed_completed_replay, seed_unfinished_replay, ReplayCleanup, ReplayLog},
+};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, fs, future::Future, io::Write, path::PathBuf, time::Duration};
+use std::{collections::VecDeque, future::Future, io::Write, time::Duration};
 use tokio::sync::mpsc;
 const RUN: &str = "gr-replay-test";
 type Wire = mpsc::Sender<Value>;
@@ -41,9 +44,6 @@ macro_rules! scenario {
     };
 }
 pub(crate) use scenario;
-fn dir() -> PathBuf {
-    gremlins::config::state_root().join(format!("{RUN}-0001"))
-}
 fn record(seq: u64, ts: u64, suffix: &str) -> Value {
     json!({"seq":seq,"ts":ts,"corr_id":format!("r:{RUN}{suffix}"),"event":{"type":"log_line","level":"info","line":"one\ntwo"}})
 }
@@ -80,6 +80,8 @@ async fn pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
     .await;
 }
 struct Fixture {
+    log: ReplayLog,
+    cleanup: ReplayCleanup,
     session: DaemonSession,
     opens: mpsc::UnboundedReceiver<Opening>,
     events: mpsc::Receiver<SessionEvent>,
@@ -88,11 +90,13 @@ struct Fixture {
 }
 impl Fixture {
     fn new(finished: bool, records: &[Value]) -> Self {
-        fs::create_dir_all(dir()).unwrap();
-        let state = json!({"id":RUN,"exit_code":finished.then_some(0)});
-        fs::write(dir().join("state.json"), state.to_string()).unwrap();
+        let (log, cleanup) = if finished {
+            seed_completed_replay()
+        } else {
+            seed_unfinished_replay()
+        };
         if finished {
-            gremlins::store_test_support::write_finished_marker(&dir()).unwrap();
+            log.finish();
         }
         let (tx, opens) = mpsc::unbounded_channel();
         let mut session = DaemonSession::from_transport(
@@ -108,6 +112,8 @@ impl Fixture {
             "reserved".into(),
         );
         let fixture = Self {
+            log,
+            cleanup,
             events: session.take_events(),
             session,
             opens,
@@ -123,11 +129,7 @@ impl Fixture {
         }
     }
     fn text(&self, text: &str) {
-        let mut log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir().join("log"))
-            .unwrap();
+        let mut log = self.log.append_create();
         log.write_all(text.as_bytes()).unwrap();
     }
     fn start(&mut self, n: usize, suffix: &str) {
@@ -201,7 +203,7 @@ impl Fixture {
     async fn close(mut self) {
         self.quiet().await;
         self.session.close().await;
-        fs::remove_dir_all(dir()).unwrap();
+        self.cleanup.remove();
     }
 }
 fn large_lines(range: std::ops::RangeInclusive<u64>) -> Vec<Value> {
@@ -290,7 +292,7 @@ scenario!(finished_tail_and_source_errors, async {
         if mode == 2 {
             f.append(&[line(1)]);
         } else {
-            fs::create_dir(dir().join("log")).unwrap();
+            f.log.obstruct();
         }
         f.start(10, "");
         let _wire = if mode == 1 {
@@ -347,7 +349,7 @@ scenario!(late_log_and_early_endings_hold_raw, async {
     for ending in 0..3 {
         let mut f = Fixture::new(false, &[]);
         let (wire, _) = f.watch(3).await;
-        assert!(!dir().join("log").exists());
+        assert!(!f.log.exists());
         let mut opaque = line(1);
         opaque["extension"] = json!([1, 2, 3]);
         let held = [line(3), line(4), opaque];
@@ -359,7 +361,7 @@ scenario!(late_log_and_early_endings_hold_raw, async {
         f.quiet().await;
         match ending {
             0 => f.append(&[line(3), line(5)]),
-            1 => gremlins::store_test_support::write_finished_marker(&dir()).unwrap(),
+            1 => f.log.finish(),
             _ => send(&wire, &[terminal()]).await,
         }
         assert_eq!(f.batch().await, lines(1..=2));
@@ -486,6 +488,6 @@ scenario!(
         f.frames(&[terminal(), json!("completed")]).await;
         task.await.unwrap();
         f.session.close().await;
-        fs::remove_dir_all(dir()).unwrap();
+        f.cleanup.remove();
     }
 );

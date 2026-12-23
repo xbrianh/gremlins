@@ -415,11 +415,7 @@ async fn persisted_reconnect_boundaries_render_durations_without_duplicate_attem
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    std::fs::write(
-        gremlins::config::state_root().join(format!("{RUN}-0001/log")),
-        log,
-    )
-    .unwrap();
+    gremlins::store_test_support::capture_reconnect_log().write(log.as_bytes());
     let (mut app, mut live) = fixture(true);
     emit(&mut app, &mut live, &records[0]);
     emit(&mut app, &mut live, &records[1]);
@@ -680,11 +676,7 @@ fn persist_usage(request: &str, tokens: u64) {
         "usage":{"prompt_tokens":tokens,"completion_tokens":10,"turns":1}
     }}});
     writeln!(
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(gremlins::config::state_root().join(format!("{RUN}-0001/log")))
-            .unwrap(),
+        gremlins::store_test_support::capture_reconnect_log().append_create(),
         "{record}"
     )
     .unwrap();

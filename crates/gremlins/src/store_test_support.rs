@@ -4,9 +4,67 @@ use crate::executor::gremlin::RunUsage;
 use crate::executor::state::{write_first_entry_finished_marker, write_first_entry_record};
 use serde_json::{json, Map, Value};
 
-/// Write empty completion evidence in the supplied fixture directory.
-pub fn write_finished_marker(directory: &std::path::Path) -> std::io::Result<()> {
-    crate::executor::state::write_finished_marker(directory)
+pub use crate::executor::state::replay_types::{ReplayCleanup, ReplayLog, RunReplayLog};
+
+/// Overwrite only the requested identity checkpoint in the configured sandbox.
+pub fn seed_replay_log(id: &str) -> ReplayLog {
+    seed_replay_checkpoint(id, json!({"id": id}))
+}
+
+/// Seed the completed TUI replay checkpoint, leaving completion evidence untouched.
+pub fn seed_tui_replay() -> ReplayLog {
+    seed_replay_checkpoint("gr-tui-replay", json!({"id":"gr-tui-replay","exit_code":0}))
+}
+
+/// Capture the existing reconnect fixture without touching its checkpoint or log.
+pub fn capture_reconnect_log() -> ReplayLog {
+    crate::executor::state::capture_reconnect()
+}
+
+/// Seed the identity-only fixture used to observe deletion during replay.
+pub fn seed_deleted_replay() -> (ReplayLog, ReplayCleanup) {
+    crate::executor::state::seed_deleted(&serde_json::to_vec(&json!({"id":"gr-deleted"})).unwrap())
+}
+
+/// Seed the unfinished replay checkpoint, retaining an explicit null exit code.
+pub fn seed_unfinished_replay() -> (ReplayLog, ReplayCleanup) {
+    crate::executor::state::seed_unfinished(
+        &serde_json::to_vec(&json!({"id":"gr-replay-test","exit_code":null})).unwrap(),
+    )
+}
+
+/// Seed the completed replay checkpoint, leaving completion evidence untouched.
+pub fn seed_completed_replay() -> (ReplayLog, ReplayCleanup) {
+    crate::executor::state::seed_completed(
+        &serde_json::to_vec(&json!({"id":"gr-replay-test","exit_code":0})).unwrap(),
+    )
+}
+
+/// Reserve a unique arrival scenario and seed its unfinished checkpoint.
+pub fn reserve_replay_arrival() -> (String, ReplayCleanup) {
+    let (id, reservation) = crate::executor::state::reserve_arrival();
+    let cleanup =
+        reservation.seed(&serde_json::to_vec(&json!({"id":id,"exit_code":null})).unwrap());
+    (id, cleanup)
+}
+
+/// Reserve a unique read-failure scenario and seed its unfinished checkpoint.
+pub fn reserve_replay_failure() -> (String, ReplayCleanup) {
+    let (id, reservation) = crate::executor::state::reserve_failure();
+    let cleanup =
+        reservation.seed(&serde_json::to_vec(&json!({"id":id,"exit_code":null})).unwrap());
+    (id, cleanup)
+}
+
+/// Capture only the existing run's operational log, without changing the run.
+pub fn capture_run_replay_log(gremlin: &crate::executor::gremlin::Gremlin) -> RunReplayLog {
+    let status = gremlin.status_view();
+    crate::executor::state::capture_run(&status.id, status.log_file())
+}
+
+fn seed_replay_checkpoint(id: &str, checkpoint: Value) -> ReplayLog {
+    let bytes = serde_json::to_vec(&checkpoint).unwrap();
+    crate::executor::state::seed_replay(id, &bytes)
 }
 
 /// Persist saved Watch history for `watch-abcd` in the configured sandbox.
