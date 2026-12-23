@@ -573,7 +573,7 @@ mod aux_tests {
 mod definition_tests {
     use super::*;
     use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::FileSystemStateStore;
+    use crate::executor::state::{self, QueryDiskEvidence};
     use crate::test_support::Sandbox;
     use serde_json::json;
 
@@ -596,21 +596,11 @@ mod definition_tests {
         .unwrap()
     }
 
-    fn fixture() -> (FileSystemStateStore, Arc<RunRegistry>) {
+    fn fixture() -> (Box<dyn StateStore>, QueryDiskEvidence, Arc<RunRegistry>) {
         let initial = json!({"id": "gr-session-definition"});
-        let store = FileSystemStateStore::create(
-            "gr-session-definition",
-            initial.as_object().unwrap(),
-            false,
-        )
-        .unwrap();
+        let (store, evidence) = state::session_query_fixture(initial.as_object().unwrap());
         let (shutdown, _) = watch::channel(false);
-        (store, Arc::new(RunRegistry::new(shutdown)))
-    }
-
-    fn write_blob(store: &dyn StateStore, path: &str, bytes: &[u8]) {
-        store.delete_blob(path).unwrap();
-        assert!(store.publish_blob_if_absent(path, bytes).unwrap());
+        (store, evidence, Arc::new(RunRegistry::new(shutdown)))
     }
 
     async fn read(registry: &Arc<RunRegistry>) -> Value {
@@ -620,10 +610,10 @@ mod definition_tests {
     #[tokio::test]
     async fn committed_revision_ignores_stale_and_missing_alias() {
         let _sandbox = Sandbox::new();
-        let (store, registry) = fixture();
-        crate::executor::gremlin::publication::initialize(&store, &definition("committed"))
+        let (store, evidence, registry) = fixture();
+        crate::executor::gremlin::publication::initialize(store.as_ref(), &definition("committed"))
             .unwrap();
-        write_blob(&store, "definition.json", &definition("stale"));
+        state::replace_session_definition_alias(store.as_ref(), &definition("stale"));
         let expected = crate::definition::StaticDefinition::from_expanded_bytes(
             &definition("committed"),
             None,
@@ -632,15 +622,15 @@ mod definition_tests {
         .unwrap()
         .to_expanded_json();
         assert_eq!(read(&registry).await, ok_response(expected.clone()));
-        std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
+        evidence.remove_definition_alias();
         assert_eq!(read(&registry).await, ok_response(expected));
     }
 
     #[tokio::test]
     async fn present_invalid_or_missing_revision_never_falls_back() {
         let _sandbox = Sandbox::new();
-        let (store, registry) = fixture();
-        write_blob(&store, "definition.json", &definition("valid-alias"));
+        let (store, _evidence, registry) = fixture();
+        state::replace_session_definition_alias(store.as_ref(), &definition("valid-alias"));
         for revision in [
             Value::Null,
             json!(42),
@@ -650,7 +640,7 @@ mod definition_tests {
             json!("missing"),
         ] {
             let predecessor = store.read_checkpoint().unwrap();
-            let mut state = crate::executor::gremlin::materialize_history(&store);
+            let mut state = crate::executor::gremlin::materialize_history(store.as_ref());
             state.insert("definition_revision".into(), revision.clone());
             assert_eq!(
                 store
@@ -662,9 +652,9 @@ mod definition_tests {
             assert_eq!(response["type"], "error", "revision {revision}: {response}");
         }
         // A readable but malformed committed snapshot must not use the valid alias either.
-        write_blob(&store, "definition-revisions/malformed.json", b"not json");
+        state::replace_session_malformed_archive(store.as_ref(), b"not json");
         let predecessor = store.read_checkpoint().unwrap();
-        let mut state = crate::executor::gremlin::materialize_history(&store);
+        let mut state = crate::executor::gremlin::materialize_history(store.as_ref());
         state.insert("definition_revision".into(), json!("malformed"));
         assert_eq!(
             store

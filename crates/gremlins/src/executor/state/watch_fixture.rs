@@ -1,5 +1,7 @@
 //! Query-only saved Watch scenarios; no definition publication or recovery.
-use super::{attempt_dir_path, blob_names::definition_archive_name, read_json_map, write_state};
+use super::{
+    attempt_dir_path, blob_names::definition_archive_name, durable::read_json_map, write_state,
+};
 use serde_json::json;
 use std::fs;
 

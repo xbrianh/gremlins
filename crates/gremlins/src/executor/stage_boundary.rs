@@ -343,15 +343,10 @@ mod tests {
 
     #[tokio::test]
     async fn failed_persistence_still_emits_matching_active_and_inactive_boundaries() {
-        use super::super::state::acquire_lock;
         let dir = tempfile::tempdir().unwrap();
-        let state_file = dir.path().join("state.json");
         let run = format!("failed-persistence-{}", super::super::state::token_hex(16));
         let initial = format!(r#"{{"id":"{run}","attempt":"test-0001","stage":"pipeline"}}"#);
-        std::fs::write(&state_file, &initial).unwrap();
-        // A directory at the lock-file path rejects writes even when running as root.
-        std::fs::create_dir(dir.path().join("state.json.lock")).unwrap();
-        assert!(acquire_lock(&state_file).is_err());
+        super::super::state::obstruct_boundary_checkpoint(dir.path(), &initial);
         let worker = GremlinBuilder::new([]).id(&run).at(
             dir.path().to_path_buf(),
             None,
@@ -393,7 +388,10 @@ mod tests {
             assert_eq!(event.corr_id().stage_type(), Some("agent"));
             assert_eq!(event.corr_id().turn_token(), Some("turn-token"));
         }
-        assert_eq!(std::fs::read_to_string(state_file).unwrap(), initial);
+        assert_eq!(
+            super::super::state::boundary_checkpoint_text(dir.path()),
+            initial
+        );
     }
 
     #[test]

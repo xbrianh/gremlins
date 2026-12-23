@@ -972,7 +972,7 @@ fn mismatched_record_and_log_event_rejected_without_disk_changes() {
                 "stage" => other.corr_id = other.corr_id.with_stage("other.agent"),
                 _ => unreachable!(),
             }
-            drop(super::super::state::acquire_lock(&dir.path().join("state.json")).unwrap());
+            super::super::state::prepare_accounting_checkpoint_lock(dir.path());
             let snapshot = || physical::directory_bytes(dir.path());
             let before = snapshot();
             assert!(

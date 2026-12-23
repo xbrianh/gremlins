@@ -1,19 +1,23 @@
-//! Backend selection, creation and the public surface of storage modules.
+//! Backend-neutral storage contracts, backend selection and private persistence.
 //!
 //! Gremlin owns run identity, shared ordinary/protected attempt selection and retained
 //! worker backings; storage enumerates physical observations and creates new stores.
 //! Gremlin's shared winner rule first requires an exact raw string ID match, then
 //! compares full keys by Rust string order, replacing only on strict increase.
 //! Storage has no protected ID or winner policy. Worker authority stays private
-//! to Gremlin, which retains its selected backing for deferred work or test evidence.
-//! Consumers should import backend-neutral types from [`contracts`]. `backend`
-//! resolves registrations and composes physical handoffs; `filesystem` uses `durable`
-//! persistence primitives and `artifacts` physical registry operations. Gremlin owns
-//! the shared effective-binding rule and its read-only artifact reader, explicit
-//! binding edits and reconciliation, as well as frame construction, cursor
-//! transitions, ordered output selection, checkpoint candidate updates, progress
-//! append encoding, boundary interpretation and replay. Private `history` maps
-//! opaque reserved stream slots to physical names; no history meaning lives here.
+//! to Gremlin, which retains its selected backing for deferred work.
+//! Consumers import backend-neutral types from [`contracts`]; filesystem roots, raw
+//! locks and file I/O stay within state. Creator-side query fixtures retain a separate
+//! erased writer and opaque physical evidence captured from that original creation;
+//! independent readers gain neither. Fixed feature fixtures return no authority.
+//! `backend` resolves registrations and composes physical handoffs;
+//! `filesystem` uses `durable` persistence primitives and `artifacts` physical
+//! registry operations. Gremlin owns the shared effective-binding rule and its
+//! read-only artifact reader, explicit binding edits and reconciliation, as well
+//! as frame construction, cursor transitions, ordered output selection, checkpoint
+//! candidate updates, progress append encoding, boundary interpretation and replay.
+//! Private `history` maps opaque reserved stream slots to physical names; no history
+//! meaning lives here.
 //! Private `staging` owns payload preparation, locked physical reads, append and
 //! checkpoint installation, retaining registry then checkpoint guards through
 //! payload retention; `resume` owns journal inspection and single-use physical
@@ -120,6 +124,19 @@ pub(in crate::executor) use durable::log_policy_fixture;
 pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod fields;
 mod filesystem;
+#[cfg(any(test, feature = "store-test-support"))]
+mod query_fixture;
+#[cfg(test)]
+pub(in crate::executor) use durable::{
+    boundary_checkpoint_text, obstruct_boundary_checkpoint, prepare_accounting_checkpoint_lock,
+};
+#[cfg(feature = "store-test-support")]
+pub(crate) use query_fixture::persist_compact_usage_listing;
+#[cfg(test)]
+pub(in crate::executor) use query_fixture::{
+    replace_session_definition_alias, replace_session_malformed_archive, session_query_fixture,
+    status_query_fixture, QueryDiskEvidence,
+};
 #[cfg(feature = "store-test-support")]
 pub(crate) mod prefetch_fixture;
 mod staging;
@@ -131,13 +148,11 @@ use contracts::PreparedNamespace;
 #[cfg(any(test, feature = "store-test-support"))]
 use durable::attempt_dir_path;
 #[cfg(test)]
+use durable::read_state_json;
+#[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
 #[cfg(any(test, feature = "store-test-support"))]
 pub(crate) use durable::write_state;
-pub use durable::{
-    acquire_lock, acquire_lock_async, atomic_write_json, atomic_write_json_async, read_json_map,
-    read_state_json,
-};
 pub(in crate::executor) use durable::{create_first_entry, occupied_families};
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
@@ -147,7 +162,8 @@ pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attemp
 pub(crate) use durable::{write_first_entry_finished_marker, write_first_entry_record};
 pub use fields::now_stamp;
 pub(crate) use filesystem::validate_gremlin_id_format;
-pub use filesystem::FileSystemStateStore;
+#[cfg(test)]
+pub(crate) use filesystem::FileSystemStateStore;
 #[cfg(test)]
 pub(in crate::executor) fn assert_definition_mirror_present(
     state: &dyn StateStore,

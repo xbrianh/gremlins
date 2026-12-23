@@ -150,6 +150,21 @@ fields, timestamps and closed/finished markers do not affect this choice. Only t
 winner is consumed; failed handoff or a vanished editable target never selects a
 runner-up. Discovery JSON does not replace subsequent consumer observations.
 
+Storage exposes backend-neutral contracts, not its concrete filesystem implementation.
+`state/filesystem` and `state/durable` remain private: roots, raw file readers,
+checkpoint locks and atomic byte writes stay within state. The concrete store is
+re-exported crate-wide only under `cfg(test)` for existing writer-side fixtures;
+explicit-path construction is test-only. Production opens use selected backings.
+
+Status and session query fixtures create their original persistent writer once,
+return it erased, and separately retain opaque evidence of that creator's original
+root spelling. Test scenarios and logical records remain in the querying suites;
+physical interventions and independent display assertions belong to
+`state/query_fixture`, never to a reader or worker backing. Lock obstruction and
+lock-release fixtures stay in `state/durable`, with no file or guard escaping.
+The feature-only compact-usage listing bridge installs its fixed record through
+persistent creation and returns no storage authority or completion marker.
+
 State resolves scoped test ownership before default validation and enumeration,
 releasing the resolver lock before invocation. Owned presence transfers that exact
 capability; owned absence or error is final, even with usable disk evidence.

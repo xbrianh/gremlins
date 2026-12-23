@@ -930,7 +930,10 @@ mod tests {
             predecessor.version(),
             &serde_json::to_vec(&checkpoint).unwrap(),
         );
-        let atomic = super::super::atomic_write_json(&dir.path().join("state.json"), &checkpoint);
+        let atomic = super::super::durable::atomic_write_bytes(
+            &dir.path().join("state.json"),
+            &serde_json::to_vec(&checkpoint).unwrap(),
+        );
         let publication = resume(
             &store,
             &materialize_history(&store),

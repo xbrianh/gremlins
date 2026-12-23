@@ -156,7 +156,7 @@ impl std::fmt::Debug for StateRoot {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct FileSystemStateStore {
+pub(crate) struct FileSystemStateStore {
     pub(super) writers: BlockingWriters,
     pub(super) root: StateRoot,
     authority: Arc<Result<Authority, String>>,
@@ -240,8 +240,9 @@ impl FileSystemStateStore {
     }
 
     /// Provision storage and exclusively install exactly the supplied checkpoint.
+    /// Backend selection and fixed creator fixtures own construction; callers use contracts.
     /// Existing attempt-one storage is reused without reading or merging its checkpoint.
-    pub fn create(
+    pub(crate) fn create(
         gremlin_id: &str,
         initial: &Map<String, Value>,
         ephemeral: bool,
@@ -281,9 +282,9 @@ impl FileSystemStateStore {
             .then(|| Box::new(self) as Box<dyn EditableCheckpoint>)
     }
 
-    /// Open a store from an explicit path (for callers that already have a
-    /// state directory path, e.g. the CLI).
-    pub fn from_path(state_dir: PathBuf) -> Self {
+    /// Open an explicit backing for internal storage tests.
+    #[cfg(test)]
+    pub(crate) fn from_path(state_dir: PathBuf) -> Self {
         Self::selected(state_dir, None)
     }
 
@@ -327,10 +328,9 @@ impl FileSystemStateStore {
 
     /// The store's root (state) directory.
     ///
-    /// Persistent stores live under `config::state_root()`; ephemeral stores
-    /// live in a temp directory. This is the concrete accessor used by
-    /// display-only paths — it is not part of the `StateStore` trait.
-    pub fn root_dir(&self) -> &Path {
+    /// Original physical root spelling for storage operations and internal evidence.
+    /// Display paths are supplied through the backend-neutral storage contract.
+    pub(super) fn root_dir(&self) -> &Path {
         self.root.path()
     }
 

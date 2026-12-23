@@ -4,19 +4,18 @@ use crate::executor::gremlin::history;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::state;
 use crate::executor::state::contracts::StateStore;
-use crate::executor::state::marker_fixture;
-use crate::executor::state::FileSystemStateStore;
+use crate::executor::state::QueryDiskEvidence;
 use crate::test_support::Sandbox;
 use serde_json::json;
 
-fn create(id: &str, extra: Value) -> FileSystemStateStore {
+fn create(id: &str, extra: Value) -> (Box<dyn StateStore>, QueryDiskEvidence) {
     let mut tree =
         json!({"id": id, "status": "running", "kind": "test", "started_at": "2026-01-01"})
             .as_object()
             .unwrap()
             .clone();
     tree.extend(extra.as_object().unwrap().clone());
-    FileSystemStateStore::create(id, &tree, false).unwrap()
+    state::status_query_fixture(id, &tree)
 }
 
 #[test]
@@ -44,7 +43,7 @@ fn active_invocations_missing_or_malformed_map_is_empty() {
 #[test]
 fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening() {
     let _sandbox = Sandbox::new();
-    let store = create(
+    let (store, _evidence) = create(
         "gr-active-sort",
         json!({
             "definition_path": "/missing/pipeline.json",
@@ -64,7 +63,7 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
             }
         }),
     );
-    let before = history::materialize(&store);
+    let before = history::materialize(store.as_ref());
     let expected = [
         ("a", "zebra", "exec"),
         ("b", "middle", "exec"),
@@ -85,7 +84,7 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
         let view = gremlin.status_view();
         assert!(!view.info_json().contains_key("active_invocations"));
         assert!(!view.common_json().contains_key("active_invocations"));
-        assert_eq!(history::materialize(&store), before);
+        assert_eq!(history::materialize(store.as_ref()), before);
     }
     let gremlin = GremlinView::from("gr-active-sort").unwrap();
     assert_eq!(gremlin.active_invocations(), expected);
@@ -128,7 +127,7 @@ fn active_invocations_filter_terminal_and_orphan_status() {
     .enumerate()
     {
         let id = format!("gr-active-status-{index}");
-        let store = create(
+        let (store, evidence) = create(
             &id,
             json!({
                 "status": status, "pid": pid,
@@ -136,16 +135,16 @@ fn active_invocations_filter_terminal_and_orphan_status() {
             }),
         );
         if finished {
-            marker_fixture::write_finished_bytes(store.root_dir(), b"").unwrap();
+            evidence.write_finished();
         }
-        let before = history::materialize(&store);
+        let before = history::materialize(store.as_ref());
         let gremlin = GremlinView::from(&id).unwrap();
         assert_eq!(
             gremlin.active_invocations().len(),
             usize::from(visible),
             "{id}"
         );
-        assert_eq!(history::materialize(&store), before);
+        assert_eq!(history::materialize(store.as_ref()), before);
     }
 
     const ID: &str = "gr-active-directoryless";
@@ -280,11 +279,11 @@ fn usage_rejects_invalid_counts() {
 #[test]
 fn status_view_is_typed_and_preserves_output_keys() {
     let _sandbox = Sandbox::new();
-    let store = create(
+    let (store, evidence) = create(
         "gr-status",
         json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}}),
     );
-    marker_fixture::write_finished_bytes(store.root_dir(), b"").unwrap();
+    evidence.write_finished();
     let view = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(view.status, "running");
     assert_eq!(list_runs()[0].view.status, "running");
@@ -293,11 +292,12 @@ fn status_view_is_typed_and_preserves_output_keys() {
     assert_eq!(view.exit_code(), Some(7));
     assert_eq!(view.pid(), Some(123));
     assert_eq!(view.ended_at(), Some("end"));
-    assert_eq!(view.artifact_dir(), store.root_dir().join("artifacts"));
-    state::accounting_fixture::assert_log_display(store.root_dir(), &view.log_file());
+    evidence.assert_artifact_display(&view.artifact_dir());
+    let log_file = view.log_file();
+    evidence.assert_log_display(&log_file);
     assert_eq!(
         view.info_json()["log_file"],
-        view.log_file().to_string_lossy().as_ref()
+        log_file.to_string_lossy().as_ref()
     );
     let common = view.common_json();
     assert_eq!(common.len(), 16);
@@ -306,14 +306,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
         assert_eq!(output["exit_code"], 7);
         assert_eq!(output["ended_at"], "end");
     }
-    assert_eq!(
-        common["artifact_dir"],
-        store
-            .root_dir()
-            .join("artifacts")
-            .to_string_lossy()
-            .as_ref()
-    );
+    evidence.assert_artifact_json(&common["artifact_dir"]);
     assert!(!common.contains_key("bail_info"));
     assert_eq!(view.info_json().len(), 18);
     assert_eq!(view.info_json()["bail_info"], Value::Null);
@@ -330,7 +323,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
             crate::executor::state::contracts::CheckpointWrite::Applied,
         );
     }
-    marker_fixture::write_finished_bytes(store.root_dir(), b"").unwrap();
+    evidence.write_finished();
     let terminal = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(terminal.status, "done");
     assert_eq!(terminal.exit_code(), Some(7));
@@ -380,11 +373,11 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
     .enumerate()
     {
         let id = format!("gr-process-{index}");
-        let store = create(&id, extra);
+        let (store, evidence) = create(&id, extra);
         if finished {
-            marker_fixture::write_finished_bytes(store.root_dir(), b"").unwrap();
+            evidence.write_finished();
         }
-        let before = history::materialize(&store);
+        let before = history::materialize(store.as_ref());
         assert_eq!(
             GremlinView::from(&id).unwrap().status_view().status,
             expected,
@@ -395,7 +388,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
             .find(|run| run.view.id == id)
             .unwrap();
         assert_eq!(listing.view.status, expected, "{id}");
-        assert_eq!(history::materialize(&store), before);
+        assert_eq!(history::materialize(store.as_ref()), before);
     }
 }
 
@@ -409,8 +402,8 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
         .unwrap();
     let dead_pid = child.id();
     child.wait().unwrap();
-    let store = create("gr-marker-error", json!({"pid": dead_pid}));
-    marker_fixture::self_referential_finished_symlink(store.root_dir());
+    let (_store, evidence) = create("gr-marker-error", json!({"pid": dead_pid}));
+    evidence.obstruct_finished_lookup();
     assert_eq!(
         GremlinView::from("gr-marker-error")
             .unwrap()
@@ -424,11 +417,11 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
 #[test]
 fn definition_bytes_revision_is_authoritative() {
     let _sandbox = Sandbox::new();
-    let store = create("gr-definition", json!({}));
+    let (store, evidence) = create("gr-definition", json!({}));
     let gremlin = GremlinView::from("gr-definition").unwrap();
     let committed = br#"{"stages":[]}"#;
-    crate::executor::gremlin::publication::initialize(&store, committed).unwrap();
-    std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
+    crate::executor::gremlin::publication::initialize(store.as_ref(), committed).unwrap();
+    evidence.overwrite_definition_alias(b"stale");
     assert_eq!(gremlin.definition_bytes().unwrap(), committed);
     for revision in [Value::Null, json!(42), json!("missing"), json!("")] {
         {
@@ -452,7 +445,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
     use crate::definition::{ExecutorStage, GremlinDefinition};
 
     let _sandbox = Sandbox::new();
-    let store = create("gr-snapshot", json!({}));
+    let (store, evidence) = create("gr-snapshot", json!({}));
     let saved = json!({
         "name": "saved", "default_model": "openai/true",
         "stages": [
@@ -463,11 +456,14 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
             {"name": "publish", "type": "exec", "options": {"cmds": ["true"]}}
         ]
     });
-    crate::executor::gremlin::publication::initialize(&store, &serde_json::to_vec(&saved).unwrap())
-        .unwrap();
-    std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
+    crate::executor::gremlin::publication::initialize(
+        store.as_ref(),
+        &serde_json::to_vec(&saved).unwrap(),
+    )
+    .unwrap();
+    evidence.overwrite_definition_alias(b"stale");
     let gremlin = GremlinView::from("gr-snapshot").unwrap();
-    let before = history::materialize(&store);
+    let before = history::materialize(store.as_ref());
     let mut definition = gremlin.definition_snapshot().unwrap();
     assert_eq!(definition.name(), "saved");
     let inspect = definition.next_stage().await.unwrap();
@@ -491,14 +487,14 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
             .name(),
         "inspect"
     );
-    assert_eq!(history::materialize(&store), before);
+    assert_eq!(history::materialize(store.as_ref()), before);
 }
 
 #[test]
 fn definition_snapshot_rejects_corrupt_saved_bytes() {
     let _sandbox = Sandbox::new();
-    let store = create("gr-corrupt-snapshot", json!({}));
-    crate::executor::gremlin::publication::initialize(&store, b"not a definition").unwrap();
+    let (store, _evidence) = create("gr-corrupt-snapshot", json!({}));
+    crate::executor::gremlin::publication::initialize(store.as_ref(), b"not a definition").unwrap();
     let gremlin = GremlinView::from("gr-corrupt-snapshot").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), b"not a definition");
     let error = gremlin.definition_snapshot().unwrap_err();
@@ -530,28 +526,24 @@ fn definition_errors_preserve_caller_specific_context() {
 #[test]
 fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
     let _sandbox = Sandbox::new();
-    let old = create("gr-list", json!({"stage": "old"}));
-    let latest = old.root_dir().with_file_name("gr-list-0002");
-    std::fs::create_dir_all(&latest).unwrap();
-    std::fs::write(latest.join("state.json"), json!({"id": "gr-list", "status": "running", "stage": "stale", "cursor": {"name":"new","type":"exec","done":false}, "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string()).unwrap();
+    let (_store, old) = create("gr-list", json!({"stage": "old"}));
+    let latest = old.second_sibling(json!({"id": "gr-list", "status": "running", "stage": "stale", "cursor": {"name":"new","type":"exec","done":false}, "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string().as_bytes());
     for (id, contents, closed) in [
         ("gr-closed", r#"{"id":"gr-closed"}"#, true),
         ("gr-empty", "{}", false),
         ("gr-corrupt", "not json", false),
     ] {
-        let old = create(id, json!({}));
-        let winner = old.root_dir().with_file_name(format!("{id}-0002"));
-        std::fs::create_dir_all(&winner).unwrap();
-        std::fs::write(winner.join("state.json"), contents).unwrap();
+        let (_store, old) = create(id, json!({}));
+        let winner = old.second_sibling(contents.as_bytes());
         if closed {
-            marker_fixture::write_closed(&winner).unwrap();
+            winner.write_closed();
         }
     }
     let runs = list_runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].view.stage, "new");
     assert_eq!(runs[0].view.status, "running");
-    assert_eq!(runs[0].view.state_dir, latest);
+    latest.assert_state_display(&runs[0].view.state_dir);
     assert_eq!(runs[0].launch_cmd, "gremlins launch test");
     assert_eq!(runs[0].root_stage, "new");
 
@@ -574,20 +566,20 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
         .unwrap(),
     );
     let required = GremlinView::from("gr-list").unwrap().status_view();
-    assert_eq!(required.state_dir, latest);
+    latest.assert_state_display(&required.state_dir);
     assert_eq!(required.stage, "new");
     let runs = list_runs();
     let listed = runs.iter().find(|run| run.view.id == "gr-list").unwrap();
     assert_eq!(listed.view.stage, "catalogue-only");
     assert_eq!(listed.root_stage, "catalogue-only");
-    assert_ne!(listed.view.state_dir, latest);
+    latest.assert_other_state_display(&listed.view.state_dir);
 }
 
 #[test]
 fn listings_and_info_project_active_nested_cursor_without_writing_state() {
     let _sandbox = Sandbox::new();
     let id = "gr-nested-cursor-status";
-    let store = create(
+    let (_store, evidence) = create(
         id,
         json!({
             "stage": "stale-stage",
@@ -602,8 +594,7 @@ fn listings_and_info_project_active_nested_cursor_without_writing_state() {
             }
         }),
     );
-    let path = store.root_dir().join("state.json");
-    let before = std::fs::read(&path).unwrap();
+    let before = evidence.checkpoint_bytes();
     let recorded: Value = serde_json::from_slice(&before).unwrap();
     assert_eq!(recorded["stage"], "stale-stage");
     assert_eq!(recorded["sub_stage"], "stale-sub-stage");
@@ -616,12 +607,12 @@ fn listings_and_info_project_active_nested_cursor_without_writing_state() {
         assert_eq!(runs[0].view.stage, "work");
         assert_eq!(runs[0].root_stage, "pipeline");
         assert_eq!(runs[0].view.info_json()["stage"], "work");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(evidence.checkpoint_bytes(), before);
 
         let info = GremlinView::from(id).unwrap().status_view().info_json();
         assert_eq!(info["status"], "running");
         assert_eq!(info["stage"], "work");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(evidence.checkpoint_bytes(), before);
     }
 }
 
@@ -703,18 +694,12 @@ fn optional_display_preserves_recorded_values() {
 #[test]
 fn listing_does_not_read_bail_info() {
     let _sandbox = Sandbox::new();
-    let old = create("gr-bail-list", json!({"attempt": "0001"}));
-    marker_fixture::write_diagnostic_bytes(old.root_dir(), "0001", br#"{"detail":"old"}"#).unwrap();
-    let latest = old.root_dir().with_file_name("gr-bail-list-0002");
-    std::fs::create_dir_all(&latest).unwrap();
-    std::fs::write(
-        latest.join("state.json"),
-        r#"{"id":"gr-bail-list","attempt":"0002"}"#,
-    )
-    .unwrap();
-    marker_fixture::write_diagnostic_bytes(&latest, "0002", br#"{"detail":"latest"}"#).unwrap();
+    let (_store, old) = create("gr-bail-list", json!({"attempt": "0001"}));
+    old.write_diagnostic("0001", br#"{"detail":"old"}"#);
+    let latest = old.second_sibling(br#"{"id":"gr-bail-list","attempt":"0002"}"#);
+    latest.write_diagnostic("0002", br#"{"detail":"latest"}"#);
     let runs = list_runs();
-    assert_eq!(runs[0].view.state_dir, latest);
+    latest.assert_state_display(&runs[0].view.state_dir);
     assert_eq!(runs[0].view.bail_info, None);
 }
 

@@ -457,7 +457,7 @@ pub(super) fn read_optional_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>
     }
 }
 
-pub fn read_state_json(sf: Option<&Path>) -> Map<String, Value> {
+pub(super) fn read_state_json(sf: Option<&Path>) -> Map<String, Value> {
     let Some(p) = sf else {
         return Map::new();
     };
@@ -479,6 +479,24 @@ pub(crate) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result
     std::fs::write(&tmp, serde_json::to_string(data)?)?;
     std::fs::rename(&tmp, &sf)?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn obstruct_boundary_checkpoint(directory: &Path, initial: &str) {
+    let checkpoint = directory.join("state.json");
+    std::fs::write(&checkpoint, initial).unwrap();
+    std::fs::create_dir(lock_path(&checkpoint)).unwrap();
+    assert!(acquire_lock(&checkpoint).is_err());
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn boundary_checkpoint_text(directory: &Path) -> String {
+    std::fs::read_to_string(directory.join("state.json")).unwrap()
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn prepare_accounting_checkpoint_lock(directory: &Path) {
+    drop(acquire_lock(&directory.join("state.json")).unwrap());
 }
 
 fn lock_path(sf: &Path) -> PathBuf {
@@ -517,7 +535,7 @@ fn notify_lock_attempt(path: &Path) {
     }
 }
 
-pub fn acquire_lock(sf: &Path) -> Result<File, StateError> {
+pub(super) fn acquire_lock(sf: &Path) -> Result<File, StateError> {
     let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -533,14 +551,14 @@ pub fn acquire_lock(sf: &Path) -> Result<File, StateError> {
 
 /// Async counterpart of [`acquire_lock`]: runs the flock on a blocking thread
 /// so the tokio runtime is never blocked on filesystem locks.
-pub async fn acquire_lock_async(sf: &Path) -> Result<File, StateError> {
+pub(super) async fn acquire_lock_async(sf: &Path) -> Result<File, StateError> {
     let sf = sf.to_path_buf();
     tokio::task::spawn_blocking(move || acquire_lock(&sf))
         .await
         .map_err(|e| StateError::Io(std::io::Error::other(e.to_string())))?
 }
 
-pub fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
+pub(super) fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
     Ok(serde_json::from_str(&std::fs::read_to_string(sf)?)?)
 }
 
@@ -658,10 +676,6 @@ pub(crate) fn resume_write_failure(point: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn atomic_write_json(sf: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
-    atomic_write_bytes(sf, &serde_json::to_vec(data)?)
-}
-
 pub(super) fn atomic_write_bytes(sf: &Path, bytes: &[u8]) -> Result<(), StateError> {
     let name = sf
         .file_name()
@@ -670,22 +684,6 @@ pub(super) fn atomic_write_bytes(sf: &Path, bytes: &[u8]) -> Result<(), StateErr
     let tmp = sf.with_file_name(format!("{name}.{}.{}.tmp", std::process::id(), rand_hex(8)));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, sf)?;
-    Ok(())
-}
-
-/// Async counterpart of [`atomic_write_json`]: uses [`tokio::fs::write`] and
-/// [`tokio::fs::rename`] so the write + rename never block the runtime.
-pub async fn atomic_write_json_async(
-    sf: &Path,
-    data: &Map<String, Value>,
-) -> Result<(), StateError> {
-    let name = sf
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state.json");
-    let tmp = sf.with_file_name(format!("{name}.{}.{}.tmp", std::process::id(), rand_hex(8)));
-    tokio::fs::write(&tmp, serde_json::to_string(data)?).await?;
-    tokio::fs::rename(&tmp, sf).await?;
     Ok(())
 }
 
