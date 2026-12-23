@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rig_core::http_client::DynHttpClient;
 use rig_reqwest::ReqwestClient;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::config;
 use super::lazy_auth_http::{BearerStrategy, LazyAuthHttpClient};
@@ -17,21 +17,91 @@ use super::token_provider::{
 
 const TOKEN_SCOPE: &str = "https://cognitiveservices.azure.com/.default";
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Protocol {
+pub enum Protocol {
     AnthropicMessages,
     OpenaiResponses,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-enum Auth {
+pub enum Auth {
     Cli,
     ClientSecret,
     ManagedIdentity,
     #[default]
     Default,
+}
+
+impl Protocol {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AnthropicMessages => "anthropic-messages",
+            Self::OpenaiResponses => "openai-responses",
+        }
+    }
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Auth {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::ClientSecret => "client-secret",
+            Self::ManagedIdentity => "managed-identity",
+            Self::Default => "default",
+        }
+    }
+}
+
+impl std::fmt::Display for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub(crate) fn protocol_for_format(format: &str) -> Option<Protocol> {
+    match format {
+        "Anthropic" => Some(Protocol::AnthropicMessages),
+        "OpenAI" => Some(Protocol::OpenaiResponses),
+        _ => None,
+    }
+}
+
+pub(crate) fn resource_endpoint(kind: &str, subdomain: Option<&str>) -> Option<String> {
+    let subdomain = subdomain.filter(|value| !value.is_empty())?;
+    match kind {
+        "AIServices" => normalize_endpoint(subdomain).ok(),
+        "OpenAI" => normalize_endpoint(&format!("https://{subdomain}.openai.azure.com")).ok(),
+        _ => None,
+    }
+}
+
+/// Persist a normalized Foundry connection without changing other providers.
+pub(crate) fn save(
+    endpoint: &str,
+    auth: Auth,
+    deployments: BTreeMap<String, Protocol>,
+) -> Result<PathBuf, String> {
+    #[derive(Serialize)]
+    struct SavedSection {
+        endpoint: String,
+        auth: Auth,
+        deployments: BTreeMap<String, Protocol>,
+    }
+    let section = SavedSection {
+        endpoint: endpoint.to_owned(),
+        auth,
+        deployments,
+    };
+    let value = serde_yaml::to_value(section).map_err(config_error)?;
+    config::replace_foundry_section(value)
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,10 +113,20 @@ struct Section {
 }
 
 impl Section {
+    fn is_present() -> Result<bool, String> {
+        config::read_foundry_section()
+            .map(|section| section.is_some())
+            .map_err(config_error)
+    }
+
     fn load() -> Result<(Self, String), String> {
         let raw = config::read_foundry_section()
             .map_err(config_error)?
-            .ok_or_else(|| config_error("add a foundry section to providers.yaml"))?;
+            .ok_or_else(|| {
+                config_error(
+                    "run gremlins auth foundry login or add a foundry section to providers.yaml",
+                )
+            })?;
         Self::parse(raw)
     }
 
@@ -126,6 +206,10 @@ pub(crate) fn normalize_endpoint(input: &str) -> Result<String, String> {
     Ok(url.origin().ascii_serialization())
 }
 
+pub(crate) fn is_configured() -> Result<bool, String> {
+    Section::is_present()
+}
+
 pub(crate) fn deployment_names() -> Result<Vec<String>, String> {
     let (section, _) = Section::load()?;
     Ok(section.deployments.into_keys().collect())
@@ -146,12 +230,7 @@ pub(crate) struct DeploymentDescription {
 
 pub(crate) fn describe() -> Result<Description, String> {
     let (section, endpoint) = Section::load()?;
-    let auth = match section.auth {
-        Auth::Cli => "cli",
-        Auth::ClientSecret => "client-secret",
-        Auth::ManagedIdentity => "managed-identity",
-        Auth::Default => "default",
-    };
+    let auth = section.auth.as_str();
     let deployments = section
         .deployments
         .into_iter()
@@ -159,10 +238,7 @@ pub(crate) fn describe() -> Result<Description, String> {
             let (_, inference_url) = deployment_urls(&endpoint, protocol);
             DeploymentDescription {
                 name,
-                protocol: match protocol {
-                    Protocol::AnthropicMessages => "anthropic-messages",
-                    Protocol::OpenaiResponses => "openai-responses",
-                },
+                protocol: protocol.as_str(),
                 inference_url,
             }
         })
@@ -252,6 +328,35 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_round_trip_preserves_other_providers() {
+        let _sandbox = crate::test_support::Sandbox::with_providers(
+            "copilot:\n  github-token: keep\n  custom: [one, two]\nopaque: true\nfoundry:\n  resource: old-resource\n  deployments: {}\n",
+        );
+        let before: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(config::providers_path()).unwrap())
+                .unwrap();
+        let deployments = BTreeMap::from([
+            ("claude".into(), Protocol::AnthropicMessages),
+            ("gpt".into(), Protocol::OpenaiResponses),
+        ]);
+        let path = save(
+            "https://my-resource.services.ai.azure.com",
+            Auth::Cli,
+            deployments.clone(),
+        )
+        .unwrap();
+        assert_eq!(path, config::providers_path());
+        let (section, endpoint) = Section::load().unwrap();
+        assert_eq!(endpoint, "https://my-resource.services.ai.azure.com");
+        assert_eq!(section.auth, Auth::Cli);
+        assert_eq!(section.deployments, deployments);
+        let after: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["copilot"], before["copilot"]);
+        assert_eq!(after["opaque"], before["opaque"]);
+    }
 
     #[test]
     fn resource_endpoints_normalize_to_origins() {

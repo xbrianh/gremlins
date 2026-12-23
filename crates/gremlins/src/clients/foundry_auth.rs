@@ -11,6 +11,29 @@ use rig_core::error::{ErrorKind, ProviderError};
 use super::foundry::{self, Connection};
 use super::token_provider::SERVICE_PRINCIPAL_VARIABLES;
 
+pub use super::foundry::{Auth, Protocol};
+pub use super::foundry_discovery::{
+    account, deployments, resources, subscriptions, Account, Deployment, Resource, Subscription,
+    Unavailable,
+};
+
+pub fn normalize_endpoint(input: &str) -> Result<String, String> {
+    foundry::normalize_endpoint(input)
+}
+
+/// Whether saving would replace an existing section, even if it is invalid.
+pub fn is_configured() -> Result<bool, String> {
+    foundry::is_configured()
+}
+
+pub fn save(
+    endpoint: &str,
+    auth: Auth,
+    deployments: std::collections::BTreeMap<String, Protocol>,
+) -> Result<PathBuf, String> {
+    foundry::save(endpoint, auth, deployments)
+}
+
 #[derive(Debug)]
 pub struct Status {
     pub config_path: PathBuf,

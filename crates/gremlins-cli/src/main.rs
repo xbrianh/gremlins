@@ -34,6 +34,7 @@ macro_rules! daemon_logging_tests {
 mod daemon_logging;
 use daemon_client::SessionRequest;
 mod display;
+mod foundry_login;
 mod presentation;
 mod spawn;
 mod tui;
@@ -273,7 +274,7 @@ enum Cmds {
 
 #[derive(Subcommand)]
 enum AuthCmds {
-    /// Inspect and check Microsoft Foundry Entra ID authentication.
+    /// Configure and check Microsoft Foundry Entra ID authentication.
     Foundry {
         #[command(subcommand)]
         command: FoundryAuthCmds,
@@ -293,6 +294,8 @@ enum AuthCmds {
 
 #[derive(Subcommand)]
 enum FoundryAuthCmds {
+    /// Interactively configure a Foundry connection using discovery or manual entry.
+    Login,
     /// Show local configuration and variable presence without contacting Azure.
     Status,
     /// Test access with one small billable request per deployment.
@@ -2080,6 +2083,7 @@ async fn auth_foundry(command: FoundryAuthCmds) -> Result<(), String> {
 
     config::init_global().map_err(|e| e.to_string())?;
     match command {
+        FoundryAuthCmds::Login => foundry_login::run(),
         FoundryAuthCmds::Status => {
             let status = foundry_auth::status()?;
             println!(

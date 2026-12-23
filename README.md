@@ -94,8 +94,29 @@ say to run `gremlins auth chatgpt login`. This is not an automated test.
 
 ### Microsoft Foundry
 
-Configure one Microsoft Foundry resource in `~/.config/gremlins/providers.yaml`
-to use both Claude and GPT deployments through Entra ID:
+```sh
+gremlins auth foundry login
+```
+
+Configure one Microsoft Foundry resource for Claude and GPT deployments through
+Entra ID with this interactive setup command.
+
+Setup uses Azure CLI to discover subscriptions, resources, and deployments. If
+needed, it offers to run `az login`. Discovery requires permission to **list**
+those Azure resources; inference permission alone may not allow discovery. Without
+Azure CLI or listing access, enter the endpoint, deployment names, protocols, and
+authentication mode manually using the Azure / Microsoft Foundry portal. Manual
+setup needs only invoke permission, not listing permission.
+
+Setup runs only when invoked; normal execution never prompts for setup or runs
+`az login`. It writes only after setup is complete and asks before replacing an
+existing Foundry connection. Replacement changes the Foundry connection in
+`providers.yaml`, preserving other providers. It does not test inference or store
+API keys or pasted tokens. Use `gremlins auth foundry test` to verify access
+(with billable requests).
+
+For noninteractive use, hand-write the connection in
+`~/.config/gremlins/providers.yaml` instead:
 
 ```yaml
 foundry:

@@ -351,12 +351,78 @@ pub(crate) fn read_foundry_section() -> Result<Option<serde_yaml::Value>, Provid
     Ok(root.get("foundry").cloned())
 }
 
+/// Replace only the reserved Foundry section, preserving all other values.
+pub(crate) fn replace_foundry_section(
+    section: serde_yaml::Value,
+) -> Result<std::path::PathBuf, String> {
+    let _lock = acquire_providers_lock()?;
+    let path = providers_path();
+    let mut root: serde_yaml::Value = match std::fs::read_to_string(&path) {
+        Ok(content) => serde_yaml::from_str(&content)
+            .map_err(|error| format!("failed to parse {}: {error}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+        }
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
+    let mapping = root
+        .as_mapping_mut()
+        .ok_or_else(|| format!("{} is not a mapping", path.display()))?;
+    mapping.insert(serde_yaml::Value::String("foundry".into()), section);
+    let yaml = serde_yaml::to_string(&root)
+        .map_err(|error| format!("failed to serialize {}: {error}", path.display()))?;
+    #[cfg(not(unix))]
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    }
+    write_atomic(&path, &yaml)
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    Ok(path)
+}
+
 /// Path to the advisory lock file for cross-process coordination of
 /// providers.yaml mutations.
 pub fn providers_lock_path() -> std::path::PathBuf {
     let mut p = providers_path().into_os_string();
     p.push(".lock");
     std::path::PathBuf::from(p)
+}
+
+/// An exclusive providers-file mutation guard. Dropping it releases the lock.
+pub(crate) struct ProvidersLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+/// Non-Unix platforms retain best-effort safety through atomic writes.
+pub(crate) fn acquire_providers_lock() -> Result<ProvidersLock, String> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let path = providers_lock_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir for providers lock: {e}"))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("failed to open providers lock {}: {e}", path.display()))?;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if ret != 0 {
+            return Err(format!(
+                "failed to lock providers.lock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(ProvidersLock { _file: file })
+    }
+    #[cfg(not(unix))]
+    Ok(ProvidersLock {})
 }
 
 /// Read the OAuth client-id and refresh-token for `provider` directly from
@@ -634,6 +700,41 @@ mod tests {
         assert_eq!(
             load_providers_file().unwrap().0["copilot"].github_token(),
             Some("after")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foundry_writer_waits_for_refresh_lock_and_preserves_updates() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _sandbox =
+            Sandbox::with_providers("copilot:\n  client-id: client\n  refresh-token: before\n");
+        let lock = acquire_providers_lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            replace_foundry_section(serde_yaml::from_str("opaque: [one, two]").unwrap()).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        persist_refresh_token("copilot", "rotated").unwrap();
+        drop(lock);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            read_oauth_credential("copilot").unwrap().1.as_deref(),
+            Some("rotated")
+        );
+        assert_eq!(
+            read_foundry_section().unwrap(),
+            Some(serde_yaml::from_str("opaque: [one, two]").unwrap())
         );
     }
 

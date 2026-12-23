@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use log::warn;
 use serde::Deserialize;
 
+use crate::clients::config::acquire_providers_lock;
 use crate::clients::token_provider::{TokenProvider, TokenProviderError};
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -83,43 +84,6 @@ struct CachedAccessToken {
 /// Callback for persisting a refreshed token so it survives restarts.
 pub trait RefreshTokenPersister: Send + Sync {
     fn persist(&self, refresh_token: &str) -> Result<(), String>;
-}
-
-// ── Cross-process advisory lock ──────────────────────────────────────────
-
-/// Acquire an exclusive advisory flock on `providers.yaml.lock`.
-///
-/// Blocks until the lock is acquired.  The lock is released when the
-/// returned [`File`] is dropped.
-#[cfg(unix)]
-fn acquire_providers_lock() -> Result<std::fs::File, String> {
-    use std::os::fd::AsRawFd;
-    let path = crate::clients::config::providers_lock_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create dir for providers lock: {e}"))?;
-    }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| format!("failed to open providers lock {}: {e}", path.display()))?;
-    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if ret != 0 {
-        return Err(format!(
-            "failed to lock providers.lock: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(not(unix))]
-fn acquire_providers_lock() -> Result<(), String> {
-    // Advisory lock not available; rely on atomic writes for best-effort
-    // safety.
-    Ok(())
 }
 
 // ── GitHubAppTokenProvider ───────────────────────────────────────────────
@@ -225,7 +189,6 @@ impl GitHubAppTokenProvider {
         }
 
         // Acquire cross-process advisory lock before refreshing.
-        #[cfg(unix)]
         let _lock = acquire_providers_lock().map_err(|_| RefreshError(None))?;
 
         // Re-read the latest refresh token from disk — another process or
