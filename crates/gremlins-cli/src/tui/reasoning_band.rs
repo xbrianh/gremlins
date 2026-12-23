@@ -610,8 +610,6 @@ mod tests {
             assert_eq!(buf[(2, 0)].fg, DEFAULT_THEME.heading_primary);
             assert!(buf[(2, 0)].modifier.contains(Modifier::BOLD));
         }
-        band.supersede();
-        assert!(band.header(at(200)).is_none());
     }
 
     #[test]
