@@ -367,11 +367,9 @@ impl AgentPrepared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
     use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::FileSystemStateStore;
+    use crate::executor::state::seed_artifact_fixture;
 
     async fn checkout_for_agent(
         agent: &Agent,
@@ -396,31 +394,18 @@ mod tests {
 
     // ---- prepare_agent tests ----
 
-    fn make_state_store(artifact_dir: PathBuf) -> FileSystemStateStore {
-        let state_file = artifact_dir.parent().unwrap().join("state.json");
-        std::fs::write(&state_file, "{}").unwrap();
-        FileSystemStateStore::from_path(state_file.parent().unwrap().to_path_buf())
-    }
-
-    async fn register_file(store: &FileSystemStateStore, name: &str, content: &str) -> String {
+    async fn register_file(store: &dyn StateStore, name: &str, content: &str) -> String {
         let uri = Uri::parse(&format!("artifact://{name}")).unwrap();
         crate::executor::gremlin::publish_bytes(store, &uri, content.as_bytes())
             .await
             .unwrap()
     }
 
-    fn ensure_artifact_dir(tmp: &tempfile::TempDir) -> PathBuf {
-        let ad = tmp.path().join("artifacts");
-        std::fs::create_dir_all(&ad).unwrap();
-        ad
-    }
-
     #[tokio::test]
     async fn test_prepare_basic_prompt_substitution() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        register_file(&store, "world", "world-value").await;
+        let store = seed_artifact_fixture(tmp.path());
+        register_file(store.as_ref(), "world", "world-value").await;
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["Hello {var}".to_string()],
@@ -437,19 +422,24 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         assert!(prepared.prompt.contains("world-value"));
     }
 
     #[tokio::test]
     async fn test_prepare_bind_shadows_interpolation() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        register_file(&store, "interp-val", "interp-val").await;
+        let store = seed_artifact_fixture(tmp.path());
+        register_file(store.as_ref(), "interp-val", "interp-val").await;
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{key}".to_string()],
@@ -466,10 +456,16 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         // The bound path shadows the interpolation value.
         let path = &prepared.outputs[0].path;
         assert!(path.contains("out.md"));
@@ -481,8 +477,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_missing_interpolation_key_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{missing}".to_string()],
@@ -496,17 +491,23 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let err = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap_err();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let err = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, AgentError::Resolve { .. }));
     }
 
     #[tokio::test]
     async fn test_prepare_shared_loop_references_in_bind_uri() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = make_state_store(ensure_artifact_dir(&tmp));
+        let store = seed_artifact_fixture(tmp.path());
         let mut agent = Agent {
             name: "loop-output".to_string(),
             prompts: vec!["{out}".to_string()],
@@ -525,10 +526,10 @@ mod tests {
         ] {
             agent.outputs_map =
                 HashMap::from([("out".to_string(), format!("artifact://{reference}/out.txt"))]);
-            let checkout = checkout_for_agent(&agent, &store, scope, &HashMap::new()).await;
+            let checkout = checkout_for_agent(&agent, store.as_ref(), scope, &HashMap::new()).await;
             let prepared = prepare_agent(
                 &agent,
-                &ArtifactReader::new(&store),
+                &ArtifactReader::new(store.as_ref()),
                 &checkout,
                 scope,
                 &HashMap::new(),
@@ -545,8 +546,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_loop_iter_in_bind_uri() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{out}".to_string()],
@@ -563,10 +563,10 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "1~my-agent~3", &fw).await;
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "1~my-agent~3", &fw).await;
         let prepared = prepare_agent(
             &agent,
-            &ArtifactReader::new(&store),
+            &ArtifactReader::new(store.as_ref()),
             &checkout,
             "1~my-agent~3",
             &fw,
@@ -579,11 +579,10 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_loop_iter_in_interpolation_value() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         // Pre-register the artifact that content() will look up
         let plan_uri = Uri::parse("artifact://1~my-agent~2/plan.md").unwrap();
-        crate::executor::gremlin::publish_bytes(&store, &plan_uri, b"# Plan")
+        crate::executor::gremlin::publish_bytes(store.as_ref(), &plan_uri, b"# Plan")
             .await
             .unwrap();
         // Register bind for the output so verify doesn't fail
@@ -603,10 +602,10 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "1~my-agent~2", &fw).await;
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "1~my-agent~2", &fw).await;
         let prepared = prepare_agent(
             &agent,
-            &ArtifactReader::new(&store),
+            &ArtifactReader::new(store.as_ref()),
             &checkout,
             "1~my-agent~2",
             &fw,
@@ -619,8 +618,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_optional_bind_key() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{result}".to_string()],
@@ -634,10 +632,16 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.outputs[0].key, "result");
         assert!(prepared.outputs[0].optional); // optional
     }
@@ -645,17 +649,23 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_rejects_colliding_required_and_optional_output_keys() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = make_state_store(ensure_artifact_dir(&tmp));
+        let store = seed_artifact_fixture(tmp.path());
         let mut agent = agent_with_bind("report", "artifact://required.md");
         agent
             .outputs_map
             .insert("{alias}?".into(), "artifact://optional.md".into());
         let fw = HashMap::from([("alias".into(), "report".into())]);
 
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let err = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap_err();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let err = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "agent test: multiple outputs resolve to the same key \"report\""
@@ -665,9 +675,8 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_model_substituted() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        register_file(&store, "openai", "openai").await;
+        let store = seed_artifact_fixture(tmp.path());
+        register_file(store.as_ref(), "openai", "openai").await;
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -687,18 +696,23 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.model, Some("openai/{variant}".to_string()));
     }
 
     #[tokio::test]
     async fn test_prepare_model_none_when_absent() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -712,18 +726,23 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         assert!(prepared.model.is_none());
     }
 
     #[tokio::test]
     async fn test_prepare_name_substitution_in_bind_key() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{my-agent}".to_string()],
@@ -740,10 +759,16 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::from([("name".to_string(), "my-agent".to_string())]);
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.outputs[0].key, "my-agent");
         assert!(prepared.outputs[0].uri.contains("my-agent.md"));
     }
@@ -751,8 +776,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_prompts_joined() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec![
@@ -770,10 +794,16 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.prompt, "Line 1\n\nLine 2\n\nLine 3");
     }
 
@@ -804,13 +834,12 @@ mod tests {
     #[tokio::test]
     async fn test_commit_agent_accepts_empty_file() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = agent_with_bind("out", "artifact://out.md");
-        let mut checkout = checkout_for_agent(&agent, &store, "", &HashMap::new()).await;
+        let mut checkout = checkout_for_agent(&agent, store.as_ref(), "", &HashMap::new()).await;
         let prepared = prepare_agent(
             &agent,
-            &ArtifactReader::new(&store),
+            &ArtifactReader::new(store.as_ref()),
             &checkout,
             "",
             &HashMap::new(),
@@ -825,8 +854,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_agent_multi_output_missing_non_optional_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -842,10 +870,10 @@ mod tests {
             tool_hooks: None,
             retained_inputs: Vec::new(),
         };
-        let mut checkout = checkout_for_agent(&agent, &store, "", &HashMap::new()).await;
+        let mut checkout = checkout_for_agent(&agent, store.as_ref(), "", &HashMap::new()).await;
         let mut prepared = prepare_agent(
             &agent,
-            &ArtifactReader::new(&store),
+            &ArtifactReader::new(store.as_ref()),
             &checkout,
             "",
             &HashMap::new(),
@@ -865,8 +893,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_agent_multi_output_missing_optional_ok() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -882,10 +909,10 @@ mod tests {
             tool_hooks: None,
             retained_inputs: Vec::new(),
         };
-        let mut checkout = checkout_for_agent(&agent, &store, "", &HashMap::new()).await;
+        let mut checkout = checkout_for_agent(&agent, store.as_ref(), "", &HashMap::new()).await;
         let prepared = prepare_agent(
             &agent,
-            &ArtifactReader::new(&store),
+            &ArtifactReader::new(store.as_ref()),
             &checkout,
             "",
             &HashMap::new(),
@@ -907,8 +934,7 @@ mod tests {
     #[tokio::test]
     async fn test_system_prompt_override_wins() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -925,18 +951,23 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.system_prompt(), "custom override prompt");
     }
 
     #[tokio::test]
     async fn test_system_prompt_falls_back_to_harness_default() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
+        let store = seed_artifact_fixture(tmp.path());
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -950,10 +981,16 @@ mod tests {
             retained_inputs: Vec::new(),
         };
         let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let mut prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let mut prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         prepared.cwd = "/work".to_string();
         let expected =
             crate::clients::agent::system_prompts::agent_system_prompt(Path::new("/work"));
@@ -967,7 +1004,7 @@ mod tests {
         use crate::stage_spec::done_check::{DoneContext, DoneVerdict};
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = make_state_store(ensure_artifact_dir(&tmp));
+        let store = seed_artifact_fixture(tmp.path());
         let value = "a b; touch pwned $(id) 'q' \"d\"";
         let command =
             "set -- \"{value}\"; printf '%s\\n%s\\n%s' \"$#\" \"$1\" \"{sentinel}\" > out; \
@@ -992,10 +1029,16 @@ mod tests {
             ("value".to_string(), value.to_string()),
             ("sentinel".to_string(), "stage-env".to_string()),
         ]);
-        let checkout = checkout_for_agent(&agent, &store, "", &fw).await;
-        let prepared = prepare_agent(&agent, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let checkout = checkout_for_agent(&agent, store.as_ref(), "", &fw).await;
+        let prepared = prepare_agent(
+            &agent,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         let done = prepared.done_check.unwrap();
         assert!(!done.source.contains("touch pwned"), "{}", done.source);
         let stage_env = HashMap::from([

@@ -232,15 +232,14 @@ mod tests {
     use super::*;
 
     use crate::artifacts::uri::Uri;
-    use crate::executor::state::FileSystemStateStore;
+    use crate::executor::state::ephemeral_conversation_fixture;
 
     #[tokio::test]
     async fn saved_agent_history_is_isolated_by_stage_and_structural_iteration() {
-        let store =
-            FileSystemStateStore::create("gr-agent-resume", &Default::default(), true).unwrap();
+        let store = ephemeral_conversation_fixture("gr-agent-resume");
         let saved = pipeline_conversation_uri("1~outer~2~inner~3", "outer/inner/check");
         crate::executor::gremlin::publish_bytes(
-            &store,
+            store.as_ref(),
             &Uri::parse(&saved).unwrap(),
             conversation_to_json(&[Message::user("saved execution only")], None)
                 .unwrap()
@@ -250,7 +249,7 @@ mod tests {
         .unwrap();
 
         let messages = pipeline_history(
-            &crate::executor::gremlin::ArtifactReader::new(&store),
+            &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
             &saved,
         )
         .await
@@ -268,24 +267,24 @@ mod tests {
         ] {
             let uri = pipeline_conversation_uri(scope, stage);
             assert_ne!(uri, saved);
-            assert!(
-                pipeline_history(&crate::executor::gremlin::ArtifactReader::new(&store), &uri)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(pipeline_history(
+                &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
+                &uri
+            )
+            .await
+            .unwrap()
+            .is_none());
         }
     }
 
     #[tokio::test]
     async fn long_structural_paths_can_save_and_reload_checkpoints() {
-        let store =
-            FileSystemStateStore::create("gr-agent-long", &Default::default(), true).unwrap();
+        let store = ephemeral_conversation_fixture("gr-agent-long");
         let name = "a".repeat(40);
         let path = format!("{name}/{name}/{name}");
         let uri = pipeline_conversation_uri("1", &path);
         crate::executor::gremlin::publish_bytes(
-            &store,
+            store.as_ref(),
             &Uri::parse(&uri).unwrap(),
             conversation_to_json(&[Message::user("saved")], None)
                 .unwrap()
@@ -294,7 +293,7 @@ mod tests {
         .await
         .unwrap();
         assert!(pipeline_history(
-            &crate::executor::gremlin::ArtifactReader::new(&store),
+            &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
             &pipeline_conversation_uri("1", &path)
         )
         .await
@@ -306,35 +305,41 @@ mod tests {
 
     #[tokio::test]
     async fn unsaved_agent_execution_starts_without_history() {
-        let store =
-            FileSystemStateStore::create("gr-agent-unsaved", &Default::default(), true).unwrap();
+        let store = ephemeral_conversation_fixture("gr-agent-unsaved");
         let uri = pipeline_conversation_uri("1~loop~2", "loop/build");
-        assert!(
-            pipeline_history(&crate::executor::gremlin::ArtifactReader::new(&store), &uri)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(pipeline_history(
+            &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
+            &uri
+        )
+        .await
+        .unwrap()
+        .is_none());
         crate::executor::gremlin::publish_bytes(
-            &store,
+            store.as_ref(),
             &Uri::parse(&uri).unwrap(),
             conversation_to_json(&[], None).unwrap().as_bytes(),
         )
         .await
         .unwrap();
-        assert!(
-            pipeline_history(&crate::executor::gremlin::ArtifactReader::new(&store), &uri)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        crate::executor::gremlin::publish_bytes(&store, &Uri::parse(&uri).unwrap(), b"invalid")
-            .await
-            .unwrap();
-        assert!(
-            pipeline_history(&crate::executor::gremlin::ArtifactReader::new(&store), &uri)
-                .await
-                .is_err()
-        );
+        assert!(pipeline_history(
+            &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
+            &uri
+        )
+        .await
+        .unwrap()
+        .is_none());
+        crate::executor::gremlin::publish_bytes(
+            store.as_ref(),
+            &Uri::parse(&uri).unwrap(),
+            b"invalid",
+        )
+        .await
+        .unwrap();
+        assert!(pipeline_history(
+            &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
+            &uri
+        )
+        .await
+        .is_err());
     }
 }

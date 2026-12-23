@@ -178,11 +178,19 @@ pub(in crate::executor) fn assert_definition_mirror_present(
 }
 
 #[cfg(test)]
+mod artifact_fixture;
+#[cfg(test)]
+pub(in crate::executor) use artifact_fixture::ephemeral_conversation_fixture;
+#[cfg(test)]
+pub(crate) use artifact_fixture::seed_artifact_fixture;
+#[cfg(test)]
 mod harness_fixture;
 mod history;
 #[cfg(test)]
+pub(crate) use harness_fixture::open_fixture_at;
+#[cfg(test)]
 pub(in crate::executor) use harness_fixture::{
-    exact_worker_store, log_reader_directory, seed_identity_checkpoint, seeded_worker_store,
+    log_reader_directory, seed_identity_checkpoint, seeded_worker_store,
 };
 #[cfg(test)]
 pub(crate) mod memory_store;

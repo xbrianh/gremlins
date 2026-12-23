@@ -410,15 +410,9 @@ mod tests {
     use super::*;
     use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::FileSystemStateStore;
+    use crate::executor::state::seed_artifact_fixture;
     use std::fs;
     use std::path::Path;
-
-    fn make_state_store(artifact_dir: &Path) -> FileSystemStateStore {
-        let state_file = artifact_dir.parent().unwrap().join("state.json");
-        std::fs::write(&state_file, "{}").unwrap();
-        FileSystemStateStore::from_path(state_file.parent().unwrap().to_path_buf())
-    }
 
     async fn checkout_for_exec(
         exec: &Exec,
@@ -444,9 +438,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_shared_loop_references_in_bind_uri() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store = seed_artifact_fixture(tmp.path());
         let mut exec = Exec {
             name: "loop-output".to_string(),
             options: HashMap::from([("cmds".to_string(), serde_json::json!(["cat {out}"]))]),
@@ -460,10 +452,11 @@ mod tests {
             exec.outputs_map =
                 HashMap::from([("out".to_string(), format!("artifact://{reference}/out.txt"))]);
             let checkout =
-                checkout_for_exec(&exec, &store, "1~outer~3~inner~2", &HashMap::new()).await;
+                checkout_for_exec(&exec, store.as_ref(), "1~outer~3~inner~2", &HashMap::new())
+                    .await;
             let prepared = prepare_exec(
                 &exec,
-                &ArtifactReader::new(&store),
+                &ArtifactReader::new(store.as_ref()),
                 &checkout,
                 "1~outer~3~inner~2",
                 &HashMap::new(),
@@ -480,13 +473,11 @@ mod tests {
     #[tokio::test]
     async fn test_commit_exec_optional_bind_ignores_duplicate_registration() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store = seed_artifact_fixture(tmp.path());
 
         // A sibling already committed this URI.
         let uri = Uri::parse("artifact://out.txt").unwrap();
-        crate::executor::gremlin::publish_bytes(&store, &uri, b"existing")
+        crate::executor::gremlin::publish_bytes(store.as_ref(), &uri, b"existing")
             .await
             .unwrap();
 
@@ -499,10 +490,10 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("out?".to_string(), "artifact://out.txt".to_string())]),
         };
-        let checkout = checkout_for_exec(&optional_exec, &store, "", &fw).await;
+        let checkout = checkout_for_exec(&optional_exec, store.as_ref(), "", &fw).await;
         let prepared = prepare_exec(
             &optional_exec,
-            &ArtifactReader::new(&store),
+            &ArtifactReader::new(store.as_ref()),
             &checkout,
             "",
             &fw,
@@ -519,10 +510,10 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
-        let checkout = checkout_for_exec(&non_optional_exec, &store, "", &fw).await;
+        let checkout = checkout_for_exec(&non_optional_exec, store.as_ref(), "", &fw).await;
         let err = prepare_exec(
             &non_optional_exec,
-            &ArtifactReader::new(&store),
+            &ArtifactReader::new(store.as_ref()),
             &checkout,
             "",
             &fw,
@@ -536,9 +527,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_exec_missing_non_optional_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store = seed_artifact_fixture(tmp.path());
 
         let exec = Exec {
             name: "test".to_string(),
@@ -547,10 +536,16 @@ mod tests {
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
-        let prepared = prepare_exec(&exec, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let mut checkout = checkout_for_exec(&exec, store.as_ref(), "", &fw).await;
+        let prepared = prepare_exec(
+            &exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         let err = commit_exec(&prepared, &mut checkout).await.unwrap_err();
         assert!(matches!(err, ExecError::MissingArtifact { .. }));
         assert!(checkout.data_uri("artifact://out.txt").await.is_err());
@@ -559,9 +554,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_exec_allows_missing_optional() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store = seed_artifact_fixture(tmp.path());
 
         let exec = Exec {
             name: "test".to_string(),
@@ -570,10 +563,16 @@ mod tests {
             outputs_map: HashMap::from([("out?".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
-        let prepared = prepare_exec(&exec, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let mut checkout = checkout_for_exec(&exec, store.as_ref(), "", &fw).await;
+        let prepared = prepare_exec(
+            &exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         commit_exec(&prepared, &mut checkout).await.unwrap();
         assert!(checkout.data_uri("artifact://out.txt").await.is_err());
     }
@@ -581,9 +580,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_exec_registers_produced_file() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store = seed_artifact_fixture(tmp.path());
 
         let exec = Exec {
             name: "test".to_string(),
@@ -592,10 +589,16 @@ mod tests {
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let mut checkout = checkout_for_exec(&exec, &store, "", &fw).await;
-        let prepared = prepare_exec(&exec, &ArtifactReader::new(&store), &checkout, "", &fw)
-            .await
-            .unwrap();
+        let mut checkout = checkout_for_exec(&exec, store.as_ref(), "", &fw).await;
+        let prepared = prepare_exec(
+            &exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
         fs::write(&prepared.output_paths["out"], "data").unwrap();
         let produced = commit_exec(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://out.txt"]);

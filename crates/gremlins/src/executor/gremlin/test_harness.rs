@@ -86,7 +86,7 @@ impl GremlinBuilder {
         workdir: Option<WorkDir>,
         project_root: PathBuf,
     ) -> Gremlin {
-        let state = state::exact_worker_store(dir);
+        let state = state::open_fixture_at(dir);
         self.assemble(state, workdir, project_root, RuntimeConfig::default())
     }
 

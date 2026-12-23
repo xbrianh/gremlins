@@ -23,8 +23,9 @@ use crate::events::{
     subscribe_run, CorrId, DispatchEvent, EventContext, EventKind, EventRoute, ReceiverHalf, Recv,
     ToolStatus,
 };
-use crate::executor::state::FileSystemStateStore;
-use crate::executor::state::{assert_disk_tool_stream, disk_tool_streams, memory_tool_streams};
+use crate::executor::state::{
+    assert_disk_tool_stream, disk_tool_streams, memory_tool_streams, open_fixture_at,
+};
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -1537,9 +1538,9 @@ async fn compacted_skills_remain_recallable_after_restore() {
     ));
 
     let state = tempfile::tempdir().unwrap();
-    let store = FileSystemStateStore::from_path(state.path().to_owned());
+    let store = open_fixture_at(state.path().to_owned());
     persist_chat_conversation_turn_with_context(
-        &store,
+        store.as_ref(),
         1,
         &conversation.committed_history(),
         None,
@@ -1547,10 +1548,12 @@ async fn compacted_skills_remain_recallable_after_restore() {
     )
     .await
     .unwrap();
-    let (history, _, retained) =
-        restore_chat_snapshot(&crate::executor::gremlin::ArtifactReader::new(&store), 2)
-            .await
-            .unwrap();
+    let (history, _, retained) = restore_chat_snapshot(
+        &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
+        2,
+    )
+    .await
+    .unwrap();
     let mut restored =
         StandardConversation::new("Continue the work", false, Some(history), None, limits);
     for item in retained {

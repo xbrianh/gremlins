@@ -209,21 +209,17 @@ pub(crate) async fn resolve_checkout_keys(
 mod tests {
     use super::*;
     use crate::executor::gremlin::ArtifactReader;
-    use crate::executor::state::FileSystemStateStore;
-    use std::fs;
+    use crate::executor::state::contracts::StateStore;
+    use crate::executor::state::seed_artifact_fixture;
     use tempfile::TempDir;
 
-    fn setup_registry() -> (TempDir, FileSystemStateStore) {
+    fn setup_registry() -> (TempDir, Box<dyn StateStore + Send + Sync>) {
         let tmp = TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let state_file = tmp.path().join("state.json");
-        fs::write(&state_file, "{}").unwrap();
-        let store = FileSystemStateStore::from_path(state_file.parent().unwrap().to_path_buf());
+        let store = seed_artifact_fixture(tmp.path());
         (tmp, store)
     }
 
-    async fn register_file(store: &FileSystemStateStore, name: &str, content: &str) -> String {
+    async fn register_file(store: &dyn StateStore, name: &str, content: &str) -> String {
         let uri = crate::artifacts::uri::Uri::parse(&format!("artifact://{name}")).unwrap();
         crate::executor::gremlin::publish_bytes(store, &uri, content.as_bytes())
             .await
@@ -245,7 +241,7 @@ mod tests {
             r#"content("artifact://missing")"#.to_string(),
         )]);
         let result = collect_checkout_keys(
-            &ArtifactReader::new(&store),
+            &ArtifactReader::new(store.as_ref()),
             &interpolation,
             &HashMap::new(),
             &HashMap::new(),
@@ -261,13 +257,14 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_bound_key() {
         let (_tmp, reg) = setup_registry();
-        let path = register_file(&reg, "mykey", "myval").await;
+        let path = register_file(reg.as_ref(), "mykey", "myval").await;
 
         let mut map = HashMap::new();
         map.insert("var".to_string(), "artifact://mykey".to_string());
 
-        let result =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
+        let result = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "").await,
+        );
         assert_eq!(result.get("var").unwrap(), &path);
     }
 
@@ -278,8 +275,9 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("var".to_string(), "missing?default_val".to_string());
 
-        let result =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
+        let result = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "").await,
+        );
         assert_eq!(result.get("var").unwrap(), "default_val");
     }
 
@@ -290,22 +288,24 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("var".to_string(), r#"content("missing.txt")?"#.to_string());
 
-        let result =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
+        let result = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "").await,
+        );
         assert_eq!(result.get("var").unwrap(), "");
     }
 
     #[tokio::test]
     async fn test_resolve_loop_iter_substitution() {
         let (_tmp, reg) = setup_registry();
-        register_file(&reg, "key_0", "val0").await;
-        let path_1 = register_file(&reg, "key_1", "val1").await;
+        register_file(reg.as_ref(), "key_0", "val0").await;
+        let path_1 = register_file(reg.as_ref(), "key_1", "val1").await;
 
         let mut map = HashMap::new();
         map.insert("var".to_string(), "artifact://key_{loop_iter}".to_string());
 
-        let result =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "1").await);
+        let result = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "1").await,
+        );
         assert_eq!(result.get("var").unwrap(), &path_1);
     }
 
@@ -322,7 +322,7 @@ mod tests {
         )]);
         let mut keys = unwrap_result(
             collect_checkout_keys(
-                &ArtifactReader::new(&reg),
+                &ArtifactReader::new(reg.as_ref()),
                 &inputs,
                 &outputs,
                 &HashMap::new(),
@@ -345,7 +345,7 @@ mod tests {
     async fn empty_scope_uses_optional_fallbacks_for_bare_loop_references() {
         let (_tmp, reg) = setup_registry();
         // A literal unresolved token must not accidentally bind an artifact.
-        register_file(&reg, "{loop_iter}/note", "unexpected").await;
+        register_file(reg.as_ref(), "{loop_iter}/note", "unexpected").await;
         let map = HashMap::from([
             (
                 "content".to_owned(),
@@ -356,8 +356,9 @@ mod tests {
                 "artifact://{loop_iter}/note?fallback".to_owned(),
             ),
         ]);
-        let inputs =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
+        let inputs = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "").await,
+        );
         assert_eq!(inputs["content"], "");
         assert_eq!(inputs["path"], "fallback");
     }
@@ -366,14 +367,14 @@ mod tests {
     async fn retry_reads_previous_iteration_feedback() {
         let (_tmp, reg) = setup_registry();
         let first = "1~outer~4~implement~1";
-        register_file(&reg, &format!("{first}/verdict"), "RETRY").await;
+        register_file(reg.as_ref(), &format!("{first}/verdict"), "RETRY").await;
         let map = HashMap::from([(
             "feedback".to_owned(),
             r#"content("artifact://{loop_iter@0-1}/verdict")?"#.to_owned(),
         )]);
         for (scope, expected) in [(first, ""), ("1~outer~4~implement~2", "RETRY")] {
             let inputs = unwrap_result(
-                resolve_interpolation_map(&ArtifactReader::new(&reg), &map, scope).await,
+                resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, scope).await,
             );
             assert_eq!(inputs["feedback"], expected);
         }
@@ -408,45 +409,48 @@ mod tests {
     #[tokio::test]
     async fn test_content_trims_leading_and_trailing_whitespace() {
         let (_tmp, reg) = setup_registry();
-        register_file(&reg, "padded.txt", "  \n  hello world  \n  ").await;
+        register_file(reg.as_ref(), "padded.txt", "  \n  hello world  \n  ").await;
 
         let mut map = HashMap::new();
         map.insert(
             "msg".to_string(),
             r#"content("artifact://padded.txt")"#.to_string(),
         );
-        let result =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
+        let result = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "").await,
+        );
         assert_eq!(result.get("msg").unwrap(), "hello world");
     }
 
     #[tokio::test]
     async fn test_content_raw_true_preserves_whitespace() {
         let (_tmp, reg) = setup_registry();
-        register_file(&reg, "padded.txt", "  hello\n").await;
+        register_file(reg.as_ref(), "padded.txt", "  hello\n").await;
 
         let mut map = HashMap::new();
         map.insert(
             "msg".to_string(),
             r#"content("artifact://padded.txt", raw=True)"#.to_string(),
         );
-        let result =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
+        let result = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "").await,
+        );
         assert_eq!(result.get("msg").unwrap(), "  hello\n");
     }
 
     #[tokio::test]
     async fn test_content_raw_true_with_json_path() {
         let (_tmp, reg) = setup_registry();
-        register_file(&reg, "data.json", "{\"x\":\"  yo  \"}").await;
+        register_file(reg.as_ref(), "data.json", "{\"x\":\"  yo  \"}").await;
 
         let mut map = HashMap::new();
         map.insert(
             "val".to_string(),
             r#"content("artifact://data.json", "x", raw=True)"#.to_string(),
         );
-        let result =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
+        let result = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "").await,
+        );
         // JSON path returns the value as-is (no extra newline from file I/O)
         assert_eq!(result.get("val").unwrap(), "  yo  ");
     }
@@ -454,15 +458,16 @@ mod tests {
     #[tokio::test]
     async fn test_content_without_raw_trims_json_path_value() {
         let (_tmp, reg) = setup_registry();
-        register_file(&reg, "data.json", "{\"x\":\"  yo  \"}").await;
+        register_file(reg.as_ref(), "data.json", "{\"x\":\"  yo  \"}").await;
 
         let mut map = HashMap::new();
         map.insert(
             "val".to_string(),
             r#"content("artifact://data.json", "x")"#.to_string(),
         );
-        let result =
-            unwrap_result(resolve_interpolation_map(&ArtifactReader::new(&reg), &map, "").await);
+        let result = unwrap_result(
+            resolve_interpolation_map(&ArtifactReader::new(reg.as_ref()), &map, "").await,
+        );
         assert_eq!(result.get("val").unwrap(), "yo");
     }
 }

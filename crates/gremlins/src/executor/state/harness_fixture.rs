@@ -1,4 +1,4 @@
-//! Exact-path storage setup for the shared worker harness.
+//! Shared exact-path fixture opens and worker-specific storage preparation.
 
 use std::path::{Path, PathBuf};
 
@@ -14,12 +14,10 @@ pub(in crate::executor) fn seeded_worker_store(
         "id": id, "attempt": "test-0001", "stage": "starting", "model": model
     });
     durable::write_state(&directory, checkpoint.as_object().unwrap()).unwrap();
-    exact_worker_store(directory)
+    open_fixture_at(directory)
 }
 
-pub(in crate::executor) fn exact_worker_store(
-    directory: PathBuf,
-) -> Box<dyn StateStore + Send + Sync> {
+pub(crate) fn open_fixture_at(directory: PathBuf) -> Box<dyn StateStore + Send + Sync> {
     Box::new(FileSystemStateStore::from_path(directory))
 }
 
