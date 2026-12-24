@@ -34,10 +34,10 @@ fn initialize_resume_definition(store: &dyn StateStore, source: &Path) {
     );
 }
 
-pub(super) fn registered_memory(
+pub(super) fn registered_store(
     source: &Path,
-) -> (String, Arc<dyn StateStore>, physical::MemoryRegistration) {
-    let (id, creator, registration) = physical::registered_memory(|id| {
+) -> (String, Arc<dyn StateStore>, physical::StoreRegistration) {
+    let (id, creator, registration) = physical::registered_store(|id| {
         serde_json::to_vec(
             json!({
                 "id": id, "kind": "boundary", "status": "stopped",
@@ -69,15 +69,15 @@ pub(in crate::executor) enum BoundaryCursorCase {
     WorkAsExec,
 }
 
-pub(in crate::executor) struct MemoryBoundaryScenario {
+pub(in crate::executor) struct RegisteredBoundaryScenario {
     id: String,
     creator: Arc<dyn StateStore>,
-    _registration: physical::MemoryRegistration,
+    _registration: physical::StoreRegistration,
     original: Map<String, Value>,
     definition: Vec<u8>,
 }
 
-impl MemoryBoundaryScenario {
+impl RegisteredBoundaryScenario {
     pub(in crate::executor) fn id(&self) -> &str {
         &self.id
     }
@@ -98,16 +98,16 @@ impl MemoryBoundaryScenario {
     }
 }
 
-fn memory_baseline(
+fn registered_baseline(
     id: String,
     creator: Arc<dyn StateStore>,
-    registration: physical::MemoryRegistration,
+    registration: physical::StoreRegistration,
     selected: &dyn StateStore,
-) -> MemoryBoundaryScenario {
+) -> RegisteredBoundaryScenario {
     let original = history::materialize(selected);
     let definition = read_definition(selected);
     original["definition_revision"].as_str().unwrap();
-    MemoryBoundaryScenario {
+    RegisteredBoundaryScenario {
         id,
         creator,
         _registration: registration,
@@ -116,23 +116,11 @@ fn memory_baseline(
     }
 }
 
-pub(in crate::executor) fn prepare_live_memory_boundary(source: &Path) -> MemoryBoundaryScenario {
-    let (id, creator, registration) = registered_memory(source);
-    let selected = discovery::required(&id).unwrap();
-    physical::assert_live_directoryless(
-        &id,
-        creator.as_ref(),
-        selected.as_ref(),
-        b"live directoryless backing\n",
-    );
-    memory_baseline(id, creator, registration, selected.as_ref())
-}
-
-pub(in crate::executor) fn prepare_cursor_memory_boundary(
+pub(in crate::executor) fn prepare_cursor_registered_boundary(
     source: &Path,
     case: BoundaryCursorCase,
-) -> MemoryBoundaryScenario {
-    let (id, creator, registration) = registered_memory(source);
+) -> RegisteredBoundaryScenario {
+    let (id, creator, registration) = registered_store(source);
     let predecessor = creator.read_checkpoint().unwrap();
     let mut initial = history::materialize(creator.as_ref());
     match case {
@@ -162,7 +150,7 @@ pub(in crate::executor) fn prepare_cursor_memory_boundary(
         CheckpointWrite::Applied
     );
     let selected = discovery::required(&id).unwrap();
-    memory_baseline(id, creator, registration, selected.as_ref())
+    registered_baseline(id, creator, registration, selected.as_ref())
 }
 
 pub(in crate::executor) struct DiskBoundaryScenario {

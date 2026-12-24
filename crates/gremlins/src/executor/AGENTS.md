@@ -197,9 +197,11 @@ runner-up. Discovery JSON does not replace subsequent consumer observations.
 
 Storage exposes backend-neutral contracts, not its concrete filesystem implementation.
 `state/filesystem` and `state/durable` remain private: roots, raw file readers,
-checkpoint locks and atomic byte writes stay within state. Both concrete store
-implementations remain private to state; test-only fixtures provide erased
-construction and opaque physical evidence. Production opens use selected backings.
+checkpoint locks and atomic byte writes stay within state. The filesystem store is
+the only implementation today, and an object store such as S3 is planned; nothing
+outside `state/` may depend on it being a filesystem (see "Storage seam" below).
+Test-only fixtures provide erased construction and opaque physical evidence.
+Production opens use selected backings.
 
 Status and session query fixtures create their original persistent writer once,
 return it erased, and separately retain opaque evidence of that creator's original
@@ -292,9 +294,7 @@ its immutable checkpoint and owns only the required committed prefix from that
 same observation. It releases the observation before folding, other backing
 operations, writes or any await. Missing or corrupt committed history aborts
 planning without fallback. Filesystem observation takes no writer lock and bounds
-stream I/O to the requested prefix; memory retains one original data guard through
-checkpoint capture and bounded prefix copying, without reacquiring any lock.
-Neither reader can publish or recover. This is not a snapshot of arbitrary mutable
+stream I/O to the requested prefix. The reader cannot publish or recover. This is not a snapshot of arbitrary mutable
 files: published prefixes are stable under the append protocol, uncommitted tails
 are not. Known-slot zero reads require no stream I/O.
 Best-effort Gremlin observers use the same acquisition and replay. Acquisition or
@@ -398,19 +398,6 @@ the hidden attempt and prevents dispatch. Cancellation publishes nothing before
 selection; queued work retains temporary storage until it drains. Inherited rewinds
 carry committed archive bytes, not the editable alias.
 
-Memory namespace protection holds a per-lineage asynchronous publication gate,
-shared by clones, fresh openers and successors, but not independent or child
-namespaces. It pins the selected data identity and exact checkpoint version under
-selection-then-data locks. Bounded reads remember only observed prefixes, including
-short-read evidence, never the uncommitted suffix. Ordinary edits remain possible;
-publication revalidates identity, checkpoint version and every observed range under
-the same synchronous lock order before one selection swap. A replaced or deselected
-source, changed checkpoint or changed observed prefix is a conflict, not permission
-to choose a new source; completed registry-only edits remain eligible for the
-publication-time base read. The complete independent data/writer pair
-and exact pinned successor exist before selection; no await or fallible work follows
-selection. Neither backend interprets history or receives a planning expectation.
-
 Visible definition initialization and ordinary resume retain journaled
 publication, including deferred alias repair after a committed live publication.
 Ordinary resume publication has a mandatory dispatch barrier under the existing writer
@@ -436,7 +423,7 @@ requires exactly 32 ASCII hex bytes. Storage reads that archive, replaces and
 syncs the alias, then removes and syncs the journal. Recovery never rewrites the
 checkpoint or journal, infers deletion from marker presence, rolls back, retries,
 or continues cleanup after a failure. Both successful pending paths return
-`Recovered`. Memory has no pending transaction evidence: recovery is always clean.
+`Recovered`.
 
 Ordinary resume and recorded parallel child restoration request a usable worker
 through `Gremlin::recover_resume`, consuming an unstarted persisted worker opened
@@ -463,7 +450,7 @@ terminal children return without relaunch admission.
 After recovery and config installation, parallel supplies the parent's already resolved
 selection to `Gremlin::apply_selection`. Gremlin validates the worker's string ID
 in one materialized state observation before selecting its archived definition. It uses
-that same observation for pinned reads and conditional publication on the exact
+that same observation for reads and conditional publication on the exact
 retained backing, never reopening by ID or reading the definition alias. Complete
 serialized selection equality returns without publication or override changes.
 Otherwise Gremlin transforms and validates the expanded definition, publishes once
@@ -628,6 +615,36 @@ transaction.
 
 ### State and artifacts
 
+#### Storage seam
+
+`StateStore` (with `EditableCheckpoint` and the types in `state::contracts`) is the
+only way to reach run storage. The filesystem store is its only implementation,
+and there is no second test backend to catch leaks, so the contract has to be kept
+honest by review. Write every rule here as if an object store such as S3 were the
+backing:
+
+- **Contract terms only.** Callers deal in opaque keys, blob names, byte images,
+  checkpoint versions, append streams and prefix listings. Outside `state/`,
+  nothing builds, joins, canonicalizes or opens a path into a run's storage,
+  and nothing relies on directories, renames, hard links, `flock`, file modes,
+  file descriptors or directory listing order.
+- **Displays are not locators.** `state_uri_display`, `artifact_uri_display` and
+  `blob_uri_display` are for people. Never parse them, open them or compare them
+  to a path.
+- **Extend the trait, don't work around it.** When a caller needs something the
+  contract lacks, add an operation an object store could also implement (for
+  example a conditional whole-object replace, never a rename), and implement it
+  inside `state/`. Never downcast to `FileSystemStateStore`, re-derive the state
+  root from config, or reach past the trait.
+- **Name semantics, not mechanisms.** Trait docs and AGENTS text say what is
+  promised (atomic visibility, ordering, conflict on a stale version), not how
+  the filesystem achieves it. Filesystem mechanics belong in `state/filesystem.rs`,
+  `state/durable.rs` and their docs.
+- **Tests go through the seam too.** Gremlin and supervisor tests drive storage
+  through `StateStore` and Gremlin operations. Physical setup and evidence that
+  need the filesystem stay in `state/*_fixture.rs` behind opaque helpers, and
+  never become an assertion that callers may rely on a filesystem.
+
 `Gremlin::bind_argument` owns bootstrap source interpretation: absent or empty
 values do nothing; existing absolute files or relative files under `project_root`
 are copied; other values are inline UTF-8 bytes. It never resolves relative values
@@ -657,13 +674,11 @@ absent). Ordinary disk seeding copies the artifact directory when present, then
 relocates only selected registry entries, not just selected files. It preserves
 aliases, canonical suffixes, external strings and inline independence; source locks
 never span awaits. Disk rejects source aliases and may reuse a persisted destination;
-temporary sources get temporary children. Memory gets a fresh empty destination
-with no checkpoint until initialization installs one.
+temporary sources get temporary children.
 Storage returns a `StagedBindingNamespace` that privately retains the relocated
 source map, a reserved destination writer and the destination store. Disk reserves
 the destination clone while it still shares source writers, then gives the child's
 future operations an independent group, so a source drain waits for the edit.
-Memory reserves on its fresh destination's own group after marker deletion.
 Gremlin's `submit` job locks and strictly validates both destination inputs,
 discards only the checked base, then installs the complete relocated map with
 output reconciliation. Even empty bindings or a complete replacement must validate
@@ -681,9 +696,7 @@ drop. Reads preserve raw bytes and real errors; a failed read does not release t
 interval. Installation validates a complete object and installs the supplied bytes
 exactly, without predecessor validation, recovery, retries or runtime work. Drop
 publishes nothing. Separate backing operations while held can deadlock; never await.
-Filesystem uses its checkpoint advisory lock and durable file replacement; memory
-holds its original data mutex and installs the exact byte image into the checkpoint
-blob entry.
+Filesystem uses its checkpoint advisory lock and durable file replacement.
 Filesystem construction uses this same initializer with the supplied independent
 image, without reading old state. Only after successful initialization does a fork
 upcast the original prepared box to `StateStore`, preserving backing and writer group.
@@ -698,22 +711,8 @@ durable operations sync both file and containing directory, while an error after
 can leave new bytes visible. Ordinary disk checkpoint reads are lock-free snapshots.
 The state-private `durable::write_state` exists only for physical fixtures under test
 or store-test-support; it is not an external writer or trait method. `StateStore`
-unifies conditional state I/O and the artifact registry so tests can substitute an
-independent memory backend.
+unifies conditional state I/O and the artifact registry behind one seam.
 Checkout is executor policy, not a storage backend or forwarding store.
-
-Memory's sole live checkpoint is the `state.json` blob entry, addressed by the
-state-private key in `blob_names`. Ordinary default construction seeds exactly
-`b"{}"` once before exposing a fresh backing. Empty construction, used for fresh
-staging and deliberately absent fixtures, creates the selected backing, writer group
-and publication gate without entries. Cloning, reopening, reading, deletion and
-promotion never seed a checkpoint. Raw blob and published stream operations see and
-change this same image, including arbitrary malformed bytes; buffered stream bytes
-remain invisible. Owned snapshots retain their bytes without parsing or replay.
-Missing required reads return NotFound, while object decoding rejects malformed or
-non-object images. Exclusive edit acquisition and locked progress object reads
-retain disk's strict UTF-8 semantics. Selection and its publication gate outlive
-individual images; deleting the raw entry does not detach that backing.
 
 Private `gremlin/artifact_reads.rs::ArtifactReader` borrows only the exact retained
 `&dyn StateStore`; construction does no work and gives no write authority. Each call
@@ -722,19 +721,17 @@ without history replay, recovery, payload probes or a cross-call snapshot promis
 `lookup_inputs` is forgiving: base and checkpoint failures
 independently contribute empty inputs. `checked_binding_inputs` is strict: base first,
 then optional checkpoint with strict object decoding; genuine absence is empty.
-Memory reads the base first and decodes the optional checkpoint second under one
-data guard, released before payload I/O or await. Forgiving reads independently
-tolerate each failed input; strict reads tolerate only genuine checkpoint absence.
+Forgiving reads independently tolerate each failed input; strict reads tolerate
+only genuine checkpoint absence.
 
 Payload and metadata observations each pair their inputs with a borrow of the same
 physical reader. Only `ArtifactReader` consumes them; their separate access traits
 prevent forgiving metadata observation from granting payload access. Payload
-observation is forgiving on disk and memory. The
+observation is forgiving. The
 reader resolves the key from that observation, then invokes only its paired payload
 access, with no preliminary lookup. Missing bindings or referenced files return
-`MissingArtifact` with the original key. Disk reads bindings by path.
-Both stores share the state-private path reader; memory alone decodes its strict
-percent-encoded binary format. Payload contents are never followed as URIs.
+`MissingArtifact` with the original key. Disk reads bindings by path through the
+state-private path reader. Payload contents are never followed as URIs.
 
 `ArtifactRead` remains the narrow `data_uri`/`content` interface, implemented by
 `ArtifactReader` and independently by checkout, never by a blanket store adapter.
@@ -778,8 +775,7 @@ Filesystem placement validates and canonicalizes the URI path and retains warnin
 Each destination directory creation, byte write and file copy is a separate
 lifetime-capturing blocking submission with owned inputs and the actual destination
 root retained. Existing await boundaries, containment checks and copy permissions
-are preserved; read-only metadata and canonicalization remain separate. Memory only
-encodes the exact bytes in its binary inline format. `StateStore::place_file`
+are preserved; read-only metadata and canonicalization remain separate. `StateStore::place_file`
 defaults to reading the file and awaiting byte placement; disk copies directly.
 Placement precedes writer reservation and is not a registered checkpoint edit.
 A later conflict, failure or cancellation does not undo disk writes, but abandonment
@@ -795,8 +791,7 @@ path with an existing parent, distinct from the source. The reader selects once 
 payload observation; only an unbound key returns false without touching
 the destination. Missing sources, invalid inline data and I/O failures are errors.
 Disk and external files use `tokio::fs::copy`, retaining relative-path
-interpretation and permissions. Memory alone decodes its inline binary
-format and writes those bytes, without a memory guard across I/O. No remote fetching,
+interpretation and permissions. No remote fetching,
 text conversion, payload URI following or source registry mutation occurs.
 
 `Checkout::new` borrows an `ArtifactReader` without retaining it and validates every
@@ -858,29 +853,19 @@ execution token. Acquisition transfers `RegistryObservation`: one owned checked 
 one owned raw checkpoint object (without history), and a `Box<dyn LockedRegistry>`.
 There are no getters. Real absence yields empty maps; malformed maps, dangling
 entries and I/O errors propagate. Dropping without install publishes nothing.
-`same_payload_slot` is pure physical identity: disk exact string equality; memory
-equality or both strings beginning with the existing binary prefix, without decoding
-or lookups. Storage never decides how an edit changes run outputs.
+`same_payload_slot` is pure physical identity: exact string equality, without
+decoding or lookups. Storage never decides how an edit changes run outputs.
 
-Memory holds its exact shared data mutex, checks the lease after locking, reads the
-strict base, then strictly decodes the optional checkpoint from its byte image.
-Neither lineage gates, selection locks nor
-observed versions authorize the edit. The guard remains held through the inline-slot
-decision and installation. There is no separate registry or payload map: the base
-is the registry blob. Both stores use one state-private full string-registry encoder
-through `Map<String, Value>`. All fallible preparation precedes one final check of
-the original lease immediately before mutation. Memory encodes both the registry
-and any supplied checkpoint map before that check, then inserts the registry blob
-followed by the optional checkpoint image under the same guard, without another
-fallible step or cancellation check. `None` preserves absence or the exact prior
-checkpoint bytes. Read, planning, encoding and admission failures
-install neither image.
+The registry is one blob, encoded by a single state-private full string-registry
+encoder through `Map<String, Value>`. All fallible preparation precedes one final
+check of the original lease immediately before mutation; read, planning, encoding
+and admission failures install neither image.
 `state/blob_names.rs` alone owns the physical reservation: generic
 `publish_blob_if_absent`, `delete_blob` and `append_stream` reject the base registry
 and reserved history stream before side effects, even when absent. After ordinary
 name validation, the first non-current-directory component is compared with ASCII
 case-insensitive equality; descendants are reserved, unrelated nested basenames
-and similar prefixes are not. Both backends use the shared write validator;
+and similar prefixes are not. Every backend uses the shared write validator;
 generic reads and dedicated, guarded registry operations remain available.
 `state/artifacts.rs` owns filesystem registry acquisition and installation;
 `state/staging.rs` implements the destination method through that private helper.
@@ -898,7 +883,7 @@ that separate protocol stages private outputs and requires history append.
 `Base { key }` uses only the checked base map and skips a missing key;
 `Supplied { key, binding }` uses only the opaque supplied string, regardless of
 base presence or value. Its shared state-private resolver has no checkpoint,
-JSON, I/O or retained state. Both backends read their strict physical base once
+JSON, I/O or retained state. Storage reads its strict physical base once
 at staging time before resolving any instructions, even for empty, entirely
 omitted or supplied-only selections. Absence is empty; malformed data and read
 failures abort publication. No checkpoint overrides are merged into this read.
@@ -914,14 +899,9 @@ payload copying, a separate registered hidden-destination job uses the same exac
 locked acquisition (both checked reads) and consumes `install(selected_map, None)`.
 This fresh private destination has no predecessor checkpoint to reconcile: hidden
 seeding never interprets outputs or writes an intermediate checkpoint. Its root
-remains alive under the shared writers through cancellation and drain. Memory
-reads the current base inside its selection-then-data critical section after
-source identity, exact checkpoint, observed-prefix and destination-object
-validation. Completed registry-only edits remain visible without a new version
-check, retry or earlier registry snapshot; opaque values, including inline
-binary bindings, remain unchanged. Backends own protection, physical payloads
-and promotion, returning the exact prepared successor without fallible work or
-suspension after selection.
+remains alive under the shared writers through cancellation and drain. Storage
+owns physical payloads and promotion, returning the exact prepared successor
+without fallible work or suspension after selection.
 
 `read_checkpoint()` returns a fallible snapshot with an exact-content version;
 `replace_checkpoint(&version, bytes)` conditionally replaces that checkpoint only
@@ -1040,12 +1020,6 @@ directory open or sync fails and even if the checkpoint cannot be reread. The pr
 durable replacement reports actual rename success; staging owns retention without
 read-back or visibility inference from I/O errors. Skipped publication and failures
 before rename clean staging automatically; post-rename errors propagate unchanged.
-Memory publication stages absolute file sources as self-contained binary data URIs,
-percent-escaping every byte with uppercase hex; non-file strings pass through
-unchanged. One borrowed data guard spans raw and checked base reads, append and
-final lease/token admission before installing the exact supplied checkpoint bytes.
-An uncommitted appended suffix is not rolled back on admission failure. It shares
-the conditional append helper and never acquires filesystem destination locks.
 Append or checkpoint durability failure propagates immediately, may leave an ignored
 suffix, and does not promise rollback. Entry and completion share the owner's
 checked publication loop and retry only explicit version conflicts, without a retry
@@ -1110,12 +1084,12 @@ even for an already-absent name without creating missing parents. Failures retur
 `StateError`, not a collision or retry signal. After link or unlink, a sync error
 can leave the change visible with durability uncertain; errors do not promise
 rollback, absence, or continued presence. Neither operation isolates callers from concurrent deletion,
-replacement, or recreation. In-memory stores provide atomic visibility, not
-persistence beyond their lifetime.
+replacement, or recreation.
 `try_exists` validates the name and checks presence without reading contents,
 preserving lookup errors; `exists` is the shared lossy false-on-error convenience.
 `state_uri_display`, `artifact_uri_display` and `blob_uri_display` describe the
-backing's independent locations for presentation only, including directoryless stores.
+backing's independent locations for presentation only. They are never parsed, opened
+or used as paths, and a backing without directories must still return distinct text.
 `gremlin/definition_read` owns committed definition selection on retained backing.
 Live reads select from one checked checkpoint observation; worker planning reads
 select from the supplied state object. State's `read_definition_archive` validates
@@ -1141,7 +1115,7 @@ releases ownership after any in-progress flush ends.
 Repeated invocations append without truncating. Before terminal completion,
 drain in-flight store writers, including writes whose callers were aborted.
 `StateStore::drain_writers` is required and wrappers forward it unchanged to the
-same backing. Both filesystem and memory backends use private `state/contracts/writers.rs`:
+same backing. Storage uses private `state/contracts/writers.rs`:
 reserve the owned exact destination before blocking-pool queueing; clones and stream writers
 share the backing's registrations. The queued job checks its original lease before
 running; a dropped future closes that lease while its registered captures remain
@@ -1199,15 +1173,10 @@ never counts as registration: its reader resolves only actual local bindings.
 `ArtifactReader::bound_regular_files` always observes metadata once, even for an
 empty request, merges once and passes only selected requested bindings plus the
 original ordered slice (including repetitions) to the paired access. Storage reads
-a strict base on all backings. Ordinary disk then tolerates checkpoint failures,
-retaining raw base I/O errors; pinned disk requires a strict checkpoint and boxes
-`StateError`. Memory strictly reads the base first and then the optional checkpoint
-under the same data guard; only genuine checkpoint absence supplies an empty map.
-Disk retains
-the requested-key local classification and pinned regular-file pass before external
-metadata. Missing/nonregular files contribute nothing; other errors fail the batch.
+a strict base, then tolerates checkpoint failures, retaining raw base I/O errors.
+Missing/nonregular files contribute nothing; other errors fail the batch.
 Metadata follows symlinks where allowed, never reads payloads or probes unrequested
-bindings. Memory excludes binary-prefix values without decoding or probing them.
+bindings.
 This is a retained-backing read, not a checkout operation.
 
 `GremlinView::missing_artifacts` awaits that single batch on its retained backing
@@ -1279,20 +1248,9 @@ including recovery reloads. Snapshot, removal, artifact publication and resume
 hold the lock through publication, teardown notification or awaited registration.
 Purge alone selects through `state::open_candidates`: Gremlin confirms an
 unambiguous, nonempty string `id` matching the requested ID in each raw
-checkpoint, then requests a consuming handoff.
-Disk revalidates the original observation before reading its base once through the
-retained pin; absent, unreadable or malformed base is empty only for this opening.
-Gremlin merges that base with the already accepted raw object once and immediately
-finishes the paired opaque root capture. Only effective values contribute identity
-evidence, never removed or superseded base paths. Storage captures even an empty
-map, revalidates the original physical and checkpoint evidence again, and installs
-the pin on that same backing. Memory validates selected identity and checkpoint
-under its existing locks and returns the ready store without artificial capture.
-Either handoff failure aborts rather than selecting another candidate. Identity
-evidence is not a payload snapshot: later binding and payload lookups remain live
-under the pin. It reconstructs from the untouched accepted object without another
-selection or lossy history materialization. Definition revision and cleanup inputs are read
-through the handed-off pinned store; unsafe archive or script ancestry reads warn
+checkpoint, then takes that candidate's store. A failed open aborts rather than
+selecting another candidate. Definition revision and cleanup inputs are read
+through that store; unsafe archive or script ancestry reads warn
 and suppress commands, without initializing the runtime. Ordinary opens retain
 their existing selection and history reads.
 
@@ -1498,8 +1456,10 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
 
 ## Key invariants
 
-- **`state.json` is rename-atomic and flock-guarded.** Never write it
-  directly from run-loop code; use the owning Gremlin operation or `StateStore` for independently owned storage.
+- **Checkpoints change only through `StateStore`.** Never write `state.json`
+  directly from run-loop code; use the owning Gremlin operation or `StateStore`
+  for independently owned storage. Nothing outside `state/` may assume a
+  filesystem behind the trait (see "Storage seam").
 - **Bail classes are byte-stable.** `reviewer_requested_changes`,
   `security`, `secrets`, `other` are persisted and read cross-process.
   See top-level `AGENTS.md`.

@@ -2,7 +2,6 @@
 
 use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
-use super::memory_store::MemoryStore;
 use crate::test_support::Sandbox;
 use std::path::PathBuf;
 
@@ -29,15 +28,9 @@ pub(in crate::executor::ownership) fn seed_child(sandbox: &Sandbox, bytes: &[u8]
     seed(sandbox, "gr-seed-child", bytes);
 }
 
-pub(in crate::executor::ownership) fn binding_sources(
-    sandbox: &Sandbox,
-    bytes: &[u8],
-) -> (Store, Store) {
+pub(in crate::executor::ownership) fn binding_source(sandbox: &Sandbox, bytes: &[u8]) -> Store {
     let directory = seed(sandbox, "gr-binding-parent", bytes);
-    (
-        Box::new(FileSystemStateStore::from_path(directory)),
-        Box::new(MemoryStore::default()),
-    )
+    Box::new(FileSystemStateStore::from_path(directory))
 }
 
 pub(in crate::executor::ownership) fn raw_registry(store: &dyn StateStore) -> Vec<u8> {

@@ -308,8 +308,8 @@ async fn routine_reads_skip_history_replay() {
 }
 
 #[tokio::test]
-async fn memory_store_bail_and_virtual_open() {
-    let (store, pending) = physical::unregistered_memory();
+async fn registered_store_bail_and_virtual_open() {
+    let (store, pending) = physical::unregistered_store();
     let snapshot = store.read_checkpoint().expect("read bail checkpoint");
     let mut candidate = snapshot.decode_object().expect("decode bail checkpoint");
     candidate.insert("attempt".into(), Value::from("current"));

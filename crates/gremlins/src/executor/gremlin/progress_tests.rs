@@ -6,7 +6,6 @@ use super::history::materialize as materialize_history;
 use super::progress::{commit_completion, commit_entry, publish_outputs, PublicationBatch};
 use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
-use crate::executor::state;
 use crate::executor::state::contracts::{ArtifactRead, StateStore};
 use crate::executor::state::progress_fixture::Owner;
 use serde_json::{json, Map};
@@ -312,13 +311,9 @@ async fn copy_failure_cleans_staged_files_and_preserves_snapshot() {
 
 #[tokio::test]
 async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
-    for memory in [false, true] {
+    {
         let owner = Owner::new();
-        let main: Box<dyn StateStore> = if memory {
-            Box::new(state::directoryless_store())
-        } else {
-            owner.main(&empty()).0
-        };
+        let main: Box<dyn StateStore> = owner.main(&empty()).0;
         commit_entry(
             main.as_ref(),
             &[],
@@ -523,13 +518,9 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_branches_complete_without_lost_updates() {
-    for memory in [false, true] {
+    {
         let owner = Owner::new();
-        let main: Arc<dyn StateStore> = if memory {
-            Arc::new(state::directoryless_store())
-        } else {
-            Arc::from(owner.main(&empty()).0)
-        };
+        let main: Arc<dyn StateStore> = Arc::from(owner.main(&empty()).0);
         commit_entry(
             main.as_ref(),
             &[],
@@ -570,71 +561,4 @@ async fn independent_branches_complete_without_lost_updates() {
                 .any(|entry| entry["outputs"].get(format!("artifact://{name}")).is_some()));
         }
     }
-}
-#[tokio::test]
-async fn memory_branch_retains_binary_payload_and_empty_retry_is_unchanged() {
-    let main = Box::new(state::directoryless_store());
-    commit_entry(
-        main.as_ref(),
-        &[],
-        json!({"name":"binary","type":"branch","done":false}),
-    )
-    .unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("binary");
-    std::fs::write(&source, [0x00, 0xFF, 0x41, 0x25]).unwrap();
-    publish_outputs(
-        main.as_ref(),
-        PublicationBatch::Branch(vec![(
-            "artifact://binary/result".into(),
-            "artifact://result".into(),
-            source.to_string_lossy().into_owned(),
-        )]),
-        &[],
-        None,
-    )
-    .await
-    .unwrap();
-    std::fs::remove_file(source).unwrap();
-    let expected = "data:application/octet-stream,%00%FF%41%25";
-    assert_eq!(
-        ArtifactReader::new(main.as_ref())
-            .data_uri("artifact://binary/result")
-            .await
-            .unwrap(),
-        expected
-    );
-    assert_eq!(
-        ArtifactReader::new(main.as_ref())
-            .data_uri("artifact://result")
-            .await
-            .unwrap(),
-        expected
-    );
-    for key in ["artifact://binary/result", "artifact://result"] {
-        assert!(
-            ArtifactRead::content(&ArtifactReader::new(main.as_ref()), key, None)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            ArtifactReader::new(main.as_ref())
-                .read_bound_bytes(key)
-                .await
-                .unwrap(),
-            [0x00, 0xFF, 0x41, 0x25]
-        );
-    }
-    let before = main.read_checkpoint().unwrap();
-    publish_outputs(main.as_ref(), PublicationBatch::Branch(vec![]), &[], None)
-        .await
-        .unwrap();
-    assert_eq!(main.read_checkpoint().unwrap().bytes(), before.bytes());
-    assert_eq!(
-        materialize_history(main.as_ref())["progress_history"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
 }

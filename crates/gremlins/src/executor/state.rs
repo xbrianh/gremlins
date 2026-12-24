@@ -60,13 +60,15 @@
 //! or alias absence without one); it never selects a revision from checkpoint
 //! fields. `read_recovery` and `settle_recovery` expose the journal as plain data;
 //! deciding whether its target committed, and the publication-ID key, belong to
-//! Gremlin. Memory has no pending journal evidence.
+//! Gremlin.
+//!
+//! `FileSystemStateStore` is the only backend. Nothing outside this module may
+//! depend on that: callers see only [`contracts`], whose operations must stay
+//! implementable by an object store such as S3.
 
 use std::collections::HashMap;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
@@ -86,8 +88,8 @@ pub(in crate::executor) use blob_names::{
 pub(crate) use command_storage::ToolStreams;
 #[cfg(test)]
 pub(crate) use command_storage::{
-    assert_disk_tool_stream, disk_tool_streams, handler_tool_streams, memory_tool_streams,
-    running_bash_tool_streams, ProcessStreamFixture,
+    assert_disk_tool_stream, disk_tool_streams, handler_tool_streams, running_bash_tool_streams,
+    temporary_tool_streams, ProcessStreamFixture,
 };
 pub(in crate::executor) use command_storage::{SavedEntry, WorkspaceAppend};
 pub mod contracts;
@@ -154,14 +156,14 @@ pub(crate) mod watch_fixture;
 #[cfg(any(test, feature = "store-test-support"))]
 use durable::attempt_dir_path;
 #[cfg(test)]
+use durable::durable_replace;
+#[cfg(test)]
 use durable::read_state_json;
 #[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
 #[cfg(any(test, feature = "store-test-support"))]
 use durable::write_state;
 pub(in crate::executor) use durable::{create_first_entry, occupied_families};
-#[cfg(test)]
-use durable::{durable_replace, resume_write_failure};
 #[cfg(test)]
 pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attempt};
 #[cfg(feature = "store-test-support")]
@@ -200,8 +202,6 @@ pub(in crate::executor::ownership) use harness_fixture::{
     prepare_failed_boundary, prepare_large_limits, prepare_log_reader, seeded_worker_store,
     unseeded_task_worker, BoundaryEvidence, CleanupFixture, PreparedLimits,
 };
-#[cfg(test)]
-mod memory_store;
 #[cfg(test)]
 pub(in crate::executor::ownership) mod orphan_stop_fixture;
 #[cfg(test)]
@@ -301,10 +301,10 @@ fn assert_checkpoint_replaced(
     );
 }
 
-/// Directoryless backing for executor tests, without exposing its concrete type.
+/// Private temporary backing for executor tests, without exposing its concrete type.
 #[cfg(test)]
-pub(in crate::executor) fn directoryless_store() -> impl StateStore + Clone + 'static {
-    memory_store::MemoryStore::default()
+pub(in crate::executor) fn temporary_store() -> impl StateStore + Clone + 'static {
+    FileSystemStateStore::temporary()
 }
 
 #[cfg(test)]
@@ -313,7 +313,7 @@ pub(in crate::executor::ownership) mod publication_boundary_fixture;
 pub(in crate::executor) use publication_boundary_fixture::scoped_resume_write_failure;
 
 #[cfg(test)]
-pub(in crate::executor::ownership) use view_fixtures::directoryless_status_fixture;
+pub(in crate::executor::ownership) use view_fixtures::registered_status_fixture;
 #[cfg(test)]
 pub(in crate::executor) use view_fixtures::{invalid_state_fixture, InvalidStateCase};
 
@@ -338,48 +338,45 @@ mod view_fixtures {
         std::fs::write(root.join("state.json"), bytes).unwrap();
         // Discovery cannot select malformed checkpoints; use the explicit private root.
         backend::register("view-invalid-state", move |id| {
-            (id == "gr-invalid-state").then(|| {
-                Ok(Some(backend::RegisteredStore::Filesystem(
-                    FileSystemStateStore::from_path(root.clone()),
-                )))
-            })
+            (id == "gr-invalid-state")
+                .then(|| Ok(Some(FileSystemStateStore::from_path(root.clone()))))
         })
     }
 
-    pub(in crate::executor::ownership) struct DirectorylessStatusFixture {
+    pub(in crate::executor::ownership) struct RegisteredStatusFixture {
         _registration: backend::Registration,
-        memory: memory_store::MemoryStore,
+        store: FileSystemStateStore,
     }
 
-    pub(in crate::executor::ownership) fn directoryless_status_fixture(
+    pub(in crate::executor::ownership) fn registered_status_fixture(
         checkpoint: &Map<String, Value>,
-    ) -> DirectorylessStatusFixture {
-        const ID: &str = "gr-active-directoryless";
-        let memory = memory_store::MemoryStore::default();
-        let predecessor = memory.read_checkpoint().unwrap().version().clone();
-        assert_checkpoint_replaced(&memory, &predecessor, checkpoint);
-        let pinned = memory.clone();
-        let registration = backend::register("active-invocations-directoryless", move |id| {
-            (id == ID).then(|| Ok(Some(backend::RegisteredStore::Memory(pinned.clone()))))
+    ) -> RegisteredStatusFixture {
+        const ID: &str = "gr-active-registered";
+        let store = FileSystemStateStore::temporary();
+        let predecessor = store.read_checkpoint().unwrap().version().clone();
+        assert_checkpoint_replaced(&store, &predecessor, checkpoint);
+        let registered = store.clone();
+        let registration = backend::register("active-invocations-registered", move |id| {
+            (id == ID).then(|| Ok(Some(registered.clone())))
         });
-        DirectorylessStatusFixture {
+        RegisteredStatusFixture {
             _registration: registration,
-            memory,
+            store,
         }
     }
 
-    impl DirectorylessStatusFixture {
+    impl RegisteredStatusFixture {
         pub(in crate::executor::ownership) fn publish_finished(&self) {
             assert!(contracts::MarkerSlot::SLOT_0
-                .publish_if_absent(&self.memory, b"")
+                .publish_if_absent(&self.store, b"")
                 .unwrap());
         }
 
         pub(in crate::executor::ownership) fn displays(&self) -> [String; 3] {
             [
-                self.memory.state_uri_display(),
-                self.memory.artifact_uri_display(),
-                self.memory.blob_uri_display(contracts::RUN_LOG_BLOB),
+                self.store.state_uri_display(),
+                self.store.artifact_uri_display(),
+                self.store.blob_uri_display(contracts::RUN_LOG_BLOB),
             ]
         }
     }
@@ -513,12 +510,11 @@ mod tests {
     }
 
     #[test]
-    fn blob_mutation_contract_filesystem_and_memory() {
+    fn blob_mutation_contract() {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         blob_mutation_scenario(&store);
         assert!(!dir.path().join("missing").exists());
-        blob_mutation_scenario(&memory_store::MemoryStore::default());
     }
 
     fn blob_files(root: &Path) -> Vec<PathBuf> {
@@ -772,14 +768,12 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_replace_contract_filesystem_and_memory() {
+    fn checkpoint_replace_contract() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         let sibling = FileSystemStateStore::from_path(dir.path().to_path_buf());
         checkpoint_replace_scenario(&store, &sibling);
-        let memory = memory_store::MemoryStore::default();
-        checkpoint_replace_scenario(&memory, &memory.clone());
     }
 
     #[test]

@@ -122,7 +122,7 @@ impl std::fmt::Debug for StateRoot {
 // FileSystemStateStore — filesystem-backed implementation
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct FileSystemStateStore {
     pub(super) writers: BlockingWriters,
     pub(super) root: StateRoot,
@@ -218,6 +218,12 @@ impl FileSystemStateStore {
         self.state_file()
             .is_file()
             .then(|| Box::new(self) as Box<dyn EditableCheckpoint>)
+    }
+
+    /// A private temporary backing seeded with `{}`, removed with its last clone.
+    #[cfg(test)]
+    pub(super) fn temporary() -> Self {
+        Self::create("temporary", &Map::new(), true).expect("temporary state store")
     }
 
     /// Open an explicit backing for internal storage tests.

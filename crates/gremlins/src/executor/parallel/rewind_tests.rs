@@ -134,7 +134,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let keep_binding = source.arrange_selected_rewind_source().await;
     let inline = "artifact://inline.bin";
     let inline_bytes = [0x00, 0xff, 0x80, 0x41, 0x0a];
-    let inline_store = crate::executor::state::directoryless_store();
+    let inline_store = crate::executor::state::temporary_store();
     let inline_binding = crate::executor::gremlin::publish_bytes(
         &inline_store,
         &crate::artifacts::uri::Uri::parse(inline).unwrap(),

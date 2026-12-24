@@ -1,7 +1,5 @@
-use super::backend::{self, Registration};
-use super::contracts::{CheckpointWrite, StateStore};
+use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
-use super::memory_store::MemoryStore;
 use super::FamilyLocation;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -45,25 +43,4 @@ impl DiskEvidence {
     pub(in crate::executor::ownership) fn assert_successor_absent(&self) {
         assert!(!self.successor.exists());
     }
-}
-
-pub(in crate::executor::ownership) struct MemoryRegistration {
-    _registration: Registration,
-}
-
-pub(in crate::executor::ownership) fn registered_memory(
-    initial: &[u8],
-) -> (Box<dyn StateStore>, MemoryRegistration) {
-    let memory = MemoryStore::default();
-    let predecessor = memory.read_checkpoint().unwrap();
-    assert_eq!(
-        memory
-            .replace_checkpoint(predecessor.version(), initial)
-            .unwrap(),
-        CheckpointWrite::Applied
-    );
-    let registration = MemoryRegistration {
-        _registration: backend::register_memory("publication-stale-fork", &memory),
-    };
-    (Box::new(memory), registration)
 }

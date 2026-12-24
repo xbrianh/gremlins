@@ -146,8 +146,7 @@ retained backing. Explicit-stage rewind settles recovery, then awaits
 `StateStore::lock_namespace` once on the exact borrowed predecessor. Gremlin
 compares the whole checked planning projection and consumes that namespace to
 publish the complete successor. Read errors and conflicts fail without retry or
-replanning. Storage owns physical exclusion on disk, or a pinned memory observation
-with a shared publication gate; neither store compares plans. Gremlin
+replanning. Storage owns physical exclusion and never compares plans. Gremlin
 transfers resources directly to the returned backing's worker without reopening or
 awaiting after selection. The registry holds the ID lock through preparation and
 `launch_locked` insertion, shared with ready fresh admission. Resume adds no

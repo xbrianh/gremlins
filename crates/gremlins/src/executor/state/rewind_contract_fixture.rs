@@ -2,7 +2,6 @@
 use super::backend::{self, Registration};
 use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
-use super::memory_store::MemoryStore;
 use crate::core::entropy::secure_token_hex;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -12,23 +11,17 @@ type Store = Arc<dyn StateStore>;
 
 pub(in crate::executor::ownership) fn binding_sources(
     recipe: impl FnOnce(&str) -> Map<String, Value>,
-) -> (String, Store, Store) {
+) -> (String, Store) {
     let key = format!("rewind-bindings-{}", secure_token_hex(8).unwrap());
     super::validate_namespace_key(&key).unwrap();
     let initial = recipe(&key);
     let disk: Box<dyn StateStore> = super::persistent_fixture(&key, &initial);
-    let memory = super::directoryless_store();
-    super::assert_checkpoint_replaced(
-        &memory,
-        memory.read_checkpoint().unwrap().version(),
-        &initial,
-    );
-    (key, Arc::from(disk), Arc::new(memory))
+    (key, Arc::from(disk))
 }
 
 pub(in crate::executor::ownership) struct PendingChildRegistration {
     key: String,
-    child: MemoryStore,
+    child: FileSystemStateStore,
 }
 
 pub(in crate::executor::ownership) struct ChildRegistration {
@@ -37,8 +30,8 @@ pub(in crate::executor::ownership) struct ChildRegistration {
 
 pub(in crate::executor::ownership) fn unregistered_child(
 ) -> (String, Store, PendingChildRegistration) {
-    let key = format!("rewind-memory-{}", secure_token_hex(8).unwrap());
-    let child = MemoryStore::default();
+    let key = format!("rewind-registered-{}", secure_token_hex(8).unwrap());
+    let child = FileSystemStateStore::temporary();
     let pending = PendingChildRegistration {
         key: key.clone(),
         child: child.clone(),
@@ -49,7 +42,7 @@ pub(in crate::executor::ownership) fn unregistered_child(
 impl PendingChildRegistration {
     pub(in crate::executor::ownership) fn register(self) -> ChildRegistration {
         ChildRegistration {
-            _registration: backend::register_memory(&self.key, &self.child),
+            _registration: backend::register_store(&self.key, &self.child),
         }
     }
 }

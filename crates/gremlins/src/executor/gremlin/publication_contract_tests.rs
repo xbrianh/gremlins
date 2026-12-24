@@ -14,57 +14,10 @@ fn read_definition(store: &dyn StateStore) -> Vec<u8> {
     definition_bytes_from_store(store).unwrap()
 }
 
-enum PublicationEvidence {
-    Memory(physical::MemoryPublication),
-    Disk(physical::DiskPublication),
-}
-
-impl PublicationEvidence {
-    fn seed_marker(&self, bytes: &[u8]) {
-        match self {
-            Self::Memory(evidence) => evidence.seed_marker(FINISHED_SLOT, bytes),
-            Self::Disk(evidence) => evidence.seed_marker(bytes),
-        }
-    }
-
-    fn stale_alias(&self, bytes: &[u8]) {
-        match self {
-            Self::Memory(evidence) => evidence.stale_alias(bytes),
-            Self::Disk(evidence) => evidence.stale_alias(bytes),
-        }
-    }
-}
-
 #[test]
-fn memory_marker_invalidation_is_atomic_with_conditional_commit() {
-    for definition in [None, Some(b"successor".as_slice())] {
-        let memory = state::directoryless_store();
-        publication::initialize(&memory, b"initial").unwrap();
-        FINISHED_SLOT
-            .publish_if_absent(&memory, b"original")
-            .unwrap();
-        let expected = history::materialize(&memory);
-        let fault = state::scoped_resume_write_failure(Some("terminal-marker"));
-        let result = publication::resume(&memory, &expected, &Map::new(), definition, &Map::new());
-        drop(fault);
-        assert!(result.unwrap_err().contains("terminal-marker"));
-        assert_eq!(history::materialize(&memory), expected);
-        assert!(FINISHED_SLOT.exists(&memory));
-        publication::resume(&memory, &expected, &Map::new(), definition, &Map::new()).unwrap();
-        assert!(!FINISHED_SLOT.exists(&memory));
-    }
-}
-
-#[test]
-fn publication_contract_for_filesystem_and_memory() {
-    for filesystem in [false, true] {
-        let (id, evidence) = if filesystem {
-            let (id, physical) = physical::publication_disk(b"{}");
-            (id, PublicationEvidence::Disk(physical))
-        } else {
-            let (id, physical) = physical::publication_memory();
-            (id, PublicationEvidence::Memory(physical))
-        };
+fn publication_contract() {
+    {
+        let (id, evidence) = physical::publication_disk(b"{}");
         let state: Arc<dyn StateStore + Send + Sync> = Arc::from(discovery::required(&id).unwrap());
         evidence.seed_marker(b"original");
         let snapshot = state.read_checkpoint().unwrap();
@@ -113,7 +66,7 @@ fn publication_contract_for_filesystem_and_memory() {
                 &Map::new(),
             );
             drop(fault_guard);
-            assert!(result.is_err(), "{filesystem}: {fault}");
+            assert!(result.is_err(), "{fault}");
             let restarted = discovery::required(&id).unwrap();
             assert_eq!(history::materialize(restarted.as_ref()), initial);
             assert_eq!(read_definition(restarted.as_ref()), b"refreshed snapshot");
@@ -208,7 +161,7 @@ fn publication_contract_for_filesystem_and_memory() {
 }
 
 #[test]
-fn snapshot_metadata_contract_for_filesystem_and_memory() {
+fn snapshot_metadata_contract() {
     let legacy = b" \n{\"default_model\":\"openai/parent\"} \n";
     let selection = serde_json::json!({
         "requested": "profile/snapshot", "model": "openai/resolved"
@@ -217,8 +170,7 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
         "default_model": "openai/resolved", "resolved_model_selection": selection
     }))
     .unwrap();
-    let mut valid_entries = Vec::new();
-    for filesystem in [false, true] {
+    {
         let directory = physical::metadata_directory();
         let initial = serde_json::json!({
             "attempt": 1, "model_override": "profile/parent"
@@ -226,22 +178,7 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
         .as_object()
         .unwrap()
         .clone();
-        let memory = state::directoryless_store();
-        let store: Box<dyn StateStore + Send + Sync> = if filesystem {
-            directory.open_disk(&serde_json::to_vec(&initial).unwrap())
-        } else {
-            let predecessor = memory.read_checkpoint().unwrap();
-            assert_eq!(
-                memory
-                    .replace_checkpoint(
-                        predecessor.version(),
-                        &serde_json::to_vec(&initial).unwrap()
-                    )
-                    .unwrap(),
-                CheckpointWrite::Applied
-            );
-            Box::new(memory)
-        };
+        let store = directory.open_disk(&serde_json::to_vec(&initial).unwrap());
         publication::initialize(store.as_ref(), legacy).unwrap();
         let initial = history::materialize(store.as_ref());
         let fields = serde_json::json!({
@@ -312,7 +249,5 @@ fn snapshot_metadata_contract_for_filesystem_and_memory() {
         for generated in ["id", "predecessor", "timestamp"] {
             entry.remove(generated);
         }
-        valid_entries.push(entry);
     }
-    assert_eq!(valid_entries[0], valid_entries[1]);
 }

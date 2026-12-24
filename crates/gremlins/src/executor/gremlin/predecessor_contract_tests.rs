@@ -1,6 +1,4 @@
-use super::{
-    materialize_history, prepare_rewind_destination, publication, publish_rewind, Gremlin,
-};
+use super::{materialize_history, prepare_rewind_destination, publication, publish_rewind};
 use crate::executor::state::contracts::{CheckpointWrite, StateStore};
 use crate::executor::state::{self, predecessor_contract_fixture as physical};
 use serde_json::{Map, Value};
@@ -75,14 +73,10 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 .as_object()
                 .unwrap()
                 .clone();
-            let (store, memory, evidence) = physical::alias_only(&fields, b"uncommitted");
+            let (store, evidence) = physical::alias_only(&fields, b"uncommitted");
             let before = evidence.parent_entries();
-            for filesystem in [false, true] {
-                let selected: &dyn StateStore = if filesystem {
-                    store.as_ref()
-                } else {
-                    memory.as_ref()
-                };
+            {
+                let selected: &dyn StateStore = store.as_ref();
                 let expected = materialize_history(selected);
                 let state_before = selected.read_checkpoint().unwrap().bytes().to_vec();
                 let alias_before = state::snapshot_store_alias(selected).unwrap();
@@ -113,25 +107,8 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                         }
                         assert_eq!(selected.read_checkpoint().unwrap().bytes(), state_before);
                         assert_eq!(state::snapshot_store_alias(selected).unwrap(), alias_before);
-                        if filesystem {
-                            assert_eq!(evidence.parent_entries(), before);
-                            evidence.assert_disk_bytes(&state_before, &alias_before);
-                        } else {
-                            let fresh = evidence.fresh_memory();
-                            assert_eq!(fresh.read_checkpoint().unwrap().bytes(), state_before);
-                            assert_eq!(
-                                state::snapshot_store_alias(fresh.as_ref()).unwrap(),
-                                alias_before
-                            );
-                            let namespace =
-                                Gremlin::acquire_namespace(fresh.as_ref()).await.unwrap();
-                            assert_eq!(namespace.read_checkpoint().unwrap().bytes(), state_before);
-                            drop(namespace);
-                            let namespace =
-                                Gremlin::acquire_namespace(memory.as_ref()).await.unwrap();
-                            assert_eq!(namespace.read_checkpoint().unwrap().bytes(), state_before);
-                            drop(namespace);
-                        }
+                        assert_eq!(evidence.parent_entries(), before);
+                        evidence.assert_disk_bytes(&state_before, &alias_before);
                     }
                 }
             }

@@ -1,7 +1,7 @@
 use super::contracts::{
     CheckpointReplacement, CheckpointWrite, ReservedBlob, StateError, StateStore,
 };
-use super::{memory_store::MemoryStore, FileSystemStateStore};
+use super::FileSystemStateStore;
 
 fn item(slot: ReservedBlob, bytes: &[u8]) -> CheckpointReplacement {
     CheckpointReplacement::new(slot, bytes.to_vec())
@@ -134,20 +134,19 @@ async fn contract(store: &dyn StateStore) {
 }
 
 #[tokio::test]
-async fn replacement_contract_filesystem_and_memory() {
+async fn replacement_contract() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
     contract(&FileSystemStateStore::from_path(dir.path().to_owned())).await;
-    contract(&MemoryStore::default()).await;
 }
 
 #[tokio::test]
-async fn missing_checkpoint_is_not_an_empty_object_for_filesystem_and_memory() {
+async fn missing_checkpoint_is_not_an_empty_object_for() {
     let dir = tempfile::tempdir().unwrap();
     let filesystem = FileSystemStateStore::from_path(dir.path().to_owned());
-    let memory = MemoryStore::empty();
-    let empty = MemoryStore::default().read_checkpoint().unwrap();
-    for store in [&memory as &dyn StateStore, &filesystem] {
+    let empty = super::contracts::CheckpointSnapshot::from_bytes(b"{}".to_vec());
+    {
+        let store = &filesystem as &dyn StateStore;
         assert!(!store.try_exists("state.json").unwrap());
         assert!(store.list_blobs("").unwrap().is_empty());
         assert!(

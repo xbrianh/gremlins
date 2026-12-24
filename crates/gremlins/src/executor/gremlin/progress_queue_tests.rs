@@ -3,11 +3,9 @@ use super::artifact_reads::ArtifactReader;
 use super::{bind, publish_outputs, PublicationBatch};
 use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::contracts::{
-    CheckpointReplacement, CheckpointWrite, ReservedBlob, StateStore,
-};
+use crate::executor::state::contracts::{CheckpointReplacement, ReservedBlob};
 use crate::executor::state::progress_queue_fixture as fixture;
-use serde_json::{json, Map};
+use serde_json::Map;
 use std::path::PathBuf;
 
 #[test]
@@ -38,18 +36,6 @@ fn cancelled_queued_projection_remains_registered_until_it_exits() {
             .unwrap();
         let source_file = PathBuf::from(&source_binding);
         let outputs = vec![("artifact://produced".into(), source_binding)];
-        let (memory, memory_sibling) = fixture::prepare_memory();
-        let predecessor = memory.read_checkpoint().unwrap().version().clone();
-        assert_eq!(
-            memory
-                .replace_checkpoint(
-                    &predecessor,
-                    &serde_json::to_vec(&json!({"original": true})).unwrap(),
-                )
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        let memory_checkpoint = memory.read_checkpoint().unwrap();
         let parent_version = parent.read_checkpoint().unwrap().version().clone();
         let checkout_version = checkout.read_checkpoint().unwrap().version().clone();
         let (entered, started) = tokio::sync::oneshot::channel();
@@ -73,16 +59,6 @@ fn cancelled_queued_projection_remains_registered_until_it_exits() {
             br#"{"updated":true}"#.to_vec(),
             replacements,
         ));
-        let mut memory_write = Box::pin(memory.replace_checkpoint_with_replacements(
-            memory_checkpoint.version().clone(),
-            br#"{"updated":true}"#.to_vec(),
-            vec![CheckpointReplacement::new(
-                ReservedBlob::SLOT_0,
-                b"checkpoint".to_vec(),
-            )],
-        ));
-        assert!(futures::poll!(memory_write.as_mut()).is_pending());
-        drop(memory_write);
         assert!(futures::poll!(parent_write.as_mut()).is_pending());
         assert!(futures::poll!(checkout_write.as_mut()).is_pending());
         let mut registry_write = Box::pin(bind(
@@ -106,12 +82,10 @@ fn cancelled_queued_projection_remains_registered_until_it_exits() {
         drop(checkout_write);
         drop(checkout);
         let mut drain = Box::pin(parent.drain_writers());
-        let mut memory_drain = Box::pin(memory_sibling.drain_writers());
         let mut checkout_drain = Box::pin(evidence.drain_checkpoint());
         let mut registry_drain = Box::pin(evidence.drain_registry());
         let mut publication_drain = Box::pin(evidence.drain_publication());
         assert!(futures::poll!(drain.as_mut()).is_pending());
-        assert!(futures::poll!(memory_drain.as_mut()).is_pending());
         assert!(futures::poll!(checkout_drain.as_mut()).is_pending());
         assert!(futures::poll!(registry_drain.as_mut()).is_pending());
         assert!(futures::poll!(publication_drain.as_mut()).is_pending());
@@ -120,16 +94,10 @@ fn cancelled_queued_projection_remains_registered_until_it_exits() {
         assert!(source_file.is_file());
         release.send(()).unwrap();
         drain.await;
-        memory_drain.await;
         checkout_drain.await;
         registry_drain.await;
         publication_drain.await;
         gate.await.unwrap();
-        assert_eq!(
-            memory.read_checkpoint().unwrap().bytes(),
-            memory_checkpoint.bytes()
-        );
-        memory_sibling.assert_companion_absent();
         evidence.assert_roots_removed();
         assert!(!source_path.exists());
         parent_owner.assert_unchanged(b"{}");

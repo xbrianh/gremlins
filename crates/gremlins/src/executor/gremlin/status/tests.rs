@@ -147,8 +147,8 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         assert_eq!(history::materialize(store.as_ref()), before);
     }
 
-    const ID: &str = "gr-active-directoryless";
-    let fixture = state::directoryless_status_fixture(
+    const ID: &str = "gr-active-registered";
+    let fixture = state::registered_status_fixture(
         json!({
             "id": ID, "status": "running", "pid": dead_pid,
             "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}

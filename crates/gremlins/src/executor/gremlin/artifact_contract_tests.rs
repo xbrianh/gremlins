@@ -4,7 +4,6 @@ use super::artifact_reads::OUTPUTS;
 use super::{bind, publish_bytes, publish_file, ArtifactReader};
 use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
-use crate::executor::state;
 use crate::executor::state::artifact_contract_fixture as fixture;
 use crate::executor::state::contracts::{
     ArtifactRead, CheckpointVersion, CheckpointWrite, StateStore,
@@ -51,8 +50,8 @@ async fn bound_regular_files_uses_only_registered_files_without_writes() {
         .unwrap()
         .is_empty());
     evidence.assert_registry_absent();
-    let memory = state::directoryless_store();
-    for backing in [store.as_ref(), &memory as &dyn StateStore] {
+    {
+        let backing = store.as_ref();
         assert!(ArtifactReader::new(backing)
             .bound_regular_files(&[])
             .await
@@ -78,13 +77,13 @@ async fn bound_regular_files_uses_only_registered_files_without_writes() {
     }
     let inline = "artifact://long-inline".to_string();
     bind(
-        &memory,
+        store.as_ref(),
         &inline,
         &format!("data:application/octet-stream,{}", "%00".repeat(100)),
     )
     .await
     .unwrap();
-    assert!(ArtifactReader::new(&memory)
+    assert!(ArtifactReader::new(store.as_ref())
         .bound_regular_files(&[inline])
         .await
         .unwrap()
@@ -135,10 +134,10 @@ async fn test_data_uri_unbound_raises_missing() {
 #[tokio::test]
 async fn published_bytes_persist_and_roundtrip() {
     let (filesystem, evidence) = fixture::fresh_roundtrip();
-    let memory = state::directoryless_store();
     let uri = Uri::parse("artifact://foo.bin").unwrap();
     let key = "artifact://foo.bin";
-    for store in [filesystem.as_ref(), &memory as &dyn StateStore] {
+    {
+        let store = filesystem.as_ref();
         for bytes in [&[0x00, 0xFF, 0x41][..], &[][..], &[0xFE, 0x25][..]] {
             let binding = publish_bytes(store, &uri, bytes).await.unwrap();
             assert_eq!(
@@ -241,7 +240,6 @@ async fn test_commit_idempotent_same_path() {
         .install(b"{}")
         .unwrap();
     scenario(filesystem.as_ref()).await;
-    scenario(&state::directoryless_store()).await;
 }
 
 #[tokio::test]
@@ -298,16 +296,13 @@ async fn test_commit_with_missing_file_succeeds() {
 #[tokio::test]
 async fn published_file_preserves_payload_and_permissions() {
     let (filesystem, evidence) = fixture::fresh();
-    let memory = state::directoryless_store();
     let input = tempfile::tempdir().unwrap();
     let src = input.path().join("src.bin");
     let bytes = [0x00, 0xFF, 0x41, 0x25];
     let uri = Uri::parse("artifact://dst.bin").unwrap();
     let key = "artifact://dst.bin";
-    for (store, _is_filesystem) in [
-        (filesystem.as_ref(), true),
-        (&memory as &dyn StateStore, false),
-    ] {
+    {
+        let store = filesystem.as_ref();
         let output = tempfile::tempdir().unwrap();
         let destination = output.path().join("export.bin");
         assert!(!ArtifactReader::new(store)
@@ -339,8 +334,7 @@ async fn published_file_preserves_payload_and_permissions() {
             .await
             .unwrap());
         assert_eq!(std::fs::read(&destination).unwrap(), bytes);
-        #[cfg(unix)]
-        if _is_filesystem {
+        {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 std::fs::metadata(&destination)
@@ -371,9 +365,9 @@ async fn test_path_escape_prevention() {
 #[tokio::test]
 async fn test_content_with_json_path() {
     let (filesystem, evidence) = fixture::fresh();
-    let memory = state::directoryless_store();
     let source = evidence.source_json_binding(br#"{"a":{"b":"c"}}"#);
-    for store in [filesystem.as_ref(), &memory as &dyn StateStore] {
+    {
+        let store = filesystem.as_ref();
         bind(store, "artifact://data.json", &source).await.unwrap();
         assert_eq!(
             ArtifactRead::content(
@@ -430,7 +424,7 @@ async fn test_keys_returns_registered_keys() {
 }
 
 #[tokio::test]
-async fn test_filesystem_and_memory_checkout_cases() {
+async fn test_checkout_cases() {
     let files = [
         ("a", &b"\0\xffcontent-a"[..]),
         ("b", &b"content-b\x80"[..]),
@@ -442,8 +436,8 @@ async fn test_filesystem_and_memory_checkout_cases() {
         ("empty_keys", vec![]),
     ] {
         let (filesystem, evidence) = fixture::fresh();
-        let memory = state::directoryless_store();
-        for store in [filesystem.as_ref(), &memory as &dyn StateStore] {
+        {
+            let store = filesystem.as_ref();
             for (key, bytes) in files {
                 publish_bytes(
                     store,

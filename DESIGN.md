@@ -382,22 +382,23 @@ artifact URIs (`artifact://plan.md`) to filesystem paths or inline content.
 ### 4.1 Storage and artifact readers
 
 The `StateStore` trait is the physical storage seam for checkpoint, blob and
-artifact operations. It observes owned base registry and raw checkpoint inputs,
+artifact operations. The filesystem store is its only implementation, but the
+trait is written for an object store too (an S3 backend is planned): keyed blobs,
+conditional whole-object replacement, append streams and prefix listing. Nothing
+outside `state/` may rely on paths, directories, renames, locks or file modes
+behind it, and display strings are never used as locators. When a caller needs
+more, the trait gains an S3-feasible operation. It observes owned base registry and raw checkpoint inputs,
 without interpreting published outputs. Private `gremlin/artifact_reads.rs` owns
 the shared output merge and `ArtifactReader`, borrowing only the retained backing
 without write authority. Each read observes afresh; there is no cross-call cache or
 snapshot promise. Forgiving lookup recovers base and checkpoint independently;
-strict binding reads validate the base before the optional checkpoint. Memory
-captures both under one data guard, released before I/O or await.
+strict binding reads validate the base before the optional checkpoint.
 
 Payload and metadata observations pair those inputs with separate borrows of the
 same physical access. Only the reader consumes them, merges once and selects the
-requested bindings. Payload reads are forgiving on ordinary disk and memory,
-strict on pinned disk. Metadata always validates the base; ordinary disk tolerates
-checkpoint failure, pinned disk requires strict checkpoint decoding. Storage owns
-pinned descriptor access, physical bytes and metadata; only memory decodes inline
-binary payloads. Live bindings are read on the retained backing, including pins;
-captured pin identity/status evidence is not a current registration lookup.
+requested bindings. Payload reads are forgiving. Metadata always validates the
+base and tolerates checkpoint failure. Storage owns physical bytes and metadata.
+Live bindings are read on the retained backing.
 Ordinary disk child seeding copies the artifact directory when present and relocates
 only selected registry entries, not just selected files.
 
@@ -586,7 +587,7 @@ OS sandbox for arbitrary shell commands.
 
 ### 4.3 Why checkout exists
 
-Filesystem and memory stores provide storage; neither needs to become a
+The state store provides storage; it never needs to become a
 stage workspace. Agents already have filesystem tools (Read, Write, Edit,
 Bash), and exec stages run shell commands. Checkout gives both real private
 files while leaving the main store authoritative and storage unaware of

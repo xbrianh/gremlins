@@ -1,7 +1,6 @@
 //! Fixed physical evidence for predecessor contracts.
 use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
-use super::memory_store::MemoryStore;
 use serde_json::{Map, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -39,27 +38,20 @@ impl OrderEvidence {
 
 pub(in crate::executor::ownership) struct AliasEvidence {
     root: PathBuf,
-    memory: MemoryStore,
 }
 
 pub(in crate::executor::ownership) fn alias_only(
     fields: &Map<String, Value>,
     alias: &[u8],
-) -> (Arc<dyn StateStore>, Arc<dyn StateStore>, AliasEvidence) {
+) -> (Arc<dyn StateStore>, AliasEvidence) {
     const KEY: &str = "gr-uncommitted";
     super::validate_namespace_key(KEY).unwrap();
     let disk = FileSystemStateStore::create(KEY, fields, false).unwrap();
     std::fs::write(disk.root_dir().join("definition.json"), alias).unwrap();
-    let memory = MemoryStore::default();
-    super::assert_checkpoint_replaced(&memory, memory.read_checkpoint().unwrap().version(), fields);
-    memory
-        .publish_blob_if_absent("definition.json", alias)
-        .unwrap();
     let evidence = AliasEvidence {
         root: disk.root_dir().to_owned(),
-        memory: memory.clone(),
     };
-    (Arc::new(disk), Arc::new(memory), evidence)
+    (Arc::new(disk), evidence)
 }
 
 impl AliasEvidence {
@@ -67,10 +59,6 @@ impl AliasEvidence {
         std::fs::read_dir(self.root.parent().unwrap())
             .unwrap()
             .count()
-    }
-
-    pub(in crate::executor::ownership) fn fresh_memory(&self) -> Box<dyn StateStore> {
-        Box::new(self.memory.fresh_opener()().unwrap())
     }
 
     pub(in crate::executor::ownership) fn remove_alias(&self) {

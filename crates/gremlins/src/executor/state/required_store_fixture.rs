@@ -3,7 +3,6 @@
 use super::backend::{self, Registration};
 use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
-use super::memory_store::MemoryStore;
 use crate::test_support::Sandbox;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -112,25 +111,25 @@ impl StrictEvidence {
 }
 
 pub(in crate::executor::ownership) struct PendingVirtualRegistration {
-    memory: MemoryStore,
+    store: FileSystemStateStore,
 }
 
 pub(in crate::executor::ownership) struct VirtualRegistration {
     _registration: Registration,
 }
 
-pub(in crate::executor::ownership) fn unregistered_memory() -> (Store, PendingVirtualRegistration) {
-    let memory = MemoryStore::default();
+pub(in crate::executor::ownership) fn unregistered_store() -> (Store, PendingVirtualRegistration) {
+    let store = FileSystemStateStore::temporary();
     let pending = PendingVirtualRegistration {
-        memory: memory.clone(),
+        store: store.clone(),
     };
-    (Box::new(memory), pending)
+    (Box::new(store), pending)
 }
 
 impl PendingVirtualRegistration {
     pub(in crate::executor::ownership) fn register(self) -> VirtualRegistration {
         VirtualRegistration {
-            _registration: backend::register_memory("virtual:only", &self.memory),
+            _registration: backend::register_store("virtual:only", &self.store),
         }
     }
 }

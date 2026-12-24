@@ -5,7 +5,6 @@ use super::{
     publication,
 };
 use crate::executor::state::{
-    self,
     contracts::{CheckpointWrite, StateStore},
     history_contract_fixture::{self as physical, FaultCase, FaultFixture},
 };
@@ -14,7 +13,6 @@ use serde_json::{json, Map, Value};
 #[test]
 fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
     let (filesystem, _disk) = physical::initialized(b"{}");
-    let memory = state::directoryless_store();
     for boundary in [serde_json::json!("invalid"), serde_json::json!(10)] {
         let state = Map::from_iter([
             ("progress_history_bytes".into(), boundary),
@@ -22,7 +20,8 @@ fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
             ("progress_history_complete".into(), Value::Bool(true)),
             ("unrelated".into(), serde_json::json!("preserved")),
         ]);
-        for store in [filesystem.as_ref(), &memory as &dyn StateStore] {
+        {
+            let store = filesystem.as_ref();
             let predecessor = store.read_checkpoint().unwrap().version().clone();
             assert_eq!(
                 store
@@ -53,10 +52,10 @@ fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
 #[test]
 fn zero_history_boundary_preserves_inline_history_and_conditional_publication() {
     let (filesystem, _disk) = physical::initialized(b"{}");
-    let memory = state::directoryless_store();
     let inline = serde_json::json!([{"cursor":{"name":"inline"},"outputs":{}}]);
     for complete in [false, true] {
-        for store in [filesystem.as_ref(), &memory as &dyn StateStore] {
+        {
+            let store = filesystem.as_ref();
             let state = Map::from_iter([
                 ("progress_history_bytes".into(), Value::from(0)),
                 ("progress_history".into(), inline.clone()),
@@ -218,11 +217,9 @@ async fn checkpoint_append_scenario(store: &dyn StateStore, sibling: &dyn StateS
 }
 
 #[tokio::test]
-async fn checkpoint_append_contract_filesystem_and_memory() {
+async fn checkpoint_append_contract() {
     let (store, sibling, _disk) = physical::shared(b"{}");
     checkpoint_append_scenario(store.as_ref(), sibling.as_ref()).await;
-    let memory = state::directoryless_store();
-    checkpoint_append_scenario(&memory, &memory.clone()).await;
 }
 
 #[test]

@@ -1,13 +1,12 @@
 use super::contracts::{StateStore, STREAM_PART_SIZE};
 use super::filesystem::FileSystemStateStore;
-use super::memory_store::MemoryStore;
 
 #[test]
-fn blob_listing_for_filesystem_and_memory() {
+fn blob_listing() {
     let dir = tempfile::tempdir().unwrap();
     let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
-    let memory = MemoryStore::empty();
-    for store in [&filesystem as &dyn StateStore, &memory] {
+    {
+        let store = &filesystem as &dyn StateStore;
         let descriptions = [
             store.state_uri_display(),
             store.artifact_uri_display(),
@@ -94,11 +93,11 @@ fn filesystem_blob_listing_skips_in_flight_publications() {
 }
 
 #[tokio::test]
-async fn stream_writes_publish_a_part_for_filesystem_and_memory() {
+async fn stream_writes_publish_a_part() {
     let dir = tempfile::tempdir().unwrap();
     let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
-    let memory = MemoryStore::default();
-    for store in [&filesystem as &dyn StateStore, &memory] {
+    {
+        let store = &filesystem as &dyn StateStore;
         let name = "command_logs/output.log";
         let mut writer = store.append_stream(name).await.unwrap();
         let mut expected = vec![b'a'; STREAM_PART_SIZE - 1];
@@ -119,11 +118,11 @@ async fn stream_writes_publish_a_part_for_filesystem_and_memory() {
 }
 
 #[tokio::test]
-async fn stream_contract_for_filesystem_and_memory() {
+async fn stream_contract() {
     let dir = tempfile::tempdir().unwrap();
     let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
-    let memory = MemoryStore::default();
-    for store in [&filesystem as &dyn StateStore, &memory] {
+    {
+        let store = &filesystem as &dyn StateStore;
         let name = "command_logs/output.log";
         let mut writer = store.append_stream(name).await.unwrap();
         writer.write(b"first line\n").await.unwrap();

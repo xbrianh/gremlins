@@ -55,7 +55,6 @@ struct CommittedHistory {
     raw: Vec<u8>,
     original: Vec<u8>,
     changed: Vec<u8>,
-    changed_entry: Value,
     end: u64,
     expected: Map<String, Value>,
     padded: Vec<u8>,
@@ -93,7 +92,6 @@ impl CommittedHistory {
             raw,
             original: append.suffix().to_vec(),
             changed: changed_append.suffix().to_vec(),
-            changed_entry,
             end,
             expected,
             padded,
@@ -162,7 +160,6 @@ fn committed_history_publication_rejects_stale_observations() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let id = "publication-stale-fork";
-            let initial = serde_json::json!({"id": id});
             let filesystem_initial = serde_json::json!({
                 "id": id, "progress_history_complete": true, "progress_history": []
             });
@@ -183,34 +180,6 @@ fn committed_history_publication_rejects_stale_observations() {
             disk.assert_successor_absent();
             fixture.restore_and_publish(filesystem.as_ref()).await;
             disk.assert_selected_successor(discovery::fixture_attempt_location(id));
-            let (memory, _registration) = selected_history_fixture::registered_memory(
-                &serde_json::to_vec(initial.as_object().unwrap()).unwrap(),
-            );
-            let clean = initialize_readable_history(memory.as_ref()).await;
-            let fixture = CommittedHistory::setup(memory.as_ref(), clean).await;
-            let (_, companions) =
-                prepare_rewind_destination(&fixture.expected, &fixture.expected, None).unwrap();
-            let mut locked = Gremlin::acquire_namespace(memory.as_ref()).await.unwrap();
-            fixture.assert_observation(locked.as_mut(), &fixture.original);
-            install_history_bytes(memory.as_ref(), &fixture.raw, 0, &fixture.changed);
-            assert_eq!(memory.read_checkpoint().unwrap().bytes(), fixture.raw);
-            let error = locked
-                .publish_successor(&[], &fixture.padded, &companions)
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("conflict"));
-            fixture.verify_changed(memory.as_ref()).await;
-            let fresh = discovery::required(id).unwrap();
-            assert_eq!(
-                fresh.as_ref().read_checkpoint().unwrap().bytes(),
-                fixture.raw
-            );
-            assert_eq!(
-                read_planning_state(fresh.as_ref()).unwrap()["progress_history"][0],
-                fixture.changed_entry
-            );
-            fixture.reject_stale_plan(memory.as_ref()).await;
-            fixture.restore_and_publish(memory.as_ref()).await;
         });
     });
 }

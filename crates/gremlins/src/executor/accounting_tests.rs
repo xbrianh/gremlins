@@ -6,26 +6,9 @@ use crate::executor::accounting::projection::projection_path;
 use crate::executor::accounting_test_support::{read_summary, with_ledger_seed};
 use crate::executor::run_log::RunLog;
 use crate::executor::state::accounting_fixture as physical;
-use crate::executor::state::contracts::{AppendSlot, CheckpointWrite, ReservedBlob, StateStore};
+use crate::executor::state::contracts::{AppendSlot, ReservedBlob, StateStore};
 use serde_json::{json, Value};
 use std::path::Path;
-
-fn memory_seed(
-    initial: &Value,
-) -> (
-    Arc<dyn StateStore + Send + Sync>,
-    physical::AccountingControl,
-) {
-    let (store, control) = physical::accounting_memory();
-    let snapshot = store.read_checkpoint().unwrap();
-    assert_eq!(
-        store
-            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(initial).unwrap())
-            .unwrap(),
-        CheckpointWrite::Applied
-    );
-    (store, control)
-}
 
 fn seed(initial: Value) -> (tempfile::TempDir, Arc<dyn StateStore + Send + Sync>) {
     let dir = tempfile::tempdir().unwrap();
@@ -1276,9 +1259,7 @@ async fn corrupt_journal_failure_is_visible_at_barrier() {
 #[tokio::test]
 async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     let initial = json!({"cmd": ["sh", "-c", "echo hello"], "stage": "cmd", "attempt": 3});
-    let (store, control) = memory_seed(&initial);
-    let mut competing = initial.as_object().unwrap().clone();
-    competing.insert("cmd".into(), json!(["sh", "-c", "echo concurrent"]));
+    let (_dir, store) = seed(initial.clone());
     let (_subscriber, mut commits) = crate::events::subscribe_run("accounting-interleaving");
     let collector = AccountingCollector::start(
         "accounting-interleaving",
@@ -1286,7 +1267,6 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         RunLog::start(store.clone(), "accounting-interleaving".to_string(), None),
     )
     .unwrap();
-    control.compete_on_next_replacement(competing);
     for (execution, request, tokens) in [
         ("left", "left-request", 2),
         ("right", "right-request", 3),
@@ -1325,23 +1305,16 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         json!({"prompt_tokens": 21, "turns": 4})
     );
     for key in ["cmd", "stage", "attempt"] {
-        let expected = if key == "cmd" {
-            json!(["sh", "-c", "echo concurrent"])
-        } else {
-            initial[key].clone()
-        };
-        assert_eq!(summary[key], expected);
+        assert_eq!(summary[key], initial[key]);
     }
     assert_eq!(summary["usage_revision"], 4);
-    // The stale sibling snapshot retries publication, not the durable append or
-    // request acceptance. Exactly four requests produce four notifications.
+    // Exactly four requests produce four notifications.
     let notifications = std::iter::from_fn(|| commits.try_recv().ok())
         .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
         .count();
     assert_eq!(notifications, 4);
     let log = String::from_utf8(physical::log_bytes(store.as_ref()).unwrap()).unwrap();
     assert_eq!(log.lines().count(), 4);
-    assert_eq!(control.replacement_attempts(), Some(6));
     let journal: Value =
         serde_json::from_slice(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap()).unwrap();
     let records = journal["records"].as_array().unwrap();
@@ -1377,64 +1350,6 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         assert_eq!(row["turns"], turns);
     }
 }
-#[tokio::test]
-async fn guarded_changes_and_uncertain_errors_do_not_retry_projection() {
-    let seed = json!({"cmd": "keep"});
-    for competing in [
-        Some(json!({"cmd": "keep", "token_usage": {"prompt_tokens": 99}})),
-        Some(json!({"cmd": "keep", "usage_revision": null})),
-        None,
-    ] {
-        let (store, control) = memory_seed(&seed);
-        let entry = record("publication-failure", "execution", "request", 7);
-        let line = log_line(&entry);
-        let mut journal = NativeJournal::load(store.clone()).await.unwrap();
-        assert!(journal.prepare(store.clone(), &entry, &line).await.unwrap());
-        let log = RunLog::start(store.clone(), "publication-failure".into(), None);
-        log.durable_append(line.clone()).await.unwrap();
-        log.close().await.unwrap();
-        if let Some(checkpoint) = &competing {
-            control.compete_on_next_replacement(checkpoint.as_object().unwrap().clone());
-        } else {
-            control.fail_after_next_replacement();
-        }
-        let error = journal
-            .project(store.clone(), true, Some("request"))
-            .await
-            .unwrap_err();
-        assert!(!error.to_string().is_empty());
-        assert_eq!(control.replacement_attempts(), Some(1));
-        assert_eq!(physical::log_bytes(store.as_ref()).unwrap(), line);
-        let state = store.read_checkpoint().unwrap().decode_object().unwrap();
-        assert_eq!(state["cmd"], "keep");
-        if let Some(checkpoint) = competing {
-            assert_eq!(state, *checkpoint.as_object().unwrap());
-            assert!(!physical::rows_present(store.as_ref()).unwrap());
-            assert!(!physical::checkpoint_present(store.as_ref()).unwrap());
-        } else {
-            assert_eq!(state["usage_revision"], 1);
-            assert_eq!(
-                state["token_usage"],
-                json!({"prompt_tokens": 7, "turns": 1})
-            );
-            let checkpoint: Value =
-                serde_json::from_slice(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap())
-                    .unwrap();
-            assert_eq!(checkpoint["records"], json!([entry]));
-            assert_eq!(checkpoint["log_offset"], line.len());
-            let rows =
-                String::from_utf8(ReservedBlob::SLOT_1.read(store.as_ref()).unwrap()).unwrap();
-            let rows: Vec<Value> = rows
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["prompt_tokens"], 7);
-            assert_eq!(rows[0]["turns"], 1);
-        }
-    }
-}
-
 #[tokio::test]
 async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     use crate::clients::backends::anthropic::capture_compaction;

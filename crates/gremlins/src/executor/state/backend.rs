@@ -26,7 +26,7 @@ use super::filesystem::FileSystemStateStore;
 type Store = Box<dyn StateStore + Send + Sync>;
 #[cfg(test)]
 type BackendResolver =
-    dyn Fn(&str) -> Option<Result<Option<RegisteredStore>, StateError>> + Send + Sync;
+    dyn Fn(&str) -> Option<Result<Option<FileSystemStateStore>, StateError>> + Send + Sync;
 
 #[cfg(test)]
 fn resolvers() -> &'static RwLock<BTreeMap<String, Arc<BackendResolver>>> {
@@ -46,7 +46,7 @@ pub(in crate::executor::ownership) fn create(
 }
 
 #[cfg(test)]
-fn open_registered(gremlin_id: &str) -> Option<Result<Option<RegisteredStore>, StateError>> {
+fn open_registered(gremlin_id: &str) -> Option<Result<Option<FileSystemStateStore>, StateError>> {
     let snapshot: Vec<_> = resolvers().read().unwrap().values().cloned().collect();
     snapshot
         .into_iter()
@@ -72,7 +72,7 @@ pub(in crate::executor::ownership) fn resolve_store(
     #[cfg(test)]
     if let Some(owned) = open_registered(id) {
         return Ok(StoreResolution::Resolved(
-            owned?.map(RegisteredStore::erase),
+            owned?.map(|store| Box::new(store) as Store),
         ));
     }
     Ok(StoreResolution::Default(DefaultStoreFamily(id)))
@@ -84,7 +84,7 @@ pub(in crate::executor::ownership) fn resolve_edit(
     #[cfg(test)]
     if let Some(owned) = open_registered(id) {
         return Ok(EditResolution::Resolved(
-            owned?.and_then(RegisteredStore::editable),
+            owned?.and_then(FileSystemStateStore::into_checkpoint_edit),
         ));
     }
     Ok(EditResolution::Default(DefaultEditFamily(id)))
@@ -253,7 +253,7 @@ impl Drop for Registration {
 #[cfg(test)]
 pub(super) fn register(
     name: &str,
-    resolver: impl Fn(&str) -> Option<Result<Option<RegisteredStore>, StateError>>
+    resolver: impl Fn(&str) -> Option<Result<Option<FileSystemStateStore>, StateError>>
         + Send
         + Sync
         + 'static,
@@ -267,41 +267,28 @@ pub(super) fn register(
     Registration { name }
 }
 
+/// Register a clone of `store` for `id` while its checkpoint exists.
 #[cfg(test)]
-pub(super) fn register_memory(id: &str, memory: &super::memory_store::MemoryStore) -> Registration {
-    let open = memory.fresh_opener();
+pub(super) fn register_store(id: &str, store: &FileSystemStateStore) -> Registration {
+    let store = store.clone();
     let resolver_id = id.to_owned();
     register(id, move |candidate| {
-        (candidate == resolver_id).then(|| Ok(open().map(RegisteredStore::Memory)))
+        (candidate == resolver_id).then(|| Ok(store.state_file().is_file().then(|| store.clone())))
     })
 }
 
 /// An observed backing and the checkpoint read from it.
-pub(in crate::executor::ownership) struct OpeningCandidate(OpeningBacking);
-
-enum OpeningBacking {
-    Filesystem(super::filesystem::OpeningCandidate),
-    #[cfg(test)]
-    Memory(super::memory_store::OpeningCandidate),
-}
+pub(in crate::executor::ownership) struct OpeningCandidate(super::filesystem::OpeningCandidate);
 
 impl OpeningCandidate {
     pub(in crate::executor::ownership) fn checkpoint(
         &self,
     ) -> &super::contracts::CheckpointSnapshot {
-        match &self.0 {
-            OpeningBacking::Filesystem(candidate) => candidate.checkpoint(),
-            #[cfg(test)]
-            OpeningBacking::Memory(candidate) => candidate.checkpoint(),
-        }
+        self.0.checkpoint()
     }
 
     pub(in crate::executor::ownership) fn into_store(self) -> Store {
-        match self.0 {
-            OpeningBacking::Filesystem(candidate) => candidate.into_store(),
-            #[cfg(test)]
-            OpeningBacking::Memory(candidate) => candidate.into_store(),
-        }
+        self.0.into_store()
     }
 }
 
@@ -310,40 +297,14 @@ pub(in crate::executor::ownership) fn open_candidates(
 ) -> Box<dyn Iterator<Item = Result<OpeningCandidate, StateError>>> {
     #[cfg(test)]
     if let Some(owned) = open_registered(id) {
-        return Box::new(owned.transpose().into_iter().map(|store| store?.observe()));
+        return Box::new(
+            owned
+                .transpose()
+                .into_iter()
+                .map(|store| store?.opening_candidate().map(OpeningCandidate)),
+        );
     }
-    Box::new(super::filesystem::open_candidates(id).map(|candidate| {
-        candidate.map(|candidate| OpeningCandidate(OpeningBacking::Filesystem(candidate)))
-    }))
-}
-
-#[cfg(test)]
-pub(super) enum RegisteredStore {
-    Filesystem(FileSystemStateStore),
-    Memory(super::memory_store::MemoryStore),
-}
-
-#[cfg(test)]
-impl RegisteredStore {
-    fn erase(self) -> Store {
-        match self {
-            Self::Filesystem(store) => Box::new(store),
-            Self::Memory(store) => Box::new(store),
-        }
-    }
-
-    fn editable(self) -> Option<Box<dyn EditableCheckpoint>> {
-        match self {
-            Self::Filesystem(store) => store.into_checkpoint_edit(),
-            Self::Memory(store) => Some(Box::new(store)),
-        }
-    }
-
-    fn observe(self) -> Result<OpeningCandidate, StateError> {
-        let backing = match self {
-            Self::Filesystem(store) => OpeningBacking::Filesystem(store.opening_candidate()?),
-            Self::Memory(store) => OpeningBacking::Memory(store.opening_candidate()?),
-        };
-        Ok(OpeningCandidate(backing))
-    }
+    Box::new(
+        super::filesystem::open_candidates(id).map(|candidate| candidate.map(OpeningCandidate)),
+    )
 }

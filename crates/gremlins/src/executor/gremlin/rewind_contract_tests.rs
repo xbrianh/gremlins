@@ -1,9 +1,7 @@
-use super::{
-    prepare_rewind_destination, publish_rewind, read_planning_state, ArtifactReader, Gremlin,
-};
+use super::{prepare_rewind_destination, publish_rewind, read_planning_state, ArtifactReader};
 use crate::executor::state::{
     self,
-    contracts::{ArtifactRead, BindingSelection, CheckpointWrite, NamespaceCompanions, StateStore},
+    contracts::{ArtifactRead, CheckpointWrite, StateStore},
     rewind_contract_fixture as physical,
 };
 use serde_json::Value;
@@ -12,8 +10,8 @@ use serde_json::Value;
 fn rewind_selects_bindings_from_protected_source_outputs() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            for filesystem in [false, true] {
-                let (id, disk, memory) = physical::binding_sources(|id| {
+            {
+                let (id, disk) = physical::binding_sources(|id| {
                     serde_json::json!({
                         "id": id, "progress_history_complete": true, "progress_history": []
                     })
@@ -21,11 +19,7 @@ fn rewind_selects_bindings_from_protected_source_outputs() {
                     .unwrap()
                     .clone()
                 });
-                let store: &dyn StateStore = if filesystem {
-                    disk.as_ref()
-                } else {
-                    memory.as_ref()
-                };
+                let store: &dyn StateStore = disk.as_ref();
                 let initial = serde_json::json!({
                     "id": id, "progress_history_complete": true, "progress_history": []
                 });
@@ -75,7 +69,6 @@ fn rewind_selects_bindings_from_protected_source_outputs() {
                         ("ignored".into(), "opaque:base-ignored".into()),
                         ("plain".into(), "opaque:base-plain".into()),
                     ]),
-                    "filesystem={filesystem}"
                 );
             }
         });
@@ -83,51 +76,7 @@ fn rewind_selects_bindings_from_protected_source_outputs() {
 }
 
 #[tokio::test]
-async fn memory_namespace_resolves_base_bindings_at_publication() {
-    let memory = state::directoryless_store();
-    super::bind(&memory, "supplied", "opaque:physical")
-        .await
-        .unwrap();
-    let selections = [
-        BindingSelection::Base { key: "late".into() },
-        BindingSelection::Supplied {
-            key: "supplied".into(),
-            binding: "opaque:selected".into(),
-        },
-    ];
-    let namespace = Gremlin::acquire_namespace(&memory).await.unwrap();
-    let checkpoint = namespace.read_checkpoint().unwrap();
-    let predecessor =
-        super::publication::predecessor(&checkpoint.decode_object().unwrap()).unwrap();
-    super::bind(&memory, "late", "opaque:late-insertion")
-        .await
-        .unwrap();
-    assert_eq!(
-        memory.read_checkpoint().unwrap().bytes(),
-        checkpoint.bytes()
-    );
-    let successor = namespace
-        .publish_successor(
-            &selections,
-            b"{}",
-            &NamespaceCompanions::new(predecessor, None, Vec::new()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        ArtifactReader::new(successor.as_ref())
-            .read_bindings()
-            .await
-            .unwrap(),
-        std::collections::HashMap::from([
-            ("late".into(), "opaque:late-insertion".into()),
-            ("supplied".into(), "opaque:selected".into()),
-        ])
-    );
-}
-
-#[tokio::test]
-async fn recorded_rewind_retains_directoryless_child_binding() {
+async fn recorded_rewind_retains_registered_child_binding() {
     use crate::artifacts::uri::Uri;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
     use crate::executor::rewind::plan;
@@ -174,7 +123,7 @@ async fn recorded_rewind_retains_directoryless_child_binding() {
         )
         .build()
         .unwrap()];
-    let parent = state::directoryless_store();
+    let parent = state::temporary_store();
     let state = json!({
         "cursor":{"name":"group", "type":"parallel", "done":false,
             "branches":{"branch":{"name":"branch", "type":"branch",

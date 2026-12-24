@@ -484,8 +484,7 @@ pub enum RecoverySettlement {
 /// reserved destination edit and destination store privately until the owner's
 /// job succeeds. Dropping without submission releases the reservation
 /// and destination. Disk's reservation retains the source drain group and exact root;
-/// the prepared child's future writers are independent. Memory retains its fresh
-/// destination's own writer group.
+/// the prepared child's future writers are independent.
 pub struct StagedBindingNamespace {
     bindings: HashMap<String, String>,
     writer: RegisteredCheckpointWriter,
@@ -588,8 +587,7 @@ pub type RegistryObservation<'a> = (
 /// Physical registry protection, with no publication or reconciliation policy.
 /// Dropping without installation publishes nothing. Never await while held.
 pub trait LockedRegistry {
-    /// Pure physical identity, without lookups or decoding: disk uses exact
-    /// equality; memory additionally treats two binary-prefix strings as one slot.
+    /// Pure physical identity, without lookups or decoding: exact string equality.
     fn same_payload_slot(&self, existing: &str, placed: &str) -> bool;
 
     /// Encode the complete registry and optional checkpoint before final admission
@@ -597,7 +595,7 @@ pub trait LockedRegistry {
     /// `None` leaves the checkpoint, including its exact encoding, completely alone.
     /// Disk replaces registry then checkpoint while retaining both locks and without
     /// another cancellation point; partial persistence returns the original error,
-    /// without rollback. Memory installs both under its shared data mutex.
+    /// without rollback.
     fn install(
         self: Box<Self>,
         base: HashMap<String, String>,
@@ -613,7 +611,7 @@ pub trait LockedRegistry {
 /// Persistent installation syncs and atomically replaces the complete checkpoint,
 /// retaining immutable payloads after rename even if later durability fails.
 /// Errors may leave an uncommitted suffix or visible checkpoint; no rollback is
-/// promised. Memory backends promise atomic visibility only for their lifetime.
+/// promised.
 /// The owner need not be Send and is consumed without reacquiring its locks.
 pub trait LockedCheckpoint {
     fn read_checkpoint(&self) -> Result<Map<String, Value>, StateError>;
@@ -804,7 +802,7 @@ pub const STREAM_PART_SIZE: usize = 1024 * 1024;
 /// sooner. `flush` returns once all bytes written so far are visible to readers. `close`
 /// flushes, then gives up the stream. `sync` flushes and makes all prior bytes
 /// durable across power failure (including the directory entry on first sync).
-/// Memory stores treat `sync` as `flush`. Neither `flush` nor `close` promises
+/// Neither `flush` nor `close` promises
 /// durability. Dropping keeps flushed bytes and gives up the stream when any
 /// in-progress flush or sync ends. After a write, flush, or sync fails, every
 /// later call on that writer fails.
@@ -961,11 +959,17 @@ pub trait DeletionCandidate: Send {
 /// name validation, compare the first non-current-directory component using ASCII
 /// case-insensitive equality, including descendants but not unrelated nested names
 /// or similar prefixes. Generic reads and dedicated registry operations remain available.
+///
+/// This is the whole storage seam. Every operation must stay implementable by an
+/// object store such as S3: keyed blobs, conditional whole-object replacement,
+/// append streams and prefix listing. Callers must not assume paths, directories,
+/// renames, links, locks or file modes behind it; a caller that needs more gets a
+/// new operation here, never a workaround (see "Storage seam" in executor/AGENTS.md).
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync + Debug {
     /// Wait for registered backing jobs, including queued writes whose calling
-    /// futures were dropped or tasks aborted. Both filesystem and memory backends
-    /// register before spawning; clones and stream writers share the backing's jobs.
+    /// futures were dropped or tasks aborted. Every backend registers before
+    /// spawning; clones and stream writers share the backing's jobs.
     /// Dropping the calling future cancels queued and post-lock mutation admission,
     /// not an already admitted publication. Jobs release all captures, including
     /// temporary backing ownership and stream locks, before drain can complete.
@@ -1072,8 +1076,7 @@ pub trait StateStore: Send + Sync + Debug {
     /// certifies its durability. Failures return `StateError`, not a collision or
     /// retry signal. A sync error after linking can leave publication visible with
     /// durability uncertain; no rollback or absence is promised.
-    /// No isolation from concurrent deletion or replacement is promised. In-memory
-    /// backends provide atomic visibility only, not persistence beyond their lifetime.
+    /// No isolation from concurrent deletion or replacement is promised.
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>;
 
     /// Validate the name and delete a blob; a missing blob is already deleted.
@@ -1083,8 +1086,7 @@ pub trait StateStore: Send + Sync + Debug {
     /// not a retry signal. A sync error after unlinking can leave removal visible
     /// with durability uncertain; no rollback or continued presence is promised.
     /// Concurrent writers are not isolated;
-    /// success does not prevent later recreation. In-memory backends promise no
-    /// persistence beyond their lifetime.
+    /// success does not prevent later recreation.
     fn delete_blob(&self, name: &str) -> Result<(), StateError>;
 
     // --- writes ---
@@ -1100,12 +1102,12 @@ pub trait StateStore: Send + Sync + Debug {
     /// the checkpoint. Omitted companions remain unchanged; empty vectors and empty
     /// companion bytes are valid. Known slots are mapped by equality, not opaque values.
     /// Persistent success includes file sync, atomic rename and directory sync for
-    /// each value. Memory stores provide visibility only for their own lifetime.
+    /// each value.
     /// This is ordered publication, not a multi-file atomic transaction: readers can
     /// observe intermediate values. Errors may leave any completed companions or a
     /// complete new checkpoint visible with uncertain durability; no rollback is
     /// promised, and errors must never be converted into conflicts or retried here.
-    /// Both filesystem and memory backends obey the shared registration, admission
+    /// Every backend obeys the shared registration, admission
     /// and drain rule in [`StateStore::drain_writers`], retaining backing ownership
     /// and checking cancellation after acquiring the lock and before mutation.
     /// Once admitted, do not check cancellation between companion writes or between
@@ -1123,7 +1125,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// Observe physical base bindings followed by the raw checkpoint on this exact
     /// backing, without reselection, journal replay, recovery, field interpretation
     /// or payload probes. Read/decode failures independently contribute empty inputs.
-    /// Memory clones both under one data guard.
     async fn lookup_inputs(&self) -> BindingInputs;
 
     /// Observe strict physical base bindings before the optional raw checkpoint on
@@ -1133,14 +1134,13 @@ pub trait StateStore: Send + Sync + Debug {
     async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError>;
 
     /// Observe payload inputs paired with this same physical backing.
-    /// Disk and memory use forgiving inputs. Retain no locks while the owner
+    /// Inputs are forgiving. Retain no locks while the owner
     /// selects bindings or accesses payloads.
     async fn observe_payload(&self) -> Result<PayloadObservation<'_>, StateError>;
 
     /// Observe strict-base metadata inputs paired with this same physical backing,
-    /// even for an empty later request. Disk ignores checkpoint failures but
-    /// preserves raw base I/O errors.
-    /// Memory observes strict base and raw state together under one released guard.
+    /// even for an empty later request. Checkpoint failures are ignored; raw base
+    /// I/O errors are preserved.
     async fn observe_file_metadata(
         &self,
     ) -> Result<MetadataObservation<'_>, Box<dyn std::error::Error>>;

@@ -98,9 +98,9 @@ fn reused_child_reconciles_complete_binding_replacement() {
 fn prepared_binding_namespace_owns_bindings_and_accepts_caller_checkpoint() {
     with_sandbox(None, |sandbox| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let (filesystem, memory) =
-                physical::binding_sources(sandbox, &seed("gr-binding-parent"));
-            for source in [filesystem.as_ref(), memory.as_ref()] {
+            let filesystem = physical::binding_source(sandbox, &seed("gr-binding-parent"));
+            {
+                let source = filesystem.as_ref();
                 let uri = Uri::parse("artifact://payload.bin").unwrap();
                 let original = b"\0\xfforiginal\x80";
                 let binary = publish_bytes(source, &uri, original).await.unwrap();

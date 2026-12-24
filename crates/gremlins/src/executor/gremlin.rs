@@ -107,8 +107,7 @@ mod publication_contract_tests;
 mod rewind_contract_tests;
 #[cfg(test)]
 pub(in crate::executor) use publication_boundary_fixture::{
-    prepare_cursor_memory_boundary, prepare_disk_boundary, prepare_live_memory_boundary,
-    BoundaryCursorCase,
+    prepare_cursor_registered_boundary, prepare_disk_boundary, BoundaryCursorCase,
 };
 mod primitives;
 #[cfg(test)]
@@ -727,18 +726,6 @@ impl Gremlin {
             )
             .await;
         assertion(&messages, context.as_ref(), &retained);
-    }
-
-    fn assert_selected_successor(&self, expected_definition: &[u8]) {
-        use futures::FutureExt;
-
-        let store = self.state.as_ref();
-        assert_eq!(
-            definition_bytes_from_store(store).unwrap(),
-            expected_definition
-        );
-        assert!(store.drain_writers().now_or_never().is_some());
-        state::publication_boundary_fixture::publish_successor_probe(store, b"selected backing");
     }
 
     pub(in crate::executor) fn assert_materialized_unchanged(&self) -> impl Fn(&Self) + 'static {
@@ -2059,9 +2046,7 @@ mod tests {
 
         let _sandbox = Sandbox::new();
         let filesystem = state::create("gr-model-labels", &Map::new(), false).unwrap();
-        let directoryless = state::directoryless_store();
         scenario(filesystem.as_ref());
-        scenario(&directoryless);
     }
 
     fn seed_terminal_identity(store: &dyn StateStore) {
@@ -2121,8 +2106,6 @@ mod tests {
             let _sandbox = Sandbox::new();
             let data = state::create("gr-terminal-test", &Map::new(), false).unwrap();
             assert_terminal_state(data.as_ref(), exit_code, status);
-            let memory = state::directoryless_store();
-            assert_terminal_state(&memory, exit_code, status);
         }
     }
 
@@ -2196,8 +2179,6 @@ mod tests {
         let _sandbox = Sandbox::new();
         let data = state::create("gr-terminal-test", &Map::new(), false).unwrap();
         exercise(data.as_ref());
-        let memory = state::directoryless_store();
-        exercise(&memory);
     }
 
     #[test]

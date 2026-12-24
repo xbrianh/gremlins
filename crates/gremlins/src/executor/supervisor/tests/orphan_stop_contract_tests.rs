@@ -7,11 +7,8 @@ use std::sync::Arc;
 fn control_stop_updates_only_the_selected_orphan_checkpoint() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            for prepare in [
-                OrphanStopScenario::registered_memory,
-                OrphanStopScenario::ordinary_disk,
-            ] {
-                let mut scenario = prepare();
+            {
+                let mut scenario = OrphanStopScenario::ordinary_disk();
                 let (shutdown, _) = tokio::sync::watch::channel(false);
                 let registry = Arc::new(RunRegistry::new(shutdown));
                 let request = json!({"id": scenario.id()});

@@ -184,8 +184,7 @@ Handlers receive only the path or an owned error string, never storage authority
 Explicit binding conflict/reconciliation policy belongs to private
 `gremlin/binding_edits.rs`, not supervisor or storage. One registered blocking job
 acquires `CheckpointDestination::lock_registry`: strict base then raw checkpoint,
-without history, under registry-then-checkpoint locks on disk or the exact memory
-data mutex. Gremlin computes final images and consumes the guard synchronously;
+without history, under the store's registry-then-checkpoint exclusion. Gremlin computes final images and consumes the guard synchronously;
 no await, callback edit, second observation or unlock/relock is involved. Storage
 owns slot identity, encoding and final original-lease admission. Existing output
 object cells become final strings or null tombstones without new override keys;
@@ -197,7 +196,7 @@ and reconciliation, requiring both checked destination reads even on reused disk
 storage, before distinct initialization and worker handoff. Disk reserves while
 sharing source writers, then gives future child operations an independent group;
 the reserved destination clone retains the identical root and source registration
-through drain. Fresh memory destinations reserve only on their own group. Hidden
+through drain. Hidden
 rewind seeding instead installs its selected map with no checkpoint in a separate
 registered hidden-destination job; successor promotion and the ID lock are unchanged.
 None of those separate drain groups is destination exclusion. State captures opaque

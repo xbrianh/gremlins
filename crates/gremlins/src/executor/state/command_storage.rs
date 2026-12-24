@@ -134,8 +134,10 @@ fn tool_stream_name(id: &[u8; 16]) -> String {
 }
 
 #[cfg(test)]
-pub(crate) fn memory_tool_streams() -> ToolStreams {
-    ToolStreams::new(Arc::new(super::memory_store::MemoryStore::default()))
+pub(crate) fn temporary_tool_streams() -> ToolStreams {
+    ToolStreams::new(Arc::new(
+        super::filesystem::FileSystemStateStore::temporary(),
+    ))
 }
 
 #[cfg(test)]

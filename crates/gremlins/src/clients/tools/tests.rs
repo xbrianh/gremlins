@@ -24,7 +24,7 @@ use crate::events::{
     ToolStatus,
 };
 use crate::executor::state::{
-    assert_disk_tool_stream, disk_conversation_fixture, disk_tool_streams, memory_tool_streams,
+    assert_disk_tool_stream, disk_conversation_fixture, disk_tool_streams, temporary_tool_streams,
 };
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,7 +94,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             cwd: Some(cwd.to_path_buf()),
             base_env: None,
             extra_env: None,
-            command_streams: Some(CommandStreams::new(memory_tool_streams())),
+            command_streams: Some(CommandStreams::new(temporary_tool_streams())),
             background_commands: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
@@ -509,7 +509,7 @@ async fn bash_interleaved_stdout_stderr_preserves_observed_order() {
     let _env = EnvGuard::lock();
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let stores = [disk_tool_streams(&state), memory_tool_streams()];
+    let stores = [disk_tool_streams(&state)];
     for store in stores {
         let mut c = ctx(dir.path());
         c.command_context.command_streams = Some(CommandStreams::new(store));
@@ -526,7 +526,7 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
     let _env = EnvGuard::lock();
     let worktree = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let stores = [disk_tool_streams(&state), memory_tool_streams()];
+    let stores = [disk_tool_streams(&state)];
     let mut body = "HEAD sentinel\n".to_string();
     for line in 1..=4000 {
         body.push_str(&format!("payload line {line:04}\n"));

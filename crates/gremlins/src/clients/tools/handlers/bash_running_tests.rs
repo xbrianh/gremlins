@@ -5,7 +5,7 @@ use crate::clients::tools::dispatch::{invoke, invoke_with_conversation};
 use crate::clients::tools::runtime::SandboxMode;
 use crate::clients::tools::CommandContext;
 use crate::events::{CorrId, EventContext, EventRoute};
-use crate::executor::state::memory_tool_streams;
+use crate::executor::state::temporary_tool_streams;
 
 fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime {
     AgentLoopRuntime {
@@ -20,7 +20,7 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
             cwd: Some(std::env::temp_dir()),
             base_env: None,
             extra_env: None,
-            command_streams: Some(CommandStreams::new(memory_tool_streams())),
+            command_streams: Some(CommandStreams::new(temporary_tool_streams())),
             background_commands,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },

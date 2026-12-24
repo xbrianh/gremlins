@@ -83,25 +83,3 @@ impl QueuedEvidence {
         assert!(!self.publication_root.exists());
     }
 }
-
-pub(in crate::executor::ownership) struct MemoryEvidence {
-    sibling: Store,
-}
-
-pub(in crate::executor::ownership) fn prepare_memory() -> (impl StateStore, MemoryEvidence) {
-    let memory = super::directoryless_store();
-    let evidence = MemoryEvidence {
-        sibling: Box::new(memory.clone()),
-    };
-    (memory, evidence)
-}
-
-impl MemoryEvidence {
-    pub(in crate::executor::ownership) async fn drain_writers(&self) {
-        self.sibling.drain_writers().await;
-    }
-
-    pub(in crate::executor::ownership) fn assert_companion_absent(&self) {
-        assert!(!self.sibling.try_exists("usage_checkpoint.json").unwrap());
-    }
-}
