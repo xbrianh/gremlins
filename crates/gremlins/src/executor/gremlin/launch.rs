@@ -115,6 +115,7 @@ impl Gremlin {
         }
         let gremlin_id =
             validate_gremlin_id(claimed.id()).map_err(|e| format!("invalid id: {e}"))?;
+        claimed.retire_workspace_authority();
         let gremlin = Self::initialize_chat_worker(
             gremlin_id,
             default_model,
@@ -457,6 +458,7 @@ async fn reserve_daemon_candidate(
     };
     let id = validate_gremlin_id(claim.id()).map_err(RunError::Message)?;
     if create_launch_entry(&id, config)? {
+        claim.retire_workspace_authority();
         Ok(Some(claim))
     } else {
         Ok(None)

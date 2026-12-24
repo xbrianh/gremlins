@@ -1348,10 +1348,13 @@ interactive handle, and exclusive `TerminalOwner`).
 `InactiveRunClaim` after excluding live membership under the ID mutex. The registry
 alone constructs this non-cloneable token, retaining its issuing registry privately.
 Raw ID locks cannot authorize reconstruction. Control stop uses
-`RunRegistry::stop_for_control`, which acquires one exact-ID gate before live
-removal. A removed run follows the existing terminal-owner cleanup path. Only
-failed removal proves inactivity: the registry binds that same gate and issuing
-Arc into an `InactiveRunClaim` and synchronously lends it to
+`RunRegistry::stop_for_control`, which uses busy-aware admission to one exact-ID
+gate before live removal. A child workspace busy error returns immediately through
+`error_response`, without removal, persisted edits, dispatch or notification.
+Session/global chat relinquishment and turn draining still precede `handle_stop`,
+outside the gate. An admitted removed run follows the existing terminal-owner
+cleanup path. Only failed removal proves inactivity: the registry binds that
+same gate and issuing Arc into an `InactiveRunClaim` and synchronously lends it to
 `Gremlin::stop_orphan_claimed`. No second lookup or gate acquisition intervenes.
 The registry-owned live stop task completes reaping and success notification
 before delivering its result, even if the wire caller disappears. The opaque
@@ -1424,7 +1427,7 @@ terminal bus event; observers cannot see an inactive gap before persistence.
 Terminal-publication failure yields a failed receipt, stopped watch state and
 one failure event. Direct `stop_run` and retirement snapshot the registration's
 fresh `aborted` Arc under a short map read before waiting for the ID gate.
-Child cleanup instead retains a launch-bound `ChildStop` issued at insertion,
+Child stop/reap instead retains a launch-bound `ChildStop` issued at insertion,
 carrying that exact `aborted` Arc identity, separate from observation-only
 `LaunchResult`; it must not rediscover authority by ID at cleanup time. After
 waiting for the gate, removal requires `Arc::ptr_eq` under one map write.
@@ -1491,12 +1494,63 @@ stop lookups.
 `LaunchResult` is observation-only and keeps its watch and result transport private. `current_status()`
 returns a cloned live observation; consuming `wait()` joins terminal status and
 optional `ChildResult` delivery. The result is not a writable worker: it exposes
-stored-exit assessment, workspace path, and consuming workspace cleanup only.
+stored-exit assessment, terminal cursor observation, a single-child join operation
+and consuming guarded cleanup, never a workspace path or backing state.
 Parallel scheduling combines supervisor status with assessment; stored exit zero
-alone does not establish supervisor success. Recovered workers convert with
-`into_child_result()` only when they will not launch. Terminal cursor observation
-is shared by workers and results without exposing backing state. Parent-owned
+alone does not establish supervisor success. Launch issues a fresh workspace
+generation under the original inactive claim after issuer/worker checks and
+transports its opaque ticket with the child sender, before execution. Recovered
+completed and terminal workers issue a fresh ticket under their preparation claim
+before publication or release. `into_child_result(ticket)` verifies the worker ID
+and privately binds the ticket alongside teardown. Delivery never re-mints it;
+top-level runs produce no child result. Parent-owned
 `Gremlin::publish_child_outputs` keeps publication behind the worker boundary.
+
+Parallel retains group policy, eligibility and iteration order. Configured joins
+are best-effort for all retained nonempty workspaces, including failed children,
+and still run on group failure. `ChildResult::join` obtains a fresh workspace
+lease before command setup or opening the parent's join log. A stale result warns
+with group and child labels and skips only that join, without changing the group
+outcome. The lease spans the complete inline command future, stream close and
+capture destruction. No lease spans execution, output publication, sibling waits,
+the next child's operation or group finalization. Only successful durable
+`finalize_parallel_group` permits consuming cleanup, which obtains a new lease
+even after a successful join or when no join was configured. Stale cleanup skips
+every teardown effect: no closed marker, log, hook, workspace or scratchpad
+mutation. Current cleanup retains exclusion through ordered teardown and resource
+disposal. Group or finalization failure never starts cleanup. Temporary workspace
+and saved-script owners remain alive through use and drop normally on skipped or
+cancelled results; persistent cleanup is never a Drop effect.
+
+The registry owns the private generation slot in each existing exact-ID gate.
+Tickets pin their issuing registry and original gate; each attempted use checks
+pointer identity and live absence under that gate before granting an opaque
+scoped lease, not an inactive claim. Submitted storage work retains only an erased
+lock hold through `storage_work_scope`; maps and synchronous slot locks never span
+commands. Only a validated, inactive ticket lease marks its gate busy, before any
+join or cleanup effect; the signal clears under exclusion after the protected
+future and captures drop, including cancellation or an unused lease. Outstanding
+submitted storage work continues to retain normal exclusion afterward. Snapshot,
+control stop, resume (ordinary or stage), removal (including purge) and artifact
+put use registry-private busy-aware admission: any caller targeting that child,
+not just its hook, can receive `gremlin {id} is busy with child workspace commands`.
+Already queued daemon requests also reject an overlapping authorized operation,
+without later execution. Ordinary internal claims and waiters still queue on the
+same gate. Execution, sibling waits and the interval between join and cleanup do
+not signal busy; stale tickets do not signal. These are same-registry guarantees,
+not cross-process coordination.
+An independent resume retires old workspace authority immediately before ordinary
+publication or entering claimed rewind publication, after validation and planning.
+It remains revoked on failure, cancellation and after the new execution finishes.
+Fork retires after ID/model validation before workspace creation or destination
+staging; restored relaunch retires after cursor eligibility before model edits or
+runtime preparation, including reused attempts. Authorized removal retires after
+open; daemon pipeline creation retires only after winning entry creation; fresh
+chat retires after authorization and ID validation before initialization. Plain
+claims, views, rejected requests/candidates, disk collisions, chat redrive, stop
+and terminal notification do not rotate authority. Exact-registration `ChildStop`
+authorizes stopping that launch, never joining or deleting its terminal workspace.
+
 Gremlin's resume owner validates each recorded child ID and selects its backing
 once through private required discovery, with state owning physical observations,
 registration resolution and exact consuming handoff.

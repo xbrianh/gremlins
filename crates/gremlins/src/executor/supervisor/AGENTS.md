@@ -209,15 +209,16 @@ before callers await child completion.
 
 Child launch returns separate authorities: a launch-bound `ChildStop` retains
 exact registration identity (the fresh `aborted` Arc), while `LaunchResult` is
-observation-only and keeps both receivers private. Child cleanup uses that retained
-capability, never a fresh ID lookup. Parallel schedulers assign unique launch
+observation-only and keeps both receivers private. Child stop/reap uses that retained
+capability, never a fresh ID lookup. Stop identity does not authorize terminal
+workspace joins or teardown. Parallel schedulers assign unique launch
 tickets and retire running entries by ticket, not reused child IDs; stale
 completion must not discard a successor's stop capability.
 
 Child transport is narrow: `LaunchResult` keeps both receivers private.
 `current_status()` clones a read-only status snapshot; consuming `wait()` gates
 its optional `ChildResult` on a terminal watch notification or disconnection. Executor completion
-queues `Gremlin::into_child_result()` before registry cleanup, preserving the
+queues `Gremlin::into_child_result(ticket)` before registry cleanup, preserving the
 existing ownership and send order without handing a writable Gremlin to the
 parent. The queued result cannot escape while the watch remains live and nonterminal,
 even if stop already removed membership but is still joining producers or draining
@@ -225,8 +226,77 @@ writers. A disconnected nonterminal observation never authorizes success or outp
 An aborted executor can close the result channel, so terminal wait returns `None`
 rather than hanging. Stop never waits for this transport: it aborts and joins the
 task before publishing, preserving a queued workspace when send won the race.
-The child capability supplies assessment, terminal cursor observation, optional
-workspace path, and consuming cleanup only; it exposes no runtime or store.
+The child capability supplies assessment, terminal cursor observation, a named
+single-child join and consuming guarded cleanup; it exposes no workspace path,
+runtime or store.
+
+Each private exact-ID gate couples its Tokio mutex's replaceable weak generation
+slot with a retained busy watch signal, initially false. The slot is briefly
+accessed through a synchronous interior lock for shared borrows. A shared private
+guard hold pins the outer gate as well as its owned mutex guard, releasing the
+mutex before that pin. Only a registry-issued inactive claim can retire or issue a
+generation. Issuance uses fresh allocation identity, never attempt text, checkpoint
+data or a counter.
+A noncloneable `ChildWorkspaceTicket` retains that identity, exact key, issuing
+registry and original gate, not its guard. Neither the slot nor gate table owns a
+ticket or registry. Tickets, queued waiters, guards and submitted storage holds
+pin the same gate against pruning; no historical table is kept.
+
+Launch issues a ticket under the original claim after issuer/worker checks and
+before execution, passing it with the child sender through `spawn_run_task`'s
+optional child transport. Top-level launches have no such transport. Restored
+completed and terminal children issue their tickets under the preparation claim
+before publication or release. Result conversion checks the ticket's worker ID
+and binds it privately to teardown; waiting or retrying an old result cannot
+mint new authority.
+
+Every join and cleanup attempt reacquires the ticket's original gate, compares
+the current identity by pointer and checks absence from the issuing live map
+under that gate. Mismatch or live membership grants nothing. The map is released
+immediately; only an opaque `ChildWorkspaceLease` escapes, retaining the actual
+guard. Its scoped inline future drops commands and captures under exclusion,
+including cancellation. `state::contracts::storage_work_scope` gives outstanding
+submissions only an erased guard lifetime, not ticket or registry authority.
+No map, gate-table or slot lock spans commands; no second ID, parent wait or
+reacquisition of the held gate is allowed under a lease.
+
+Only successful ticket validation and live absence under that mutex publish busy,
+before any authorized join or cleanup effect. RAII clears it under exclusion after
+the protected future and captures drop, including cancellation, unwind and an
+unused lease. Submitted work surviving the lease still retains ordinary exclusion.
+The registry's distinct daemon admission subscribes to the pinned gate before
+checking busy or queuing one mutex wait. It rejects current busy and overlapping
+transitions, including for requests already queued before the operation; it checks
+unseen transitions again on acquisition and never executes rejected work later.
+Snapshot, artifact put, ordinary/stage resume, removal/purge and control stop can
+therefore return `gremlin {id} is busy with child workspace commands` to any caller
+targeting that child, not just the hook itself. The registry alone owns the signal,
+queue and error decision; handlers only propagate the owned error. Internal claims
+and waiters still queue normally on the same gate. Stale tickets, execution,
+sibling waits, the interval between join and cleanup and unrelated gates do not
+signal busy. This is same-registry protection, not cross-process coordination.
+
+Parallel attempts configured joins best-effort for retained nonempty workspaces,
+including failed children. Stale authority warns with group and child and skips
+only that join without changing the group outcome. The lease precedes command
+setup and parent log opening and spans stream close. Leases end before the next
+child or group finalization. Only successful durable finalization allows cleanup,
+which obtains a fresh lease independently of any join. Stale cleanup skips the
+entire teardown, including closed marker, logs, hooks and persistent workspace or
+scratchpad mutation. Group or finalization failure never cleans children.
+
+Owners report handoffs through named claim operations, not gate acquisition.
+Resume retires after validation/planning immediately before ordinary publication
+or entering claimed rewind publication; fork after ID/model validation before
+workspace creation or destination staging; restored relaunch after cursor
+eligibility before model edits, runtime preparation or marker removal. Removal
+retires after successful authorized open, ordinary or purge. `PipelineClaim`
+retires only after `create_launch_entry` wins; `ClaimedChatAttempt` retires after
+authorization and ID validation before initialization. Once handoff starts, old
+authority never returns on dispatch failure, cancellation, stop or finish. Thus
+independent resume protects its workspace even after it finishes. Plain inactive
+claims, opens/views, snapshot/artifact writes, rejected resumes/candidates, disk
+collisions, advertised reservations and chat redrive do not revoke it.
 
 Resume uses `RunRegistry::resume_run`: acquire one exact-ID `InactiveRunClaim`,
 reject live membership before config/storage access, then lend it to
@@ -397,7 +467,7 @@ so blocked setup and execution can wake and release their lifetimes.
 Live stop entry points operate on the owning `Arc<RunRegistry>`. Plain
 `stop_run` and supervisor-only `stop_for_retirement` first snapshot the
 registration under a short map read, retaining its fresh `aborted` Arc as identity,
-not its boolean value or replaceable cancel token. Child cleanup instead uses
+not its boolean value or replaceable cancel token. Child stop/reap instead uses
 `ChildStop`, bound to that exact Arc at launch insertion; it never snapshots a
 possibly newer registration by ID. Release the map before awaiting the exact-ID
 gate, then compare identity with `Arc::ptr_eq` and remove only that registration
@@ -406,10 +476,15 @@ no-ops, without waiting for a future launch. Disappearance or replacement while 
 never permits stopping a successor, inspecting disk or reaping.
 
 Control intentionally targets the ID after waiting for any resume. Its
-`stop_for_control` takes the gate once and uses the shared removal path without
-a pre-wait snapshot or reacquisition. Only control's failed removal authorizes
-binding that same guard and issuing Arc into `InactiveRunClaim` for synchronous
-`Gremlin::stop_orphan_claimed`. The opaque `GuardedControlStop` exposes only a
+`stop_for_control` uses busy-aware admission to take the gate once and returns an
+owned error on conflict, before `take_stop`, persisted edits or scheduling effects.
+`handle_stop` immediately formats that failure with `error_response`, never as
+absence, orphan handling or success. Session/global chat relinquishment and turn
+draining still precede this admission, outside the gate. Admitted stop uses the
+shared removal path without a pre-wait snapshot or reacquisition. Only control's
+failed removal authorizes binding that same guard and issuing Arc into
+`InactiveRunClaim` for synchronous `Gremlin::stop_orphan_claimed`. The opaque
+`GuardedControlStop` exposes only a
 borrowed outcome and retains the original gate through response construction.
 Live errors, task failures and abandoned waiters never become absence.
 

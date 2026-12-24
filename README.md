@@ -851,13 +851,30 @@ reference for launch bindings and the environment variables available to command
 
 A parallel block's child stages run concurrently. Optional `fork` and `join`
 command fences belong before its children. Fork runs once per child and can
-prepare an isolated worktree; join runs for each successful child and can merge
-its results. Fork receives `{child_key}`, `{child_name}`, `{child_id}`,
-`{parent_id}` and `{group_name}`, plus `GREMLIN_WORKDIR` and
+prepare an isolated worktree; join runs best-effort for each retained child
+workspace, including failed children, and can merge its results. Fork receives
+`{child_key}`, `{child_name}`, `{child_id}`, `{parent_id}` and `{group_name}`,
+plus `GREMLIN_WORKDIR` and
 `GREMLIN_FORK_WORKDIR`. Join receives no substitution placeholders.
 `cancel-on-error` controls sibling cancellation, and `error-policy` controls
 whether a failing child fails the group. A recipe with several expanded stages
 becomes one sequence child when called directly under a parallel block.
+
+A child can be resumed independently while its parent waits for siblings. That
+ownership transfer revokes the old parent's workspace authority, even after the
+resumed execution finishes: stale joins warn and skip that child without changing
+the group outcome. After successful durable group finalization, cleanup obtains
+fresh authorization for each retained child; a successful join does not authorize
+later cleanup. Stale cleanup skips all teardown, including the closed marker and
+cleanup commands. Failed groups and failed finalization never clean children.
+During an authorized join or cleanup, any caller targeting that child through
+the daemon with snapshot, stop, resume (including stage resume), rm (including
+purge), or artifact put can receive `gremlin {id} is busy with child workspace
+commands`, rather than waiting for the command to finish. This includes the hook
+itself; unrelated child IDs remain independent. Ordinary internal waiters still
+queue on the child's gate. This protection is local to the shared run registry,
+not cross-process coordination; launch-bound stop authority is separate from
+workspace authority.
 
 ### Reusable stages
 

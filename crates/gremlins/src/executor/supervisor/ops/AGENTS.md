@@ -91,10 +91,27 @@ has no retry entitlement. Removal, retirement and
 teardown revoke it; closing the session prevents parking without itself discarding
 the advertisement.
 
+### Supplied-ID mutation admission
+
+Snapshot, artifact put, resume (ordinary or stage), removal (including purge) and
+control stop use registry-owned busy-aware admission. During an authorized child
+join or cleanup, any caller targeting that child through these operations, not
+just the hook itself, can receive `gremlin {id} is busy with child workspace
+commands`. Requests already queued when the operation starts also reject the
+conflict, with no delayed execution after the error. The registry alone owns the
+exact gate, busy signal, queue and decision; handlers propagate its owned String
+error through the existing wire response, preserving distinct live diagnostics
+and validation order. Ordinary internal waiters still queue, and unrelated IDs
+are unaffected. This is same-registry protection, not cross-process coordination;
+read-only queries and artifact reads/exists do not use this admission.
+
 ### Stop flow
 
 `handle_stop` validates the ID first and awaits `RunRegistry::stop_for_control`.
-It retains the entire opaque guarded result through response construction,
+A busy admission failure returns `error_response` immediately, before taking a
+stop, persisted edits, dispatch, notification or scheduling work; it must not
+become absence, orphan handling or success. On successful admission, the handler
+retains the entire opaque guarded result through response construction,
 borrowing only the live-or-persisted outcome. Reaping and events belong to the
 registry-owned stop task, not the wire caller. The registry owns one
 exact-ID gate across live removal or synchronous persisted stop and the reply; only
@@ -124,8 +141,9 @@ continuous writer protection through installation, without a second terminal
 decision, worker construction or recovery.
 Persisted terminal/marked replies and unknown/update errors are translated without
 live side effects. Session/global chat relinquishment and turn waits precede
-`handle_stop`, outside its ID gate. Global control uses
-`stop_session_chat_gremlin` to revoke at the owning actor before gated stop.
+`handle_stop`, outside its ID gate, even when its later admission returns busy.
+Global control uses `stop_session_chat_gremlin` to revoke at the owning actor before
+gated stop.
 `handle_session_stop` first removes local ownership, takes the parked worker and
 drains the local turn. If removal found no local ownership, it invokes the same
 global helper using the daemon's actual shared `SessionRegistry`, then calls

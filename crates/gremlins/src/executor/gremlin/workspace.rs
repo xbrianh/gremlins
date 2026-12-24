@@ -8,6 +8,7 @@ use super::{system_env, Gremlin, GremlinId, InactiveRunClaim, WorkDir};
 use crate::core::proc::run_logged_commands;
 use crate::executor::state::contracts::{ArtifactRead, StateStore, StreamWriter};
 use crate::executor::state::WorkspaceAppend;
+use crate::executor::supervisor::run_registry::ChildWorkspaceTicket;
 use crate::executor::{vars, RunError};
 
 enum CommandLog<'a> {
@@ -34,6 +35,7 @@ impl CommandLog<'_> {
 /// Terminal child ownership, without execution or runtime capabilities.
 pub(in crate::executor) struct ChildResult {
     teardown: WorkspaceTeardown,
+    ticket: ChildWorkspaceTicket,
 }
 
 struct WorkspaceTeardown {
@@ -90,12 +92,98 @@ impl ChildResult {
         }
     }
 
-    pub(in crate::executor) fn workspace_path(&self) -> Option<&Path> {
-        self.teardown.workdir.as_ref().map(WorkDir::path)
+    pub(in crate::executor) async fn join(
+        &self,
+        parent: &Gremlin,
+        group_name: &str,
+        child_name: &str,
+        commands: &[String],
+    ) {
+        if !self
+            .teardown
+            .workdir
+            .as_ref()
+            .is_some_and(|workdir| !workdir.path().as_os_str().is_empty())
+        {
+            return;
+        }
+        let Some(lease) = self.ticket.lease().await else {
+            log::warn!(
+                "parallel group {group_name}: child {child_name} workspace authority is stale; skipping join"
+            );
+            return;
+        };
+        lease
+            .scope(Box::pin(
+                self.join_workspace(parent, group_name, child_name, commands),
+            ))
+            .await;
     }
 
-    pub(in crate::executor) async fn clean(self) {
-        self.teardown.clean(false).await;
+    async fn join_workspace(
+        &self,
+        parent: &Gremlin,
+        group_name: &str,
+        child_name: &str,
+        commands: &[String],
+    ) {
+        let child_workdir = self.teardown.workdir.as_ref().expect("join workspace");
+        let parent_workdir = parent
+            .workdir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cwd = if parent_workdir.is_empty() {
+            parent.project_root.clone()
+        } else {
+            PathBuf::from(&parent_workdir)
+        };
+        let mut env = parent.env.clone();
+        env.insert("GREMLIN_WORKDIR".to_string(), parent_workdir);
+        env.insert(
+            "GREMLIN_FORK_WORKDIR".to_string(),
+            child_workdir.path().to_string_lossy().into_owned(),
+        );
+        let log_name = format!("join-{child_name}");
+        let log_writer = parent.join_log_writer(child_name).await;
+        let result = run_logged_commands(
+            &log_name,
+            commands,
+            &cwd,
+            &env,
+            &HashMap::new(),
+            None,
+            log_writer,
+            None,
+        )
+        .await;
+        match result {
+            Ok(result) if result.rc == 0 => {}
+            Ok(result) => {
+                let detail = if result.stderr.is_empty() {
+                    &result.output
+                } else {
+                    &result.stderr
+                };
+                log::warn!(
+                    "parallel group {group_name}: join command(s) for child {child_name} exited {}: {}",
+                    result.rc,
+                    crate::core::text::truncate_tail(detail, 500),
+                );
+            }
+            Err(error) => log::warn!(
+                "parallel group {group_name}: join command(s) for child {child_name} failed: {error}"
+            ),
+        }
+    }
+
+    pub(in crate::executor) async fn clean(self, group_name: &str, child_name: &str) {
+        let Some(lease) = self.ticket.lease().await else {
+            log::warn!(
+                "parallel group {group_name}: child {child_name} workspace authority is stale; skipping cleanup"
+            );
+            return;
+        };
+        lease.scope(Box::pin(self.teardown.clean(false))).await;
     }
 }
 
@@ -140,16 +228,18 @@ impl Gremlin {
         CommandLog::Bootstrap.open(self.state.as_ref()).await
     }
 
-    pub(in crate::executor) async fn join_log_writer(
-        &self,
-        child_name: &str,
-    ) -> Option<Box<dyn StreamWriter>> {
+    async fn join_log_writer(&self, child_name: &str) -> Option<Box<dyn StreamWriter>> {
         CommandLog::Join(child_name).open(self.state.as_ref()).await
     }
 
-    pub(in crate::executor) fn into_child_result(self) -> ChildResult {
+    pub(in crate::executor) fn into_child_result(
+        self,
+        ticket: ChildWorkspaceTicket,
+    ) -> ChildResult {
+        ticket.assert_worker_id(self.id().as_str());
         ChildResult {
             teardown: self.into_teardown(),
+            ticket,
         }
     }
 
@@ -219,6 +309,7 @@ impl Gremlin {
             Self::open_claimed(claim)
         }
         .map_err(|error| format!("gremlin {id}: {error}"))?;
+        claim.retire_workspace_authority();
         if !purge {
             if let Err(e) = gremlin.attach_clean_cmds() {
                 log::warn!("gremlin {id}: could not load definition for clean commands: {e}");

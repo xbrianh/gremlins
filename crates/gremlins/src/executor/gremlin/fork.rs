@@ -138,6 +138,7 @@ impl Gremlin {
         let mut child_provider = child_provider;
         let effective_model = self.select_fork_model(child_provider.as_mut(), effective_model)?;
 
+        claim.retire_workspace_authority();
         let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
         let child_workdir_str = child_workdir.path().to_string_lossy().into_owned();
 

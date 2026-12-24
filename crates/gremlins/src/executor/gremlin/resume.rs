@@ -588,6 +588,7 @@ impl Gremlin {
             // Old-timeline publications are no longer reachable. Historical
             // positions and provenance remain available for subsequent rewinds.
             rewind_state.remove("published_outputs");
+            claim.retire_workspace_authority();
             gremlin = gremlin
                 .rewind_claimed(
                     claim,
@@ -618,6 +619,7 @@ impl Gremlin {
                     .clone()
                 })
                 .unwrap_or_default();
+            claim.retire_workspace_authority();
             super::publication::resume(
                 gremlin.state.as_ref(),
                 &expected_state,

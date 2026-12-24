@@ -15,14 +15,12 @@
 //! "orphan" display in `gremlins ls` is gone.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::Either;
 use futures::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 
-use crate::core::proc::run_logged_commands;
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::{branch_cursor_frame, branch_cursor_path};
@@ -127,7 +125,7 @@ pub(crate) async fn run_parallel(
     );
     run_join_commands(gremlin, group_name, join.as_ref(), &child_results).await;
     if group_error.is_none() {
-        finalize_group(gremlin, cursor_path, child_results).await?;
+        finalize_group(gremlin, group_name, cursor_path, child_results).await?;
     }
     match group_error {
         Some(err) => Err(err),
@@ -347,19 +345,24 @@ impl<'a> ParallelGroup<'a> {
         // Successful terminal runs normally have no cursor. Do not
         // initialize runtime or relaunch during publication recovery.
         if completed || child.has_published_success() {
-            return Ok(PreparedChild::Completed(child.into_child_result()));
+            return Ok(PreparedChild::Completed(
+                child.into_child_result(claim.issue_child_workspace_ticket()),
+            ));
         }
         child = child
             .recover_resume_claimed(claim)
             .map_err(|error| error.into_child_error())?;
         if child.terminal_cursor_done() {
-            return Ok(PreparedChild::Terminal(child.into_child_result()));
+            return Ok(PreparedChild::Terminal(
+                child.into_child_result(claim.issue_child_workspace_ticket()),
+            ));
         }
         if !child.can_resume_parallel_child() {
             return Err(RunError::Message(format!(
                 "child {child_id} has no resume cursor"
             )));
         }
+        claim.retire_workspace_authority();
         child.install_config(gremlin.runtime_config.settings.clone());
         if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
             child.apply_selection_claimed(claim, selection)?;
@@ -521,78 +524,21 @@ async fn run_join_commands(
     join: Option<&crate::definition::JoinSpec>,
     child_results: &[ChildOutcome],
 ) {
-    // --- Run join commands for each child (best-effort) ---
-    if let Some(join_spec) = join {
-        let parent_workdir = gremlin
-            .workdir()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let join_cwd = if parent_workdir.is_empty() {
-            gremlin.project_root.clone()
-        } else {
-            PathBuf::from(&parent_workdir)
-        };
-        let cmd_strings: Vec<String> = join_spec.cmds.clone();
-        for outcome in child_results {
-            let child_workdir = match outcome
-                .gremlin
-                .as_ref()
-                .and_then(ChildResult::workspace_path)
-            {
-                Some(path) => path.to_string_lossy().into_owned(),
-                None => continue,
-            };
-            if child_workdir.is_empty() {
-                continue;
-            }
-            let child_name = &outcome.child_name;
-
-            let log_name = format!("join-{child_name}");
-            let log_writer = gremlin.join_log_writer(child_name).await;
-
-            let mut env: HashMap<String, String> = gremlin.env.clone();
-            env.insert("GREMLIN_WORKDIR".to_string(), parent_workdir.clone());
-            env.insert("GREMLIN_FORK_WORKDIR".to_string(), child_workdir.clone());
-            let empty_subs = HashMap::new();
-
-            let result = run_logged_commands(
-                &log_name,
-                &cmd_strings,
-                &join_cwd,
-                &env,
-                &empty_subs,
-                None,
-                log_writer,
-                None,
-            )
-            .await;
-
-            match result {
-                Ok(r) if r.rc == 0 => {}
-                Ok(r) => {
-                    let detail = if !r.stderr.is_empty() {
-                        &r.stderr
-                    } else {
-                        &r.output
-                    };
-                    log::warn!(
-                        "parallel group {group_name}: join command(s) for child {child_name} exited {}: {}",
-                        r.rc,
-                        crate::core::text::truncate_tail(detail, 500),
-                    );
-                }
-                Err(e) => {
-                    log::warn!(
-                        "parallel group {group_name}: join command(s) for child {child_name} failed: {e}",
-                    );
-                }
-            }
+    let Some(join) = join else {
+        return;
+    };
+    for outcome in child_results {
+        if let Some(child) = &outcome.gremlin {
+            child
+                .join(gremlin, group_name, &outcome.child_name, &join.cmds)
+                .await;
         }
     }
 }
 
 async fn finalize_group(
     gremlin: &Gremlin,
+    group_name: &str,
     cursor_path: &[String],
     child_results: Vec<ChildOutcome>,
 ) -> Result<(), RunError> {
@@ -600,7 +546,7 @@ async fn finalize_group(
     gremlin.finalize_parallel_group(cursor_path)?;
     for outcome in child_results {
         if let Some(child) = outcome.gremlin {
-            child.clean().await;
+            child.clean(group_name, &outcome.child_name).await;
         }
     }
     Ok(())

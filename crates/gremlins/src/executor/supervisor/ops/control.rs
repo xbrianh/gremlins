@@ -264,7 +264,10 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
         Err(resp) => return resp,
     };
 
-    let stopped = registry.stop_for_control(id).await;
+    let stopped = match registry.stop_for_control(id).await {
+        Ok(stopped) => stopped,
+        Err(error) => return error_response(&error),
+    };
     match stopped.outcome() {
         ControlStop::Live(StoppedRun::Published { .. }) => {
             ok_response(serde_json::json!({"id": id, "status": "stopping"}))
