@@ -590,35 +590,11 @@ struct ReadSection {
 }
 
 /// The `landscape` section of settings.yaml.
-///
-/// The landscape block no longer lives in the system prompt, so the signal and
-/// budget keys it used to take are gone. They are still *accepted* (and
-/// ignored) here so an existing settings file degrades instead of failing the
-/// whole config parse — `deny_unknown_fields` still rejects genuinely
-/// misspelled keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LandscapeSection {
-    /// Preferred key: `max-tool-tokens` under `landscape:`.
     #[serde(rename = "max-tool-tokens", default)]
     max_tool_tokens: Option<u64>,
-
-    // ── deprecated, tolerated, ignored ─────────────────────────────────
-    /// Formerly capped the system-prompt landscape block.
-    #[serde(rename = "max-tokens", default, skip_serializing)]
-    _max_tokens: Option<u64>,
-    /// Formerly enabled heuristic landscape signal sections.
-    #[serde(rename = "signals", default, skip_serializing)]
-    _signals: Option<bool>,
-    /// Formerly pruned signal sections against the tool ledger.
-    #[serde(rename = "tool-ledger-pruning", default, skip_serializing)]
-    _tool_ledger_pruning: Option<bool>,
-    /// Formerly enabled stage-derived signal profiles.
-    #[serde(rename = "stage-profiles", default, skip_serializing)]
-    _stage_profiles: Option<bool>,
-    /// Formerly emitted a `git diff --numstat` summary section.
-    #[serde(rename = "diff-stat", default, skip_serializing)]
-    _diff_stat: Option<bool>,
 }
 
 /// A single `model-profiles` entry as it appears in `settings.yaml`.

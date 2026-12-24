@@ -877,7 +877,6 @@ mod tests {
                 options: std::collections::HashMap::new(),
                 interpolation_map: std::collections::HashMap::new(),
                 outputs_map: std::collections::HashMap::new(),
-                landscape: true,
                 project_guidance: true,
                 done_check: None,
                 tool_hooks: None,

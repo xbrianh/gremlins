@@ -1,4 +1,4 @@
-//! Executor dispatch tests against native bus envelopes, not attachment projections.
+//! Executor dispatch tests against native bus envelopes.
 use super::{
     gremlin::Gremlin,
     run::{run_chat_stage, run_stage},

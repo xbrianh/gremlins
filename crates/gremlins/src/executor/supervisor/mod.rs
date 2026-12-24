@@ -315,16 +315,6 @@ async fn handle_connection(
             .to_string();
         log::debug!("supervisor: received op={op:?}");
 
-        if op == "attach" {
-            let _ = writer
-                .for_request(&request)
-                .write_json_line(&error_response(
-                    "attach is retired; use watch or exact execution input",
-                ))
-                .await;
-            break;
-        }
-
         let launch_wait =
             op == "launch" && request.get("wait").and_then(Value::as_bool) == Some(true);
         if op == "watch" || op == "input" || launch_wait {

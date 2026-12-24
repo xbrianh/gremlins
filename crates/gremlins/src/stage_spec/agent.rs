@@ -15,10 +15,6 @@ pub struct Agent {
     pub options: HashMap<String, serde_json::Value>,
     pub interpolation_map: HashMap<String, String>,
     pub outputs_map: HashMap<String, String>,
-    /// Whether the executor offers the `Landscape` tool to this stage.
-    /// Defaults to `true`. The tool is registry-backed and contributes
-    /// nothing to the system prompt.
-    pub landscape: bool,
     /// Whether to load root project guidance for this stage. Never serialized.
     pub project_guidance: bool,
     /// Native in-process assessor of a proposed `Done`. Never serialized.
@@ -46,7 +42,6 @@ mod tests {
             )]),
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("bind-key".to_string(), "bind-val".to_string())]),
-            landscape: true,
             project_guidance: true,
             done_check: None,
             tool_hooks: None,
@@ -56,7 +51,6 @@ mod tests {
         assert_eq!(agent.name, "test-agent");
         assert_eq!(agent.prompts, vec!["hi".to_string()]);
         assert_eq!(agent.outputs_map.get("bind-key").unwrap(), "bind-val");
-        assert!(agent.landscape);
         assert_eq!(
             agent.options.get("key").unwrap(),
             &serde_json::Value::String("val".to_string())

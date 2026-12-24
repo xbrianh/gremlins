@@ -293,7 +293,6 @@ impl GremlinDefinition for ChatDefinition {
             options,
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
-            landscape: true,
             project_guidance: self.turn == 1,
             // Chat displays the completing turn, so earlier draft text cannot satisfy Done.
             done_check: Some(require_answer_text()),

@@ -39,7 +39,6 @@ pub struct AgentBuilder {
     outputs_map: HashMap<String, String>,
     model: Option<ModelURI>,
     task_models: Option<IndexMap<String, String>>,
-    landscape: bool,
     done_check: Option<DoneCheck>,
 }
 
@@ -55,7 +54,6 @@ impl AgentBuilder {
             outputs_map: HashMap::new(),
             model: None,
             task_models: None,
-            landscape: true,
             done_check: None,
         }
     }
@@ -134,14 +132,6 @@ impl AgentBuilder {
     /// Set the stage's own task-model overrides.
     pub fn task_models(mut self, task_models: IndexMap<String, String>) -> Self {
         self.task_models = Some(task_models);
-        self
-    }
-
-    /// Control whether the executor offers the `Landscape` tool to this stage.
-    /// Defaults to `true`. The tool itself is always registry-backed; the flag
-    /// only gates whether agents may call it.
-    pub fn landscape(mut self, landscape: bool) -> Self {
-        self.landscape = landscape;
         self
     }
 
@@ -286,7 +276,6 @@ impl AgentBuilder {
             options: self.options,
             interpolation_map: self.interpolation_map,
             outputs_map: self.outputs_map,
-            landscape: self.landscape,
             project_guidance: true,
             done_check: self.done_check,
             tool_hooks: None,

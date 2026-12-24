@@ -425,13 +425,6 @@ async fn handle_session_aux_owned(
 
     let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
     match op {
-        "attach" => {
-            let _ = writer
-                .write_json_line(&error_response(
-                    "attach is retired; use watch or exact execution input",
-                ))
-                .await;
-        }
         "watch" => {
             super::attachment::handle_watch(&request, &registry, reader, &writer).await;
         }

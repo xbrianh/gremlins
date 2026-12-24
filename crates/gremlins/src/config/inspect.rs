@@ -182,11 +182,6 @@ impl Config {
                 .max_landscape_tool_tokens
                 .map(|max_tool_tokens| LandscapeSection {
                     max_tool_tokens: Some(max_tool_tokens),
-                    _max_tokens: None,
-                    _signals: None,
-                    _tool_ledger_pruning: None,
-                    _stage_profiles: None,
-                    _diff_stat: None,
                 }),
         };
         serde_yaml::to_string(&settings).map_err(ConfigError::Yaml)

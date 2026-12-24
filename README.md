@@ -1449,10 +1449,6 @@ landscape:
 |---|---|---|
 | `max-tool-tokens` | *(unset)* | Default token budget for the runtime `Landscape` tool when the model omits `token_budget`. Unset means no cap. |
 
-Deprecated keys (`max-tokens`, `signals`, `tool-ledger-pruning`, `stage-profiles`,
-`diff-stat`) are still accepted and silently ignored, so an existing settings
-file keeps loading.
-
 ### settings.yaml Read settings
 
 The `read:` block in user or [project settings](#project-settings) caps each

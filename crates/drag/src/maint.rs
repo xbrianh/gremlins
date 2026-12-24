@@ -562,7 +562,6 @@ async fn run_maint_agent(
         .option("src", "")
         .prompt(prompt.to_string())
         .output("maintainability", output("artifact://maintainability"))
-        .landscape(true)
         .model(model_uri.clone())
         .build()
         .map_err(|e| CompAgentError::Fatal(format!("agent build: {e}")))?;

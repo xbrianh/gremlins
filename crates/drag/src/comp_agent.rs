@@ -397,7 +397,6 @@ async fn run_comp_agent(
             generic_anchors = comprehensibility_config.generic_anchors,
         ))
         .output("comprehensibility", output("artifact://comprehensibility"))
-        .landscape(false)
         .model(model_uri.clone())
         .build()
         .map_err(|e| CompAgentError::Fatal(format!("agent build: {e}")))?;

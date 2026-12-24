@@ -1602,42 +1602,6 @@ model-profiles:
     }
 
     #[test]
-    fn agent_landscape_not_in_json_and_defaults_true_on_reparse() {
-        // Build with landscape: false, verify the field does NOT appear in
-        // serialized JSON, and that a re-parsed stage always gets landscape: true.
-        let stage = AgentBuilder::new("plan")
-            .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
-            .prompt("hi")
-            .landscape(false)
-            .build()
-            .unwrap();
-
-        let json_val = stage.to_json();
-        let json_str = serde_json::to_string(&json_val).unwrap();
-        assert!(
-            !json_str.contains("landscape"),
-            "landscape field must not appear in JSON: {json_str}"
-        );
-
-        // Re-parse through stage_from_json — landscape must default to true.
-        let mapping = json_val
-            .as_object()
-            .expect("to_json must produce an object");
-        let settings = config::Config::default();
-        let round_tripped = stage_from_json(mapping, Some(&settings), None)
-            .expect("stage_from_json must accept to_json output");
-        match round_tripped {
-            StageSpec::Agent { stage, .. } => {
-                assert!(
-                    stage.landscape,
-                    "landscape must default to true when parsed from JSON"
-                );
-            }
-            other => panic!("expected Agent, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn exec_to_json_round_trip() {
         let stage = ExecBuilder::new("run")
             .skip_if_exists("artifact://exec-done")

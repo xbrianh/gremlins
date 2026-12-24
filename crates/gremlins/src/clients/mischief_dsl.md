@@ -198,8 +198,7 @@ a config key. There are no special inputs, outputs or options headings.
 | `max-concurrent`, `cancel-on-error`, `error-policy` | `parallel` | Concurrency limit; cancel siblings on failure (default false); `any` fails on any child failure, `all` only if all fail |
 
 Built-in settings such as `timeout` and `idle-timeout` are direct keys.
-Unknown config keys are errors. Builder-only `landscape`
-is not exposed because it does not survive snapshots.
+Unknown config keys are errors.
 
 Documentation can live before the first marker, under composite markers after
 config, in whole-line settings comments, or in shell comments. It never reaches

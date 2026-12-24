@@ -1,4 +1,4 @@
-//! Execution-scoped command inboxes, independent of debugger attachments.
+//! Execution-scoped command inboxes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};

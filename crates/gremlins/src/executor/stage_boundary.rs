@@ -173,7 +173,6 @@ mod tests {
                 options: Default::default(),
                 interpolation_map: Default::default(),
                 outputs_map: Default::default(),
-                landscape: true,
                 project_guidance: true,
                 done_check: None,
                 tool_hooks: None,
