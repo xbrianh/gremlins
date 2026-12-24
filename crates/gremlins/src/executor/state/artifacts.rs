@@ -320,9 +320,6 @@ impl FileSystemStateStore {
     pub(super) async fn read_base_registry_strict(
         &self,
     ) -> std::io::Result<HashMap<String, String>> {
-        if let Some(bytes) = self.pinned_registry_bytes() {
-            return decode_base_registry(bytes?.as_deref()).map_err(std::io::Error::other);
-        }
         Ok(self.optional_registry_by_path().await?.unwrap_or_default())
     }
 

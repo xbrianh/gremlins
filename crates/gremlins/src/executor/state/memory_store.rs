@@ -579,31 +579,8 @@ impl OpeningCandidate {
         &self.checkpoint
     }
 
-    fn validate(
-        &self,
-        selection: &Option<MemoryBacking>,
-        data: &MemoryData,
-    ) -> Result<(), StateError> {
-        if !selection
-            .as_ref()
-            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &self.store.0))
-            || !self
-                .checkpoint
-                .version()
-                .matches(data.blobs.get(CHECKPOINT).ok_or_else(namespace_conflict)?)
-        {
-            return Err(namespace_conflict());
-        }
-        Ok(())
-    }
-
-    pub(super) fn into_store(self) -> Result<Box<dyn StateStore + Send + Sync>, StateError> {
-        {
-            let selection = self.store.2.lock().unwrap();
-            let data = self.store.0.lock().unwrap();
-            self.validate(&selection, &data)?;
-        }
-        Ok(Box::new(self.store))
+    pub(super) fn into_store(self) -> Box<dyn StateStore + Send + Sync> {
+        Box::new(self.store)
     }
 }
 
@@ -613,10 +590,7 @@ impl DeletionCandidate for OpeningCandidate {
     }
 
     fn remove(self: Box<Self>) -> Result<(), StateError> {
-        let mut selection = self.store.2.lock().unwrap();
-        let data = self.store.0.lock().unwrap();
-        self.validate(&selection, &data)?;
-        selection.take();
+        self.store.2.lock().unwrap().take();
         Ok(())
     }
 }

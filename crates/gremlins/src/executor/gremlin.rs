@@ -70,8 +70,6 @@ pub(in crate::executor) mod log_policy_fixture;
 pub(crate) use chatgpt_fixture::ChatGptOutputObserver;
 mod compaction;
 mod definition_read;
-#[cfg(test)]
-mod handoff_tests;
 mod history;
 #[cfg(test)]
 mod history_contract_tests;
@@ -83,8 +81,6 @@ mod recovery_contract_tests;
 mod selected_history_tests;
 #[cfg(test)]
 mod selected_reopen_tests;
-#[cfg(test)]
-mod selected_root_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_run_fixtures::{
     assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop,
@@ -103,8 +99,6 @@ mod publication_boundary_fixture;
 mod publication_boundary_tests;
 #[cfg(test)]
 pub(in crate::executor) use orphan_stop_contract_fixture::OrphanStopScenario;
-#[cfg(test)]
-mod deletion_contract_tests;
 #[cfg(test)]
 mod predecessor_contract_tests;
 #[cfg(test)]
@@ -268,18 +262,7 @@ fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
         };
         match confirmed_checkpoint(id, candidate.checkpoint()) {
             Ok(raw) => {
-                let selection_changed = |error| {
-                    log::warn!("gremlin {id}: purge selection changed before handoff: {error}");
-                    RunError::from(error)
-                };
-                let store = match candidate.prepare_handoff().map_err(selection_changed)? {
-                    state::OpeningHandoff::Capture(mut base, capture) => {
-                        artifact_reads::merge_outputs(&raw, &mut base);
-                        capture.finish(base).map_err(selection_changed)?
-                    }
-                    #[cfg(test)]
-                    state::OpeningHandoff::Ready(store) => store,
-                };
+                let store = candidate.into_store();
                 return Ok((store, raw));
             }
             Err(error) => log::warn!("gremlin {id}: retained ambiguous namespace: {error}"),
@@ -2724,7 +2707,6 @@ mod tests {
         family.assert_checkpoint_copies_absent();
         family.assert_damaged_foreign_missing_entries_present();
         family.assert_prefix_decoy_present();
-        family.assert_links_and_targets_present();
         assert!(WARNINGS.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert!(!workdir.exists(), "workspace should be gone");
         assert!(!scratchpad.exists(), "scratchpad should be gone");

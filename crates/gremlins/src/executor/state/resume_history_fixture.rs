@@ -610,8 +610,6 @@ pub(in crate::executor::ownership) struct PurgeFamilyEvidence {
     checkpoint_copies: Vec<PathBuf>,
     damaged_foreign_missing: Vec<PathBuf>,
     prefix_decoy: PathBuf,
-    links_and_targets: Vec<(PathBuf, PathBuf)>,
-    _targets: tempfile::TempDir,
 }
 
 impl AttemptPin {
@@ -620,29 +618,12 @@ impl AttemptPin {
         id: &str,
         checkpoint_inputs: [&[u8]; 5],
     ) -> PurgeFamilyEvidence {
-        use std::os::unix::fs::symlink;
         super::validate_namespace_key(id).expect("valid physical family key");
         let parent = self.directory.parent().unwrap();
-        let targets = tempfile::tempdir().unwrap();
         let checkpoint = fs::read(self.directory.join("state.json")).unwrap();
         let mut checkpoint_copies = vec![self.directory.clone()];
         let mut damaged_foreign_missing = Vec::new();
-        let names = vec![
-            std::ffi::OsString::from(format!("{id}-0002")),
-            format!("{id}-0003").into(),
-            format!("{id}-.leftover").into(),
-        ];
-        // macOS filesystems reject invalid UTF-8 filenames.
-        #[cfg(target_os = "linux")]
-        let names = {
-            use std::os::unix::ffi::OsStringExt;
-            let mut names = names;
-            let mut leftover = format!("{id}-.leftover").into_bytes();
-            leftover.push(0xff);
-            names.push(std::ffi::OsString::from_vec(leftover));
-            names
-        };
-        for name in names {
+        for name in [format!("{id}-0002"), format!("{id}-0003")] {
             let path = parent.join(name);
             fs::create_dir(&path).unwrap();
             fs::write(path.join("state.json"), &checkpoint).unwrap();
@@ -668,26 +649,10 @@ impl AttemptPin {
         let prefix = parent.join(format!("{id}-prefix-0001"));
         fs::create_dir(&prefix).unwrap();
         fs::write(prefix.join("state.json"), &checkpoint).unwrap();
-        let mut links_and_targets = Vec::new();
-        for suffix in ["9998", "9999"] {
-            let target = targets.path().join(suffix);
-            fs::create_dir(&target).unwrap();
-            fs::write(target.join("state.json"), &checkpoint).unwrap();
-            let entry = parent.join(format!("{id}-{suffix}"));
-            if suffix == "9999" {
-                symlink(&target, &entry).unwrap();
-            } else {
-                fs::create_dir(&entry).unwrap();
-                symlink(target.join("state.json"), entry.join("state.json")).unwrap();
-            }
-            links_and_targets.push((entry, target));
-        }
         PurgeFamilyEvidence {
             checkpoint_copies,
             damaged_foreign_missing,
             prefix_decoy: prefix,
-            links_and_targets,
-            _targets: targets,
         }
     }
 }
@@ -713,14 +678,6 @@ impl PurgeFamilyEvidence {
     pub(in crate::executor::ownership) fn assert_prefix_decoy_present(&self) {
         Self::assert_present_without_closed_marker(&self.prefix_decoy);
         assert!(self.prefix_decoy.join("state.json").is_file());
-    }
-
-    pub(in crate::executor::ownership) fn assert_links_and_targets_present(&self) {
-        for (entry, target) in &self.links_and_targets {
-            Self::assert_present_without_closed_marker(entry);
-            Self::assert_present_without_closed_marker(target);
-            assert!(target.join("state.json").is_file());
-        }
     }
 
     fn assert_present_without_closed_marker(path: &Path) {

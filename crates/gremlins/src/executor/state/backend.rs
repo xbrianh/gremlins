@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Map, Value};
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::contracts::EditableCheckpoint;
@@ -115,7 +114,7 @@ impl DefaultEditFamily<'_> {
     }
 }
 
-/// Configured disk spelling captured once, without pinning its contents.
+/// Configured disk spelling captured once.
 pub(in crate::executor) struct SummaryRoot(PathBuf);
 
 impl SummaryRoot {
@@ -277,7 +276,7 @@ pub(super) fn register_memory(id: &str, memory: &super::memory_store::MemoryStor
     })
 }
 
-/// An observed backing, whose identity and version are revalidated at handoff.
+/// An observed backing and the checkpoint read from it.
 pub(in crate::executor::ownership) struct OpeningCandidate(OpeningBacking);
 
 enum OpeningBacking {
@@ -297,36 +296,12 @@ impl OpeningCandidate {
         }
     }
 
-    pub(in crate::executor::ownership) fn prepare_handoff(
-        self,
-    ) -> Result<OpeningHandoff, StateError> {
+    pub(in crate::executor::ownership) fn into_store(self) -> Store {
         match self.0 {
-            OpeningBacking::Filesystem(candidate) => {
-                let (base, pending) = candidate.prepare_handoff()?;
-                Ok(OpeningHandoff::Capture(base, RootCapture(pending)))
-            }
+            OpeningBacking::Filesystem(candidate) => candidate.into_store(),
             #[cfg(test)]
-            OpeningBacking::Memory(candidate) => candidate.into_store().map(OpeningHandoff::Ready),
+            OpeningBacking::Memory(candidate) => candidate.into_store(),
         }
-    }
-}
-
-/// Physical handoff after Gremlin has confirmed the observed identity.
-pub(in crate::executor::ownership) enum OpeningHandoff {
-    #[cfg(test)]
-    Ready(Store),
-    Capture(HashMap<String, String>, RootCapture),
-}
-
-/// Single-use authority to capture roots on the original observed backing.
-pub(in crate::executor::ownership) struct RootCapture(super::filesystem::PendingRootCapture);
-
-impl RootCapture {
-    pub(in crate::executor::ownership) fn finish(
-        self,
-        bindings: HashMap<String, String>,
-    ) -> Result<Store, StateError> {
-        self.0.finish(bindings)
     }
 }
 

@@ -945,8 +945,7 @@ pub(in crate::executor) fn decode_artifact_content(
 // StateStore trait — the unified storage backend seam
 // ---------------------------------------------------------------------------
 
-/// Single-use authority over one observed physical namespace.
-/// Removal refuses a changed namespace or checkpoint; dropping has no effect.
+/// One observed attempt and its checkpoint; removal deletes it, dropping has no effect.
 pub trait DeletionCandidate: Send {
     fn checkpoint(&self) -> &CheckpointSnapshot;
     fn remove(self: Box<Self>) -> Result<(), StateError>;
@@ -1123,8 +1122,8 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Observe physical base bindings followed by the raw checkpoint on this exact
     /// backing, without reselection, journal replay, recovery, field interpretation
-    /// or payload probes. Read/decode failures independently contribute empty inputs, including
-    /// on pinned disk. Memory clones both under one data guard.
+    /// or payload probes. Read/decode failures independently contribute empty inputs.
+    /// Memory clones both under one data guard.
     async fn lookup_inputs(&self) -> BindingInputs;
 
     /// Observe strict physical base bindings before the optional raw checkpoint on
@@ -1134,13 +1133,13 @@ pub trait StateStore: Send + Sync + Debug {
     async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError>;
 
     /// Observe payload inputs paired with this same physical backing.
-    /// Ordinary disk and memory use forgiving inputs; pinned disk requires strict
-    /// inputs. Retain no locks while the owner selects bindings or accesses payloads.
+    /// Disk and memory use forgiving inputs. Retain no locks while the owner
+    /// selects bindings or accesses payloads.
     async fn observe_payload(&self) -> Result<PayloadObservation<'_>, StateError>;
 
     /// Observe strict-base metadata inputs paired with this same physical backing,
-    /// even for an empty later request. Ordinary disk ignores checkpoint failures
-    /// but preserves raw base I/O errors; pinned disk boxes strict StateError.
+    /// even for an empty later request. Disk ignores checkpoint failures but
+    /// preserves raw base I/O errors.
     /// Memory observes strict base and raw state together under one released guard.
     async fn observe_file_metadata(
         &self,

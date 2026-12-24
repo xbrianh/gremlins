@@ -51,11 +51,8 @@
 //! Ordinary artifact observations pair owned base and raw checkpoint inputs with
 //! access to the same physical backing, without interpreting published outputs.
 //! Payload and metadata access are separate; Gremlin alone selects live bindings.
-//! Confirmed opening similarly separates identity confirmation from root capture:
-//! Gremlin merges the accepted raw object with the observed base, and storage
-//! captures only those effective roots before revalidating original evidence.
-//! This evidence protects identity, not a frozen payload or registry snapshot;
-//! later lookups remain live reads through the installed pin.
+//! Confirmed opening reads each candidate's checkpoint by path; Gremlin confirms
+//! its identity and takes the store. Storage pins no directories or files.
 //!
 //! Durable replacement and successor publication run on the backing the caller
 //! holds under its ID lock. Storage owns locks, journal ordering, numbering and
@@ -76,8 +73,7 @@ use serde_json::{Map, Value};
 mod backend;
 pub(in crate::executor) use backend::{catalogue_observations, SummaryRoot};
 pub(super) use backend::{
-    create, open_candidates, resolve_edit, resolve_store, EditResolution, OpeningHandoff,
-    StoreResolution,
+    create, open_candidates, resolve_edit, resolve_store, EditResolution, StoreResolution,
 };
 #[cfg(any(test, feature = "store-test-support"))]
 pub(super) use backend::{FamilyLocation, FamilyObservation};
@@ -205,8 +201,6 @@ pub(in crate::executor::ownership) use harness_fixture::{
     unseeded_task_worker, BoundaryEvidence, CleanupFixture, PreparedLimits,
 };
 #[cfg(test)]
-pub(in crate::executor::ownership) mod deletion_contract_fixture;
-#[cfg(test)]
 mod memory_store;
 #[cfg(test)]
 pub(in crate::executor::ownership) mod orphan_stop_fixture;
@@ -276,8 +270,6 @@ pub(in crate::executor::ownership) fn fixture_family_observations(
 pub(in crate::executor::ownership) mod selected_history_fixture;
 #[cfg(test)]
 pub(in crate::executor::ownership) mod selected_reopen_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod selected_root_fixture;
 
 #[cfg(test)]
 impl FamilyLocation {
@@ -920,6 +912,3 @@ mod native_storage_tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
-
-#[cfg(test)]
-pub(in crate::executor::ownership) use filesystem::handoff_fixture;

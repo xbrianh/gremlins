@@ -23,8 +23,7 @@ and `executor::state`, including `state::contracts`. Every other executor module
 stays outside that boundary. State owns physical construction, observations,
 resolver selection and consuming handoff; Gremlin owns logical run selection and
 retains backing authority. Backend creation, writable/editable resolution and
-confirmed-opening capture are confined to this subtree, including fixture
-extractors. Catalogue and summary observations remain read-only.
+confirmed opening are confined to this subtree, including fixture extractors. Catalogue and summary observations remain read-only.
 
 Executor callers mutate a run only through a writable `Gremlin`, never raw backend
 acquisition, and open or create one only while holding that run's ID lock (see
@@ -222,11 +221,12 @@ once in order. Owned presence transfers that exact capability; owned absence or
 error is final, even with usable disk evidence. Unowned requests return opaque,
 single-use store or edit family requests bound to the same borrowed key. Gremlin
 checks logical syntax only on that default branch, before consuming the request
-to start physical enumeration, including root capture or provisioning. Ordinary
-store handoff retains managed family authority and captures deletion failures
-without rejecting reads;
-editable handoff has no namespace authority and cannot yield a general store.
-Confirmed purge remains a separate pinned observation and handoff protocol.
+to start physical enumeration or provisioning. Ordinary store handoff retains its
+attempt family for purge; editable handoff cannot yield a general store.
+Confirmed opening reads each family attempt's checkpoint by path, newest first,
+and hands over the store whose checkpoint Gremlin confirms. Purge removes each
+confirmed attempt directory by path. Neither pins directories: the run-ID lock and
+one daemon per state root are the only exclusion.
 
 Catalogue policy also belongs to Gremlin: group by a nonempty recorded string ID
 verbatim, otherwise the supplied stripped physical base, otherwise the whole key.
@@ -719,7 +719,7 @@ Private `gremlin/artifact_reads.rs::ArtifactReader` borrows only the exact retai
 `&dyn StateStore`; construction does no work and gives no write authority. Each call
 observes fresh owned base/checkpoint inputs and applies the shared merge once,
 without history replay, recovery, payload probes or a cross-call snapshot promise.
-`lookup_inputs` is forgiving, including on pinned disk: base and checkpoint failures
+`lookup_inputs` is forgiving: base and checkpoint failures
 independently contribute empty inputs. `checked_binding_inputs` is strict: base first,
 then optional checkpoint with strict object decoding; genuine absence is empty.
 Memory reads the base first and decodes the optional checkpoint second under one
@@ -729,11 +729,10 @@ tolerate each failed input; strict reads tolerate only genuine checkpoint absenc
 Payload and metadata observations each pair their inputs with a borrow of the same
 physical reader. Only `ArtifactReader` consumes them; their separate access traits
 prevent forgiving metadata observation from granting payload access. Payload
-observation is forgiving on ordinary disk and memory, strict on pinned disk. The
+observation is forgiving on disk and memory. The
 reader resolves the key from that observation, then invokes only its paired payload
 access, with no preliminary lookup. Missing bindings or referenced files return
-`MissingArtifact` with the original key. Disk retains descriptor-pinned local reads
-and never falls back to pathname access after pin classification/traversal errors.
+`MissingArtifact` with the original key. Disk reads bindings by path.
 Both stores share the state-private path reader; memory alone decodes its strict
 percent-encoded binary format. Payload contents are never followed as URIs.
 
@@ -742,8 +741,7 @@ percent-encoded binary format. Payload contents are never followed as URIs.
 Content decodes one byte read with shared UTF-8/dotted JSON selection.
 Gremlin's `optional_content` hides only `MissingArtifact`, not generic NotFound,
 storage or decoding failures. Checkout reads actual local bindings, not run bindings.
-Live pinned bindings come from fresh reads on the retained pin; captured pin identity
-or status evidence is not a current registration lookup. Readers are constructed at
+Readers are constructed at
 the exact borrow, never exposed through worker, view or direct-result getters.
 
 Private `gremlin/binding_edits.rs` owns explicit byte, file and captured publication
@@ -796,8 +794,7 @@ recursive interpretation or registration in that helper; the owner registers onc
 path with an existing parent, distinct from the source. The reader selects once from its paired
 payload observation; only an unbound key returns false without touching
 the destination. Missing sources, invalid inline data and I/O failures are errors.
-Pinned disk copies from its retained file descriptor with source permissions;
-ordinary disk and external files use `tokio::fs::copy`, retaining relative-path
+Disk and external files use `tokio::fs::copy`, retaining relative-path
 interpretation and permissions. Memory alone decodes its inline binary
 format and writes those bytes, without a memory guard across I/O. No remote fetching,
 text conversion, payload URI following or source registry mutation occurs.
