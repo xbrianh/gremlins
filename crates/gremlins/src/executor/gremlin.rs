@@ -31,6 +31,8 @@ const ACTIVE_INVOCATIONS: &str = "active_invocations";
 const FINISHED_SLOT: MarkerSlot = MarkerSlot::SLOT_0;
 const CLOSED_SLOT: MarkerSlot = MarkerSlot::SLOT_1;
 
+#[cfg(test)]
+mod artifact_contract_tests;
 mod artifact_reads;
 pub(in crate::executor) use artifact_reads::optional_content;
 #[cfg(not(test))]
@@ -41,6 +43,8 @@ pub(crate) use artifact_reads::ArtifactReader;
 pub(in crate::executor) use artifact_reads::OUTPUTS;
 mod binding_edits;
 #[cfg(test)]
+pub(in crate::executor) use binding_edits::bind;
+#[cfg(test)]
 use binding_edits::prepare_binding_namespace;
 #[cfg(not(test))]
 pub(in crate::executor) use binding_edits::publish_bytes;
@@ -49,7 +53,7 @@ pub(crate) use binding_edits::publish_bytes;
 #[cfg(test)]
 use binding_edits::publish_captured_binding;
 #[cfg(test)]
-pub(in crate::executor) use binding_edits::{bind, publish_file};
+use binding_edits::publish_file;
 #[cfg(not(test))]
 use binding_edits::{prepare_binding_namespace, publish_captured_binding, publish_file};
 mod bootstrap_outputs;
