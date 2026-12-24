@@ -1,6 +1,5 @@
-//! Locked physical publication and journal evidence for Gremlin-owned settlement.
-//! Recovery continuations retain the journal's exact directory without interpreting
-//! checkpoint fields; the protected envelope retains exclusion through settlement.
+//! Journalled durable checkpoint publication and the journal's physical settlement.
+//! Deciding whether a journalled target committed belongs to Gremlin.
 use std::fs;
 use std::path::Path;
 
@@ -8,16 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::blob_names::definition_archive_name;
-use super::contracts::{CheckpointWrite, DurableCheckpointReplacement, StateError};
-use super::durable::{
-    acquire_lock, parent_is_state_root, physical_family, read_state_json, resume_write_failure,
-    stage, strip_attempt_suffix, sync_dir,
+use super::contracts::{
+    CheckpointWrite, DurableCheckpointReplacement, DurableWrite, PendingRecovery,
+    RecoverySettlement, StateError,
 };
-use crate::executor::protected_publication::{
-    AliasEvidence, CheckedPredecessor, DurableInstall, DurablePlacement, DurablePublication,
-    FamilyScan, PlacementAuthorization, PredecessorDecision, ProtectedRecovery, RecoveryPacket,
-    RecoveryRepair,
-};
+use super::durable::{acquire_lock, resume_write_failure, stage, sync_dir};
 
 const JOURNAL: &str = ".resume-model-recovery.json";
 
@@ -52,112 +46,52 @@ fn invalidate_finished(dir: &Path) -> Result<(), String> {
     sync_dir(dir)
 }
 
-pub(super) fn begin_durable_replacement<'a>(
-    dir: &'a Path,
-    replacement: &'a DurableCheckpointReplacement,
-) -> Result<DurablePublication<'a>, StateError> {
-    let lock = acquire_lock(&dir.join("state.json"))?;
+pub(super) fn replace_durably(
+    dir: &Path,
+    replacement: &DurableCheckpointReplacement,
+) -> Result<DurableWrite, StateError> {
+    let _lock = acquire_lock(&dir.join("state.json"))?;
     match fs::symlink_metadata(dir.join(JOURNAL)) {
-        Ok(_) => return Ok(DurablePublication::conflict()),
+        Ok(_) => return Ok(DurableWrite::Written(CheckpointWrite::Conflict)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(StateError::Other(error.to_string())),
     }
-    let placement = Box::new(Placement {
-        _lock: lock,
-        dir,
-        replacement,
-    });
-    let family = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(strip_attempt_suffix);
-    let Some(family) = family else {
-        return Ok(DurablePublication::direct(placement));
+    install_locked(dir, replacement).map_err(StateError::Other)
+}
+
+fn install_locked(
+    dir: &Path,
+    replacement: &DurableCheckpointReplacement,
+) -> Result<DurableWrite, String> {
+    let original = fs::read(dir.join("state.json")).map_err(|e| e.to_string())?;
+    let _: Map<String, Value> = serde_json::from_slice(&original).map_err(|e| e.to_string())?;
+    let _: Map<String, Value> =
+        serde_json::from_slice(replacement.checkpoint()).map_err(|e| e.to_string())?;
+    if !replacement.expected().matches(&original) {
+        return Ok(DurableWrite::Written(CheckpointWrite::Conflict));
+    }
+    let alias = match fs::symlink_metadata(dir.join("definition.json")) {
+        Ok(_) => fs::read(dir.join("definition.json"))
+            .map(|_| true)
+            .map_err(|error| format!("failed to read predecessor definition: {error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("failed to read predecessor definition: {error}")),
     };
-    let raw = read_state_json(Some(&dir.join("state.json")));
-    let scan_family = family.clone();
-    Ok(DurablePublication::numbered(
-        family,
-        raw,
-        placement,
-        move || family_scan(dir, &scan_family).map_err(StateError::Other),
-    ))
-}
-
-fn family_scan<'a>(dir: &'a Path, family: &str) -> Result<Option<FamilyScan<'a>>, String> {
-    if !parent_is_state_root(dir)? {
-        return Ok(None);
-    }
-    Ok(Some(Box::new(physical_family(family).map(
-        move |(name, path)| {
-            let raw = read_state_json(Some(&path.join("state.json")));
-            let same_source = path.file_name() == dir.file_name();
-            (name, raw, same_source)
-        },
-    ))))
-}
-
-/// Single-use placement retains the original lock and replacement through physical
-/// predecessor observation and the checked-only publication continuation.
-struct Placement<'a> {
-    _lock: fs::File,
-    dir: &'a Path,
-    replacement: &'a DurableCheckpointReplacement,
-}
-
-impl<'a> DurablePlacement<'a> for Placement<'a> {
-    fn install(
-        self: Box<Self>,
-        authorization: PlacementAuthorization,
-    ) -> Result<DurableInstall<'a>, StateError> {
-        (*self)
-            .install_locked(authorization)
-            .map_err(StateError::Other)
-    }
-}
-
-impl<'a> Placement<'a> {
-    fn install_locked(
-        self,
-        authorization: PlacementAuthorization,
-    ) -> Result<DurableInstall<'a>, String> {
-        let dir = self.dir;
-        let replacement = self.replacement;
-        let original = fs::read(dir.join("state.json")).map_err(|e| e.to_string())?;
-        let _: Map<String, Value> = serde_json::from_slice(&original).map_err(|e| e.to_string())?;
-        let _: Map<String, Value> =
-            serde_json::from_slice(replacement.checkpoint()).map_err(|e| e.to_string())?;
-        if !replacement.expected().matches(&original) {
-            return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
+    match replacement.predecessor() {
+        Some(key) => {
+            fs::read(dir.join(definition_archive_name(key)?)).map_err(|e| e.to_string())?;
         }
-        let old_definition = match fs::read(dir.join("definition.json")) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("failed to read predecessor definition: {error}")),
-        };
-        let checked = match authorization.decide(
-            replacement.protected_input(),
-            AliasEvidence::Observed(old_definition.is_some()),
-        )? {
-            PredecessorDecision::Archive(request) => {
-                let lookup = fs::read(dir.join(definition_archive_name(request.key())?))
-                    .map_err(|error| error.to_string());
-                let (checked, _) = request.checked(lookup)?;
-                checked
-            }
-            PredecessorDecision::Probe(pending) => pending.observe(old_definition.is_some())?,
-            PredecessorDecision::Accepted(checked) => checked,
-        };
-        self.install_checked(checked)
+        None if alias => return Err(super::revision::MISSING_REVISION.into()),
+        None => (),
     }
+    install_checked(dir, replacement)
+}
 
-    fn install_checked(
-        self,
-        checked: CheckedPredecessor<'_>,
-    ) -> Result<DurableInstall<'a>, String> {
-        checked.consume(self.replacement.protected_input())?;
-        let dir = self.dir;
-        let replacement = self.replacement;
+fn install_checked(
+    dir: &Path,
+    replacement: &DurableCheckpointReplacement,
+) -> Result<DurableWrite, String> {
+    {
         let definition = replacement.payload().map(|payload| payload.contents());
         if let Some((id, bytes)) = definition {
             super::revision::archive(dir, id, bytes)?;
@@ -200,8 +134,7 @@ impl<'a> Placement<'a> {
             preservation.map_err(|cause| {
             format!("failed to publish resume state: {error}; preserving recovery journal failed: {cause}")
         })?;
-            let recovery = ProtectedRecovery::new(inspect_recovery(dir), self._lock);
-            return Ok(DurableInstall::FailedPrecommit { error, recovery });
+            return Ok(DurableWrite::FailedPrecommit(error));
         }
         // Rename makes the commit visible; directory sync makes it durable. On
         // uncertainty retain the journal and forbid dispatch or a blind retry.
@@ -232,7 +165,7 @@ impl<'a> Placement<'a> {
                 return Err(format!("resume publication committed; journal retirement failed: {error}; recover before retrying"));
             }
             log::warn!("resume committed; recovery journal cleanup deferred: {error}");
-            return Ok(DurableInstall::Written(CheckpointWrite::Applied));
+            return Ok(DurableWrite::Written(CheckpointWrite::Applied));
         }
         let cleanup = (|| {
             // Update the definition alias only after commit; revision-backed
@@ -251,28 +184,15 @@ impl<'a> Placement<'a> {
         if let Err(error) = cleanup {
             log::warn!("resume committed; recovery journal cleanup deferred: {error}");
         }
-        Ok(DurableInstall::Written(CheckpointWrite::Applied))
+        Ok(DurableWrite::Written(CheckpointWrite::Applied))
     }
 }
 
-/// Acquire and retain protection over the exact backing until Gremlin settles it.
-pub(super) fn begin_recovery(dir: &Path) -> Result<ProtectedRecovery<'_>, StateError> {
-    let lock = acquire_lock(&dir.join("state.json"))?;
-    Ok(ProtectedRecovery::new(inspect_recovery(dir), lock))
-}
-
-/// Inspect physical journal evidence while the caller retains the writer lock.
-pub(super) fn inspect_recovery(dir: &Path) -> Result<RecoveryPacket<'_>, StateError> {
-    match fs::symlink_metadata(dir.join(JOURNAL)) {
-        Ok(_) => (),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RecoveryPacket::clean());
-        }
-        Err(error) => return Err(StateError::Other(error.to_string())),
-    }
-    let bytes = fs::read(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
-    let journal: Journal =
-        serde_json::from_slice(&bytes).map_err(|e| StateError::Other(e.to_string()))?;
+pub(super) fn read_recovery(dir: &Path) -> Result<Option<PendingRecovery>, StateError> {
+    let _lock = acquire_lock(&dir.join("state.json"))?;
+    let Some(journal) = read_journal(dir)? else {
+        return Ok(None);
+    };
     let current = if journal.committed {
         None
     } else {
@@ -282,28 +202,48 @@ pub(super) fn inspect_recovery(dir: &Path) -> Result<RecoveryPacket<'_>, StateEr
             ))
         })?)
     };
-    Ok(RecoveryPacket::pending(
-        journal.committed_state,
+    Ok(Some(PendingRecovery {
+        target: journal.committed_state,
         current,
-        move || remove_recovery_journal(dir),
-        move || {
-            if journal.invalidate_finished {
-                invalidate_finished(dir).map_err(|error| {
-                    StateError::Other(format!("resume publication committed; terminal marker invalidation failed: {error}; recover before retrying"))
-                })?;
-            }
-            Ok(RecoveryRepair::new(move |revision| {
-                if let Some(revision) = revision {
-                    let name = definition_archive_name(&revision).map_err(StateError::Other)?;
-                    let bytes = fs::read(dir.join(name))
-                        .map_err(|error| StateError::Other(error.to_string()))?;
-                    replace(dir, "definition.json", &bytes).map_err(StateError::Other)?;
-                    sync_dir(dir).map_err(StateError::Other)?;
-                }
-                remove_recovery_journal(dir)
-            }))
-        },
-    ))
+    }))
+}
+
+pub(super) fn settle_recovery(
+    dir: &Path,
+    settlement: RecoverySettlement,
+) -> Result<(), StateError> {
+    let _lock = acquire_lock(&dir.join("state.json"))?;
+    let Some(journal) = read_journal(dir)? else {
+        return Err(StateError::Other("no pending resume recovery".into()));
+    };
+    let RecoverySettlement::Committed { revision } = settlement else {
+        return remove_recovery_journal(dir);
+    };
+    if journal.invalidate_finished {
+        invalidate_finished(dir).map_err(|error| {
+            StateError::Other(format!("resume publication committed; terminal marker invalidation failed: {error}; recover before retrying"))
+        })?;
+    }
+    if let Some(revision) = revision {
+        let name = definition_archive_name(&revision).map_err(StateError::Other)?;
+        let bytes =
+            fs::read(dir.join(name)).map_err(|error| StateError::Other(error.to_string()))?;
+        replace(dir, "definition.json", &bytes).map_err(StateError::Other)?;
+        sync_dir(dir).map_err(StateError::Other)?;
+    }
+    remove_recovery_journal(dir)
+}
+
+fn read_journal(dir: &Path) -> Result<Option<Journal>, StateError> {
+    match fs::symlink_metadata(dir.join(JOURNAL)) {
+        Ok(_) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StateError::Other(error.to_string())),
+    }
+    let bytes = fs::read(dir.join(JOURNAL)).map_err(|e| StateError::Other(e.to_string()))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| StateError::Other(e.to_string()))
 }
 
 fn remove_recovery_journal(dir: &Path) -> Result<(), StateError> {

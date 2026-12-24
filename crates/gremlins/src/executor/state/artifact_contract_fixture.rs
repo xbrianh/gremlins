@@ -1,6 +1,6 @@
 //! Fixed physical preparations and independent evidence for artifact contracts.
 
-use super::contracts::{PreparedNamespace, StateStore};
+use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
 use std::path::{Path, PathBuf};
 
@@ -34,7 +34,7 @@ pub(in crate::executor::ownership) fn fresh() -> (Store, Evidence) {
     (Box::new(store), evidence)
 }
 
-pub(in crate::executor::ownership) fn prepared() -> (Box<dyn PreparedNamespace>, Evidence) {
+pub(in crate::executor::ownership) fn prepared() -> (Box<dyn StateStore>, Evidence) {
     let (store, evidence) = setup();
     (Box::new(store), evidence)
 }

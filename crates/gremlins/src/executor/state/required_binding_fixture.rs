@@ -44,17 +44,6 @@ pub(in crate::executor::ownership) fn raw_registry(store: &dyn StateStore) -> Ve
     store.read_blob(super::blob_names::REGISTRY).unwrap()
 }
 
-pub(in crate::executor::ownership) async fn observe_raw_binding_admission(store: &dyn StateStore) {
-    for name in ["a..b", "a."] {
-        drop(
-            store
-                .observe_binding_source(name, "discard-me")
-                .await
-                .unwrap(),
-        );
-    }
-}
-
 pub(in crate::executor::ownership) struct AliasEvidence {
     alias: PathBuf,
 }

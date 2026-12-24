@@ -1,7 +1,10 @@
 use super::{discovery, Gremlin};
 use crate::executor::state::{
     self,
-    contracts::{CheckpointWrite, DurableCheckpointReplacement, NamespaceCompanions, StateStore},
+    contracts::{
+        CheckpointWrite, DurableCheckpointReplacement, DurableWrite, NamespaceCompanions,
+        StateStore,
+    },
     deletion_contract_fixture as physical,
 };
 
@@ -84,28 +87,32 @@ async fn memory_deletion_cannot_unlink_a_promoted_successor() {
     let opening = evidence.capture_opening();
     let namespace = Gremlin::acquire_namespace(memory.as_ref()).await.unwrap();
     let checkpoint = namespace.read_checkpoint().unwrap();
-    let predecessor = Gremlin::select_predecessor(&checkpoint.decode_object().unwrap()).unwrap();
-    let successor = Gremlin::publish_successor(
-        namespace
-            .begin_successor(
-                &[],
-                b"{}",
-                &NamespaceCompanions::new(predecessor, None, Vec::new()),
-            )
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let predecessor =
+        super::publication::predecessor(&checkpoint.decode_object().unwrap()).unwrap();
+    let successor = namespace
+        .publish_successor(
+            &[],
+            b"{}",
+            &NamespaceCompanions::new(predecessor, None, Vec::new()),
+        )
+        .await
+        .unwrap();
     assert!(candidate.remove().is_err());
     opening.assert_successor_rejected();
     evidence.assert_original_opening_rejected();
     assert!(Gremlin::acquire_namespace(memory.as_ref()).await.is_err());
     let snapshot = memory.read_checkpoint().unwrap();
-    let (_, predecessor) = Gremlin::decode_live_predecessor(&snapshot).unwrap();
-    let replacement = DurableCheckpointReplacement::new(predecessor, b"{}".to_vec(), None, None);
+    let predecessor = super::publication::predecessor(&snapshot.decode_object().unwrap()).unwrap();
+    let replacement = DurableCheckpointReplacement::new(
+        snapshot.version().clone(),
+        predecessor,
+        b"{}".to_vec(),
+        None,
+        None,
+    );
     assert_eq!(
-        Gremlin::publish_durable(memory.begin_durable_replacement(&replacement).unwrap()).unwrap(),
-        CheckpointWrite::Conflict,
+        memory.replace_checkpoint_durably(&replacement).unwrap(),
+        DurableWrite::Written(CheckpointWrite::Conflict),
     );
     let (reopened, reopened_evidence) = evidence.reopen();
     let successor_bytes = successor.read_checkpoint().unwrap().bytes().to_vec();

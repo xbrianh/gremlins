@@ -57,29 +57,13 @@
 //! This evidence protects identity, not a frozen payload or registry snapshot;
 //! later lookups remain live reads through the installed pin.
 //!
-//! Protected publication's `begin_successor` and `begin_durable_replacement`
-//! return opaque `protected_publication` envelopes with raw source/family
-//! observations and single-use storage placements.
-//! Only a private Gremlin child unpacks them, applies the shared identity/winner
-//! rule and consumes an admitted placement. Storage retains locks, journal ordering,
-//! physical namespace admission, numbering/exhaustion checks, exact predecessor
-//! protection and exclusion through promotion; it does not call back into Gremlin.
-//! Disk successor source equality compares the full path without canonicalization.
-//! Durable replacement instead checks canonical configured root/parent scope, then
-//! compares filenames for source equality. Neither physical check owns ID policy.
-//!
-//! Gremlin's private authorization child pairs the original live checkpoint version
-//! with its deferred physical predecessor requirement before edits. Storage compares
-//! that exact version before enforcing the requirement, never selecting a revision
-//! from checkpoint fields. Rewind uses the same Gremlin field rule immediately.
-//! Mandatory `StateStore::begin_checkpoint_recovery` and `begin_namespace` return
-//! opaque `ProtectedRecovery` and `ProtectedNamespace` handoffs. Only authorization
-//! can drive the synchronous Gremlin settlement decision and consume their physical
-//! continuations. Disk retains one lock through evidence and settlement, including
-//! failed-precommit cleanup; namespace capture runs only afterward on the same source
-//! and transfers that lock to the namespace. Dropping performs no settlement.
-//! Memory has no pending journal evidence and wraps its actual protected namespace.
-//! Publication-ID semantics and the shared key belong to Gremlin, not storage.
+//! Durable replacement and successor publication run on the backing the caller
+//! holds under its ID lock. Storage owns locks, journal ordering, numbering and
+//! exhaustion checks and the predecessor check (the supplied revision's archive,
+//! or alias absence without one); it never selects a revision from checkpoint
+//! fields. `read_recovery` and `settle_recovery` expose the journal as plain data;
+//! deciding whether its target committed, and the publication-ID key, belong to
+//! Gremlin. Memory has no pending journal evidence.
 
 use std::collections::HashMap;
 #[cfg(test)]

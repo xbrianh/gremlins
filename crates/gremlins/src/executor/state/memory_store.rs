@@ -6,19 +6,15 @@ use super::contracts::{
     BindingSelection, BlockingWriters, CancellationToken, CheckpointAppend, CheckpointDestination,
     CheckpointInitialization, CheckpointObservation, CheckpointReplacement, CheckpointSnapshot,
     CheckpointVersion, CheckpointWrite, DeletionCandidate, DurableCheckpointReplacement,
-    FileMetadataAccess, LockedCheckpoint, LockedNamespace, LockedRegistry, MetadataObservation,
-    PayloadAccess, PayloadObservation, PreparedNamespace, RegisteredCheckpointWriter,
-    RegistryObservation, ReservedStream, StagedBindingNamespace, StateError, StateStore,
-    StreamChunk, StreamWriter, WriterLease, BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
+    DurableWrite, FileMetadataAccess, LockedCheckpoint, LockedNamespace, LockedRegistry,
+    MetadataObservation, NamespaceCompanions, PayloadAccess, PayloadObservation, PendingRecovery,
+    RecoverySettlement, RegisteredCheckpointWriter, RegistryObservation, ReservedStream,
+    StagedBindingNamespace, StateError, StateStore, StreamChunk, StreamWriter, WriterLease,
+    BINARY_DATA_URI_PREFIX, STREAM_PART_SIZE,
 };
 use super::contracts::{EditableCheckpoint, ProtectedCheckpointEdit};
 use super::*;
 use crate::artifacts::uri::Uri;
-use crate::executor::protected_publication::{
-    AliasEvidence, CheckedPredecessor, DurableInstall, DurablePlacement, DurablePublication,
-    PlacementAuthorization, PredecessorDecision, ProtectedNamespace, ProtectedRecovery,
-    SuccessorPlacement, SuccessorPublication,
-};
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::{Mutex as PublicationGate, OwnedMutexGuard};
 
@@ -97,11 +93,10 @@ fn binary_data_uri(bytes: &[u8]) -> String {
 
 fn prepare_memory_fork(
     source: &MemoryData,
-    placement: &MemorySuccessorPlacement<'_>,
-    authorization: PlacementAuthorization,
+    selections: &[BindingSelection],
+    encoding: &[u8],
+    companions: &NamespaceCompanions,
 ) -> Result<MemoryData, StateError> {
-    let selections = placement.selections;
-    let encoding = placement.checkpoint;
     let registry = read_base_registry(source)?;
     let retained: HashMap<_, _> = selections
         .iter()
@@ -120,59 +115,40 @@ fn prepare_memory_fork(
             destination.blobs.insert(name.clone(), bytes.clone());
         }
     }
-    prepare_fork_definitions(source, &mut destination, placement, authorization)?;
+    prepare_fork_definitions(source, &mut destination, companions)?;
     resume_write_failure("metadata")?;
     Ok(destination)
+}
+
+fn check_predecessor<'a>(
+    data: &'a MemoryData,
+    predecessor: Option<&str>,
+) -> Result<Option<&'a Vec<u8>>, StateError> {
+    match predecessor {
+        Some(key) => {
+            let name = blob_names::definition_archive_name(key).map_err(StateError::Other)?;
+            data.blobs.get(&name).map(Some).ok_or_else(|| {
+                StateError::Other(
+                    "failed to read predecessor definition: selected archive is missing".into(),
+                )
+            })
+        }
+        None if data.blobs.contains_key("definition.json") => {
+            Err(StateError::Other(super::revision::MISSING_REVISION.into()))
+        }
+        None => Ok(None),
+    }
 }
 
 fn prepare_fork_definitions(
     source: &MemoryData,
     destination: &mut MemoryData,
-    placement: &MemorySuccessorPlacement<'_>,
-    authorization: PlacementAuthorization,
+    companions: &NamespaceCompanions,
 ) -> Result<(), StateError> {
-    let companions = placement.companions;
     if companions.assigned.is_some() {
         resume_write_failure("fork-definition")?;
     }
-    let decision = authorization
-        .decide(&companions.predecessor, AliasEvidence::DeferredProbe)
-        .map_err(StateError::Other)?;
-    let (checked, selected) = match decision {
-        PredecessorDecision::Probe(pending) => (
-            pending
-                .observe(source.blobs.contains_key("definition.json"))
-                .map_err(StateError::Other)?,
-            None,
-        ),
-        PredecessorDecision::Archive(request) => {
-            let name =
-                blob_names::definition_archive_name(request.key()).map_err(StateError::Other)?;
-            let lookup = source.blobs.get(&name).ok_or_else(|| {
-                StateError::Other(
-                    "failed to read predecessor definition: selected archive is missing".into(),
-                )
-            });
-            let (checked, bytes) = request.checked(lookup)?;
-            (checked, Some(bytes))
-        }
-        PredecessorDecision::Accepted(checked) => (checked, None),
-    };
-    prepare_fork_definitions_checked(source, destination, placement, checked, selected)
-}
-
-/// Continue on the original protected placement only after predecessor checking.
-fn prepare_fork_definitions_checked(
-    source: &MemoryData,
-    destination: &mut MemoryData,
-    placement: &MemorySuccessorPlacement<'_>,
-    checked: CheckedPredecessor<'_>,
-    selected: Option<&Vec<u8>>,
-) -> Result<(), StateError> {
-    checked
-        .consume(&placement.companions.predecessor)
-        .map_err(StateError::Other)?;
-    let companions = placement.companions;
+    let selected = check_predecessor(source, companions.predecessor.as_deref())?;
     for slot in &companions.copies {
         let name = slot.blob_name();
         if let Some(bytes) = source.blobs.get(name) {
@@ -298,14 +274,6 @@ impl ProtectedCheckpointEdit for MemoryCheckpointEdit<'_> {
     }
 }
 
-impl PreparedNamespace for MemoryStore {
-    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError> {
-        Ok(Box::new(MemoryInitialization {
-            data: self.0.lock().unwrap(),
-        }))
-    }
-}
-
 struct MemoryInitialization<'a> {
     data: MutexGuard<'a, MemoryData>,
 }
@@ -406,48 +374,17 @@ impl LockedNamespace for MemoryNamespace<'_> {
         Ok(bytes)
     }
 
-    fn begin_successor<'a>(
+    async fn publish_successor(
         self: Box<Self>,
-        selections: &'a [BindingSelection],
-        checkpoint: &'a [u8],
-        companions: &'a super::contracts::NamespaceCompanions,
-    ) -> Result<SuccessorPublication<'a>, Box<dyn std::error::Error>>
-    where
-        Self: 'a,
-    {
-        Ok(SuccessorPublication::direct(Box::new(
-            MemorySuccessorPlacement {
-                namespace: self,
-                selections,
-                checkpoint,
-                companions,
-            },
-        )))
-    }
-}
-
-/// Original successor inputs and namespace gate stay together through predecessor
-/// checking, copying, and selection. The post-check continuation requires the
-/// checked token; selection is always locked before source data.
-struct MemorySuccessorPlacement<'a> {
-    namespace: Box<MemoryNamespace<'a>>,
-    selections: &'a [BindingSelection],
-    checkpoint: &'a [u8],
-    companions: &'a super::contracts::NamespaceCompanions,
-}
-
-#[async_trait::async_trait]
-impl SuccessorPlacement for MemorySuccessorPlacement<'_> {
-    async fn promote(
-        self: Box<Self>,
-        authorization: PlacementAuthorization,
+        selections: &[BindingSelection],
+        checkpoint: &[u8],
+        companions: &NamespaceCompanions,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let namespace = &self.namespace;
-        let mut selection = namespace.store.2.lock().unwrap();
-        let source = namespace.store.0.lock().unwrap();
-        namespace.validate(&selection, &source)?;
-        serde_json::from_slice::<Map<String, Value>>(self.checkpoint)?;
-        let data = prepare_memory_fork(&source, &self, authorization)?;
+        let mut selection = self.store.2.lock().unwrap();
+        let source = self.store.0.lock().unwrap();
+        self.validate(&selection, &source)?;
+        serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
+        let data = prepare_memory_fork(&source, selections, checkpoint, companions)?;
         let backing = MemoryBacking {
             data: Arc::new(Mutex::new(data)),
             writers: BlockingWriters::default(),
@@ -455,8 +392,8 @@ impl SuccessorPlacement for MemorySuccessorPlacement<'_> {
         let successor = Box::new(MemoryStore(
             backing.data.clone(),
             backing.writers.clone(),
-            namespace.store.2.clone(),
-            namespace.store.3.clone(),
+            self.store.2.clone(),
+            self.store.3.clone(),
         ));
         *selection = Some(backing);
         Ok(successor)
@@ -741,6 +678,11 @@ impl MemoryStore {
 
 #[async_trait::async_trait]
 impl StateStore for MemoryStore {
+    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError> {
+        Ok(Box::new(MemoryInitialization {
+            data: self.0.lock().unwrap(),
+        }))
+    }
     fn deletion_candidates(
         &self,
     ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_> {
@@ -799,19 +741,17 @@ impl StateStore for MemoryStore {
         data.blobs.insert(CHECKPOINT.into(), replacement.to_vec());
         Ok(CheckpointWrite::Applied)
     }
-    fn begin_durable_replacement<'a>(
-        &'a self,
-        replacement: &'a DurableCheckpointReplacement,
-    ) -> Result<DurablePublication<'a>, StateError> {
-        Ok(DurablePublication::direct(Box::new(
-            MemoryDurablePlacement {
-                store: self,
-                replacement,
-            },
-        )))
+    fn replace_checkpoint_durably(
+        &self,
+        replacement: &DurableCheckpointReplacement,
+    ) -> Result<DurableWrite, StateError> {
+        self.replace_durably(replacement).map(DurableWrite::Written)
     }
-    fn begin_checkpoint_recovery(&self) -> Result<ProtectedRecovery<'_>, StateError> {
-        Ok(ProtectedRecovery::clean())
+    fn read_recovery(&self) -> Result<Option<PendingRecovery>, StateError> {
+        Ok(None)
+    }
+    fn settle_recovery(&self, _settlement: RecoverySettlement) -> Result<(), StateError> {
+        Err(StateError::Other("no pending resume recovery".into()))
     }
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
         blob_names::validate_blob_name(name)?;
@@ -988,7 +928,7 @@ impl StateStore for MemoryStore {
     ) -> Result<String, Box<dyn std::error::Error>> {
         Ok(binary_data_uri(bytes))
     }
-    async fn begin_namespace(&self) -> Result<ProtectedNamespace<'_>, StateError> {
+    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
         let gate = self.3.clone().lock_owned().await;
         let checkpoint = {
             let selection = self.2.lock().unwrap();
@@ -1000,99 +940,53 @@ impl StateStore for MemoryStore {
             }
             self.0.lock().unwrap().checkpoint()?
         };
-        Ok(ProtectedNamespace::ready(Box::new(MemoryNamespace {
+        Ok(Box::new(MemoryNamespace {
             store: self,
             checkpoint,
             prefixes: Vec::new(),
             _gate: gate,
-        })))
+        }))
     }
 
-    async fn observe_binding_source(
+    async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<super::contracts::BindingSource, Box<dyn std::error::Error>> {
+        bindings: HashMap<String, String>,
+    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>> {
         super::validate_namespace_key(name)?;
         blob_names::validate_blob_write_name(remove_blob)?;
-        let (base, checkpoint) = {
-            let data = self.0.lock().unwrap();
-            (read_base_registry(&data)?, data.optional_checkpoint()?)
-        };
-        Ok(super::contracts::BindingSource::new(
-            base,
-            checkpoint,
-            Box::new(MemoryBindingStage {
-                remove_blob: remove_blob.to_owned(),
-            }),
+        let destination = MemoryStore::empty();
+        destination.delete_blob(remove_blob)?;
+        let writer = destination.reserve_checkpoint_writer().await?;
+        Ok(StagedBindingNamespace::new(
+            bindings,
+            writer,
+            Box::new(destination),
         ))
     }
 }
 
-/// Retains the exact replacement and backing through predecessor checking and
-/// installation. The installer requires a checked token and retains both guards,
-/// acquiring selection protection before data protection.
-struct MemoryDurablePlacement<'a> {
-    store: &'a MemoryStore,
-    replacement: &'a DurableCheckpointReplacement,
-}
-
-impl<'a> DurablePlacement<'a> for MemoryDurablePlacement<'a> {
-    fn install(
-        self: Box<Self>,
-        authorization: PlacementAuthorization,
-    ) -> Result<DurableInstall<'a>, StateError> {
-        let store = self.store;
-        let replacement = self.replacement;
-        let selection = store.2.lock().unwrap();
+impl MemoryStore {
+    fn replace_durably(
+        &self,
+        replacement: &DurableCheckpointReplacement,
+    ) -> Result<CheckpointWrite, StateError> {
+        let selection = self.2.lock().unwrap();
         if !selection
             .as_ref()
-            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &store.0))
+            .is_some_and(|backing| Arc::ptr_eq(&backing.data, &self.0))
         {
-            return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
+            return Ok(CheckpointWrite::Conflict);
         }
-        let data = store.0.lock().unwrap();
+        let mut data = self.0.lock().unwrap();
         let current = data.checkpoint()?;
         current.decode_object()?;
         serde_json::from_slice::<Map<String, Value>>(replacement.checkpoint())?;
         if !replacement.expected().matches(current.bytes()) {
-            return Ok(DurableInstall::Written(CheckpointWrite::Conflict));
+            return Ok(CheckpointWrite::Conflict);
         }
-        let decision = authorization
-            .decide(replacement.protected_input(), AliasEvidence::DeferredProbe)
-            .map_err(StateError::Other)?;
-        let checked = match decision {
-            PredecessorDecision::Probe(pending) => pending
-                .observe(data.blobs.contains_key("definition.json"))
-                .map_err(StateError::Other)?,
-            PredecessorDecision::Archive(request) => {
-                let name = blob_names::definition_archive_name(request.key())
-                    .map_err(StateError::Other)?;
-                let lookup = data.blobs.contains_key(&name).then_some(()).ok_or_else(|| {
-                    StateError::Other(
-                        "failed to read predecessor definition: selected archive is missing".into(),
-                    )
-                });
-                let (checked, ()) = request.checked(lookup)?;
-                checked
-            }
-            PredecessorDecision::Accepted(checked) => checked,
-        };
-        (*self).install_checked(selection, data, checked)
-    }
-}
-
-impl<'a> MemoryDurablePlacement<'a> {
-    fn install_checked(
-        self,
-        _selection: MutexGuard<'_, Option<MemoryBacking>>,
-        mut data: MutexGuard<'_, MemoryData>,
-        checked: CheckedPredecessor<'_>,
-    ) -> Result<DurableInstall<'a>, StateError> {
-        checked
-            .consume(self.replacement.protected_input())
-            .map_err(StateError::Other)?;
-        let replacement = self.replacement;
+        check_predecessor(&data, replacement.predecessor())?;
         let archive = replacement
             .payload()
             .map(|payload| {
@@ -1124,28 +1018,8 @@ impl<'a> MemoryDurablePlacement<'a> {
             data.blobs
                 .remove(super::contracts::MarkerSlot::SLOT_0.blob_name());
         }
-        Ok(DurableInstall::Written(CheckpointWrite::Applied))
-    }
-}
-
-struct MemoryBindingStage {
-    remove_blob: String,
-}
-
-#[async_trait::async_trait]
-impl super::contracts::BindingStage for MemoryBindingStage {
-    async fn stage(
-        self: Box<Self>,
-        bindings: HashMap<String, String>,
-    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>> {
-        let destination = MemoryStore::empty();
-        destination.delete_blob(&self.remove_blob)?;
-        let writer = destination.reserve_checkpoint_writer().await?;
-        Ok(StagedBindingNamespace::new(
-            bindings,
-            writer,
-            Box::new(destination),
-        ))
+        drop(selection);
+        Ok(CheckpointWrite::Applied)
     }
 }
 

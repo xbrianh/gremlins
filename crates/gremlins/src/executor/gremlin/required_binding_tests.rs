@@ -162,7 +162,6 @@ fn prepared_binding_namespace_owns_bindings_and_accepts_caller_checkpoint() {
                     reader.data_uri("artifact://override").await.unwrap(),
                     expected["artifact://override"]
                 );
-                physical::observe_raw_binding_admission(source).await;
                 let destination = prepare_binding_namespace(source, "gr-binding-child")
                     .await
                     .unwrap();

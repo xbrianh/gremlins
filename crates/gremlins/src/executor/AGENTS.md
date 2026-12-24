@@ -49,8 +49,7 @@ take no lock.
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
-| `state.rs` | Storage creation, physical observation and consuming handoff boundary. State resolves scoped test registrations once and otherwise supplies opaque family/catalogue observations; private Gremlin discovery owns shared ordinary and protected identity and winner selection. Effective binding selection and the output checkpoint key belong to Gremlin, which privately retains the selected backing. |
-| `protected_publication` | Opaque protected-publication envelopes, family observations and single-use storage placements. Only a private Gremlin child unpacks envelopes and applies Gremlin's shared identity/winner rule before consuming a placement. |
+| `state.rs` | Storage creation, physical observation and consuming handoff boundary. State resolves scoped test registrations once and otherwise supplies opaque family/catalogue observations; private Gremlin discovery owns identity and winner selection. Effective binding selection and the output checkpoint key belong to Gremlin, which privately retains the selected backing. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (registration resolution, physical observation composition and exact handoff), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
 | `gremlin/artifact_reads.rs` | Private retained-backing reader, effective selection and shared output merge; implements narrow `ArtifactRead` without write authority. |
@@ -239,20 +238,11 @@ successful `try_exists() == false` establishes finished-marker absence. Listing
 opens no store by ID and performs no blob read, history replay, bail lookup, lock,
 recovery or write. Status retains defaults and oldest-first ordering with ID ties.
 
-Protected publication retains its physical protection rather than reopening through
-ordinary discovery. `begin_successor` and `begin_durable_replacement` return
-opaque `protected_publication` envelopes.
-Storage supplies raw source/family observations and single-use physical placements;
-only a private Gremlin child unpacks the envelopes, applies the shared exact raw
-string ID-before-full-key strict-increase winner rule, and consumes an admitted
-placement. Storage has no protected ID or winner policy. Journal ordering,
-physical namespace admission, numbering and exhaustion checks, exact predecessor
-protection, and exclusion through promotion remain storage responsibilities.
-Disk successor admission compares the winner's full source path for exact equality,
-without canonicalization. Durable replacement first checks canonical configured
-root/parent scope, then compares filenames for source equality. These distinct
-physical checks do not interpret recorded identity; no registration or callback
-into Gremlin runs under storage protection.
+Durable and successor publication run on the backing the caller already holds,
+under its ID lock; they never reselect through discovery or re-check that the
+backing is still the newest attempt. Storage owns journal ordering, numbering
+and exhaustion checks and the predecessor check; it never interprets recorded
+identity.
 
 `usage_ledger()` snapshots accounting's `NativeJournal` through generic blob and stream reads without recovery,
 projection writes or runtime setup; it shares a private helper with the executor's
@@ -322,13 +312,8 @@ eligibility; valid selections resolve against overlay config and replace the
 committed definition's model selection. Validate the saved cursor even for rewinds.
 Ordinary resume uses the private Gremlin definition publisher and retains its
 worker and backing. Explicit-stage rewind plans cursor/history/artifact retention,
-then `publish_rewind` awaits `StateStore::begin_namespace` once on that exact borrowed
-backing. Its opaque `ProtectedNamespace` pairs recovery evidence with a sealed
-post-settlement capture. Only the private `protected_publication::authorization`
-child drives Gremlin's synchronous settlement decision; disk retains the same
-writer lock through evidence, settlement and subsequent checkpoint capture,
-then transfers it into `LockedNamespace`. Failed settlement permits no capture
-or successor. Gremlin decodes the protected checkpoint once and replays only its
+then `publish_rewind` settles recovery and awaits `StateStore::lock_namespace`
+once on that exact borrowed backing. Gremlin decodes the captured checkpoint once and replays only its
 committed prefix through `locked_planning_projection`, comparing the entire map
 to the expected projection. Read errors propagate; inequality fails without retry,
 replanning or a release/relock gap. Only equality authorizes binding selection:
@@ -338,12 +323,10 @@ supplies its exact opaque value, including empty; null omits that occurrence;
 missing or other cells, including a missing or non-object output map, select the
 physical base binding. It neither enumerates unrequested outputs nor classifies
 from the destination, a fresh read or the planning snapshot. Gremlin consumes that
-same `LockedNamespace` through `begin_successor` with transient ordered
+same `LockedNamespace` through `publish_successor` with transient ordered
 `BindingSelection` instructions and the prepared destination bytes and companions.
-The private Gremlin publication child alone unpacks the returned opaque envelope,
-admits the source using shared identity/winner policy and consumes its single-use
-storage placement. Storage never compares plans or
-interprets source outputs for this publication. Explicit rewind consumes an
+Storage never compares plans or interprets source outputs for this publication.
+Explicit rewind consumes an
 unstarted worker under the caller's ID lock and constructs a distinct
 worker only around the backing returned
 by successful successor publication. Without an intervening await, it moves
@@ -360,47 +343,22 @@ together. It releases the observation before replay and derives the full checked
 planning projection, never rereading the checkpoint after comparison. Without an
 expectation it performs one plain checkpoint read and no replay.
 Conditional live publication compares the entire supplied expectation before raw
-planning. The private authorization child decodes the original raw snapshot once,
-pairing its editable map with an opaque `VersionedPredecessor`: that very snapshot's
-exact version and an opaque sealed, deferred selection. Only the private
-authorization child can resolve that selection. Only then
-does planning merge supplied edits, append assigned revision history using the
-edited candidate, assign immutable payload bytes, mint a fresh publication ID and
-encode the complete checkpoint. Neither edits, payloads nor the planning projection
-can replace the original predecessor requirement. The publication-ID key is owned
-by Gremlin and shared by generation and recovery, never exported by state. Definition initialization
-and resume recover the exact backing before observation; refresh does not request
-recovery before publication.
-`begin_durable_replacement` accepts a replacement containing the sealed original
-version/predecessor pair, complete encoded checkpoint, optional immutable payload
-and optional reserved finished deletion, returning an
-opaque protected-publication envelope. Only the private Gremlin child unpacks it
-and applies shared identity/winner policy before consuming its single-use storage
-placement. For every caller, disk admission refuses an already present journal
-under its writer lock without settling it. Storage validates object bytes and
-compares the exact original version before presenting its sealed input and physical
-evidence to a non-cloneable, single-use authorization minted after family checks,
-including direct placements. Acceptance is required even without an immutable entry. Disk reads the alias before
-propagating a deferred selection error or validating a selected archive; only
-NotFound is absence. A selected archive never falls back to that alias. Memory
-checks selected backing identity first and consults alias presence only when
-authorization requests a probe. Closed evidence distinguishes observed presence
-from a deferred probe; its single-use pending step requires the observed answer.
-Only Gremlin rejects alias-only sources or requests an exact immutable key. Storage
-validates/reads that archive before producing the checked result required by the
-same placement's private continuation. No mutation precedes acceptance.
-If publication fails after this placement installs its journal but before successful
-checkpoint rename, disk storage preserves that journal, replacing and syncing it
-if missing, then transfers the original error, fresh under-lock journal inspection
-and that same lock in a protected failed-precommit handoff to Gremlin. Its private
-authorization child immediately runs the shared synchronous settlement decision
-exactly once, retaining protection through result construction. Preservation failure
-stops without settlement; preservation, inspection or settlement failure is reported
-alongside the publication error.
-Successful settlement still returns the publication error, not a second publication
-attempt. This failure cleanup is distinct from caller recovery before observation
-and from the committed marker barrier and deferred alias repair described below.
-Neither conflicts nor errors trigger replanning or retries.
+planning. Gremlin decodes the raw snapshot once, selects its predecessor revision
+(`invalid definition_revision: expected a string` for a non-string), merges edits,
+appends assigned revision history, assigns immutable payload bytes, mints a fresh
+publication ID and encodes the complete checkpoint. The publication-ID key is owned
+by Gremlin and shared by generation and recovery. Definition initialization and
+resume recover the exact backing before observation; refresh does not.
+`replace_checkpoint_durably` takes the snapshot's exact version, the predecessor,
+the encoded checkpoint, an optional immutable payload and an optional reserved
+finished deletion. Under its writer lock disk refuses an already present journal
+as a conflict without settling it, validates both objects, compares the version,
+reads the alias (only NotFound is absence), then requires the predecessor's
+archive, or alias absence when there is none. No mutation precedes these checks.
+If publication fails after the journal is installed but before checkpoint rename,
+storage preserves the journal and returns `DurableWrite::FailedPrecommit`; Gremlin
+settles recovery at once and reports the publication error alongside any recovery
+failure. Neither conflicts nor errors trigger replanning or retries.
 
 Rewind prepares its successor entirely in memory before calling storage: it clears
 active invocations and inherits the exact source revision/history (including absence).
@@ -408,8 +366,7 @@ Gremlin selects the predecessor ID from that same expected snapshot before repla
 using the same field rule as live planning: absence requires alias absence, a string
 selects that exact archive ID (including empty for later physical validation), and
 anything else, including null, is `invalid definition_revision: expected a string`.
-Rewind applies selection errors immediately here; live planning defers them inside
-the original version/predecessor pair until protected physical validation. It selects the bounded log and usage-row copy
+It selects the bounded log and usage-row copy
 slots in order, without knowing storage filenames, and owns those choices in the
 required opaque namespace companions alongside any assigned replacement payload.
 The same pure revision preparation code appends assigned replacement history and
@@ -420,23 +377,12 @@ returns the predecessor without staging or writes. After all edits, Gremlin enco
 the complete destination object once into owned JSON bytes for storage.
 
 Filesystem namespace acquisition binds the exact borrowed store to one asynchronously
-acquired source file lock. Its sealed packet retains physical journal evidence;
-Gremlin settles synchronously before the paired capture reads the immutable
-checkpoint from that same source and transfers the lock to the namespace. The
-capture keeps the lock alive through settlement, including errors. It retains
-physical exclusion through bounded prefix reads, every staging await and synchronous
-promotion. After Gremlin's planning comparison, `begin_successor` checks the
-persistent padded namespace and supplies raw identity/family evidence in an opaque
-envelope. The private Gremlin child applies shared recorded-ID and latest-winner
-policy before consuming the placement for staging. Disk successor source equality
-uses the full path without canonicalization; temporary roots have no selected lineage.
-After hidden staging, strict bindings, saved-entry copies and the conditional
-`fork-definition` fault, the placement presents its sealed source selection to
-authorization. Only a requested presence probe calls the source alias's `try_exists`;
-lookup failures propagate. A requested immutable key is validated and read even for
-replacements, never using the alias. The consumed decision's checked result gates
-the original placement's physical continuation. Storage never chooses from run fields
-or reads alias contents as input.
+acquired source file lock and captures the immutable checkpoint, retaining the lock
+through bounded prefix reads, every staging await and promotion. `publish_successor`
+checks the persistent padded namespace, stages hidden, copies strict bindings and
+saved entries, applies the conditional `fork-definition` fault, then checks the
+predecessor: its archive is read even for replacements, never the alias, and
+without one the alias must be absent.
 It maps only the supplied copy slots to files and copies each present source unchanged
 in order, propagating lookup and copy errors. It carries the archive tree and persists
 supplied assigned bytes without clobbering. Storage writes the supplied checkpoint
@@ -476,8 +422,9 @@ removal are deferred after retirement. Definition initialization and snapshot pu
 no marker obligation and retain deferred journal-commit cleanup semantics.
 Recovery uses the journal's outstanding obligation, not commit status or marker
 presence, before alias repair. A retired journal leaves later completion markers
-intact. One synchronous Gremlin decision serves explicit recovery, namespace
-acquisition and failed-precommit cleanup. Explicit commitment skips current reads
+intact. `StateStore::read_recovery` returns the journal's target and, unless the
+journal records a commit, the current checkpoint; Gremlin decides and passes a
+`RecoverySettlement` to `settle_recovery`. Explicit commitment skips current reads
 and publication-ID checks. Otherwise Gremlin decodes current then target objects,
 validates the target's nonempty publication ID before examining the current ID,
 and rejects indeterminate evidence without writes. An unmatched target only
@@ -489,17 +436,11 @@ requires exactly 32 ASCII hex bytes. Storage reads that archive, replaces and
 syncs the alias, then removes and syncs the journal. Recovery never rewrites the
 checkpoint or journal, infers deletion from marker presence, rolls back, retries,
 or continues cleanup after a failure. Both successful pending paths return
-`Recovered`. Memory has no pending transaction evidence: explicit recovery is
-clean without a gate, and namespace acquisition wraps its real protected namespace.
+`Recovered`. Memory has no pending transaction evidence: recovery is always clean.
 
 Ordinary resume and recorded parallel child restoration request a usable worker
 through `Gremlin::recover_resume`, consuming an unstarted persisted worker opened
-under the caller's ID lock, and recovers once on the exact retained backing. Mandatory
-`StateStore::begin_checkpoint_recovery` returns opaque, noncloneable
-`ProtectedRecovery`, not an observation or public finish operation. Only the
-private authorization child unpacks it and drives Gremlin's synchronous decision
-and single-use physical continuations while the same lock remains protected.
-Dropping an unconsumed handoff grants no authority and performs no settlement.
+under the caller's ID lock, and recovers once on the exact retained backing.
 `Clean` means no outstanding publication evidence and returns the same worker;
 `Recovered` means
 evidence was settled (including unmatched targets) and invalidates prior observations.
@@ -707,50 +648,33 @@ parents and normalized-name conflict checks. Later consumers use artifact bindin
 never saved slot paths. Storage only places bytes or copies files.
 
 Ordinary child seeding belongs to private `gremlin/binding_edits.rs`, which checks
-logical destination syntax before observation. Storage's required
-`StateStore::observe_binding_source` independently validates the physical destination
-key, then removal blob name before reads or effects. Raw observation grants no
-staging authority. Its opaque `BindingSource` owns one strict base
-and raw checkpoint pair with a single-use physical continuation. Disk reads the
-strict base before the optional checkpoint; memory decodes them in that order under
-one data guard. Only genuine checkpoint absence supplies an empty object; malformed
-present bytes fail the observation.
-Dropping this observation does no destination work. Gremlin immediately consumes
-its executor-only parts, applies Gremlin’s private `merge_outputs` once, then consumes the
-paired continuation with the complete effective map, including when empty. Storage
-never receives the raw object back. The continuation retires the marker only on
-the destination (even when absent). Ordinary disk seeding copies the artifact directory
-when present, then relocates only selected registry entries, not just selected files.
-It preserves aliases, canonical suffixes, external strings and inline independence;
-source locks never span awaits. Disk rejects source aliases and may reuse a
-persisted destination; temporary sources get temporary children. Memory gets a
-fresh empty destination with no checkpoint until initialization installs one.
-Storage returns an opaque, non-cloneable
-`StagedBindingNamespace`, not initialization authority or extractable parts. It
-privately retains the complete relocated source map, reserved destination writer
-and exact `Box<dyn PreparedNamespace>`. Disk reserves the owned exact destination
-clone while it still shares source writers, then assigns the private child's future
-operations an independent group. That clone retains the same root and source
-registration through the edit and drain. Memory reserves only on its fresh
-destination's own group after marker deletion. Gremlin immediately consumes the
-staged result with its executor-only `submit`, without intervening work or await.
-Gremlin's sole synchronous job first locks and strictly validates both destination
-inputs, discards only the checked base, then installs the complete relocated map
-with output reconciliation. Even empty bindings or a complete replacement must
-validate a reused setup checkpoint; read and install errors fail before initialization.
-Storage schedules that job once on the retained reservation with its exact destination
-and original lease, keeping the prepared box in the awaiting future, never the job.
-Only successful submission releases that same box. Dropping before submission
-releases the reservation and destination; abandoning the await drops the private
-box and signals cancellation. Queued or running captures and backing, including any
-temporary root, remain under the original drain permit through release. Job or join
-errors yield no authority, retry or rollback; an admitted disk write may still finish
-after abandonment. No public staging caller can submit a job or obtain an unseeded worker.
+logical destination syntax, reads the source's strict `checked_binding_inputs`,
+applies Gremlin's private `merge_outputs` once, then calls
+`StateStore::stage_binding_namespace` with the complete effective map, including
+when empty. Storage validates the physical destination key, then the removal blob
+name, before effects, and retires the marker only on the destination (even when
+absent). Ordinary disk seeding copies the artifact directory when present, then
+relocates only selected registry entries, not just selected files. It preserves
+aliases, canonical suffixes, external strings and inline independence; source locks
+never span awaits. Disk rejects source aliases and may reuse a persisted destination;
+temporary sources get temporary children. Memory gets a fresh empty destination
+with no checkpoint until initialization installs one.
+Storage returns a `StagedBindingNamespace` that privately retains the relocated
+source map, a reserved destination writer and the destination store. Disk reserves
+the destination clone while it still shares source writers, then gives the child's
+future operations an independent group, so a source drain waits for the edit.
+Memory reserves on its fresh destination's own group after marker deletion.
+Gremlin's `submit` job locks and strictly validates both destination inputs,
+discards only the checked base, then installs the complete relocated map with
+output reconciliation. Even empty bindings or a complete replacement must validate
+a reused setup checkpoint; read and install errors fail before initialization.
+Only successful submission releases the destination store. Abandoning the await
+signals cancellation; queued or running work keeps its captures, including any
+temporary root, until it drains. Errors are not retried or rolled back; an
+admitted disk write may still finish after abandonment.
 
-Checkpoint initialization belongs to that `PreparedNamespace`, not to an ordinary
-erased `StateStore`. Fork installs bindings before its parent raw read; initialization
-remains a distinct exclusive interval, with best-effort definition continuity never
-authorizing the earlier edit.
+Fork installs bindings before its parent raw read; initialization remains a
+distinct exclusive interval.
 Its synchronous `begin_initialization` acquires one exclusive interval on the exact
 backing before any continuity read and retains it through consuming `install` or
 drop. Reads preserve raw bytes and real errors; a failed read does not release the

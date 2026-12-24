@@ -1,14 +1,15 @@
 //! Immutable revision archive persistence, without checkpoint field semantics.
 //!
-//! Gremlin assigns revision and publication IDs and selects the original predecessor
-//! before edits; this module only maps supplied IDs and persists exact archive bytes
-//! without clobbering, then syncs the archive directory and backing root. Recovery's
-//! target interpretation and publication-ID key belong to the private authorization
-//! child; physical alias repair remains in the journal settlement continuation.
+//! Gremlin assigns revision and publication IDs and selects the predecessor;
+//! this module only maps supplied IDs and persists exact archive bytes without
+//! clobbering, then syncs the archive directory and backing root.
 use std::fs;
 use std::path::Path;
 
 use super::durable::{stage, sync_dir};
+
+/// A publication without a predecessor revision found a definition alias.
+pub(super) const MISSING_REVISION: &str = "saved definition has no committed revision";
 
 pub(super) fn archive(dir: &Path, id: &str, bytes: &[u8]) -> Result<(), String> {
     let name = super::blob_names::definition_archive_name(id)?;

@@ -1,4 +1,4 @@
-//! Fixed physical evidence for predecessor and publication-order contracts.
+//! Fixed physical evidence for predecessor contracts.
 use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
 use super::memory_store::MemoryStore;
@@ -12,39 +12,16 @@ pub(in crate::executor::ownership) struct OrderEvidence {
     second: PathBuf,
 }
 
-fn order(
-    key: &str,
+pub(in crate::executor::ownership) fn rewind_source(
     recipe: impl FnOnce(&str) -> Map<String, Value>,
-    sibling: &[u8],
 ) -> (Arc<dyn StateStore>, OrderEvidence) {
-    assert!(matches!(
-        key,
-        "publication-order-false" | "publication-order-true"
-    ));
-    super::validate_namespace_key(key).unwrap();
+    let key = "publication-rewind";
     let store = FileSystemStateStore::create(key, &recipe(key), false).unwrap();
-    let ninth = super::attempt_dir_path(key, 9);
-    std::fs::create_dir_all(&ninth).unwrap();
-    std::fs::write(ninth.join("state.json"), sibling).unwrap();
     let evidence = OrderEvidence {
         root: store.root_dir().to_owned(),
         second: super::attempt_dir_path(key, 2),
     };
     (Arc::new(store), evidence)
-}
-
-pub(in crate::executor::ownership) fn resume_first(
-    recipe: impl FnOnce(&str) -> Map<String, Value>,
-    sibling: &[u8],
-) -> (Arc<dyn StateStore>, OrderEvidence) {
-    order("publication-order-false", recipe, sibling)
-}
-
-pub(in crate::executor::ownership) fn rewind_first(
-    recipe: impl FnOnce(&str) -> Map<String, Value>,
-    sibling: &[u8],
-) -> (Arc<dyn StateStore>, OrderEvidence) {
-    order("publication-order-true", recipe, sibling)
 }
 
 impl OrderEvidence {
@@ -57,10 +34,6 @@ impl OrderEvidence {
             let metadata = std::fs::metadata(self.second.join(name)).unwrap();
             assert_eq!(metadata.permissions().mode() & 0o077, 0, "{name}");
         }
-    }
-
-    pub(in crate::executor::ownership) fn assert_second_absent(&self) {
-        assert!(!self.second.exists());
     }
 }
 

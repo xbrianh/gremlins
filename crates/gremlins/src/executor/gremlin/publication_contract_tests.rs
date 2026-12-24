@@ -68,18 +68,18 @@ fn publication_contract_for_filesystem_and_memory() {
         let state: Arc<dyn StateStore + Send + Sync> = Arc::from(discovery::required(&id).unwrap());
         evidence.seed_marker(b"original");
         let snapshot = state.read_checkpoint().unwrap();
-        let (_, predecessor) = Gremlin::decode_live_predecessor(&snapshot).unwrap();
+        let predecessor = publication::predecessor(&snapshot.decode_object().unwrap()).unwrap();
         let checkpoint = b" \n{ }\n";
         let replacement = contracts::DurableCheckpointReplacement::new(
+            snapshot.version().clone(),
             predecessor,
             checkpoint.to_vec(),
             None,
             None,
         );
         assert_eq!(
-            Gremlin::publish_durable(state.begin_durable_replacement(&replacement).unwrap())
-                .unwrap(),
-            contracts::CheckpointWrite::Applied,
+            state.replace_checkpoint_durably(&replacement).unwrap(),
+            contracts::DurableWrite::Written(contracts::CheckpointWrite::Applied),
         );
         assert_eq!(state.read_checkpoint().unwrap().bytes(), checkpoint);
         assert_eq!(

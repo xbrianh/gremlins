@@ -1,7 +1,7 @@
 //! Gremlin's publication and recovery contracts against an owned disk creator.
+use super::publication::PUBLICATION_ID;
 use super::publication::{initialize, resume};
 use super::{definition_bytes_from_store, materialize_history, Gremlin, FINISHED_SLOT};
-use crate::executor::protected_publication::PUBLICATION_ID;
 use crate::executor::state::contracts::{CheckpointRecovery, CheckpointWrite};
 use crate::executor::state::recovery_contract_fixture::{Boundary, RecoveryFixture};
 use crate::executor::state::{read_definition_archive, scoped_resume_write_failure};

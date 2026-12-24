@@ -97,7 +97,8 @@ async fn memory_namespace_resolves_base_bindings_at_publication() {
     ];
     let namespace = Gremlin::acquire_namespace(&memory).await.unwrap();
     let checkpoint = namespace.read_checkpoint().unwrap();
-    let predecessor = Gremlin::select_predecessor(&checkpoint.decode_object().unwrap()).unwrap();
+    let predecessor =
+        super::publication::predecessor(&checkpoint.decode_object().unwrap()).unwrap();
     super::bind(&memory, "late", "opaque:late-insertion")
         .await
         .unwrap();
@@ -105,17 +106,14 @@ async fn memory_namespace_resolves_base_bindings_at_publication() {
         memory.read_checkpoint().unwrap().bytes(),
         checkpoint.bytes()
     );
-    let successor = Gremlin::publish_successor(
-        namespace
-            .begin_successor(
-                &selections,
-                b"{}",
-                &NamespaceCompanions::new(predecessor, None, Vec::new()),
-            )
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let successor = namespace
+        .publish_successor(
+            &selections,
+            b"{}",
+            &NamespaceCompanions::new(predecessor, None, Vec::new()),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         ArtifactReader::new(successor.as_ref())
             .read_bindings()

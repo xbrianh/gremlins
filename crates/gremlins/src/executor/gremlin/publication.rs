@@ -1,14 +1,18 @@
-//! Complete live checkpoint planning on the worker's exact retained backing.
-//! Seal the original raw version and deferred selection before applying any edits;
-//! replacement immutable bytes cannot supply or repair either protected input.
+//! Durable checkpoint publication and crash recovery on the worker's exact
+//! retained backing. The caller holds the run's ID lock.
 use serde_json::{Map, Value};
 
+use super::definition_read::DefinitionReadError;
 use crate::executor::state::{
     self,
     contracts::{
-        CheckpointWrite, DurableCheckpointReplacement, ImmutableEntry, ReservedDeletion, StateStore,
+        CheckpointRecovery, CheckpointWrite, DurableCheckpointReplacement, DurableWrite,
+        ImmutableEntry, LockedNamespace, PendingRecovery, RecoverySettlement, ReservedDeletion,
+        StateError, StateStore,
     },
 };
+
+pub(in crate::executor) const PUBLICATION_ID: &str = "resume_publication_id";
 
 pub(in crate::executor) fn initialize(store: &dyn StateStore, bytes: &[u8]) -> Result<(), String> {
     super::Gremlin::recover_checkpoint(store).map_err(|error| error.to_string())?;
@@ -66,8 +70,10 @@ fn publish(
     } else {
         store.read_checkpoint().map_err(|error| error.to_string())?
     };
-    let (mut destination, predecessor) =
-        super::Gremlin::decode_live_predecessor(&snapshot).map_err(|error| error.to_string())?;
+    let mut destination = snapshot
+        .decode_object()
+        .map_err(|error| error.to_string())?;
+    let predecessor = predecessor(&destination)?;
     destination.extend(fields.clone());
     let payload = bytes
         .map(|bytes| {
@@ -77,26 +83,126 @@ fn publish(
         .transpose()?;
     insert_publication_id(&mut destination)?;
     let replacement = DurableCheckpointReplacement::new(
+        snapshot.version().clone(),
         predecessor,
         serde_json::to_vec(&destination).map_err(|error| error.to_string())?,
         payload,
         deletion,
     );
-    let publication = store
-        .begin_durable_replacement(&replacement)
+    let written = store
+        .replace_checkpoint_durably(&replacement)
         .map_err(|error| error.to_string())?;
-    match super::Gremlin::publish_durable(publication).map_err(|error| error.to_string())? {
-        CheckpointWrite::Applied => Ok(()),
-        CheckpointWrite::Conflict => Err(
-            "resume conflict: checkpoint changed, a newer attempt exists or recovery is pending"
-                .into(),
-        ),
+    match written {
+        DurableWrite::Written(CheckpointWrite::Applied) => Ok(()),
+        DurableWrite::Written(CheckpointWrite::Conflict) => {
+            Err("resume conflict: checkpoint changed or recovery is pending".into())
+        }
+        DurableWrite::FailedPrecommit(error) => {
+            Err(match super::Gremlin::recover_checkpoint(store) {
+                Ok(_) => format!("failed to publish resume state: {error}"),
+                Err(recovery) => {
+                    format!("failed to publish resume state: {error}; recovery failed: {recovery}")
+                }
+            })
+        }
+    }
+}
+
+/// The committed definition revision a publication must preserve.
+pub(super) fn predecessor(raw: &Map<String, Value>) -> Result<Option<String>, String> {
+    match raw.get("definition_revision") {
+        Some(Value::String(id)) => Ok(Some(id.clone())),
+        Some(_) => Err(DefinitionReadError::InvalidRevision.to_string()),
+        None => Ok(None),
+    }
+}
+
+impl super::Gremlin {
+    /// Settle any journal a crashed or failed durable publication left behind.
+    pub(in crate::executor) fn recover_checkpoint(
+        store: &dyn StateStore,
+    ) -> Result<CheckpointRecovery, StateError> {
+        let Some(pending) = store.read_recovery()? else {
+            return Ok(CheckpointRecovery::Clean);
+        };
+        store.settle_recovery(settlement(pending)?)?;
+        Ok(CheckpointRecovery::Recovered)
+    }
+
+    /// Recover, then capture the backing as a successor source.
+    pub(in crate::executor) async fn acquire_namespace(
+        store: &dyn StateStore,
+    ) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+        Self::recover_checkpoint(store)?;
+        store.lock_namespace().await
+    }
+}
+
+fn settlement(pending: PendingRecovery) -> Result<RecoverySettlement, StateError> {
+    let target = match pending.current {
+        None => serde_json::from_str(&pending.target)
+            .map_err(|error| StateError::Other(error.to_string()))?,
+        Some(current) => match compared_target(&current, &pending.target)? {
+            Some(target) => target,
+            None => return Ok(RecoverySettlement::Unmatched),
+        },
+    };
+    Ok(RecoverySettlement::Committed {
+        revision: recovery_revision(&target)?,
+    })
+}
+
+fn indeterminate(evidence: &str, cause: impl std::fmt::Display) -> StateError {
+    StateError::Other(format!(
+        "resume recovery indeterminate: {evidence}: {cause}"
+    ))
+}
+
+fn compared_target(current: &[u8], target: &str) -> Result<Option<Map<String, Value>>, StateError> {
+    let current: Map<String, Value> = serde_json::from_slice(current)
+        .map_err(|error| indeterminate("invalid current checkpoint object", error))?;
+    let target: Map<String, Value> = serde_json::from_str(target)
+        .map_err(|error| indeterminate("invalid journal target object", error))?;
+    let target_id = target
+        .get(PUBLICATION_ID)
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            indeterminate(
+                "invalid journal target publication ID",
+                "expected a nonempty string",
+            )
+        })?;
+    let matched = match current.get(PUBLICATION_ID) {
+        None => false,
+        Some(Value::String(id)) if !id.is_empty() => id == target_id,
+        Some(_) => {
+            return Err(indeterminate(
+                "invalid current checkpoint publication ID",
+                "expected a nonempty string",
+            ))
+        }
+    };
+    Ok(matched.then_some(target))
+}
+
+fn recovery_revision(target: &Map<String, Value>) -> Result<Option<String>, StateError> {
+    match target.get("definition_revision") {
+        None => Ok(None),
+        Some(Value::String(id))
+            if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Ok(Some(id.clone()))
+        }
+        Some(_) => Err(StateError::Other(
+            "invalid definition revision in recovery journal".into(),
+        )),
     }
 }
 
 pub(super) fn insert_publication_id(state: &mut Map<String, Value>) -> Result<(), String> {
     state.insert(
-        crate::executor::protected_publication::PUBLICATION_ID.into(),
+        PUBLICATION_ID.into(),
         Value::String(state::secure_token_hex(16).map_err(|e| e.to_string())?),
     );
     Ok(())

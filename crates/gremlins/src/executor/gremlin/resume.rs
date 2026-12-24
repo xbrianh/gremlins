@@ -94,14 +94,14 @@ impl ResumeRecoveryError {
     }
 }
 
-/// Seal selection from the expected source before editing the destination. Invalid
-/// types fail here; archive names and physical presence wait for protected placement.
+/// Select the predecessor from the expected source before editing the destination.
+/// Invalid types fail here; archive names and presence are checked at publication.
 pub(in crate::executor) fn prepare_rewind_destination(
     expected: &serde_json::Map<String, Value>,
     planned: &serde_json::Map<String, Value>,
     replacement: Option<&[u8]>,
 ) -> Result<(Vec<u8>, state::contracts::NamespaceCompanions), String> {
-    let predecessor = Gremlin::select_predecessor(expected)?;
+    let predecessor = super::publication::predecessor(expected)?;
     let mut destination = planned.clone();
     destination.remove(super::ACTIVE_INVOCATIONS);
     for field in ["definition_revision", "definition_history"] {
@@ -156,8 +156,9 @@ pub(in crate::executor) async fn publish_rewind(
             _ => Some(BindingSelection::Base { key: key.clone() }),
         })
         .collect();
-    let publication = namespace.begin_successor(&selections, checkpoint, companions)?;
-    Gremlin::publish_successor(publication).await
+    namespace
+        .publish_successor(&selections, checkpoint, companions)
+        .await
 }
 
 impl Gremlin {

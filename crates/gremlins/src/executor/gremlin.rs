@@ -167,7 +167,6 @@ mod scratchpad;
 mod script_tests;
 mod scripts;
 mod stage_errors;
-pub(in crate::executor) use discovery::{protected_source_id, protected_winner};
 pub use discovery::{ChatAttemptSummary, ChatPrefetchReader};
 mod status;
 mod view;

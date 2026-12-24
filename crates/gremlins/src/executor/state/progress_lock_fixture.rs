@@ -1,5 +1,5 @@
 use super::contracts::{
-    live_test_lease, CheckpointDestination, PreparedNamespace, StateError, StateStore, WriterLease,
+    live_test_lease, CheckpointDestination, StateError, StateStore, WriterLease,
 };
 use super::durable::{acquire_lock, with_replace_probe, ReplaceFault};
 use super::filesystem::FileSystemStateStore;

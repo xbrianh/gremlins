@@ -1,7 +1,7 @@
 //! Physical preparations and independent evidence for required-store scenarios.
 
 use super::backend::{self, Registration};
-use super::contracts::{PreparedNamespace, StateStore};
+use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
 use super::memory_store::MemoryStore;
 use crate::test_support::Sandbox;
@@ -84,8 +84,7 @@ pub(in crate::executor::ownership) struct StrictEvidence {
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::executor::ownership) struct DirectoryImage(Vec<PathBuf>);
 
-pub(in crate::executor::ownership) fn strict_store() -> (Arc<dyn PreparedNamespace>, StrictEvidence)
-{
+pub(in crate::executor::ownership) fn strict_store() -> (Arc<dyn StateStore>, StrictEvidence) {
     let directory = tempfile::tempdir().unwrap();
     let creator = Arc::new(FileSystemStateStore::from_path(
         directory.path().to_path_buf(),
@@ -142,7 +141,7 @@ pub(in crate::executor::ownership) struct RoutineEvidence {
 
 pub(in crate::executor::ownership) fn routine_store(
     bytes: &[u8],
-) -> (Box<dyn PreparedNamespace>, RoutineEvidence, String) {
+) -> (Box<dyn StateStore>, RoutineEvidence, String) {
     let (directory, _) = super::tests::setup_registry();
     let store = FileSystemStateStore::from_path(directory.path().to_owned());
     let output = directory.path().join("override.bin");

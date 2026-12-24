@@ -4,8 +4,7 @@ use crate::artifacts::uri::Uri;
 use crate::executor::state;
 use serde_json::{Map, Value};
 use state::contracts::{
-    place_captured_binding, DuplicateArtifact, LockedRegistry, PreparedNamespace, StateError,
-    StateStore,
+    place_captured_binding, DuplicateArtifact, LockedRegistry, StateError, StateStore,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -66,14 +65,13 @@ async fn register_placed(
 pub(in crate::executor) async fn prepare_binding_namespace(
     source: &dyn StateStore,
     name: &str,
-) -> Result<Box<dyn PreparedNamespace>, Box<dyn std::error::Error>> {
+) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
     super::check_gremlin_id(name)?;
-    let (mut bindings, checkpoint, stage) = super::FINISHED_SLOT
-        .observe_binding_source(source, name)
-        .await?
-        .into_parts();
+    let (mut bindings, checkpoint) = source.checked_binding_inputs().await?;
     merge_outputs(&checkpoint, &mut bindings);
-    let staged = stage.stage(bindings).await?;
+    let staged = super::FINISHED_SLOT
+        .stage_binding_namespace(source, name, bindings)
+        .await?;
     Ok(staged
         .submit(move |bindings, destination, lease| {
             let (_base, checkpoint, guard) = destination.lock_registry(lease)?;

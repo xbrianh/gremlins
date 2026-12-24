@@ -6,102 +6,63 @@ use crate::executor::state::{self, predecessor_contract_fixture as physical};
 use serde_json::{Map, Value};
 
 #[test]
-fn ordinary_and_rewind_publications_conflict_in_both_orders() {
+fn rewind_publishes_a_private_child_with_its_definition_history() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            for rewind_first in [false, true] {
-                let recipe = |id: &str| {
-                    serde_json::json!({"id": id, "attempt": 1})
-                        .as_object()
-                        .unwrap()
-                        .clone()
-                };
-                let sibling = serde_json::to_vec(&serde_json::json!({
-                    "id": "different-publication-id", "attempt": 9
-                }))
+            let (store, evidence) = physical::rewind_source(|id| {
+                serde_json::json!({"id": id, "attempt": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            });
+            publication::initialize(store.as_ref(), b"A").unwrap();
+            let expected = materialize_history(store.as_ref());
+            let mut child_fields = expected.clone();
+            child_fields.insert("attempt".into(), Value::from(2));
+            let (destination, companions) =
+                prepare_rewind_destination(&expected, &child_fields, Some(b"B")).unwrap();
+            evidence.remove_original_alias();
+            let child = publish_rewind(store.as_ref(), &expected, &[], &destination, &companions)
+                .await
                 .unwrap();
-                let (store, evidence) = if rewind_first {
-                    physical::rewind_first(recipe, &sibling)
-                } else {
-                    physical::resume_first(recipe, &sibling)
-                };
-                publication::initialize(store.as_ref(), b"A").unwrap();
-                let expected = materialize_history(store.as_ref());
-                let mut child_fields = expected.clone();
-                child_fields.insert("attempt".into(), Value::from(2));
-                let (destination, companions) =
-                    prepare_rewind_destination(&expected, &child_fields, Some(b"B")).unwrap();
-                if rewind_first {
-                    evidence.remove_original_alias();
-                    let child =
-                        publish_rewind(store.as_ref(), &expected, &[], &destination, &companions)
-                            .await
-                            .unwrap();
-                    assert_eq!(materialize_history(store.as_ref()), expected);
-                    let result = publication::resume(
-                        store.as_ref(),
-                        &expected,
-                        &Map::new(),
-                        Some(b"C"),
-                        &Map::new(),
-                    );
-                    assert!(result.unwrap_err().contains("newer attempt"));
-                    assert_eq!(materialize_history(store.as_ref()), expected);
-                    let child_state = materialize_history(child.as_ref());
-                    assert_eq!(child_state["attempt"], 2);
-                    assert_eq!(
-                        state::read_definition_archive(
-                            child.as_ref(),
-                            child_state["definition_revision"].as_str().unwrap(),
-                        )
-                        .unwrap(),
-                        b"B"
-                    );
-                    assert_eq!(state::snapshot_store_alias(child.as_ref()).unwrap(), b"B");
-                    evidence.assert_second_private();
-                    assert_eq!(
-                        child_state["definition_history"].as_array().unwrap().len(),
-                        2
-                    );
-                    assert_eq!(
-                        child_state["definition_history"][0],
-                        expected["definition_history"][0]
-                    );
-                    assert_eq!(child_state["definition_history"][1]["attempt"], 2);
-                    assert_eq!(
-                        child_state["definition_history"][1]["id"],
-                        child_state["definition_revision"]
-                    );
-                    assert_eq!(
-                        child_state["definition_history"][1]["predecessor"],
-                        expected["definition_revision"]
-                    );
-                    assert_eq!(
-                        state::read_definition_archive(
-                            child.as_ref(),
-                            expected["definition_revision"].as_str().unwrap(),
-                        )
-                        .unwrap(),
-                        b"A"
-                    );
-                } else {
-                    publication::resume(
-                        store.as_ref(),
-                        &expected,
-                        &Map::new(),
-                        Some(b"C"),
-                        &Map::new(),
-                    )
-                    .unwrap();
-                    let committed = materialize_history(store.as_ref());
-                    let result =
-                        publish_rewind(store.as_ref(), &expected, &[], &destination, &companions)
-                            .await;
-                    assert!(result.unwrap_err().to_string().contains("conflict"));
-                    assert_eq!(materialize_history(store.as_ref()), committed);
-                    evidence.assert_second_absent();
-                }
-            }
+            assert_eq!(materialize_history(store.as_ref()), expected);
+            let child_state = materialize_history(child.as_ref());
+            assert_eq!(child_state["attempt"], 2);
+            assert_eq!(
+                state::read_definition_archive(
+                    child.as_ref(),
+                    child_state["definition_revision"].as_str().unwrap(),
+                )
+                .unwrap(),
+                b"B"
+            );
+            assert_eq!(state::snapshot_store_alias(child.as_ref()).unwrap(), b"B");
+            evidence.assert_second_private();
+            assert_eq!(
+                child_state["definition_history"].as_array().unwrap().len(),
+                2
+            );
+            assert_eq!(
+                child_state["definition_history"][0],
+                expected["definition_history"][0]
+            );
+            assert_eq!(child_state["definition_history"][1]["attempt"], 2);
+            assert_eq!(
+                child_state["definition_history"][1]["id"],
+                child_state["definition_revision"]
+            );
+            assert_eq!(
+                child_state["definition_history"][1]["predecessor"],
+                expected["definition_revision"]
+            );
+            assert_eq!(
+                state::read_definition_archive(
+                    child.as_ref(),
+                    expected["definition_revision"].as_str().unwrap(),
+                )
+                .unwrap(),
+                b"A"
+            );
         });
     });
 }

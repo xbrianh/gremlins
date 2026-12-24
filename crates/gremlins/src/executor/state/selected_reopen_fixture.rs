@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
-use super::contracts::{PreparedNamespace, StateStore};
+use super::contracts::StateStore;
 use super::durable::{self, with_replace_probe, ReplaceFault};
 use super::filesystem::FileSystemStateStore;
 use super::FamilyLocation;

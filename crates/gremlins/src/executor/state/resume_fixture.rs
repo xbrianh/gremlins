@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use super::blob_names::definition_archive_name;
-use super::contracts::{PreparedNamespace, StateStore};
+use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
 use super::{durable, marker_fixture, resume};
 
@@ -167,7 +167,7 @@ impl fmt::Debug for ResumeEntries {
 
 pub(in crate::executor) fn prepare_snapshot_fixture(
     owner: &tempfile::TempDir,
-) -> Box<dyn PreparedNamespace + Send + Sync> {
+) -> Box<dyn StateStore + Send + Sync> {
     Box::new(FileSystemStateStore::from_path(owner.path().to_path_buf()))
 }
 

@@ -1,6 +1,6 @@
 //! Physical setup and independent evidence for Gremlin progress scenarios.
 
-use super::contracts::{PreparedNamespace, StateStore};
+use super::contracts::StateStore;
 use super::filesystem::FileSystemStateStore;
 use std::path::{Path, PathBuf};
 

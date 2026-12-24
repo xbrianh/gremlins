@@ -154,8 +154,6 @@ impl CommittedHistory {
             .unwrap();
         assert_eq!(successor.read_checkpoint().unwrap().bytes(), self.padded);
         assert_eq!(store.read_checkpoint().unwrap().bytes(), self.raw);
-        self.reject_stale_plan(store).await;
-        assert_eq!(successor.read_checkpoint().unwrap().bytes(), self.padded);
     }
 }
 
@@ -196,13 +194,10 @@ fn committed_history_publication_rejects_stale_observations() {
             fixture.assert_observation(locked.as_mut(), &fixture.original);
             install_history_bytes(memory.as_ref(), &fixture.raw, 0, &fixture.changed);
             assert_eq!(memory.read_checkpoint().unwrap().bytes(), fixture.raw);
-            let error = Gremlin::publish_successor(
-                locked
-                    .begin_successor(&[], &fixture.padded, &companions)
-                    .unwrap(),
-            )
-            .await
-            .unwrap_err();
+            let error = locked
+                .publish_successor(&[], &fixture.padded, &companions)
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("conflict"));
             fixture.verify_changed(memory.as_ref()).await;
             let fresh = discovery::required(id).unwrap();

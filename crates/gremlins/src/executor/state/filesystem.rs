@@ -7,13 +7,13 @@ use super::contracts::{
 use super::contracts::{
     validate_replacements, BindingSelection, CheckpointAppend, CheckpointInitialization,
     CheckpointObservation, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
-    CheckpointWrite, DurableCheckpointReplacement, LockedNamespace, MissingArtifact,
-    NamespaceCompanions, PreparedNamespace, RegisteredCheckpointWriter, ReservedStream, StateError,
-    StateStore, StreamChunk, StreamWriter,
+    CheckpointWrite, DurableCheckpointReplacement, DurableWrite, LockedNamespace, MissingArtifact,
+    NamespaceCompanions, PendingRecovery, RecoverySettlement, RegisteredCheckpointWriter,
+    ReservedStream, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
-    physical_family, read_state_json, strip_attempt_suffix, RemoveOnDrop,
+    strip_attempt_suffix, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
@@ -22,11 +22,6 @@ use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
 use super::{history, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
-use crate::executor::protected_publication::{
-    AliasEvidence, CheckedPredecessor, DurablePublication, FamilyScan, PlacementAuthorization,
-    PredecessorDecision, ProtectedNamespace, ProtectedRecovery, SuccessorPlacement,
-    SuccessorPublication,
-};
 #[path = "pinned.rs"]
 pub(super) mod pinned;
 use super::contracts::{DeletionCandidate, EditableCheckpoint, ProtectedCheckpointEdit};
@@ -322,6 +317,12 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
+    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError> {
+        Ok(Box::new(FileSystemInitialization {
+            store: self,
+            _lock: acquire_lock(&self.state_file())?,
+        }))
+    }
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         validate_blob_write_name(name)?;
         let root = self.root.path().to_owned();
@@ -424,15 +425,19 @@ impl StateStore for FileSystemStateStore {
         }))
     }
 
-    fn begin_durable_replacement<'a>(
-        &'a self,
-        replacement: &'a DurableCheckpointReplacement,
-    ) -> Result<DurablePublication<'a>, StateError> {
-        resume::begin_durable_replacement(self.root.path(), replacement)
+    fn replace_checkpoint_durably(
+        &self,
+        replacement: &DurableCheckpointReplacement,
+    ) -> Result<DurableWrite, StateError> {
+        resume::replace_durably(self.root.path(), replacement)
     }
 
-    fn begin_checkpoint_recovery(&self) -> Result<ProtectedRecovery<'_>, StateError> {
-        resume::begin_recovery(self.root.path())
+    fn read_recovery(&self) -> Result<Option<PendingRecovery>, StateError> {
+        resume::read_recovery(self.root.path())
+    }
+
+    fn settle_recovery(&self, settlement: RecoverySettlement) -> Result<(), StateError> {
+        resume::settle_recovery(self.root.path(), settlement)
     }
 
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
@@ -620,80 +625,22 @@ impl StateStore for FileSystemStateStore {
         self.place_file(uri, source).await
     }
 
-    async fn observe_binding_source(
+    async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<super::contracts::BindingSource, Box<dyn std::error::Error>> {
+        bindings: HashMap<String, String>,
+    ) -> Result<super::contracts::StagedBindingNamespace, Box<dyn std::error::Error>> {
         super::validate_namespace_key(name)?;
         validate_blob_write_name(remove_blob)?;
-        let (base, checkpoint) = self.read_binding_source().await?;
         let source = Self {
             root: self.root.clone(),
             authority: self.authority.clone(),
             io: self.io.clone(),
             writers: self.writers.clone(),
         };
-        Ok(super::contracts::BindingSource::new(
-            base,
-            checkpoint,
-            Box::new(FileSystemBindingStage {
-                source,
-                name: name.to_owned(),
-                remove_blob: remove_blob.to_owned(),
-            }),
-        ))
-    }
-
-    async fn begin_namespace(&self) -> Result<ProtectedNamespace<'_>, StateError> {
-        let lock = acquire_lock_async(&self.state_file(), Arc::new(self.root.clone())).await?;
-        let recovery = resume::inspect_recovery(self.root.path())?;
-        Ok(ProtectedNamespace::new(recovery, move || {
-            let checkpoint = self.read_checkpoint()?;
-            Ok(Box::new(FileSystemNamespace {
-                source: self,
-                _lock: lock,
-                checkpoint,
-            }))
-        }))
-    }
-
-    fn deletion_candidates(
-        &self,
-    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_> {
-        self.deletions()
-    }
-
-    fn state_uri_display(&self) -> String {
-        self.root.path().display().to_string()
-    }
-
-    fn artifact_uri_display(&self) -> String {
-        self.artifact_dir().display().to_string()
-    }
-
-    fn blob_uri_display(&self, name: &str) -> String {
-        self.root.path().join(name).display().to_string()
-    }
-}
-
-struct FileSystemBindingStage {
-    source: FileSystemStateStore,
-    name: String,
-    remove_blob: String,
-}
-
-#[async_trait::async_trait]
-impl super::contracts::BindingStage for FileSystemBindingStage {
-    async fn stage(
-        self: Box<Self>,
-        bindings: std::collections::HashMap<String, String>,
-    ) -> Result<super::contracts::StagedBindingNamespace, Box<dyn std::error::Error>> {
-        let Self {
-            source,
-            name,
-            remove_blob,
-        } = *self;
+        let name = name.to_owned();
+        let remove_blob = remove_blob.to_owned();
         let writers = source.writers.clone();
         let (source, mut child) = writers
             .run(move |lease| {
@@ -737,6 +684,34 @@ impl super::contracts::BindingStage for FileSystemBindingStage {
             Box::new(child),
         ))
     }
+
+    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
+        let lock = acquire_lock_async(&self.state_file(), Arc::new(self.root.clone())).await?;
+        let checkpoint = self.read_checkpoint()?;
+        Ok(Box::new(FileSystemNamespace {
+            source: self,
+            _lock: lock,
+            checkpoint,
+        }))
+    }
+
+    fn deletion_candidates(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_> {
+        self.deletions()
+    }
+
+    fn state_uri_display(&self) -> String {
+        self.root.path().display().to_string()
+    }
+
+    fn artifact_uri_display(&self) -> String {
+        self.artifact_dir().display().to_string()
+    }
+
+    fn blob_uri_display(&self, name: &str) -> String {
+        self.root.path().join(name).display().to_string()
+    }
 }
 
 impl EditableCheckpoint for FileSystemStateStore {
@@ -770,15 +745,6 @@ impl ProtectedCheckpointEdit for FileSystemCheckpointEdit {
     fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
         let _: Map<String, Value> = serde_json::from_slice(bytes)?;
         super::durable::atomic_write_bytes(&self.path, bytes)
-    }
-}
-
-impl PreparedNamespace for FileSystemStateStore {
-    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError> {
-        Ok(Box::new(FileSystemInitialization {
-            store: self,
-            _lock: acquire_lock(&self.state_file())?,
-        }))
     }
 }
 
@@ -838,15 +804,12 @@ impl LockedNamespace for FileSystemNamespace<'_> {
         Ok(self.source.read_stream(name, 0..end)?.bytes)
     }
 
-    fn begin_successor<'a>(
+    async fn publish_successor(
         self: Box<Self>,
-        selections: &'a [BindingSelection],
-        checkpoint: &'a [u8],
-        companions: &'a NamespaceCompanions,
-    ) -> Result<SuccessorPublication<'a>, Box<dyn std::error::Error>>
-    where
-        Self: 'a,
-    {
+        selections: &[BindingSelection],
+        checkpoint: &[u8],
+        companions: &NamespaceCompanions,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         let source = self.source;
         serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
         if source.root.is_temp() {
@@ -855,92 +818,33 @@ impl LockedNamespace for FileSystemNamespace<'_> {
                 "namespace source must be a persisted state directory",
             )));
         }
-
+        let invalid =
+            |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
         let dir_name = source
             .root
             .path()
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "state directory has no name",
-                )
-            })?
+            .ok_or_else(|| invalid("state directory has no name".into()))?
             .to_string();
         let gremlin_id = strip_attempt_suffix(&dir_name).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("directory {dir_name:?} does not use padded attempt naming"),
-            )
+            invalid(format!(
+                "directory {dir_name:?} does not use padded attempt naming"
+            ))
         })?;
-        let raw = read_state_json(Some(&source.state_file()));
-        Ok(SuccessorPublication::numbered(
-            gremlin_id.clone(),
-            raw,
-            dir_name,
-            move || {
-                let current = source.attempt_number().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "namespace source must use a padded attempt directory name",
-                    )
-                })?;
-                // Discovery requires exactly four digits; 10000 is invisible.
-                let next = current
-                    .checked_add(1)
-                    .filter(|next| *next <= 9999)
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "namespace attempt numbering exhausted at 9999",
-                        )
-                    })?;
-                let child_dir = attempt_dir_path(&gremlin_id, next);
-                let scan: FamilyScan<'a> =
-                    Box::new(physical_family(&gremlin_id).map(move |(leaf, path)| {
-                        let raw = read_state_json(Some(&path.join("state.json")));
-                        (leaf, raw, path == source.root.path())
-                    }));
-                let placement: Box<dyn SuccessorPlacement + 'a> = Box::new(FileSystemSuccessor {
-                    namespace: self,
-                    child_dir,
-                    gremlin_id,
-                    selections,
-                    checkpoint,
-                    companions,
-                });
-                Ok((placement, scan))
-            },
-        ))
-    }
-}
-
-/// Owns the original protected namespace and selected inputs through staging.
-/// Only its checked-predecessor continuation can finish physical promotion.
-struct FileSystemSuccessor<'a> {
-    namespace: Box<FileSystemNamespace<'a>>,
-    child_dir: PathBuf,
-    gremlin_id: String,
-    selections: &'a [BindingSelection],
-    checkpoint: &'a [u8],
-    companions: &'a NamespaceCompanions,
-}
-
-#[async_trait::async_trait]
-impl SuccessorPlacement for FileSystemSuccessor<'_> {
-    async fn promote(
-        self: Box<Self>,
-        authorization: PlacementAuthorization,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let source = self.namespace.source;
-        let child_dir = &self.child_dir;
-        let selections = self.selections;
-        let companions = self.companions;
+        let current = source.attempt_number().ok_or_else(|| {
+            invalid("namespace source must use a padded attempt directory name".into())
+        })?;
+        // Discovery requires exactly four digits; 10000 is invisible.
+        let next = current
+            .checked_add(1)
+            .filter(|next| *next <= 9999)
+            .ok_or_else(|| invalid("namespace attempt numbering exhausted at 9999".into()))?;
+        let child_dir = attempt_dir_path(&gremlin_id, next);
 
         // Prepare everything out of view, with automatic cleanup on error or
         // cancellation. Keep it on the same filesystem for atomic publication.
-        let child_store = source.hidden_fork(child_dir)?;
+        let child_store = source.hidden_fork(&child_dir)?;
         let tmp_dir = child_store.root.path().to_path_buf();
         let root = child_store.root.clone();
         let child_ad = child_store.artifact_dir();
@@ -976,42 +880,13 @@ impl SuccessorPlacement for FileSystemSuccessor<'_> {
         if definition.is_some() {
             resume_write_failure("fork-definition")?;
         }
-        let (checked, selected) =
-            match authorization.decide(&companions.predecessor, AliasEvidence::DeferredProbe)? {
-                PredecessorDecision::Archive(request) => {
-                    let lookup = super::read_definition_archive(source, request.key());
-                    let (checked, bytes) = request.checked(lookup)?;
-                    (checked, Some(bytes))
-                }
-                PredecessorDecision::Probe(pending) => {
-                    let present = source.root.path().join("definition.json").try_exists()?;
-                    (pending.observe(present)?, None)
-                }
-                PredecessorDecision::Accepted(checked) => (checked, None),
-            };
-        (*self).promote_checked(checked, child_store, tmp_dir, selected)
-    }
-}
-
-impl FileSystemSuccessor<'_> {
-    fn promote_checked(
-        self,
-        checked: CheckedPredecessor<'_>,
-        child_store: FileSystemStateStore,
-        tmp_dir: PathBuf,
-        selected: Option<Vec<u8>>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        checked.consume(&self.companions.predecessor)?;
-        let Self {
-            namespace: _protection,
-            child_dir,
-            gremlin_id,
-            selections: _,
-            checkpoint,
-            companions,
-        } = self;
-        let source = _protection.source;
-        let definition = companions.assigned.as_ref();
+        let selected = match companions.predecessor.as_deref() {
+            Some(key) => Some(super::read_definition_archive(source, key)?),
+            None if source.root.path().join("definition.json").try_exists()? => {
+                return Err(super::revision::MISSING_REVISION.into());
+            }
+            None => None,
+        };
         for slot in &companions.copies {
             let name = slot.blob_name();
             let source_path = source.root.path().join(name);

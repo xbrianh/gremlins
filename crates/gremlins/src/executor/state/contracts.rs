@@ -72,12 +72,15 @@ impl MarkerSlot {
         store.delete_blob(self.blob_name())
     }
 
-    pub(in crate::executor) async fn observe_binding_source(
+    pub(in crate::executor) async fn stage_binding_namespace(
         self,
         store: &dyn StateStore,
         name: &str,
-    ) -> Result<BindingSource, Box<dyn std::error::Error>> {
-        store.observe_binding_source(name, self.blob_name()).await
+        bindings: HashMap<String, String>,
+    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>> {
+        store
+            .stage_binding_namespace(name, self.blob_name(), bindings)
+            .await
     }
 }
 
@@ -212,21 +215,19 @@ impl NamespaceCopySlot {
     }
 }
 
-/// Companions retain Gremlin's sealed selection from the unedited expected source.
-/// Placement presents this input to protected authorization, supplies requested
-/// physical evidence and checks any exact archive before its checked continuation.
-/// Copy sources are carried unchanged if present, in the supplied order.
+/// Successor companions. `predecessor` is the source's committed definition
+/// revision: its archive must exist, and without one the source must have no
+/// definition alias. Copy sources are carried unchanged if present, in order.
 #[derive(Debug)]
 pub struct NamespaceCompanions {
-    pub(in crate::executor::ownership::state) predecessor:
-        crate::executor::protected_publication::SealedPredecessor,
+    pub(in crate::executor::ownership::state) predecessor: Option<String>,
     pub(in crate::executor::ownership::state) assigned: Option<ImmutableEntry>,
     pub(super) copies: Vec<NamespaceCopySlot>,
 }
 
 impl NamespaceCompanions {
     pub(in crate::executor) fn new(
-        predecessor: crate::executor::protected_publication::SealedPredecessor,
+        predecessor: Option<String>,
         assigned: Option<ImmutableEntry>,
         copies: Vec<NamespaceCopySlot>,
     ) -> Self {
@@ -246,11 +247,12 @@ impl ReservedDeletion {
     pub(in crate::executor) const SLOT_0: Self = Self(());
 }
 
-/// A complete executor-planned publication retaining the original checkpoint's
-/// inseparable exact version and deferred physical predecessor requirement.
+/// A complete executor-planned publication of the checkpoint read at `expected`.
+/// `predecessor` has the same meaning as in [`NamespaceCompanions`].
 #[derive(Debug)]
 pub struct DurableCheckpointReplacement {
-    predecessor: crate::executor::protected_publication::VersionedPredecessor,
+    expected: CheckpointVersion,
+    predecessor: Option<String>,
     checkpoint: Vec<u8>,
     payload: Option<ImmutableEntry>,
     deletion: Option<ReservedDeletion>,
@@ -258,12 +260,14 @@ pub struct DurableCheckpointReplacement {
 
 impl DurableCheckpointReplacement {
     pub(in crate::executor) fn new(
-        predecessor: crate::executor::protected_publication::VersionedPredecessor,
+        expected: CheckpointVersion,
+        predecessor: Option<String>,
         checkpoint: Vec<u8>,
         payload: Option<ImmutableEntry>,
         deletion: Option<ReservedDeletion>,
     ) -> Self {
         Self {
+            expected,
             predecessor,
             checkpoint,
             payload,
@@ -272,12 +276,10 @@ impl DurableCheckpointReplacement {
     }
 
     pub(super) fn expected(&self) -> &CheckpointVersion {
-        self.predecessor.expected()
+        &self.expected
     }
-    pub(in crate::executor::ownership::state) fn protected_input(
-        &self,
-    ) -> &crate::executor::protected_publication::SealedPredecessor {
-        self.predecessor.sealed()
+    pub(super) fn predecessor(&self) -> Option<&str> {
+        self.predecessor.as_deref()
     }
     pub(super) fn checkpoint(&self) -> &[u8] {
         &self.checkpoint
@@ -452,71 +454,49 @@ pub enum CheckpointWrite {
     Conflict,
 }
 
-/// A prepared destination's authority to initialize its exact backing.
-/// Ordinary erased stores cannot acquire this role. After successful installation,
-/// callers erase it by upcasting the same box to `StateStore`.
-pub trait PreparedNamespace: StateStore {
-    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError>;
+/// Outcome of a durable replacement. `FailedPrecommit` left a recovery journal
+/// and an unchanged checkpoint; the caller settles it before reporting.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DurableWrite {
+    Written(CheckpointWrite),
+    FailedPrecommit(String),
 }
 
-/// Checked source inputs paired with their single-use physical continuation.
-/// Observation performs no destination work and exposes no public staging authority.
-pub struct BindingSource {
-    base: HashMap<String, String>,
-    checkpoint: Map<String, Value>,
-    stage: Box<dyn BindingStage>,
+/// An outstanding durable-publication journal: the target checkpoint and, if the
+/// journal does not record a commit, the current checkpoint bytes.
+#[derive(Debug)]
+pub struct PendingRecovery {
+    pub target: String,
+    pub current: Option<Vec<u8>>,
 }
 
-impl BindingSource {
-    pub(super) fn new(
-        base: HashMap<String, String>,
-        checkpoint: Map<String, Value>,
-        stage: Box<dyn BindingStage>,
-    ) -> Self {
-        Self {
-            base,
-            checkpoint,
-            stage,
-        }
-    }
-
-    pub(in crate::executor) fn into_parts(
-        self,
-    ) -> (
-        HashMap<String, String>,
-        Map<String, Value>,
-        Box<dyn BindingStage>,
-    ) {
-        (self.base, self.checkpoint, self.stage)
-    }
+/// The caller's decision about a [`PendingRecovery`].
+#[derive(Debug)]
+pub enum RecoverySettlement {
+    /// The target never became current: discard the journal.
+    Unmatched,
+    /// The target committed: finish its obligations, restoring the definition
+    /// alias from the given revision's archive, then discard the journal.
+    Committed { revision: Option<String> },
 }
 
-/// Physical placement and reservation using arguments validated at observation.
-#[async_trait::async_trait]
-pub(in crate::executor) trait BindingStage: Send {
-    async fn stage(
-        self: Box<Self>,
-        bindings: HashMap<String, String>,
-    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>>;
-}
-
-/// Opaque staging result, not initialization authority. Storage retains the relocated
-/// source bindings, reserved destination edit and exact prepared box privately until
-/// the owner's job succeeds. Dropping without submission releases the reservation
+/// A staged child namespace. Storage retains the relocated source bindings,
+/// reserved destination edit and destination store privately until the owner's
+/// job succeeds. Dropping without submission releases the reservation
 /// and destination. Disk's reservation retains the source drain group and exact root;
 /// the prepared child's future writers are independent. Memory retains its fresh
 /// destination's own writer group.
 pub struct StagedBindingNamespace {
     bindings: HashMap<String, String>,
     writer: RegisteredCheckpointWriter,
-    prepared: Box<dyn PreparedNamespace>,
+    prepared: Box<dyn StateStore>,
 }
 
 impl StagedBindingNamespace {
     pub(super) fn new(
         bindings: HashMap<String, String>,
         writer: RegisteredCheckpointWriter,
-        prepared: Box<dyn PreparedNamespace>,
+        prepared: Box<dyn StateStore>,
     ) -> Self {
         Self {
             bindings,
@@ -541,7 +521,7 @@ impl StagedBindingNamespace {
             ) -> Result<(), StateError>
             + Send
             + 'static,
-    ) -> Result<Box<dyn PreparedNamespace>, StateError> {
+    ) -> Result<Box<dyn StateStore>, StateError> {
         let Self {
             bindings,
             writer,
@@ -676,10 +656,8 @@ impl BindingSelection {
     }
 }
 
-/// Single-use storage authority over an immutable recovered source observation.
-/// Backends retain physical exclusion or pin the observation and atomically validate
-/// every observed byte and the source identity before selecting a successor.
-/// Dropping this authority or cancelling before selection publishes nothing.
+/// An immutable source observation for publishing a successor namespace.
+/// Dropping it or cancelling before selection publishes nothing.
 #[async_trait::async_trait]
 pub trait LockedNamespace: Send {
     /// Synchronously return the exact immutable checkpoint observed after recovery.
@@ -690,31 +668,20 @@ pub trait LockedNamespace: Send {
     /// Propagate failures and preserve short reads for the caller to detect.
     fn read_prefix(&mut self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError>;
 
-    /// Transfer this protection and borrowed inputs to a single-use opaque handoff.
-    /// Gremlin alone authorizes its physical continuation; dropping publishes nothing.
-    /// Promotion presents its sealed source input to that authorization under the
-    /// original protection, supplies only requested presence evidence, and validates
-    /// or reads any requested exact archive even when replacement bytes are supplied.
-    /// A checked result gates its private continuation, which installs exact bytes.
-    /// Read the strict physical base once during staging, even for empty or supplied-only
+    /// Publish the complete, independent successor backing.
+    /// Read the strict physical base once, even for empty or supplied-only
     /// instructions: absence is empty; malformed data and read failures are errors.
     /// Never merge checkpoint overrides into this base. Process instructions in order,
     /// preserving repetitions and final map insertion semantics. Base skips missing keys;
     /// Supplied uses only its opaque string, regardless of the base entry.
-    /// Select once from the still-current source and return precisely the complete,
-    /// independent successor backing. No suspension or fallible work is permitted
-    /// between selection and return. Failure before selection leaves it unchanged.
-    fn begin_successor<'a>(
+    /// Check the companions' predecessor, then select once as the final step.
+    /// Failure before selection leaves the source unchanged.
+    async fn publish_successor(
         self: Box<Self>,
-        selections: &'a [BindingSelection],
-        checkpoint: &'a [u8],
-        companions: &'a NamespaceCompanions,
-    ) -> Result<
-        crate::executor::protected_publication::SuccessorPublication<'a>,
-        Box<dyn std::error::Error>,
-    >
-    where
-        Self: 'a;
+        selections: &[BindingSelection],
+        checkpoint: &[u8],
+        companions: &NamespaceCompanions,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
 }
 
 /// Whether `data_uri` points to a filesystem path that can be copied.
@@ -1058,39 +1025,26 @@ pub trait StateStore: Send + Sync + Debug {
     /// Wrappers forward unchanged; reservation carries no path or publication policy.
     async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError>;
 
-    /// Begin a single-use protected handoff for a complete checkpoint and payload.
-    /// Keep protection continuous from protected source observations through the
-    /// authorized decision and installation. Disk acquires its writer lock before
-    /// checking for pending recovery, refuses it before yielding observations, and
-    /// retains the original lock through direct or numbered placement, including
-    /// any immediate failed-precommit settlement. Memory hands off no protected
-    /// observations or lock at construction; installation checks selection, then
-    /// locks data under that selection and retains both protections through placement.
-    /// Only the private publication authorizer can consume this handoff and authorize
-    /// the selected source. Installation validates current then replacement objects
-    /// and compares the original exact version before
-    /// presenting the sealed input and physical evidence to single-use authorization.
-    /// Its checked result gates installation after any requested exact archive check.
-    /// A conflict changes nothing and does not consume recovery.
-    /// The supplied checkpoint bytes are installed unchanged; storage never replans.
-    /// Success includes durable retirement of the optional reserved deletion. Errors
-    /// may be indeterminate or committed and must never be retried implicitly.
-    /// Dropping the unopened handoff releases protection without publication or settlement.
-    fn begin_durable_replacement<'a>(
-        &'a self,
-        replacement: &'a DurableCheckpointReplacement,
-    ) -> Result<crate::executor::protected_publication::DurablePublication<'a>, StateError>;
+    /// Begin writing this backing's first checkpoint; see [`CheckpointInitialization`].
+    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError>;
 
-    /// Retain protected physical recovery evidence on this exact backing.
-    /// Only the private recovery authorizer can interpret and settle it; merely
-    /// holding the handoff grants no such authority. Disk retains its original
-    /// writer lock from journal inspection through the authorized decision and any
-    /// physical settlement. Atomic memory installation leaves no pending journal;
-    /// its clean answer holds no lock. Dropping releases any retained protection
-    /// without settlement.
-    fn begin_checkpoint_recovery(
+    /// Durably publish a complete checkpoint and optional definition payload.
+    /// Under the writer lock: a pending recovery journal or a stale version is a
+    /// conflict that changes nothing; then the predecessor is checked and the
+    /// checkpoint installed unchanged, journalled so a crash can be recovered.
+    /// Success includes durable retirement of the optional reserved deletion.
+    /// Errors may be indeterminate or committed and must never be retried implicitly.
+    fn replace_checkpoint_durably(
         &self,
-    ) -> Result<crate::executor::protected_publication::ProtectedRecovery<'_>, StateError>;
+        replacement: &DurableCheckpointReplacement,
+    ) -> Result<DurableWrite, StateError>;
+
+    /// Read any outstanding durable-publication journal on this backing.
+    /// Backends that install atomically have none.
+    fn read_recovery(&self) -> Result<Option<PendingRecovery>, StateError>;
+
+    /// Settle the outstanding journal as the caller decided.
+    fn settle_recovery(&self, settlement: RecoverySettlement) -> Result<(), StateError>;
 
     /// Block and read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.
@@ -1213,39 +1167,23 @@ pub trait StateStore: Send + Sync + Debug {
         self.place_bytes(uri, &bytes).await
     }
 
-    /// Observe inputs for copying bindings between namespaces.
+    /// Stage a child namespace holding `bindings` copied from this backing.
     /// Validate destination `name` as a literal physical key, then `remove_blob` as
-    /// a writable blob name, before reads or effects. Keys are nonempty ASCII
-    /// alphanumerics, `_`, `-` and `.`, with no leading dot; adjacent and trailing
-    /// dots are allowed, without hierarchy interpretation. The destination key is
-    /// checked even if unnamed storage needs no key thereafter.
-    /// Read strict base bindings before the optional raw checkpoint on the exact
-    /// backing. Genuine absence supplies empty inputs; malformed or inaccessible
-    /// present inputs fail. The opaque single-use continuation keeps the exact
-    /// backing and validated inputs needed for the copy. Source locks never span
-    /// awaits. Dropping the unopened observation does no destination work.
-    /// Only the executor can select effective bindings and consume the continuation;
-    /// preparing bindings neither initializes a checkpoint nor grants initialization authority.
-    async fn observe_binding_source(
+    /// a writable blob name, before effects. Keys are nonempty ASCII alphanumerics,
+    /// `_`, `-` and `.`, with no leading dot; adjacent and trailing dots are allowed,
+    /// without hierarchy interpretation. Source locks never span awaits.
+    /// Staging neither initializes a checkpoint nor installs the bindings; the
+    /// caller submits that edit on the returned namespace.
+    async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-    ) -> Result<BindingSource, Box<dyn std::error::Error>>;
+        bindings: HashMap<String, String>,
+    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>>;
 
-    /// Begin protected acquisition on this exact backing without reselection.
-    /// Only the private recovery authorizer can interpret and settle the paired
-    /// evidence and consume the continuation that delivers a namespace on this backing;
-    /// holding the handoff grants no settlement authority. Disk retains its original
-    /// writer lock from journal inspection through settlement and subsequent deferred
-    /// capture. Memory checks selection and captures the checkpoint under protection
-    /// before returning a handoff containing a ready namespace with its gate retained;
-    /// the capture's data lock has already been released. Delivery transfers that
-    /// gated namespace. Dropping an unopened handoff releases retained protection
-    /// without settlement or yielding a namespace, even if capture already occurred.
-    /// Failure yields no namespace or successor authority.
-    async fn begin_namespace(
-        &self,
-    ) -> Result<crate::executor::protected_publication::ProtectedNamespace<'_>, StateError>;
+    /// Capture this backing's checkpoint as a successor source, without
+    /// reselection. The caller settles recovery first.
+    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError>;
 
     /// Observe removable physical namespaces retained by this backing.
     /// Each entry is independent; observing or dropping it never mutates storage.

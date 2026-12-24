@@ -394,19 +394,6 @@ fn physical_entries(
     }))
 }
 
-pub(super) fn parent_is_state_root(dir: &Path) -> Result<bool, String> {
-    let root = match config::state_root().canonicalize() {
-        Ok(root) => root,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.to_string()),
-    };
-    let parent = dir
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok(parent.canonicalize().map_err(|error| error.to_string())? == root)
-}
-
 pub(super) fn physical_family(id: &str) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
     physical_family_at(&config::state_root(), id)
 }

@@ -1,6 +1,6 @@
 //! Physical evidence for Gremlin's checkpoint history contracts.
 use super::contracts::{
-    CheckpointAppend, CheckpointVersion, CheckpointWrite, PreparedNamespace, StateError, StateStore,
+    CheckpointAppend, CheckpointVersion, CheckpointWrite, StateError, StateStore,
 };
 use super::durable::{with_replace_fault, ReplaceFault};
 use super::filesystem::FileSystemStateStore;
