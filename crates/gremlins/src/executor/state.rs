@@ -123,8 +123,6 @@ pub(in crate::executor) mod accounting_fixture;
 pub(in crate::executor::ownership) mod artifact_contract_fixture;
 
 mod artifacts;
-#[cfg(test)]
-use crate::executor::gremlin::ArtifactReader;
 mod durable;
 #[cfg(test)]
 pub(in crate::executor::ownership) use durable::log_fixture::LogDirectory;
@@ -232,7 +230,11 @@ mod parallel_fixture;
 #[cfg(test)]
 pub(in crate::executor::ownership) mod predecessor_contract_fixture;
 #[cfg(test)]
-mod progress_tests;
+pub(in crate::executor::ownership) mod progress_fixture;
+#[cfg(test)]
+pub(in crate::executor::ownership) mod progress_lock_fixture;
+#[cfg(test)]
+pub(in crate::executor::ownership) mod progress_queue_fixture;
 #[cfg(test)]
 pub(in crate::executor::ownership) mod publication_contract_fixture;
 #[cfg(test)]
@@ -1098,153 +1100,8 @@ mod replacement_tests;
 
 #[cfg(test)]
 mod native_storage_tests {
-    use crate::artifacts::uri::Uri;
-
     use super::contracts::{CheckpointReplacement, ReservedBlob};
     use super::*;
-
-    #[test]
-    fn cancelled_queued_projection_remains_registered_until_it_exits() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let parent = FileSystemStateStore::from_path(dir.path().to_path_buf());
-            let state_path = dir.path().join("state.json");
-            std::fs::write(&state_path, b"{}").unwrap();
-            let checkout =
-                FileSystemStateStore::create("queued-checkpoint", &Map::new(), true).unwrap();
-            let registry_checkout =
-                FileSystemStateStore::create("queued-registry", &Map::new(), true).unwrap();
-            let publication_checkout =
-                FileSystemStateStore::create("queued-publication", &Map::new(), true).unwrap();
-            let checkout_path = checkout.root_dir().to_owned();
-            let registry_path = registry_checkout.root_dir().to_owned();
-            let publication_path = publication_checkout.root_dir().to_owned();
-            let checkout_writers = checkout.writers.clone();
-            let registry_writers = registry_checkout.writers.clone();
-            let publication_writers = publication_checkout.writers.clone();
-            let mut source_checkout = crate::executor::checkout::Checkout::new(
-                &ArtifactReader::new(&parent),
-                &["artifact://produced".into()],
-            )
-            .await
-            .unwrap();
-            let source_path = source_checkout.artifact_dir().to_owned();
-            let source_binding = source_checkout
-                .path_for_uri(&Uri::parse("artifact://produced").unwrap())
-                .await
-                .unwrap();
-            std::fs::write(&source_binding, b"output").unwrap();
-            source_checkout
-                .commit("artifact://produced", &source_binding)
-                .await
-                .unwrap();
-            let source_file = PathBuf::from(&source_binding);
-            let outputs = vec![("artifact://produced".into(), source_binding)];
-            let memory = memory_store::MemoryStore::default();
-            let memory_sibling = memory.clone();
-            let predecessor = memory.read_checkpoint().unwrap().version().clone();
-            assert_checkpoint_replaced(
-                &memory,
-                &predecessor,
-                &serde_json::from_value(serde_json::json!({"original": true})).unwrap(),
-            );
-            let memory_checkpoint = memory.read_checkpoint().unwrap();
-            let parent_version = parent.read_checkpoint().unwrap().version().clone();
-            let checkout_version = checkout.read_checkpoint().unwrap().version().clone();
-            let (entered, started) = tokio::sync::oneshot::channel();
-            let (release, wait) = std::sync::mpsc::channel();
-            let gate = tokio::task::spawn_blocking(move || {
-                entered.send(()).unwrap();
-                wait.recv().unwrap();
-            });
-            started.await.unwrap();
-            let replacements = vec![
-                CheckpointReplacement::new(ReservedBlob::SLOT_0, b"checkpoint".to_vec()),
-                CheckpointReplacement::new(ReservedBlob::SLOT_1, b"rows".to_vec()),
-            ];
-            let mut parent_write = Box::pin(parent.replace_checkpoint_with_replacements(
-                parent_version,
-                br#"{"updated":true}"#.to_vec(),
-                replacements.clone(),
-            ));
-            let mut checkout_write = Box::pin(checkout.replace_checkpoint_with_replacements(
-                checkout_version,
-                br#"{"updated":true}"#.to_vec(),
-                replacements,
-            ));
-            let mut memory_write = Box::pin(memory.replace_checkpoint_with_replacements(
-                memory_checkpoint.version().clone(),
-                br#"{"updated":true}"#.to_vec(),
-                vec![CheckpointReplacement::new(
-                    ReservedBlob::SLOT_0,
-                    b"checkpoint".to_vec(),
-                )],
-            ));
-            assert!(futures::poll!(memory_write.as_mut()).is_pending());
-            drop(memory_write);
-            assert!(futures::poll!(parent_write.as_mut()).is_pending());
-            assert!(futures::poll!(checkout_write.as_mut()).is_pending());
-            let mut registry_write = Box::pin(crate::executor::gremlin::bind(
-                &registry_checkout,
-                "artifact://key",
-                "https://output",
-            ));
-            let mut publication_write = Box::pin(crate::executor::gremlin::publish_outputs(
-                &publication_checkout,
-                crate::executor::gremlin::PublicationBatch::Primitive(outputs, source_checkout),
-                &[],
-                None,
-            ));
-            assert!(futures::poll!(registry_write.as_mut()).is_pending());
-            assert!(futures::poll!(publication_write.as_mut()).is_pending());
-            drop(registry_write);
-            drop(publication_write);
-            drop(registry_checkout);
-            drop(publication_checkout);
-            drop(parent_write);
-            drop(checkout_write);
-            drop(checkout);
-            let mut drain = Box::pin(parent.drain_writers());
-            let mut memory_drain = Box::pin(memory_sibling.drain_writers());
-            let mut checkout_drain = Box::pin(checkout_writers.drain());
-            let mut registry_drain = Box::pin(registry_writers.drain());
-            let mut publication_drain = Box::pin(publication_writers.drain());
-            assert!(futures::poll!(drain.as_mut()).is_pending());
-            assert!(futures::poll!(memory_drain.as_mut()).is_pending());
-            assert!(futures::poll!(checkout_drain.as_mut()).is_pending());
-            assert!(futures::poll!(registry_drain.as_mut()).is_pending());
-            assert!(futures::poll!(publication_drain.as_mut()).is_pending());
-            assert!(checkout_path.join("state.json").is_file());
-            assert!(registry_path.is_dir());
-            assert!(publication_path.is_dir());
-            assert!(source_path.is_dir());
-            assert!(source_file.is_file());
-            release.send(()).unwrap();
-            drain.await;
-            memory_drain.await;
-            checkout_drain.await;
-            registry_drain.await;
-            publication_drain.await;
-            gate.await.unwrap();
-            assert_eq!(
-                memory.read_checkpoint().unwrap().bytes(),
-                memory_checkpoint.bytes()
-            );
-            assert!(!memory.try_exists("usage_checkpoint.json").unwrap());
-            assert!(!checkout_path.exists());
-            assert!(!registry_path.exists());
-            assert!(!publication_path.exists());
-            assert!(!source_path.exists());
-            assert_eq!(std::fs::read(state_path).unwrap(), b"{}");
-            assert!(!dir.path().join("usage_checkpoint.json").exists());
-            assert!(!dir.path().join("token_usage.jsonl").exists());
-        });
-    }
 
     #[tokio::test]
     async fn accounting_cleanup_only_removes_owned_random_temps() {

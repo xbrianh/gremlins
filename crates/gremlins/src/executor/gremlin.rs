@@ -39,11 +39,9 @@ pub(in crate::executor) use artifact_reads::optional_content;
 pub(in crate::executor) use artifact_reads::ArtifactReader;
 #[cfg(test)]
 pub(crate) use artifact_reads::ArtifactReader;
-#[cfg(test)]
-pub(in crate::executor) use artifact_reads::OUTPUTS;
 mod binding_edits;
 #[cfg(test)]
-pub(in crate::executor) use binding_edits::bind;
+use binding_edits::bind;
 #[cfg(test)]
 use binding_edits::prepare_binding_namespace;
 #[cfg(not(test))]
@@ -139,9 +137,13 @@ pub(in crate::executor) use progress::{
     branch_cursor_frame, branch_cursor_path, cursor_frame, sequence_cursor_path,
 };
 #[cfg(test)]
-pub(in crate::executor) use progress::{
-    commit_completion, commit_entry, publish_outputs, publish_sync, PublicationBatch,
-};
+use progress::{commit_entry, publish_outputs, PublicationBatch};
+#[cfg(test)]
+mod progress_lock_tests;
+#[cfg(test)]
+mod progress_queue_tests;
+#[cfg(test)]
+mod progress_tests;
 #[cfg(not(test))]
 mod publication;
 #[cfg(test)]
