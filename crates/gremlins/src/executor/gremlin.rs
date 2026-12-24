@@ -74,6 +74,8 @@ mod compaction;
 mod definition_read;
 mod history;
 #[cfg(test)]
+mod history_contract_tests;
+#[cfg(test)]
 mod parallel_run_fixtures;
 #[cfg(test)]
 mod selected_history_tests;
@@ -116,9 +118,9 @@ mod primitives;
 #[cfg(test)]
 mod run_fixtures;
 #[cfg(test)]
-pub(in crate::executor) use history::{
-    materialize as materialize_history, prepare as prepare_history_append, read_planning_state,
-};
+pub(in crate::executor) use history::materialize as materialize_history;
+#[cfg(test)]
+use history::{prepare as prepare_history_append, read_planning_state};
 mod invocations;
 pub(in crate::executor) use invocations::InvocationRegistration;
 mod fork;

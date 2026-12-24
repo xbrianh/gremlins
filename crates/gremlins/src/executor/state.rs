@@ -170,8 +170,6 @@ mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]
 pub(crate) mod watch_fixture;
-#[cfg(test)]
-use contracts::PreparedNamespace;
 #[cfg(any(test, feature = "store-test-support"))]
 use durable::attempt_dir_path;
 #[cfg(test)]
@@ -212,6 +210,8 @@ pub(crate) use artifact_fixture::seed_artifact_fixture;
 #[cfg(test)]
 mod harness_fixture;
 mod history;
+#[cfg(test)]
+pub(in crate::executor::ownership) mod history_contract_fixture;
 #[cfg(test)]
 pub(crate) use harness_fixture::open_fixture_at;
 #[cfg(test)]
@@ -501,9 +501,6 @@ pub fn now_iso() -> String {
 mod tests {
     use super::contracts::{CheckpointWrite, StateError, StateStore};
     use super::*;
-    use crate::executor::gremlin::{
-        materialize_history, prepare_history_append, read_planning_state,
-    };
     use crate::test_support::with_sandbox;
 
     #[test]
@@ -812,251 +809,6 @@ mod tests {
         checkpoint_replace_scenario(&store, &sibling);
         let memory = memory_store::MemoryStore::default();
         checkpoint_replace_scenario(&memory, &memory.clone());
-    }
-
-    #[test]
-    fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
-        let dir = tempfile::tempdir().unwrap();
-        let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        filesystem
-            .begin_initialization()
-            .unwrap()
-            .install(b"{}")
-            .unwrap();
-        let memory = memory_store::MemoryStore::default();
-        for boundary in [serde_json::json!("invalid"), serde_json::json!(10)] {
-            let state = Map::from_iter([
-                ("progress_history_bytes".into(), boundary),
-                ("progress_history".into(), serde_json::json!([])),
-                ("progress_history_complete".into(), Value::Bool(true)),
-                ("unrelated".into(), serde_json::json!("preserved")),
-            ]);
-            for store in [&filesystem as &dyn StateStore, &memory] {
-                let predecessor = store.read_checkpoint().unwrap().version().clone();
-                assert_checkpoint_replaced(store, &predecessor, &state);
-                let before = store.read_checkpoint().unwrap();
-                assert!(read_planning_state(store).is_err());
-                let tree = materialize_history(store);
-                assert!(!tree.contains_key("progress_history_bytes"));
-                assert!(!tree.contains_key("progress_history"));
-                assert!(!tree.contains_key("progress_history_complete"));
-                assert_eq!(tree["unrelated"], serde_json::json!("preserved"));
-                assert!(crate::executor::gremlin::publication::resume(
-                    store,
-                    &tree,
-                    &Map::from_iter([("edited".into(), Value::Bool(true))]),
-                    None,
-                    &Map::new(),
-                )
-                .is_err());
-                assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
-            }
-        }
-    }
-
-    #[test]
-    fn zero_history_boundary_preserves_inline_history_and_conditional_publication() {
-        let dir = tempfile::tempdir().unwrap();
-        let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        filesystem
-            .begin_initialization()
-            .unwrap()
-            .install(b"{}")
-            .unwrap();
-        let memory = memory_store::MemoryStore::default();
-        let journal = history::journal_name(history::JOURNAL_SLOT).unwrap();
-        let inline = serde_json::json!([{"cursor":{"name":"inline"},"outputs":{}}]);
-        for complete in [false, true] {
-            for store in [&filesystem as &dyn StateStore, &memory] {
-                let state = Map::from_iter([
-                    ("progress_history_bytes".into(), Value::from(0)),
-                    ("progress_history".into(), inline.clone()),
-                    ("progress_history_complete".into(), Value::Bool(complete)),
-                    ("unrelated".into(), Value::from("preserved")),
-                ]);
-                let predecessor = store.read_checkpoint().unwrap().version().clone();
-                assert_checkpoint_replaced(store, &predecessor, &state);
-                assert!(matches!(
-                    store.read_blob(journal),
-                    Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
-                ));
-                let before = store.read_checkpoint().unwrap();
-                let expected = read_planning_state(store).unwrap();
-                assert_eq!(materialize_history(store), expected);
-                assert!(!expected.contains_key("progress_history_bytes"));
-                assert_eq!(expected["progress_history"], inline);
-                assert_eq!(expected["progress_history_complete"], complete);
-                assert_eq!(expected["unrelated"], "preserved");
-                assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
-                crate::executor::gremlin::publication::resume(
-                    store,
-                    &expected,
-                    &Map::from_iter([("edited".into(), Value::Bool(true))]),
-                    None,
-                    &Map::new(),
-                )
-                .unwrap();
-                let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
-                assert_eq!(raw["progress_history_bytes"], 0);
-                assert_eq!(raw["progress_history"], inline);
-                assert_eq!(raw["progress_history_complete"], complete);
-                assert_eq!(raw["edited"], true);
-                let tree = materialize_history(store);
-                assert!(!tree.contains_key("progress_history_bytes"));
-                assert_eq!(tree["progress_history"], inline);
-                assert_eq!(tree["progress_history_complete"], complete);
-                assert_eq!(tree["unrelated"], "preserved");
-                assert_eq!(tree["edited"], true);
-                assert!(!store.try_exists(journal).unwrap());
-            }
-        }
-    }
-
-    async fn checkpoint_append_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {
-        let journal = history::journal_name(history::JOURNAL_SLOT).unwrap();
-        for name in [
-            "progress-history.jsonl",
-            "./progress-history.jsonl",
-            "PROGRESS-HISTORY.JSONL",
-            "././progress-history.jsonl",
-            ".//progress-history.jsonl",
-            "progress-history.jsonl/",
-            "progress-history.jsonl/part",
-            "registry.json",
-            "./REGISTRY.JSON",
-            "registry.json/part",
-        ] {
-            assert!(
-                store.publish_blob_if_absent(name, b"bypass").is_err(),
-                "{name}"
-            );
-            assert!(store.delete_blob(name).is_err(), "{name}");
-            assert!(store.append_stream(name).await.is_err(), "{name}");
-        }
-        assert!(!store.try_exists(journal).unwrap());
-        let first = store.read_checkpoint().unwrap();
-        let stale = sibling.read_checkpoint().unwrap();
-        assert_eq!(first.bytes(), stale.bytes());
-        let winner = serde_json::json!({"cursor":{"name":"winner"},"outputs":{}});
-        let loser = serde_json::json!({"cursor":{"name":"loser"},"outputs":{}});
-        let mut proposed = first.decode_object().unwrap();
-        let append = prepare_history_append(&mut proposed, &winner).unwrap();
-        let mut winner_bytes = serde_json::to_vec(&proposed).unwrap();
-        winner_bytes.push(b'\n');
-        assert_eq!(
-            store
-                .replace_checkpoint_with_append(first.version(), &winner_bytes, &append)
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        let journal_bytes = sibling.read_blob(journal).unwrap();
-        assert_eq!(journal_bytes, append.suffix());
-        let mut competing = stale.decode_object().unwrap();
-        let losing_append = prepare_history_append(&mut competing, &loser).unwrap();
-        assert_ne!(append.suffix(), losing_append.suffix());
-        assert_eq!(
-            sibling
-                .replace_checkpoint_with_append(
-                    stale.version(),
-                    &serde_json::to_vec(&competing).unwrap(),
-                    &losing_append
-                )
-                .unwrap(),
-            CheckpointWrite::Conflict
-        );
-        assert_eq!(store.read_checkpoint().unwrap().bytes(), winner_bytes);
-        assert_eq!(store.read_blob(journal).unwrap(), journal_bytes);
-
-        let fresh = sibling.read_checkpoint().unwrap();
-        let next = serde_json::json!({"cursor":{"name":"next"},"outputs":{}});
-        let mut proposed = fresh.decode_object().unwrap();
-        let append = prepare_history_append(&mut proposed, &next).unwrap();
-        assert_eq!(append.committed_bytes(), journal_bytes.len() as u64);
-        let next_bytes = serde_json::to_vec(&proposed).unwrap();
-        assert_eq!(
-            sibling
-                .replace_checkpoint_with_append(fresh.version(), &next_bytes, &append)
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        {
-            let observation = sibling.observe_checkpoint().unwrap();
-            assert_eq!(observation.checkpoint().bytes(), next_bytes);
-            assert_eq!(
-                observation
-                    .read_prefix(append.stream(), append.committed_bytes())
-                    .unwrap(),
-                journal_bytes
-            );
-        }
-        let mut expected_journal = journal_bytes;
-        expected_journal.extend_from_slice(append.suffix());
-        assert_eq!(store.read_blob(journal).unwrap(), expected_journal);
-        let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
-        assert!(!raw.contains_key("progress_history"));
-        assert_eq!(raw["progress_history_bytes"], expected_journal.len() as u64);
-        let expected = read_planning_state(store).unwrap();
-        assert_eq!(materialize_history(store), expected);
-        assert_eq!(
-            expected["progress_history"],
-            serde_json::json!([winner, next])
-        );
-        crate::executor::gremlin::publication::resume(
-            sibling,
-            &expected,
-            &Map::from_iter([("edited".into(), Value::Bool(true))]),
-            None,
-            &Map::new(),
-        )
-        .unwrap();
-        let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
-        assert_eq!(raw["edited"], true);
-        assert_eq!(raw["progress_history_bytes"], expected_journal.len() as u64);
-        assert!(!raw.contains_key("progress_history"));
-        let tree = materialize_history(store);
-        assert_eq!(tree["edited"], true);
-        assert!(!tree.contains_key("progress_history_bytes"));
-        assert_eq!(tree["progress_history"], expected["progress_history"]);
-        assert_eq!(store.read_blob(journal).unwrap(), expected_journal);
-        let stream = store.read_stream(journal, 0..u64::MAX).unwrap();
-        assert_eq!(stream.bytes, expected_journal);
-        assert_eq!(stream.len, expected_journal.len() as u64);
-
-        let current = store.read_checkpoint().unwrap();
-        let mut short = current.decode_object().unwrap();
-        short.insert(
-            "progress_history_bytes".into(),
-            (expected_journal.len() as u64 + 1).into(),
-        );
-        assert_eq!(
-            store
-                .replace_checkpoint(current.version(), &serde_json::to_vec(&short).unwrap())
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        let before = sibling.read_checkpoint().unwrap();
-        let mut proposed = before.decode_object().unwrap();
-        let append = prepare_history_append(&mut proposed, &loser).unwrap();
-        assert!(sibling
-            .replace_checkpoint_with_append(
-                before.version(),
-                &serde_json::to_vec(&proposed).unwrap(),
-                &append
-            )
-            .is_err());
-        assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
-        assert_eq!(store.read_blob(journal).unwrap(), expected_journal);
-    }
-
-    #[tokio::test]
-    async fn checkpoint_append_contract_filesystem_and_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
-        let store = FileSystemStateStore::from_path(dir.path().to_owned());
-        let sibling = FileSystemStateStore::from_path(dir.path().to_owned());
-        checkpoint_append_scenario(&store, &sibling).await;
-        let memory = memory_store::MemoryStore::default();
-        checkpoint_append_scenario(&memory, &memory.clone()).await;
     }
 
     #[test]
