@@ -173,15 +173,15 @@ async fn resume_with(registry: &TestRegistry, request: Value) {
 }
 
 #[tokio::test]
-async fn handle_resume_waits_for_id_claim() {
+async fn handle_resume_waits_for_id_lock() {
     let (_sandbox, _dir) = seeded_attempt();
     let (registry, _shutdown) = spawn_test_actor().await;
     let request = request(REPLACEMENT, None);
-    let claim = registry.acquire_id_lock(ID).await;
+    let lock = registry.acquire_id_lock(ID).await;
     let resume = handle_resume(&request, &registry);
     tokio::pin!(resume);
     assert!(futures::poll!(&mut resume).is_pending());
-    drop(claim);
+    drop(lock);
     let response = resume.await;
     assert_eq!(response["type"], "ok", "{response}");
     assert_eq!(response["id"], ID);
@@ -251,8 +251,8 @@ async fn reject_attempt(dir: &ResumeFixture, request: Value, failure: WriteFailu
     assert_eq!(actual, before_entries, "unexpected attempt publication");
     assert_eq!(dir.read_finished().unwrap(), b"original");
     if failure.is_some() {
-        let claim = registry.claim_inactive_run(ID).await.unwrap();
-        let mut worker = Gremlin::open_claimed(&claim).unwrap();
+        let _lock = registry.lock_inactive(ID).await.unwrap();
+        let mut worker = Gremlin::open(ID).unwrap();
         initialize_worker(&mut worker, "openai/true").await;
         let selected = AttemptPin::select(ID);
         assert_eq!(selected, original.unwrap(), "original must remain latest");
@@ -321,8 +321,8 @@ async fn retry_unchanged(dir: &ResumeFixture, registry: &TestRegistry, concrete:
     );
     assert!(!dir.journal_exists());
     assert_state_field(dir, "model_override", concrete);
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut worker = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(ID).await.unwrap();
+    let mut worker = Gremlin::open(ID).unwrap();
     initialize_worker(&mut worker, concrete).await;
     assert_selection_resolves(&mut worker, concrete).await;
     assert_eq!(dir.entries().len(), 1, "flagless resume must not fork");
@@ -336,15 +336,15 @@ async fn resume_model_persists_and_normal_worker_load_ignores_changed_source() {
     let registry = resumed(request(REPLACEMENT, None)).await;
     let expected = selected_definition(before, REPLACEMENT, REPLACEMENT);
     assert_eq!(definition(&dir), expected);
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut worker = Gremlin::open_claimed(&claim).unwrap();
+    let lock = registry.lock_inactive(ID).await.unwrap();
+    let mut worker = Gremlin::open(ID).unwrap();
     initialize_worker(&mut worker, REPLACEMENT).await;
     assert_eq!(worker.status_view().status, "done");
     assert_state_field(&dir, "metadata", json!({"acceptance": "keep"}));
     assert_eq!(dir.entries().len(), 1, "ordinary resume must not fork");
     assert_selection_resolves(&mut worker, REPLACEMENT).await;
     drop(worker);
-    drop(claim);
+    drop(lock);
 
     settings(&sandbox, "default-model: openai/false\n");
     config::init_global().unwrap();
@@ -357,12 +357,12 @@ async fn resume_padded_raw_model_persists_trimmed_without_losing_internal_spaces
     let registry = resumed(request(" \topenai/replacement \n", None)).await;
     assert_persisted_models(&dir, REPLACEMENT);
     assert_eq!(definition(&dir)["default_model"], REPLACEMENT);
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut worker = Gremlin::open_claimed(&claim).unwrap();
+    let lock = registry.lock_inactive(ID).await.unwrap();
+    let mut worker = Gremlin::open(ID).unwrap();
     initialize_worker(&mut worker, REPLACEMENT).await;
     assert_selection_resolves(&mut worker, REPLACEMENT).await;
     drop(worker);
-    drop(claim);
+    drop(lock);
     retry_unchanged(&dir, &registry, REPLACEMENT).await;
 }
 
@@ -388,8 +388,8 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
 
     let registry = resumed(request(REPLACEMENT, stage)).await;
 
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut worker = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(ID).await.unwrap();
+    let mut worker = Gremlin::open(ID).unwrap();
     let resumed = AttemptPin::select(ID);
     worker.assert_attempt_pin(&resumed);
     resumed.assert_model_selection(REPLACEMENT, REPLACEMENT, &json!({"acceptance": "keep"}));
@@ -445,8 +445,8 @@ async fn resume_profile_persists_options_and_full_task_and_stage_mappings() {
     );
     config::init_global().unwrap();
     retry_unchanged(&dir, &registry, concrete).await;
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut worker = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(ID).await.unwrap();
+    let mut worker = Gremlin::open(ID).unwrap();
     initialize_worker(&mut worker, concrete).await;
     let pinned = pinned_stage(&mut worker).await;
     assert_eq!(
@@ -470,8 +470,8 @@ async fn resume_stage_model_changes_only_fork_and_preserves_parent_bytes() {
     let registry = resumed(request("openai/fork", Some("run"))).await;
     original.assert_unchanged(&parent);
     assert!(parent.finished_exists());
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut worker = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(ID).await.unwrap();
+    let mut worker = Gremlin::open(ID).unwrap();
     initialize_worker(&mut worker, "openai/fork").await;
     let resumed = AttemptPin::select(ID);
     worker.assert_attempt_pin(&resumed);
@@ -591,8 +591,8 @@ async fn resume_without_model_reloads_settings_without_changing_saved_model_or_s
     );
     assert_eq!(dir.read_alias().unwrap(), before);
     assert_eq!(dir.alias_inode().unwrap(), original_inode);
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let worker = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(ID).await.unwrap();
+    let worker = Gremlin::open(ID).unwrap();
     assert_override(&worker, "openai/true");
 }
 
@@ -617,8 +617,8 @@ async fn resume_persistent_snapshot_replacement_failure_allows_flagless_retry() 
     resume_with(&registry, json!({"id": ID})).await;
     state::set_resume_write_failure(None);
     assert_eq!(dir.read_alias().unwrap(), original.definition);
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut worker = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(ID).await.unwrap();
+    let mut worker = Gremlin::open(ID).unwrap();
     initialize_worker(&mut worker, "openai/true").await;
 }
 
@@ -636,8 +636,8 @@ async fn resume_completed_run_with_explicit_stage_and_model_is_eligible() {
     let before = dir.read_checkpoint();
     let registry = resumed(request("openai/completed", Some("run"))).await;
     assert_eq!(dir.read_checkpoint(), before);
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let worker = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(ID).await.unwrap();
+    let worker = Gremlin::open(ID).unwrap();
     assert_override(&worker, "openai/completed");
 }
 
@@ -669,14 +669,14 @@ async fn resume_bailed_run_can_replace_default_model() {
     let (_sandbox, dir) = seeded_attempt();
     patch(&dir, |data| data["status"] = Value::Null);
     let (registry, _shutdown) = spawn_test_actor().await;
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let worker = Gremlin::open_claimed(&claim).unwrap();
+    let lock = registry.lock_inactive(ID).await.unwrap();
+    let worker = Gremlin::open(ID).unwrap();
     worker.record_stage_error("other", "acceptance bail");
     drop(worker);
-    drop(claim);
+    drop(lock);
     resume_with(&registry, request("openai/recovered", None)).await;
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let worker = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(ID).await.unwrap();
+    let worker = Gremlin::open(ID).unwrap();
     assert_override(&worker, "openai/recovered");
     assert_eq!(definition(&dir)["default_model"], "openai/recovered");
 }
@@ -737,8 +737,8 @@ async fn launched_inherited_branch(sandbox: &Sandbox) -> (TestRegistry, String) 
 async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     let sandbox = Sandbox::new();
     let (registry, child_id) = launched_inherited_branch(&sandbox).await;
-    let claim = registry.claim_inactive_run(&child_id).await.unwrap();
-    let mut child = Gremlin::open_claimed(&claim).unwrap();
+    let lock = registry.lock_inactive(&child_id).await.unwrap();
+    let mut child = Gremlin::open(&child_id).unwrap();
     let original = AttemptPin::select(&child_id);
     child.assert_attempt_pin(&original);
     let snapshot: Value = serde_json::from_slice(&original.definition_mirror()).unwrap();
@@ -757,12 +757,12 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     assert_inherited_input_validation(&snapshot);
 
     drop(child);
-    drop(claim);
+    drop(lock);
 
     original.arrange_branch_resume_ready();
     resume_with(&registry, json!({"id": child_id, "model": REPLACEMENT})).await;
-    let claim = registry.claim_inactive_run(&child_id).await.unwrap();
-    let mut reopened = Gremlin::open_claimed(&claim).unwrap();
+    let _lock = registry.lock_inactive(&child_id).await.unwrap();
+    let mut reopened = Gremlin::open(&child_id).unwrap();
     let selected = AttemptPin::select(&child_id);
     assert_eq!(selected, original);
     reopened.assert_attempt_pin(&selected);

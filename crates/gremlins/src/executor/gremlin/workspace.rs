@@ -4,11 +4,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::{system_env, Gremlin, GremlinId, InactiveRunClaim, WorkDir};
+use super::{system_env, Gremlin, GremlinId, WorkDir};
 use crate::core::proc::run_logged_commands;
 use crate::executor::state::contracts::{ArtifactRead, StateStore, StreamWriter};
 use crate::executor::state::WorkspaceAppend;
-use crate::executor::supervisor::run_registry::ChildWorkspaceTicket;
 use crate::executor::{vars, RunError};
 
 enum CommandLog<'a> {
@@ -35,7 +34,6 @@ impl CommandLog<'_> {
 /// Terminal child ownership, without execution or runtime capabilities.
 pub(in crate::executor) struct ChildResult {
     teardown: WorkspaceTeardown,
-    ticket: ChildWorkspaceTicket,
 }
 
 struct WorkspaceTeardown {
@@ -107,26 +105,6 @@ impl ChildResult {
         {
             return;
         }
-        let Some(lease) = self.ticket.lease().await else {
-            log::warn!(
-                "parallel group {group_name}: child {child_name} workspace authority is stale; skipping join"
-            );
-            return;
-        };
-        lease
-            .scope(Box::pin(
-                self.join_workspace(parent, group_name, child_name, commands),
-            ))
-            .await;
-    }
-
-    async fn join_workspace(
-        &self,
-        parent: &Gremlin,
-        group_name: &str,
-        child_name: &str,
-        commands: &[String],
-    ) {
         let child_workdir = self.teardown.workdir.as_ref().expect("join workspace");
         let parent_workdir = parent
             .workdir()
@@ -176,14 +154,8 @@ impl ChildResult {
         }
     }
 
-    pub(in crate::executor) async fn clean(self, group_name: &str, child_name: &str) {
-        let Some(lease) = self.ticket.lease().await else {
-            log::warn!(
-                "parallel group {group_name}: child {child_name} workspace authority is stale; skipping cleanup"
-            );
-            return;
-        };
-        lease.scope(Box::pin(self.teardown.clean(false))).await;
+    pub(in crate::executor) async fn clean(self) {
+        self.teardown.clean(false).await;
     }
 }
 
@@ -232,14 +204,9 @@ impl Gremlin {
         CommandLog::Join(child_name).open(self.state.as_ref()).await
     }
 
-    pub(in crate::executor) fn into_child_result(
-        self,
-        ticket: ChildWorkspaceTicket,
-    ) -> ChildResult {
-        ticket.assert_worker_id(self.id().as_str());
+    pub(in crate::executor) fn into_child_result(self) -> ChildResult {
         ChildResult {
             teardown: self.into_teardown(),
-            ticket,
         }
     }
 
@@ -296,20 +263,15 @@ impl Gremlin {
         Ok(())
     }
 
-    /// Remove only the persisted run identified by registry-checked authority.
+    /// Remove an inactive persisted run. The caller holds its ID lock.
     /// Loading cleanup commands does not initialize the execution runtime.
-    pub(in crate::executor) async fn remove_claimed(
-        claim: &InactiveRunClaim,
-        purge: bool,
-    ) -> Result<(), String> {
-        let id = claim.id();
+    pub(in crate::executor) async fn remove(id: &str, purge: bool) -> Result<(), String> {
         let mut gremlin = if purge {
-            Self::open_confirmed_claimed(claim)
+            Self::open_confirmed(id)
         } else {
-            Self::open_claimed(claim)
+            Self::open(id)
         }
         .map_err(|error| format!("gremlin {id}: {error}"))?;
-        claim.retire_workspace_authority();
         if !purge {
             if let Err(e) = gremlin.attach_clean_cmds() {
                 log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
@@ -320,7 +282,7 @@ impl Gremlin {
     }
 
     /// Populate an existing empty child workspace supplied by the caller;
-    /// parallel execution obtains it during claimed child construction by Gremlin.
+    /// parallel execution obtains it during child construction by Gremlin.
     ///
     /// `fork_cmds` controls how the workspace is populated:
     /// - `None` (default): `cp -r` the parent's workspace into the child's.

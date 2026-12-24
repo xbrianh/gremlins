@@ -1886,14 +1886,14 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let result = gremlin.run(None).await.into_outcome();
         assert_stage_failed(result, "feedback");
 
-        let claim = registry.claim_inactive_run(&id).await.unwrap();
-        let mut resumed = Gremlin::open_claimed(&claim).unwrap();
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let mut resumed = Gremlin::open(&id).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
         let cursor = resumed.saved_cursor().unwrap();
         assert_eq!(cursor["iteration"], 3);
-        resumed.admit_relaunch_claimed(&claim).unwrap();
+        resumed.admit_relaunch().unwrap();
         let result = resumed.run(None).await;
-        drop(claim);
+        drop(lock);
         assert_eq!(result.outcome().as_ref().unwrap(), &0);
         assert_feedback_artifacts(&result).await;
         // Completed iterations must not run again on resume.
@@ -2221,16 +2221,16 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             }})
         );
 
-        // Reset terminal state only on the newly claimed parent.
-        let retry_claim = registry.claim_inactive_run(&id).await.unwrap();
-        let mut resumed = Gremlin::open_claimed(&retry_claim).unwrap();
+        // Reset terminal state only on the reopened parent.
+        let retry_lock = registry.lock_inactive(&id).await.unwrap();
+        let mut resumed = Gremlin::open(&id).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
-        resumed.admit_relaunch_claimed(&retry_claim).unwrap();
+        resumed.admit_relaunch().unwrap();
         resumed.arrange_parallel_retry_running();
 
         // Resume the same structural occurrence: only "bad" runs again.
         let result = resumed.run(None).await.into_outcome();
-        drop(retry_claim);
+        drop(retry_lock);
         assert_stage_failed(result, "bad");
         let events = drain_events(&mut event_rx);
         assert_eq!(
@@ -2257,15 +2257,13 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         );
 
         // A fresh attempt still resumes the same structural occurrence.
-        let fresh_attempt_claim = registry.claim_inactive_run(&id).await.unwrap();
-        let mut resumed = Gremlin::open_claimed(&fresh_attempt_claim).unwrap();
+        let fresh_attempt_lock = registry.lock_inactive(&id).await.unwrap();
+        let mut resumed = Gremlin::open(&id).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
         resumed.arrange_parallel_retry_fresh_attempt();
-        resumed
-            .admit_relaunch_claimed(&fresh_attempt_claim)
-            .unwrap();
+        resumed.admit_relaunch().unwrap();
         let result = resumed.run(None).await.into_outcome();
-        drop(fresh_attempt_claim);
+        drop(fresh_attempt_lock);
         assert_stage_failed(result, "bad");
         let events = drain_events(&mut event_rx);
         let fresh_bad_id = bad_id;

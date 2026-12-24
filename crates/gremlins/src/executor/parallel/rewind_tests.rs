@@ -67,14 +67,14 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
 }
 
 #[tokio::test]
-async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
+async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
     let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
     let child_id = format!("{}.new", parent.id());
     let registry = parent.runtime_config.registry.as_ref().unwrap();
-    let claim = registry.claim_inactive_run(&child_id).await.unwrap();
+    let lock = registry.lock_inactive(&child_id).await.unwrap();
     let mut child = parent
         .fork_with_context(
-            &claim,
+            &child_id,
             parent.id().as_str(),
             "group",
             "target",
@@ -98,11 +98,9 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
         },
     });
     let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
-    child
-        .admit_fresh_child_claimed(&claim, "outer/group", Some(&seed))
-        .unwrap();
+    child.admit_fresh_child("outer/group", Some(&seed)).unwrap();
     let child = child
-        .prepare_rewind_child(seed, &claim)
+        .prepare_rewind_child(seed)
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
     // The retained checkout has been dropped when preparation returns.
@@ -110,20 +108,18 @@ async fn claimed_nonhistorical_rewind_retains_only_selected_binary_artifact() {
     child.assert_rewind_binary_checkout_retained().await;
     assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
     drop(child);
-    std::mem::drop(claim);
+    std::mem::drop(lock);
 }
 
 #[tokio::test]
 async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
     let registry = parent.runtime_config.registry.as_ref().unwrap();
-    let source_claim = registry
-        .claim_inactive_run(&format!("{}.old", parent.id()))
-        .await
-        .unwrap();
+    let source_id = format!("{}.old", parent.id());
+    let source_lock = registry.lock_inactive(&source_id).await.unwrap();
     let source = parent
         .fork_with_context(
-            &source_claim,
+            &source_id,
             parent.id().as_str(),
             "group",
             "target",
@@ -148,10 +144,10 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     .unwrap();
     let competing_rewind = source.competing_rewind(keep);
     let child_id = format!("{}.new", parent.id());
-    let claim = registry.claim_inactive_run(&child_id).await.unwrap();
+    let lock = registry.lock_inactive(&child_id).await.unwrap();
     let mut child = parent
         .fork_with_context(
-            &claim,
+            &child_id,
             parent.id().as_str(),
             "group",
             "target",
@@ -185,21 +181,11 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     // An independent rewind publishes a newer attempt under the same ID after
     // planning. Dispatch must still use the original pinned bindings.
     let assert_source_unchanged = competing_rewind.await;
-    let (assert_rejected, assert_admitted) = child.assert_rewind_admission_checkpoint();
-    let other_claim = registry
-        .claim_inactive_run(&format!("{}.other", parent.id()))
-        .await
-        .unwrap();
-    assert!(child
-        .admit_fresh_child_claimed(&other_claim, "outer/group", Some(&seed))
-        .is_err());
-    assert_rejected(&child);
-    child
-        .admit_fresh_child_claimed(&claim, "outer/group", Some(&seed))
-        .unwrap();
+    let (_, assert_admitted) = child.assert_rewind_admission_checkpoint();
+    child.admit_fresh_child("outer/group", Some(&seed)).unwrap();
     assert_admitted(&child);
     let child = child
-        .prepare_rewind_child(seed, &claim)
+        .prepare_rewind_child(seed)
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
     assert_ne!(AttemptPin::select(&child_id), child_attempt);
@@ -219,9 +205,9 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     assert_source_unchanged(&source);
     drop(child);
-    std::mem::drop(claim);
+    std::mem::drop(lock);
     drop(source);
-    drop(source_claim);
+    drop(source_lock);
 }
 
 #[tokio::test]
@@ -287,24 +273,22 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
         .expect("preparation reached physical copy");
         // Drop the owning future, not just a pinned reference or cancellation token.
         drop(scheduler);
-        let mut waiting = Box::pin(registry.claim_inactive_run(&id));
+        let mut waiting = Box::pin(registry.lock_inactive(&id));
         assert!(futures::poll!(&mut waiting).is_pending());
-        let unrelated = tokio::time::timeout(
-            Duration::from_secs(10),
-            registry.claim_inactive_run(&other_id),
-        )
-        .await
-        .expect("unrelated ID is not excluded")
-        .unwrap();
+        let unrelated =
+            tokio::time::timeout(Duration::from_secs(10), registry.lock_inactive(&other_id))
+                .await
+                .expect("unrelated ID is not excluded")
+                .unwrap();
         assert!(!registry.contains_run(&id).await);
         barrier.release();
-        let reclaimed = tokio::time::timeout(Duration::from_secs(10), &mut waiting)
+        let relocked = tokio::time::timeout(Duration::from_secs(10), &mut waiting)
             .await
-            .expect("physical copy releases the original waiting claimant")
+            .expect("physical copy releases the child's ID lock")
             .expect("cancelled preparation never launches the child");
         barrier.assert_binary_copy_completed();
         assert!(!registry.contains_run(&id).await);
-        drop(reclaimed);
+        drop(relocked);
         drop(unrelated);
     }
 }

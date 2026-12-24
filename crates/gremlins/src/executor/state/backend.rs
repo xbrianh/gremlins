@@ -3,9 +3,8 @@
 //! Acquisition is confined to the private `ownership` composition subtree;
 //! public `executor::state` and `executor::gremlin` paths are unchanged. State
 //! owns physical construction, resolver selection and handoff. Gremlin selects
-//! logical runs and retains authority behind named operations such as `open_claimed`,
-//! `put_claimed_artifact` and `remove_claimed`. The registry issues inactive claims;
-//! this visibility boundary neither reserves nor claims a run. Physical candidates
+//! logical runs and retains authority behind its own operations; run-ID exclusion
+//! belongs to the run registry, never to this boundary. Physical candidates
 //! carry no identity or winner policy. Ordinary resolution returns scoped ownership
 //! or a single-use default family request without capturing roots. Gremlin checks
 //! logical syntax before consuming that request; state independently checks physical

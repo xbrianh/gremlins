@@ -1,10 +1,10 @@
 //! The parallel fan-out / fan-in executor.
 //!
 //! [`run_parallel`] destructures a [`StageSpec::Parallel`], guards against
-//! already-completed groups, constructs each child under a registry-issued
-//! destination claim, and transfers that same claim and prepared worker through
-//! the issuing registry's awaited child launch so
-//! they appear in `gremlins ls` with live status, awaits completion via
+//! already-completed groups, constructs each child while holding the child's
+//! registry ID lock, and registers the prepared worker through the registry's
+//! child launch so they appear in `gremlins ls` with live status, awaits
+//! completion via
 //! [`LaunchResult::wait`], applies the group's
 //! [`ErrorPolicy`], merges artifacts from successful children into the parent
 //! registry, cleans up child worktrees (best-effort), and aggregates child
@@ -26,7 +26,8 @@ use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed, TerminalCursorObservation};
 use crate::executor::stage_boundary::stage_key;
-use crate::executor::supervisor::run_registry::{ChildStop, InactiveRunClaim};
+use crate::executor::state;
+use crate::executor::supervisor::run_registry::ChildStop;
 use crate::executor::supervisor::{self, LaunchResult};
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
@@ -125,7 +126,7 @@ pub(crate) async fn run_parallel(
     );
     run_join_commands(gremlin, group_name, join.as_ref(), &child_results).await;
     if group_error.is_none() {
-        finalize_group(gremlin, group_name, cursor_path, child_results).await?;
+        finalize_group(gremlin, cursor_path, child_results).await?;
     }
     match group_error {
         Some(err) => Err(err),
@@ -166,7 +167,7 @@ impl<'a> ParallelGroup<'a> {
         let group_name = self.name;
         let registry = &self.registry;
         // A recorded ID can have multiple outstanding waits; only its own wait
-        // retires a launch's stop authority. Recovered outcomes have no ticket.
+        // retires a launch's stop handle. Recovered outcomes have none.
         let mut active: HashMap<usize, ChildStop> = HashMap::new();
         let mut next_launch_key = 0;
         let mut futs = FuturesUnordered::new();
@@ -199,7 +200,7 @@ impl<'a> ParallelGroup<'a> {
                             "parallel branch '{child_name}' has invalid parent target '{child_id}'"
                         )));
                     }
-                    let claim = tokio::select! {
+                    let lock = tokio::select! {
                         biased;
                         _ = async {
                             match &gremlin.cancel_token {
@@ -207,20 +208,18 @@ impl<'a> ParallelGroup<'a> {
                                 None => std::future::pending::<()>().await,
                             }
                         } => return Err(RunError::Message("parallel group cancelled".into())),
-                        claim = registry.claim_inactive_run(&child_id) => claim.map_err(|()| {
+                        lock = registry.lock_inactive(&child_id) => lock.ok_or_else(|| {
                             RunError::Message(format!("child {child_id} is already running"))
                         })?,
                     };
-                    // Preparation's submitted storage work keeps exclusion after cancellation;
-                    // publication and registration retain only the original claim.
-                    let prepared = claim
-                        .scope_preparation(Box::pin(self.prepare_child(
-                            gremlin,
-                            entry,
-                            &claim,
-                            &child_name,
-                        )))
-                        .await?;
+                    // The child's ID lock is held through preparation and registration,
+                    // and by any detached storage work preparation leaves behind.
+                    let lock = Arc::new(lock);
+                    let prepared = state::contracts::storage_work_scope(
+                        lock.clone(),
+                        Box::pin(self.prepare_child(gremlin, entry, &child_id, &child_name)),
+                    )
+                    .await?;
                     match prepared {
                         PreparedChild::Completed(child) => {
                             self.publish_child_outputs(gremlin, &child, &child_name)
@@ -230,7 +229,7 @@ impl<'a> ParallelGroup<'a> {
                                 outcome: Ok(()),
                                 gremlin: Some(child),
                             });
-                            drop(claim);
+                            drop(lock);
                             continue;
                         }
                         PreparedChild::Terminal(child) => {
@@ -249,12 +248,11 @@ impl<'a> ParallelGroup<'a> {
                                     gremlin: Some(child),
                                 },
                             ));
-                            drop(claim);
+                            drop(lock);
                             break;
                         }
                         PreparedChild::Launch(child) => {
-                            let (launched, stop) =
-                                registry.launch_claimed_child(claim, *child).await?;
+                            let (launched, stop) = registry.launch_child(lock, *child).await;
                             let launch_key = next_launch_key;
                             next_launch_key += 1;
                             active.insert(launch_key, stop);
@@ -320,57 +318,51 @@ impl<'a> ParallelGroup<'a> {
         &self,
         gremlin: &Gremlin,
         entry: PendingChild<'_>,
-        claim: &InactiveRunClaim,
+        child_id: &str,
         child_name: &str,
     ) -> Result<PreparedChild, RunError> {
         let (definition, decision) = entry;
         match decision {
             Either::Left(seed) => self
-                .fork_child(gremlin, definition, seed, claim, child_name)
+                .fork_child(gremlin, definition, seed, child_id, child_name)
                 .await
                 .map(|child| PreparedChild::Launch(Box::new(child))),
-            Either::Right((_, completed)) => self.restore_child(gremlin, claim, completed).await,
+            Either::Right((_, completed)) => self.restore_child(gremlin, child_id, completed).await,
         }
     }
     async fn restore_child(
         &self,
         gremlin: &Gremlin,
-        claim: &InactiveRunClaim,
+        child_id: &str,
         completed: bool,
     ) -> Result<PreparedChild, RunError> {
-        let child_id = claim.id();
         let registry = &self.registry;
-        let mut child = Gremlin::open_claimed(claim)?;
+        let mut child = Gremlin::open(child_id)?;
         child.scripts = gremlin.scripts.clone();
         // Successful terminal runs normally have no cursor. Do not
         // initialize runtime or relaunch during publication recovery.
         if completed || child.has_published_success() {
-            return Ok(PreparedChild::Completed(
-                child.into_child_result(claim.issue_child_workspace_ticket()),
-            ));
+            return Ok(PreparedChild::Completed(child.into_child_result()));
         }
         child = child
-            .recover_resume_claimed(claim)
+            .recover_resume()
             .map_err(|error| error.into_child_error())?;
         if child.terminal_cursor_done() {
-            return Ok(PreparedChild::Terminal(
-                child.into_child_result(claim.issue_child_workspace_ticket()),
-            ));
+            return Ok(PreparedChild::Terminal(child.into_child_result()));
         }
         if !child.can_resume_parallel_child() {
             return Err(RunError::Message(format!(
                 "child {child_id} has no resume cursor"
             )));
         }
-        claim.retire_workspace_authority();
         child.install_config(gremlin.runtime_config.settings.clone());
         if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
-            child.apply_selection_claimed(claim, selection)?;
+            child.apply_selection(selection)?;
         }
         child.runtime_config.registry = Some(registry.clone());
         child.scripts = gremlin.scripts.clone();
         child.init_runtime(None).await?;
-        child.admit_relaunch_claimed(claim)?;
+        child.admit_relaunch()?;
         Ok(PreparedChild::Launch(Box::new(child)))
     }
     async fn fork_child(
@@ -378,17 +370,16 @@ impl<'a> ParallelGroup<'a> {
         gremlin: &Gremlin,
         definition: &dyn GremlinDefinition,
         seed: Option<RewindSeed>,
-        claim: &InactiveRunClaim,
+        child_id: &str,
         child_name: &str,
     ) -> Result<Gremlin, RunError> {
-        let child_id = claim.id();
         let group_name = self.name;
         let usage_scope = self.usage_scope;
         let fork = self.fork;
         let branch_path = branch_cursor_path(self.cursor_path, child_name);
         let mut child = gremlin
             .fork_with_context(
-                claim,
+                child_id,
                 gremlin.id().as_str(),
                 group_name,
                 child_name,
@@ -419,9 +410,9 @@ impl<'a> ParallelGroup<'a> {
                 ))),
             });
         }
-        child.admit_fresh_child_claimed(claim, &prefix, seed.as_ref())?;
+        child.admit_fresh_child(&prefix, seed.as_ref())?;
         if let Some(seed) = seed {
-            child = match child.prepare_rewind_child(seed, claim).await {
+            child = match child.prepare_rewind_child(seed).await {
                 Ok(successor) => successor,
                 Err((failed_child, error)) => {
                     let publication = failed_child.publish_setup_failure();
@@ -538,7 +529,6 @@ async fn run_join_commands(
 
 async fn finalize_group(
     gremlin: &Gremlin,
-    group_name: &str,
     cursor_path: &[String],
     child_results: Vec<ChildOutcome>,
 ) -> Result<(), RunError> {
@@ -546,7 +536,7 @@ async fn finalize_group(
     gremlin.finalize_parallel_group(cursor_path)?;
     for outcome in child_results {
         if let Some(child) = outcome.gremlin {
-            child.clean(group_name, &outcome.child_name).await;
+            child.clean().await;
         }
     }
     Ok(())
@@ -687,13 +677,13 @@ mod tests {
         ));
         let (child_id, assert_preserved) = gremlin.recorded_branch_preservation("bad");
         let registry = gremlin.runtime_config.registry.clone().unwrap();
-        let claim = registry.claim_inactive_run(&child_id).await.unwrap();
-        let child = Gremlin::open_claimed(&claim).unwrap();
+        let lock = registry.lock_inactive(&child_id).await.unwrap();
+        let child = Gremlin::open(&child_id).unwrap();
         let sentinel = child.workdir().unwrap().join("resume-sentinel");
         std::fs::write(&sentinel, "preserved").unwrap();
         damage(&child_id);
         drop(child);
-        drop(claim);
+        drop(lock);
 
         let error = run_group(&stage, &mut gremlin).await.unwrap_err();
         assert!(
@@ -1137,16 +1127,16 @@ mod tests {
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         let id = child_id(gremlin.id().as_str(), "group", 1, "writer");
-        let claim = registry.claim_inactive_run(&id).await.unwrap();
+        let lock = registry.lock_inactive(&id).await.unwrap();
         {
             let dispatch = run_group(&stage, &mut gremlin);
             tokio::pin!(dispatch);
             assert!(futures::poll!(&mut dispatch).is_pending());
             assert!(
                 GremlinView::from(&id).is_err(),
-                "preparation must wait for authority"
+                "preparation must wait for the child's ID lock"
             );
-            drop(claim);
+            drop(lock);
             let result = dispatch.await;
             assert!(result.is_ok(), "expected Ok, got {result:?}");
         }
@@ -1255,11 +1245,8 @@ mod tests {
                 CorrId::new().with_run(&parent),
             ))
             .unwrap();
-        let claim = registry
-            .claim_inactive_run(gremlin.id().as_str())
-            .await
-            .unwrap();
-        let (launched, _) = registry.launch_claimed_child(claim, gremlin).await.unwrap();
+        let lock = registry.lock_inactive(gremlin.id().as_str()).await.unwrap();
+        let (launched, _) = registry.launch_child(Arc::new(lock), gremlin).await;
         let ids = [&child, &grandchild];
         let paths = [&child_gate, &grandchild_gate];
         let mut injected = [false; 2];

@@ -25,7 +25,7 @@ impl Fixture {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            registry.claim_new_chat_for_test().await,
+            &registry.reserve_chat_id().await.unwrap(),
             &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
             sandbox.path(),
@@ -35,10 +35,10 @@ impl Fixture {
         .unwrap();
         let run_id = gremlin.id().to_string();
         if kind == "pipeline" {
-            gremlin.worker().arrange_pipeline_input_owner();
+            gremlin.arrange_pipeline_input_owner();
         }
         let gremlin = registry
-            .register_prepared_chat_for_test(gremlin, CancelToken::new())
+            .register_chat_for_test(gremlin, CancelToken::new())
             .await;
         let inputs = InputRegistry::default();
         let interactive = match (kind, registry.get_live_input(&run_id).await.unwrap()) {

@@ -11,7 +11,7 @@ the coordinating factory that creates a new TUI session.
 
 | File | Role |
 |---|---|
-| `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, spawns a session task (`SessionState` / `SessionTaskHandle`), moves an opaque registry-issued chat reservation into the session actor, reports its borrowed ID as `chat_run_id`, and starts the session listener. |
+| `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, spawns a session task (`SessionState` / `SessionTaskHandle`), reserves a chat run ID in the session actor, reports it as `chat_run_id`, and starts the session listener. |
 | `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, and `validate_launch_inputs`. |
 | `query.rs` | State inspection ops: `handle_status`, `handle_artifact` (read + write path), `handle_snapshot`. Shared live-first read-only view resolution lives in `supervisor/store.rs`. |
 | `model.rs` | TUI model configuration ops: `handle_model` (show/set/clear the TUI chat model override), `handle_chat_model` (read the effective chat model for a session), `handle_compact` (compact conversation history). |
@@ -35,88 +35,63 @@ shared writer.
 2. Resolves filepath source values relative to the project root
    (`resolve_filepath_source_values`).
 3. Loads the pipeline definition.
-4. Awaits `Gremlin::prepare_daemon`, receiving opaque `PreparedPipeline` with
-   worker and original pipeline claim inseparable. Gremlin owns validation,
-   candidate generation, collision retries, exclusive creation and assembly;
-   creation errors retain the `failed to create gremlin` response.
+4. Awaits `Gremlin::prepare_daemon`, receiving opaque `PreparedPipeline`, which
+   pairs the worker with its run-ID lock. Gremlin owns validation, candidate
+   generation, collision retries, exclusive creation and assembly; creation errors
+   retain the `failed to create gremlin` response.
 5. Passes the already escaped command and validated optional `RunLogLevel` to
    consuming `PreparedPipeline::save_options`. It calls `save_launch_options` on
    that worker; Gremlin owns schema, identity and checked exact-backing publication.
-   Control never receives storage, a claim or an extracted worker.
-6. On persistence failure, consumes the returned still-bound preparation with
-   awaited `cleanup_failed_options()` before the existing `failed to persist
-   launch options` response. Gremlin fixes purge internally under the original
-   claim's storage-work scope, retaining gate and allocation through submitted
-   work even if the waiter disappears. Neither failure activates policy, delivers
-   a receipt, emits an event or starts a task; cancellation adds no rollback or
-   detached launch.
+   Control never receives storage, the lock or an extracted worker.
+6. On persistence failure, consumes the returned preparation with awaited
+   `cleanup_failed_options()` before the existing `failed to persist launch
+   options` response; Gremlin purges and then releases the lock. Neither failure
+   activates policy, delivers a receipt, emits an event or starts a task;
+   cancellation adds no rollback or detached launch.
 7. Success alone yields opaque `ReadyPipeline`, consumed by
-   `RunRegistry::launch_ready_with_outcome`. Readiness stays intact while waiting
-   for the map; only a registry-private witness can unpack it. Checked top-level
-   insertion requires issuer, matching worker ID and vacant membership before
-   any `launch_common` effect. Failure returns an error without replacing or
-   cleaning an incumbent or reporting a successful ID.
+   `RunRegistry::launch_ready_with_outcome`, which hands worker and lock to
+   `launch_locked`. Insertion requires vacant membership before any
+   `launch_common` effect. Failure returns an error without replacing or cleaning
+   an incumbent or reporting a successful ID.
 8. Under the insertion write guard, synchronously activate policy, set up channels
    and the lossless prefix subscription, transfer terminal authority, spawn the
    go-gated task, insert membership and install the optional first-launch receipt.
-   Unlock, emit one correlated `RunStarted`, release original gate and fresh
-   allocation, then send go, with no intervening suspension. Cancellation while
-   waiting starts nothing. Launch and launch-wait share this ordering; never wait
-   for completion under exclusion or reacquire the same gate.
+   Unlock, emit one correlated `RunStarted`, release the ID lock, then send go,
+   with no intervening suspension. Cancellation while waiting starts nothing.
+   Launch and launch-wait share this ordering; never wait for completion while
+   holding the ID lock.
 
 ### Session chat creation
 
-`handle_create_session` allocates a non-cloneable `ChatReservation` from the
-shared `RunRegistry` and moves it into `SessionTaskHandle::reserve_chat_run_id`.
-The actor checks the issuing registry and owns the advertisement; replies contain
-only its string ID. Allocation creates no backing, ID gate or live membership.
-A private registry-local lifetime excludes fresh pipeline/chat allocation until
-last drop. Before each occupancy scan the registry subscribes a fresh transient
-set seeded with outstanding pipeline IDs; arriving pipeline reservations update
-all active sets atomically. Evidence survives release only for that scan, through
-all skips and awaits, then detaches on decision, failure, cancellation or unwind.
-Selection pins map absence before taking the short synchronous allocation lock;
-no coordinator lock spans a scan, wait, event or actor call.
+`handle_create_session` reserves a chat run ID with
+`RunRegistry::reserve_chat_id` and installs it with
+`SessionTaskHandle::reserve_chat_run_id`; replies contain the ID as
+`chat_run_id`. Reservation creates no backing, ID lock or live membership.
 Creation failure tears down the session and listener resources. Replacement drains
-old chat work before moving a newly issued reservation through
-`CompleteReplacement`; closed sessions reject installation.
+old chat work before installing a newly reserved ID through `CompleteReplacement`;
+closed sessions reject installation.
 
-Fresh launch selection, claimed construction and the single mailbox parking commit
-belong to `chat/` and `session_task`, not these handlers. Setup failure preserves
-an advertised reservation even after checkpoint creation. Bound attempts share
-its private allocation lifetime independently of their weak revocation peer, so
-unadvertised attempts still exclude pipelines after the reservation is dropped.
-Membership is installed before the last hold may disappear; unadvertised failure
-has no retry entitlement. Removal, retirement and
-teardown revoke it; closing the session prevents parking without itself discarding
-the advertisement.
+Fresh launch, construction and the single mailbox parking commit belong to
+`chat/` and `session_task`, not these handlers. Setup failure keeps the reserved
+ID even after checkpoint creation. Removal, retirement and teardown clear it.
 
-### Supplied-ID mutation admission
+### Supplied-ID mutation exclusion
 
 Snapshot, artifact put, resume (ordinary or stage), removal (including purge) and
-control stop use registry-owned busy-aware admission. During an authorized child
-join or cleanup, any caller targeting that child through these operations, not
-just the hook itself, can receive `gremlin {id} is busy with child workspace
-commands`. Requests already queued when the operation starts also reject the
-conflict, with no delayed execution after the error. The registry alone owns the
-exact gate, busy signal, queue and decision; handlers propagate its owned String
-error through the existing wire response, preserving distinct live diagnostics
-and validation order. Ordinary internal waiters still queue, and unrelated IDs
-are unaffected. This is same-registry protection, not cross-process coordination;
-read-only queries and artifact reads/exists do not use this admission.
+control stop take the run's ID lock in the registry for the whole operation (see
+"Run-ID exclusion" in `executor/AGENTS.md`). Handlers never take or receive the
+lock; they propagate the registry's owned String error through the existing wire
+response, preserving distinct live diagnostics and validation order. Read-only
+queries and artifact reads/exists take no lock.
 
 ### Stop flow
 
-`handle_stop` validates the ID first and awaits `RunRegistry::stop_for_control`.
-A busy admission failure returns `error_response` immediately, before taking a
-stop, persisted edits, dispatch, notification or scheduling work; it must not
-become absence, orphan handling or success. On successful admission, the handler
-retains the entire opaque guarded result through response construction,
+`handle_stop` validates the ID first and awaits `RunRegistry::stop_for_control`,
 borrowing only the live-or-persisted outcome. Reaping and events belong to the
-registry-owned stop task, not the wire caller. The registry owns one
-exact-ID gate across live removal or synchronous persisted stop and the reply; only
-failed map removal authorizes its same-gate inactive claim. Control never receives
-a claim or opens/interprets storage.
+registry-owned stop task, not the wire caller. The registry holds the ID lock
+across live removal or synchronous persisted stop; only failed map removal leads
+to `Gremlin::stop_orphan(id)` under that same lock. Control never opens or
+interprets storage.
 
 Before delivering a live outcome, the registry task reaps once using the exact
 captured model, even if empty, and emits one correlated `RunStopped` only on
@@ -124,15 +99,15 @@ successful publication. These effects survive cancellation of `handle_stop`.
 The handler only replies `stopping` for live success or returns the publication
 failure diagnostic without persisted fallback. Control targets the ID after
 waiting for any resume, without a pre-wait registration snapshot. Direct stops
-instead snapshot the exact registration before the gate; child cleanup uses a
+instead snapshot the exact registration before the ID lock; child cleanup uses a
 launch-bound `ChildStop` retaining the exact `aborted` Arc identity, separate from
 observation-only `LaunchResult`. Neither may stop a successor by ID. Parallel
-schedulers keep stop capabilities and retire completions by unique launch tickets,
+schedulers keep stop capabilities and retire completions by unique launch keys,
 not reused child IDs. A dropped
 waiter or cleanup-task failure never authorizes orphan handling. On absence, Gremlin's
-claimed operation owns raw terminal eligibility, identity validation and the
+orphan stop owns raw terminal eligibility, identity validation and the
 protected latest-object edit. Private Gremlin discovery requests only the editable
-checkpoint using that same inactive claim, selecting the greatest full physical
+checkpoint for that ID, selecting the greatest full physical
 key with an exactly matching raw string ID. It cannot yield a general store.
 Storage resolves scoped test ownership or supplies observations, then owns
 exclusion and atomic bytes, not ordinary winner policy. Terminal responses need
@@ -141,29 +116,28 @@ continuous writer protection through installation, without a second terminal
 decision, worker construction or recovery.
 Persisted terminal/marked replies and unknown/update errors are translated without
 live side effects. Session/global chat relinquishment and turn waits precede
-`handle_stop`, outside its ID gate, even when its later admission returns busy.
-Global control uses `stop_session_chat_gremlin` to revoke at the owning actor before
-gated stop.
+`handle_stop`, outside its ID lock. Global control uses `stop_session_chat_gremlin`
+to relinquish at the owning actor before stop.
 `handle_session_stop` first removes local ownership, takes the parked worker and
 drains the local turn. If removal found no local ownership, it invokes the same
 global helper using the daemon's actual shared `SessionRegistry`, then calls
-`handle_stop` exactly once. Thus a stop from another session also revokes a pending
-launch or advertised retry at its owner. Session IO carries that registry only for
+`handle_stop` exactly once. Thus a stop from another session also relinquishes a
+pending launch or reserved ID at its owner. Session IO carries that registry only for
 this lookup and still validates dispatcher session IDs. The helper snapshots
 session handles before awaits; neither session-map nor run-map locks cover turn
 waits or mailbox calls. Never move a turn-done wait into live stop cleanup or
-reacquire a gate already retained by the registry.
+reacquire an ID lock already held by the registry.
 
 ### Resume flow
 
 `handle_resume` only validates the ID, decodes the optional stage and typed
 `ResumeModelInput` (`Absent`/`Selection`/`Invalid`), calls
 `RunRegistry::resume_run`, and formats the returned stage or owned error. It
-neither initializes config nor opens storage, acquires claims or receives a
+neither initializes config nor opens storage, takes the ID lock or receives a
 writable Gremlin.
 
-The registry acquires one exact-ID `InactiveRunClaim` and rejects live membership
-before config/storage access. `Gremlin::prepare_resume_claimed` borrows it to own
+The registry takes the run's ID lock and rejects live membership before
+config/storage access. `Gremlin::prepare_resume(id, …)` owns
 config, recovery, one full expected-state snapshot, persisted eligibility,
 committed definition/model semantics, cursor validation and rewind planning.
 Invalid model input is rejected after eligibility; rewinds also validate the saved
@@ -184,20 +158,18 @@ compares plans. Storage's separate protected latest-attempt admission remains un
 the writer lock before replacement or hidden staging, including journal ordering,
 recorded identity, canonical namespace checks and numbering/exhaustion checks.
 Ordinary discovery and test registrations cannot replace those checks. Gremlin
-transfers resources directly to the returned backing's worker without reopening or awaiting after selection. The registry retains the
-unchanged claim through preparation and registry-private checked top-level
-insertion, shared with ready fresh admission. Resume adds no fresh allocation,
-options edit or first-launch receipt. Issuer, worker ID and vacancy are checked
-before live effects, never through a detached wrapper or lock reacquisition.
+transfers resources directly to the returned backing's worker without reopening or
+awaiting after selection. The registry holds the ID lock through preparation and
+`launch_locked` insertion, shared with ready fresh admission. Resume adds no
+options edit or first-launch receipt. Vacancy is checked before live effects.
 
 ### Removal flow
 
 `handle_rm` validates wire fields and calls `RunRegistry::remove_run`. The
-registry excludes membership under the exact ID lock, lends its checked
-`InactiveRunClaim` to Gremlin for cleanup, and publishes `RunRemoved` before
-releasing authority. Gremlin alone opens the claimed identity and loads clean
-commands without runtime initialization. The handler only formats the reply;
-it receives neither a writable run nor a claim.
+registry excludes membership under the ID lock, calls `Gremlin::remove(id, purge)`
+for cleanup, and publishes `RunRemoved` before releasing the lock. Gremlin alone
+opens the run and loads clean commands without runtime initialization. The handler
+only formats the reply; it receives neither a writable run nor the lock.
 
 ### Query path
 
@@ -227,20 +199,19 @@ locations. Listing performs no blob read, history replay, recovery, lock or writ
 
 `handle_snapshot` is a mutation: it validates the ID, initializes global config,
 and calls `RunRegistry::snapshot_run`. The registry excludes registered runs under
-one exact-ID inactive claim and transfers it to `Gremlin::snapshot_claimed`.
-Gremlin owns persisted eligibility, recorded source interpretation, and conditional
-publication against the whole expected state, retaining the claim throughout.
-The handler formats the returned path and byte count or error; it never opens
-writable backing, reads raw state, acquires claims, or publishes snapshots.
+the ID lock and calls `Gremlin::refresh_snapshot(id)`. Gremlin owns persisted
+eligibility, recorded source interpretation, and conditional publication against
+the whole expected state, with the lock held throughout. The handler formats the
+returned path and byte count or error; it never opens writable backing, reads raw
+state, takes the lock, or publishes snapshots.
 
 Artifact puts only decode
 wire fields and call `RunRegistry::put_artifact`, formatting its path or owned
-error string. The registry serializes by exact ID and rejects live membership
-before transferring a checked claim directly to `Gremlin::put_claimed_artifact`.
-Gremlin alone opens backing by that claim's identity, requires persisted `done`
-or `stopped` before checking the artifact spelling, parses the URI, and awaits
-publication with authority retained. The handler must not open stores, decide
-terminal eligibility, parse put URIs, or receive a write claim.
+error string. The registry takes the ID lock and rejects live membership before
+calling `Gremlin::put_finished_artifact(id, …)`. Gremlin alone opens backing for
+that ID, requires persisted `done` or `stopped` before checking the artifact
+spelling, parses the URI, and awaits publication with the lock held. The handler
+must not open stores, decide terminal eligibility, parse put URIs, or take the lock.
 
 ## Manual compaction
 
@@ -276,11 +247,10 @@ local-fallback explanation.
   path, whose registry operation rejects registered runs and whose Gremlin owner
   requires persisted `done` or `stopped` status; `handle_snapshot` also publishes
   state and requires those statuses).
-- **Stop revokes at the owner before taking the gate.** `handle_session_stop`
+- **Stop relinquishes at the owner before taking the ID lock.** `handle_session_stop`
   relinquishes locally, or uses `stop_session_chat_gremlin` against the actual
   shared session registry when the requesting session does not own the ID.
-  Global control uses the same helper. Pending attempts and advertised retries
-  are revoked before the single `handle_stop` call, including before registration.
+  Global control uses the same helper, before the single `handle_stop` call.
 - **Resume planning belongs to Gremlin.** Production resume uses cursor/history
   rewind planning, not the test-only `parallel_runtime_keys` helper.
 - **Model ops are session-scoped.** `handle_model` sets a global TUI config
@@ -295,8 +265,8 @@ local-fallback explanation.
 |---|---|
 | Add a new op handler | Add the function in the appropriate sub-module, re-export via `mod.rs`, wire in `supervisor/mod.rs::dispatch_op`. |
 | Change launch behavior / inputs | `control.rs::handle_launch`, `parse_stage_inputs`, `validate_launch_inputs` |
-| Change stop behavior | `control.rs::handle_stop` (wire only), `../run_registry.rs::RunRegistry::stop_for_control` (gate, membership and caller-independent live effects), `../../gremlin/orphan_stop.rs` (persisted policy); `stop_session_chat_gremlin` retains session retirement |
-| Change resume behavior | `control.rs::handle_resume` (wire only), `../run_registry.rs::RunRegistry::resume_run`, `../../gremlin/resume.rs::Gremlin::prepare_resume_claimed` |
+| Change stop behavior | `control.rs::handle_stop` (wire only), `../run_registry.rs::RunRegistry::stop_for_control` (ID lock, membership and caller-independent live effects), `../../gremlin/orphan_stop.rs` (persisted policy); `stop_session_chat_gremlin` retains session retirement |
+| Change resume behavior | `control.rs::handle_resume` (wire only), `../run_registry.rs::RunRegistry::resume_run`, `../../gremlin/resume.rs::Gremlin::prepare_resume` |
 | Change status output fields | `query.rs::handle_status` |
 | Change model resolution for TUI | `model.rs::handle_model`, `handle_chat_model` |
 | Change manual compaction | `model.rs::handle_compact` (eligibility and responses), `../../gremlin/compaction.rs` (worker operation) |

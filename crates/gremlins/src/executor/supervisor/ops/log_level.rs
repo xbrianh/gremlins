@@ -101,7 +101,7 @@ mod tests {
         let (shutdown, _rx) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            registry.claim_new_chat_for_test().await,
+            &registry.reserve_chat_id().await.unwrap(),
             &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
             project.path(),
@@ -112,9 +112,9 @@ mod tests {
         let id = gremlin.id().to_owned();
         let id = id.as_str();
         let pin = AttemptPin::select(id);
-        gremlin.worker().assert_attempt_pin(&pin);
+        gremlin.assert_attempt_pin(&pin);
         let gremlin = registry
-            .register_prepared_chat_for_test(gremlin, CancelToken::new())
+            .register_chat_for_test(gremlin, CancelToken::new())
             .await;
         gremlin.assert_attempt_pin(&pin);
         assert_eq!(

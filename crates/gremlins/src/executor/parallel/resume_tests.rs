@@ -106,10 +106,10 @@ async fn regression(nested: bool) {
     // Fork gives the parent the same durable definition/context snapshot as its children.
     let id = format!("{}.program", seed.id());
     let registry = seed.runtime_config.registry.clone().unwrap();
-    let claim = registry.claim_inactive_run(&id).await.unwrap();
+    let lock = registry.lock_inactive(&id).await.unwrap();
     let mut parent = seed
         .fork_with_context(
-            &claim,
+            &id,
             seed.id().as_str(),
             "fixture",
             "program",
@@ -121,7 +121,7 @@ async fn regression(nested: bool) {
         .await
         .unwrap();
     parent.cancel_token = Some(crate::clients::CancelToken::new());
-    let (launched, stop) = registry.launch_claimed_child(claim, parent).await.unwrap();
+    let (launched, stop) = registry.launch_child(Arc::new(lock), parent).await;
     until(|| {
         assert_eq!(launched.current_status().status, "running");
         count(root, "leaf") == 2
@@ -156,23 +156,13 @@ async fn regression(nested: bool) {
         &format!("{id}.fanout.2.done"),
     );
     assert_saved_child_index(&slow_id, 1);
-    let slow_claim = registry.claim_inactive_run(&slow_id).await.unwrap();
-    let claim = registry.claim_inactive_run(&id).await.unwrap();
-    let extra = Gremlin::open_claimed(&slow_claim).unwrap();
-    match extra.recover_resume_claimed(&claim) {
-        Ok(_) => panic!("recovery accepted another run's claim"),
-        Err(error) => assert!(matches!(
-            error.into_child_error(),
-            RunError::Message(message) if message == format!(
-                "resume recovery claim identity mismatch: worker {slow_id}, claim {id}"
-            )
-        )),
-    }
-    let mut reopened = Gremlin::open_claimed(&slow_claim).unwrap();
+    let slow_lock = registry.lock_inactive(&slow_id).await.unwrap();
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let mut reopened = Gremlin::open(&slow_id).unwrap();
     reopened.init_runtime(None).await.unwrap();
     assert_eq!(reopened.loop_iter, "1~rounds~2");
     drop(reopened);
-    drop(slow_claim);
+    drop(slow_lock);
     if !nested {
         before.assert_queued_unadmitted();
         assert!(GremlinView::from(&format!("{id}.fanout.2.queued")).is_err());
@@ -192,7 +182,7 @@ async fn regression(nested: bool) {
     ] {
         assert_eq!(count(root, name), expected, "before resume: {name}");
     }
-    let mut resumed = Gremlin::open_claimed(&claim).unwrap();
+    let mut resumed = Gremlin::open(&id).unwrap();
     resumed.assert_stopped_parallel_cursor(&before);
     let artifact_key = |ordinal: usize, name: &str| {
         let branch = if name == "done" { "done" } else { "slow" };
@@ -230,22 +220,14 @@ async fn regression(nested: bool) {
     };
     let completed_id = format!("{id}.fanout.2.done");
     let completed_revision = committed_revision(&completed_id);
-    let (assert_unchanged, assert_pinned) = resumed.assert_selection_definition_retained();
-    let original_override = resumed.model_override.clone();
-    let other_claim = registry.claim_inactive_run(&slow_id).await.unwrap();
-    assert!(resumed
-        .apply_selection_claimed(&other_claim, &selection)
-        .is_err());
-    assert_unchanged(&resumed);
-    assert_eq!(resumed.model_override, original_override);
-    drop(other_claim);
-    resumed.apply_selection_claimed(&claim, &selection).unwrap();
+    let (_, assert_pinned) = resumed.assert_selection_definition_retained();
+    resumed.apply_selection(&selection).unwrap();
     assert_pinned(&resumed, &selection);
     resumed.init_runtime(None).await.unwrap();
-    resumed.admit_relaunch_claimed(&claim).unwrap();
+    resumed.admit_relaunch().unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
     resumed.runtime_config.registry = Some(registry.clone());
-    let (launched, _) = registry.launch_claimed_child(claim, resumed).await.unwrap();
+    let (launched, _) = registry.launch_child(Arc::new(lock), resumed).await;
     let (terminal, finished) = tokio::time::timeout(Duration::from_secs(20), launched.wait())
         .await
         .expect("resumed parent did not complete");
@@ -400,10 +382,10 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
         .into_definition();
     let id = format!("{}.program", seed.id());
     let registry = seed.runtime_config.registry.clone().unwrap();
-    let initial_claim = registry.claim_inactive_run(&id).await.unwrap();
+    let initial_lock = registry.lock_inactive(&id).await.unwrap();
     let mut parent = seed
         .fork_with_context(
-            &initial_claim,
+            &id,
             seed.id().as_str(),
             "fixture",
             "program",
@@ -450,9 +432,9 @@ async fn resumed_parallel_child_keeps_the_resumes_settings() {
     .unwrap();
     let resume_settings = config::init_global().unwrap();
     drop(parent);
-    drop(initial_claim);
-    let claim = registry.claim_inactive_run(&id).await.unwrap();
-    let mut resumed = Gremlin::open_claimed(&claim).unwrap();
+    drop(initial_lock);
+    let _lock = registry.lock_inactive(&id).await.unwrap();
+    let mut resumed = Gremlin::open(&id).unwrap();
     resumed.install_config(resume_settings);
     resumed.init_runtime(None).await.unwrap();
     resumed.runtime_config.registry = seed.runtime_config.registry.clone();

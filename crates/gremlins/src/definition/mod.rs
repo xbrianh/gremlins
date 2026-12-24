@@ -191,7 +191,7 @@ pub trait GremlinDefinition: Send + Sync {
     /// Bake an overriding model spec into this provider so that
     /// [`default_model`](Self::default_model) returns it.
     ///
-    /// Called during claimed child construction when an effective model
+    /// Called during child construction when an effective model
     /// propagates from an enclosing group.
     fn with_model(&mut self, model: &ModelURI);
 

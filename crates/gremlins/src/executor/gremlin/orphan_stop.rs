@@ -1,10 +1,9 @@
-//! Persisted stop policy under the registry's exact inactive-run authority.
+//! Persisted stop policy for an inactive run whose ID lock the caller holds.
 
 use serde_json::{json, Value};
 
 use super::Gremlin;
 use crate::executor::state::{self, contracts::StateError};
-use crate::executor::supervisor::run_registry::InactiveRunClaim;
 
 pub(in crate::executor) enum PersistedStop {
     Unknown,
@@ -15,8 +14,8 @@ pub(in crate::executor) enum PersistedStop {
 }
 
 impl Gremlin {
-    pub(in crate::executor) fn stop_orphan_claimed(claim: &InactiveRunClaim) -> PersistedStop {
-        let backing = match super::discovery::editable(claim.id()) {
+    pub(in crate::executor) fn stop_orphan(id: &str) -> PersistedStop {
+        let backing = match super::discovery::editable(id) {
             Ok(Some(backing)) => backing,
             Ok(None) | Err(_) => return PersistedStop::Unknown,
         };
@@ -24,7 +23,7 @@ impl Gremlin {
             .read_snapshot()
             .and_then(|snapshot| snapshot.decode_object())
         {
-            if initial.get("id").and_then(Value::as_str) != Some(claim.id()) {
+            if initial.get("id").and_then(Value::as_str) != Some(id) {
                 return PersistedStop::Unknown;
             }
             match initial.get("status").and_then(Value::as_str) {
@@ -37,7 +36,7 @@ impl Gremlin {
         let update = || -> Result<PersistedStop, StateError> {
             let edit = backing.begin_edit()?;
             let mut checkpoint = edit.snapshot().decode_object()?;
-            if checkpoint.get("id").and_then(Value::as_str) != Some(claim.id()) {
+            if checkpoint.get("id").and_then(Value::as_str) != Some(id) {
                 return Ok(PersistedStop::Unknown);
             }
             checkpoint.insert("status".into(), json!("stopped"));

@@ -155,7 +155,7 @@ fn memory_competition_and_failed_successor_retain_predecessors() {
 }
 
 #[test]
-fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_handles() {
+fn memory_rewind_publishes_complete_successors_without_rebinding_old_handles() {
     use crate::artifacts::uri::Uri;
     use std::future::Future;
     use std::task::Poll;
@@ -222,7 +222,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 let reservation = source.reserve_checkpoint_writer().await.unwrap();
                 let (shutdown, _receiver) = tokio::sync::watch::channel(false);
                 let registry = Arc::new(RunRegistry::new(shutdown));
-                let claim = registry.claim_inactive_run(&id).await.unwrap();
+                let lock = registry.lock_inactive(&id).await.unwrap();
 
                 let (destination, requested) =
                     prepare_rewind_destination(&expected, &expected, None).unwrap();
@@ -249,8 +249,8 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 );
 
                 let reset = state::scoped_resume_write_failure(Some("metadata"));
-                let failed = Gremlin::prepare_resume_claimed(
-                    &claim,
+                let failed = Gremlin::prepare_resume(
+                    &id,
                     Some("work".into()),
                     ResumeModelInput::Selection("openai/true".into()),
                 )
@@ -277,8 +277,8 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                 assert_eq!(read_definition(reopened.as_ref()), original_definition);
                 assert_eq!(FINISHED_SLOT.read(reopened.as_ref()).unwrap(), b"original");
 
-                let (worker, stage, _) = Gremlin::prepare_resume_claimed(
-                    &claim,
+                let (worker, stage, _) = Gremlin::prepare_resume(
+                    &id,
                     Some("work".into()),
                     ResumeModelInput::Selection("openai/true".into()),
                 )
@@ -422,7 +422,7 @@ fn claimed_memory_rewind_publishes_complete_successors_without_rebinding_old_han
                         .unwrap(),
                     edited
                 );
-                drop(claim);
+                drop(lock);
                 drop(memory);
             });
     });

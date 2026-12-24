@@ -258,14 +258,14 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
     let id = gremlin.id().to_string();
     gremlin.arrange_running_resume();
     let (registry, _shutdown) = spawn_test_actor().await;
-    let resume_claim = registry.claim_inactive_run(&id).await.unwrap();
+    let resume_lock = registry.lock_inactive(&id).await.unwrap();
     let request = json!({"id": id});
     let mut stop = std::pin::pin!(supervisor::handle_stop(&request, &registry));
     let first_poll = futures::poll!(&mut stop);
 
     registry
-        .launch_fixture(
-            resume_claim,
+        .launch_locked(
+            resume_lock,
             gremlin,
             "wait".into(),
             None,
@@ -376,16 +376,15 @@ async fn chat_finish_closes_log_and_removes_exact_policy() {
     let (registry, _shutdown) = spawn_test_actor().await;
     let parent = format!("chat-policy-{}", state::token_hex(8));
     let id = format!("{parent}.child");
-    let claim = registry.claim_inactive_run(&id).await.unwrap();
-    let gremlin = crate::executor::gremlin::Gremlin::arrange_claimed_dotted_chat_log_policy(
-        &claim,
+    let gremlin = crate::executor::gremlin::Gremlin::arrange_dotted_chat_log_policy(
+        &id,
         &super::model("openai/true"),
         &sandbox.join("project"),
     );
     gremlin.arrange_saved_warn();
     events::set_run_log_level(&parent, RunLogLevel::Debug);
     let gremlin = registry
-        .register_existing_chat_for_test(claim, gremlin, crate::clients::cancel::CancelToken::new())
+        .register_chat_for_test(gremlin, crate::clients::cancel::CancelToken::new())
         .await;
     assert_eq!(events::run_log_level(&id), RunLogLevel::Warn);
     let expected = probe(&id, false, false);

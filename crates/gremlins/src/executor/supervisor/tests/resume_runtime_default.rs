@@ -83,8 +83,8 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         .is_none());
 
     let (registry, _shutdown) = spawn_test_actor().await;
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut original = Gremlin::open_claimed(&claim).unwrap();
+    let lock = registry.lock_inactive(ID).await.unwrap();
+    let mut original = Gremlin::open(ID).unwrap();
     original.install_config(settings);
     assert!(original.model_override.is_none());
     original.init_runtime(None).await.unwrap();
@@ -98,7 +98,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     );
     assert_eq!(original.status_view().model, CONFIGURED);
     drop(original);
-    drop(claim);
+    drop(lock);
     let parent_state = parent.read_checkpoint();
     let parent_definition = parent.read_alias().unwrap();
     assert!(
@@ -120,8 +120,8 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry).await;
 
-    let claim = registry.claim_inactive_run(ID).await.unwrap();
-    let mut worker = Gremlin::open_claimed(&claim).unwrap();
+    let lock = registry.lock_inactive(ID).await.unwrap();
+    let mut worker = Gremlin::open(ID).unwrap();
     let pin = AttemptPin::select(ID);
     worker.assert_attempt_pin(&pin);
     pin.assert_model_selection(REPLACEMENT, REPLACEMENT, &json!({"acceptance":"keep"}));
@@ -178,7 +178,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         assert_eq!(attempts, 1, "ordinary resume must not fork");
     }
     drop(worker);
-    drop(claim);
+    drop(lock);
 }
 
 #[tokio::test]

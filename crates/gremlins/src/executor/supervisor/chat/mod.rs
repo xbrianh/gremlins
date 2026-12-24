@@ -460,33 +460,34 @@ async fn spawn_fresh_chat_gremlin(
     env: &HashMap<String, String>,
     cfg: Arc<config::Config>,
 ) -> Result<ChatGremlinHandle, Value> {
-    let attempt = match session_task
-        .select_chat_attempt()
+    let id = match session_task
+        .chat_launch_id()
         .await
         .map_err(|()| error_response("session closed"))?
     {
-        Some(attempt) => attempt,
+        Some(id) => id,
         None => {
-            let reservation = registry
+            let id = registry
                 .reserve_chat_id()
                 .await
                 .map_err(|error| error_response(&error))?;
-            session_task
-                .bind_chat_attempt(reservation)
-                .await
-                .map_err(|()| error_response("session closed"))?
+            if !session_task.reserve_chat_run_id(id.clone()).await {
+                return Err(error_response("session closed"));
+            }
+            id
         }
     };
-    let claimed = registry
-        .claim_chat_attempt(attempt)
+    // A concurrent launch of the same session chat registers it first.
+    let lock = registry
+        .lock_inactive(&id)
         .await
-        .map_err(|()| error_response("session closed"))?;
-    let gremlin = Gremlin::init_chat(claimed, chat_model, system_prompt, project_root, env, cfg)
+        .ok_or_else(|| error_response("session closed"))?;
+    let gremlin = Gremlin::init_chat(&id, chat_model, system_prompt, project_root, env, cfg)
         .map_err(|error| error_response(&error))?;
     if session_task.is_closed().await {
         return Err(error_response("session closed"));
     }
-    let handle = spawn_chat_gremlin(gremlin, Arc::clone(registry), session_task.clone())
+    let handle = spawn_chat_gremlin(gremlin, lock, Arc::clone(registry), session_task.clone())
         .await
         .ok_or_else(|| error_response("session closed"))?;
     // Ownership is registered by `spawn_chat_gremlin` as part of parking.

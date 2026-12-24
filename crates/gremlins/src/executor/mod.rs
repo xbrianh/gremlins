@@ -4,14 +4,13 @@
 //! two children, publicly available as `executor::gremlin` and `executor::state`.
 //! [`state`] owns physical construction, observations, resolver selection and
 //! handoff; [`gremlin`] owns logical run selection and retains backing authority.
-//! Callers use named claimed operations such as `open_claimed`, `put_claimed_artifact`
-//! and `remove_claimed`; the registry alone issues the inactive claim. Visibility
-//! is not a reservation or claim, and views and projections remain read-only.
+//! Mutating a run requires a writable [`gremlin::Gremlin`], opened or created only
+//! while holding that run ID's lock in the run registry; views and projections
+//! remain read-only. See "Run-ID exclusion" in `executor/AGENTS.md`.
 //!
 //! [`gremlin`] owns the [`gremlin::Gremlin`] handle — id validation, environment resolution,
-//! fresh launch, claimed reopening, and claimed child construction. Parallel
-//! retains the destination claim through setup and hands it with the prepared
-//! worker to the issuing registry for registration. [`run`] owns the sequential
+//! fresh launch, reopening, and child construction. Parallel holds the child's ID
+//! lock through setup and registration. [`run`] owns the sequential
 //! run loop that walks a definition's stages and drives each
 //! one through its guard, scope, and bail bookkeeping.
 

@@ -264,26 +264,23 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
         Err(resp) => return resp,
     };
 
-    let stopped = match registry.stop_for_control(id).await {
-        Ok(stopped) => stopped,
-        Err(error) => return error_response(&error),
-    };
-    match stopped.outcome() {
+    match registry.stop_for_control(id).await {
         ControlStop::Live(StoppedRun::Published { .. }) => {
             ok_response(serde_json::json!({"id": id, "status": "stopping"}))
         }
-        ControlStop::Live(StoppedRun::PublicationFailed { message, .. }) => error_response(message),
-        ControlStop::Persisted(PersistedStop::AlreadyDone | PersistedStop::AlreadyStopped) => {
-            let status = match stopped.outcome() {
-                ControlStop::Persisted(PersistedStop::AlreadyDone) => "done",
-                _ => "stopped",
-            };
-            ok_response(serde_json::json!({
-                "id": id,
-                "status": status,
-                "message": "already terminal"
-            }))
+        ControlStop::Live(StoppedRun::PublicationFailed { message, .. }) => {
+            error_response(&message)
         }
+        ControlStop::Persisted(PersistedStop::AlreadyDone) => ok_response(serde_json::json!({
+            "id": id,
+            "status": "done",
+            "message": "already terminal"
+        })),
+        ControlStop::Persisted(PersistedStop::AlreadyStopped) => ok_response(serde_json::json!({
+            "id": id,
+            "status": "stopped",
+            "message": "already terminal"
+        })),
         ControlStop::Persisted(PersistedStop::MarkedStopped) => ok_response(serde_json::json!({
             "id": id,
             "status": "stopped",

@@ -860,22 +860,6 @@ plus `GREMLIN_WORKDIR` and
 whether a failing child fails the group. A recipe with several expanded stages
 becomes one sequence child when called directly under a parallel block.
 
-A child can be resumed independently while its parent waits for siblings. That
-ownership transfer revokes the old parent's workspace authority, even after the
-resumed execution finishes: stale joins warn and skip that child without changing
-the group outcome. After successful durable group finalization, cleanup obtains
-fresh authorization for each retained child; a successful join does not authorize
-later cleanup. Stale cleanup skips all teardown, including the closed marker and
-cleanup commands. Failed groups and failed finalization never clean children.
-During an authorized join or cleanup, any caller targeting that child through
-the daemon with snapshot, stop, resume (including stage resume), rm (including
-purge), or artifact put can receive `gremlin {id} is busy with child workspace
-commands`, rather than waiting for the command to finish. This includes the hook
-itself; unrelated child IDs remain independent. Ordinary internal waiters still
-queue on the child's gate. This protection is local to the shared run registry,
-not cross-process coordination; launch-bound stop authority is separate from
-workspace authority.
-
 ### Reusable stages
 
 A recipe is `.gremlins/stages/<name>.gremlin.md` with a header and a stage tree.

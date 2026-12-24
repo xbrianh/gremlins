@@ -26,7 +26,7 @@ async fn launch_rejects_failed_options_write_before_registration() {
     let (shutdown, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        registry.claim_new_chat_for_test().await,
+        &registry.reserve_chat_id().await.unwrap(),
         &crate::model_uri::ModelURI::parse("openai/true").unwrap(),
         "helpful",
         &sandbox.join("project"),
@@ -35,9 +35,8 @@ async fn launch_rejects_failed_options_write_before_registration() {
     )
     .unwrap();
     let id = gremlin.id().to_owned();
-    let (gremlin, claim) = gremlin.into_fixture_parts();
-    let claim = registry.adopt_pipeline_claim_for_test(claim).unwrap();
-    let preparation = Gremlin::arrange_pipeline_preparation_for_test(gremlin, claim);
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let preparation = Gremlin::arrange_pipeline_preparation_for_test(gremlin, lock);
     let cleanup = log_policy_fixture::block_launch_options_write(&id);
     let response = launch_initialized_with_outcome(
         &registry,

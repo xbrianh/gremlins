@@ -39,29 +39,33 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
 use crate::definition::ChatDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind};
-use crate::executor::gremlin::{Gremlin, PreparedChat};
+use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
 
 use super::super::chat_handle::ChatGremlinHandle;
 use super::super::error_response;
 use super::super::prompt_msg::{PromptMsg, WakeDecision};
-use super::super::run_registry::{RunRegistry, StoppedRun};
+use super::super::run_registry::{IdLock, RunRegistry, StoppedRun};
 use super::super::session_task::SessionTaskHandle;
 use super::turn_runner::{TurnRunner, TurnRunnerCfg};
 use super::{ok_response, CurrentTurn};
 
-/// Commit a prepared chat and hand its accepted prompt channel to one driver.
-/// The handoff task owns the decision independently of the requesting waiter.
+/// Commit a fresh chat and hand its accepted prompt channel to one driver.
+/// The handoff task owns the decision, and the chat's ID lock, independently
+/// of the requesting waiter.
 pub(in crate::executor::supervisor) async fn spawn_chat_gremlin(
-    prepared: PreparedChat,
+    gremlin: Gremlin,
+    lock: IdLock,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
-    let (handle, prompt_rx) = chat_channel(prepared.id().to_owned());
-    let decision = session_task.commit_fresh_chat(prepared, handle.clone())?;
+    let (handle, prompt_rx) = chat_channel(gremlin.id().to_string());
+    let decision = session_task.commit_fresh_chat(gremlin, handle.clone())?;
     let (result, received) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        if decision.await.unwrap_or(false) {
+        let accepted = decision.await.unwrap_or(false);
+        drop(lock);
+        if accepted {
             start_chat_driver(&handle, registry, session_task, prompt_rx);
             let _ = result.send(Some(handle));
         } else {
@@ -78,19 +82,19 @@ pub(super) async fn spawn_redriven_chat_gremlin(
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
     let (handle, prompt_rx) = chat_channel(gremlin.id().to_string());
-    let (redriven, cleanup) = registry
-        .redrive_chat_gremlin(handle.id.clone(), gremlin, handle.cancel.clone())
+    let gremlin = registry
+        .redrive_chat_gremlin(&handle.id, gremlin, handle.cancel.clone())
         .await?;
     let (result, received) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         if session_task
-            .park_redriven_chat(redriven, handle.clone())
+            .park_redriven_chat(gremlin, handle.clone())
             .await
         {
             start_chat_driver(&handle, registry, session_task, prompt_rx);
             let _ = result.send(Some(handle));
         } else {
-            cleanup.stop().await;
+            registry.stop_run(&handle.id).await;
             let _ = result.send(None);
         }
     });
@@ -643,12 +647,11 @@ mod tests {
             registry.clone(),
             None,
         );
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        assert!(session.reserve_chat_run_id(reservation).await);
-        let attempt = session.select_chat_attempt().await.unwrap().unwrap();
-        let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
+        let chat_id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+        let lock = registry.lock_inactive(&chat_id).await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            claimed,
+            &chat_id,
             &model,
             "",
             tmp.path(),
@@ -656,7 +659,7 @@ mod tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
         let (_client, server) = tokio::net::UnixStream::pair().unwrap();
@@ -692,12 +695,11 @@ mod tests {
             registry.clone(),
             None,
         );
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        assert!(session.reserve_chat_run_id(reservation).await);
-        let attempt = session.select_chat_attempt().await.unwrap().unwrap();
-        let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
+        let chat_id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+        let lock = registry.lock_inactive(&chat_id).await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            claimed,
+            &chat_id,
             &model,
             "",
             tmp.path(),
@@ -705,7 +707,7 @@ mod tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let first = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
         let mut parked = session.take_gremlin(&first.id).await.unwrap();
@@ -796,12 +798,11 @@ mod tests {
             registry.clone(),
             None,
         );
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        assert!(session.reserve_chat_run_id(reservation).await);
-        let attempt = session.select_chat_attempt().await.unwrap().unwrap();
-        let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
+        let chat_id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+        let lock = registry.lock_inactive(&chat_id).await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            claimed,
+            &chat_id,
             &model,
             "",
             tmp.path(),
@@ -809,7 +810,7 @@ mod tests {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let first = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
         registry.stop_run(&first.id).await.unwrap();
@@ -846,12 +847,11 @@ mod tests {
             registry.clone(),
             None,
         );
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        assert!(session.reserve_chat_run_id(reservation).await);
-        let attempt = session.select_chat_attempt().await.unwrap().unwrap();
-        let claimed = registry.claim_chat_attempt(attempt).await.unwrap();
+        let chat_id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+        let lock = registry.lock_inactive(&chat_id).await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            claimed,
+            &chat_id,
             &model,
             "",
             tmp.path(),
@@ -860,11 +860,10 @@ mod tests {
         )
         .unwrap();
         let registration = gremlin
-            .worker()
             .register_invocation("stale-execution", "chat-0001", "agent")
             .expect("register stale invocation");
         drop(registration);
-        gremlin.worker().assert_active_invocations(
+        gremlin.assert_active_invocations(
             serde_json::json!({
                 "stale-execution": {
                     "stage": "chat-0001",
@@ -874,10 +873,9 @@ mod tests {
             .as_object()
             .unwrap(),
         );
-        let assert_invocations_absent =
-            gremlin.worker().bind_active_invocations_absence_assertion();
+        let assert_invocations_absent = gremlin.bind_active_invocations_absence_assertion();
 
-        let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
 

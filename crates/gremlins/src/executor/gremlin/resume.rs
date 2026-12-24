@@ -1,10 +1,10 @@
-//! Resume planning and publication under registry-owned inactive-run authority.
+//! Resume planning and publication for an inactive run whose ID lock the caller holds.
 
 use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{history, stage_errors, validate_gremlin_id, Gremlin, InactiveRunClaim};
+use super::{history, stage_errors, validate_gremlin_id, Gremlin};
 use crate::config;
 use crate::definition::{ResolvedModelSelection, StaticDefinition};
 use crate::executor::checkout::Checkout;
@@ -69,14 +69,14 @@ pub(in crate::executor) enum ResumeModelInput {
     Invalid,
 }
 
-pub(in crate::executor) struct ClaimedRecoveryError(RecoveryFailure);
+pub(in crate::executor) struct ResumeRecoveryError(RecoveryFailure);
 
 enum RecoveryFailure {
     Recovery(String),
     Worker(RunError),
 }
 
-impl ClaimedRecoveryError {
+impl ResumeRecoveryError {
     fn into_resume_error(self, id: &str) -> String {
         match self.0 {
             RecoveryFailure::Recovery(error) => {
@@ -177,43 +177,25 @@ impl Gremlin {
         crate::executor::rewind::recorded_child_seed(snapshot, bindings, path).await
     }
 
-    /// Recover an unstarted persisted worker under borrowed inactive-run authority.
-    pub(in crate::executor) fn recover_resume_claimed(
-        self,
-        claim: &InactiveRunClaim,
-    ) -> Result<Self, ClaimedRecoveryError> {
-        if claim.id() != self.id.as_str() {
-            return Err(ClaimedRecoveryError(RecoveryFailure::Worker(
-                RunError::Message(format!(
-                    "resume recovery claim identity mismatch: worker {}, claim {}",
-                    self.id,
-                    claim.id()
-                )),
-            )));
-        }
+    /// Recover an unstarted persisted worker. The caller holds its ID lock.
+    pub(in crate::executor) fn recover_resume(self) -> Result<Self, ResumeRecoveryError> {
         let recovery = Self::recover_checkpoint(self.state.as_ref())
-            .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Recovery(error.to_string())))?;
+            .map_err(|error| ResumeRecoveryError(RecoveryFailure::Recovery(error.to_string())))?;
         match recovery {
             state::contracts::CheckpointRecovery::Clean => Ok(self),
             state::contracts::CheckpointRecovery::Recovered => {
+                let id = self.id.to_string();
                 drop(self);
-                Self::open_claimed(claim)
-                    .map_err(|error| ClaimedRecoveryError(RecoveryFailure::Worker(error)))
+                Self::open(&id).map_err(|error| ResumeRecoveryError(RecoveryFailure::Worker(error)))
             }
         }
     }
 
-    /// Publish an inherited resolved selection on this claimed worker's backing.
-    pub(in crate::executor) fn apply_selection_claimed(
+    /// Publish an inherited resolved selection on this worker's backing.
+    pub(in crate::executor) fn apply_selection(
         &mut self,
-        claim: &InactiveRunClaim,
         selection: &ResolvedModelSelection,
     ) -> Result<(), RunError> {
-        if claim.id() != self.id.as_str() {
-            return Err(RunError::Message(
-                "child selection claim identity mismatch".into(),
-            ));
-        }
         let expected = history::read_planning_state(self.state.as_ref()).map_err(|error| {
             RunError::Message(format!(
                 "gremlin {}: failed to read planning state: {error}",
@@ -262,19 +244,13 @@ impl Gremlin {
 
     /// Consume an unstarted predecessor only after atomic publication selects
     /// its successor. Failure leaves the exact predecessor with its owner.
-    async fn rewind_claimed(
+    async fn rewind(
         self,
-        claim: &InactiveRunClaim,
         expected: &serde_json::Map<String, Value>,
         planned: &serde_json::Map<String, Value>,
         keys: &[String],
         replacement: Option<&[u8]>,
     ) -> Result<Self, (Box<Self>, String)> {
-        assert_eq!(
-            self.id.as_str(),
-            claim.id(),
-            "rewind claim identity mismatch"
-        );
         assert!(
             !self.is_daemon_run,
             "rewind after terminal authority transfer"
@@ -367,13 +343,7 @@ impl Gremlin {
     pub(in crate::executor) async fn prepare_rewind_child(
         self,
         seed: RewindSeed,
-        claim: &InactiveRunClaim,
     ) -> Result<Self, (Box<Self>, RunError)> {
-        assert_eq!(
-            self.id.as_str(),
-            claim.id(),
-            "rewind child claim identity mismatch"
-        );
         let RewindSeed(seed) = seed;
         // Capture nonhistorical inputs before promoting the child's backing.
         let retained = if seed.source_snapshot.is_none() {
@@ -421,7 +391,7 @@ impl Gremlin {
         fields.insert("progress_history_complete".into(), true.into());
         // Fork the new child's backing, never the historical source's.
         let successor = self
-            .rewind_claimed(claim, &expected, &fields, &[], None)
+            .rewind(&expected, &fields, &[], None)
             .await
             .map_err(|(child, error)| (child, RunError::Message(error)))?;
         let imported: Result<(), RunError> = async {
@@ -482,17 +452,15 @@ impl Gremlin {
         Ok(())
     }
 
-    /// Prepare and publish a resume without releasing the caller's claim.
-    /// The caller retains authority through worker launch.
-    pub(in crate::executor) async fn prepare_resume_claimed(
-        claim: &InactiveRunClaim,
+    /// Prepare and publish a resume. The caller holds the ID lock through launch.
+    pub(in crate::executor) async fn prepare_resume(
+        id: &str,
         requested_stage: Option<String>,
         model: ResumeModelInput,
     ) -> Result<(Gremlin, String, String), String> {
-        let id = claim.id();
         config::init_global().map_err(|error| format!("failed to load config: {error}"))?;
-        let mut gremlin = Self::open_claimed(claim).map_err(|e| format!("gremlin {id}: {e}"))?;
-        if gremlin.is_chat_for_claimed_resume() {
+        let mut gremlin = Self::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        if gremlin.is_chat_for_resume() {
             return Err(format!(
                 "gremlin {id} is a chat gremlin and cannot be resumed"
             ));
@@ -506,7 +474,7 @@ impl Gremlin {
                 .map_err(|error| error.to_string())?,
         );
         gremlin = gremlin
-            .recover_resume_claimed(claim)
+            .recover_resume()
             .map_err(|error| error.into_resume_error(id))?;
         gremlin.install_config(Arc::clone(&cfg));
 
@@ -588,10 +556,8 @@ impl Gremlin {
             // Old-timeline publications are no longer reachable. Historical
             // positions and provenance remain available for subsequent rewinds.
             rewind_state.remove("published_outputs");
-            claim.retire_workspace_authority();
             gremlin = gremlin
-                .rewind_claimed(
-                    claim,
+                .rewind(
                     &expected_state,
                     &rewind_state,
                     &keys,
@@ -619,7 +585,6 @@ impl Gremlin {
                     .clone()
                 })
                 .unwrap_or_default();
-            claim.retire_workspace_authority();
             super::publication::resume(
                 gremlin.state.as_ref(),
                 &expected_state,

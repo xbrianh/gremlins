@@ -214,18 +214,6 @@ pub(super) fn log_reader(sandbox: &Sandbox) -> Gremlin {
     gremlin
 }
 
-pub(super) fn other_log_reader(sandbox: &Sandbox) -> Gremlin {
-    GremlinBuilder::new([])
-        .stub()
-        .id("gr-other-reader")
-        .assemble(
-            state::unseeded_other_reader(sandbox),
-            None,
-            crate::config::project_root(),
-            RuntimeConfig::default(),
-        )
-}
-
 pub(in crate::executor) struct LargeLimits<'a> {
     sandbox: &'a Sandbox,
     prepared: state::PreparedLimits<'a>,

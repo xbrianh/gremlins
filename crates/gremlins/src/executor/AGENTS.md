@@ -26,25 +26,25 @@ retains backing authority. Backend creation, writable/editable resolution and
 confirmed-opening capture are confined to this subtree, including fixture
 extractors. Catalogue and summary observations remain read-only.
 
-Executor callers use named claimed operations such as `Gremlin::open_claimed`,
-`Gremlin::put_claimed_artifact` and `Gremlin::remove_claimed`, not raw backend acquisition.
-The registry still issues the unique inactive claim; visibility alone is neither
-a reservation nor a claim. Views and projection consumers need no new claims.
+Executor callers mutate a run only through a writable `Gremlin`, never raw backend
+acquisition, and open or create one only while holding that run's ID lock (see
+[Run-ID exclusion](#run-id-exclusion)). Views and projections are read-only and
+take no lock.
 
 ## File map
 
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
-| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open_claimed`/`fork_with_context` constructors. Also `GremlinConfig` (ephemeral vs persistent backing), runtime configuration, and private checkpoint scalar interpretation. Deferred runtime operations live in `gremlin/runtime.rs`. |
+| `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open`/`fork_with_context` constructors. Also `GremlinConfig` (ephemeral vs persistent backing), runtime configuration, and private checkpoint scalar interpretation. Deferred runtime operations live in `gremlin/runtime.rs`. |
 | `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
-| `gremlin/launch.rs` | Shared standalone/daemon pipeline validation, candidate generation, exclusive creation and worker assembly; opaque paired pipeline preparation and options readiness; `Gremlin::init_chat` consumes a chat-specific claimed attempt and returns an opaque prepared chat without a worktree or serialized definition. Both own initial state and progress. |
+| `gremlin/launch.rs` | Shared standalone/daemon pipeline validation, candidate generation, exclusive creation and worker assembly; opaque paired pipeline preparation and options readiness; `Gremlin::init_chat` creates a chat worker for a reserved ID without a worktree or serialized definition. Both own initial state and progress. |
 | `gremlin/runtime.rs` | `prepare_run`, deferred resume position, definition/environment loading and runtime installation; worker-owned bootstrap eligibility and skip guards. |
 | `gremlin/primitives.rs` | Worker-owned model/client selection and agent/exec checkout preparation on the exact retained backing. |
 | `gremlin/conversations.rs` | Worker-owned chat/pipeline conversation scope, fresh-slot reset, restore, delta/replacement persistence and cancellation policy. |
 | `gremlin/bootstrap_outputs.rs` | Private bootstrap output checkout preparation, substitution aliases, regular-file validation and import on the worker's backing. |
-| `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume_claimed`, `Gremlin::prepare_resume_claimed` and `Gremlin::apply_selection_claimed`: consuming claimed recovery, resume planning, claimed child selection publication, ordinary resume publication, and protected successor publication. |
-| `gremlin/fork.rs` | Claimed child construction deriving destination identity from registry authority, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
+| `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume`, `Gremlin::prepare_resume` and `Gremlin::apply_selection`: consuming recovery, resume planning, child selection publication, ordinary resume publication, and protected successor publication. |
+| `gremlin/fork.rs` | Child construction for a destination ID whose lock the caller holds, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
@@ -108,10 +108,8 @@ and `clear_scratchpad`, not an owner or path getter.
 `Gremlin` owns its validated identity paired with its backing for the worker's
 lifetime. `Gremlin::id() -> &GremlinId` lends that fixed value for observation;
 it grants neither mutation nor authority to open a run. Validation proves ID
-syntax only. Writable reopen requires a registry-issued `InactiveRunClaim`;
-the registry alone owns claims, gate exclusion and live registration identity.
-Parallel child selection and event/client consumers borrow the worker's identity,
-while child construction derives destination identity from its existing claim.
+syntax only. A writable worker is opened or created only under the run's ID lock
+(see [Run-ID exclusion](#run-id-exclusion)); the ID is a plain string.
 
 - `Gremlin::init` validates before reserving a fresh pipeline identity through
   executor-only `state::create_first_entry`. Storage validates the component and
@@ -122,81 +120,50 @@ while child construction derives destination identity from its existing claim.
   Persistent candidates use two-byte random tokens; ephemeral candidates use
   eight-byte tokens with process-local uniqueness and no disk reservation.
 - Daemon fresh pipelines use async `Gremlin::prepare_daemon`, not standalone
-  `init`. Gremlin validates first and supplies each generated candidate to
-  `RunRegistry::claim_pipeline_candidate`. The registry rejects known allocation
-  collisions before waiting, obtains the original exact inactive claim, then
-  atomically rechecks and installs fresh allocation exclusion. Live/allocation
-  collisions draw again. Only a `PipelineClaim`-derived ID reaches exclusive
-  creation; `AlreadyExists` releases that candidate before retry, other I/O errors
-  preserve their diagnostic. Both entry points share post-reservation assembly.
-  `PreparedPipeline` privately pairs the worker and original claim; consuming
-  `save_options` alone creates `ReadyPipeline`. Failure returns the still-bound
-  preparation for control to await consuming `cleanup_failed_options()`. Gremlin
-  fixes purge internally and uses the original claim's storage-work scope so
-  submitted work retains both gate and allocation if its waiter
-  disappears. Dropping an abandoned preparation destroys its worker before its
-  protections; no cancellation path launches or rolls back a created entry.
-  Only the registry's construction witness can unpack readiness for admission.
+  `init`. Gremlin validates first, then for each generated candidate takes the
+  registry's `lock_inactive` ID lock; a live candidate draws again. Only a locked
+  ID reaches exclusive creation; `AlreadyExists` releases that candidate before
+  retry, other I/O errors preserve their diagnostic. Both entry points share
+  post-reservation assembly. `PreparedPipeline` pairs the worker with its ID lock;
+  consuming `save_options` alone creates `ReadyPipeline`. Failure returns the
+  preparation for control to await consuming `cleanup_failed_options()`, which
+  purges before releasing the lock. No cancellation path launches or rolls back a
+  created entry.
 - `state::occupied_families(prefix)` strictly observes occupied physical families,
   including empty attempts and linked directories, without reading checkpoints.
   Only root-open `NotFound` means empty; iterator and qualifying metadata errors
   propagate. This is separate from discovery and exclusive first-entry creation.
   Storage keeps paths and attempt-name parsing private; callers own ID policy.
-- `Gremlin::init_chat` consumes a non-cloneable `ClaimedChatAttempt` issued by
-  the reservation's registry, plus resolved model, prompt, project root,
-  environment and config. It checks authorization immediately before synchronous
-  initialization, derives and validates identity from the claim, initializes
-  progress and writes persistent state before runtime-config snapshot, model-client
-  validation and scratchpad preparation. Late failure retains the checkpoint and
-  releases exclusion without rollback or terminal publication.
-  Success returns `PreparedChat`, inseparably pairing the worker with that same
-  authority, allocation lifetime and original ID gate. Only a registry-constructed witness can unpack
-  it in production. Gremlin creates no reservation, worktree or definition snapshot.
-  The session actor alone commits fresh registration and synchronous parking with
-  the matching persistent handle; its registry-only parking lease retains both
-  membership and the original gate until that mutation ends. A session-only witness
-  authorizes attempt binding and production fresh registration. No ID string or
-  general inactive claim substitutes for chat construction authority.
-  Non-driver fixtures use `claim_new_chat_for_test` or consume a genuine reservation
-  with `claim_chat_reservation_for_test`, then initialize and register the opaque
-  preparation with `register_prepared_chat_for_test`. Already-existing workers use
-  `register_existing_chat_for_test` with a matching inactive claim. Session-driver
-  fixtures exercise the actor's real attempt/commit path; test-only existing-ID
-  seeding does not grant fresh construction or parking authority.
-- Executor callers reopen a writable worker with `Gremlin::open_claimed(&claim)`
-  for internal cleanup/recovery and claimed operations. The caller holds a
-  registry-issued `InactiveRunClaim` for that exact inactive run; the claim
-  supplies the ID. Read-only `GremlinView::from(id)` needs no claim; external
-  land checkouts use `LandPreparation::open`. External writable construction
-  starts a fresh run with `Gremlin::init`.
-- Executor-only claimed child construction borrows the destination's
-  registry-issued `InactiveRunClaim` before any setup and derives its sole child
-  identity from that claim. The child inherits the parent's artifacts and
+- `Gremlin::init_chat(id, …)` takes a chat ID reserved by
+  `RunRegistry::reserve_chat_id`, plus resolved model, prompt, project root,
+  environment and config; the caller holds that ID's lock. It initializes progress
+  and writes persistent state before runtime-config snapshot, model-client
+  validation and scratchpad preparation. Late failure retains the checkpoint
+  without rollback or terminal publication. Gremlin creates no worktree or
+  definition snapshot. The session actor alone commits fresh registration and
+  parking; the chat's ID lock is held until that commit is decided. Tests register
+  existing chat workers with `register_chat_for_test`, which takes the lock itself.
+- Executor callers reopen a writable worker with `Gremlin::open(id)` under that
+  ID's lock. Read-only `GremlinView::from(id)` takes no lock; external land
+  checkouts use `LandPreparation::open`. External writable construction starts a
+  fresh run with `Gremlin::init`.
+- Executor-only child construction (`fork_with_context`) runs while the caller
+  holds the destination ID's lock. The child inherits the parent's artifacts and
   environment and receives a fresh workspace, with explicit model/task context.
-  After fork commands,
-  parallel passes the existing claim, derived model prefix and optional rewind
-  seed to `Gremlin::admit_fresh_child_claimed`. Gremlin validates claim identity
-  before backing access, recovers deferred initialization cleanup once, and checks
-  one checkpoint's worker identity, running status and committed definition.
-  One version-matched replacement records bootstrap admission and prefix together,
-  preserving all other fields. Conflicts and errors fail without retry, seeding,
-  parent cursor entry or registration. This fresh admission creates no journal or
-  marker edit; it is distinct from recovered-child relaunch admission below.
-  The same non-cloneable claim remains held through commands, admission, rewind
-  handoff and parent branch entry. Parallel runs all fresh or restored preparation,
-  including awaited setup-failure cleanup, inside the borrowed claim's
-  `scope_preparation` operation. Only the original mutex guard is privately shared
-  as an opaque storage lifetime: that hold cannot identify, open, register or stop
-  a worker. Cancellation drops preparation normally but does not unlock the ID
-  until the claim and all submitted-work holds are gone. The cancellation-biased
-  claim wait is unchanged. The scope ends before completed-child publication or
-  registration; only the original claim protects those steps. Parallel transfers
-  the prepared worker or rewind successor and original owned claim directly to
-  the issuing registry's awaited child launch; registration hands exclusion to
-  live membership before completion is awaited. Workers and launch tickets carry
-  no preparation hold.
+  After fork commands, parallel passes the derived model prefix and optional rewind
+  seed to `Gremlin::admit_fresh_child`, which recovers deferred initialization
+  cleanup once and checks one checkpoint's worker identity, running status and
+  committed definition. One version-matched replacement records bootstrap
+  admission and prefix together, preserving all other fields. Conflicts and errors
+  fail without retry, seeding, parent cursor entry or registration. This fresh
+  admission creates no journal or marker edit; it is distinct from recovered-child
+  relaunch admission below. Parallel holds the child's ID lock through commands,
+  admission, rewind handoff, parent branch entry and `launch_child` registration,
+  and shares it with detached storage work as an opaque `storage_work_scope`
+  lifetime, so a cancelled preparation keeps the ID locked until that work ends.
+  The cancellation-biased lock wait is unchanged.
 
-Construction is cheap on purpose: `init`/`open_claimed` only populate identity
+Construction is cheap on purpose: `init`/`open` only populate identity
 and paths. Definition loading, input registration and environment resolution
 are deferred to `Gremlin::init_runtime` in `gremlin/runtime.rs`.
 The run body calls `Gremlin::prepare_run` first to establish logging, clear stale
@@ -319,15 +286,14 @@ for nothing to compact, or an owned error. The supervisor owns session selection
 eligibility and interrupted checks, then awaits guarded reinsertion once on every
 ordinary operation result before constructing the wire response.
 
-### Claimed resume
+### Resume
 
-`RunRegistry::resume_run` acquires one exact-ID `InactiveRunClaim` and rejects
-live membership before config or storage access. It lends the claim to
-`Gremlin::prepare_resume_claimed` and transfers it through registry-private
-checked top-level insertion. Fresh ready admission uses that same insertion;
-resume adds no fresh allocation, options edit or first-launch receipt. Issuer,
-fixed worker ID and vacant membership are checked under the insertion write guard
-before any live effect. No detached wrapper or claim reacquisition intervenes.
+`RunRegistry::resume_run` takes the run's ID lock and rejects live membership
+before config or storage access. It calls `Gremlin::prepare_resume(id, …)` and
+hands the worker and lock to `launch_locked`, the same checked top-level insertion
+fresh ready admission uses; resume adds no options edit or first-launch receipt.
+Vacant membership is rechecked under the insertion write guard before any live
+effect.
 
 Gremlin owns global/overlay config, persisted opening and recovery, then captures
 one checked full expected-state snapshot via private `gremlin/history` on its
@@ -378,16 +344,15 @@ The private Gremlin publication child alone unpacks the returned opaque envelope
 admits the source using shared identity/winner policy and consumes its single-use
 storage placement. Storage never compares plans or
 interprets source outputs for this publication. Explicit rewind consumes an
-unstarted worker under the borrowed exact-ID claim and constructs a distinct
+unstarted worker under the caller's ID lock and constructs a distinct
 worker only around the backing returned
 by successful successor publication. Without an intervening await, it moves
 runtime resources without reopening by ID, releases predecessor state, and starts
 with empty accounting, no log, no transferred completion and no cached cursor.
 The same private transition owns child seeding; no worker can swap backing.
-The original claim remains unchanged through preparation, successor handoff and
-registration.
+The ID lock is held through preparation, successor handoff and registration.
 Only the registry receives the prepared writable Gremlin; handlers receive a stage or
-owned error, never a claim, store or writable handle.
+owned error, never a lock, store or writable handle.
 
 With an expectation, the private Gremlin publication owner acquires one read-only
 checkpoint observation and retains its owned raw snapshot and required prefix
@@ -528,9 +493,8 @@ or continues cleanup after a failure. Both successful pending paths return
 clean without a gate, and namespace acquisition wraps its real protected namespace.
 
 Ordinary resume and recorded parallel child restoration request a usable worker
-through `Gremlin::recover_resume_claimed`, consuming an unstarted persisted worker
-under a borrowed claim. Gremlin rejects a claim ID mismatch before storage access
-and recovers once on the exact retained backing. Mandatory
+through `Gremlin::recover_resume`, consuming an unstarted persisted worker opened
+under the caller's ID lock, and recovers once on the exact retained backing. Mandatory
 `StateStore::begin_checkpoint_recovery` returns opaque, noncloneable
 `ProtectedRecovery`, not an observation or public finish operation. Only the
 private authorization child unpacks it and drives Gremlin's synchronous decision
@@ -539,7 +503,7 @@ Dropping an unconsumed handoff grants no authority and performs no settlement.
 `Clean` means no outstanding publication evidence and returns the same worker;
 `Recovered` means
 evidence was settled (including unmatched targets) and invalidates prior observations.
-Gremlin drops that worker before one `open_claimed` under the same claim,
+Gremlin drops that worker before one `open` under the same ID lock,
 transferring no stale fields. Storage supplies physical evidence and settlement
 operations, never run-field interpretation or worker reopening.
 Recovery or reopen failure returns no worker and never retries. Private
@@ -550,15 +514,14 @@ and fresh admission require successful settlement before reading their retained
 backing; neither outcome permits switching it. Refresh does not request recovery
 before publication; observer reads do not recover.
 
-Parallel owns scheduling, not worker invalidation; the registry alone creates
-claims and owns exclusion. Parallel child recovery keeps the same inactive-run
-claim through preparation and registration. Completed/published children skip
+Parallel owns scheduling, not worker invalidation; the registry owns ID locks.
+Parallel child recovery holds the child's ID lock through preparation and
+registration. Completed/published children skip
 recovery; terminal cursor checks inspect the returned worker. Completed and
 terminal children return without relaunch admission.
 After recovery and config installation, parallel supplies the parent's already resolved
-selection and borrowed claim to `Gremlin::apply_selection_claimed`. Gremlin rejects a
-claim ID mismatch before any read, then validates the worker's string ID in one
-materialized state observation before selecting its archived definition. It uses
+selection to `Gremlin::apply_selection`. Gremlin validates the worker's string ID
+in one materialized state observation before selecting its archived definition. It uses
 that same observation for pinned reads and conditional publication on the exact
 retained backing, never reopening by ID or reading the definition alias. Complete
 serialized selection equality returns without publication or override changes.
@@ -569,8 +532,7 @@ supplies a complete successor. Storage owns locked exact-version comparison,
 journaling and durable marker removal. Errors do not retry and prevent runtime
 initialization and dispatch. No selection leaves this path unchanged.
 Only after successful runtime initialization does parallel ask the retained worker
-for `Gremlin::admit_relaunch_claimed`. Gremlin checks the claim against its actual
-identity before storage access, then durably deletes the finished marker on its
+for `Gremlin::admit_relaunch`, which durably deletes the finished marker on its
 exact retained backing. Any deletion failure, including sync failure after visible
 removal, blocks launch immediately: no probe, retry, rollback or reopen. This
 admission is separate from journaled resume publication and marker invalidation.
@@ -616,13 +578,13 @@ typed log level together before registration. For daemon launches,
 `PreparedPipeline::save_options` owns this mutation and yields readiness only on
 success. Control owns parsing, escaping and awaiting the returned preparation's
 consuming `cleanup_failed_options()` before the persistence-error reply; Gremlin
-fixes purge internally under the original claim's scope, retaining gate and
-allocation through submitted storage work even if the waiter disappears.
-Control never extracts worker or claim.
-`RunRegistry::launch_ready_with_outcome` retains the preparation intact while
-waiting for the map, then checks authority and vacancy before activating persisted
-policy. Setup, membership and optional receipt installation have no suspension;
-unlock precedes one correlated `RunStarted`, exclusion release and go. `Gremlin::save_model_label` receives the final
+fixes purge internally and releases the ID lock only after cleanup. Control never
+extracts the worker or lock.
+`RunRegistry::launch_ready_with_outcome` unpacks readiness into the worker and ID
+lock and calls `launch_locked`, which checks vacancy under the map write guard
+before activating persisted policy. Setup, membership and optional receipt
+installation have no suspension; unlock precedes one correlated `RunStarted`,
+ID-lock release and go. `Gremlin::save_model_label` receives the final
 resolved string (including empty) from runtime installation or admitted chat at
 the existing publication point. Model selection remains with those callers.
 
@@ -1180,7 +1142,7 @@ the worker accounting cut, and the parallel fixture's branch completion. Output
 publication, cleanup and terminal-marker ordering are unchanged. Entry stays at
 dispatch's existing fresh-frame, sequence-position and guarded-admission points;
 fresh entry does not imply admission or bypass a guard. Parallel dispatch enters
-only missing branches at exact branch coordinates, and records the claimed child
+only missing branches at exact branch coordinates, and records the locked child
 ID only after fork commands, admission and rewind seeding succeed. Checkpoint
 retries never repeat scheduling, commands or cleanup.
 
@@ -1283,7 +1245,7 @@ temporary root through lock handoff or abandoned file disposal. Separate source,
 child and hidden-successor writer groups do not provide destination exclusion.
 Nonhistorical retained-input import nests the checkout owner inside the exclusion
 scope, keeping temporary sources until import and its last physical copy finish.
-Neither scope grants mutation admission: original claims, leases and all existing
+Neither scope grants mutation admission: the run-ID lock, leases and all existing
 post-lock checks remain mandatory.
 Companion checkpoint publication checks cancellation after the writer lock and
 before mutation, never between companions or before the final checkpoint once
@@ -1344,25 +1306,45 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
 interactive handle, and exclusive `TerminalOwner`).
-`RunRegistry::claim_inactive_run(id)` on the owning `Arc` grants an exact-ID
-`InactiveRunClaim` after excluding live membership under the ID mutex. The registry
-alone constructs this non-cloneable token, retaining its issuing registry privately.
-Raw ID locks cannot authorize reconstruction. Control stop uses
-`RunRegistry::stop_for_control`, which uses busy-aware admission to one exact-ID
-gate before live removal. A child workspace busy error returns immediately through
-`error_response`, without removal, persisted edits, dispatch or notification.
-Session/global chat relinquishment and turn draining still precede `handle_stop`,
-outside the gate. An admitted removed run follows the existing terminal-owner
-cleanup path. Only failed removal proves inactivity: the registry binds that
-same gate and issuing Arc into an `InactiveRunClaim` and synchronously lends it to
-`Gremlin::stop_orphan_claimed`. No second lookup or gate acquisition intervenes.
-The registry-owned live stop task completes reaping and success notification
-before delivering its result, even if the wire caller disappears. The opaque
-result retains the original gate through response construction and exposes only
-a borrowed outcome.
+Control stop uses `RunRegistry::stop_for_control`, which takes the run's ID lock
+before live removal. Session/global chat relinquishment and turn draining precede
+`handle_stop`, outside the lock. A removed live run follows the existing
+terminal-owner cleanup path. Only failed removal proves inactivity: still holding
+the same lock, the registry calls `Gremlin::stop_orphan(id)`. The registry-owned
+live stop task completes reaping and success notification before delivering its
+result, even if the wire caller disappears, and holds the ID lock until then.
+
+#### Run-ID exclusion
+
+Concurrency between writers of one run is protected at the run-ID level and
+nowhere finer. The rules:
+
+- Mutating a run requires a writable `Gremlin`. Views (`GremlinView`) and
+  projections are read-only and take no lock.
+- A writable `Gremlin` is opened (`Gremlin::open`) or created (fresh launch,
+  chat, child fork) only while holding that ID's lock. `RunRegistry` keeps one
+  `tokio::sync::Mutex` per run ID: `acquire_id_lock(id)` waits for it,
+  `lock_inactive(id)` waits for it and then requires the run not to be live, and
+  `IdLock` is the guard. Registration (`launch_locked`, `launch_child`,
+  `register_chat`) hands exclusion over to live membership; the lock is then
+  released.
+- Detached storage work that may outlive its caller (a cancelled parallel child
+  preparation) keeps the lock alive by sharing it through `storage_work_scope`.
+- Cross-process exclusion is the daemon's `executor.lock` (`socket.rs`); there is
+  one daemon, so one registry, per state root.
+- Join and cleanup of a finished parallel child take no lock, as do registered
+  runs' own writes: the live worker is the only writer while it is registered.
+
+Do not add claim, lease, ticket, reservation, generation or "authority" types on
+top of this, nor per-operation busy signals. A branch once grew thousands of lines
+of such machinery (inactive-run claims, chat attempts and revocations, workspace tickets
+and busy rejection, allocation holds) that protected nothing the ID lock did not
+already protect, and it introduced a deadlock that needed more machinery to fix.
+If a new race appears, first check that the writer holds a `Gremlin` opened under
+the ID lock; widen what the lock covers before inventing a finer-grained one.
 
 Persisted stop constructs no worker. Gremlin requests only an editable checkpoint
-through private discovery using the same inactive claim identity, observes raw
+through private discovery under the same ID lock, observes raw
 state forgivingly, and accepts literal `done`/`stopped` only with a matching string
 ID, without acquiring a writer lock. Otherwise storage acquires continuous writer
 protection and strictly rereads the existing image; Gremlin validates identity,
@@ -1370,13 +1352,13 @@ changes only `status` and `ended_at` on that latest object, and consumes the edi
 Gremlin owns ordinary selection; storage owns exclusion and exact-byte atomic
 installation, without a durability promise, recovery or initialization. No marker, replay, reap or live
 notification belongs to persisted stop; control only translates its typed result.
-`Gremlin::open_claimed(&claim)` owns lazy writable reconstruction; read-only views
-and fresh creation remain separate. Callers keep the worker inside the claim's
-operation, including recovery reloads under the same claim. Snapshot, removal,
-artifact publication and resume retain authority through publication, teardown
-notification or awaited registration. Claimed purge alone selects through
-`state::open_candidates`: Gremlin confirms an unambiguous, nonempty string `id`
-matching the claim in each raw checkpoint, then requests a consuming handoff.
+`Gremlin::open(id)` owns lazy writable reconstruction; read-only views and fresh
+creation remain separate. Callers keep the worker inside the ID lock's scope,
+including recovery reloads. Snapshot, removal, artifact publication and resume
+hold the lock through publication, teardown notification or awaited registration.
+Purge alone selects through `state::open_candidates`: Gremlin confirms an
+unambiguous, nonempty string `id` matching the requested ID in each raw
+checkpoint, then requests a consuming handoff.
 Disk revalidates the original observation before reading its base once through the
 retained pin; absent, unreadable or malformed base is empty only for this opening.
 Gremlin merges that base with the already accepted raw object once and immediately
@@ -1390,8 +1372,8 @@ evidence is not a payload snapshot: later binding and payload lookups remain liv
 under the pin. It reconstructs from the untouched accepted object without another
 selection or lossy history materialization. Definition revision and cleanup inputs are read
 through the handed-off pinned store; unsafe archive or script ancestry reads warn
-and suppress commands, without initializing the runtime. Ordinary claimed opens
-retain their existing selection and history reads.
+and suppress commands, without initializing the runtime. Ordinary opens retain
+their existing selection and history reads.
 
 Teardown marks `closed` first, runs best-effort cleanup commands with scripts and
 checkout alive, then removes workspace and persistent scratchpad. Purge finally
@@ -1400,24 +1382,23 @@ independently confirms each checkpoint before consuming conditional removal.
 Storage owns physical identities and no-follow descriptor traversal; Gremlin owns
 identity policy. Ambiguous, linked, stale, foreign, or unreadable entries remain,
 with daemon warnings; one failure does not hide other confirmed attempts.
-Non-purge cleanup never enumerates deletion candidates. The inactive claim stays
-held through teardown and the single `RunRemoved` notification; rejected selection
+Non-purge cleanup never enumerates deletion candidates. The ID lock stays held
+through teardown and the single `RunRemoved` notification; rejected selection
 produces no teardown or removal event.
 
-Parallel callers hold it through preparation
-and `launch_claimed_child(claim, gremlin)` registration, or through completed-child
-publication when no launch is needed. Launch consumes the claim and checks both
-the Gremlin identity and issuing registry. Claim acquisition is a cancellable
-wait; parallel callers must keep it responsive to parent cancellation. Standalone
-parallel groups use the same registry for claiming and launching, including nested
-children. Registration transfers exclusion to live membership; release the claim
-before waiting for child completion.
+Parallel callers hold the child's ID lock through preparation and
+`launch_child(lock, gremlin)` registration, or through completed-child publication
+when no launch is needed. Lock acquisition is a cancellable wait; parallel callers
+must keep it responsive to parent cancellation. Standalone parallel groups use the
+same registry for locking and launching, including nested children. Registration
+transfers exclusion to live membership; the lock is released before waiting for
+child completion.
 Pipeline launch acquires the run-map write lock before any `launch_common`
 effects. Under that single guard it synchronously activates persisted policy,
 sets up channels and the lossless run-prefix subscription, transfers terminal
 authority, spawns the go-gated task, inserts membership and installs the optional
 first-launch receipt. There is no await after acquiring the lock in this launch
-path. Unlock, emit `RunStarted`, release the child claim (if any), then send go.
+path. Unlock, emit `RunStarted`, release the ID lock, then send go.
 Do not split setup, spawn, insertion or receipt installation across lock scopes.
 
 `handle_run_finished` acquires the map write lock and removes the winning entry,
@@ -1426,21 +1407,21 @@ resolution. It releases the lock before publishing terminal `RunState` and the
 terminal bus event; observers cannot see an inactive gap before persistence.
 Terminal-publication failure yields a failed receipt, stopped watch state and
 one failure event. Direct `stop_run` and retirement snapshot the registration's
-fresh `aborted` Arc under a short map read before waiting for the ID gate.
+fresh `aborted` Arc under a short map read before waiting for the ID lock.
 Child stop/reap instead retains a launch-bound `ChildStop` issued at insertion,
 carrying that exact `aborted` Arc identity, separate from observation-only
-`LaunchResult`; it must not rediscover authority by ID at cleanup time. After
-waiting for the gate, removal requires `Arc::ptr_eq` under one map write.
+`LaunchResult`; it must not rediscover the registration by ID at cleanup time.
+After waiting for the lock, removal requires `Arc::ptr_eq` under one map write.
 Cancel tokens may change within a registration; neither they nor the aborted
 boolean value identify it. Initial direct absence and stale child capabilities
 are no-ops; disappearance or replacement never permits stopping a successor or
 inspecting disk.
-Control alone targets the ID after waiting for resume, using its original gate
-without a snapshot or reacquisition; only its failed removal permits orphan stop.
+Control alone targets the ID after waiting for its lock, without a snapshot or
+reacquisition; only its failed removal permits orphan stop.
 
 Winning removal registers one unit of private in-flight work under the map write
 lock. With no subsequent await, it releases the map, marks aborted, cancels the
-installed token, aborts the executor and transfers the handle, exact gate and
+installed token, aborts the executor and transfers the handle, ID lock and
 registry lifetime to a registry-owned Tokio task. That task joins the executor
 (recording non-cancellation join errors), admitted producers and background
 commands, flushes accounting, reads the current recorded model and consumes
@@ -1455,17 +1436,16 @@ Launch-bound `ChildStop` cleanup reaps once on either winning live publication o
 retirement reap once on either outcome and emit one correlated `RunStopped` only
 for `Published`. The task performs these fixed effects before answer delivery,
 using the captured model verbatim, including empty; lifecycle owns parsing and
-the empty skip. No live outcome reopens backing by ID. Direct, child and retirement
-gates are released by the task; control alone transfers its original gate with
-the opaque outcome through response construction. Dropping a pre-removal wait
+the empty skip. No live outcome reopens backing by ID. The task releases the ID
+lock after these effects. Dropping a pre-removal wait
 leaves no queued request; dropping a winning waiter abandons only answer delivery.
 Cleanup task failure must surface to a waiting caller, not become absence.
 
 Session retains retirement order, previous-retirement/turn waits and parked workers
 until all retirements settle, delegating valid IDs to supervisor-only
 `stop_for_retirement`. Only initial absence allows the registry's best-effort
-recorded-model `GremlinView::from` reap: acquire the ID gate, recheck absence,
-skip new membership, release the map before inspection and retain the gate through
+recorded-model `GremlinView::from` reap: take the ID lock, recheck absence,
+skip new membership, release the map before inspection and hold the lock through
 reap. Missing/unreadable state is skipped, with no mutation or success event;
 lost identity, publication failure and empty live model never trigger fallback.
 
@@ -1476,17 +1456,17 @@ on unwind or lost delivery, and independently rechecks idle. Preserve contended
 retry, repeat notifications and accept-loop rechecks; work is not membership.
 
 Never await the ID mutex while holding the map, join stop work under the map, or
-wait for another ID under a stop gate. Session/global relinquishment and turn
-waits precede `handle_stop`; replacement/teardown waits stay outside the session
-loop and ID gate. Guarded parking and token restoration remain unchanged.
+wait for another ID while holding a stop's ID lock. Session/global relinquishment
+and turn waits precede `handle_stop`; replacement/teardown waits stay outside the
+session loop and ID lock. Guarded parking and token restoration remain unchanged.
 Lost-worker self-stop releases admitted producers before stopping and signals
 turn-done afterward; live cleanup never awaits turn-done. Both parallel cleanup
 `join_all` paths still await child stops, but each already-taken child's task
 survives parent abort. Abort/join the executor, not inline child-stop futures or
 child-result transport.
 
-Parallel scheduling assigns a unique ticket to every launch, even when child IDs
-are reused. Track running entries and retire completions by launch ticket, not
+Parallel scheduling assigns a unique key to every launch, even when child IDs
+are reused. Track running entries and retire completions by launch key, not
 ID, so stale completion cannot remove a successor's `ChildStop`. Cancellation
 and both cleanup paths use the retained launch-bound capabilities, never ID-only
 stop lookups.
@@ -1497,59 +1477,20 @@ optional `ChildResult` delivery. The result is not a writable worker: it exposes
 stored-exit assessment, terminal cursor observation, a single-child join operation
 and consuming guarded cleanup, never a workspace path or backing state.
 Parallel scheduling combines supervisor status with assessment; stored exit zero
-alone does not establish supervisor success. Launch issues a fresh workspace
-generation under the original inactive claim after issuer/worker checks and
-transports its opaque ticket with the child sender, before execution. Recovered
-completed and terminal workers issue a fresh ticket under their preparation claim
-before publication or release. `into_child_result(ticket)` verifies the worker ID
-and privately binds the ticket alongside teardown. Delivery never re-mints it;
-top-level runs produce no child result. Parent-owned
+alone does not establish supervisor success. `into_child_result()` binds the
+worker's teardown into the opaque child result; top-level runs produce no child
+result. Parent-owned
 `Gremlin::publish_child_outputs` keeps publication behind the worker boundary.
 
 Parallel retains group policy, eligibility and iteration order. Configured joins
 are best-effort for all retained nonempty workspaces, including failed children,
-and still run on group failure. `ChildResult::join` obtains a fresh workspace
-lease before command setup or opening the parent's join log. A stale result warns
-with group and child labels and skips only that join, without changing the group
-outcome. The lease spans the complete inline command future, stream close and
-capture destruction. No lease spans execution, output publication, sibling waits,
-the next child's operation or group finalization. Only successful durable
-`finalize_parallel_group` permits consuming cleanup, which obtains a new lease
-even after a successful join or when no join was configured. Stale cleanup skips
-every teardown effect: no closed marker, log, hook, workspace or scratchpad
-mutation. Current cleanup retains exclusion through ordered teardown and resource
-disposal. Group or finalization failure never starts cleanup. Temporary workspace
-and saved-script owners remain alive through use and drop normally on skipped or
-cancelled results; persistent cleanup is never a Drop effect.
-
-The registry owns the private generation slot in each existing exact-ID gate.
-Tickets pin their issuing registry and original gate; each attempted use checks
-pointer identity and live absence under that gate before granting an opaque
-scoped lease, not an inactive claim. Submitted storage work retains only an erased
-lock hold through `storage_work_scope`; maps and synchronous slot locks never span
-commands. Only a validated, inactive ticket lease marks its gate busy, before any
-join or cleanup effect; the signal clears under exclusion after the protected
-future and captures drop, including cancellation or an unused lease. Outstanding
-submitted storage work continues to retain normal exclusion afterward. Snapshot,
-control stop, resume (ordinary or stage), removal (including purge) and artifact
-put use registry-private busy-aware admission: any caller targeting that child,
-not just its hook, can receive `gremlin {id} is busy with child workspace commands`.
-Already queued daemon requests also reject an overlapping authorized operation,
-without later execution. Ordinary internal claims and waiters still queue on the
-same gate. Execution, sibling waits and the interval between join and cleanup do
-not signal busy; stale tickets do not signal. These are same-registry guarantees,
-not cross-process coordination.
-An independent resume retires old workspace authority immediately before ordinary
-publication or entering claimed rewind publication, after validation and planning.
-It remains revoked on failure, cancellation and after the new execution finishes.
-Fork retires after ID/model validation before workspace creation or destination
-staging; restored relaunch retires after cursor eligibility before model edits or
-runtime preparation, including reused attempts. Authorized removal retires after
-open; daemon pipeline creation retires only after winning entry creation; fresh
-chat retires after authorization and ID validation before initialization. Plain
-claims, views, rejected requests/candidates, disk collisions, chat redrive, stop
-and terminal notification do not rotate authority. Exact-registration `ChildStop`
-authorizes stopping that launch, never joining or deleting its terminal workspace.
+and still run on group failure. Only successful durable `finalize_parallel_group`
+permits consuming cleanup. Group or finalization failure never starts cleanup.
+Neither join nor cleanup takes the child's ID lock (see
+[Run-ID exclusion](#run-id-exclusion)). Temporary workspace and saved-script
+owners remain alive through use and drop normally on skipped or cancelled
+results; persistent cleanup is never a Drop effect. `ChildStop` authorizes
+stopping its exact launch, never joining or deleting its terminal workspace.
 
 Gremlin's resume owner validates each recorded child ID and selects its backing
 once through private required discovery, with state owning physical observations,
@@ -1563,13 +1504,12 @@ with unique selected keys exactly matching the bindings and no source location.
 Gremlin's resume owner parses opaque validated rewind seeds before scheduling;
 parallel carries them without interpreting source bindings or history. Dispatch
 imports saved values alone and never resolves the historical source again. Child
-seeding checks the borrowed child claim before any backing access and forks the
-new child's attempt, never the pinned historical source. Setup failure returns
+seeding forks the new child's attempt, never the pinned historical source. Setup failure returns
 exactly one worker: the predecessor before successful successor selection,
 the successor afterward (including import failures). Parallel publishes exit 1
 on that worker and awaits cleanup before returning the combined diagnostics;
-it records parent branch admission only after successful seeding. The child claim
-remains held through preparation and registration, including successor handoff.
+it records parent branch admission only after successful seeding. The child's ID
+lock remains held through preparation and registration, including successor handoff.
 Nonhistorical child seeding retains an executor-private checkout across promotion.
 Gremlin iterates its registered keys and asks `Checkout::localized_file` for each
 actual local binding before any edits; the path carries no workspace ownership.

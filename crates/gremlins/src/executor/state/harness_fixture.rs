@@ -103,15 +103,6 @@ pub(in crate::executor::ownership) fn prepare_log_reader(
     )
 }
 
-pub(in crate::executor::ownership) fn unseeded_other_reader(
-    sandbox: &Sandbox,
-) -> Box<dyn StateStore + Send + Sync> {
-    Box::new(FileSystemStateStore::from_path(first_attempt(
-        sandbox,
-        "gr-other-reader",
-    )))
-}
-
 pub(in crate::executor::ownership) struct PreparedLimits<'a> {
     sandbox: &'a Sandbox,
     directory: PathBuf,

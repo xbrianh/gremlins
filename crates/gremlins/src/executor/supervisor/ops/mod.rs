@@ -69,15 +69,17 @@ pub(crate) async fn handle_create_session(
         }
     };
 
-    let reservation = match registry.reserve_chat_id().await {
+    let chat_run_id = match registry.reserve_chat_id().await {
         Ok(id) => id,
         Err(error) => {
             session_handle.teardown(false).await;
             return error_response(&error);
         }
     };
-    let chat_run_id = reservation.id().to_owned();
-    if !session_handle.reserve_chat_run_id(reservation).await {
+    if !session_handle
+        .reserve_chat_run_id(chat_run_id.clone())
+        .await
+    {
         session_handle.teardown(false).await;
         return error_response("session closed");
     }

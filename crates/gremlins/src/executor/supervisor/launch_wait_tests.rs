@@ -32,14 +32,11 @@ async fn launch_wait_immediate_executor_result_is_retained() {
     .unwrap();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
-    let claim = registry
-        .claim_inactive_run(gremlin.id().as_str())
-        .await
-        .unwrap();
+    let lock = registry.lock_inactive(gremlin.id().as_str()).await.unwrap();
     let (tx, rx) = oneshot::channel();
     let id = registry
-        .launch_fixture(
-            claim,
+        .launch_locked(
+            lock,
             gremlin,
             "starting".into(),
             None,

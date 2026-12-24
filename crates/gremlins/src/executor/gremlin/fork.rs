@@ -4,9 +4,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
-use super::{
-    inherit, validate_gremlin_id, Gremlin, GremlinId, InactiveRunClaim, RewindSeed, WorkDir,
-};
+use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
 use crate::clients::client::Client;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
@@ -50,20 +48,12 @@ impl Gremlin {
         assert_eq!(actual, expected);
     }
 
-    /// Admit a fresh, unregistered child on its retained backing under its claim.
-    pub(in crate::executor) fn admit_fresh_child_claimed(
+    /// Admit a fresh, unregistered child on its retained backing.
+    pub(in crate::executor) fn admit_fresh_child(
         &mut self,
-        claim: &InactiveRunClaim,
         model_stage_prefix: &str,
         seed: Option<&RewindSeed>,
     ) -> Result<(), RunError> {
-        if claim.id() != self.id.as_str() {
-            return Err(RunError::Message(format!(
-                "fresh child claim identity mismatch: worker {}, claim {}",
-                self.id,
-                claim.id()
-            )));
-        }
         let store = self.state.as_ref();
         Self::recover_checkpoint(store).map_err(|error| RunError::Message(error.to_string()))?;
         let checkpoint = store.read_checkpoint()?;
@@ -94,10 +84,9 @@ impl Gremlin {
         }
     }
 
-    /// Construct a child under its registry-issued destination claim: copy
-    /// artifacts, create a workspace, and seed a fresh `state.json` carrying
-    /// only the claim's identity. The caller retains the claim through setup
-    /// and transfers it with the prepared worker to the issuing registry.
+    /// Construct child `child_id`: copy artifacts, create a workspace, and seed
+    /// a fresh `state.json`. The caller holds the child's ID lock through setup
+    /// and registration.
     ///
     /// `child_definition_path` is the branch's hermetic `definition.json`; pass
     /// `None` to inherit the parent's persisted `definition_path`.
@@ -114,12 +103,12 @@ impl Gremlin {
     /// Construction creates the child state directory, copies artifacts, seeds
     /// artifact bindings, and writes initial state and the definition snapshot.
     /// It does **not** populate the child workspace; the caller runs fork
-    /// commands afterwards, then admits and optionally seeds a rewind under
-    /// the same claim before registration.
+    /// commands afterwards, then admits and optionally seeds a rewind before
+    /// registration.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::executor) async fn fork_with_context(
         &self,
-        claim: &InactiveRunClaim,
+        child_id: &str,
         parent_id: &str,
         group_name: &str,
         child_key: &str,
@@ -128,7 +117,6 @@ impl Gremlin {
         effective_model: Option<&ModelURI>,
         enclosing_task_models: Option<&IndexMap<String, String>>,
     ) -> Result<Gremlin, RunError> {
-        let child_id = claim.id();
         log::debug!(
             "fork: child_id={child_id}, parent_id={parent_id}, group_name={group_name}, child_key={child_key}"
         );
@@ -138,7 +126,6 @@ impl Gremlin {
         let mut child_provider = child_provider;
         let effective_model = self.select_fork_model(child_provider.as_mut(), effective_model)?;
 
-        claim.retire_workspace_authority();
         let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
         let child_workdir_str = child_workdir.path().to_string_lossy().into_owned();
 

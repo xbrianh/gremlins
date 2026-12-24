@@ -97,7 +97,7 @@ async fn race(stop: bool) {
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        registry.claim_new_chat_for_test().await,
+        &registry.reserve_chat_id().await.unwrap(),
         &ModelURI::parse("openai/true").unwrap(),
         "helpful",
         sandbox.path(),
@@ -105,8 +105,9 @@ async fn race(stop: bool) {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let (mut gremlin, claim) = gremlin.into_fixture_parts();
+    let mut gremlin = gremlin;
     let id = gremlin.id().to_string();
+    let lock = registry.lock_inactive(&id).await.unwrap();
     let pin = Arc::new(AttemptPin::select(&id));
     gremlin.assert_attempt_pin(&pin);
     let observation = pin.observe_terminal();
@@ -120,8 +121,8 @@ async fn race(stop: bool) {
         accepted: accepted.clone(),
     });
     registry
-        .launch_fixture(
-            claim,
+        .launch_locked(
+            lock,
             gremlin,
             "starting".into(),
             None,
@@ -181,7 +182,7 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        registry.claim_new_chat_for_test().await,
+        &registry.reserve_chat_id().await.unwrap(),
         &ModelURI::parse("openai/true").unwrap(),
         "helpful",
         sandbox.path(),
@@ -189,8 +190,9 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let (mut gremlin, claim) = gremlin.into_fixture_parts();
+    let mut gremlin = gremlin;
     let id = gremlin.id().to_string();
+    let lock = registry.lock_inactive(&id).await.unwrap();
     let pin = Arc::new(AttemptPin::select(&id));
     gremlin.assert_attempt_pin(&pin);
     let observation = match fault {
@@ -208,8 +210,8 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
     let (subscription, mut events) = crate::events::subscribe_run(&id);
     let (tx, rx) = oneshot::channel();
     registry
-        .launch_fixture(
-            claim,
+        .launch_locked(
+            lock,
             gremlin,
             "starting".into(),
             None,
@@ -318,7 +320,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let (shutdown, mut shutdown_rx) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            registry.claim_new_chat_for_test().await,
+            &registry.reserve_chat_id().await.unwrap(),
             &ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
@@ -326,8 +328,9 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let (mut gremlin, claim) = gremlin.into_fixture_parts();
+        let mut gremlin = gremlin;
         let id = gremlin.id().to_string();
+        let lock = registry.lock_inactive(&id).await.unwrap();
         let pin = Arc::new(AttemptPin::select(&id));
         gremlin.assert_attempt_pin(&pin);
         let observation = pin.gate_command_close();
@@ -399,8 +402,8 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let (subscription, mut events) = crate::events::subscribe_run(&id);
         let (receipt_tx, mut receipt) = oneshot::channel();
         registry
-            .launch_fixture(
-                claim,
+            .launch_locked(
+                lock,
                 gremlin,
                 "starting".into(),
                 None,
@@ -435,17 +438,17 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         assert!(!shutdown_rx.has_changed().unwrap());
         assert!(!*shutdown_rx.borrow());
         assert!(futures::poll!(&mut receipt).is_pending());
-        let claim = registry.claim_inactive_run(&id);
-        tokio::pin!(claim);
-        assert!(futures::poll!(&mut claim).is_pending());
+        let lock = registry.lock_inactive(&id);
+        tokio::pin!(lock);
+        assert!(futures::poll!(&mut lock).is_pending());
         // The observation's Drop also releases the pump if an assertion fails.
         observation.release_command_close();
 
         assert_eq!(receipt.await.unwrap(), LaunchOutcome::Stopped);
-        let claim = claim.await.expect("stop must release exact-ID exclusion");
+        let lock = lock.await.expect("stop must release the run's ID lock");
         shutdown_rx.wait_for(|idle| *idle).await.unwrap();
         assert!(registry.is_idle().await);
-        drop(claim);
+        drop(lock);
         drop(subscription);
         let mut stopped = 0;
         loop {

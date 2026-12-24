@@ -3,11 +3,9 @@
 //! State and Gremlin share a private `ownership` visibility boundary; their public
 //! paths remain `executor::state` and `executor::gremlin`. State owns physical
 //! construction, observations, resolver selection and consuming handoffs. Gremlin
-//! owns logical run selection and retains backing authority. Executor callers use
-//! named operations such as `Gremlin::open_claimed`, `Gremlin::put_claimed_artifact`
-//! and `Gremlin::remove_claimed`; only the registry issues the inactive claim.
-//! Visibility is not a reservation or claim. Read-only physical observations
-//! remain executor-scoped.
+//! owns logical run selection and retains backing authority. Executor callers
+//! mutate a run only through a writable `Gremlin`, opened under the run-ID lock.
+//! Read-only physical observations remain executor-scoped.
 //! Gremlin owns run identity, shared ordinary/protected attempt selection and retained
 //! worker backings; storage enumerates physical observations and creates new stores.
 //! Gremlin's shared winner rule first requires an exact raw string ID match, then
@@ -220,7 +218,7 @@ pub(in crate::executor) use harness_fixture::{first_child_checkpoint_text, persi
 #[cfg(test)]
 pub(in crate::executor::ownership) use harness_fixture::{
     prepare_failed_boundary, prepare_large_limits, prepare_log_reader, seeded_worker_store,
-    unseeded_other_reader, unseeded_task_worker, BoundaryEvidence, CleanupFixture, PreparedLimits,
+    unseeded_task_worker, BoundaryEvidence, CleanupFixture, PreparedLimits,
 };
 #[cfg(test)]
 pub(in crate::executor::ownership) mod deletion_contract_fixture;

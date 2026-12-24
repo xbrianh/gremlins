@@ -25,11 +25,7 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     let (tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(tx));
     let gremlin = registry
-        .register_existing_chat_for_test(
-            registry.claim_inactive_run(&id).await.unwrap(),
-            gremlin,
-            CancelToken::new(),
-        )
+        .register_chat_for_test(gremlin, CancelToken::new())
         .await;
     fs::write(&source, original.replace("old", "new")).unwrap();
     let assert_unchanged = gremlin.assert_materialized_unchanged();

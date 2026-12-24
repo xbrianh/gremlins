@@ -58,11 +58,11 @@ async fn real_driver_race(panic: bool) {
         while let Some(msg) = rx.recv().await {
             match msg {
                 SessionTaskMsg::CommitFreshChat {
-                    prepared,
+                    gremlin,
                     handle,
                     respond,
                 } => {
-                    let accepted = match target.commit_fresh_chat(prepared, handle) {
+                    let accepted = match target.commit_fresh_chat(gremlin, handle) {
                         Some(decision) => decision.await.unwrap_or(false),
                         None => false,
                     };
@@ -101,11 +101,9 @@ async fn real_driver_race(panic: bool) {
             }
         }
     });
-    let reservation = registry.reserve_chat_id().await.unwrap();
-    let id = reservation.id().to_owned();
-    assert!(actual.reserve_chat_run_id(reservation).await);
-    let attempt = actual.select_chat_attempt().await.unwrap().unwrap();
-    let claim = registry.claim_chat_attempt(attempt).await.unwrap();
+    let id = registry.reserve_chat_id().await.unwrap();
+    assert!(actual.reserve_chat_run_id(id.clone()).await);
+    let lock = registry.lock_inactive(&id).await.unwrap();
     let model = format!(
         "model://anthropic/driver-race-{}",
         crate::executor::state::token_hex(8)
@@ -122,7 +120,7 @@ async fn real_driver_race(panic: bool) {
     );
     let model = ModelURI::parse(&model).unwrap();
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        claim,
+        &id,
         &model,
         "helpful",
         sandbox.path(),
@@ -135,7 +133,7 @@ async fn real_driver_race(panic: bool) {
     let handle = within(
         10,
         "spawn real chat driver",
-        spawn_chat_gremlin(gremlin, registry.clone(), session),
+        spawn_chat_gremlin(gremlin, lock, registry.clone(), session),
     )
     .await
     .unwrap();
@@ -266,11 +264,9 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        let id = reservation.id().to_owned();
-        let claim = registry.claim_chat_reservation_for_test(reservation).await;
+        let id = registry.reserve_chat_id().await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            claim,
+            &id,
             &ModelURI::parse("openai/echo").unwrap(),
             "helpful",
             dir.path(),
@@ -279,17 +275,17 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         )
         .unwrap();
         let pin = AttemptPin::select(&id);
-        gremlin.worker().assert_attempt_pin(&pin);
+        gremlin.assert_attempt_pin(&pin);
         let cancel = CancelToken::new();
         let gremlin = registry
-            .register_prepared_chat_for_test(gremlin, cancel.clone())
+            .register_chat_for_test(gremlin, cancel.clone())
             .await;
         gremlin.assert_attempt_pin(&pin);
         let mut state = SessionState::new("sess-teardown-owner".into());
         state.state_root = dir.path().into();
         state.chat_ids.insert(id.clone());
         let advertised = registry.reserve_chat_id().await.unwrap();
-        state.chat_ids.insert(advertised.id().to_owned());
+        state.chat_ids.insert(advertised.clone());
         state.reserved_chat_run_id = Some(advertised);
         state.chat_gremlins.insert(id.clone(), gremlin);
         let (closed, closed_rx) = watch::channel(false);
@@ -428,11 +424,8 @@ async fn nested_stage_input_requires_exact_path() {
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
-    let claim = registry
-        .claim_inactive_run(gremlin.id().as_str())
-        .await
-        .unwrap();
-    let (launched, _) = registry.launch_claimed_child(claim, gremlin).await.unwrap();
+    let lock = registry.lock_inactive(gremlin.id().as_str()).await.unwrap();
+    let (launched, _) = registry.launch_child(Arc::new(lock), gremlin).await;
     // Backend readiness follows the executor's real inbox registration.
     let events = bus
         .until(
@@ -496,11 +489,9 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     let registry = Arc::new(RunRegistry::new(shutdown));
     let mut state = SessionState::new("sess-model-owner".into());
     assert_eq!(state.session_chat_model(&registry).await, None);
-    let reservation = registry.reserve_chat_id().await.unwrap();
-    let id = reservation.id().to_owned();
-    let claim = registry.claim_chat_reservation_for_test(reservation).await;
+    let id = registry.reserve_chat_id().await.unwrap();
     let live = crate::executor::gremlin::Gremlin::init_chat(
-        claim,
+        &id,
         &ModelURI::parse("openai/echo").unwrap(),
         "helpful",
         dir.path(),
@@ -508,13 +499,13 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    live.worker().save_model_label("openai/live".into());
+    live.save_model_label("openai/live".into());
     let live = registry
-        .register_prepared_chat_for_test(live, CancelToken::new())
+        .register_chat_for_test(live, CancelToken::new())
         .await;
-    let parked_claim = registry.claim_new_chat_for_test().await;
+    let parked_id = registry.reserve_chat_id().await.unwrap();
     let parked = crate::executor::gremlin::Gremlin::init_chat(
-        parked_claim,
+        &parked_id,
         &ModelURI::parse("openai/echo").unwrap(),
         "helpful",
         dir.path(),
@@ -522,7 +513,6 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let (parked, parked_claim) = parked.into_fixture_parts();
     parked.save_model_label("openai/parked".into());
     state.chat_gremlins.insert(id.clone(), parked);
     assert_eq!(
@@ -535,7 +525,6 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         Some("openai/live")
     );
     state.chat_gremlins.clear();
-    drop(parked_claim);
     let (_, done) = watch::channel(false);
     state.current_turn = Some(CurrentTurn {
         id: id.clone(),
@@ -566,13 +555,11 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
         registry.clone(),
         None,
     );
-    let reservation = registry.reserve_chat_id().await.unwrap();
-    let id = reservation.id().to_owned();
-    assert!(session.reserve_chat_run_id(reservation).await);
-    let attempt = session.select_chat_attempt().await.unwrap().unwrap();
-    let claim = registry.claim_chat_attempt(attempt).await.unwrap();
+    let id = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(id.clone()).await);
+    let lock = registry.lock_inactive(&id).await.unwrap();
     let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        claim,
+        &id,
         &ModelURI::parse("openai/echo").unwrap(),
         "helpful",
         dir.path(),
@@ -582,6 +569,7 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
     .unwrap();
     let handle = crate::executor::supervisor::chat::spawn_chat_gremlin(
         gremlin,
+        lock,
         registry.clone(),
         session.clone(),
     )
@@ -642,9 +630,8 @@ async fn replacement_rejects_closed_session_without_changing_reservation() {
         registry.clone(),
         None,
     );
-    let reservation = registry.reserve_chat_id().await.unwrap();
-    let id = reservation.id().to_owned();
-    assert!(session.reserve_chat_run_id(reservation).await);
+    let id = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(id.clone()).await);
     session.mark_closed().await;
     assert!(session.replace_chat().await.is_err());
     assert_eq!(
@@ -668,9 +655,8 @@ async fn replacement_commit_after_close_does_not_publish_reservation() {
         registry.clone(),
         None,
     );
-    let reservation = registry.reserve_chat_id().await.unwrap();
-    let id = reservation.id().to_owned();
-    assert!(session.reserve_chat_run_id(reservation).await);
+    let id = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(id.clone()).await);
     let cancel = CancelToken::new();
     let (done, done_rx) = watch::channel(false);
     session
@@ -701,193 +687,4 @@ async fn replacement_commit_after_close_does_not_publish_reservation() {
     assert!(session.get_chat_run_id().await.is_none());
     assert!(session.get_chat_ids().await.is_empty());
     session.teardown(true).await;
-}
-
-#[tokio::test]
-async fn advertised_launch_stop_revokes_waiter_and_prepared_commit() {
-    use crate::executor::gremlin::GremlinView;
-    use crate::executor::supervisor::{
-        chat::resolve_chat_handle,
-        ops::{handle_session_stop, handle_stop, stop_session_chat_gremlin},
-    };
-    use crate::test_support::within;
-    use serde_json::json;
-
-    let sandbox = crate::test_support::Sandbox::new();
-    let (shutdown, _) = watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
-    let sessions: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
-    let actual = spawn_session_task(
-        sandbox.path().into(),
-        "sess-launch-owner".into(),
-        registry.clone(),
-        None,
-    );
-    let other = spawn_session_task(
-        sandbox.path().into(),
-        "sess-stopping-owner".into(),
-        registry.clone(),
-        None,
-    );
-    sessions
-        .lock()
-        .unwrap()
-        .insert("owner".into(), actual.clone());
-    sessions
-        .lock()
-        .unwrap()
-        .insert("other".into(), other.clone());
-    let model = ModelURI::parse("openai/echo").unwrap();
-    let env = HashMap::new();
-    let cfg = Arc::new(crate::config::Config::default());
-
-    let reservation = registry.reserve_chat_id().await.unwrap();
-    let id = reservation.id().to_owned();
-    assert!(actual.reserve_chat_run_id(reservation).await);
-    let gate = registry.acquire_id_lock(&id).await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let proxy = SessionTaskHandle::new(tx);
-    let (selected_tx, mut selected_rx) = mpsc::unbounded_channel();
-    let (prepared_tx, mut prepared_rx) = mpsc::unbounded_channel();
-    let target = actual.clone();
-    let forwarding = tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
-            match message {
-                SessionTaskMsg::SelectChatAttempt { respond } => {
-                    let attempt = target.select_chat_attempt().await;
-                    let _ = respond.send(attempt);
-                    selected_tx.send(()).unwrap();
-                }
-                SessionTaskMsg::CommitFreshChat { .. } => {
-                    prepared_tx
-                        .send(message)
-                        .unwrap_or_else(|_| panic!("prepared receiver closed"));
-                }
-                _ => {
-                    target
-                        .tx
-                        .send(message)
-                        .unwrap_or_else(|_| panic!("owner mailbox closed"));
-                }
-            }
-        }
-    });
-    let mut launch = Box::pin(resolve_chat_handle(
-        &registry,
-        &proxy,
-        &model,
-        "helpful",
-        sandbox.path(),
-        &env,
-        cfg.clone(),
-    ));
-    within(10, "fresh launch selects advertised attempt", async {
-        tokio::select! {
-            selected = selected_rx.recv() => selected.unwrap(),
-            _ = &mut launch => panic!("launch bypassed held gate"),
-        }
-    })
-    .await;
-    std::future::poll_fn(|cx| {
-        assert!(launch.as_mut().poll(cx).is_pending());
-        std::task::Poll::Ready(())
-    })
-    .await;
-    let request = json!({"id": id});
-    let stopping_registry = registry.clone();
-    let stopping_session = other.clone();
-    let stopping_sessions = sessions.clone();
-    let stop = tokio::spawn(async move {
-        handle_session_stop(
-            &request,
-            &stopping_registry,
-            &stopping_session,
-            &stopping_sessions,
-        )
-        .await
-    });
-    within(10, "owner relinquishes before stop gate", async {
-        while actual.get_chat_run_id().await.is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    drop(gate);
-    assert!(within(10, "revoked launch rejected", launch).await.is_err());
-    let stopped = within(10, "second session stop finishes", stop)
-        .await
-        .unwrap();
-    assert_eq!(
-        stopped["type"], "error",
-        "no checkpoint was initialized: {stopped}"
-    );
-    assert!(GremlinView::from(&id).is_err());
-    assert!(actual.get_chat_ids().await.is_empty());
-
-    let reservation = registry.reserve_chat_id().await.unwrap();
-    let id = reservation.id().to_owned();
-    assert!(actual.reserve_chat_run_id(reservation).await);
-    let invalid = ModelURI::parse("unknown-provider/late-setup-failure").unwrap();
-    let failed = resolve_chat_handle(
-        &registry,
-        &actual,
-        &invalid,
-        "helpful",
-        sandbox.path(),
-        &env,
-        cfg.clone(),
-    )
-    .await;
-    assert!(failed.is_err());
-    let pin = crate::executor::state::AttemptPin::select(&id);
-    assert!(
-        GremlinView::from(&id).is_ok(),
-        "late failure retains checkpoint"
-    );
-    assert_eq!(actual.get_chat_run_id().await.as_deref(), Some(id.as_str()));
-    let mut launch = Box::pin(resolve_chat_handle(
-        &registry,
-        &proxy,
-        &model,
-        "helpful",
-        sandbox.path(),
-        &env,
-        cfg,
-    ));
-    let delayed = within(10, "prepared checkpoint and commit", async {
-        tokio::select! {
-            delayed = prepared_rx.recv() => delayed.unwrap(),
-            _ = &mut launch => panic!("launch bypassed commit barrier"),
-        }
-    })
-    .await;
-    stop_session_chat_gremlin(&id, &registry, &sessions).await;
-    let request = json!({"id": id});
-    let mut stop = Box::pin(handle_stop(&request, &registry));
-    std::future::poll_fn(|cx| {
-        assert!(
-            stop.as_mut().poll(cx).is_pending(),
-            "preparation retains original gate"
-        );
-        std::task::Poll::Ready(())
-    })
-    .await;
-    actual
-        .tx
-        .send(delayed)
-        .unwrap_or_else(|_| panic!("owner mailbox closed"));
-    assert!(within(10, "revoked prepared launch rejected", launch)
-        .await
-        .is_err());
-    let stopped = within(10, "persisted stop after rejection", stop).await;
-    assert_eq!(stopped["type"], "ok", "{stopped}");
-    pin.assert_recorded_stopped();
-    assert!(!registry.contains_run(&id).await);
-    assert!(actual.get_chat_run_id().await.is_none());
-    assert!(actual.get_chat_ids().await.is_empty());
-    assert!(actual.get_chat_gremlin_keys().await.is_empty());
-    assert!(actual.get_chat_handle().await.is_none());
-    actual.teardown(true).await;
-    other.teardown(true).await;
-    forwarding.abort();
 }

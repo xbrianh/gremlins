@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::{oneshot, watch, RwLock};
 
@@ -17,7 +17,7 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::gremlin::{
     validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop,
-    PreparedChat, ReadyPipeline, ResumeModelInput, TerminalOwner,
+    ReadyPipeline, ResumeModelInput, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
 use crate::executor::state;
@@ -33,12 +33,6 @@ use crate::events::{emit_corr_event, CorrId, EventKind};
 #[cfg(test)]
 #[path = "launch_wait_tests.rs"]
 mod launch_wait_tests;
-
-#[cfg(test)]
-mod allocation_tests;
-
-mod allocation;
-use allocation::{Allocations, Hold, Scan};
 
 // ── RunHandle / RunState ────────────────────────────────────────────────
 
@@ -100,21 +94,9 @@ pub(crate) enum StoppedRun {
     PublicationFailed { model: String, message: String },
 }
 
-/// Control observes the outcome but cannot extract the retained ID authority.
-pub(super) struct GuardedControlStop {
-    _claim: RunIdClaim,
-    outcome: ControlStop,
-}
-
 pub(super) enum ControlStop {
     Live(StoppedRun),
     Persisted(PersistedStop),
-}
-
-impl GuardedControlStop {
-    pub(super) fn outcome(&self) -> &ControlStop {
-        &self.outcome
-    }
 }
 
 // ── LaunchResult ──────────────────────────────────────────────────────
@@ -188,326 +170,9 @@ impl Drop for ControllerClaim {
     }
 }
 
-#[derive(Default)]
-struct ChildGeneration {
-    current: Mutex<Weak<()>>,
-}
-
-struct IdGate {
-    mutex: Arc<tokio::sync::Mutex<ChildGeneration>>,
-    busy: watch::Sender<bool>,
-}
-
-impl Default for IdGate {
-    fn default() -> Self {
-        Self {
-            mutex: Arc::new(tokio::sync::Mutex::new(ChildGeneration::default())),
-            busy: watch::channel(false).0,
-        }
-    }
-}
-
-struct IdGuardHold {
-    // Field order releases exclusion before the outer gate pin.
-    guard: tokio::sync::OwnedMutexGuard<ChildGeneration>,
-    gate: Arc<IdGate>,
-}
-
-impl std::ops::Deref for IdGuardHold {
-    type Target = ChildGeneration;
-
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-type IdGuard = Arc<IdGuardHold>;
-
-/// Serialization for one exact registry key. Only the registry can issue it.
-pub(in crate::executor) struct RunIdClaim {
-    id: String,
-    guard: IdGuard,
-}
-
-/// Terminal workspace authority, bound to its issuing registry and original gate.
-pub(in crate::executor) struct ChildWorkspaceTicket {
-    identity: Arc<()>,
-    id: String,
-    registry: Arc<RunRegistry>,
-    gate: Arc<IdGate>,
-}
-
-impl ChildWorkspaceTicket {
-    pub(in crate::executor) fn assert_worker_id(&self, id: &str) {
-        assert_eq!(
-            self.id, id,
-            "child workspace authority does not match worker"
-        );
-    }
-
-    pub(in crate::executor) async fn lease(&self) -> Option<ChildWorkspaceLease> {
-        let guard = self.gate.mutex.clone().lock_owned().await;
-        let current = guard
-            .current
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .ptr_eq(&Arc::downgrade(&self.identity));
-        if !current {
-            return None;
-        }
-        let live = self.registry.runs.read().await.contains_key(&self.id);
-        if live {
-            return None;
-        }
-        self.gate.busy.send_replace(true);
-        Some(ChildWorkspaceLease {
-            guard: Arc::new(IdGuardHold {
-                guard,
-                gate: self.gate.clone(),
-            }),
-        })
-    }
-}
-
-/// Exclusion for one protected workspace operation, not mutation authority.
-pub(in crate::executor) struct ChildWorkspaceLease {
-    guard: IdGuard,
-}
-
-impl Drop for ChildWorkspaceLease {
-    fn drop(&mut self) {
-        self.guard.gate.busy.send_replace(false);
-    }
-}
-
-struct WorkspaceUse<F> {
-    future: std::pin::Pin<Box<F>>,
-    // Destroy command futures and their captures before releasing exclusion.
-    _lease: ChildWorkspaceLease,
-}
-
-impl<F: std::future::Future> std::future::Future for WorkspaceUse<F> {
-    type Output = F::Output;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        self.get_mut().future.as_mut().poll(cx)
-    }
-}
-
-impl ChildWorkspaceLease {
-    pub(in crate::executor) fn scope<F: std::future::Future>(
-        self,
-        future: F,
-    ) -> impl std::future::Future<Output = F::Output> {
-        state::contracts::storage_work_scope(
-            self.guard.clone(),
-            WorkspaceUse {
-                future: Box::pin(future),
-                _lease: self,
-            },
-        )
-    }
-}
-
-/// Inactive-run authority after membership was checked under exact-ID serialization.
-pub(in crate::executor) struct InactiveRunClaim {
-    claim: RunIdClaim,
-    registry: Arc<RunRegistry>,
-}
-
-impl InactiveRunClaim {
-    pub(in crate::executor) fn id(&self) -> &str {
-        &self.claim.id
-    }
-
-    pub(in crate::executor) fn retire_workspace_authority(&self) {
-        *self
-            .claim
-            .guard
-            .current
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Weak::new();
-    }
-
-    pub(in crate::executor) fn issue_child_workspace_ticket(&self) -> ChildWorkspaceTicket {
-        let identity = Arc::new(());
-        *self
-            .claim
-            .guard
-            .current
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Arc::downgrade(&identity);
-        ChildWorkspaceTicket {
-            identity,
-            id: self.claim.id.clone(),
-            registry: self.registry.clone(),
-            gate: self.claim.guard.gate.clone(),
-        }
-    }
-
-    /// Retain exclusion for submitted preparation work, without sharing authority.
-    /// The original gate unlocks only after this claim and every work hold are gone.
-    pub(in crate::executor) async fn scope_preparation<F: std::future::Future>(
-        &self,
-        preparation: F,
-    ) -> F::Output {
-        state::contracts::storage_work_scope(self.claim.guard.clone(), preparation).await
-    }
-}
-
-/// Fresh pipeline authority: the original inactive gate and allocation lifetime.
-pub(in crate::executor) struct PipelineClaim {
-    inactive: InactiveRunClaim,
-    allocation: Arc<Hold>,
-}
-
-impl PipelineClaim {
-    pub(in crate::executor) fn id(&self) -> &str {
-        self.inactive.id()
-    }
-
-    pub(in crate::executor) fn retire_workspace_authority(&self) {
-        self.inactive.retire_workspace_authority();
-    }
-
-    pub(in crate::executor) async fn scope_preparation<F: std::future::Future>(
-        &self,
-        preparation: F,
-    ) -> F::Output {
-        state::contracts::storage_work_scope(
-            self.allocation.clone(),
-            self.inactive.scope_preparation(preparation),
-        )
-        .await
-    }
-}
-
-/// Only registry admission may unpack a ready pipeline.
-pub(in crate::executor) struct RegistryPipelineAuthority {
-    _private: (),
-}
-
-/// Issued identity only; allocation neither opens nor claims a run.
-pub(super) struct ChatReservation {
-    id: String,
-    issuer: Arc<()>,
-    allocation: Arc<Hold>,
-}
-
-impl ChatReservation {
-    pub(super) fn id(&self) -> &str {
-        &self.id
-    }
-}
-
-/// One non-shareable launch selection. The session retains only its weak peer.
-pub(super) struct ChatAttempt {
-    id: String,
-    issuer: Arc<()>,
-    live: Arc<AtomicBool>,
-    _allocation: Arc<Hold>,
-}
-
-impl ChatAttempt {
-    pub(super) fn id(&self) -> &str {
-        &self.id
-    }
-    fn is_live(&self) -> bool {
-        self.live.load(Ordering::SeqCst)
-    }
-}
-
-pub(super) struct ChatRevocation {
-    id: String,
-    live: Weak<AtomicBool>,
-}
-
-impl ChatRevocation {
-    pub(super) fn id(&self) -> &str {
-        &self.id
-    }
-    pub(super) fn is_live(&self) -> bool {
-        self.live
-            .upgrade()
-            .is_some_and(|live| live.load(Ordering::SeqCst))
-    }
-    fn matches_attempt(&self, attempt: &ChatAttempt) -> bool {
-        self.live.ptr_eq(&Arc::downgrade(&attempt.live))
-    }
-}
-
-impl Drop for ChatRevocation {
-    fn drop(&mut self) {
-        if let Some(live) = self.live.upgrade() {
-            live.store(false, Ordering::SeqCst);
-        }
-    }
-}
-
-/// Chat-specific construction authority retaining exact inactive exclusion.
-pub(in crate::executor) struct ClaimedChatAttempt {
-    attempt: ChatAttempt,
-    claim: InactiveRunClaim,
-}
-
-impl ClaimedChatAttempt {
-    pub(in crate::executor) fn id(&self) -> &str {
-        self.claim.id()
-    }
-    #[cfg(test)]
-    pub(in crate::executor) fn into_fixture_claim(self) -> InactiveRunClaim {
-        self.claim
-    }
-
-    pub(in crate::executor) fn retire_workspace_authority(&self) {
-        self.claim.retire_workspace_authority();
-    }
-
-    pub(in crate::executor) fn is_authorized(&self) -> bool {
-        self.attempt.is_live() && self.attempt.id == self.claim.id()
-    }
-}
-
-/// Only registry insertion can unpack a prepared worker and its authority.
-pub(in crate::executor) struct RegistryChatAuthority {
-    _private: (),
-}
-
-pub(super) struct ChatParkingLease<'a> {
-    _membership: LiveMembership<'a>,
-    _claim: ClaimedChatAttempt,
-}
-
-/// Sole, single-use cleanup authority for a rejected or undelivered redrive.
-/// RedrivenChat carries pinning identity only, never stop authority.
-pub(super) struct ChatRegistrationTicket {
-    registry: Arc<RunRegistry>,
-    id: String,
-    identity: Arc<AtomicBool>,
-}
-
-impl ChatRegistrationTicket {
-    pub(super) async fn stop(self) {
-        self.registry
-            .stop_registration(&self.id, &self.identity, StopEffects::Plain)
-            .await;
-    }
-}
-
-pub(super) struct RedrivenChat {
-    gremlin: Gremlin,
-    issuer: Arc<()>,
-    identity: Arc<AtomicBool>,
-}
-
-impl RedrivenChat {
-    pub(super) fn id(&self) -> &str {
-        self.gremlin.id().as_str()
-    }
-}
+/// Exclusion for one run ID, held by whoever is about to open or register a
+/// writable `Gremlin` for that ID. See "Run-ID exclusion" in the executor AGENTS.md.
+pub(in crate::executor) type IdLock = tokio::sync::OwnedMutexGuard<()>;
 
 /// Pins live membership while a session parks its chat worker.
 /// Keep this lease only through the synchronous session mutation, never teardown.
@@ -568,12 +233,10 @@ pub(crate) struct RunRegistry {
     in_flight_stops: AtomicUsize,
     /// Prompts the accept loop to recheck idle state; repeated sends notify again.
     shutdown_tx: watch::Sender<bool>,
-    /// Per-id async mutexes that serialize `rm`/`resume`/`snapshot`.
-    id_locks: RwLock<HashMap<String, Arc<IdGate>>>,
+    /// Per-run-ID mutexes; the only exclusion between writers of one run.
+    id_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Monotonic counter for `chat-{seq:04x}` ids.
     chat_seq: RwLock<usize>,
-    chat_issuer: Arc<()>,
-    allocations: Arc<Allocations>,
     /// Live pending-output scopes (in memory only, never serialized).
     pending_scopes: PendingScopes,
     controller_claims: ControllerClaims,
@@ -589,8 +252,6 @@ impl RunRegistry {
             shutdown_tx,
             id_locks: RwLock::new(HashMap::new()),
             chat_seq: RwLock::new(0),
-            chat_issuer: Arc::new(()),
-            allocations: Arc::new(Allocations::default()),
             pending_scopes: PendingScopes::default(),
             controller_claims: ControllerClaims::default(),
         }
@@ -766,115 +427,71 @@ impl RunRegistry {
 
     /// Acquire the per-id lock. The registry lock is released before the caller
     /// awaits the mutex guard, so no deadlock.
-    async fn id_gate(&self, id: &str) -> (String, Arc<IdGate>) {
-        {
+    pub(in crate::executor) async fn acquire_id_lock(&self, id: &str) -> IdLock {
+        let lock = {
             let mut locks = self.id_locks.write().await;
-            if locks.len() == locks.capacity() && !locks.contains_key(id) {
-                // Tickets, waiters, guards and submitted work all pin the original gate.
-                // Only map-only gates are disposable.
-                locks.retain(|_, gate| Arc::strong_count(gate) > 1);
-                let remaining = locks.len();
-                if remaining > locks.capacity() / 2 {
-                    locks.reserve(remaining);
-                }
-            }
-            let entry = locks.entry(id.to_string());
-            let key = entry.key().clone();
-            let lock = entry.or_insert_with(|| Arc::new(IdGate::default()));
-            (key, lock.clone())
-        }
-    }
-
-    pub(in crate::executor) async fn acquire_id_lock(&self, id: &str) -> RunIdClaim {
-        let (id, gate) = self.id_gate(id).await;
-        let guard = gate.mutex.clone().lock_owned().await;
-        RunIdClaim {
-            id,
-            guard: Arc::new(IdGuardHold { guard, gate }),
-        }
-    }
-
-    async fn acquire_mutation_lock(&self, id: &str) -> Result<RunIdClaim, String> {
-        let (id, gate) = self.id_gate(id).await;
-        let mut busy = gate.busy.subscribe();
-        let conflict = || format!("gremlin {id} is busy with child workspace commands");
-        if *busy.borrow() {
-            return Err(conflict());
-        }
-        let lock = gate.mutex.clone().lock_owned();
-        tokio::pin!(lock);
-        let guard = tokio::select! {
-            biased;
-            _ = busy.changed() => return Err(conflict()),
-            guard = &mut lock => guard,
+            locks
+                .entry(id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
         };
-        // Even a coalesced true -> false transition means this request overlapped.
-        if busy
-            .has_changed()
-            .expect("pinned gate retains watch sender")
-            || *busy.borrow()
-        {
-            return Err(conflict());
-        }
-        Ok(RunIdClaim {
-            id,
-            guard: Arc::new(IdGuardHold { guard, gate }),
-        })
+        lock.lock_owned().await
     }
 
-    async fn claim_inactive_mutation(
-        self: &Arc<Self>,
+    /// Lock `id` and require that no live registration exists for it.
+    pub(in crate::executor) async fn lock_inactive(&self, id: &str) -> Option<IdLock> {
+        let lock = self.acquire_id_lock(id).await;
+        (!self.contains_run(id).await).then_some(lock)
+    }
+
+    async fn lock_for_mutation(
+        &self,
         id: &str,
         live_error: impl FnOnce() -> String,
-    ) -> Result<InactiveRunClaim, String> {
-        let claim = self.acquire_mutation_lock(id).await?;
-        self.inactive_under_claim(claim)
-            .await
-            .map_err(|()| live_error())
+    ) -> Result<IdLock, String> {
+        self.lock_inactive(id).await.ok_or_else(live_error)
     }
 
-    /// Publish only after excluding registered runs under the exact ID claim.
     pub(crate) async fn put_artifact(
         self: &Arc<Self>,
         id: &str,
         artifact: &str,
         content: &str,
     ) -> Result<String, String> {
-        let claim = self
-            .claim_inactive_mutation(id, || {
+        let _lock = self
+            .lock_for_mutation(id, || {
                 format!("gremlin {id} is running — cannot write artifacts to an active gremlin")
             })
             .await?;
-        Gremlin::put_claimed_artifact(claim, artifact, content).await
+        Gremlin::put_finished_artifact(id, artifact, content).await
     }
 
-    /// Refresh only the inactive run identified by the registry-issued claim.
     pub(crate) async fn snapshot_run(
         self: &Arc<Self>,
         id: &str,
     ) -> Result<(std::path::PathBuf, usize), String> {
-        let claim = self
-            .claim_inactive_mutation(id, || {
+        let _lock = self
+            .lock_for_mutation(id, || {
                 format!("gremlin {id} is running — use `gremlins stop {id}` first")
             })
             .await?;
-        Gremlin::snapshot_claimed(claim)
+        Gremlin::refresh_snapshot(id)
     }
 
-    /// Publish and register a resume under one exact-ID inactive claim.
+    /// Publish and register a resume while holding the run's ID lock.
     pub(super) async fn resume_run(
         self: &Arc<Self>,
         id: &str,
         requested_stage: Option<String>,
         model: ResumeModelInput,
     ) -> Result<String, String> {
-        let claim = self
-            .claim_inactive_mutation(id, || format!("gremlin {id} is already running"))
+        let lock = self
+            .lock_for_mutation(id, || format!("gremlin {id} is already running"))
             .await?;
         let (gremlin, resume_stage, definition_name) =
-            Gremlin::prepare_resume_claimed(&claim, requested_stage, model).await?;
-        self.launch_checked(
-            claim,
+            Gremlin::prepare_resume(id, requested_stage, model).await?;
+        self.launch_locked(
+            lock,
             gremlin,
             resume_stage.clone(),
             None,
@@ -886,161 +503,39 @@ impl RunRegistry {
         Ok(resume_stage)
     }
 
-    /// Check membership only while holding serialization for the claimed identity.
-    pub(in crate::executor) async fn claim_inactive_run(
-        self: &Arc<Self>,
-        id: &str,
-    ) -> Result<InactiveRunClaim, ()> {
-        let claim = self.acquire_id_lock(id).await;
-        self.inactive_under_claim(claim).await
-    }
-
-    async fn inactive_under_claim(
-        self: &Arc<Self>,
-        claim: RunIdClaim,
-    ) -> Result<InactiveRunClaim, ()> {
-        if self.contains_run(&claim.id).await {
-            return Err(());
-        }
-        Ok(InactiveRunClaim {
-            claim,
-            registry: Arc::clone(self),
-        })
-    }
-
-    /// Reserve the exact candidate only after obtaining its original inactive claim.
-    pub(in crate::executor) async fn claim_pipeline_candidate(
-        self: &Arc<Self>,
-        id: &str,
-    ) -> Result<PipelineClaim, ()> {
-        if self.allocations.contains(id) {
-            return Err(());
-        }
-        let inactive = self.claim_inactive_run(id).await?;
-        let allocation = self.allocations.pipeline(inactive.id()).ok_or(())?;
-        Ok(PipelineClaim {
-            inactive,
-            allocation,
-        })
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) fn adopt_pipeline_claim_for_test(
-        self: &Arc<Self>,
-        inactive: InactiveRunClaim,
-    ) -> Result<PipelineClaim, ()> {
-        if !Arc::ptr_eq(self, &inactive.registry) {
-            return Err(());
-        }
-        let allocation = self.allocations.pipeline(inactive.id()).ok_or(())?;
-        Ok(PipelineClaim {
-            inactive,
-            allocation,
-        })
-    }
-
-    /// Retain removal authority through teardown and its lifecycle notification.
     pub(crate) async fn remove_run(self: &Arc<Self>, id: &str, purge: bool) -> Result<(), String> {
-        let claim = self
-            .claim_inactive_mutation(id, || {
+        let _lock = self
+            .lock_for_mutation(id, || {
                 format!("gremlin {id} is running — use `gremlins stop {id}` first")
             })
             .await?;
-        Gremlin::remove_claimed(&claim, purge).await?;
-        emit_corr_event(
-            &CorrId::new().with_run(claim.id()),
-            EventKind::RunRemoved {},
-        );
+        Gremlin::remove(id, purge).await?;
+        emit_corr_event(&CorrId::new().with_run(id), EventKind::RunRemoved {});
         Ok(())
     }
 
     // ── Chat ids ────────────────────────────────────────────────────────
 
-    /// Subscribe before submitting the one physical occupancy scan.
-    async fn scan_chat_ids(&self) -> Result<(Scan, std::collections::HashSet<String>), String> {
-        let scan = self.allocations.scan();
+    /// Allocate a unique `chat-{seq:04x}` id absent from live runs and disk.
+    /// The monotonic sequence reserves identity only; no run or disk state is
+    /// created. Sessions own the returned ID through their `chat_ids`.
+    pub(super) async fn reserve_chat_id(&self) -> Result<String, String> {
         let persisted = tokio::task::spawn_blocking(|| state::occupied_families("chat-"))
             .await
             .map_err(|error| format!("chat ID scan task failed: {error}"))?
             .map_err(|error| format!("chat ID scan failed: {error}"))?;
-        Ok((scan, persisted))
-    }
-
-    /// Keep the scan subscribed through skips and awaits until allocation is installed.
-    async fn select_chat_id(
-        &self,
-        scan: Scan,
-        persisted: std::collections::HashSet<String>,
-    ) -> Result<ChatReservation, String> {
         loop {
             let candidate = {
                 let mut seq = self.chat_seq.write().await;
                 *seq = seq.checked_add(1).ok_or("chat ID sequence exhausted")?;
                 format!("chat-{:04x}", *seq)
             };
-            let runs = self.runs.read().await;
-            if runs.contains_key(&candidate)
-                || persisted.contains(&candidate)
-                || validate_gremlin_id(&candidate).is_err()
+            let exists = self.runs.read().await.contains_key(&candidate);
+            if !exists && !persisted.contains(&candidate) && validate_gremlin_id(&candidate).is_ok()
             {
-                continue;
-            }
-            if let Some(allocation) = scan.select(&candidate) {
-                return Ok(ChatReservation {
-                    id: candidate,
-                    issuer: self.chat_issuer.clone(),
-                    allocation,
-                });
+                return Ok(candidate);
             }
         }
-    }
-
-    /// Allocate identity without a gate, disk entry or live membership.
-    pub(super) async fn reserve_chat_id(&self) -> Result<ChatReservation, String> {
-        let (scan, persisted) = self.scan_chat_ids().await?;
-        self.select_chat_id(scan, persisted).await
-    }
-
-    pub(super) fn owns_chat_reservation(&self, reservation: &ChatReservation) -> bool {
-        Arc::ptr_eq(&self.chat_issuer, &reservation.issuer)
-    }
-
-    pub(super) fn bind_chat_attempt(
-        &self,
-        reservation: &ChatReservation,
-        _authority: super::session_task::ChatSessionAuthority,
-    ) -> Option<(ChatAttempt, ChatRevocation)> {
-        if !self.owns_chat_reservation(reservation) {
-            return None;
-        }
-        let live = Arc::new(AtomicBool::new(true));
-        let revocation = ChatRevocation {
-            id: reservation.id.clone(),
-            live: Arc::downgrade(&live),
-        };
-        Some((
-            ChatAttempt {
-                id: reservation.id.clone(),
-                issuer: reservation.issuer.clone(),
-                _allocation: reservation.allocation.clone(),
-                live,
-            },
-            revocation,
-        ))
-    }
-
-    pub(super) async fn claim_chat_attempt(
-        self: &Arc<Self>,
-        attempt: ChatAttempt,
-    ) -> Result<ClaimedChatAttempt, ()> {
-        if !Arc::ptr_eq(&self.chat_issuer, &attempt.issuer) || !attempt.is_live() {
-            return Err(());
-        }
-        let claim = self.claim_inactive_run(attempt.id()).await?;
-        if !attempt.is_live() {
-            return Err(());
-        }
-        Ok(ClaimedChatAttempt { attempt, claim })
     }
 
     /// Admit before spawning: token identity, producer exclusion and token swap
@@ -1095,33 +590,17 @@ impl RunRegistry {
 
     // ── Stop ────────────────────────────────────────────────────────────
 
-    /// Serialize live cleanup or an inactive persisted edit through control's reply.
-    pub(super) async fn stop_for_control(
-        self: &Arc<Self>,
-        id: &str,
-    ) -> Result<GuardedControlStop, String> {
-        let claim = self.acquire_mutation_lock(id).await?;
-        let (claim, outcome) = match self.take_stop(claim, None, StopEffects::Control).await {
-            Ok(task) => {
-                let (stopped, claim) = task.await.expect("registry stop cleanup task failed");
-                (
-                    claim.expect("control stop retains its gate"),
-                    ControlStop::Live(stopped),
-                )
+    /// Stop a live run, or record a stop on a persisted run nobody is running.
+    pub(super) async fn stop_for_control(self: &Arc<Self>, id: &str) -> ControlStop {
+        let lock = self.acquire_id_lock(id).await;
+        match self.take_stop(id, lock, None, StopEffects::Control).await {
+            Ok(task) => ControlStop::Live(task.await.expect("registry stop cleanup task failed")),
+            Err(lock) => {
+                let stopped = Gremlin::stop_orphan(id);
+                drop(lock);
+                ControlStop::Persisted(stopped)
             }
-            Err(claim) => {
-                let inactive = InactiveRunClaim {
-                    claim,
-                    registry: Arc::clone(self),
-                };
-                let stopped = Gremlin::stop_orphan_claimed(&inactive);
-                (inactive.claim, ControlStop::Persisted(stopped))
-            }
-        };
-        Ok(GuardedControlStop {
-            _claim: claim,
-            outcome,
-        })
+        }
     }
 
     /// Remove membership, cancel/join tasks and admitted turns, stop commands,
@@ -1151,31 +630,30 @@ impl RunRegistry {
         identity: &Arc<AtomicBool>,
         effects: StopEffects,
     ) -> ObservedStop {
-        let claim = self.acquire_id_lock(id).await;
-        match self.take_stop(claim, Some(identity), effects).await {
-            Ok(task) => {
-                let (stopped, _) = task.await.expect("registry stop cleanup task failed");
-                ObservedStop::Live(stopped)
-            }
+        let lock = self.acquire_id_lock(id).await;
+        match self.take_stop(id, lock, Some(identity), effects).await {
+            Ok(task) => ObservedStop::Live(task.await.expect("registry stop cleanup task failed")),
             Err(_) => ObservedStop::LostRace,
         }
     }
 
     /// Removal, work admission, cancellation and task transfer have no intervening await.
+    /// The ID lock is held until terminal publication finishes.
     async fn take_stop(
         self: &Arc<Self>,
-        claim: RunIdClaim,
+        id: &str,
+        lock: IdLock,
         identity: Option<&Arc<AtomicBool>>,
         effects: StopEffects,
-    ) -> Result<tokio::task::JoinHandle<(StoppedRun, Option<RunIdClaim>)>, RunIdClaim> {
+    ) -> Result<tokio::task::JoinHandle<StoppedRun>, IdLock> {
         let mut runs = self.runs.write().await;
-        let matches = runs.get(&claim.id).is_some_and(|handle| {
+        let matches = runs.get(id).is_some_and(|handle| {
             identity.is_none_or(|identity| Arc::ptr_eq(identity, &handle.aborted))
         });
         if !matches {
-            return Err(claim);
+            return Err(lock);
         }
-        let handle = runs.remove(&claim.id).expect("observed registration");
+        let handle = runs.remove(id).expect("observed registration");
         self.in_flight_stops.fetch_add(1, Ordering::SeqCst);
         let work = StopWork {
             registry: self.clone(),
@@ -1186,18 +664,13 @@ impl RunRegistry {
         if let Some(task) = &handle.task {
             task.abort();
         }
+        let id = id.to_owned();
         Ok(tokio::spawn(async move {
-            let stopped = Self::finish_stop(&claim.id, handle).await;
-            effects.complete(&claim.id, &stopped);
-            let retained = match effects {
-                StopEffects::Control => Some(claim),
-                _ => {
-                    drop(claim);
-                    None
-                }
-            };
+            let stopped = Self::finish_stop(&id, handle).await;
+            effects.complete(&id, &stopped);
+            drop(lock);
             drop(work);
-            (stopped, retained)
+            stopped
         }))
     }
 
@@ -1241,7 +714,7 @@ impl RunRegistry {
         }
     }
 
-    /// Retirement alone may inspect an initially absent run, under its ID gate.
+    /// Retirement alone may inspect an initially absent run, under its ID lock.
     pub(super) async fn stop_for_retirement(self: &Arc<Self>, id: &str) {
         if !matches!(
             self.stop_observed(id, StopEffects::Retirement).await,
@@ -1249,18 +722,15 @@ impl RunRegistry {
         ) {
             return;
         }
-        let claim = self.acquire_id_lock(id).await;
-        if !self.contains_run(id).await {
+        if let Some(_lock) = self.lock_inactive(id).await {
             if let Ok(view) = GremlinView::from(id) {
                 reap_client_for(id, &view.status_view().model);
             }
         }
-        drop(claim);
     }
 
     // ── Launch (require &Arc<Self> so we can clone into spawned tasks) ──
 
-    /// Consume readiness while retaining the whole preparation until the map is held.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn launch_ready_with_outcome(
         self: &Arc<Self>,
@@ -1271,60 +741,9 @@ impl RunRegistry {
         notify_shutdown: bool,
         outcome: Option<oneshot::Sender<LaunchOutcome>>,
     ) -> Result<String, String> {
-        let runs = self.runs.write().await;
-        let (gremlin, claim) = ready.unpack(RegistryPipelineAuthority { _private: () });
-        self.insert_top_level(
-            runs,
-            claim.inactive,
-            Some(claim.allocation),
-            gremlin,
-            stage_label,
-            resume_from,
-            definition_name,
-            notify_shutdown,
-            outcome,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn launch_checked(
-        self: &Arc<Self>,
-        claim: InactiveRunClaim,
-        gremlin: Gremlin,
-        stage_label: String,
-        resume_from: Option<String>,
-        definition_name: String,
-        notify_shutdown: bool,
-        outcome: Option<oneshot::Sender<LaunchOutcome>>,
-    ) -> Result<String, String> {
-        let runs = self.runs.write().await;
-        self.insert_top_level(
-            runs,
-            claim,
-            None,
-            gremlin,
-            stage_label,
-            resume_from,
-            definition_name,
-            notify_shutdown,
-            outcome,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::executor) async fn launch_fixture(
-        self: &Arc<Self>,
-        claim: InactiveRunClaim,
-        gremlin: Gremlin,
-        stage_label: String,
-        resume_from: Option<String>,
-        definition_name: String,
-        notify_shutdown: bool,
-        outcome: Option<oneshot::Sender<LaunchOutcome>>,
-    ) -> Result<String, String> {
-        self.launch_checked(
-            claim,
+        let (gremlin, lock) = ready.into_parts();
+        self.launch_locked(
+            lock,
             gremlin,
             stage_label,
             resume_from,
@@ -1335,12 +754,11 @@ impl RunRegistry {
         .await
     }
 
+    /// Register a top-level run, releasing its ID lock once it is live.
     #[allow(clippy::too_many_arguments)]
-    fn insert_top_level(
+    pub(in crate::executor) async fn launch_locked(
         self: &Arc<Self>,
-        mut runs: tokio::sync::RwLockWriteGuard<'_, HashMap<String, RunHandle>>,
-        claim: InactiveRunClaim,
-        allocation: Option<Arc<Hold>>,
+        lock: IdLock,
         mut gremlin: Gremlin,
         stage_label: String,
         resume_from: Option<String>,
@@ -1348,10 +766,8 @@ impl RunRegistry {
         notify_shutdown: bool,
         outcome: Option<oneshot::Sender<LaunchOutcome>>,
     ) -> Result<String, String> {
-        if !Arc::ptr_eq(self, &claim.registry) || gremlin.id().as_str() != claim.id() {
-            return Err("pipeline preparation authority does not match registration".into());
-        }
-        let id = claim.id().to_owned();
+        let mut runs = self.runs.write().await;
+        let id = gremlin.id().to_string();
         if runs.contains_key(&id) {
             return Err(format!("gremlin {id} is already running"));
         }
@@ -1400,27 +816,22 @@ impl RunRegistry {
             },
         );
 
-        drop(allocation);
-        drop(claim);
+        drop(lock);
         let _ = go_tx.send(());
         Ok(id)
     }
 
-    /// Consume preparation authority, retaining exclusion through registration.
-    pub(in crate::executor) async fn launch_claimed_child(
+    /// Register a parallel child, releasing its ID lock once it is live.
+    /// The lock is shared with the child's preparation so detached storage work
+    /// that outlives a cancelled preparation still excludes the ID.
+    pub(in crate::executor) async fn launch_child(
         self: &Arc<Self>,
-        claim: InactiveRunClaim,
+        lock: Arc<IdLock>,
         mut gremlin: Gremlin,
-    ) -> Result<(LaunchResult, ChildStop), crate::executor::RunError> {
-        if !Arc::ptr_eq(self, &claim.registry) || gremlin.id().as_str() != claim.id() {
-            return Err(crate::executor::RunError::Message(
-                "child preparation authority does not match registration".into(),
-            ));
-        }
-        let id = claim.id().to_owned();
+    ) -> (LaunchResult, ChildStop) {
+        let id = gremlin.id().to_string();
         let corr_id = CorrId::new().with_run(&id);
         let mut runs = self.runs.write().await;
-        let workspace_ticket = claim.issue_child_workspace_ticket();
         let common = launch_common(self, &mut gremlin);
         let stop = ChildStop {
             registry: Arc::clone(self),
@@ -1441,7 +852,7 @@ impl RunRegistry {
             None,
             /* notify_shutdown */ false,
             go_rx,
-            Some((child_tx, workspace_ticket)),
+            Some(child_tx),
         );
 
         let initial = RunState {
@@ -1471,88 +882,48 @@ impl RunRegistry {
             },
         );
 
-        drop(claim);
+        drop(lock);
         let _ = go_tx.send(());
-        Ok((LaunchResult { state_rx, child_rx }, stop))
+        (LaunchResult { state_rx, child_rx }, stop)
     }
 
     /// Re-drive only a still-registered chat, preserving its run-owned resources.
     pub(super) async fn redrive_chat_gremlin(
-        self: &Arc<Self>,
-        id: String,
+        &self,
+        id: &str,
         gremlin: Gremlin,
         cancel: Arc<CancelToken>,
-    ) -> Option<(RedrivenChat, ChatRegistrationTicket)> {
+    ) -> Option<Gremlin> {
         if gremlin.id().as_str() != id {
             return None;
         }
         let mut runs = self.runs.write().await;
-        let handle = runs.get_mut(&id)?;
+        let handle = runs.get_mut(id)?;
         if has_active_producers(handle) {
             return None;
         }
         handle.owner.clear_stale_active_invocations();
         handle.cancel = cancel;
-        let ticket = ChatRegistrationTicket {
-            registry: self.clone(),
-            id,
-            identity: handle.aborted.clone(),
-        };
-        let redriven = RedrivenChat {
-            gremlin,
-            issuer: self.chat_issuer.clone(),
-            identity: handle.aborted.clone(),
-        };
-        Some((redriven, ticket))
+        Some(gremlin)
     }
 
-    pub(super) async fn pin_redriven_chat(
-        &self,
-        redriven: RedrivenChat,
-    ) -> Option<(Gremlin, LiveMembership<'_>)> {
-        if !Arc::ptr_eq(&self.chat_issuer, &redriven.issuer) {
-            return None;
-        }
-        let guard = self.runs.read().await;
-        let handle = guard.get(redriven.id())?;
-        if !Arc::ptr_eq(&handle.aborted, &redriven.identity) {
-            return None;
-        }
-        Some((redriven.gremlin, LiveMembership { _guard: guard }))
-    }
-
-    pub(super) async fn register_prepared_chat(
+    /// Register a fresh chat. The caller holds the chat's ID lock.
+    /// Membership stays pinned while the session parks the returned worker.
+    pub(super) async fn register_chat(
         self: &Arc<Self>,
-        prepared: PreparedChat,
+        mut gremlin: Gremlin,
         cancel: Arc<CancelToken>,
-        pending: &ChatRevocation,
-        _authority: super::session_task::ChatSessionAuthority,
-    ) -> Option<(Gremlin, ChatParkingLease<'_>)> {
-        let (mut gremlin, claimed) = prepared.unpack(RegistryChatAuthority { _private: () });
-        if !pending.matches_attempt(&claimed.attempt)
-            || !Arc::ptr_eq(self, &claimed.claim.registry)
-            || !Arc::ptr_eq(&self.chat_issuer, &claimed.attempt.issuer)
-            || !claimed.is_authorized()
-            || gremlin.id().as_str() != claimed.id()
-        {
-            return None;
-        }
-        let id = claimed.id().to_owned();
+    ) -> Option<(Gremlin, LiveMembership<'_>)> {
+        let id = gremlin.id().to_string();
         let mut runs = self.runs.write().await;
-        if runs.contains_key(&id) || !claimed.is_authorized() {
+        if runs.contains_key(&id) {
             return None;
         }
         Self::insert_chat(self, &mut runs, &id, &mut gremlin, cancel);
         let membership = LiveMembership {
             _guard: tokio::sync::RwLockWriteGuard::downgrade(runs),
         };
-        Some((
-            gremlin,
-            ChatParkingLease {
-                _membership: membership,
-                _claim: claimed,
-            },
-        ))
+        Some((gremlin, membership))
     }
 
     fn insert_chat(
@@ -1589,58 +960,19 @@ impl RunRegistry {
         );
     }
 
-    /// Existing-worker fixtures must prove matching inactive exclusion.
     #[cfg(test)]
-    pub(in crate::executor) async fn register_existing_chat_for_test(
+    pub(in crate::executor) async fn register_chat_for_test(
         self: &Arc<Self>,
-        claim: InactiveRunClaim,
-        mut gremlin: Gremlin,
+        gremlin: Gremlin,
         cancel: Arc<CancelToken>,
     ) -> Gremlin {
-        assert!(Arc::ptr_eq(self, &claim.registry));
-        assert_eq!(claim.id(), gremlin.id().as_str());
-        let mut runs = self.runs.write().await;
-        assert!(!runs.contains_key(claim.id()));
-        Self::insert_chat(self, &mut runs, claim.id(), &mut gremlin, cancel);
-        drop(runs);
-        drop(claim);
-        gremlin
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) async fn claim_new_chat_for_test(
-        self: &Arc<Self>,
-    ) -> ClaimedChatAttempt {
-        let reservation = self.reserve_chat_id().await.unwrap();
-        self.claim_chat_reservation_for_test(reservation).await
-    }
-
-    /// Non-driver fixture admission consumes a genuine unadvertised allocation.
-    #[cfg(test)]
-    pub(super) async fn claim_chat_reservation_for_test(
-        self: &Arc<Self>,
-        reservation: ChatReservation,
-    ) -> ClaimedChatAttempt {
-        assert!(self.owns_chat_reservation(&reservation));
-        let attempt = ChatAttempt {
-            id: reservation.id,
-            issuer: reservation.issuer,
-            _allocation: reservation.allocation,
-            live: Arc::new(AtomicBool::new(true)),
-        };
-        self.claim_chat_attempt(attempt).await.unwrap()
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) async fn register_prepared_chat_for_test(
-        self: &Arc<Self>,
-        prepared: PreparedChat,
-        cancel: Arc<CancelToken>,
-    ) -> Gremlin {
-        let (gremlin, claimed) = prepared.unpack(RegistryChatAuthority { _private: () });
-        assert!(claimed.is_authorized());
-        self.register_existing_chat_for_test(claimed.claim, gremlin, cancel)
+        let _lock = self.acquire_id_lock(gremlin.id().as_str()).await;
+        let (gremlin, membership) = self
+            .register_chat(gremlin, cancel)
             .await
+            .expect("fixture chat is not yet registered");
+        drop(membership);
+        gremlin
     }
 
     // ── Run completion (self-cleanup, called from spawned run tasks) ────
@@ -1730,7 +1062,7 @@ impl ChildStop {
 /// Shared synchronous setup under the registration map guard.
 /// Subscription and terminal transfer precede membership, unlock, event and go.
 /// Extracted from the three launch methods
-/// (`insert_top_level`, `launch_claimed_child`, `register_prepared_chat`).
+/// (`launch_locked`, `launch_child`, `register_chat`).
 struct LaunchCommon {
     cancel: Option<Arc<CancelToken>>,
     aborted: Arc<AtomicBool>,
@@ -1789,10 +1121,10 @@ fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCo
 /// Spawn the task that owns a run's `Gremlin`, drives it to completion, and
 /// reports the outcome back to the registry.
 ///
-/// Extracted from top-level launch / `launch_claimed_child` into a plain (non-async)
+/// Extracted from top-level launch / `launch_child` into a plain (non-async)
 /// function on purpose: the task body awaits [`run_gremlin_task`], which can
 /// transitively re-enter the registry through the parallel executor's
-/// `launch_claimed_child`. Inlining the `tokio::spawn` inside an `async fn` makes that
+/// `launch_child`. Inlining the `tokio::spawn` inside an `async fn` makes that
 /// recursion part of the enclosing opaque future's type, which rustc rejects
 /// as a cycle (E0391) and cannot prove `Send`. Building the future in a
 /// separate non-async frame keeps the cycle out of the registry's own
@@ -1806,7 +1138,7 @@ fn spawn_run_task(
     resume_from: Option<String>,
     notify_shutdown: bool,
     go_rx: oneshot::Receiver<()>,
-    child_tx: Option<(oneshot::Sender<ChildResult>, ChildWorkspaceTicket)>,
+    child_tx: Option<oneshot::Sender<ChildResult>>,
 ) -> tokio::task::JoinHandle<()> {
     let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
         Box::pin(async move {
@@ -1814,9 +1146,9 @@ fn spawn_run_task(
                 return;
             }
             let (mut result, gremlin) = run_gremlin_task(gremlin, resume_from.as_deref()).await;
-            if let Some((tx, ticket)) = child_tx {
+            if let Some(tx) = child_tx {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    gremlin.into_child_result(ticket)
+                    gremlin.into_child_result()
                 })) {
                     Ok(child_result) => {
                         let _ = tx.send(child_result);
@@ -1875,37 +1207,6 @@ fn insert_run_entry_inner(
         },
     );
     state_rx
-}
-
-#[cfg(test)]
-mod workspace_admission_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn queued_mutation_rejects_child_workspace_operation() {
-        let (shutdown, _) = watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
-        let claim = registry.claim_inactive_run("child").await.unwrap();
-        let ticket = claim.issue_child_workspace_ticket();
-        let lease = ticket.lease();
-        tokio::pin!(lease);
-        assert!(futures::poll!(&mut lease).is_pending());
-        let mutation = registry.snapshot_run("child");
-        tokio::pin!(mutation);
-        assert!(futures::poll!(&mut mutation).is_pending());
-
-        drop(claim);
-        let lease = lease.await.expect("current inactive child");
-        let rejected = futures::poll!(&mut mutation);
-        assert!(matches!(rejected, std::task::Poll::Ready(Err(error))
-            if error == "gremlin child is busy with child workspace commands"));
-        drop(lease);
-
-        let admitted = registry
-            .claim_inactive_mutation("child", || "live".to_owned())
-            .await;
-        assert!(admitted.is_ok());
-    }
 }
 
 #[cfg(test)]
@@ -1989,10 +1290,9 @@ mod lifecycle_event_tests {
             let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
             let (shutdown, _) = watch::channel(false);
             let registry = Arc::new(RunRegistry::new(shutdown));
-            let reservation = registry.reserve_chat_id().await.unwrap();
-            let claimed = registry.claim_chat_reservation_for_test(reservation).await;
+            let chat_id = registry.reserve_chat_id().await.unwrap();
             let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-                claimed,
+                &chat_id,
                 &model,
                 "helpful",
                 root.path(),
@@ -2004,7 +1304,7 @@ mod lifecycle_event_tests {
             let corr_id = CorrId::new().with_run(&id);
             let (subscription, mut events) = crate::events::subscribe_run(&id);
             let _gremlin = registry
-                .register_prepared_chat_for_test(gremlin, CancelToken::new())
+                .register_chat_for_test(gremlin, CancelToken::new())
                 .await;
             registry
                 .handle_run_finished(id.clone(), RunCompletion::Exit(result), false)
@@ -2060,10 +1360,9 @@ mod accounting_barrier_tests {
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        let claimed = registry.claim_chat_reservation_for_test(reservation).await;
+        let chat_id = registry.reserve_chat_id().await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            claimed,
+            &chat_id,
             &model,
             "helpful",
             root.path(),
@@ -2074,7 +1373,7 @@ mod accounting_barrier_tests {
         let id = gremlin.id().to_string();
         let cancel = CancelToken::new();
         let gremlin = registry
-            .register_prepared_chat_for_test(gremlin, cancel.clone())
+            .register_chat_for_test(gremlin, cancel.clone())
             .await;
         let mut state = registry
             .runs
@@ -2124,7 +1423,7 @@ mod accounting_barrier_tests {
             .admit_chat_turn(&id, &cancel, CancelToken::new())
             .await
             .is_none());
-        let inactive = registry.claim_inactive_run(&id);
+        let inactive = registry.lock_inactive(&id);
         tokio::pin!(inactive);
         assert!(futures::poll!(&mut inactive).is_pending());
         drop(done_tx);
@@ -2140,11 +1439,11 @@ mod accounting_barrier_tests {
         assert!(matches!(stopped, Some(StoppedRun::Published { model }) if model == updated_model));
         state.changed().await.unwrap();
         assert_eq!(state.borrow().status, "stopped");
-        let claim = tokio::time::timeout(std::time::Duration::from_secs(2), inactive)
+        let lock = tokio::time::timeout(std::time::Duration::from_secs(2), inactive)
             .await
             .unwrap()
             .unwrap();
-        drop(claim);
+        drop(lock);
     }
 
     #[tokio::test]
@@ -2156,11 +1455,8 @@ mod accounting_barrier_tests {
         let (sandbox_a, worker_a) = GremlinBuilder::new([]).random_id().build();
         let id = worker_a.id().to_string();
         let registry = worker_a.runtime_config.registry.clone().unwrap();
-        let claim = registry.claim_inactive_run(&id).await.unwrap();
-        let (launched_a, stop_a) = registry
-            .launch_claimed_child(claim, worker_a)
-            .await
-            .unwrap();
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let (launched_a, stop_a) = registry.launch_child(Arc::new(lock), worker_a).await;
         let (status, child) = tokio::time::timeout(Duration::from_secs(10), launched_a.wait())
             .await
             .unwrap();
@@ -2175,11 +1471,8 @@ mod accounting_barrier_tests {
         let (_sandbox_b, worker_b) = GremlinBuilder::new([exec("barrier", &command)])
             .id(&id)
             .build();
-        let claim = registry.claim_inactive_run(&id).await.unwrap();
-        let (launched_b, _) = registry
-            .launch_claimed_child(claim, worker_b)
-            .await
-            .unwrap();
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let (launched_b, _) = registry.launch_child(Arc::new(lock), worker_b).await;
         let mut readiness = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
         drop(listener);
         let stopped = tokio::time::timeout(Duration::from_secs(2), stop_a.stop_and_reap()).await;
@@ -2208,10 +1501,9 @@ mod accounting_barrier_tests {
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        let claimed = registry.claim_chat_reservation_for_test(reservation).await;
+        let chat_id = registry.reserve_chat_id().await.unwrap();
         let worker_a = Gremlin::init_chat(
-            claimed,
+            &chat_id,
             &model,
             "helpful",
             sandbox.path(),
@@ -2222,7 +1514,7 @@ mod accounting_barrier_tests {
         let id = worker_a.id().to_string();
         let cancel_a = CancelToken::new();
         let worker_a = registry
-            .register_prepared_chat_for_test(worker_a, cancel_a.clone())
+            .register_chat_for_test(worker_a, cancel_a.clone())
             .await;
         let gate = registry.acquire_id_lock(&id).await;
         let stopping = registry.stop_run(&id);
@@ -2233,11 +1525,7 @@ mod accounting_barrier_tests {
             .await;
         drop(worker_a);
         assert!(!registry.contains_run(&id).await);
-        let claim = InactiveRunClaim {
-            claim: gate,
-            registry: registry.clone(),
-        };
-        let worker_b = Gremlin::open_claimed(&claim).unwrap();
+        let worker_b = Gremlin::open(&id).unwrap();
         assert_eq!(worker_b.id().as_str(), id);
         let cancel_b = CancelToken::new();
         let mut worker_b = worker_b;
@@ -2246,7 +1534,7 @@ mod accounting_barrier_tests {
             assert!(!runs.contains_key(&id));
             RunRegistry::insert_chat(&registry, &mut runs, &id, &mut worker_b, cancel_b.clone());
         }
-        drop(claim);
+        drop(gate);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
                 .await
@@ -2267,10 +1555,9 @@ mod accounting_barrier_tests {
         let sandbox = crate::test_support::Sandbox::new();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        let claimed = registry.claim_chat_reservation_for_test(reservation).await;
+        let chat_id = registry.reserve_chat_id().await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            claimed,
+            &chat_id,
             &crate::model_uri::ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
@@ -2280,17 +1567,16 @@ mod accounting_barrier_tests {
         .unwrap();
         let id = gremlin.id().to_string();
         let pin = crate::executor::state::AttemptPin::select(&id);
-        gremlin.worker().assert_attempt_pin(&pin);
-        let publication = gremlin.worker().bind_aborted_branch_publication();
-        let assert_unpublished = gremlin.worker().bind_aborted_branch_assertion();
+        gremlin.assert_attempt_pin(&pin);
+        let publication = gremlin.bind_aborted_branch_publication();
+        let assert_unpublished = gremlin.bind_aborted_branch_assertion();
         gremlin
-            .worker()
             .enter_cursor(&[], serde_json::json!({"type":"branch","done":false}))
             .unwrap();
         let lock = pin.lock_registry();
         let cancel = crate::clients::CancelToken::new();
         let _gremlin = registry
-            .register_prepared_chat_for_test(gremlin, cancel.clone())
+            .register_chat_for_test(gremlin, cancel.clone())
             .await;
         let task = tokio::spawn(publication);
         registry.runs.write().await.get_mut(&id).unwrap().task = Some(task);
@@ -2338,10 +1624,9 @@ mod accounting_barrier_tests {
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let reservation = registry.reserve_chat_id().await.unwrap();
-        let claimed = registry.claim_chat_reservation_for_test(reservation).await;
+        let chat_id = registry.reserve_chat_id().await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            claimed,
+            &chat_id,
             &model,
             "helpful",
             root.path(),
@@ -2351,7 +1636,7 @@ mod accounting_barrier_tests {
         .unwrap();
         let id = gremlin.id().to_string();
         let _gremlin = registry
-            .register_prepared_chat_for_test(gremlin, CancelToken::new())
+            .register_chat_for_test(gremlin, CancelToken::new())
             .await;
         let dropped = Arc::new(AtomicBool::new(false));
         let guard = OnDrop(dropped.clone());

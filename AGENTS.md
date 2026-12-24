@@ -48,6 +48,7 @@ The `Makefile` sets `MAKEFLAGS += -j$(shell sysctl -n hw.ncpu 2>/dev/null || npr
 - **No inheritance.** Composition only. Single inheritance is almost always the wrong tool; multiple inheritance is never acceptable.
 - **Short functions.** If it doesn't fit on a screen, split it.
 - **Few comments.** Names carry meaning. Comment only when *why* is non-obious.
+- **Run-ID exclusion only.** Mutating a run requires a writable `Gremlin`, opened or created only under the run registry's per-run-ID lock. Never add claim, lease, ticket, reservation or "authority" types or other finer-grained locking around runs. See "Run-ID exclusion" in `crates/gremlins/src/executor/AGENTS.md`.
 - **Worktree invariant (in-progress, see #395):** gremlin worktrees should operate on detached HEAD throughout the run; commits accumulate on detached HEAD; the PR-opening primitive pushes a remote branch directly. Existing code is mid-retrofit.
 
 ## Byte-stable strings — DO NOT change
