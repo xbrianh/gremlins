@@ -257,7 +257,7 @@ async fn real_driver_lost_worker_releases_producer_before_self_stop() {
 
 #[tokio::test]
 async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
-    use crate::executor::state::AttemptPin;
+    use crate::executor::gremlin::Attempt;
 
     let _sandbox = crate::test_support::Sandbox::new();
     for abort_listener in [false, true] {
@@ -274,13 +274,13 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let pin = AttemptPin::select(&id);
-        gremlin.assert_attempt_pin(&pin);
+        let pin = Attempt::select(&id);
+        gremlin.assert_attempt(&pin);
         let cancel = CancelToken::new();
         let gremlin = registry
             .register_chat_for_test(gremlin, cancel.clone())
             .await;
-        gremlin.assert_attempt_pin(&pin);
+        gremlin.assert_attempt(&pin);
         let mut state = SessionState::new("sess-teardown-owner".into());
         state.state_root = dir.path().into();
         state.chat_ids.insert(id.clone());

@@ -171,7 +171,9 @@ pub(in crate::executor) fn assert_definition_mirror_present(
 mod faults;
 mod history;
 #[cfg(test)]
-pub(in crate::executor) use faults::{obstruct, Obstruction, StoredObject};
+pub(in crate::executor) use faults::{
+    hold_registry, obstruct, publication_staged, Obstruction, StoredObject,
+};
 #[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
@@ -184,11 +186,16 @@ mod resume;
 #[cfg(test)]
 pub(in crate::executor) use resume::{observe_publication, PublicationBoundary};
 #[cfg(test)]
-mod resume_history_fixture;
+mod terminal_fixture;
 #[cfg(test)]
-pub(in crate::executor) use resume_history_fixture::AttemptPin;
+pub(in crate::executor) use terminal_fixture::{
+    fail_terminal_marker, fail_terminal_patch, gate_command_close, observe_terminal,
+    TerminalObservation,
+};
 #[cfg(test)]
-pub(in crate::executor::ownership) use resume_history_fixture::TerminalObservation;
+mod attempt_fixture;
+#[cfg(test)]
+pub(in crate::executor) use attempt_fixture::{attempt_keys, open_attempt, seed_attempt};
 mod revision;
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {

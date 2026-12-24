@@ -613,7 +613,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn assert_chat_project_root(&self, expected: &str) {
-        let pin = state::AttemptPin::select(self.id());
+        let pin = super::Attempt::select(self.id());
         pin.assert_worker_backing(self.state.as_ref());
         pin.assert_recorded_project_root(expected);
     }
@@ -621,9 +621,9 @@ impl Gremlin {
     pub(in crate::executor) async fn arrange_chat_launch_persistence(
         &self,
     ) -> impl FnOnce() + 'static {
-        let observation = state::AttemptPin::select(self.id());
-        self.assert_attempt_pin(&observation);
-        observation.assert_first_attempt(self.id());
+        let observation = super::Attempt::select(self.id());
+        self.assert_attempt(&observation);
+        observation.assert_first_attempt();
         let mut log = state::contracts::AppendSlot::SLOT_0
             .append(self.state.as_ref())
             .await

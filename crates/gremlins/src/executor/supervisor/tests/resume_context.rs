@@ -5,8 +5,9 @@ use super::{spawn_test_actor, TestRegistry};
 use crate::clients::agent::scripted::{named_mock, reply_turn, ScriptedBackend};
 use crate::clients::client::install_test_backend;
 use crate::definition::ExecutorStage;
+use crate::executor::gremlin::Attempt;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::{self, AttemptPin};
+use crate::executor::state;
 use crate::executor::supervisor::{handle_launch, handle_resume};
 use crate::executor::test_harness::ResumeFixture;
 use crate::test_support::Sandbox;
@@ -119,7 +120,7 @@ async fn project_settings_are_isolated_and_reloaded_before_resume() {
         let user_config = crate::config::global_config().unwrap();
         assert_eq!(user_config.default_model(), Some("openai/true"));
         assert!(!user_config.default_model_by_stage().0.contains_key("run"));
-        let pin = AttemptPin::select(&id);
+        let pin = Attempt::select(&id);
         runs.push((id, pin, overlay));
     }
     assert_eq!(scripts[0].requests().len(), 1);
@@ -134,13 +135,13 @@ async fn project_settings_are_isolated_and_reloaded_before_resume() {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, id).await;
     assert_eq!(scripts[2].requests().len(), 1);
-    let current_pin = AttemptPin::select(id);
+    let current_pin = Attempt::select(id);
     fs::write(overlay.join("settings.yaml"), "paths: {}\n").unwrap();
     let launch_before = launch_pin.record_snapshot();
     let current_before = current_pin.record_snapshot();
     let response = handle_resume(&json!({"id": id, "stage": "run"}), &registry).await;
     assert_eq!(response["type"], "error", "{response}");
-    assert_eq!(AttemptPin::select(id), current_pin);
+    assert_eq!(Attempt::select(id), current_pin);
     assert_eq!(launch_pin.record_snapshot(), launch_before);
     assert_eq!(current_pin.record_snapshot(), current_before);
 }
@@ -173,9 +174,9 @@ async fn child_context(explicit: bool) {
     let parent_id = launch(&registry, &path, None).await;
     let child_id = format!("{parent_id}.fanout.1.branch");
     let sibling_id = format!("{parent_id}.fanout.1.sibling");
-    let parent = AttemptPin::select(&parent_id);
-    let sibling = AttemptPin::select(&sibling_id);
-    let branch_pin = AttemptPin::select(&child_id);
+    let parent = Attempt::select(&parent_id);
+    let sibling = Attempt::select(&sibling_id);
+    let branch_pin = Attempt::select(&child_id);
     let parent_before = (parent.record_snapshot(), parent.definition_mirror());
     let sibling_before = (sibling.record_snapshot(), sibling.definition_mirror());
     let before: Value = serde_json::from_slice(&branch_pin.definition_mirror()).unwrap();
@@ -185,7 +186,7 @@ async fn child_context(explicit: bool) {
         branch_pin.enclosing_values("openai/enclosing-scout", "openai/parallel-implement");
     branch_pin.set_stopped();
     resume(&registry, &child_id, Some("openai/replacement")).await;
-    assert_eq!(AttemptPin::select(&child_id), branch_pin);
+    assert_eq!(Attempt::select(&child_id), branch_pin);
     let mut expected = before;
     expected["default_model"] = json!("openai/replacement");
     expected["resolved_model_selection"] = json!({
@@ -199,7 +200,7 @@ async fn child_context(explicit: bool) {
     );
     branch_pin.set_stopped();
     resume(&registry, &child_id, None).await;
-    assert_eq!(AttemptPin::select(&child_id), branch_pin);
+    assert_eq!(Attempt::select(&child_id), branch_pin);
     assert_eq!(branch_pin.definition_mirror(), snapshot);
     assert_eq!(
         branch_pin.enclosing_values("openai/enclosing-scout", "openai/parallel-implement"),
@@ -280,7 +281,7 @@ model-profiles:
     );
     let (registry, _shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, Some("profile/launch")).await;
-    let pin = AttemptPin::select(&id);
+    let pin = Attempt::select(&id);
     // Missing selection derives from the override; empty selection does not.
     pin.seed_selection_profile(None);
     let lock = registry.lock_inactive(&id).await.unwrap();
@@ -305,7 +306,7 @@ model-profiles:
     pin.seed_selection_profile(Some("profile/launch"));
     pin.set_stopped();
     resume(&registry, &id, Some("profile/replacement")).await;
-    assert_eq!(AttemptPin::select(&id), pin);
+    assert_eq!(Attempt::select(&id), pin);
     pin.assert_null_selection_profile();
     let lock = registry.lock_inactive(&id).await.unwrap();
     let mut flagged = Gremlin::open(&id).unwrap();
@@ -333,7 +334,7 @@ model-profiles:
     let snapshot = pin.definition_mirror();
     pin.set_stopped();
     resume(&registry, &id, None).await;
-    assert_eq!(AttemptPin::select(&id), pin);
+    assert_eq!(Attempt::select(&id), pin);
     assert_eq!(pin.definition_mirror(), snapshot);
     let lock = registry.lock_inactive(&id).await.unwrap();
     let mut worker = Gremlin::open(&id).unwrap();

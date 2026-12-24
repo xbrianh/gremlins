@@ -181,6 +181,15 @@ pub(super) fn fixture_attempt_location(id: &str) -> state::FamilyLocation {
 }
 
 #[cfg(test)]
+pub(super) fn fixture_attempt_key(id: &str) -> String {
+    winner(
+        id,
+        state::fixture_family_observations(id).map(|(key, raw, _)| (key.clone(), raw, key)),
+    )
+    .expect("select persisted fixture attempt")
+}
+
+#[cfg(test)]
 impl super::Gremlin {
     pub(in crate::executor) fn corrupt_base_registry(id: &str) {
         fixture_attempt_location(id).corrupt_registry();

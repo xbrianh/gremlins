@@ -2,8 +2,8 @@
 #![allow(clippy::await_holding_lock)]
 
 use crate::executor::{
+    gremlin::Attempt,
     gremlin::{Gremlin, GremlinConfig, GremlinView, LandPreparation},
-    state::AttemptPin,
     supervisor::{handle_resume, run_registry::RunRegistry},
 };
 use crate::{config, definition::StaticDefinition, test_support::GitSandbox};
@@ -124,18 +124,18 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
     assert_output(fixture.repo_path().join("result"), "original");
     let (registry, _shutdown) = registry();
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let original = AttemptPin::select(&id);
+    let original = Attempt::select(&id);
     original.edit_saved_script_helper();
     drop(lock);
     scripts(&fixture, "project-edited");
     fs::write(fixture.repo_path().join("release"), "").unwrap();
     resume(&registry, &id, None).await;
-    assert_eq!(AttemptPin::select(&id), original);
+    assert_eq!(Attempt::select(&id), original);
     assert_output(fixture.repo_path().join("result"), "saved-edited");
     fs::remove_file(fixture.repo_path().join("result")).unwrap();
     resume(&registry, &id, Some("report")).await;
     assert_ne!(
-        AttemptPin::select(&id),
+        Attempt::select(&id),
         original,
         "stage resume must fork an attempt"
     );
@@ -165,7 +165,7 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
     scripts(&fixture, "project-edited");
     let result = parent.run(None).await.into_outcome();
     assert!(result.is_err());
-    let parent = AttemptPin::select(&id);
+    let parent = Attempt::select(&id);
     let child_id = parent.recorded_root_branch_child_id();
     let child = GremlinView::from(&child_id).unwrap();
     let output = fixture.repo_path().join("run-branch");

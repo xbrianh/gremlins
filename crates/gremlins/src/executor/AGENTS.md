@@ -750,9 +750,9 @@ backing at its consumer. A worker's selected Arc is private
 to Gremlin and its descendants. Creation transfers the selected box directly to that
 Arc without another selection. Gremlin alone clones it, retaining it for
 its own deferred work and fixed test arrangements or assertions. Supervisor tests
-use those named Gremlin operations and independently proven `state::AttemptPin`
-physical checks, never a worker storage handle. The sole shared `executor::test_harness`
-module is re-exported from a test-only Gremlin child, so worker construction and
+use those named Gremlin operations and `gremlin::Attempt`, which observes a
+persisted attempt through its own `StateStore`, never a worker storage handle.
+The sole shared `executor::test_harness` module is re-exported from a test-only Gremlin child, so worker construction and
 JSONL usage observations remain inside that privacy boundary. Named fixture storage
 preparation belongs to `state`: original Sandbox or TempDir owners bind layout,
 writes and direct opens. Gremlin supplies logical checkpoints and assembles workers

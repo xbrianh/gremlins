@@ -10,7 +10,7 @@ use std::{
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
-    executor::{gremlin::GremlinView, state::AttemptPin},
+    executor::{gremlin::Attempt, gremlin::GremlinView},
     model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
     test_support::Sandbox,
@@ -31,7 +31,7 @@ enum TerminalFault {
 struct WritingDefinition {
     inner: Box<dyn GremlinDefinition>,
     id: String,
-    pin: Arc<AttemptPin>,
+    pin: Arc<Attempt>,
     stop: bool,
     accepted: Arc<AtomicUsize>,
 }
@@ -108,8 +108,8 @@ async fn race(stop: bool) {
     let mut gremlin = gremlin;
     let id = gremlin.id().to_string();
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let pin = Arc::new(AttemptPin::select(&id));
-    gremlin.assert_attempt_pin(&pin);
+    let pin = Arc::new(Attempt::select(&id));
+    gremlin.assert_attempt(&pin);
     let observation = pin.observe_terminal();
     let view = GremlinView::from(&id).unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -193,8 +193,8 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
     let mut gremlin = gremlin;
     let id = gremlin.id().to_string();
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let pin = Arc::new(AttemptPin::select(&id));
-    gremlin.assert_attempt_pin(&pin);
+    let pin = Arc::new(Attempt::select(&id));
+    gremlin.assert_attempt(&pin);
     let observation = match fault {
         TerminalFault::Patch => pin.arrange_terminal_patch_failure(),
         TerminalFault::Marker => pin.arrange_terminal_marker_failure(),
@@ -269,7 +269,7 @@ async fn terminal_fault_case(stop: bool, fault: TerminalFault) {
         observation.marker_attempts(),
         usize::from(fault != TerminalFault::Patch)
     );
-    pin.assert_no_finished_marker();
+    assert!(!pin.has_finished_marker());
     if fault != TerminalFault::Patch {
         pin.assert_terminal(
             if stop { "stopped" } else { "done" },
@@ -331,8 +331,8 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let mut gremlin = gremlin;
         let id = gremlin.id().to_string();
         let lock = registry.lock_inactive(&id).await.unwrap();
-        let pin = Arc::new(AttemptPin::select(&id));
-        gremlin.assert_attempt_pin(&pin);
+        let pin = Arc::new(Attempt::select(&id));
+        gremlin.assert_attempt(&pin);
         let observation = pin.gate_command_close();
         let commands = gremlin.background_commands.clone().unwrap();
         let view = GremlinView::from(&id).unwrap();

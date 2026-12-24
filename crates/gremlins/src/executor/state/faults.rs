@@ -14,6 +14,7 @@ pub(in crate::executor) enum StoredObject {
     UsageCheckpoint,
     UsageRows,
     Log,
+    CommandLogs,
 }
 
 /// Fails every read and write of the object until dropped, then restores it
@@ -26,6 +27,7 @@ pub(in crate::executor) struct Obstruction {
 impl Drop for Obstruction {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir(&self.path);
+        let _ = std::fs::remove_file(&self.path);
         if let Some(bytes) = &self.saved {
             std::fs::write(&self.path, bytes).unwrap();
         }
@@ -44,8 +46,37 @@ pub(in crate::executor) fn obstruct(id: &str, object: StoredObject) -> Obstructi
     if saved.is_some() {
         std::fs::remove_file(&path).unwrap();
     }
-    std::fs::create_dir(&path).unwrap();
+    if matches!(object, StoredObject::CommandLogs) {
+        std::fs::write(&path, b"obstruction").unwrap();
+    } else {
+        std::fs::create_dir(&path).unwrap();
+    }
     Obstruction { path, saved }
+}
+
+/// Hold run `id`'s artifact registry so publications block before commit.
+pub(in crate::executor) fn hold_registry(id: &str) -> impl Drop {
+    struct Held(#[allow(dead_code)] std::fs::File);
+    impl Drop for Held {
+        fn drop(&mut self) {}
+    }
+    Held(super::durable::acquire_lock(&selected(id).registry_path()).unwrap())
+}
+
+/// Whether run `id` holds a prepared but uncommitted artifact publication.
+pub(in crate::executor) fn publication_staged(id: &str) -> bool {
+    let artifacts = selected(id).artifact_dir();
+    match std::fs::read_dir(artifacts) {
+        Ok(entries) => entries.into_iter().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("publication-")
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => panic!("read artifact staging: {error}"),
+    }
 }
 
 fn name(object: StoredObject) -> Result<String, StateError> {
@@ -61,6 +92,7 @@ fn name(object: StoredObject) -> Result<String, StateError> {
         }
         StoredObject::UsageRows => super::blob_names::replacement_blob_name(ReservedBlob::SLOT_1)?,
         StoredObject::Log => RUN_LOG_BLOB,
+        StoredObject::CommandLogs => "command_logs",
     }
     .into())
 }

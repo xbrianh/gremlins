@@ -3,8 +3,8 @@
 
 use super::{spawn_test_actor, TestRegistry};
 use crate::config;
+use crate::executor::gremlin::Attempt;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::AttemptPin;
 use crate::executor::supervisor::handle_resume;
 use crate::executor::test_harness::ResumeFixture;
 use crate::test_support::Sandbox;
@@ -71,7 +71,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     let sandbox = Sandbox::with_config(Some("default-model: openai/true\n"));
     let settings = config::init_global().unwrap();
     let parent = seed(&sandbox);
-    let parent_pin = AttemptPin::select(ID);
+    let parent_pin = Attempt::select(ID);
     assert!(
         serde_json::from_slice::<Value>(&parent.read_alias().unwrap())
             .unwrap()
@@ -123,8 +123,8 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
 
     let lock = registry.lock_inactive(ID).await.unwrap();
     let mut worker = Gremlin::open(ID).unwrap();
-    let pin = AttemptPin::select(ID);
-    worker.assert_attempt_pin(&pin);
+    let pin = Attempt::select(ID);
+    worker.assert_attempt(&pin);
     pin.assert_model_selection(REPLACEMENT, REPLACEMENT, &json!({"acceptance":"keep"}));
     pin.assert_done();
     let mut expected: Value = serde_json::from_slice(&parent_definition).unwrap();

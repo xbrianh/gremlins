@@ -1046,8 +1046,8 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let pin = crate::executor::state::AttemptPin::select(prepared.id());
-    prepared.assert_attempt_pin(&pin);
+    let pin = crate::executor::gremlin::Attempt::select(prepared.id());
+    prepared.assert_attempt(&pin);
     let bytes = pin.record_snapshot();
     drop(prepared);
     drop(registry);

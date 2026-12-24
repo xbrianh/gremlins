@@ -310,7 +310,7 @@ impl StateStore for FileSystemStateStore {
 
     async fn drain_writers(&self) {
         #[cfg(test)]
-        super::resume_history_fixture::observe_drain(self.root.path());
+        super::terminal_fixture::observe_drain(self.root.path());
         self.writers.drain().await;
     }
 
@@ -340,7 +340,7 @@ impl StateStore for FileSystemStateStore {
             return Ok(CheckpointWrite::Conflict);
         }
         #[cfg(test)]
-        super::resume_history_fixture::observe_checkpoint(self.root.path(), replacement)?;
+        super::terminal_fixture::observe_checkpoint(self.root.path(), replacement)?;
         durable_replace(&path, replacement)?;
         Ok(CheckpointWrite::Applied)
     }
@@ -407,7 +407,7 @@ impl StateStore for FileSystemStateStore {
         use std::io::Write;
         validate_blob_write_name(name)?;
         #[cfg(test)]
-        super::resume_history_fixture::observe_publication(self.root.path(), name)?;
+        super::terminal_fixture::observe_publication(self.root.path(), name)?;
         let path = self.root.path().join(name);
         let parent = path
             .parent()

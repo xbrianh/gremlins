@@ -1,8 +1,8 @@
 use super::*;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::executor::gremlin::cursor_frame;
+use crate::executor::gremlin::Attempt;
 use crate::executor::gremlin::GremlinView;
-use crate::executor::state::AttemptPin;
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::json;
 
@@ -158,7 +158,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         )
         .await
         .unwrap();
-    let child_attempt = AttemptPin::select(&child_id);
+    let child_attempt = Attempt::select(&child_id);
     let mut definition = child.definition.clone_box();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
@@ -188,7 +188,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .prepare_rewind_child(seed)
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
-    assert_ne!(AttemptPin::select(&child_id), child_attempt);
+    assert_ne!(Attempt::select(&child_id), child_attempt);
     child.assert_registered_inputs(&[inline, keep]).await;
     child
         .assert_rewind_inline_successor_retained(&child_id)

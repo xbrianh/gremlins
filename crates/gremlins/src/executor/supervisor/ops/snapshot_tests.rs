@@ -9,15 +9,14 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     use crate::clients::cancel::CancelToken;
     use crate::definition::{GremlinDefinition, StaticDefinition};
     use crate::executor::run::RunCompletion;
-    use crate::executor::state;
     use crate::test_support::Sandbox;
 
     let sandbox = Sandbox::with_config(None);
     let (gremlin, source, original) = launch_fixture(&sandbox);
     let id = gremlin.id().to_string();
     gremlin.arrange_terminal_snapshot();
-    let pin = state::AttemptPin::select(&id);
-    gremlin.assert_attempt_pin(&pin);
+    let pin = crate::executor::gremlin::Attempt::select(&id);
+    gremlin.assert_attempt(&pin);
     let bytes = GremlinView::from(&id).unwrap().definition_bytes().unwrap();
     let committed: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(committed["stages"][0]["name"], "old");
@@ -67,10 +66,10 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
 
 #[test]
 fn snapshot_rejects_stale_state_without_replacing_active_revision() {
-    use crate::executor::state;
     use crate::executor::state::contracts::StateStore;
 
-    let store: Box<dyn StateStore + Send + Sync> = Box::new(state::temporary_store());
+    let store: Box<dyn StateStore + Send + Sync> =
+        Box::new(crate::executor::state::temporary_store());
     let empty = store.read_checkpoint().unwrap();
     store
         .replace_checkpoint(

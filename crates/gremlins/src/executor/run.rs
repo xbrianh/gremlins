@@ -729,9 +729,10 @@ mod tests {
     use crate::executor::chat_conversation::{
         chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
     };
+    use crate::executor::gremlin::Attempt;
     use crate::executor::gremlin::{GremlinStatus, GremlinView, RuntimeConfig};
     use crate::executor::run_agent::resolve_task_models;
-    use crate::executor::state::{self, AttemptPin};
+    use crate::executor::state;
     use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::task_kind::TaskKind;
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
@@ -1963,11 +1964,11 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn run_walks_every_stage_and_writes_terminal_state() {
         let (_sandbox, gremlin) = stage_fixture([exec("one", "true"), exec("two", "true")]);
         let id = gremlin.id().clone();
-        let pin = AttemptPin::select(id.as_str());
+        let pin = Attempt::select(id.as_str());
 
         assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 0);
         let status = fresh_pinned_view(id.as_str(), &pin).status_view();
-        pin.assert_finished_file();
+        assert!(pin.has_finished_marker());
         assert_terminal(&status, "done", 0);
     }
 
@@ -1988,7 +1989,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         gremlin.definition = Box::new(StaticDefinition::stub());
 
         let id = gremlin.id().clone();
-        let pin = AttemptPin::select(id.as_str());
+        let pin = Attempt::select(id.as_str());
         let result = gremlin.run(None).await;
         assert_contains(
             result.outcome().as_ref().unwrap_err(),
@@ -1999,7 +2000,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert!(!sandbox.path().join("after.marker").exists());
         assert_stage_failed::<i32>(Err(error), "agent");
         let status = fresh_pinned_view(id.as_str(), &pin).status_view();
-        pin.assert_finished_file();
+        assert!(pin.has_finished_marker());
         assert_terminal(&status, "stopped", 1);
     }
 
@@ -2007,9 +2008,9 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         exec(name, "gremlins-nonexistent-cmd-xyz")
     }
 
-    fn fresh_pinned_view(id: &str, pin: &AttemptPin) -> GremlinView {
+    fn fresh_pinned_view(id: &str, pin: &Attempt) -> GremlinView {
         let view = GremlinView::from(id).unwrap();
-        assert_eq!(&AttemptPin::select(id), pin);
+        assert_eq!(&Attempt::select(id), pin);
         view
     }
 
@@ -2041,7 +2042,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn run_records_a_bail_and_returns_one() {
         let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
         let id = gremlin.id().clone();
-        let pin = AttemptPin::select(id.as_str());
+        let pin = Attempt::select(id.as_str());
         assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
         let status = fresh_pinned_view(id.as_str(), &pin).status_view();
         assert_eq!(
@@ -2058,7 +2059,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
 
         let id = gremlin.id().clone();
-        let pin = AttemptPin::select(id.as_str());
+        let pin = Attempt::select(id.as_str());
         // Subscribe to the event bus before running so we see the Bail and log lines.
         let (_event_sub, mut event_rx) = crate::events::subscribe_all();
 
@@ -2168,7 +2169,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let stages = [parallel([exec("good", "true"), exec("bad", "false")])];
         let (_sandbox, gremlin) = stage_fixture(stages);
         let id = gremlin.id().to_string();
-        let pin = AttemptPin::select(&id);
+        let pin = Attempt::select(&id);
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         gremlin.arrange_parallel_retry_project_root();
         gremlin.initialize_run_definition();
@@ -2190,7 +2191,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         );
         let bad = GremlinView::from(&bad_id).unwrap();
         assert_eq!(bad.exit_code(), Some(1));
-        let bad_pin = AttemptPin::select(&bad_id);
+        let bad_pin = Attempt::select(&bad_id);
         let parent = fresh_pinned_view(&id, &pin);
         let cursor = parent.saved_cursor();
         let tries = parent.parallel_tries().expect("recorded parallel tries");
@@ -2240,7 +2241,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert!(parallel_child_starts(&events, id.as_str(), "good").is_empty());
         let bad = GremlinView::from(&bad_id).unwrap();
         assert_eq!(bad.exit_code(), Some(1));
-        assert_eq!(AttemptPin::select(&bad_id), bad_pin);
+        assert_eq!(Attempt::select(&bad_id), bad_pin);
 
         let parent = fresh_pinned_view(&id, &pin);
         assert_eq!(parent.saved_cursor(), cursor);
@@ -2274,7 +2275,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert!(parallel_child_starts(&events, id.as_str(), "good").is_empty());
         let bad = GremlinView::from(&fresh_bad_id).unwrap();
         assert_eq!(bad.exit_code(), Some(1));
-        assert_eq!(AttemptPin::select(&fresh_bad_id), bad_pin);
+        assert_eq!(Attempt::select(&fresh_bad_id), bad_pin);
         let parent = fresh_pinned_view(&id, &pin);
         assert_eq!(parent.saved_cursor(), cursor);
         assert_eq!(
@@ -2293,12 +2294,12 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn run_propagates_a_non_bail_failure() {
         let (_sandbox, gremlin) = broken_fixture();
         let id = gremlin.id().clone();
-        let pin = AttemptPin::select(id.as_str());
+        let pin = Attempt::select(id.as_str());
 
         assert_stage_failed(gremlin.run(None).await.into_outcome(), "broken");
         let status = fresh_pinned_view(id.as_str(), &pin).status_view();
         assert!(status.bail_info.is_some(), "recorded current-attempt error");
-        pin.assert_finished_file();
+        assert!(pin.has_finished_marker());
         assert_terminal(&status, "stopped", 1);
     }
 
@@ -2310,7 +2311,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let (sandbox, gremlin) = bootstrap_fixture(exec("never", "touch never.marker"), "exit 5");
         let worktree = sandbox.path().join("worktree");
         let id = gremlin.id().clone();
-        let pin = AttemptPin::select(id.as_str());
+        let pin = Attempt::select(id.as_str());
 
         assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
         assert!(!worktree.join("never.marker").exists());

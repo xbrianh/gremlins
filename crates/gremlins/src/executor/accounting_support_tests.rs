@@ -283,28 +283,26 @@ fn checked_writer(
     id: &str,
 ) -> (
     Arc<dyn StateStore + Send + Sync>,
-    crate::executor::state::AttemptPin,
+    crate::executor::gremlin::Attempt,
 ) {
-    let (writer, pin) = super::discovery::fixture_attempt_location(id).into_accounting_writer();
-    assert_eq!(
-        pin.strict_checkpoint_object()
-            .get("id")
-            .and_then(Value::as_str),
-        Some(id)
-    );
-    (writer, pin)
+    let pin = crate::executor::gremlin::Attempt::select(id);
+    let key = super::discovery::fixture_attempt_key(id);
+    (
+        Arc::from(crate::executor::state::open_attempt(id, &key)),
+        pin,
+    )
 }
 
 pub(in crate::executor) struct LedgerFixture {
     writer: Arc<dyn StateStore + Send + Sync>,
     id: String,
-    pin: crate::executor::state::AttemptPin,
+    pin: crate::executor::gremlin::Attempt,
 }
 
 impl LedgerFixture {
     pub(in crate::executor) fn view(&self) -> GremlinView {
         assert_eq!(
-            crate::executor::state::AttemptPin::select(&self.id),
+            crate::executor::gremlin::Attempt::select(&self.id),
             self.pin
         );
         GremlinView::from(&self.id).unwrap()
@@ -391,7 +389,7 @@ impl LedgerFixture {
 pub(in crate::executor) fn with_ledger_seed(initial: Value, body: impl FnOnce(LedgerFixture)) {
     let (_sandbox, gremlin) = GremlinBuilder::new([]).random_id().build();
     let id = gremlin.id().to_string();
-    let pin = crate::executor::state::AttemptPin::select(&id);
+    let pin = crate::executor::gremlin::Attempt::select(&id);
     let (writer, selected_pin) = checked_writer(&id);
     assert_eq!(pin, selected_pin);
     let fixture = LedgerFixture { writer, id, pin };

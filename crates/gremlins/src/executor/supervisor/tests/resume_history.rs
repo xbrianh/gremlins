@@ -4,8 +4,8 @@
 use super::resume_context::{drained, launch, source};
 use super::spawn_test_actor;
 use crate::config;
+use crate::executor::gremlin::Attempt;
 use crate::executor::gremlin::GremlinView;
-use crate::executor::state::AttemptPin;
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
@@ -63,7 +63,7 @@ fn settings(sandbox: &Sandbox, log: &Path, edited: bool) {
     config::init_global().unwrap();
 }
 
-fn rewind(pin: &AttemptPin) {
+fn rewind(pin: &Attempt) {
     let definition = crate::definition::StaticDefinition::from_expanded_bytes(
         &pin.definition_mirror(),
         None,
@@ -181,7 +181,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let parent = AttemptPin::select(&id);
+    let parent = Attempt::select(&id);
     assert_done(&id);
     let parent_before = parent.tree_snapshot();
     let initial_log = fs::read_to_string(sandbox.join("executed")).unwrap();
@@ -193,7 +193,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
     drop(shutdown);
-    let fork = AttemptPin::select(&id);
+    let fork = Attempt::select(&id);
     assert_ne!(fork, parent);
     assert_not_done(&id);
     assert_eq!(parent.tree_snapshot(), parent_before);
@@ -213,7 +213,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
 
     fs::write(sandbox.join("ready"), "ready").unwrap();
     run(&id, None, None).await;
-    assert_eq!(AttemptPin::select(&id), fork);
+    assert_eq!(Attempt::select(&id), fork);
     assert_eq!(
         fs::read_to_string(sandbox.join("executed")).unwrap(),
         format!("{initial_log}first\ngate\nlast\nafter\noutside\n")
@@ -252,20 +252,20 @@ async fn ordinary_nested_resume_targets_profile_model_from_cursor() {
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, Some("profile/B")).await;
     drop(shutdown);
-    let original = AttemptPin::select(&id);
+    let original = Attempt::select(&id);
     let (registry, shutdown) = spawn_test_actor().await;
     let response = handle_resume(&json!({"id": id, "model": "profile/B"}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
     drop(shutdown);
-    assert_eq!(AttemptPin::select(&id), original);
+    assert_eq!(Attempt::select(&id), original);
     assert_not_done(&id);
     original.seed_misleading_hints_at_gate();
     let definition_before = original.definition_mirror();
     settings(&sandbox, &log, true);
     fs::write(sandbox.join("ready"), "ready").unwrap();
     run(&id, None, None).await;
-    assert_eq!(AttemptPin::select(&id), original);
+    assert_eq!(Attempt::select(&id), original);
     assert_eq!(fs::read_to_string(log).unwrap(), "B-exact\n");
     assert_eq!(original.definition_mirror(), definition_before);
     assert_eq!(fs::read(&path).unwrap(), source_before);
@@ -288,7 +288,7 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let original = AttemptPin::select(&id);
+    let original = Attempt::select(&id);
     let cases = original.rejection_fixture();
     assert_done(&id);
     assert_eq!(
@@ -316,7 +316,7 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
             !registry.contains_run(&id).await,
             "rejected rewind launched a worker"
         );
-        assert_eq!(AttemptPin::select(&id), original);
+        assert_eq!(Attempt::select(&id), original);
         assert_eq!(original.root_snapshot(), before);
         assert_eq!(fs::read(sandbox.join("executed")).unwrap(), executed);
         drop(shutdown);
@@ -349,12 +349,12 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let parent = AttemptPin::select(&id);
+    let parent = Attempt::select(&id);
     assert_done(&id);
     let original = artifact_snapshot(&id).await;
     let source_child = parallel.then(|| format!("{id}.fanout.1.branch"));
-    let source_pin = source_child.as_deref().map(AttemptPin::select);
-    let child_before = source_pin.as_ref().map(AttemptPin::tree_snapshot);
+    let source_pin = source_child.as_deref().map(Attempt::select);
+    let child_before = source_pin.as_ref().map(Attempt::tree_snapshot);
     let parent_before = parent.tree_snapshot();
     let source_before = fs::read(&path).unwrap();
     let first_log = fs::read_to_string(sandbox.join("executed")).unwrap();
@@ -370,14 +370,14 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
     drop(shutdown);
-    let fork = AttemptPin::select(&id);
+    let fork = Attempt::select(&id);
     assert_ne!(fork, parent);
     assert_eq!(parent.tree_snapshot(), parent_before);
     assert_not_done(&id);
     assert_eq!(fs::read(&path).unwrap(), source_before);
     if let Some(child) = &source_child {
         let pin = source_pin.as_ref().unwrap();
-        assert_eq!(&AttemptPin::select(child), pin);
+        assert_eq!(&Attempt::select(child), pin);
         assert_eq!(&pin.tree_snapshot(), child_before.as_ref().unwrap());
     }
     let fork_log = log_text(&id);
@@ -425,7 +425,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     }
     fs::write(sandbox.join("ready"), "ready").unwrap();
     run(&id, None, None).await;
-    assert_eq!(AttemptPin::select(&id), fork);
+    assert_eq!(Attempt::select(&id), fork);
     let final_log = fs::read_to_string(sandbox.join("executed")).unwrap();
     let suffix = final_log.strip_prefix(&first_log).unwrap();
     let rerun: Vec<_> = suffix.lines().filter(|name| *name != "sibling").collect();
@@ -444,7 +444,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     assert_eq!(fs::read(&path).unwrap(), source_before);
     if let Some(child) = source_child {
         let pin = source_pin.unwrap();
-        assert_eq!(AttemptPin::select(&child), pin);
+        assert_eq!(Attempt::select(&child), pin);
         assert_eq!(pin.tree_snapshot(), child_before.unwrap());
     }
 }
@@ -469,11 +469,11 @@ async fn profile_history(fork_c: bool) {
     let (registry, shutdown) = spawn_test_actor().await;
     let id = launch(&registry, &path, Some("profile/A")).await;
     drop(shutdown);
-    let original = AttemptPin::select(&id);
+    let original = Attempt::select(&id);
     let a = original.definition_mirror();
     fs::write(&gate, "ready").unwrap();
     run(&id, Some("profile/B"), None).await;
-    assert_eq!(AttemptPin::select(&id), original);
+    assert_eq!(Attempt::select(&id), original);
     let b = original.definition_mirror();
     original.assert_history(&[&a, &b]);
     original.seed_acceptance_history();
@@ -483,13 +483,13 @@ async fn profile_history(fork_c: bool) {
     settings(&sandbox, &log, true);
     rewind(&original);
     run(&id, None, None).await;
-    assert_eq!(AttemptPin::select(&id), original);
+    assert_eq!(Attempt::select(&id), original);
     assert_eq!(original.definition_mirror(), b);
     fs::write(sandbox.join("config/settings.yaml"), "{}\n").unwrap();
     config::init_global().unwrap();
     rewind(&original);
     run(&id, None, None).await;
-    assert_eq!(AttemptPin::select(&id), original);
+    assert_eq!(Attempt::select(&id), original);
     assert_eq!(original.definition_mirror(), b);
     assert_eq!(fs::read_to_string(&log).unwrap(), expected.repeat(3));
 
@@ -497,7 +497,7 @@ async fn profile_history(fork_c: bool) {
     rewind(&original);
     let parent_state = original.record_snapshot();
     run(&id, Some("profile/C"), fork_c.then_some("gate")).await;
-    let fork = AttemptPin::select(&id);
+    let fork = Attempt::select(&id);
     if fork_c {
         assert_ne!(fork, original);
         assert_eq!(original.record_snapshot(), parent_state);
@@ -523,7 +523,7 @@ async fn profile_history(fork_c: bool) {
     config::init_global().unwrap();
     rewind(&fork);
     run(&id, None, None).await;
-    assert_eq!(AttemptPin::select(&id), fork);
+    assert_eq!(Attempt::select(&id), fork);
     assert_eq!(fork.definition_mirror(), c);
     fork.assert_history(&[&a, &b, &c]);
     assert_eq!(
@@ -540,11 +540,11 @@ async fn profile_history(fork_c: bool) {
     rewind(&fork);
     let concrete = model(&log, "concrete");
     run(&id, Some(&concrete), None).await;
-    assert_eq!(AttemptPin::select(&id), fork);
+    assert_eq!(Attempt::select(&id), fork);
     let snapshot = fork.definition_mirror();
     rewind(&fork);
     run(&id, None, None).await;
-    assert_eq!(AttemptPin::select(&id), fork);
+    assert_eq!(Attempt::select(&id), fork);
     assert_eq!(fork.definition_mirror(), snapshot);
     assert!(fs::read_to_string(&log)
         .unwrap()

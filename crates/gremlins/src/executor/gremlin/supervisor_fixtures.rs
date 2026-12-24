@@ -3,7 +3,8 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::Gremlin;
-use crate::executor::state::{self, AttemptPin};
+use crate::executor::gremlin::Attempt;
+use crate::executor::state;
 
 impl Gremlin {
     pub(in crate::executor) fn commit_fixture_entry(
@@ -76,16 +77,20 @@ impl Gremlin {
         id: &str,
         workspace: &Path,
         marker: &Path,
-    ) -> AttemptPin {
+    ) -> Attempt {
         super::check_gremlin_id(id).unwrap();
         let initial = json!({"id": id, "status": "stopped", "workdir": workspace});
         let state = state::create(id, initial.as_object().unwrap(), false).unwrap();
-        let pin = AttemptPin::select(id);
+        let pin = Attempt::select(id);
         pin.assert_worker_backing(state.as_ref());
         let definition = json!({
             "default_model": "unavailable/cleanup-needs-no-client",
             "stages": [],
-            "land": {"clean_cmds": [pin.cleanup_command(workspace, marker)]}
+            "land": {"clean_cmds": [format!(
+                "test -d '{}' && touch '{}'",
+                workspace.display(),
+                marker.display()
+            )]}
         });
         super::publication::initialize(state.as_ref(), &serde_json::to_vec(&definition).unwrap())
             .unwrap();

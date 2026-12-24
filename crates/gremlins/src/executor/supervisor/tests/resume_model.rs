@@ -4,8 +4,9 @@
 use super::{spawn_test_actor, TestRegistry};
 use crate::config;
 use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
+use crate::executor::gremlin::Attempt;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::{self, AttemptPin};
+use crate::executor::state;
 use crate::executor::supervisor::handle_resume;
 use crate::executor::test_harness::ResumeFixture;
 use crate::test_support::Sandbox;
@@ -228,7 +229,7 @@ async fn reject_models(dir: &ResumeFixture, model: &str, failure: WriteFailure) 
 }
 
 async fn reject_attempt(dir: &ResumeFixture, request: Value, failure: WriteFailure) {
-    let original = failure.map(|_| AttemptPin::select(ID));
+    let original = failure.map(|_| Attempt::select(ID));
     let before_state = dir.read_checkpoint();
     let before_definition = dir.read_alias().ok();
     let before_attempts = dir.attempts();
@@ -246,9 +247,9 @@ async fn reject_attempt(dir: &ResumeFixture, request: Value, failure: WriteFailu
         let _lock = registry.lock_inactive(ID).await.unwrap();
         let mut worker = Gremlin::open(ID).unwrap();
         initialize_worker(&mut worker, "openai/true").await;
-        let selected = AttemptPin::select(ID);
+        let selected = Attempt::select(ID);
         assert_eq!(selected, original.unwrap(), "original must remain latest");
-        worker.assert_attempt_pin(&selected);
+        worker.assert_attempt(&selected);
         assert_eq!(worker.status_view().status, "stopped");
         assert_selection_resolves(&mut worker, "openai/true").await;
     }
@@ -368,14 +369,14 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
     corrupt_source(&sandbox);
     let original = AttemptBytes::read(&parent);
     let expected = selected_definition(before, REPLACEMENT, REPLACEMENT);
-    let parent_pin = AttemptPin::select(ID);
+    let parent_pin = Attempt::select(ID);
 
     let registry = resumed(request(REPLACEMENT, stage)).await;
 
     let _lock = registry.lock_inactive(ID).await.unwrap();
     let mut worker = Gremlin::open(ID).unwrap();
-    let resumed = AttemptPin::select(ID);
-    worker.assert_attempt_pin(&resumed);
+    let resumed = Attempt::select(ID);
+    worker.assert_attempt(&resumed);
     resumed.assert_model_selection(REPLACEMENT, REPLACEMENT, &json!({"acceptance": "keep"}));
     assert_eq!(
         serde_json::from_slice::<Value>(&resumed.definition_mirror()).unwrap(),
@@ -450,15 +451,15 @@ async fn resume_profile_persists_options_and_full_task_and_stage_mappings() {
 async fn resume_stage_model_changes_only_fork_and_preserves_parent_bytes() {
     let (_sandbox, parent) = seeded_attempt();
     let original = AttemptBytes::read(&parent);
-    let parent_pin = AttemptPin::select(ID);
+    let parent_pin = Attempt::select(ID);
     let registry = resumed(request("openai/fork", Some("run"))).await;
     original.assert_unchanged(&parent);
     assert!(parent.finished_exists());
     let _lock = registry.lock_inactive(ID).await.unwrap();
     let mut worker = Gremlin::open(ID).unwrap();
     initialize_worker(&mut worker, "openai/fork").await;
-    let resumed = AttemptPin::select(ID);
-    worker.assert_attempt_pin(&resumed);
+    let resumed = Attempt::select(ID);
+    worker.assert_attempt(&resumed);
     assert_ne!(resumed, parent_pin);
     let expected = selected_definition(definition(&parent), "openai/fork", "openai/fork");
     assert_eq!(
@@ -707,8 +708,8 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     let (registry, child_id) = launched_inherited_branch(&sandbox).await;
     let lock = registry.lock_inactive(&child_id).await.unwrap();
     let mut child = Gremlin::open(&child_id).unwrap();
-    let original = AttemptPin::select(&child_id);
-    child.assert_attempt_pin(&original);
+    let original = Attempt::select(&child_id);
+    child.assert_attempt(&original);
     let snapshot: Value = serde_json::from_slice(&original.definition_mirror()).unwrap();
     assert_eq!(snapshot["stages"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["stages"][0]["name"], "branch");
@@ -731,9 +732,9 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     resume_with(&registry, json!({"id": child_id, "model": REPLACEMENT})).await;
     let _lock = registry.lock_inactive(&child_id).await.unwrap();
     let mut reopened = Gremlin::open(&child_id).unwrap();
-    let selected = AttemptPin::select(&child_id);
+    let selected = Attempt::select(&child_id);
     assert_eq!(selected, original);
-    reopened.assert_attempt_pin(&selected);
+    reopened.assert_attempt(&selected);
     assert_eq!(reopened.status_view().status, "done");
     reopened.init_runtime(None).await.unwrap();
     assert_default_model(&reopened, REPLACEMENT);
@@ -760,7 +761,7 @@ async fn ordinary_resume_cannot_certify_incomplete_publication_history_for_rewin
         .unwrap()
         .get("progress_history_complete")
         .is_none());
-    AttemptPin::select(ID).assert_nonempty_materialized_history();
+    Attempt::select(ID).assert_nonempty_materialized_history();
 
     let before = AttemptBytes::read(&dir);
     let attempts = dir.attempts();

@@ -90,7 +90,9 @@ pub(in crate::executor) use parallel_run_fixtures::{
     write_invalid_definition_archive_json,
 };
 #[cfg(test)]
-mod pin_fixtures;
+mod attempt_fixtures;
+#[cfg(test)]
+pub(in crate::executor) use attempt_fixtures::Attempt;
 #[cfg(test)]
 mod predecessor_contract_tests;
 #[cfg(test)]
@@ -2631,19 +2633,27 @@ mod tests {
         let id = created.id().to_string();
         let workdir = workspace_path(&created);
         let scratchpad = created.ensure_scratchpad().unwrap();
-        let attempt = state::AttemptPin::select(&id);
+        let attempt = super::Attempt::select(&id);
         attempt.assert_worker_backing(created.state.as_ref());
+        let checkpoint = attempt.record_bytes();
         let repeated_requested = format!(r#"{{"id":"foreign","id":"{id}"}}"#);
-        let family = attempt.mixed_purge_family(
-            &id,
-            [
-                b"{malformed",
-                b"{}",
-                br#"{"id":"another-run"}"#,
-                br#"{"id":"foreign","id":"foreign"}"#,
-                repeated_requested.as_bytes(),
-            ],
-        );
+        let confirmed = [2, 3].map(|number| state::seed_attempt(&id, number, &checkpoint));
+        let ambiguous: [(u32, &[u8]); 4] = [
+            (4, b"{malformed"),
+            (5, b"{}"),
+            (6, br#"{"id":"another-run"}"#),
+            (7, repeated_requested.as_bytes()),
+        ];
+        let retained: Vec<_> = ambiguous
+            .into_iter()
+            .map(|(number, bytes)| {
+                let key = state::seed_attempt(&id, number, bytes);
+                let blobs = state::open_attempt(&id, &key).list_blobs("").unwrap();
+                (key, blobs)
+            })
+            .collect();
+        let decoy = format!("{id}-prefix");
+        let decoy_key = state::seed_attempt(&decoy, 1, &checkpoint);
         assert!(created.definition.is_stub());
         drop(created);
 
@@ -2653,9 +2663,16 @@ mod tests {
         registry.remove_run(&id, true).await.unwrap();
 
         attempt.assert_removed();
-        family.assert_checkpoint_copies_absent();
-        family.assert_damaged_foreign_missing_entries_present();
-        family.assert_prefix_decoy_present();
+        let remaining = state::attempt_keys(&id);
+        assert!(confirmed.iter().all(|key| !remaining.contains(key)));
+        for (key, blobs) in retained {
+            assert!(remaining.contains(&key), "ambiguous attempt {key} removed");
+            assert_eq!(
+                state::open_attempt(&id, &key).list_blobs("").unwrap(),
+                blobs
+            );
+        }
+        assert_eq!(state::attempt_keys(&decoy), [decoy_key]);
         assert!(WARNINGS.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert!(!workdir.exists(), "workspace should be gone");
         assert!(!scratchpad.exists(), "scratchpad should be gone");
@@ -2667,7 +2684,7 @@ mod tests {
         let (fx, launched) = git_fixture!(false);
         let id = launched.id().to_string();
         let assert_revision_retained = definition_read::assert_launch_revision_retained(&launched);
-        let attempt = state::AttemptPin::select(&id);
+        let attempt = super::Attempt::select(&id);
         attempt.assert_worker_backing(launched.state.as_ref());
         // The compatibility blob and source are not authoritative after commit.
         attempt.remove_definition_mirror();

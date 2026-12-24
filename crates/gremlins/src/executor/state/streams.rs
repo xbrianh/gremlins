@@ -37,7 +37,7 @@ pub(super) struct AppendWriter {
     #[cfg(test)]
     hook: Option<WriteHook>,
     #[cfg(test)]
-    close_observation: Option<super::resume_history_fixture::CloseObservation>,
+    close_observation: Option<super::terminal_fixture::CloseObservation>,
 }
 
 impl AppendWriter {
@@ -65,7 +65,7 @@ impl AppendWriter {
             poisoned: false,
             directory: path.parent().unwrap().to_path_buf(),
             #[cfg(test)]
-            close_observation: super::resume_history_fixture::command_close(&root, &path),
+            close_observation: super::terminal_fixture::command_close(&root, &path),
             root,
             directory_synced: false,
             owner: None,

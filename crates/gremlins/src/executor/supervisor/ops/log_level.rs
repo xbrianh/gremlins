@@ -89,7 +89,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let daemon_level = crate::executor::daemon_log_level::current();
-        use crate::executor::state::AttemptPin;
+        use crate::executor::gremlin::Attempt;
         use crate::executor::supervisor::CancelToken;
         use crate::model_uri::ModelURI;
         use crate::test_support::Sandbox;
@@ -111,12 +111,12 @@ mod tests {
         .unwrap();
         let id = gremlin.id().to_owned();
         let id = id.as_str();
-        let pin = AttemptPin::select(id);
-        gremlin.assert_attempt_pin(&pin);
+        let pin = Attempt::select(id);
+        gremlin.assert_attempt(&pin);
         let gremlin = registry
             .register_chat_for_test(gremlin, CancelToken::new())
             .await;
-        gremlin.assert_attempt_pin(&pin);
+        gremlin.assert_attempt(&pin);
         assert_eq!(
             handle_log_level(&json!({"id": id}), &registry).await,
             json!({"type": "ok", "id": id, "level": "info"})

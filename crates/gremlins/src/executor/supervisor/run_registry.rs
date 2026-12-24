@@ -1566,14 +1566,14 @@ mod accounting_barrier_tests {
         )
         .unwrap();
         let id = gremlin.id().to_string();
-        let pin = crate::executor::state::AttemptPin::select(&id);
-        gremlin.assert_attempt_pin(&pin);
+        let pin = crate::executor::gremlin::Attempt::select(&id);
+        gremlin.assert_attempt(&pin);
         let publication = gremlin.bind_aborted_branch_publication();
         let assert_unpublished = gremlin.bind_aborted_branch_assertion();
         gremlin
             .enter_cursor(&[], serde_json::json!({"type":"branch","done":false}))
             .unwrap();
-        let lock = pin.lock_registry();
+        let lock = crate::executor::state::hold_registry(&id);
         let cancel = crate::clients::CancelToken::new();
         let _gremlin = registry
             .register_chat_for_test(gremlin, cancel.clone())
@@ -1581,7 +1581,7 @@ mod accounting_barrier_tests {
         let task = tokio::spawn(publication);
         registry.runs.write().await.get_mut(&id).unwrap().task = Some(task);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !pin.has_publication_staging() {
+            while !crate::executor::state::publication_staged(&id) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1600,7 +1600,7 @@ mod accounting_barrier_tests {
         }
         // Check cleanup while the lock is still held if stop finished early.
         if stopped.is_ok() {
-            assert!(!pin.has_publication_staging());
+            assert!(!crate::executor::state::publication_staged(&id));
         }
         drop(lock);
         if stopped.is_err() {
@@ -1608,7 +1608,7 @@ mod accounting_barrier_tests {
         }
         assert!(pin.has_finished_marker());
         assert_unpublished.await;
-        assert!(!pin.has_publication_staging());
+        assert!(!crate::executor::state::publication_staged(&id));
     }
     #[tokio::test]
     async fn stop_joins_producer_before_publishing_terminal() {

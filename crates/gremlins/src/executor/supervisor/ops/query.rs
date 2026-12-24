@@ -110,8 +110,8 @@ mod query_tests {
         let pid = child.id();
         child.wait().unwrap();
         gremlin.arrange_reaped_query(pid);
-        let pin = crate::executor::state::AttemptPin::select(&id);
-        gremlin.assert_attempt_pin(&pin);
+        let pin = crate::executor::gremlin::Attempt::select(&id);
+        gremlin.assert_attempt(&pin);
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let request = json!({"id": id});
@@ -122,7 +122,7 @@ mod query_tests {
             .await;
         let response = handle_status(&request, &registry).await;
         assert_eq!(response["status"], "running");
-        gremlin.assert_attempt_pin(&pin);
+        gremlin.assert_attempt(&pin);
         pin.assert_recorded_running();
         registry
             .handle_run_finished(
