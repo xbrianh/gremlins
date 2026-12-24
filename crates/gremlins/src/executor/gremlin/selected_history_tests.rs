@@ -156,9 +156,7 @@ impl CommittedHistory {
 }
 
 fn selected_checkpoint(id: &str) -> Vec<u8> {
-    let selected = discovery::fixture_attempt_location(id)
-        .into_store()
-        .unwrap();
+    let selected = crate::executor::state::open_attempt(id, &discovery::fixture_attempt_key(id));
     selected.read_checkpoint().unwrap().bytes().to_vec()
 }
 

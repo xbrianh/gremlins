@@ -1,33 +1,28 @@
 //! Persisted parallel facts and damage policy, selected and verified by Gremlin.
 mod rewind;
 
-use super::discovery::fixture_attempt_location;
-use super::Gremlin;
+use super::{Attempt, Gremlin};
 use crate::executor::state::contracts::CheckpointWrite;
 use serde_json::{Map, Value};
 
 fn record(id: &str) -> Map<String, Value> {
-    let record = fixture_attempt_location(id).read_parallel_checkpoint();
-    assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
-    record
+    Attempt::select(id).strict_checkpoint_object()
 }
 
 pub(in crate::executor) fn remove_checkpoint(id: &str) {
     record(id);
-    fixture_attempt_location(id).remove_parallel_checkpoint();
+    Attempt::select(id).overwrite_checkpoint(None);
 }
 
 pub(in crate::executor) fn write_invalid_checkpoint_json(id: &str) {
     record(id);
-    fixture_attempt_location(id).write_invalid_parallel_checkpoint_json();
+    Attempt::select(id).overwrite_checkpoint(Some(b"not json"));
 }
 
 pub(in crate::executor) fn remove_cursor(id: &str) {
     let mut record = record(id);
     assert!(record.remove("cursor").is_some(), "saved child cursor");
-    fixture_attempt_location(id)
-        .write_parallel_checkpoint(&record)
-        .expect("write parallel checkpoint without cursor");
+    Attempt::select(id).write_checkpoint_object(&record);
 }
 
 pub(in crate::executor) fn set_invalid_cursor_type(id: &str) {
@@ -38,9 +33,7 @@ pub(in crate::executor) fn set_invalid_cursor_type(id: &str) {
         .expect("saved child cursor object");
     let stage_type = cursor.get_mut("type").expect("saved child cursor type");
     *stage_type = Value::String("invalid-stage-type".into());
-    fixture_attempt_location(id)
-        .write_parallel_checkpoint(&record)
-        .expect("write parallel checkpoint with invalid cursor type");
+    Attempt::select(id).write_checkpoint_object(&record);
 }
 
 pub(in crate::executor) fn remove_parallel_loop_iter(id: &str) {
@@ -49,9 +42,7 @@ pub(in crate::executor) fn remove_parallel_loop_iter(id: &str) {
         record.remove("parallel_loop_iter").is_some(),
         "saved parallel loop iteration"
     );
-    fixture_attempt_location(id)
-        .write_parallel_checkpoint(&record)
-        .expect("write parallel checkpoint without loop iteration");
+    Attempt::select(id).write_checkpoint_object(&record);
 }
 
 pub(in crate::executor) fn set_numeric_parallel_loop_iter(id: &str) {
@@ -60,14 +51,12 @@ pub(in crate::executor) fn set_numeric_parallel_loop_iter(id: &str) {
         .get_mut("parallel_loop_iter")
         .expect("saved parallel loop iteration");
     *iteration = Value::from(42);
-    fixture_attempt_location(id)
-        .write_parallel_checkpoint(&record)
-        .expect("write parallel checkpoint with numeric loop iteration");
+    Attempt::select(id).write_checkpoint_object(&record);
 }
 
 pub(in crate::executor) fn write_invalid_definition_archive_json(id: &str) {
     let revision = committed_revision(id);
-    fixture_attempt_location(id).write_invalid_parallel_definition_archive_json(&revision.0);
+    Attempt::select(id).overwrite_definition_archive(&revision.0, b"not json");
 }
 
 fn saved_cursor(record: &Map<String, Value>) -> Option<&Value> {

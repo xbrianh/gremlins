@@ -1,6 +1,5 @@
 //! Physical fixture interventions, and copy synchronization.
-use super::{blob_names, durable, FamilyLocation};
-use serde_json::{Map, Value};
+use super::durable;
 
 impl dyn super::contracts::StateStore + Send + Sync {
     pub(in crate::executor) fn assert_output_outside_backing(&self, output: &std::path::Path) {
@@ -32,42 +31,6 @@ impl dyn super::contracts::StateStore + Send + Sync {
             isolated.expect("observe isolation probe at output ancestors"),
             "output destination is inside the backing"
         );
-    }
-}
-
-impl FamilyLocation {
-    pub(in crate::executor::ownership) fn read_parallel_checkpoint(self) -> Map<String, Value> {
-        durable::read_json_map(&self.into_path().join("state.json"))
-            .expect("read parallel attempt record")
-    }
-
-    pub(in crate::executor::ownership) fn write_parallel_checkpoint(
-        self,
-        record: &Map<String, Value>,
-    ) -> Result<(), super::contracts::StateError> {
-        durable::write_state(&self.into_path(), record)
-    }
-
-    pub(in crate::executor::ownership) fn remove_parallel_checkpoint(self) {
-        std::fs::remove_file(self.into_path().join("state.json"))
-            .expect("remove parallel checkpoint");
-    }
-
-    pub(in crate::executor::ownership) fn write_invalid_parallel_checkpoint_json(self) {
-        std::fs::write(self.into_path().join("state.json"), "not json")
-            .expect("corrupt parallel checkpoint");
-    }
-
-    pub(in crate::executor::ownership) fn write_invalid_parallel_definition_archive_json(
-        self,
-        revision: &str,
-    ) {
-        let archive = self.into_path().join(
-            blob_names::definition_archive_name(revision)
-                .expect("valid committed definition revision"),
-        );
-        assert!(archive.is_file(), "selected immutable definition archive");
-        std::fs::write(archive, "not json").expect("corrupt selected immutable definition archive");
     }
 }
 

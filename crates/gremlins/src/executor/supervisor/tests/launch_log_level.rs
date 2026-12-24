@@ -21,7 +21,6 @@ fn rejects_invalid_strings_and_all_non_string_types() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn launch_rejects_failed_options_write_before_registration() {
-    use crate::executor::gremlin::log_policy_fixture;
     let sandbox = crate::test_support::Sandbox::new();
     let (shutdown, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
@@ -37,7 +36,8 @@ async fn launch_rejects_failed_options_write_before_registration() {
     let id = gremlin.id().to_owned();
     let lock = registry.lock_inactive(&id).await.unwrap();
     let preparation = Gremlin::arrange_pipeline_preparation_for_test(gremlin, lock);
-    let cleanup = log_policy_fixture::block_launch_options_write(&id);
+    let attempt = crate::executor::gremlin::Attempt::select(&id);
+    let _blocked = crate::executor::state::block_checkpoint_writes(&id);
     let response = launch_initialized_with_outcome(
         &registry,
         preparation,
@@ -53,5 +53,5 @@ async fn launch_rejects_failed_options_write_before_registration() {
         .unwrap()
         .contains("persist launch options"));
     assert!(!registry.contains_run(&id).await);
-    cleanup.assert_removed();
+    attempt.assert_removed();
 }

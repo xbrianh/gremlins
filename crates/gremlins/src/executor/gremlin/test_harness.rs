@@ -391,10 +391,6 @@ impl ResumeFixture {
 
     /// The run's attempts, oldest first.
     pub(in crate::executor) fn attempts(&self) -> Vec<String> {
-        let mut keys: Vec<_> = state::fixture_family_observations(&self.id)
-            .map(|(key, _, _)| key)
-            .collect();
-        keys.sort();
-        keys
+        state::attempt_keys(&self.id)
     }
 }

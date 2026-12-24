@@ -73,12 +73,12 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 mod backend;
+#[cfg(test)]
+use backend::FamilyObservation;
 pub(in crate::executor) use backend::{catalogue_observations, SummaryRoot};
 pub(super) use backend::{
     create, open_candidates, resolve_edit, resolve_store, EditResolution, StoreResolution,
 };
-#[cfg(any(test, feature = "store-test-support"))]
-pub(super) use backend::{FamilyLocation, FamilyObservation};
 mod blob_names;
 mod command_storage;
 #[cfg(test)]
@@ -102,10 +102,6 @@ use contracts::StateStore;
 
 mod artifacts;
 mod durable;
-#[cfg(test)]
-pub(in crate::executor::ownership) use durable::log_fixture::LogDirectory;
-#[cfg(test)]
-pub(in crate::executor) use durable::log_fixture::{FailedLaunchObservation, LevelWriteFault};
 #[cfg(test)]
 pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod fields;
@@ -172,7 +168,7 @@ mod faults;
 mod history;
 #[cfg(test)]
 pub(in crate::executor) use faults::{
-    hold_registry, obstruct, publication_staged, Obstruction, StoredObject,
+    block_checkpoint_writes, hold_registry, obstruct, publication_staged, Obstruction, StoredObject,
 };
 #[cfg(test)]
 mod journal_tests;
@@ -195,7 +191,9 @@ pub(in crate::executor) use terminal_fixture::{
 #[cfg(test)]
 mod attempt_fixture;
 #[cfg(test)]
-pub(in crate::executor) use attempt_fixture::{attempt_keys, open_attempt, seed_attempt};
+pub(in crate::executor) use attempt_fixture::{
+    attempt_keys, copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,
+};
 mod revision;
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
@@ -220,41 +218,11 @@ fn encode_registry(registry: HashMap<String, String>) -> Result<Vec<u8>, contrac
     Ok(serde_json::to_vec(&object)?)
 }
 
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(test)]
 pub(in crate::executor::ownership) fn fixture_family_observations(
     id: &str,
 ) -> Box<dyn Iterator<Item = FamilyObservation>> {
     backend::family_observations(id).expect("enumerate persisted fixture attempts")
-}
-
-#[cfg(test)]
-impl FamilyLocation {
-    pub(in crate::executor::ownership) fn corrupt_registry(self) {
-        let store = self.into_managed_store();
-        std::fs::write(store.registry_path(), b"invalid registry").unwrap();
-    }
-}
-
-#[cfg(feature = "store-test-support")]
-impl FamilyLocation {
-    pub(in crate::executor::ownership) fn read_info_checkpoint(self) -> Map<String, Value> {
-        durable::read_json_map(&self.into_path().join("state.json"))
-            .expect("read info fixture record strictly")
-    }
-}
-
-#[cfg(test)]
-fn assert_checkpoint_replaced(
-    store: &dyn StateStore,
-    predecessor: &contracts::CheckpointVersion,
-    checkpoint: &Map<String, Value>,
-) {
-    assert_eq!(
-        store
-            .replace_checkpoint(predecessor, &serde_json::to_vec(checkpoint).unwrap())
-            .unwrap(),
-        contracts::CheckpointWrite::Applied
-    );
 }
 
 /// Private temporary backing for tests, without exposing its concrete type.
@@ -295,8 +263,6 @@ pub(in crate::executor) fn registered_temporary_store(
 pub(in crate::executor) use durable::scoped_resume_write_failure;
 
 #[cfg(test)]
-pub(in crate::executor::ownership) use view_fixtures::registered_status_fixture;
-#[cfg(test)]
 pub(in crate::executor) use view_fixtures::{invalid_state_fixture, InvalidStateCase};
 
 #[cfg(test)]
@@ -323,44 +289,6 @@ mod view_fixtures {
             (id == "gr-invalid-state")
                 .then(|| Ok(Some(FileSystemStateStore::from_path(root.clone()))))
         })
-    }
-
-    pub(in crate::executor::ownership) struct RegisteredStatusFixture {
-        _registration: backend::Registration,
-        store: FileSystemStateStore,
-    }
-
-    pub(in crate::executor::ownership) fn registered_status_fixture(
-        checkpoint: &Map<String, Value>,
-    ) -> RegisteredStatusFixture {
-        const ID: &str = "gr-active-registered";
-        let store = FileSystemStateStore::temporary();
-        let predecessor = store.read_checkpoint().unwrap().version().clone();
-        assert_checkpoint_replaced(&store, &predecessor, checkpoint);
-        let registered = store.clone();
-        let registration = backend::register("active-invocations-registered", move |id| {
-            (id == ID).then(|| Ok(Some(registered.clone())))
-        });
-        RegisteredStatusFixture {
-            _registration: registration,
-            store,
-        }
-    }
-
-    impl RegisteredStatusFixture {
-        pub(in crate::executor::ownership) fn publish_finished(&self) {
-            assert!(contracts::MarkerSlot::SLOT_0
-                .publish_if_absent(&self.store, b"")
-                .unwrap());
-        }
-
-        pub(in crate::executor::ownership) fn displays(&self) -> [String; 3] {
-            [
-                self.store.state_uri_display(),
-                self.store.artifact_uri_display(),
-                self.store.blob_uri_display(contracts::RUN_LOG_BLOB),
-            ]
-        }
     }
 }
 

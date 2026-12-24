@@ -20,9 +20,7 @@ fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
 }
 
 fn selected_attempt(id: &str) -> Box<dyn StateStore + Send + Sync> {
-    discovery::fixture_attempt_location(id)
-        .into_store()
-        .unwrap()
+    state::open_attempt(id, &discovery::fixture_attempt_key(id))
 }
 
 fn checkpoint_and_registry(

@@ -188,7 +188,7 @@ impl FamilyLocation {
         FileSystemStateStore::selected(self.path, Some(self.family))
     }
 
-    #[cfg(any(test, feature = "store-test-support"))]
+    #[cfg(test)]
     pub(super) fn into_path(self) -> PathBuf {
         self.path
     }

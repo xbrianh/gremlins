@@ -34,6 +34,32 @@ pub(in crate::executor) fn seed_attempt(id: &str, number: u32, checkpoint: &[u8]
         .to_owned()
 }
 
+/// Persist run `child` as a copy of run `id`'s attempt `key`, holding
+/// `checkpoint` in place of the copied one.
+pub(in crate::executor) fn copy_attempt(
+    id: &str,
+    key: &str,
+    child: &str,
+    checkpoint: &serde_json::Map<String, serde_json::Value>,
+) {
+    super::validate_namespace_key(child).expect("valid child run ID");
+    let destination = super::durable::attempt_dir_path(child, 1);
+    super::durable::copy_dir_sync(&location(id, key).into_path(), &destination)
+        .expect("copy attempt");
+    super::durable::write_state(&destination, checkpoint).expect("install copied checkpoint");
+}
+
+/// Test-only damage or loss of attempt `key`'s checkpoint: `None` deletes it,
+/// so the attempt is no longer listed.
+pub(in crate::executor) fn overwrite_checkpoint(id: &str, key: &str, bytes: Option<&[u8]>) {
+    let path = location(id, key).into_path().join("state.json");
+    match bytes {
+        Some(bytes) => std::fs::write(path, bytes),
+        None => std::fs::remove_file(path),
+    }
+    .expect("overwrite attempt checkpoint");
+}
+
 pub(super) fn location(id: &str, key: &str) -> FamilyLocation {
     super::backend::family_observations(id)
         .expect("enumerate persisted attempts")

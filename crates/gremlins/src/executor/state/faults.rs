@@ -15,6 +15,7 @@ pub(in crate::executor) enum StoredObject {
     UsageRows,
     Log,
     CommandLogs,
+    Registry,
 }
 
 /// Fails every read and write of the object until dropped, then restores it
@@ -52,6 +53,32 @@ pub(in crate::executor) fn obstruct(id: &str, object: StoredObject) -> Obstructi
         std::fs::create_dir(&path).unwrap();
     }
     Obstruction { path, saved }
+}
+
+/// Fail every checkpoint write of run `id` while reads still succeed, until
+/// the guard drops. Tolerates the run being removed meanwhile.
+pub(in crate::executor) fn block_checkpoint_writes(id: &str) -> impl Drop {
+    struct Blocked(PathBuf);
+    impl Drop for Blocked {
+        fn drop(&mut self) {
+            match std::fs::remove_dir(&self.0) {
+                Err(error)
+                    if error.kind() != std::io::ErrorKind::NotFound
+                        && !std::thread::panicking() =>
+                {
+                    panic!("remove checkpoint write block: {error}")
+                }
+                _ => {}
+            }
+        }
+    }
+    let lock = super::durable::lock_path(&selected(id).state_file());
+    match std::fs::remove_file(&lock) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => panic!("{error}"),
+        _ => {}
+    }
+    std::fs::create_dir(&lock).unwrap();
+    Blocked(lock)
 }
 
 /// Hold run `id`'s artifact registry so publications block before commit.
@@ -93,6 +120,7 @@ fn name(object: StoredObject) -> Result<String, StateError> {
         StoredObject::UsageRows => super::blob_names::replacement_blob_name(ReservedBlob::SLOT_1)?,
         StoredObject::Log => RUN_LOG_BLOB,
         StoredObject::CommandLogs => "command_logs",
+        StoredObject::Registry => super::blob_names::REGISTRY,
     }
     .into())
 }

@@ -175,11 +175,6 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
         .collect()
 }
 
-#[cfg(any(test, feature = "store-test-support"))]
-pub(super) fn fixture_attempt_location(id: &str) -> state::FamilyLocation {
-    winner(id, state::fixture_family_observations(id)).expect("select persisted fixture attempt")
-}
-
 #[cfg(test)]
 pub(super) fn fixture_attempt_key(id: &str) -> String {
     winner(
@@ -189,17 +184,12 @@ pub(super) fn fixture_attempt_key(id: &str) -> String {
     .expect("select persisted fixture attempt")
 }
 
-#[cfg(test)]
-impl super::Gremlin {
-    pub(in crate::executor) fn corrupt_base_registry(id: &str) {
-        fixture_attempt_location(id).corrupt_registry();
-    }
-}
-
 #[cfg(feature = "store-test-support")]
 impl super::Gremlin {
     pub(crate) fn assert_info_active_entries_saved(expected: &Value) {
-        let record = fixture_attempt_location("gr-info-active").read_info_checkpoint();
+        let record = required("gr-info-active")
+            .and_then(|store| store.read_checkpoint()?.decode_object())
+            .expect("read info fixture record strictly");
         assert_eq!(record.get(super::ACTIVE_INVOCATIONS), Some(expected));
     }
 }

@@ -142,7 +142,7 @@ impl Attempt {
             .expect("attempt checkpoint is a JSON object")
     }
 
-    fn write_checkpoint_object(&self, record: &Map<String, Value>) {
+    pub(in crate::executor) fn write_checkpoint_object(&self, record: &Map<String, Value>) {
         let snapshot = self
             .store
             .read_checkpoint()
@@ -162,6 +162,20 @@ impl Attempt {
             .store
             .publish_blob_if_absent(name, bytes)
             .expect("publish attempt blob"));
+    }
+
+    pub(in crate::executor) fn overwrite_checkpoint(&self, bytes: Option<&[u8]>) {
+        state::overwrite_checkpoint(&self.id, &self.key, bytes);
+    }
+
+    pub(in crate::executor) fn overwrite_definition_archive(&self, revision: &str, bytes: &[u8]) {
+        state::overwrite_definition_archive(self.store.as_ref(), revision, Some(bytes))
+            .expect("overwrite definition archive");
+    }
+
+    /// Persist run `child` as a copy of this attempt holding `checkpoint`.
+    pub(in crate::executor) fn copy_to_run(&self, child: &str, checkpoint: &Map<String, Value>) {
+        state::copy_attempt(&self.id, &self.key, child, checkpoint);
     }
 
     pub(in crate::executor) fn assert_first_attempt(&self) {

@@ -468,7 +468,7 @@ pub(super) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result
     Ok(())
 }
 
-fn lock_path(sf: &Path) -> PathBuf {
+pub(super) fn lock_path(sf: &Path) -> PathBuf {
     let name = sf
         .file_name()
         .and_then(|s| s.to_str())
@@ -532,91 +532,6 @@ pub(super) async fn acquire_lock_async(
 
 pub(super) fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
     Ok(serde_json::from_str(&std::fs::read_to_string(sf)?)?)
-}
-
-/// Physical operations on one selected supervisor log-policy directory.
-#[cfg(test)]
-pub(in crate::executor::ownership) mod log_fixture {
-    use super::{attempt_dir_path, lock_path, write_state};
-    use crate::executor::state::{backend::FamilyLocation, contracts::StateError};
-    use serde_json::{Map, Value};
-    use std::{fs, path::PathBuf};
-
-    pub(in crate::executor::ownership) struct LogDirectory {
-        dir: PathBuf,
-    }
-
-    impl LogDirectory {
-        pub(in crate::executor::ownership) fn selected(location: FamilyLocation) -> Self {
-            Self {
-                dir: location.into_path(),
-            }
-        }
-
-        pub(in crate::executor::ownership) fn read(&self) -> std::io::Result<Vec<u8>> {
-            fs::read(self.dir.join("state.json"))
-        }
-
-        pub(in crate::executor::ownership) fn write(
-            self,
-            data: &Map<String, Value>,
-        ) -> Result<(), StateError> {
-            write_state(&self.dir, data)
-        }
-
-        pub(in crate::executor::ownership) fn move_to_child(self, child: &str) -> Self {
-            let dir = attempt_dir_path(child, 1);
-            fs::rename(self.dir, &dir).expect("move complete stopped attempt");
-            Self { dir }
-        }
-
-        fn obstruct_state_lock(&self) -> PathBuf {
-            let lock = lock_path(&self.dir.join("state.json"));
-            fs::remove_file(&lock).expect("remove existing state lock");
-            fs::create_dir(&lock).expect("obstruct state lock creation");
-            lock
-        }
-
-        pub(in crate::executor::ownership) fn block_level_write(self) -> LevelWriteFault {
-            LevelWriteFault {
-                lock: self.obstruct_state_lock(),
-            }
-        }
-
-        pub(in crate::executor::ownership) fn block_launch_options_write(
-            self,
-        ) -> FailedLaunchObservation {
-            self.obstruct_state_lock();
-            FailedLaunchObservation { dir: self.dir }
-        }
-    }
-
-    pub(in crate::executor) struct LevelWriteFault {
-        lock: PathBuf,
-    }
-
-    impl Drop for LevelWriteFault {
-        fn drop(&mut self) {
-            // Leave lock creation to the normal writer, including during unwind.
-            if let Err(error) = fs::remove_dir(&self.lock) {
-                if !std::thread::panicking() {
-                    panic!("remove state lock obstruction: {error}");
-                }
-            }
-        }
-    }
-
-    pub(in crate::executor) struct FailedLaunchObservation {
-        dir: PathBuf,
-    }
-
-    impl FailedLaunchObservation {
-        pub(in crate::executor) fn assert_removed(self) {
-            let error = fs::symlink_metadata(&self.dir)
-                .expect_err("failed launch must remove the exact attempt directory");
-            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        }
-    }
 }
 
 #[cfg(test)]

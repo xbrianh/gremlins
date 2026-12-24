@@ -647,7 +647,10 @@ mod tests {
             .await
             .is_err());
         }
-        super::super::gremlin::Gremlin::corrupt_base_registry("gr-test");
+        let _corrupt = crate::executor::state::obstruct(
+            "gr-test",
+            crate::executor::state::StoredObject::Registry,
+        );
         assert!(plan(
             &ArtifactReader::new(store.as_ref()),
             &stages,
