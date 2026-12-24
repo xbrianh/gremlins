@@ -4,7 +4,7 @@ Background orchestration for coding agents: a gremlin is a detached process that
 
 Gremlins is an **unopinionated agentic workflow language**: the Markdown pipeline definition is the program, and the harness is only its runtime. The harness keeps injected opinion to a minimum — a thin system prompt carries tool definitions, directory layout, and (for now) some pragmatic guidance like delegation policy. Major behavioral opinions (what to re-check, how to communicate, when to bail) belong in the pipeline's own prompt files, never in harness code or a bundled default.
 
-> **Note:** model-specific guidance will need to live in the harness system prompt in the future. The current opinionated bits (e.g. `<important>` delegation block) are a temporary compromise; the boundary will firm up as we learn what each model needs.
+Model-specific guidance belongs in the harness system prompt. Keep everything else there (such as the `<important>` delegation block) to the pragmatic minimum.
 
 This file is the entry-point orientation for an agent working on this codebase. The user-facing project doc is `README.md`. Design notes live in `DESIGN.md` and `plans/`.
 
@@ -36,21 +36,21 @@ README.md                   Dev install + CLI usage
 ```sh
 cargo build              # debug build
 cargo test -p gremlins   # run Rust tests
-makecheck               # fmt-check + clippy + cargo check
-maketest                # cargo test -q -p gremlins --lib
+make check              # fmt-check + clippy + cargo check
+make test               # cargo test -q -p gremlins --lib
 ```
 
 The `Makefile` sets `MAKEFLAGS += -j$(shell sysctl -n hw.ncpu 2>/dev/null || nproc)` automatically.
 
 ## Project-wide conventions
 
-- **Unopinionated workflow language.** The harness supplies mechanics (sequencing, worktrees, artifacts, bail bookkeeping, client plumbing) and keeps injected opinion to a minimum. A thin harness system prompt carries tool definitions, directory layout, and pragmatic guidance (e.g. delegation policy). Major behavioral instructions still belong in the pipeline's own prompt files where the pipeline author owns them. Model-specific guidances will live in the harness system prompt as a long-term necessity; for now, some opinionated bits are in the harness as a temporary compromise.
+- **Unopinionated workflow language.** The harness supplies mechanics (sequencing, worktrees, artifacts, bail bookkeeping, client plumbing) and keeps injected opinion to a minimum. A thin harness system prompt carries tool definitions, directory layout, and pragmatic guidance (e.g. delegation policy). Major behavioral instructions belong in the pipeline's own prompt files, where the pipeline author owns them. Model-specific guidance belongs in the harness system prompt.
 - **No inheritance.** Composition only. Single inheritance is almost always the wrong tool; multiple inheritance is never acceptable.
 - **Short functions.** If it doesn't fit on a screen, split it.
-- **Few comments.** Names carry meaning. Comment only when *why* is non-obious.
+- **Few comments.** Names carry meaning. Comment only when *why* is non-obvious.
 - **`StateStore` is the storage seam.** The filesystem store is its only backend, but an S3 store is planned. Outside `executor/state/`, never depend on paths, directories, renames, locks or file modes behind it; extend the trait with an operation an object store could implement instead. See "Storage seam" in `crates/gremlins/src/executor/AGENTS.md`.
 - **Run-ID exclusion only.** Mutating a run requires a writable `Gremlin`, opened or created only under the run registry's per-run-ID lock. Never add claim, lease, ticket, reservation or "authority" types or other finer-grained locking around runs. See "Run-ID exclusion" in `crates/gremlins/src/executor/AGENTS.md`.
-- **Worktree invariant (in-progress, see #395):** gremlin worktrees should operate on detached HEAD throughout the run; commits accumulate on detached HEAD; the PR-opening primitive pushes a remote branch directly. Existing code is mid-retrofit.
+- **Detached worktrees.** Gremlin worktrees run on detached HEAD throughout the run; commits accumulate on detached HEAD, and the PR-opening step pushes a remote branch directly.
 
 ## Byte-stable strings — DO NOT change
 
@@ -64,7 +64,7 @@ These values are persisted to `state.json` and read by other writers (the fleet 
 | You want to … | Look at |
 |---|---|
 | Understand the run-time architecture | `DESIGN.md` |
-| Understand passive watch and exact execution input | `crates/gremlins/src/executor/supervisor/AGENTS.md` (`watch` displays bus events; `input` controls an exact execution; wire `attach` is retired; TUI selection is Watch → Up/Down → Enter only, without pausing); replay background in `docs/actor-removal.md` / `docs/attachment-protocol.md` |
+| Understand passive watch and exact execution input | `crates/gremlins/src/executor/supervisor/AGENTS.md` (`watch` displays bus events; `input` controls an exact execution; TUI selection is Watch → Up/Down → Enter, without pausing) |
 | Add a new stage | `crates/gremlins/src/stage_spec/AGENTS.md`, `crates/gremlins/src/builders/`, and `crates/gremlins/src/executor/` |
 | Add a new client provider | `crates/gremlins/src/clients/` |
 | Add a new pipeline | Markdown `.gremlin.md` definitions in `.gremlins/` |

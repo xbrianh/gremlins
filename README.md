@@ -330,12 +330,6 @@ cancelling the execution. A paused invocation stays paused. Targeted chat shares
 the same inbox and short-lived claim; untargeted session chat is a new prompt only
 while idle, and is rejected while a turn is in progress.
 
-The old daemon wire `attach` operation is rejected on both global and verified
-session auxiliary sockets. Watch selection does not restore legacy debugger
-attachment. See the
-[protocol reference](docs/attachment-protocol.md) and
-[code-size/ownership audit](docs/plan11-code-audit.md).
-
 ### Live log levels and launch-time capture
 
 `RUN` is a gremlin ID; `DEFINITION` is a pipeline name. Use Bash:
@@ -1089,7 +1083,7 @@ With `profile/recovery`, `review/security` matches exactly; descendants of
 `review*`. Prefix rules require a trailing `*`; keys without it match exactly.
 Other review stages match `review*`, and unmatched stages use the profile's `model`.
 New Scout tasks use the profile's task mapping; unmapped task kinds use the
-effective model of their stage, not an old task-model pin.
+effective model of their stage.
 
 #### Copilot endpoint routing
 
@@ -1113,7 +1107,7 @@ Rig's preference: Responses for IDs containing `codex` (case-insensitive), chat 
 An explicit endpoint list supporting neither HTTP route is an error; `ws:/responses`
 is not HTTP `/responses`.
 
-If discovery is unavailable, the ID is unknown, or legacy metadata omits
+If discovery is unavailable, the ID is unknown, or the metadata omits
 `supported_endpoints`, Gremlins keeps Rig's preference and emits a debug fallback
 diagnostic. To bypass discovery, explicitly select
 `model://copilot/gpt-6.2-astra?route=responses` or
@@ -1166,10 +1160,10 @@ explicit replacement retain existing launch-time resolution behavior.
 
 **`gremlins resume <id> --model <selection>`** replaces all model-selection pins
 for remaining or rerun work: the definition default, explicit stage and enclosing
-composite models, stage maps, and old task-model mappings. A concrete model URI
+composite models, stage maps, and task-model mappings. A concrete model URI
 selects that model throughout. A `profile/<name>` selects its exact stage match,
 then longest matching stage prefix, then profile default. The new selection's
-task mappings replace the old mappings; unmapped task kinds inherit the effective
+task mappings replace the previous ones; unmapped task kinds inherit the effective
 stage model.
 
 Completed history is immutable. Ordinary resume continues from its execution
@@ -1191,9 +1185,7 @@ from the run's hermetic definition snapshot, not edited project definitions.
 A model replacement affects only remaining or rerun work and never rewrites
 completed history. Launch `--model` behavior is unchanged.
 
-Resume requires a run recorded with execution cursors; pre-cursor runs are not
-supported or migrated. Rewind additionally requires publication history recorded from attempt creation;
-ordinary resume cannot make an older, incompletely tracked attempt rewindable.
+Rewind requires publication history recorded from attempt creation.
 `ls` and `info` report the nested position from the cursor, including after an
 ordinary resume; completed attempts retain their final cursor. A parallel parent
 reports the group position rather than choosing an arbitrary concurrent branch;
@@ -1416,7 +1408,7 @@ skill-overrides:
   code-review: on
   deploy: name-only
   release: user-invocable-only
-  legacy: off
+  scratch: off
 ```
 
 | Value | Model's skill index and `LoadSkill` | `/skills` and `/skill` |
@@ -1535,9 +1527,8 @@ so the model can retry with a lower depth or narrower path.
   such as `.devcontainer/` — are never shown.
 - The budget is an estimated **token** count (using the `o200k_base`
   tiktoken encoding), not a byte count.
-- Agent stages carry a programmatic `landscape` flag (default `true`).
-  It no longer changes the system prompt; the `Landscape` tool is always
-  available and is served by the registry handler.
+- The `Landscape` tool is always available to agent stages and is served by
+  the registry handler.
 - Each build reparses every eligible recognized file from scratch; the
   computation is fast enough that caching is unnecessary.
 

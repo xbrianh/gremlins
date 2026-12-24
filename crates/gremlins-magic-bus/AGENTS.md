@@ -55,11 +55,9 @@ These principles govern every use of the bus in the gremlins codebase:
    delivery is not guaranteed lossless. The agent loop has no knowledge
    that a viewer exists.
 
-These principles drove the streaming refactor in #2273 (the
-`gremlins-magic-bus` crate extraction). Before the refactor, the agent
-loop accumulated events into closures that were passed down to the chat
-layer — aggregation on the sender side. After the refactor, every event
-is emitted at its origin and the chat layer subscribes independently.
+Never pass closures down a call chain to accumulate events for a consumer:
+that is aggregation on the sender side. Emit at the origin and let the consumer
+subscribe.
 
 ## Module layout
 
@@ -98,7 +96,7 @@ run -> stage -> task -> launch -> turn -> tool
 - `with_stage_run_id(impl Into<String>)` sets an optional opaque stage-run id;
   `stage_run_id() -> Option<&str>` borrows it. Colons have no hierarchy meaning
   in stage-run ids. An omitted stage-run filter is a wildcard, including for
-  legacy events without a stage-run id. A set filter requires an exact value.
+  events without a stage-run id. A set filter requires an exact value.
   This field is routing metadata only; the bus does not attribute events at
   registration or dequeue time.
 - Stage-type metadata semantics are canonical in

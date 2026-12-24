@@ -90,7 +90,7 @@ Done's primary summary detail is truncated to 200 characters.
   signals every command before joining pumps and draining store writers.
 - **Edit is the second most complex.** Batched edits with scope
   disambiguation, chained application, divergence diagnostics, diff
-  rendering, and legacy format repair. It's also the only handler with
+  rendering, and argument repair (a JSON-string `edits` or a single edit object). It's also the only handler with
   `repair_args()`.
 - **Task delegates to the agent loop.** The handler itself only validates
   args and calls `task_fn`; the actual nested loop logic lives in

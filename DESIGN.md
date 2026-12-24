@@ -21,12 +21,9 @@ essential tool/directory framing. Any major behavioral opinion (what to
 re-check, how to communicate, when to bail) still belongs in the definition's
 own prompt files — not the harness's.
 
-> **Exception — current state:** The harness system prompt currently includes
-> some opinionated guidance (e.g. delegation instructions). This is not ideal
-> for a workflow language, but pragmatic for now. In the future, model-specific
-> guidance will need to live in the harness system prompt; per-definition
-> behavioral norms should move back into definition prompt files as the boundary
-> firms up.
+Model-specific guidance belongs in the harness system prompt. Anything else
+there (such as delegation instructions) is kept to the pragmatic minimum; a
+behavioral norm that varies by pipeline belongs in the definition's prompt files.
 
 ## 1. The shape of a gremlin
 
@@ -387,153 +384,62 @@ trait is written for an object store too (an S3 backend is planned): keyed blobs
 conditional whole-object replacement, append streams and prefix listing. Nothing
 outside `state/` may rely on paths, directories, renames, locks or file modes
 behind it, and display strings are never used as locators. When a caller needs
-more, the trait gains an S3-feasible operation. It observes owned base registry and raw checkpoint inputs,
-without interpreting published outputs. Private `gremlin/artifact_reads.rs` owns
-the shared output merge and `ArtifactReader`, borrowing only the retained backing
-without write authority. Each read observes afresh; there is no cross-call cache or
-snapshot promise. Forgiving lookup recovers base and checkpoint independently;
-strict binding reads validate the base before the optional checkpoint.
+more, the trait gains an S3-feasible operation.
 
-Payload and metadata observations pair those inputs with separate borrows of the
-same physical access. Only the reader consumes them, merges once and selects the
-requested bindings. Payload reads are forgiving. Metadata always validates the
-base and tolerates checkpoint failure. Storage owns physical bytes and metadata.
-Live bindings are read on the retained backing.
-Ordinary disk child seeding copies the artifact directory when present and relocates
-only selected registry entries, not just selected files.
+Storage holds bytes; Gremlin gives them meaning. A run's effective artifacts are
+its base registry merged with the output overrides recorded in its checkpoint,
+and that merge lives in one place (`gremlin/artifact_reads.rs`). `ArtifactRead`
+(`data_uri` and `content`) is the narrow reader shared by the run's own reader
+and by checkout.
 
-`ArtifactRead` is the narrow shared reader (`data_uri` and `content`), implemented
-by `ArtifactReader` and independently by checkout, not by stores. Both use the same
-UTF-8 and optional dotted JSON decoder. Byte export uses the reader's paired
-`copy_bound_to`, without text conversion. Checkout is not a backend:
-`executor/checkout.rs` owns private temporary files, key admission and actual local
-registrations, without implementing `StateStore` or retaining its source reader.
+Named blobs are whole values: `publish_blob_if_absent` never replaces an
+existing blob, and stores hand out no file handles. Definitions are read from
+the committed immutable revision, not the editable `definition.json`.
 
-Named blobs are whole values: `read_blob(name)` blocks and returns all bytes,
-with a NotFound I/O error for a missing blob. `publish_blob_if_absent(name, bytes)`
-atomically publishes a complete blob without replacing an existing name; an
-existing name returns false. `delete_blob` removes a blob and `exists` checks
-presence. Stores hand out no file-like blob handles. Definition reads use the
-committed immutable revision rather than the editable `definition.json` file.
+Command output goes to append-only streams. A stream only grows and has one live
+writer; `flush` makes bytes visible to concurrent `read_stream` range reads.
+Exec, bootstrap, fork, clean and parallel join commands log under
+`command_logs/`; failure to open a log is not fatal.
 
-Append-only command logs use `StateStore::append_stream(name).await`, which
-returns an owned `StreamWriter`, rather than a synchronous blob writer.
-`write` may buffer bytes; once a writer holds at least one part (1 MiB) of
-unflushed bytes, it flushes them before returning. Flushing early only makes
-bytes visible sooner. `flush` publishes them for `read_stream(name, start..end)`
-byte-range reads, and `close` flushes and releases the writer. Dropping a writer
-keeps flushed bytes and releases the stream after any in-progress flush ends.
-A stream only grows and has one live writer; reopening continues at its end.
+**Bash output.** Each Bash call streams stdout and stderr through one pipe into
+`command_logs/bash-<id>.log`. Oversized output returns a total size, a capped
+head/tail preview and a `bash://<id>` reference. Read and Grep resolve that
+reference through the run's store, never the filesystem, for the rest of the
+run. A foreground timeout kills the process group and returns `[timeout]` with
+the output so far.
 
-Bash command output is stored in `command_logs/bash-<id>.log` in the run's
-main store, separate from stage checkouts and registered pipeline artifacts.
-A random ID is allocated and the stream opened before spawning. Stdout and
-stderr share one pipe, preserving write order; the tool-owned pump persists
-bytes and emits live lines, flushing whenever the pipe is drained. Storage
-failures do not stop pipe draining and are reported as incomplete output.
-Without background ownership, timeout kills the process group, reaps the shell,
-and saves the bytes already
-queued without waiting for an escaped descendant to close the pipe. Cancelling
-a foreground tool drops its writer and kills its process group; no writer task is detached.
-Results are read back from the stream. Oversized output gets a total-size line,
-a capped head/tail preview, and a `bash://<id>` reference to the full output.
-Without a background table, timeout results retain `[timeout]` and the output so far. Streams remain readable
-through later chat turns and nested tasks for the rest of the run. Read and Grep recognize this
-reference before filesystem resolution or sandbox containment, and use the
-runtime's optional `CommandStreams` handle for a synchronous `0..u64::MAX`
-read on the blocking pool. IDs are opaque and validated; missing, invalid, or
-unavailable IDs return errors naming the ID, never a filesystem fallback.
-Read preserves numbered lines, offset/limit pagination, and continuation
-hints. Grep preserves context windows and match limits, using the literal
-`bash://<id>` as the result path. Ordinary file paths retain both sandbox
-checks.
-Reads block and return the requested visible bytes plus the full visible length;
-a missing stream is a NotFound I/O error, and a range beyond EOF is empty.
-Filesystem writers hold a nonblocking exclusive flock on the actual log file,
-and every append is tracked by the store's blocking-writer drain.
+**Background commands (session chat only).** Session chat has a
+`BackgroundCommands` table; headless and nested Task runtimes don't, and Bash
+advertises `run_in_background` only when the table exists. A background command
+(or a chat command that reaches its foreground timeout) keeps its pump and
+stream and returns immediately. The table emits turnless `BackgroundStarted`
+and `BackgroundExited` events, which never wake the model by themselves. At the
+next chat prompt, running and newly finished command IDs are prepended; the TUI
+turns completion events into a `chat` request with `wake: true` when the chat is
+idle, and the daemon replies `started: false` if there is nothing to report. An
+interrupted turn holds automatic wakes until the operator's next message. The
+operator inspects commands with `/bg`, `/bg all`, `/bg <id>` and
+`/bg stop <id>`. Commands survive turns and turn cancellation; replacing the
+chat or stopping the run terminates them, and a replacement chat never
+inherits them.
 
-Session chat installs an optional shared `BackgroundCommands` table on the
-gremlin, backend parameters, runtime, and run handle. Headless and nested
-Task runtimes have no table; nested tasks retain command-output reads but
-clear background ownership. `tool_definitions` advertises Bash's optional
-boolean `run_in_background` only when the runtime has that table. Setting it
-returns immediately with `[running in background]`, the stream URI and process
-group ID. The operator can stop the group with `/bg stop <id>`; the agent can
-use `kill -- -<pgid>`.
-A chat command that reaches its foreground timeout is handed to the table
-rather than killed. `RunningCommand` keeps the same persistent pump and
-stream across handoff; background output is stored without emitting live tool
-lines into a completed turn. Read and Grep can inspect the current visible
-output with `bash://<id>` while the command runs.
+**Finished-marker guarantee.** If the completion marker exists, the attempt is
+done: every blob publication has completed, every stream the run started is
+flushed and closed, and its terminal fields are set. This holds for success,
+failure, stop and kill; it is not a promise of infallible persistence. A run owns
+every writer it starts and joins them before terminal publication. Stop and kill
+wait for the run task and its log writer too. Never detach a task that writes to
+the run's store. Clients check the marker, read once and trust it; never add
+sleeps, retries or length checks. If a reader sees the marker with incomplete
+data, fix the writer-side ordering.
 
-The session-only `background` op accepts `action: "list"`, `"output"`, or
-`"stop"`. Output and stop require `id`, a full command ID or unique prefix,
-not a `bash://` URI. The owning session selects its current chat table; a
-request-supplied `run_id` grants no authority. List returns `commands` rows
-with `id`, `command`, `state` (`running`, `exit N`, `killed`, or `stopped`), and
-numeric `duration_secs` (elapsed while running, fixed after completion).
-Output returns `output`; stop returns `message`. Replies carry the captured
-chat `run_id`, including an empty list before the first command.
-
-`BackgroundStarted` and `BackgroundExited` are run-level, turnless bus events,
-not output for the invocation that launched the command. They describe start
-metadata or final state/duration; they do not wake the model. The TUI exposes
-`/bg` (running commands only), `/bg all` (all commands), `/bg <id>`
-(output), and `/bg stop <id>` (stop), always for session chat, regardless of
-selection. When finished commands exist, `/bg` includes
-`N finished; /bg all lists them`. Its running-command count comes only from an
-authoritative list, not event arithmetic. Startup, lifecycle events, and
-clear/replacement trigger list refreshes. Clear resets the count; retired-run
-events and replies are ignored. Superseded list replies
-cannot update the count, but explicit `/bg` replies for the current run still
-print. Notices and command results belong to the session-chat transcript
-without changing turn ownership.
-
-At each new chat prompt, running IDs and unreported finished IDs are prepended
-to the prompt. Finished notices are delivered once, with receipts restored if
-the carrying turn is discarded. The TUI coalesces current-run completion events
-(other than operator-stopped commands) into a due wake. Once session chat is idle
-and not being replaced, it submits `chat` with `wake: true` instead of `text`,
-using the same turn reservation and request enrichment as operator messages.
-The daemon runs a turn with the preamble and notice block, without operator text.
-If no finished notice is pending, it replies `{"type":"ok","started":false}`
-without emitting turn events; the TUI removes its tentative turn and prompt.
-An interrupted turn holds automatic wakes until the operator's next message,
-which clears the hold and due flag and carries notices normally. `/clear` resets
-both flags. Only completion events make a wake due: there is no polling or retry,
-and wakes neither change the selected conversation nor consume composer drafts.
-Normal turn completion and turn interruption preserve table-owned commands.
-Session discard/replacement or run stop terminates them: unwind the active
-producer, signal all command groups before awaiting any pump, join pumps,
-flush accounting, drain store writers, close the run log, then publish terminal
-state and the finished marker. A discarded chat never hands commands to its
-replacement.
-
-Exec, bootstrap, fork, clean, and parallel join commands retain their
-`command_logs/` names and treat failure to open a log as nonfatal.
-`run_logged_commands` owns one stream for the header, live output, and footer,
-flushes output as it arrives, then awaits close before returning. This makes
-partial output readable while a command is still running and preserves append
-order across repeated invocations. Runs drain in-flight store writers before
-publishing terminal completion; they must not detach log-writing tasks.
-
-**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed, every stream the run started is flushed and closed, and its terminal fields are set. This ordering applies to success, failure, stop and kill; it is not a promise of infallible persistence. A run owns every writer it starts and joins them before terminal publication. Stop and kill wait for the run task and its log writer too. Never detach a task that writes to the run's store; out-of-band writers are not covered.
-
-`Gremlin` owns terminal-field meaning, error recording, persistence ordering and marker-collision policy. After interactive channels and the run log are installed, but before dispatch or parking, it transfers one non-cloneable `TerminalOwner` owner to registry membership. The owner retains the exact backing store, the shared lazy accounting `OnceLock` (not just an already-created collector), and the same run log. It survives worker abort; terminal cleanup needs no returned worker or writable-worker transport. The registry's separate store handle is for live inspection, not raw-store terminal publication.
-
-Normal workers establish the accounting barrier before registry completion. The registry acquires the map write lock, removes the winning entry, consumes its owner through finish (drain writers, close/join the log, remove the run log-level override, publish terminal state), and resolves the launch receipt under that same continuous lock. Only after releasing it does the registry publish watch state and terminal events. Removal creates no observable inactive gap before persistence. Stop instead removes membership first and releases the map lock before aborting/joining the worker, joining admitted producers, and stopping/joining background commands. It then establishes an extra accounting cut through the retained lazy collector and consumes the owner through the same finish path. Never join producers under the map lock.
-
-The public direct API is async `Gremlin::run(self, resume_from) -> DirectRunResult`: execution consumes the worker, including on failure. Before any direct setup or writes, it asserts that terminal authority has not transferred. Registered tasks instead use the guarded executor-internal driver, never public run. Both share a private borrowed execution body: preparation, execution, successful root cursor completion, worker accounting cut, finished event, client reap and final usage. The cut returns the adjusted exit and accounting result without draining, closing or publishing.
-
-Direct completion moves the accounting slot and optional log into the same non-cloneable `TerminalOwner`. Its one consuming finish drains writers on the exact backing, releases the accounting slot, closes and joins its log, applies its concrete close obligation, and calls the private publisher exactly once. Registered logs are mandatory: close failure is logged externally and the log-level override is always removed; close failure alone does not alter the exit or fail publication. Direct close failure forces exit 1 and records its diagnostic only if accounting succeeded. A typed finish result retains publication failure separately from direct accounting/close errors, preserving direct error composition and the exact failure seen by registry receipts. Nothing writes after the marker.
-
-`DirectRunResult` exposes borrowed `outcome()`, consuming `into_outcome()` and async `content()`. Its private resources are the exact retained backing and owned workdir, scratchpad and cached temporary scripts, retained for the result's lifetime even for ephemeral or failed runs. Artifact reads observe that same backing at call time, not an eager copy or frozen snapshot. No writable worker, definition, runtime configuration, collector, log or registration survives in the result; there is no conversion back to a worker. Dropping or consuming it naturally releases temporary resources, without explicit purge. Its original typed outcome is never inferred from persisted exit fields.
-
-Preparation and root-cursor completion errors bypass the common worker cut in both drivers. Direct cleanup drains and closes started resources and returns the original error, chaining any close failure, without publishing. Registered lifecycle records the error, maps it to exit 1, runs its final accounting barrier, and hands completion back for the registry winner to attempt terminal publication. Dropping a pending execution future is not a request to publish success.
-
-Gremlin's private terminal publisher uses the exact retained backing and validates that the checkpoint's string ID matches its owning run. It conditionally replaces the full checkpoint, guarding the original `attempt`, `status`, `exit_code`, `ended_at` and `active_invocations`, including missing versus null. Only an explicit version conflict triggers a fresh read and merge of unrelated sibling edits; guarded-field changes fail. It checks marker absence before each write and publishes the marker last, only after `Applied`, with `publish_blob_if_absent` requiring `true`. Read, decode, write and durability errors never retry, including uncertain durability and marker failures or `false` collisions. These separate writes are not atomic: failure can leave terminal fields committed, including `exit_code = 0`, without a marker. Pre-transfer setup failures use Gremlin's setup-failure path, not a public raw-store publisher. `StateStore` supplies backend primitives only, not terminal lifecycle policy. The registry owns diagnostic terminal events; Gremlin owns run-error recording and persistence.
-
-Direct callers receive publication errors. Registry-managed runs produce a failed receipt, a stopped watch state and a single failure event on terminal-publication failure; they do not report success or promise a persisted failure rewrite. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, fix the writer-side ordering and add a case to `finished_marker_is_last_write`.
+To keep that guarantee, terminal authority is a single non-cloneable
+`TerminalOwner` that registry membership holds from before dispatch. It retains
+the run's backing, accounting and log, so aborting the worker doesn't lose the
+ability to finish. Finishing drains writers, closes the log, then publishes
+terminal fields and the marker, marker last. Terminal fields and the marker are
+separate writes, so a failure can leave terminal fields committed without a
+marker; the registry then reports a failed run, never success.
 
 The store has two consumers with different needs:
 
@@ -572,13 +478,9 @@ Writing a slot does not register it. Local `commit` checks admission, accepts
 an identical binding and rejects conflicting rebinding. `commit_agent` /
 `commit_exec` verify outputs and return the exact produced-key list.
 
-After successful local commit, the runner transfers checkout ownership to
-`Gremlin::publish_primitive_outputs`. Gremlin resolves only that produced
-list, preserving order and duplicates, and submits one publication combining
-those outputs with cursor completion—even for an empty list. It does not
-merge all checkout bindings or republish inputs. The registered storage job
-retains the checkout through installation or early return, so caller
-cancellation cannot remove queued or running source files prematurely.
+After a successful local commit, Gremlin publishes exactly the produced keys,
+together with cursor completion, in one storage installation. It doesn't
+republish inputs or other checkout bindings.
 
 Agent and exec artifact paths, including the agent's injected `artifact_dir`,
 point into this private workspace rather than the main artifact directory.
@@ -763,22 +665,13 @@ The cost knobs we *do* use:
 
 The cost knobs we have *considered and are not using today*:
 
-### 6.1 Why session-resumption caching is out for now
+### 6.1 Why stages don't resume each other's sessions
 
-We did try this.
+Stages don't carry a provider session across a stage boundary. Resuming the
+previous stage's session could make the second stage cheaper through the
+provider's prompt cache, but it doesn't pay off in this design:
 
-Session IDs used to be propagated across stages so a later stage could
-resume the session. (Session IDs are still captured and used within a
-single stage for timeout/error retry via `--resume`, but they no longer
-cross stage boundaries.) The idea was straightforward: if two stages ran
-back-to-back, the provider's prompt cache might make the second stage
-cheaper because the first stage had already paid to build context.
-
-What we learned is not "session continuation is fundamentally wrong."
-What we learned is that this implementation sat in an awkward spot in
-this design.
-
-1. **Too few stage edges benefited.** The strongest candidate edge was
+1. **Few stage edges benefit.** The strongest candidate edge was
    `review-code → address-code`, where address could plausibly reuse
    review's reads and findings. Most other edges either do not run
    back-to-back (`verify`, `github-wait-copilot`, `github-wait-ci`, CI gates) or do
@@ -791,28 +684,24 @@ this design.
    `--plan` or an issue. That is usually outside the cache window, so the
    main tempting edge often does not cash out.
 
-3. **The plumbing cost was permanent.** Supporting continuation meant
-   carrying session IDs through the backend trait, stage context, and
-   resume semantics while still keeping the cold-start path. That added
-   ongoing complexity to infrastructure we want to stay boring.
+3. **The plumbing cost is permanent.** Continuation means carrying session
+   IDs through the backend trait, stage context and resume semantics while
+   still keeping the cold-start path, in infrastructure we want to stay
+   boring.
 
-4. **It weakened the stage boundary in exactly the way §3 tries to
+4. **It weakens the stage boundary in exactly the way §3 tries to
    avoid.** A resumed session imports the prior stage's full message
    history. That is in-memory context sharing through a side door.
    Once a stage depends on inherited history, `--resume-from <stage>`
    becomes less clean, prompts stop being as bounded, and individual
    stages are less independently testable.
 
-5. **It did not compose with the whole definition.** Sessions are linear.
+5. **It doesn't compose with the whole definition.** Sessions are linear.
    Some of our definitions are not. Parallel `review-code` stages and any
    future fan-out stages still need a cold-start path, because one
    session cannot be resumed into multiple concurrent children.
 
-So the current position is: we removed cross-stage session ID propagation
-and are not pursuing session-resumption caching in the current implementation. That is
-a "not now" decision, not a permanent design taboo.
-
-If we ever reopen it, the bar should be concrete:
+This is a "not now" decision, not a permanent taboo. Reopening it needs:
 
 1. Measured evidence that a specific stage edge is a real cost hot spot.
 2. A continuation model that preserves the clean cold-start and
@@ -865,8 +754,7 @@ The TUI is a single fullscreen viewport (main screen, no alternate screen)
 composed from **nested widgets**. Each widget owns its render state, reports
 min/desired/max heights, and paints itself into the region assigned by a
 shared recursive layout engine. `LiveArea` owns a typed `Scene` and a
-diff-driven double-buffer engine; it no longer stores widgets in a
-long-lived boxed-widget vec and never reifies concrete types.
+diff-driven double-buffer engine and never reifies concrete widget types.
 
 ### 8.1 The widget trait
 
@@ -1145,7 +1033,6 @@ shared chat scene. Neither pauses execution nor opens an input connection.
 Moving the highlight or toggling inline logs does not select a conversation.
 The session chat run row remains available before its first turn; select it
 with Enter to return to session chat. `/exit` is not dispatched as a TUI command.
-Wire `op: "attach"` is retired.
 
 Tagged agent events enable the composer as a UI hint. Submission lazily binds
 separate exact execution input; stale targets, unsupported backends, or another
@@ -1262,8 +1149,7 @@ and diffs the result to the terminal.
 correlation matching, and per-subscriber delivery policies. It owns neither a
 global singleton nor domain payloads. `gremlins::events` owns `EventKind`, usage
 stats, and the process-wide `Bus<EventKind>` wiring that carries streaming data
-from the agent loop to consumers. This replaces the pre-#2273 closure-aggregation
-model, where the agent loop collected events into callbacks from the caller.
+from the agent loop to consumers.
 
 ### 9.1 Design principles
 
@@ -1519,13 +1405,10 @@ backpressure. Correlation and payload run ids are checked, and sibling output
 does not consume a filtered watch's mailbox capacity. Watch never claims input
 or pauses execution. Commands on a watch connection are rejected.
 
-Wire `attach` is rejected on both global and verified session auxiliary routes,
-including its old run/conversation scopes and debugger mode. Display does not
-publish a writable flag or an attachment nonce. Descriptive `stage_type` and
+Display publishes no writable flag or nonce. Descriptive `stage_type` and
 invocation identity do not authorize input.
 
-The server `stage_stream` operation/module and CLI legacy stage-stream client
-are retired. The producer-side `executor/stage_boundary.rs` remains. The CLI
+`executor/stage_boundary.rs` produces stage lifecycle records. The CLI
 `follow_run` opens a live-only watch, validates `watched`, and displays subsequent
 native events. Watch does not load prior output or fall back to persisted tails.
 On reconnect, clients show `reconnecting` / `reconnected` and re-read persisted
@@ -1544,14 +1427,11 @@ Receipts distinguish `queued` from `delivered`/`dropped`; a full or revoked inbo
 rejects rather than silently redirecting input.
 
 Targeted `chat` is a one-shot correction through the same exact inbox and
-controller claim, not a debugger attachment or persistent prompt queue. Its
-target nonce is a registration freshness check, not an attachment lease; the
-claim is released after enqueue. Chat-gremlin input requires the verified owning
+controller claim, not a persistent prompt queue. Its target nonce is a
+registration freshness check; the claim is released after enqueue. Chat-gremlin input requires the verified owning
 session, never a request-supplied ownership assertion. Untargeted `chat` is only
 an idle new-turn prompt and is rejected while a turn is active or preparing.
 
-See the [protocol reference](docs/attachment-protocol.md) for wire details.
-These design notes make no test-suite or manual watch/debug verification claims.
 
 ### 9.7 Relationship to the chat backend
 
@@ -1571,7 +1451,7 @@ agent loop (§3.1) to completion. The daemon owns all context management.
 Front-ends are thin clients that send text into a gremlin and stream events
 back out.
 
-### 9.1 A chat is a gremlin owned by a session
+### 10.1 A chat is a gremlin owned by a session
 
 A chat gremlin lives in the run map alongside pipeline gremlins, appears in
 `gremlins ls`, and supports inspection and lifecycle operations such as `stop`,
@@ -1585,7 +1465,7 @@ grows with every user message — each turn appends a new Agent stage to the
 chain. The definition is never written to `.gremlins/`; it lives in the
 ephemeral gremlin's state directory as an internal execution snapshot.
 
-### 9.2 Daemon owns context; front-ends are thin
+### 10.2 Daemon owns context; front-ends are thin
 
 The TUI (or any front-end) first creates a session:
 
@@ -1611,7 +1491,7 @@ This makes the chat backend front-end-agnostic: the TUI, a CLI one-shot
 (`gremlins chat <id> "message"`), a web dashboard, or an API all speak the
 same protocol: create a session, then address it by session id.
 
-### 9.3 Per-turn Agent stages with full context
+### 10.3 Per-turn Agent stages with full context
 
 Each turn is a complete Agent stage — a fresh agent loop with a fresh model
 context, per §3.1. Context flows from one stage to the next through the
@@ -1651,7 +1531,7 @@ from stage N are replayed as prefix messages in stage N+1's ChatCompletion
 request. Every provider supports it, and prompt caching benefits naturally
 from the stable prefix (system prompt + history).
 
-### 9.4 Pause between stages
+### 10.4 Pause between stages
 
 The chat task waits after each Agent stage completes for the next idle prompt.
 When a new untargeted message arrives, the daemon appends a stage to the
@@ -1662,7 +1542,7 @@ From the gremlin's perspective it is one continuous run — one `state.json`,
 one stage cursor, one artifact registry, one worktree. It simply has an
 unbounded definition that grows as the conversation progresses.
 
-### 9.5 History rollback
+### 10.5 History rollback
 
 Because each turn is a discrete stage, rolling back is truncating the stage
 chain at any point. The daemon drops stages after the truncation point,
@@ -1674,7 +1554,7 @@ no partial rewrites — the boundary is the stage boundary.
 session's chat gremlin is torn down immediately — cancelled, reaped, and
 removed from the run map — rather than remaining inspectable.
 
-### 9.6 Relationship to the TUI
+### 10.6 Relationship to the TUI
 
 The TUI (§8) is one front-end for the chat backend. It creates a session,
 sends `{"op": "chat", "session_id": "sess-…", "text": "..."}` on that
@@ -1689,7 +1569,7 @@ stop delivery promptly. Active corrections lazily bind exact input instead of
 sending another untargeted prompt. The daemon remains the authority for
 conversation context; the TUI retains display state, not model history.
 
-### 9.7 Stream delivery contract
+### 10.7 Stream delivery contract
 
 HOME delivery is log-backed and lossless under display backpressure. The run's
 sole log writer receives lossless bus events and retains failed display batches

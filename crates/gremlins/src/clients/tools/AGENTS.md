@@ -137,8 +137,8 @@ name, description, and parameter fields. Both `tool_definitions()` (model
 schemas) and `validate_tool_args()` (dispatch validation) consume this table,
 so a parameter added to one place is available to both. Some fields carry
 `validated: false` (Read's `limit`/`offset`, Bash's `timeout`, Grep's
-`path`/`glob`/`max_matches`, Glob's `path`) preserving byte-for-byte
-compatibility with the old hand-written schema.
+`path`/`glob`/`max_matches`, Glob's `path`): they appear in the model schema
+but `validate_tool_args()` doesn't check them.
 
 ## Key invariants
 

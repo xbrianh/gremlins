@@ -58,7 +58,7 @@ take no lock.
 | `accounting/` | `journal` owns checkpoint format and inclusion, validation, deduplication, replay, complete state encoding, RunUsage and guarded conflict retries over generic storage; `projection` owns counter and correlation-path folding rules; `ledger` provides immutable validated usage queries. |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns announcement, dispatch and `loop_iter` bookkeeping. Gremlin owns stage attempt setup and bail retirement. `run_stage` dispatches by `ExecutorStage` variant. |
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `LaunchResult::wait`, applies `ErrorPolicy`, publishes child outputs through the parent, and consumes terminal results for workspace cleanup. |
-| `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
+| `supervisor/` | Single-instance daemon. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
 | `agent_runner.rs` | Agent leaf execution: `prepare_agent` (resolve everything without touching the client) and `commit_agent` (verify outputs were produced). |
 | `run_agent.rs` | Agent orchestration: consumes the worker-resolved client/preparation, merges task models, runs the client, accounts usage, and invokes worker conversation/publication operations. |
 | `chat_conversation.rs` | Chat turn serialization and history reads through `ArtifactRead`; persistence/compaction writes through `StateStore`. |
@@ -70,428 +70,132 @@ take no lock.
 | `bootstrap.rs` | Worktree bootstrap: `bootstrap.bind` source bindings, `bootstrap.launch_cmds`, per-worktree `bootstrap.cmds`, and launch-only `bootstrap.outputs` registration. |
 | `vars.rs` | `{var}` substitution. `substitute_vars` is the shared resolver used by bootstrap, exec, and agent paths; `substitute_vars_to_env` exports to environment. |
 
+
 ## Chat prefetch summaries
 
-`gremlin::ChatPrefetchReader` captures the configured disk root once, with the
-existing provisioning and original path spelling. Each whole-ID query scans
-that scope anew through state's shared physical family predicate; it does not
-resolve registrations, acquire a store, recover, lock or write. Gremlin's shared
-winner requires an exact raw string ID before comparing full directory keys.
+`gremlin::ChatPrefetchReader` captures the configured state root once and
+summarizes one chat ID at a time. It selects the attempt with Gremlin's winner
+rule, rereads only that attempt's checkpoint, and returns a detached
+`ChatAttemptSummary` of optional string facts. A nonempty string `attempt`
+selects the bail diagnostic to read; numeric attempts never do. It never opens a
+writable store, recovers, locks or writes. The TUI owns matching and presentation.
 
-There are two checkpoint observations: best-effort objects establish the winner,
-then only that location is reread directly as UTF-8 JSON. A failed second read
-has no fallback; a valid nonobject simply supplies no fields. The detached
-`ChatAttemptSummary` exposes only optional literal string facts. Only a nonempty
-string `attempt` from the second observation selects a diagnostic suffix,
-verbatim, via state's private name mapping at that same location. Numeric
-attempts never select a diagnostic. Missing or invalid diagnostic detail omits
-only that fact; empty strings remain present. Ordinary status and resume
-selection are separate and unchanged. The TUI owns matching and presentation.
+## Gremlin
 
-## Architecture
+### Identity, workspace and construction
 
-### Gremlin lifecycle
+`Gremlin` owns its validated `GremlinId`, its backing store, its optional
+workspace and its scratchpad, including their temporary-directory lifetimes.
+Nothing else constructs, replaces or transfers these owners. `workdir()` lends
+the workspace path; `cwd()` chooses a command directory with fallbacks;
+`status_view()` is an owned snapshot.
 
-`Gremlin` privately owns its optional workspace and its separate scratchpad,
-including their temporary-directory lifetimes. Only Gremlin and its descendants
-construct, replace or transfer these owners; storage and the supervisor do not
-select the worker's cleanup path. `Gremlin::workdir()` lends the original workspace
-path without allocation, conversion, I/O or fallback, returning `None` only when
-there is no workspace owner. It does not expose ownership or allow replacement.
-This borrow differs from `cwd()`, which selects a command directory with project-root
-and process-directory fallbacks, and from `status_view()`, which projects an owned
-path snapshot. Scratchpad access remains operational through `ensure_scratchpad`
-and `clear_scratchpad`, not an owner or path getter.
+Gremlin owns logical ID syntax: nonempty dot-separated segments of ASCII
+letters, digits, underscores or hyphens. Syntax proves nothing about ownership.
+State separately validates physical keys.
 
-`Gremlin` owns its validated identity paired with its backing for the worker's
-lifetime. `Gremlin::id() -> &GremlinId` lends that fixed value for observation;
-it grants neither mutation nor authority to open a run. Validation proves ID
-syntax only. A writable worker is opened or created only under the run's ID lock
-(see [Run-ID exclusion](#run-id-exclusion)); the ID is a plain string.
+Constructors, all called under the run's ID lock (see
+[Run-ID exclusion](#run-id-exclusion)):
 
-- `Gremlin::init` validates before reserving a fresh pipeline identity through
-  executor-only `state::create_first_entry`. Storage validates the component and
-  exclusively creates the first directory; Gremlin alone generates candidates and
-  retries `AlreadyExists`. Other I/O errors stop before workspace creation. Success
-  precedes project resolution, workspace creation, backing initialization, saved
-  scripts and the hermetic snapshot; downstream failure leaves the reservation.
-  Persistent candidates use two-byte random tokens; ephemeral candidates use
-  eight-byte tokens with process-local uniqueness and no disk reservation.
-- Daemon fresh pipelines use async `Gremlin::prepare_daemon`, not standalone
-  `init`. Gremlin validates first, then for each generated candidate takes the
-  registry's `lock_inactive` ID lock; a live candidate draws again. Only a locked
-  ID reaches exclusive creation; `AlreadyExists` releases that candidate before
-  retry, other I/O errors preserve their diagnostic. Both entry points share
-  post-reservation assembly. `PreparedPipeline` pairs the worker with its ID lock;
-  consuming `save_options` alone creates `ReadyPipeline`. Failure returns the
-  preparation for control to await consuming `cleanup_failed_options()`, which
-  purges before releasing the lock. No cancellation path launches or rolls back a
-  created entry.
-- `state::occupied_families(prefix)` strictly observes occupied physical families,
-  including empty attempts and linked directories, without reading checkpoints.
-  Only root-open `NotFound` means empty; iterator and qualifying metadata errors
-  propagate. This is separate from discovery and exclusive first-entry creation.
-  Storage keeps paths and attempt-name parsing private; callers own ID policy.
-- `Gremlin::init_chat(id, …)` takes a chat ID reserved by
-  `RunRegistry::reserve_chat_id`, plus resolved model, prompt, project root,
-  environment and config; the caller holds that ID's lock. It initializes progress
-  and writes persistent state before runtime-config snapshot, model-client
-  validation and scratchpad preparation. Late failure retains the checkpoint
-  without rollback or terminal publication. Gremlin creates no worktree or
-  definition snapshot. The session actor alone commits fresh registration and
-  parking; the chat's ID lock is held until that commit is decided. Tests register
-  existing chat workers with `register_chat_for_test`, which takes the lock itself.
-- Executor callers reopen a writable worker with `Gremlin::open(id)` under that
-  ID's lock. Read-only `GremlinView::from(id)` takes no lock; external land
-  checkouts use `LandPreparation::open`. External writable construction starts a
-  fresh run with `Gremlin::init`.
-- Executor-only child construction (`fork_with_context`) runs while the caller
-  holds the destination ID's lock. The child inherits the parent's artifacts and
-  environment and receives a fresh workspace, with explicit model/task context.
-  After fork commands, parallel passes the derived model prefix and optional rewind
-  seed to `Gremlin::admit_fresh_child`, which recovers deferred initialization
-  cleanup once and checks one checkpoint's worker identity, running status and
-  committed definition. One version-matched replacement records bootstrap
-  admission and prefix together, preserving all other fields. Conflicts and errors
-  fail without retry, seeding, parent cursor entry or registration. This fresh
-  admission creates no journal or marker edit; it is distinct from recovered-child
-  relaunch admission below. Parallel holds the child's ID lock through commands,
-  admission, rewind handoff, parent branch entry and `launch_child` registration,
-  and shares it with detached storage work as an opaque `storage_work_scope`
-  lifetime, so a cancelled preparation keeps the ID locked until that work ends.
-  The cancellation-biased lock wait is unchanged.
+- `Gremlin::init`: standalone fresh pipeline. Gremlin generates candidate IDs
+  and retries `AlreadyExists` from `state::create_first_entry`.
+- `Gremlin::prepare_daemon`: daemon fresh pipeline. Each candidate is locked with
+  `lock_inactive` before creation. `PreparedPipeline` pairs the worker with its
+  lock; only `save_options` yields `ReadyPipeline`. On failure, control awaits
+  `cleanup_failed_options()`, which purges before releasing the lock.
+- `Gremlin::init_chat`: a chat worker for an ID reserved by
+  `RunRegistry::reserve_chat_id`. No worktree or definition snapshot.
+- `Gremlin::open(id)`: reopen a persisted run.
+- `fork_with_context`: a parallel child. The child inherits artifacts and
+  environment and gets a fresh workspace. `admit_fresh_child` then records
+  bootstrap admission and the model prefix in one conditional replacement.
 
-Construction is cheap on purpose: `init`/`open` only populate identity
-and paths. Definition loading, input registration and environment resolution
-are deferred to `Gremlin::init_runtime` in `gremlin/runtime.rs`.
-The run body calls `Gremlin::prepare_run` first to establish logging, clear stale
-invocations, recover accounting and install/position the runtime. Stage model/client
-selection belongs to `gremlin/primitives.rs`, with retained agent client resolution
-in `model_resolution.rs`, not runtime installation. A caller that only wants to read
-metadata or `clean` never pays for the runtime.
+Construction is cheap: it only sets identity and paths. Definition loading,
+input registration and environment resolution happen in `Gremlin::prepare_run`
+(`gremlin/runtime.rs`). Reading metadata or cleaning never pays for the runtime.
 
-Operational log and Watch readers inspect a persisted run through typed
-accessors on `GremlinView::from(id)`, not a writable handle, store or private blob names.
-The view retains validated backing without runtime setup or recovery; `status_view`
-is an open-time snapshot, while log, marker, exit, tries, definition,
-active invocation and usage ledger reads are live. `active_invocations()` returns typed,
-sorted entries using the shared persisted running/orphan/terminal status policy, not
-cached open-time status. Only recorded running status probes the completion slot with checked existence
-on that exact backing; only confirmed absence permits a dead-process check. Presence
-or a probe error retains running. Registered observations force running from their
-checkpoint without marker or process checks. State, artifact and named log locations
-are independent presentation-only values rendered by the selected backing; never
-infer one from another or probe a displayed path. Listings retain the locations and
-confirmed-absence fact captured by their single discovery selection.
+Read-only access goes through `GremlinView::from(id)`, which takes no lock and
+never recovers. `status_view` is an open-time snapshot; log, marker, exit,
+tries, definition, active-invocation and usage reads are live. Display locations
+are rendered by the backing for people; never parse or probe them.
 
-Private Gremlin discovery owns one shared winner rule for ordinary persisted
-required, optional and editable lookup and protected publication. State captures the configured root once per physical
-scan, filters exact family names before reading checkpoints, and pairs each full
-UTF-8 leaf key and best-effort raw object with its own opaque location. Gremlin
-first accepts only a raw string `id` exactly equal to the requested ID, then
-compares the full key by Rust string order, replacing only on strict increase.
-Ordinary and protected selection use this same ID-before-key rule. Attempt
-fields, timestamps and closed/finished markers do not affect this choice. Only the
-winner is consumed; failed handoff or a vanished editable target never selects a
-runner-up. Discovery JSON does not replace subsequent consumer observations.
+### Discovery
 
-Storage exposes backend-neutral contracts, not its concrete filesystem implementation.
-`state/filesystem` and `state/durable` remain private: roots, raw file readers,
-checkpoint locks and atomic byte writes stay within state. The filesystem store is
-the only implementation today, and an object store such as S3 is planned; nothing
-outside `state/` may depend on it being a filesystem (see "Storage seam" below).
-Test-only fixtures provide erased construction and opaque physical evidence.
-Production opens use selected backings.
+Private `gremlin/discovery.rs` owns which attempt of a run is used. State
+supplies each attempt's key, best-effort checkpoint object and an opaque
+location. Gremlin keeps only attempts whose checkpoint `id` is exactly the
+requested ID, and picks the greatest key. Attempt fields, timestamps and markers
+don't affect the choice. If the winner can't be opened, discovery fails; it
+never falls back to a runner-up.
 
-Status and session query fixtures create their original persistent writer once,
-return it erased, and separately retain opaque evidence of that creator's original
-root spelling. Test scenarios and logical records remain in the querying suites;
-physical interventions and independent display assertions belong to
-`state/query_fixture`, never to a reader or worker backing. Lock obstruction and
-lock-release fixtures stay in `state/durable`, with no file or guard escaping.
-The feature-only compact-usage listing bridge installs its fixed record through
-persistent creation and returns no storage authority or completion marker.
+The catalogue (`gremlins ls`/status) groups attempts by recorded ID, else the
+key's base, else the key. It keeps the greatest key per run and omits closed or
+empty runs. It opens no store and does no recovery or writes.
 
-Gremlin owns logical ID syntax: nonempty dot-separated segments of ASCII letters,
-digits, underscores or hyphens, preserved verbatim. Syntax proves neither ownership
-nor permission. State independently admits literal physical keys: nonempty ASCII
-alphanumerics, underscores, hyphens and dots, with leading dots reserved for hidden
-entries. Adjacent and trailing dots are safe physical bytes, not valid logical IDs.
+Purge confirms each attempt's checkpoint names the run before removing it.
+Ambiguous, foreign or unreadable attempts are retained with a warning.
 
-State snapshots scoped test resolvers and releases the lock before invoking them
-once in order. Owned presence transfers that exact capability; owned absence or
-error is final, even with usable disk evidence. Unowned requests return opaque,
-single-use store or edit family requests bound to the same borrowed key. Gremlin
-checks logical syntax only on that default branch, before consuming the request
-to start physical enumeration or provisioning. Ordinary store handoff retains its
-attempt family for purge; editable handoff cannot yield a general store.
-Confirmed opening reads each family attempt's checkpoint by path, newest first,
-and hands over the store whose checkpoint Gremlin confirms. Purge removes each
-confirmed attempt directory by path. Neither pins directories: the run-ID lock and
-one daemon per state root are the only exclusion.
+### Resume and definition publication
 
-Catalogue policy also belongs to Gremlin: group by a nonempty recorded string ID
-verbatim, otherwise the supplied stripped physical base, otherwise the whole key.
-Retain the greatest full key with its object and location, then omit closed or
-empty winners without resurrecting older entries. Each survivor's one raw object
-supplies persisted status, cursor projection, root stage and CLI command. State
-alone probes markers and renders the three independent display locations; only
-successful `try_exists() == false` establishes finished-marker absence. Listing
-opens no store by ID and performs no blob read, history replay, bail lookup, lock,
-recovery or write. Status retains defaults and oldest-first ordering with ID ties.
+`RunRegistry::resume_run` takes the ID lock, rejects live runs, calls
+`Gremlin::prepare_resume` and hands the worker and lock to `launch_locked`.
 
-Durable and successor publication run on the backing the caller already holds,
-under its ID lock; they never reselect through discovery or re-check that the
-backing is still the newest attempt. Storage owns journal ordering, numbering
-and exhaustion checks and the predecessor check; it never interprets recorded
-identity.
+Gremlin plans resume from one checked snapshot of the checkpoint and its
+committed history:
 
-`usage_ledger()` snapshots accounting's `NativeJournal` through generic blob and stream reads without recovery,
-projection writes or runtime setup; it shares a private helper with the executor's
-`Gremlin::usage_ledger()`. Keep `GremlinView` backing private; observers use typed
-view methods, while raw store assertions belong to writer-side fixtures. Operational log
-readers use `open_log()`, `is_finished()` and `exit_code()`. The generic
-`StreamReader` implements `Read + Seek` through `StateStore::read_stream`, with
-no file handle or cache. Logs exist only after the first logged record; missing
-logs are retried when following, while a failed read ends the follow.
-Keep persisted read decisions on `GremlinView` and
-storage operations generic. Completion follows the finished-marker guarantee
-below, not bus events or inferred status.
+- Running runs are rejected. `done` requires an explicit stage. Otherwise the
+  run must be stopped or have a recorded bail.
+- A model change is validated after eligibility and replaces the committed
+  definition's model selection.
+- The saved cursor is validated, even for rewinds.
 
-### Session chat operations
+Ordinary resume publishes on the same worker and backing. An explicit-stage
+rewind instead publishes a successor attempt through `publish_rewind`: Gremlin
+locks the source namespace once, checks it still matches the planned snapshot,
+selects which bindings to carry, and storage promotes a fully staged successor
+atomically. A mismatch fails; nothing replans or retries. The successor starts
+with empty accounting, no log and no completion marker.
 
-The session owner chooses the exact parked key, or the current-turn ID when no
-worker is parked. Gremlin resolves the effective model: a fresh nonempty recorded
-label on the parked worker wins without consulting the registry; otherwise one
-registered status lookup uses that exact session key. Empty labels mean absent,
-without trimming or normalization. Terminal capture shares the private recorded
-label rule on its retained backing, after stop's producer and accounting barriers,
-and never falls back to registry or persisted lookup.
+Definition publication is journaled. `replace_checkpoint_durably` installs a
+journal, the checkpoint and any new archive. A failure after the journal is
+installed returns `DurableWrite::FailedPrecommit` and Gremlin settles recovery
+at once. Ordinary resume additionally removes the finished marker before it
+may dispatch; failure there blocks dispatch.
 
-`gremlin/compaction.rs` owns manual compaction on the taken worker: client and
-backend construction, full committed-history reconstruction with saved context and
-retained content, correlated accounting, the conversation's compaction request,
-and successful history persistence before sparse cleanup. It accepts shared
-compaction state and a supplied static fallback prompt, not supervisor prompt
-construction. It returns an optional typed report only after persistence, `None`
-for nothing to compact, or an owned error. The supervisor owns session selection,
-eligibility and interrupted checks, then awaits guarded reinsertion once on every
-ordinary operation result before constructing the wire response.
+Recovery: `StateStore::read_recovery` returns the journal's evidence and
+Gremlin decides whether the target committed, passing a `RecoverySettlement` to
+`settle_recovery`. Recovery never rewrites the checkpoint, rolls back or
+retries. `Gremlin::recover_resume` consumes an unstarted worker; if evidence was
+settled it reopens under the same ID lock. Ordinary opens and views never
+recover.
 
-### Resume
+Parallel child restoration recovers each recorded child, applies the parent's
+resolved model selection with `Gremlin::apply_selection`, and only after
+runtime initialization calls `Gremlin::admit_relaunch`, which deletes the
+finished marker. Any failure blocks the launch.
 
-`RunRegistry::resume_run` takes the run's ID lock and rejects live membership
-before config or storage access. It calls `Gremlin::prepare_resume(id, …)` and
-hands the worker and lock to `launch_locked`, the same checked top-level insertion
-fresh ready admission uses; resume adds no options edit or first-launch receipt.
-Vacant membership is rechecked under the insertion write guard before any live
-effect.
-
-Gremlin owns global/overlay config, persisted opening and recovery, then captures
-one checked full expected-state snapshot via private `gremlin/history` on its
-retained backing. Ordinary planning acquires one `CheckpointObservation`, decodes
-its immutable checkpoint and owns only the required committed prefix from that
-same observation. It releases the observation before folding, other backing
-operations, writes or any await. Missing or corrupt committed history aborts
-planning without fallback. Filesystem observation takes no writer lock and bounds
-stream I/O to the requested prefix. The reader cannot publish or recover. This is not a snapshot of arbitrary mutable
-files: published prefixes are stable under the append protocol, uncommitted tails
-are not. Known-slot zero reads require no stream I/O.
-Best-effort Gremlin observers use the same acquisition and replay. Acquisition or
-decode failure returns an empty map; any later failure removes only the boundary,
-history and completeness fields from the decoded object. They never expose partial
-folds or write back. Their lossy projections must never authorize resume, selection,
-snapshot or rewind. Protected rewind instead reads once through its retained
-`LockedNamespace`, including its mutable bounded reads, before staging or promotion.
-Ordinary resume still merges fields into the raw checkpoint, retaining its boundary
-rather than persisting a materialized duplicate. Eligibility, attempt/bail checks, committed
-`definition_revision` reads, model replacement and cursor validation use that
-snapshot. Running runs are rejected; done requires an explicit stage; otherwise
-stopped or a recorded bail is required. Invalid model input is rejected after
-eligibility; valid selections resolve against overlay config and replace the
-committed definition's model selection. Validate the saved cursor even for rewinds.
-Ordinary resume uses the private Gremlin definition publisher and retains its
-worker and backing. Explicit-stage rewind plans cursor/history/artifact retention,
-then `publish_rewind` settles recovery and awaits `StateStore::lock_namespace`
-once on that exact borrowed backing. Gremlin decodes the captured checkpoint once and replays only its
-committed prefix through `locked_planning_projection`, comparing the entire map
-to the expected projection. Read errors propagate; inequality fails without retry,
-replanning or a release/relock gap. Only equality authorizes binding selection:
-Gremlin walks requested logical keys in input order, preserving repetitions, and
-classifies each from Gremlin’s private `OUTPUTS` on that same protected projection. A string
-supplies its exact opaque value, including empty; null omits that occurrence;
-missing or other cells, including a missing or non-object output map, select the
-physical base binding. It neither enumerates unrequested outputs nor classifies
-from the destination, a fresh read or the planning snapshot. Gremlin consumes that
-same `LockedNamespace` through `publish_successor` with transient ordered
-`BindingSelection` instructions and the prepared destination bytes and companions.
-Storage never compares plans or interprets source outputs for this publication.
-Explicit rewind consumes an
-unstarted worker under the caller's ID lock and constructs a distinct
-worker only around the backing returned
-by successful successor publication. Without an intervening await, it moves
-runtime resources without reopening by ID, releases predecessor state, and starts
-with empty accounting, no log, no transferred completion and no cached cursor.
-The same private transition owns child seeding; no worker can swap backing.
-The ID lock is held through preparation, successor handoff and registration.
-Only the registry receives the prepared writable Gremlin; handlers receive a stage or
-owned error, never a lock, store or writable handle.
-
-With an expectation, the private Gremlin publication owner acquires one read-only
-checkpoint observation and retains its owned raw snapshot and required prefix
-together. It releases the observation before replay and derives the full checked
-planning projection, never rereading the checkpoint after comparison. Without an
-expectation it performs one plain checkpoint read and no replay.
-Conditional live publication compares the entire supplied expectation before raw
-planning. Gremlin decodes the raw snapshot once, selects its predecessor revision
-(`invalid definition_revision: expected a string` for a non-string), merges edits,
-appends assigned revision history, assigns immutable payload bytes, mints a fresh
-publication ID and encodes the complete checkpoint. The publication-ID key is owned
-by Gremlin and shared by generation and recovery. Definition initialization and
-resume recover the exact backing before observation; refresh does not.
-`replace_checkpoint_durably` takes the snapshot's exact version, the predecessor,
-the encoded checkpoint, an optional immutable payload and an optional reserved
-finished deletion. Under its writer lock disk refuses an already present journal
-as a conflict without settling it, validates both objects, compares the version,
-reads the alias (only NotFound is absence), then requires the predecessor's
-archive, or alias absence when there is none. No mutation precedes these checks.
-If publication fails after the journal is installed but before checkpoint rename,
-storage preserves the journal and returns `DurableWrite::FailedPrecommit`; Gremlin
-settles recovery at once and reports the publication error alongside any recovery
-failure. Neither conflicts nor errors trigger replanning or retries.
-
-Rewind prepares its successor entirely in memory before calling storage: it clears
-active invocations and inherits the exact source revision/history (including absence).
-Gremlin selects the predecessor ID from that same expected snapshot before replacement,
-using the same field rule as live planning: absence requires alias absence, a string
-selects that exact archive ID (including empty for later physical validation), and
-anything else, including null, is `invalid definition_revision: expected a string`.
-It selects the bounded log and usage-row copy
-slots in order, without knowing storage filenames, and owns those choices in the
-required opaque namespace companions alongside any assigned replacement payload.
-The same pure revision preparation code appends assigned replacement history and
-mints publication IDs without invoking live publication. Executor-private
-`ImmutableEntry` pairs an opaque assigned key with owned exact bytes; only state
-unpacks either half. There is no public replacement payload type. Preparation failure
-returns the predecessor without staging or writes. After all edits, Gremlin encodes
-the complete destination object once into owned JSON bytes for storage.
-
-Filesystem namespace acquisition binds the exact borrowed store to one asynchronously
-acquired source file lock and captures the immutable checkpoint, retaining the lock
-through bounded prefix reads, every staging await and promotion. `publish_successor`
-checks the persistent padded namespace, stages hidden, copies strict bindings and
-saved entries, applies the conditional `fork-definition` fault, then checks the
-predecessor: its archive is read even for replacements, never the alias, and
-without one the alias must be absent.
-It maps only the supplied copy slots to files and copies each present source unchanged
-in order, propagating lookup and copy errors. It carries the archive tree and persists
-supplied assigned bytes without clobbering. Storage writes the supplied checkpoint
-without edits or successor
-ID/history generation. Storage validates that the supplied bytes encode a JSON
-object under retained source protection, without reserialization.
-Hidden preparation never uses the live recovery journal. Registry bindings for the
-final location, archives and aliases are prepared before the final checkpoint.
-Both inherited and replacement checkpoints install the exact supplied bytes with
-file and directory sync barriers before atomic attempt promotion; inheritance
-uses ordinary file mode and replacement uses private mode. Any staging failure removes
-the hidden attempt and prevents dispatch. Cancellation publishes nothing before
-selection; queued work retains temporary storage until it drains. Inherited rewinds
-carry committed archive bytes, not the editable alias.
-
-Visible definition initialization and ordinary resume retain journaled
-publication, including deferred alias repair after a committed live publication.
-Ordinary resume publication has a mandatory dispatch barrier under the existing writer
-lock: after checkpoint durability, remove the finished marker and sync its directory
-(even if already absent), then durably replace the committed journal with its marker
-obligation retired. Failure at either barrier is committed, recovery-required and
-prevents dispatch; it never rolls back or retries. Only alias repair and journal
-removal are deferred after retirement. Definition initialization and snapshot publication have
-no marker obligation and retain deferred journal-commit cleanup semantics.
-Recovery uses the journal's outstanding obligation, not commit status or marker
-presence, before alias repair. A retired journal leaves later completion markers
-intact. `StateStore::read_recovery` returns the journal's target and, unless the
-journal records a commit, the current checkpoint; Gremlin decides and passes a
-`RecoverySettlement` to `settle_recovery`. Explicit commitment skips current reads
-and publication-ID checks. Otherwise Gremlin decodes current then target objects,
-validates the target's nonempty publication ID before examining the current ID,
-and rejects indeterminate evidence without writes. An unmatched target only
-removes the journal and syncs its directory. For committed evidence, storage first
-discharges only the journal's outstanding deletion obligation and syncs, even if
-the marker was absent. Gremlin then parses an explicit target (or reuses the
-compared target) and selects its revision: absence skips alias repair; presence
-requires exactly 32 ASCII hex bytes. Storage reads that archive, replaces and
-syncs the alias, then removes and syncs the journal. Recovery never rewrites the
-checkpoint or journal, infers deletion from marker presence, rolls back, retries,
-or continues cleanup after a failure. Both successful pending paths return
-`Recovered`.
-
-Ordinary resume and recorded parallel child restoration request a usable worker
-through `Gremlin::recover_resume`, consuming an unstarted persisted worker opened
-under the caller's ID lock, and recovers once on the exact retained backing.
-`Clean` means no outstanding publication evidence and returns the same worker;
-`Recovered` means
-evidence was settled (including unmatched targets) and invalidates prior observations.
-Gremlin drops that worker before one `open` under the same ID lock,
-transferring no stale fields. Storage supplies physical evidence and settlement
-operations, never run-field interpretation or worker reopening.
-Recovery or reopen failure returns no worker and never retries. Private
-error conversions preserve each caller's diagnostics without exposing recovery
-outcomes. General opens and views do not recover; fresh child admission retains
-its newly prepared backing without reopening. Definition initialization, resume publication
-and fresh admission require successful settlement before reading their retained
-backing; neither outcome permits switching it. Refresh does not request recovery
-before publication; observer reads do not recover.
-
-Parallel owns scheduling, not worker invalidation; the registry owns ID locks.
-Parallel child recovery holds the child's ID lock through preparation and
-registration. Completed/published children skip
-recovery; terminal cursor checks inspect the returned worker. Completed and
-terminal children return without relaunch admission.
-After recovery and config installation, parallel supplies the parent's already resolved
-selection to `Gremlin::apply_selection`. Gremlin validates the worker's string ID
-in one materialized state observation before selecting its archived definition. It uses
-that same observation for reads and conditional publication on the exact
-retained backing, never reopening by ID or reading the definition alias. Complete
-serialized selection equality returns without publication or override changes.
-Otherwise Gremlin transforms and validates the expanded definition, publishes once
-with the resolved default model fields and empty explicit metadata, then installs
-the worker override only on success. Gremlin compares the checked projection and
-supplies a complete successor. Storage owns locked exact-version comparison,
-journaling and durable marker removal. Errors do not retry and prevent runtime
-initialization and dispatch. No selection leaves this path unchanged.
-Only after successful runtime initialization does parallel ask the retained worker
-for `Gremlin::admit_relaunch`, which durably deletes the finished marker on its
-exact retained backing. Any deletion failure, including sync failure after visible
-removal, blocks launch immediately: no probe, retry, rollback or reopen. This
-admission is separate from journaled resume publication and marker invalidation.
+Rewind seeds for parallel children are parsed by Gremlin before scheduling;
+parallel carries them without interpreting them. Importing retained inputs into
+a successor stops at the first error with no rollback.
 
 ### Stage dispatch
 
-`run.rs::run_stage_scoped` is the dispatcher: `Agent` → `run_agent`,
-`Exec` → `run_exec`, `Sequence` → `run_sequence`, `Parallel` →
+`run.rs::run_stage_scoped` dispatches by `ExecutorStage`: `Agent` →
+`run_agent`, `Exec` → `run_exec`, `Sequence` → `run_sequence`, `Parallel` →
 `run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) is a sequence-level
-concern. Every stage kind can have a `skip_if_exists` guard. Dispatch admits once-only stages durably before work; resumed admitted stages
-continue without rechecking their guard. Repeating sequences check their guard
-before and after each pass. `Gremlin::skip_guard_exists` in `gremlin/runtime.rs`
-expands loop references and tries the expanded key first, then prepends
-`artifact://` only on lookup failure;
-empty/unexpandable guards and lookup errors count as absent.
+concern.
 
-Model/client selection is worker-owned in `gremlin/primitives.rs` through
-`Gremlin::resolve_model_spec` and `resolve_client`. Agent client resolution belongs
-to the cached-client coordinator `Gremlin::resolve_agent_client` in
-`model_resolution.rs`, which delegates selection and preparation without storage access.
-Dispatch retains the resolution result, including errors, across announcement and
-execution; `model_resolution::stage_event_model` only displays that result.
-A stage request-model option can require preparation during selection; `AgentClient`
-then carries that same prepared agent and checkout into execution, without a second
-checkout or resolution. A resolved model selection is the fast
-path, even for a pinned stage: it uses the cursor-derived `model_stage_path`
-projection, falling back to the stage name when that path is empty. Dispatch
-admits the cursor before resolving the pipeline client; it must not separately
-save, set, or restore model paths or display-stage fields. The cursor is the
-authority for these projections and pipeline history scope. Without a resolved
-selection, the fallback order is:
+Every stage can have a `skip_if_exists` guard. Once-only stages are admitted
+durably before work, and resumed admitted stages don't recheck their guard.
+Repeating sequences check the guard before and after each pass.
+`Gremlin::skip_guard_exists` tries the loop-expanded key, then with
+`artifact://` prepended; lookup errors count as absent.
+
+Model and client selection is worker-owned (`gremlin/primitives.rs`;
+`Gremlin::resolve_agent_client` in `model_resolution.rs`). The cursor is the
+only source of `model_stage_path` and display-stage fields; dispatch doesn't
+save or restore them separately. A resolved model selection wins. Without one,
+the order is:
 
 1. Stage's own `model:`.
 2. Enclosing composite's explicit model.
@@ -501,127 +205,54 @@ selection, the fallback order is:
 
 ### Worker metadata and stage attempts
 
-`Gremlin::save_launch_options` saves the already escaped command and optional
-typed log level together before registration. For daemon launches,
-`PreparedPipeline::save_options` owns this mutation and yields readiness only on
-success. Control owns parsing, escaping and awaiting the returned preparation's
-consuming `cleanup_failed_options()` before the persistence-error reply; Gremlin
-fixes purge internally and releases the ID lock only after cleanup. Control never
-extracts the worker or lock.
-`RunRegistry::launch_ready_with_outcome` unpacks readiness into the worker and ID
-lock and calls `launch_locked`, which checks vacancy under the map write guard
-before activating persisted policy. Setup, membership and optional receipt
-installation have no suspension; unlock precedes one correlated `RunStarted`,
-ID-lock release and go. `Gremlin::save_model_label` receives the final
-resolved string (including empty) from runtime installation or admitted chat at
-the existing publication point. Model selection remains with those callers.
+Private `gremlin/worker_mutations.rs` owns metadata edits:
+`save_launch_options` (escaped command and optional log level),
+`save_model_label` (the final resolved label), and `prepare_stage_attempt`. All
+use checked conditional replacement and retry only explicit version conflicts.
 
-Private `gremlin/worker_mutations.rs` owns these metadata edits and the named
-`prepare_stage_attempt(stage)` transition, on the worker's
-borrowed exact backing. It validates the string ID and retains original attempt,
-terminal fields and edit targets, including missing versus null. Launch merges
-objects without replacing siblings and rejects non-object containers; absent
-log-level input leaves persisted policy alone. Model publication edits only `model`.
-Complete candidates use checked replacement; only explicit conflicts retry, with
-fresh decoding and the original guards. Changed targets or lifecycle decisions
-fail without another write. No history replay or setup is repeated.
+Each top-level stage turn asks Gremlin once to prepare its attempt. A saved
+attempt that starts with `<stage>-` is reused verbatim; otherwise Gremlin
+allocates `<stage>-<eight hex characters>`. Only after a successful replacement
+does reuse clear that attempt's bail record. Attempt setup failures warn and
+never fail the stage.
 
-Launch failure propagates after awaited cleanup, before registration or receipt.
-Model failures produce one external warning with operation, worker ID and cause;
-they remain nonfatal, without run-log writes, bus events or dispatch changes.
-Live policy and terminal publication retain their separate owners and policies.
+### Stage-error records
 
-The serialized top-level stage turn announces `StageTransition`, asks Gremlin once
-to prepare its attempt, then dispatches. Nested dispatch never selects an attempt.
-Gremlin selects from one checked observation on its exact backing: a literal
-`<stage>-` prefix reuses the entire saved string, including resume suffixes;
-otherwise it allocates one `<stage>-<eight hex characters>` token. Missing, null,
-numeric and empty attempts allocate too. Only `attempt` changes. Even reuse
-requires checked replacement before cleanup. Original raw attempt and terminal
-fields (absent distinct from null), plus worker identity, guard every candidate.
-Only version conflicts retry with fresh candidate/version pairs, preserving
-siblings and the same selection; changed guarded fields reject the transition.
-Read, decode, serialization and storage errors never retry or restart selection.
+Private `gremlin/stage_errors.rs` owns record policy; state supplies only
+physical reads, publish-if-absent and deletion. A literal nonempty string or any
+JSON number in `attempt` selects the suffix. Records are first-writer-wins
+`bail_{attempt}.json` with `class`, `detail` and `ts`. Recording and status
+reads are best-effort; resume reads strictly with the suffix from its planning
+snapshot.
 
-After `Applied` only, reuse synchronously clears exactly the selected attempt's
-bail once, outside the retry loop and before dispatch. Fresh selection never
-clears a bail. Private `gremlin/stage_errors.rs` owns retirement policy;
-state owns physical bail names and supplies checked idempotent deletion only.
-Replacement and deletion are separate writes, not an atomic backend transaction;
-they rely on the existing single-worker serialized stage turn. Attempt setup and
-cleanup failures warn externally with operation, worker ID and cause, without
-checkpoint contents. Both remain best-effort: no fallback, rollback, repeated
-delete, synthetic bail, run-log write or dispatch failure. Actual stage errors,
-Bail events and first-writer error recording remain authoritative.
+### Active invocations
 
-### Stage-error record ownership
+`StageInvocation` (`stage_boundary.rs`) owns execution identity and boundary
+order. `gremlin/invocations.rs` owns the `active_invocations` checkpoint entries:
+registration, retirement and stale reset, all retrying only version conflicts.
+Registration never overwrites an occupied execution ID; retirement removes only
+its exact entry. Drop retires synchronously before publishing inactive,
+including on abort and unwind. Failures warn and never fail the stage.
+`clear_stale_active_invocations` runs before accounting recovery and fresh chat
+registration.
 
-Gremlin owns record policy in private `gremlin/stage_errors.rs`, not storage
-or state-level stage-error operations. Current-attempt recording and status lookup
-first check `state.json` presence, then read a fresh checkpoint on the exact
-backing. A literal nonempty string or any JSON number (including `0`) selects the
-attempt suffix; missing, null, empty strings and other types select nothing.
-Strings are not trimmed or normalized.
+### Session chat operations
 
-Recording requires a nonempty class and best-effort first-writer-wins publication
-of `class`, `detail` and `ts` to `bail_{attempt}.json`. Current status is also
-best-effort: storage or decode errors yield no record. Decoded record values are
-preserved, not coerced to strings. Resume uses the explicit suffix from its
-planning snapshot, without reselecting from current state, and reads strictly:
-absence is allowed, but storage and decode errors propagate. Only the confirmed
-reused-attempt transition described above authorizes clearing its exact record.
-State supplies physical checkpoint/blob reads, publish-if-absent and idempotent
-deletion; it owns neither record meaning nor attempt selection or retirement.
+The session owner chooses the parked key. Gremlin resolves the effective model:
+a nonempty recorded label on the parked worker wins; otherwise one registry
+status lookup. `gremlin/compaction.rs` owns manual compaction on the taken
+worker and persists history before cleanup. The supervisor owns selection,
+eligibility and reinsertion.
 
-### Active invocation ownership
+## State and artifacts
 
-`StageInvocation` owns execution identity and boundary order, not checkpoint access.
-Persistent construction takes the worker and retains only its opaque, non-cloneable
-registration, without borrowing the worker across dispatch. `Gremlin` owns the exact
-backing, recorded run ID, original checkpoint attempt (including absent versus null),
-execution ID and expected `{stage, stage_type}` payload. It never reselects by ID.
+### Storage seam
 
-Registration, retirement and stale reset share a private checked mutation loop:
-`read_checkpoint` and `decode_object` validate identity and attempt; each actual edit
-serializes a complete candidate and calls `replace_checkpoint` with that observation's
-version. Only explicit `Conflict` retries, without a retry cap, using a fresh candidate
-and version while preserving unrelated fields, journal boundary and sibling entries.
-Other failures, including uncertain publication, never retry the mutation.
-
-Insertion repairs absent or non-object maps but never overwrites an occupied execution
-ID or adopts its cleanup. Retirement removes only its exact matching payload, leaves
-missing or malformed maps untouched, and retains an empty object after the last removal.
-A replacement payload is a conflict, not removal authority. An uncertain insertion write
-retains cleanup responsibility only after observing a vacant key and attempting publication;
-retirement is a separate cleanup operation, not an insertion retry. Initial read failures,
-identity mismatches and occupied IDs grant no cleanup authority.
-
-Drop synchronously consumes retirement before publishing inactive, including abort,
-unwind and never-polled task destruction; it never spawns cleanup or waits on async
-locks. The existing chat producer must outlive guard destruction, and its single guard
-moves through the admitted producer barrier without registering again. Every failed
-mutation reports operation, run ID, execution ID when applicable and cause through
-external `log::warn!`. These display-only failures remain nonfatal: they do not write
-run logs, emit extra events, suppress boundaries or alter stage errors.
-
-Named `Gremlin::clear_stale_active_invocations` resets precede accounting recovery and
-fresh chat registration. Registered redrive uses `TerminalOwner`'s named reset under
-its existing membership/producer exclusion before token replacement. Reset removes
-the entire key, including malformed values; a missing key needs no replacement. On
-conflict it rejects a changed invocation map rather than erasing newly admitted work.
-Reset failures preserve startup, redrive and accounting outcomes. Terminal publication
-remains a separate decision and clears the key with the terminal fields in its guarded
-transaction.
-
-### State and artifacts
-
-#### Storage seam
-
-`StateStore` (with `EditableCheckpoint` and the types in `state::contracts`) is the
-only way to reach run storage. The filesystem store is its only implementation,
-and there is no second test backend to catch leaks, so the contract has to be kept
-honest by review. Write every rule here as if an object store such as S3 were the
-backing:
+`StateStore` (with `EditableCheckpoint` and the types in `state::contracts`) is
+the only way to reach run storage. The filesystem store is its only
+implementation, and there is no second backend to catch leaks, so the contract
+has to be kept honest by review. Write every rule here as if an object store
+such as S3 were the backing:
 
 - **Contract terms only.** Callers deal in opaque keys, blob names, byte images,
   checkpoint versions, append streams and prefix listings. Outside `state/`,
@@ -641,570 +272,129 @@ backing:
   the filesystem achieves it. Filesystem mechanics belong in `state/filesystem.rs`,
   `state/durable.rs` and their docs.
 - **Tests go through the seam too.** Gremlin and supervisor tests drive storage
-  through `StateStore` and Gremlin operations. Physical setup and evidence that
-  need the filesystem stay in `state/*_fixture.rs` behind opaque helpers, and
-  never become an assertion that callers may rely on a filesystem.
+  through `StateStore`, Gremlin operations and `gremlin::Attempt`. Physical
+  setup and fault injection that need the filesystem stay in `state` behind
+  hooks keyed by run ID and attempt key, never paths.
 
-`Gremlin::bind_argument` owns bootstrap source interpretation: absent or empty
-values do nothing; existing absolute files or relative files under `project_root`
-are copied; other values are inline UTF-8 bytes. It never resolves relative values
-against the daemon cwd. `bootstrap::run_definition_bootstrap` owns launch-only
-binding timing before launch commands and source-default merging, with supplied
-stage inputs taking precedence. `Gremlin::run_applicable_bootstrap` in
-`gremlin/runtime.rs` owns eligibility and execution, skipping runs without a worktree and explicit/cursor resumes;
-forks run only per-worktree commands, not launch bindings/commands/outputs.
-`gremlin/bootstrap_outputs.rs` owns output checkout preparation and import through
-`Gremlin::prepare_bootstrap_outputs` and `import_bootstrap_outputs`.
-Bootstrap output substitutions name private
-temporary checkout slots, not persistent registry paths. Keep the checkout alive
-through both launch commands and per-worktree commands; only after both succeed,
-import produced regular files into the main store, on launch only, not in parallel
-children. Missing required outputs fail with their names; absent optional outputs
-remain unregistered. Preserve launch-only substitution, shell quoting, pre-created
-parents and normalized-name conflict checks. Later consumers use artifact bindings,
-never saved slot paths. Storage only places bytes or copies files.
+### Checkpoints
 
-Ordinary child seeding belongs to private `gremlin/binding_edits.rs`, which checks
-logical destination syntax, reads the source's strict `checked_binding_inputs`,
-applies Gremlin's private `merge_outputs` once, then calls
-`StateStore::stage_binding_namespace` with the complete effective map, including
-when empty. Storage validates the physical destination key, then the removal blob
-name, before effects, and retires the marker only on the destination (even when
-absent). Ordinary disk seeding copies the artifact directory when present, then
-relocates only selected registry entries, not just selected files. It preserves
-aliases, canonical suffixes, external strings and inline independence; source locks
-never span awaits. Disk rejects source aliases and may reuse a persisted destination;
-temporary sources get temporary children.
-Storage returns a `StagedBindingNamespace` that privately retains the relocated
-source map, a reserved destination writer and the destination store. Disk reserves
-the destination clone while it still shares source writers, then gives the child's
-future operations an independent group, so a source drain waits for the edit.
-Gremlin's `submit` job locks and strictly validates both destination inputs,
-discards only the checked base, then installs the complete relocated map with
-output reconciliation. Even empty bindings or a complete replacement must validate
-a reused setup checkpoint; read and install errors fail before initialization.
-Only successful submission releases the destination store. Abandoning the await
-signals cancellation; queued or running work keeps its captures, including any
-temporary root, until it drains. Errors are not retried or rolled back; an
-admitted disk write may still finish after abandonment.
+- `read_checkpoint()` returns bytes and an exact-content version.
+  `replace_checkpoint(&version, bytes)` replaces only if the contents still
+  match, and is durable when it returns.
+- Every checkpoint edit outside initialization is read, edit, conditional
+  replace. Only explicit version conflicts retry, with a fresh read; the
+  guarded fields of the first observation must still match.
+- `begin_initialization` installs a fork's first checkpoint exactly once.
+- Storage never interprets checkpoint fields.
 
-Fork installs bindings before its parent raw read; initialization remains a
-distinct exclusive interval.
-Its synchronous `begin_initialization` acquires one exclusive interval on the exact
-backing before any continuity read and retains it through consuming `install` or
-drop. Reads preserve raw bytes and real errors; a failed read does not release the
-interval. Installation validates a complete object and installs the supplied bytes
-exactly, without predecessor validation, recovery, retries or runtime work. Drop
-publishes nothing. Separate backing operations while held can deadlock; never await.
-Filesystem uses its checkpoint advisory lock and durable file replacement.
-Filesystem construction uses this same initializer with the supplied independent
-image, without reading old state. Only after successful initialization does a fork
-upcast the original prepared box to `StateStore`, preserving backing and writer group.
+### Progress and cursor
 
-Ordinary checkpoint edits use observed exact versions and conditional replacement;
-registered publication, locked append, observation and protected rewind retain their
-separate admission and lock protocols. Filesystem registry edits take registry then
-checkpoint locks; initialization takes only the checkpoint lock. Definition
-publication, including recovery and predecessor-aware revision append, is not initial
-checkpoint installation. Disk checkpoint mutations are atomic replacements; successful
-durable operations sync both file and containing directory, while an error after rename
-can leave new bytes visible. Ordinary disk checkpoint reads are lock-free snapshots.
-The state-private `durable::write_state` exists only for physical fixtures under test
-or store-test-support; it is not an external writer or trait method. `StateStore`
-unifies conditional state I/O and the artifact registry behind one seam.
-Checkout is executor policy, not a storage backend or forwarding store.
+`Gremlin::enter_cursor` and `complete_cursor` own cursor meaning. Private
+`gremlin/progress.rs` builds frames and plans transitions; `gremlin/history.rs`
+encodes and replays the progress history stream. A transition appends one
+history entry and replaces the checkpoint together through
+`replace_checkpoint_with_append`; the checkpoint records the committed history
+boundary. Writers never replay history.
 
-Private `gremlin/artifact_reads.rs::ArtifactReader` borrows only the exact retained
-`&dyn StateStore`; construction does no work and gives no write authority. Each call
-observes fresh owned base/checkpoint inputs and applies the shared merge once,
-without history replay, recovery, payload probes or a cross-call snapshot promise.
-`lookup_inputs` is forgiving: base and checkpoint failures
-independently contribute empty inputs. `checked_binding_inputs` is strict: base first,
-then optional checkpoint with strict object decoding; genuine absence is empty.
-Forgiving reads independently tolerate each failed input; strict reads tolerate
-only genuine checkpoint absence.
+Output publication (`Gremlin::publish_primitive_outputs` for agent and exec
+stages, branch publication for parallel children) stages payloads, then under
+the registry and checkpoint locks merges outputs, applies collision policy,
+appends history and replaces the checkpoint in one installation.
+Primitive outputs reject a key that is already bound. Branch outputs skip keys
+already bound. A branch whose cursor already says `done` is not published again.
 
-Payload and metadata observations each pair their inputs with a borrow of the same
-physical reader. Only `ArtifactReader` consumes them; their separate access traits
-prevent forgiving metadata observation from granting payload access. Payload
-observation is forgiving. The
-reader resolves the key from that observation, then invokes only its paired payload
-access, with no preliminary lookup. Missing bindings or referenced files return
-`MissingArtifact` with the original key. Disk reads bindings by path through the
-state-private path reader. Payload contents are never followed as URIs.
+`Gremlin::resolve_parallel_try` and `finalize_parallel_group` keep the parallel
+try ordinal and finalization in the same checked candidate as the cursor.
+Child cleanup runs only after successful finalization.
 
-`ArtifactRead` remains the narrow `data_uri`/`content` interface, implemented by
-`ArtifactReader` and independently by checkout, never by a blanket store adapter.
-Content decodes one byte read with shared UTF-8/dotted JSON selection.
-Gremlin's `optional_content` hides only `MissingArtifact`, not generic NotFound,
-storage or decoding failures. Checkout reads actual local bindings, not run bindings.
-Readers are constructed at
-the exact borrow, never exposed through worker, view or direct-result getters.
+### Artifacts
 
-Private `gremlin/binding_edits.rs` owns explicit byte, file and captured publication
-on a borrowed `&dyn StateStore`. Its operations return the placed binding only after
-one protected owner registration succeeds. `StateStore::place_bytes` places exact
-bytes, including empty or non-UTF-8 payloads, and returns an opaque binding without
-reading or editing the registry. Text owners encode bytes and borrow the selected
-backing at its consumer. A worker's selected Arc is private
-to Gremlin and its descendants. Creation transfers the selected box directly to that
-Arc without another selection. Gremlin alone clones it, retaining it for
-its own deferred work and fixed test arrangements or assertions. Supervisor tests
-use those named Gremlin operations and `gremlin::Attempt`, which observes a
-persisted attempt through its own `StateStore`, never a worker storage handle.
-The sole shared `executor::test_harness` module is re-exported from a test-only Gremlin child, so worker construction and
-JSONL usage observations remain inside that privacy boundary. Named fixture storage
-preparation belongs to `state`: original Sandbox or TempDir owners bind layout,
-writes and direct opens. Gremlin supplies logical checkpoints and assembles workers
-privately; no worker constructor accepts an arbitrary storage path. Fresh managed
-builds create an unused first attempt before seeding and opening it; log-reader
-preparation opens before its one-use bound seed is installed. Reconstruction selects
-once through the resolver and installs that same box. Storage assertions accept
-borrowed stores, not workers.
-The ChatGPT test observer retains
-only a weak backing reference between callbacks, with an opaque per-response
-isolation guard. `gremlin/conversations.rs`
-owns conversation scope, serialization calls and writes on that same backing;
-`run_agent.rs` only invokes the worker's begin/restore/persist/cancel operations.
-Pipeline history uses the loop scope and cursor-derived stage path, resets its slot
-before fresh work, and restores only on cursor resume. Chat history retains its
-committed-prefix baseline for deltas, uses replacement after compaction, and
-preserves best-effort persistence/cancellation behavior. `chat_conversation.rs`
-provides chat serialization/history/compaction storage helpers, not runner policy.
-Filesystem placement validates and canonicalizes the URI path and retains warnings.
-Each destination directory creation, byte write and file copy is a separate
-lifetime-capturing blocking submission with owned inputs and the actual destination
-root retained. Existing await boundaries, containment checks and copy permissions
-are preserved; read-only metadata and canonicalization remain separate. `StateStore::place_file`
-defaults to reading the file and awaiting byte placement; disk copies directly.
-Placement precedes writer reservation and is not a registered checkpoint edit.
-A later conflict, failure or cancellation does not undo disk writes, but abandonment
-never advances placement to its next operation or registry registration.
-For captured publication, Gremlin passes the opaque value to
-`state::contracts::place_captured_binding`: absolute files use file placement;
-strict uppercase percent-encoded binary values are decoded and byte-placed,
-including empty bytes. Unsupported forms fail. There is no current-binding lookup,
-recursive interpretation or registration in that helper; the owner registers once.
+The registry maps `artifact://scope/key` URIs to opaque bindings. Successful
+`data_uri(key)` is the registration check; checkout admission alone never counts.
 
-`ArtifactReader::copy_bound_to` exports an exact bound payload to a caller-owned private
-path with an existing parent, distinct from the source. The reader selects once from its paired
-payload observation; only an unbound key returns false without touching
-the destination. Missing sources, invalid inline data and I/O failures are errors.
-Disk and external files use `tokio::fs::copy`, retaining relative-path
-interpretation and permissions. No remote fetching,
-text conversion, payload URI following or source registry mutation occurs.
+- `gremlin/artifact_reads.rs::ArtifactReader` borrows the exact retained store
+  and implements the narrow `ArtifactRead`. `OUTPUTS` and `merge_outputs` (the
+  checkpoint's output overrides over the base registry) live there and are
+  shared by every reader and publisher.
+- `gremlin/binding_edits.rs` owns explicit binds, child seeding and conflict
+  policy. A different binding for an occupied key is `DuplicateArtifact`, unless
+  it is the same placed payload slot.
+- `StateStore::place_bytes`/`place_file` place payloads and return an opaque
+  binding; registration is a separate, guarded registry edit.
+- The registry blob and the history stream are reserved: generic blob and
+  stream writes reject them.
+- `Checkout` (`checkout.rs`) is a private temporary workspace of exported
+  artifacts for one stage. It validates every key before exporting, registers
+  only actual local bindings, and never mutates the source store. It is not a
+  storage backend.
+- `LandPreparation::prepare` uses a checkout for land-command substitution and
+  must stay alive until the commands finish.
 
-`Checkout::new` borrows an `ArtifactReader` without retaining it and validates every
-requested key before allocating files or exporting bytes, stripping leading slashes and rejecting empty filenames, traversal and
-other unsafe paths. Exact-key slots preserve nested URI filenames beneath the
-canonical private artifacts directory. Each distinct key gets exactly one source
-`copy_bound_to` call. Successful exports become actual local bindings; unbound keys
-remain admitted output slots without placeholder files or registration. Errors
-propagate and drop the incomplete workspace. Checkout owns its `TempDir`, admission
-slots and bindings, not a store or writer group.
+Bootstrap: `Gremlin::bind_argument` interprets bootstrap sources (existing files
+are copied, other values are inline bytes, never resolved against the daemon
+cwd). `gremlin/bootstrap_outputs.rs` keeps a checkout alive through launch and
+per-worktree commands, then imports produced regular files on launch only.
+Missing required outputs fail by name.
 
-`path_for_uri` checks admission and returns the slot, not a binding. `keys`,
-`data_uri` and `localized_file` expose actual registrations only. Writing a file
-does not register it; local `commit` checks admission, accepts only the prepared
-path, permits identical repeats and rejects arbitrary bindings. Local registration never
-mutates the source store. Admission controls artifact operations, not arbitrary
-shell access through an OS sandbox.
+### Blobs, streams and logs
 
-`LandPreparation::prepare` uses this private checkout for committed-input command
-and filepath substitution and never publishes edits. `LandPrepared` owns the
-checkout and must stay alive through shell completion; dropping it removes files.
+- Blobs are whole values. `publish_blob_if_absent` never replaces an existing
+  blob; `Ok(false)` only means another writer won. `delete_blob` succeeds on
+  durable removal or confirmed absence. Errors don't promise rollback.
+- Command logs are append-only streams with one writer each.
+  `run_logged_commands` writes header, live output and footer, flushing for
+  concurrent readers. Failure to open a log is not fatal.
+- `RunLog` is the single lazy owner of the run log stream. It batches display
+  events and durable appends; batch errors are not sticky. Before appending
+  after an unterminated tail it writes `!\n`, so a partial line can't become
+  valid JSON and double-charge usage.
+- `AccountingCollector` owns the usage journal, projection and checkpoint.
+  Accounting failures are sticky across barriers.
+- `StateStore::drain_writers` waits for every registered write, including ones
+  whose callers were cancelled. `storage_work_scope` keeps the run's ID lock
+  alive for detached storage work.
 
-Private `gremlin/artifact_reads.rs` owns the single `OUTPUTS` key and
-`merge_outputs` rule. Gremlin shares it across ordinary reads, child selection,
-explicit edits, progress planning and confirmed opening. Strings (including empty)
-replace, null removes, other cells leave the base untouched; absent/non-object
-outputs contribute nothing. Protected rewind uses the same key but retains its own
-ordered protected selection rather than a whole-map merge.
+Saved scripts and command-log names live in state's private `command_storage`.
+Tool runtimes get only `ToolStreams`, never a store.
 
-Private `gremlin/binding_edits.rs` owns conflict and reconciliation policy, separate
-from output-batch collisions. For a single binding it merges the protected raw
-checkpoint into the checked base exactly once, accepts absence or exact repeats,
-and otherwise returns boxed `StateError::Other(DuplicateArtifact { ... }.to_string())`.
-Only placed payloads may replace a different effective binding in the same physical
-slot; equality is checked first, so a different inline payload is never diagnosed
-as identical. The shared strict insertion logic logs keys only, never inline strings.
-The test-only opaque fixture bind uses that same insertion logic, with no placement
-or slot replacement; no production raw bind or arbitrary edit hook exists.
-Ordinary child seeding substitutes the complete relocated map, never a union with
-destination bindings. Both operations share final reconciliation and consuming install,
-not a callback or edit-command API.
+### Finished-marker guarantee
 
-Every successful edit, even an identical bind, reconciles an original output object:
-every existing cell, including ignored cells, becomes the final string or null when
-absent. No override keys are added; unrelated checkpoint fields are preserved. An
-empty or unchanged object still supplies the whole checkpoint. Missing/non-object
-outputs supply `None`, never a synthesized checkpoint.
+If the completion marker exists, the attempt is done: every blob publication
+has completed, every stream the run started is flushed and closed, and its
+terminal fields are set. This holds for success, failure, stop and kill, but
+persistence is not infallible. Clients check the marker, read once and trust
+it. Never add sleeps, retries or length checks; incomplete data behind a marker
+is a writer-side ordering bug.
 
-For ordinary single-binding edits, Gremlin reserves an owned exact destination
-through `reserve_checkpoint_writer` and submits one blocking job through
-`RegisteredCheckpointWriter::submit`. Child seeding instead consumes the opaque
-`StagedBindingNamespace::submit`; storage uses its retained reservation and gates
-release of the exact prepared box on success. Both operations schedule the owner's
-job, not storage-defined registry policy or a callback over destination state.
-The job synchronously calls
-`CheckpointDestination::lock_registry(lease)`, computes complete images, and consumes
-the guard without awaits, separate backing calls, unlock/relock, retries or a new
-execution token. Acquisition transfers `RegistryObservation`: one owned checked base,
-one owned raw checkpoint object (without history), and a `Box<dyn LockedRegistry>`.
-There are no getters. Real absence yields empty maps; malformed maps, dangling
-entries and I/O errors propagate. Dropping without install publishes nothing.
-`same_payload_slot` is pure physical identity: exact string equality, without
-decoding or lookups. Storage never decides how an edit changes run outputs.
+To keep it:
 
-The registry is one blob, encoded by a single state-private full string-registry
-encoder through `Map<String, Value>`. All fallible preparation precedes one final
-check of the original lease immediately before mutation; read, planning, encoding
-and admission failures install neither image.
-`state/blob_names.rs` alone owns the physical reservation: generic
-`publish_blob_if_absent`, `delete_blob` and `append_stream` reject the base registry
-and reserved history stream before side effects, even when absent. After ordinary
-name validation, the first non-current-directory component is compared with ASCII
-case-insensitive equality; descendants are reserved, unrelated nested basenames
-and similar prefixes are not. Every backend uses the shared write validator;
-generic reads and dedicated, guarded registry operations remain available.
-`state/artifacts.rs` owns filesystem registry acquisition and installation;
-`state/staging.rs` implements the destination method through that private helper.
-The owned registered destination retains the root through queued and running work.
-Disk checks the lease before creating registry parents, takes registry then checkpoint
-locks, checks again, reads strict base then optional raw checkpoint, and retains both
-locks through installation. It encodes the registry and optional checkpoint before
-final admission, durably replaces registry first then optional checkpoint with no
-intervening cancellation point, and returns the original error even after partial
-persistence. There is no rollback. `None` never writes checkpoint bytes. Registry
-editing does not call output staging's `prepare`, even with an empty source list;
-that separate protocol stages private outputs and requires history append.
+- `transfer_registered_completion` hands a non-cloneable `TerminalOwner` to
+  registry membership before dispatch. It holds the exact backing, accounting
+  and run log, so abort can destroy the worker without losing terminal
+  authority.
+- `TerminalOwner::finish` drains writers, releases accounting, closes the log,
+  then publishes terminal fields and the marker, marker last.
+- Never detach store-writing tasks. Stop and kill wait for the run task, its
+  producers, background commands and log writer.
 
-`state::contracts::BindingSelection` is the physical publication vocabulary:
-`Base { key }` uses only the checked base map and skips a missing key;
-`Supplied { key, binding }` uses only the opaque supplied string, regardless of
-base presence or value. Its shared state-private resolver has no checkpoint,
-JSON, I/O or retained state. Storage reads its strict physical base once
-at staging time before resolving any instructions, even for empty, entirely
-omitted or supplied-only selections. Absence is empty; malformed data and read
-failures abort publication. No checkpoint overrides are merged into this read.
-Instructions retain input order and repetitions through physical processing,
-with existing final map insertion semantics.
+Terminal publication is a conditional replacement guarding `attempt`, `status`,
+`exit_code`, `ended_at` and `active_invocations`, followed by the marker. The
+writes are not atomic: terminal fields can be committed without a marker. On
+failure the registry produces a failed receipt, stopped watch state and one
+failure event.
 
-Filesystem staging reads the base after hidden setup and final artifact-root
-calculation, before resolving artifact sources. It retains checkpoint exclusion
-without acquiring a source registry lock: explicit edits take registry before
-checkpoint. Both instruction kinds undergo the same suffix validation, local
-copy and alias relocation rules; external spellings remain untouched. After registered
-payload copying, a separate registered hidden-destination job uses the same exact
-locked acquisition (both checked reads) and consumes `install(selected_map, None)`.
-This fresh private destination has no predecessor checkpoint to reconcile: hidden
-seeding never interprets outputs or writes an intermediate checkpoint. Its root
-remains alive under the shared writers through cancellation and drain. Storage
-owns physical payloads and promotion, returning the exact prepared successor
-without fallible work or suspension after selection.
+`Gremlin::run(self, …)` consumes the worker and returns a `DirectRunResult`
+that can only read its own backing. Preparation and root-cursor completion
+errors bypass the worker accounting cut; registered runs then record the error
+as exit 1 and the registry winner attempts terminal publication.
 
-`read_checkpoint()` returns a fallible snapshot with an exact-content version;
-`replace_checkpoint(&version, bytes)` conditionally replaces that checkpoint only
-when its current contents still match. Comparison and replacement use the same
-existing writer lock as other state mutations. Successful replacement is durable
-through file sync, atomic rename and directory sync before returning. Forwarding
-test stores delegate both operations unchanged; storage does not interpret
-checkpoint fields or own lifecycle policy.
+## Supervisor
 
-`Gremlin::publish_primitive_outputs` in `gremlin/progress.rs` receives exactly the
-produced keys returned by a successful local agent or exec commit, never inferred
-from checkout keys, bindings or permissions. After successful local commit, runners
-transfer the exact owned checkout and supply only stage-specific storage error
-conversion. Gremlin checks its cancellation token before observing its own current
-cursor, follows only enclosing sequence child frames, and resolves each selected
-key once through the checkout's `ArtifactRead::data_uri`, preserving order and
-duplicates without interpreting the opaque URI. Resolution and destination failures
-share the runner's once-only stage-specific conversion. Gremlin submits the
-checkout with owned key/URI pairs on its exact retained backing with that same
-token, including for empty produced lists. This is one exact produced-output and
-cursor-completion publication, not a merge of checkout bindings or inputs. The
-registered job retains the checkout
-through locked installation or any early return; abandoning the caller cannot
-remove queued or running source files.
-Submitted captures drop before registration releases, even on queued abandonment.
-Storage and forwarding stores carry the token through the final post-lock commit
-check; late storage failures retain the caller's stage context rather than becoming
-early cancellation.
+The supervisor owns the accept loop and a shared `RunRegistry`. Each live run is
+a `RunHandle` (cancel token, task, abort flag, `RunState` watch, interactive
+handle and `TerminalOwner`). See `supervisor/AGENTS.md`.
 
-Branch publication in `gremlin/workspace.rs` flushes accounting first, then checks
-exactly the branch path from the parent's current cursor, including an empty path.
-Only boolean `done: true` skips publication without touching the retained child.
-Otherwise Gremlin lists that child's exact backing once and uses the same resolver
-for every key. After resolution, Gremlin assigns each primary as
-`artifact://{child name}/{key with exactly one leading artifact:// removed}`
-and preserves the original key as its alias, submitting ordered triples even for
-empty batches. Gremlin's common publisher reserves one registered writer on the exact
-backing and submits one owned job. Storage receives only ordered source strings,
-not keys, cursor paths or publication policy. Its destination capability prepares
-payloads before locking and returns ordered destinations and a consuming locked
-checkpoint capability. Gremlin pairs destinations positionally, rejecting a wrong
-count, reads the mandatory raw checkpoint and applies the shared exact-path done
-predicate for branch batches before requesting the lease/token-checked base registry.
-The private Gremlin planner calls the shared `merge_outputs` once on the checked base
-from that locked observation, then keeps the effective map fixed during ordered
-selection. Gremlin owns collision policy: alias-bearing items skip the entire item
-when its primary is effective or already accepted, otherwise binding the primary
-and its distinct alias, if free in both maps, to the same staged destination.
-Primitive items reject primaries in the effective map, even identical bindings,
-using `DuplicateArtifact` with the effective value and incoming source, not the
-destination. Repeated fresh primaries keep the last destination.
-After selection, Gremlin creates a missing `published_outputs` object or rejects a
-non-object even for empty or wholly skipped batches; primitive collisions take
-precedence over that map error. It extends the candidate's object with accepted
-destinations, preserving unrelated cells, and passes only this batch's accepted
-bindings to its local completion planner. The pre-advance history entry, completion
-and whole-checkpoint encoding stay together before one consuming storage install.
-Planning errors install nothing. There is no separate registry write or second
-advance. Only accepted bindings reach completion history. The batch distinction
-remains with Gremlin's job for the locked done recheck, including empty branch batches.
-The unlocked parent retry check avoids touching removed child sources; Gremlin's
-authoritative locked done recheck prevents duplicate commits. A stale false may
-still cause redundant staging or a source error before that locked recheck.
-
-`Gremlin::enter_cursor` and `Gremlin::complete_cursor` own entry and completion
-meaning, checked snapshot decoding, planning and conditional publication on the
-worker's exact retained backing. Storage never reopens by run ID or interprets
-cursor fields. Private `gremlin/progress.rs` owns the four frame/path builders,
-compact entry contents, target traversal, occurrence guards and transition rules.
-Run and parallel drivers supply their existing stage/path inputs through Gremlin's
-executor-only builder exports. Its local `plan_entry` records the resulting entered
-cursor; `plan_completion` records the pre-transition cursor with the supplied
-history outputs, then advances the frame once. Ordinary completion supplies an empty
-map without creating or validating published bindings; output publication supplies
-only its newly published bindings while retaining the full merged checkpoint map.
-Both planners call private `gremlin/history::prepare` to select opaque slot zero
-and encode the supplied entry exactly once as compact JSON plus one newline.
-An absent boundary means zero; a present boundary must be a JSON u64. The candidate
-boundary advances only after the append's checked end succeeds. Gremlin owns the
-single candidate and its projected stage timestamp; storage owns physical slot/name
-resolution, nonempty suffix enforcement and checked append arithmetic.
-Entry replaces only the target in its existing object parent, never inventing
-ancestors. Timestamps change only when the projected stage path changes.
-Replay lives in private `gremlin/history.rs`: it validates committed entries before
-folding into a candidate, preserving prior inline entries and committing only after
-full success. Only empty-output observations at the same named path and ancestor
-iterations deduplicate, ignoring leaf iteration; output-bearing entries remain
-ordered and immutable. Writers never replay history.
-`replace_checkpoint_with_append` is required of every store and delegated unchanged
-by wrappers. Physical history stream names, slot mapping and checkpoint/history
-reservations remain solely in state; no filename reaches Gremlin. Generic blob and
-stream writers must not bypass those reservations. Absent boundaries leave decoded
-objects untouched; zero removes only the boundary without requiring a stream or
-validating inline history. Positive boundaries read only the committed prefix.
-
-For conditional entry and completion publication, the backend validates the append
-before locking and checks the exact checkpoint version under the writer lock before
-any mutation. A conflict writes nothing. Output publication instead uses staging's
-installation owner, which holds registry then checkpoint locks through append,
-replacement and payload retention.
-Gremlin passes the pure progress planner's encoded candidate and prepared append
-to the owner's consuming install; staging uses the state-private locked append
-operation without acquiring another lock. Both paths use that same filesystem
-operation to select the reserved sibling file, preserve the committed history prefix,
-remove only an uncommitted suffix and sync the new suffix before checkpoint
-replacement. Staging rechecks its original writer lease and cancellation immediately
-before replacement, after append success. Private `state/staging.rs` prepares ordered
-payload destinations before either lock, then acquires registry followed by checkpoint
-and retains both actual guards. Its non-cloneable owner borrows the exact destination,
-writer lease and token option for its lifetime; no paths or guards escape. Gremlin
-pairs the returned destinations positionally with its original targets and sources.
-The owner stays in the same registered blocking job through its consuming checkpoint
-installation; it sees no bindings or cursor information and never reacquires locks.
-For both output kinds, it retains payloads once checkpoint rename succeeds, even if a later probe,
-directory open or sync fails and even if the checkpoint cannot be reread. The private
-durable replacement reports actual rename success; staging owns retention without
-read-back or visibility inference from I/O errors. Skipped publication and failures
-before rename clean staging automatically; post-rename errors propagate unchanged.
-Append or checkpoint durability failure propagates immediately, may leave an ignored
-suffix, and does not promise rollback. Entry and completion share the owner's
-checked publication loop and retry only explicit version conflicts, without a retry
-limit. Each retry uses a fresh version, boundary and newly planned suffix. The first
-decoded observation remains immutable: run identity, attempt, ancestor structural
-fields and the entire target must still match it (including absent versus null).
-Root operations require the entire cursor unchanged; independent sibling branches
-and unrelated checkpoint fields can merge. Read, decode, planning and write errors
-never retry, even after a possible rename. Neither operation replays history or
-publishes a finished marker.
-
-Completion calls stay at their existing ordering points: resumed-done and guarded
-skip advancement, successful nonleaf advancement, successful root completion before
-the worker accounting cut, and the parallel fixture's branch completion. Output
-publication, cleanup and terminal-marker ordering are unchanged. Entry stays at
-dispatch's existing fresh-frame, sequence-position and guarded-admission points;
-fresh entry does not imply admission or bypass a guard. Parallel dispatch enters
-only missing branches at exact branch coordinates, and records the locked child
-ID only after fork commands, admission and rewind seeding succeed. Checkpoint
-retries never repeat scheduling, commands or cleanup.
-
-`Gremlin::resolve_parallel_try` validates and selects the group frame from the same
-checked candidate it publishes. Ordinal reuse preserves branches and unknown fields;
-allocation uses the maximum valid ordinal for the group across all usage scopes.
-The frame ordinal and exact scoped `parallel_tries` record commit atomically in one
-candidate. On conflict it recomputes allocation from fresh tries, rejecting a changed
-same-scope record. Both ordinal resolution and `finalize_parallel_group` guard the
-entire group occurrence, including branches. Finalization sets only `finalized` on
-the selected frame, after join, and child cleanup is consumed only after successful
-publication; failed groups are not finalized.
-
-For live log-level changes, `TerminalOwner` reads a fresh checkpoint, edits only
-`log_level`, and conditionally persists the replacement. It retries only a version
-conflict, re-reading and re-merging each time; read, write and durability errors
-propagate immediately. Resume and rewind do not gain automatic retries.
-The registry only serializes operations and activates the prepared result after
-persistence succeeds; it does not merge checkpoint fields or activate on failed
-persistence.
-
-RunLog, accounting and Gremlin readers select opaque executor-only slots; state
-alone resolves their physical names. `AppendSlot::SLOT_0` identifies the ordinary
-log stream, not authority or a stored writer. It delegates append, exact range
-reads, live readers and display to the supplied store. Reserved replacement slots
-select the accounting checkpoint and rows; namespace copy slots remain copy-only,
-ordered log then rows if present. Protected history slots never grant ordinary
-append access. RunLog owns lazy writer acquisition, tail sealing, batching and
-durable acknowledgements. Accounting owns record interpretation, replay offsets
-and projection policy; slot resolution interprets no records or missing-data policy.
-Catalogue locations resolve display names inside state without opening a store.
-
-Named blobs are whole values, never file-like handles. `read_blob(name)` blocks
-and returns all bytes; a missing blob is a NotFound I/O error.
-`publish_blob_if_absent(name, bytes)` validates the name and atomically publishes
-a complete blob without replacing an existing winner. For an established backing
-root, `Ok(true)` means complete bytes and name, including nested directory links
-under that root, have passed durability barriers. Root provisioning stays with
-its existing owner. `Ok(false)` means only that another entry occupied the
-destination at the atomic create-if-absent decision; it never replaces that entry
-or certifies its durability. `delete_blob` validates the name and succeeds after
-durable removal or confirmed absence, syncing an existing containing directory
-even for an already-absent name without creating missing parents. Failures return
-`StateError`, not a collision or retry signal. After link or unlink, a sync error
-can leave the change visible with durability uncertain; errors do not promise
-rollback, absence, or continued presence. Neither operation isolates callers from concurrent deletion,
-replacement, or recreation.
-`try_exists` validates the name and checks presence without reading contents,
-preserving lookup errors; `exists` is the shared lossy false-on-error convenience.
-`state_uri_display`, `artifact_uri_display` and `blob_uri_display` describe the
-backing's independent locations for presentation only. They are never parsed, opened
-or used as paths, and a backing without directories must still return distinct text.
-`gremlin/definition_read` owns committed definition selection on retained backing.
-Live reads select from one checked checkpoint observation; worker planning reads
-select from the supplied state object. State's `read_definition_archive` validates
-an explicit revision ID and reads its immutable bytes, without selecting a run
-revision or consulting the editable `definition.json` alias.
-
-State's private `command_storage` owns saved-entry and command-stream physical
-addresses. Gremlin selects saved-script ancestry and workspace log slots; saved
-entries retain their exact listed keys for reads and validate relative destinations
-lazily. Hidden successor copies share state's saved prefix without materialization
-filtering. Tool runtimes retain only cloneable `ToolStreams` authority on the exact
-worker backing, not a worker or a general store; tools own UUID generation and validation.
-
-Command logs are append-only streams.
-Exec, bootstrap, fork, clean, and parallel join callers select an opaque workspace
-append address and pass `Option<Box<dyn StreamWriter>>` to
-`run_logged_commands`; failure to open the log remains nonfatal. State alone maps
-these addresses to stored names. The runner owns one stream for header → live output →
-footer, flushes output for concurrent `read_stream` byte-range readers, and
-awaits close before returning. `write` may buffer; `flush` publishes; `close`
-flushes and releases. One writer owns each stream. Drop keeps flushed bytes and
-releases ownership after any in-progress flush ends.
-Repeated invocations append without truncating. Before terminal completion,
-drain in-flight store writers, including writes whose callers were aborted.
-`StateStore::drain_writers` is required and wrappers forward it unchanged to the
-same backing. Storage uses private `state/contracts/writers.rs`:
-reserve the owned exact destination before blocking-pool queueing; clones and stream writers
-share the backing's registrations. The queued job checks its original lease before
-running; a dropped future closes that lease while its registered captures remain
-owned by the job. Join failures retain the scheduler's `StateError::Other` mapping.
-Dropping a calling future cancels queued and
-post-lock mutation admission, not an already admitted publication. Release every
-job capture, including temporary backing ownership and stream locks, before its
-drain permit. Drain waits for these jobs; it does not permanently close admission.
-
-State's executor-private `storage_work_scope` accepts only an opaque lifetime owner
-and an existing future, polled inline. Its private task-local composes nested owners
-and restores the enclosing context across yields, return, cancellation and unwind;
-sibling polling outside the scope inherits nothing. The storage-private submission
-mechanism captures the active chain synchronously before blocking-pool queueing,
-never on the blocking thread. Captures drop before the ordinary drain permit, then
-the lifetime hold. Results, including errors, transfer the hold without a gap into
-an owned completion: an abandoned result drops before its hold; normal delivery
-unwraps inside state under the active scope without permanently retaining it on
-the returned value. Drain permits end with the job, not result consumption.
-Independent flock acquisition also captures the chain and privately retains any
-temporary root through lock handoff or abandoned file disposal. Separate source,
-child and hidden-successor writer groups do not provide destination exclusion.
-Nonhistorical retained-input import nests the checkout owner inside the exclusion
-scope, keeping temporary sources until import and its last physical copy finish.
-Neither scope grants mutation admission: the run-ID lock, leases and all existing
-post-lock checks remain mandatory.
-Companion checkpoint publication checks cancellation after the writer lock and
-before mutation, never between companions or before the final checkpoint once
-admitted. Finish that ordered publication or propagate its storage error.
-
-**Finished-marker guarantee.** If the completion marker exists, the attempt is done: every blob publication has completed, every stream the run started is flushed and closed, and its terminal fields are set. This ordering applies to success, failure, stop and kill, but does not promise infallible persistence. The run joins every writer it starts before terminal publication; stop and kill also wait for the run task and its log writer. Never detach store-writing tasks. Out-of-band writers are not covered.
-
-`Gremlin` owns the private completion and closure slot choices, the single active-invocation checkpoint key, terminal-field meaning, run-error recording, persistence ordering and marker-collision policy. Storage alone resolves marker and diagnostic slots and raw checkpoint-byte addresses to physical entries; catalogue discovery interprets read-only slot probes. Durable completion invalidation uses a distinct reserved deletion, not ordinary marker deletion. After channel/log setup and before dispatch or parking, `transfer_registered_completion` transfers one non-cloneable `TerminalOwner` to registry membership. It retains the exact backing store, the shared lazy accounting `OnceLock` (including collectors initialized later), and the same run log. Abort may destroy the worker without destroying terminal authority; no returned worker is needed for cleanup. Membership retains no second writable store: observation and named registered writes go through the owner. Its synchronous capture only retains owned identity and shared backing; consuming projection happens after the registry guard is released, including input classification. Status errors do not prevent other reads on that exact backing.
-
-The private borrowed execution body prepares, executes, completes a successful root cursor, establishes the worker accounting cut, emits the finished event, reaps clients and emits final usage in that order. The cut returns its adjusted exit and accounting result; it never drains, closes or publishes. Lifecycle reaches this body only through `drive_registered`, guarded by transferred authority, retaining separate execution and cut results for panic and bail handling.
-
-The owner consumes itself through `finish`: drain writers on the exact backing, release its lazy accounting slot, close/join the log, apply its concrete close obligation, then invoke Gremlin's private checked publisher exactly once. Registered completion owns a mandatory log, logs close failure externally and removes the log-level override even on failure; close failure alone does not change its exit or publication. Direct completion owns an optional log and the worker accounting result. Direct close failure forces exit 1 and records a diagnostic only if accounting succeeded. The typed finish outcome keeps publication failure separate, preserving direct accounting/close/publication precedence and exact registry publication errors. Stop establishes an extra accounting cut only after worker/admitted-producer and background-command joins. Pre-transfer setup failures use `publish_setup_failure`, not normal execution finalization.
-
-Public `Gremlin::run(self, resume_from)` consumes the worker and rejects transferred authority as an internal invariant before any direct setup or writes. It returns a `DirectRunResult` for every normal return, including failures. Borrow `outcome()` to inspect the original typed result or consume `into_outcome()` to take it. Async `content()` reads the same exact backing at call time, not a frozen snapshot. The result retains only its private exact backing, owned workdir, scratchpad and cached temporary scripts for its lifetime: no worker, definition, config, collector, log or registration. Dropping or consuming it releases temporary resources without explicit cleanup. It cannot write or become a worker again, and persisted exit fields never determine its outcome.
-
-Preparation or root-cursor completion errors bypass the common worker cut in both drivers. Direct cleanup drains and closes started resources and returns the original error, chaining any close failure, without publishing. Registered lifecycle records the error, maps it to exit 1, runs its final accounting barrier, and hands completion back for the registry winner to attempt terminal publication. Dropping a pending future never requests successful publication. Gremlin records errors; the registry owns diagnostic terminal events.
-
-The private terminal publisher uses the exact retained backing and validates that the checkpoint's string ID matches its owning run. Conditional full checkpoint replacement guards the original `attempt`, `status`, `exit_code`, `ended_at` and `active_invocations`, including missing versus null. Only explicit version conflicts trigger fresh reads and merges of unrelated sibling edits; guarded-field changes fail. Marker absence is checked before each write; only `Applied` permits marker-last completion-slot publication, requiring `true`. Errors never retry, including read/decode errors, uncertain write durability and marker failures or `false` collisions. These separate writes are not atomic: terminal fields, even `exit_code = 0`, can remain committed without a marker. `StateStore` provides backend primitives only, not lifecycle policy.
-
-Direct callers receive publication errors. On terminal-publication failure, the registry produces a failed receipt, stopped watch state and a single failure event, not success or a guaranteed persisted failure rewrite. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. Incomplete data behind a marker is a writer-side ordering bug; add a case to `finished_marker_is_last_write`.
-
-The registry is URI-based (`artifact://scope/key`). `Gremlin::skip_guard_exists`
-in `gremlin/runtime.rs` tries the loop-expanded key first and only on lookup
-failure tries prepending `artifact://`, because pipelines spell guards/stop
-conditions either way. Successful `data_uri(key)` resolution
-is the single-key registration check: an effective binding counts regardless of
-its string value or whether a referenced file exists. Checkout admission alone
-never counts as registration: its reader resolves only actual local bindings.
-
-`ArtifactReader::bound_regular_files` always observes metadata once, even for an
-empty request, merges once and passes only selected requested bindings plus the
-original ordered slice (including repetitions) to the paired access. Storage reads
-a strict base, then tolerates checkpoint failures, retaining raw base I/O errors.
-Missing/nonregular files contribute nothing; other errors fail the batch.
-Metadata follows symlinks where allowed, never reads payloads or probes unrequested
-bindings.
-This is a retained-backing read, not a checkout operation.
-
-`GremlinView::missing_artifacts` awaits that single batch on its retained backing
-and subtracts the present set from the original request, preserving order and
-repetitions. It knows no paths and performs no wire validation or deduplication;
-those belong to the query handler. Reads are current, not cached snapshots.
-Invocation-scoped queries remain separate from checkout admission and use the
-run registry's invocation scope lookup.
-
-The walker (`gremlins-landscape`) builds the outline; the `Landscape` tool
-handler (`clients/tools/handlers/landscape.rs`) serves it on demand. Agent stages
-no longer inject a landscape block into the system prompt, so run-loop code in `run.rs`
-only uses the stage's `landscape` flag to decide whether the tool is offered.
-
-### Supervisor
-
-The supervisor owns the accept loop and a shared `RunRegistry`. Each live
-run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
-interactive handle, and exclusive `TerminalOwner`).
-Control stop uses `RunRegistry::stop_for_control`, which takes the run's ID lock
-before live removal. Session/global chat relinquishment and turn draining precede
-`handle_stop`, outside the lock. A removed live run follows the existing
-terminal-owner cleanup path. Only failed removal proves inactivity: still holding
-the same lock, the registry calls `Gremlin::stop_orphan(id)`. The registry-owned
-live stop task completes reaping and success notification before delivering its
-result, even if the wire caller disappears, and holds the ID lock until then.
-
-#### Run-ID exclusion
+### Run-ID exclusion
 
 Concurrency between writers of one run is protected at the run-ID level and
 nowhere finer. The rules:
@@ -1233,226 +423,52 @@ already protect, and it introduced a deadlock that needed more machinery to fix.
 If a new race appears, first check that the writer holds a `Gremlin` opened under
 the ID lock; widen what the lock covers before inventing a finer-grained one.
 
-Persisted stop constructs no worker. Gremlin requests only an editable checkpoint
-through private discovery under the same ID lock, observes raw
-state forgivingly, and accepts literal `done`/`stopped` only with a matching string
-ID, without acquiring a writer lock. Otherwise storage acquires continuous writer
-protection and strictly rereads the existing image; Gremlin validates identity,
-changes only `status` and `ended_at` on that latest object, and consumes the edit.
-Gremlin owns ordinary selection; storage owns exclusion and exact-byte atomic
-installation, without a durability promise, recovery or initialization. No marker, replay, reap or live
-notification belongs to persisted stop; control only translates its typed result.
-`Gremlin::open(id)` owns lazy writable reconstruction; read-only views and fresh
-creation remain separate. Callers keep the worker inside the ID lock's scope,
-including recovery reloads. Snapshot, removal, artifact publication and resume
-hold the lock through publication, teardown notification or awaited registration.
-Purge alone selects through `state::open_candidates`: Gremlin confirms an
-unambiguous, nonempty string `id` matching the requested ID in each raw
-checkpoint, then takes that candidate's store. A failed open aborts rather than
-selecting another candidate. Definition revision and cleanup inputs are read
-through that store; unsafe archive or script ancestry reads warn
-and suppress commands, without initializing the runtime. Ordinary opens retain
-their existing selection and history reads.
+Lock ordering:
 
-Teardown marks `closed` first, runs best-effort cleanup commands with scripts and
-checkout alive, then removes workspace and persistent scratchpad. Purge finally
-requests fresh `StateStore::deletion_candidates` from the retained backing and
-independently confirms each checkpoint before consuming conditional removal.
-Storage owns physical identities and no-follow descriptor traversal; Gremlin owns
-identity policy. Ambiguous, linked, stale, foreign, or unreadable entries remain,
-with daemon warnings; one failure does not hide other confirmed attempts.
-Non-purge cleanup never enumerates deletion candidates. The ID lock stays held
-through teardown and the single `RunRemoved` notification; rejected selection
-produces no teardown or removal event.
+- Never await an ID lock while holding the run map, never join stop work under
+  the map, and never wait for another ID while holding a stop's ID lock.
+- Launch does all setup, spawn, insertion and receipt installation under one
+  map write guard with no await, then unlocks, emits `RunStarted`, releases the
+  ID lock and sends go. Don't split these across lock scopes.
+- `handle_run_finished` removes the winning entry and keeps the map lock through
+  owner finish and receipt resolution, so observers never see an inactive run
+  before persistence.
 
-Parallel callers hold the child's ID lock through preparation and
-`launch_child(lock, gremlin)` registration, or through completed-child publication
-when no launch is needed. Lock acquisition is a cancellable wait; parallel callers
-must keep it responsive to parent cancellation. Standalone parallel groups use the
-same registry for locking and launching, including nested children. Registration
-transfers exclusion to live membership; the lock is released before waiting for
-child completion.
-Pipeline launch acquires the run-map write lock before any `launch_common`
-effects. Under that single guard it synchronously activates persisted policy,
-sets up channels and the lossless run-prefix subscription, transfers terminal
-authority, spawns the go-gated task, inserts membership and installs the optional
-first-launch receipt. There is no await after acquiring the lock in this launch
-path. Unlock, emit `RunStarted`, release the ID lock, then send go.
-Do not split setup, spawn, insertion or receipt installation across lock scopes.
+### Stop and removal
 
-`handle_run_finished` acquires the map write lock and removes the winning entry,
-then retains that same continuous lock through owner finish and launch-receipt
-resolution. It releases the lock before publishing terminal `RunState` and the
-terminal bus event; observers cannot see an inactive gap before persistence.
-Terminal-publication failure yields a failed receipt, stopped watch state and
-one failure event. Direct `stop_run` and retirement snapshot the registration's
-fresh `aborted` Arc under a short map read before waiting for the ID lock.
-Child stop/reap instead retains a launch-bound `ChildStop` issued at insertion,
-carrying that exact `aborted` Arc identity, separate from observation-only
-`LaunchResult`; it must not rediscover the registration by ID at cleanup time.
-After waiting for the lock, removal requires `Arc::ptr_eq` under one map write.
-Cancel tokens may change within a registration; neither they nor the aborted
-boolean value identify it. Initial direct absence and stale child capabilities
-are no-ops; disappearance or replacement never permits stopping a successor or
-inspecting disk.
-Control alone targets the ID after waiting for its lock, without a snapshot or
-reacquisition; only its failed removal permits orphan stop.
+- Control stop (`stop_for_control`) takes the ID lock, then removes the live run.
+  Only a failed removal proves the run is inactive, and only then does
+  `Gremlin::stop_orphan` mark the persisted run stopped.
+- A winning removal hands the handle and ID lock to a registry-owned task. That
+  task joins the executor, producers and background commands, flushes
+  accounting, calls `finish(1)`, sends watch `stopped` and resolves the receipt,
+  even if the caller has gone away.
+- Removal compares the registration's `aborted` `Arc` with `Arc::ptr_eq`, never
+  the run ID, so a stale request can't stop a successor. Parallel children use a
+  launch-bound `ChildStop` and track launches by key, not ID.
+- Persisted stop constructs no worker and does no marker, replay or reap.
+- Teardown marks `closed`, runs best-effort cleanup commands, removes the
+  workspace and scratchpad, and on purge removes confirmed attempts. The ID lock
+  is held through teardown and the single `RunRemoved` notification.
+- The daemon is idle only with zero connections, an empty run map and zero
+  in-flight stops, observed together under the map read lock.
 
-Winning removal registers one unit of private in-flight work under the map write
-lock. With no subsequent await, it releases the map, marks aborted, cancels the
-installed token, aborts the executor and transfers the handle, ID lock and
-registry lifetime to a registry-owned Tokio task. That task joins the executor
-(recording non-cancellation join errors), admitted producers and background
-commands, flushes accounting, reads the current recorded model and consumes
-`finish(1)` once. It sends watch `stopped`, then resolves the first-launch receipt
-from publication (`Stopped` or `Failure`). Failure uses
-`terminal_publication_failure` exactly once for the diagnostic and correlated
-failure event. Closed receivers never suppress later effects. Writer drain, log
-close and marker-last publication remain inside `TerminalOwner`.
+`LaunchResult` is observation-only: status, terminal cursor, stored-exit
+assessment, a single-child join and consuming cleanup. Stored exit zero alone
+does not mean supervisor success. Parallel joins run for every retained child
+workspace, including failed ones; cleanup runs only after the group is durably
+finalized.
 
-Plain `stop_run` returns `Option<StoppedRun>` without reap or success event.
-Launch-bound `ChildStop` cleanup reaps once on either winning live publication outcome. Control and live
-retirement reap once on either outcome and emit one correlated `RunStopped` only
-for `Published`. The task performs these fixed effects before answer delivery,
-using the captured model verbatim, including empty; lifecycle owns parsing and
-the empty skip. No live outcome reopens backing by ID. The task releases the ID
-lock after these effects. Dropping a pre-removal wait
-leaves no queued request; dropping a winning waiter abandons only answer delivery.
-Cleanup task failure must surface to a waiting caller, not become absence.
+The daemon lock protocol: the parent CLI acquires `executor.lock`, dups the fd
+and spawns `gremlins serve <fd>`; the child reconstructs the lock from the fd.
 
-Session retains retirement order, previous-retirement/turn waits and parked workers
-until all retirements settle, delegating valid IDs to supervisor-only
-`stop_for_retirement`. Only initial absence allows the registry's best-effort
-recorded-model `GremlinView::from` reap: take the ID lock, recheck absence,
-skip new membership, release the map before inspection and hold the lock through
-reap. Missing/unreadable state is skipped, with no mutation or success event;
-lost identity, publication failure and empty live model never trigger fallback.
+### Watch and logs
 
-Daemon idle means zero connections, an empty map and zero in-flight stops observed
-together under the map read lock, in `is_idle` and both `check_idle` paths.
-The private stop lifetime guard releases its count once after effects, including
-on unwind or lost delivery, and independently rechecks idle. Preserve contended
-retry, repeat notifications and accept-loop rechecks; work is not membership.
-
-Never await the ID mutex while holding the map, join stop work under the map, or
-wait for another ID while holding a stop's ID lock. Session/global relinquishment
-and turn waits precede `handle_stop`; replacement/teardown waits stay outside the
-session loop and ID lock. Guarded parking and token restoration remain unchanged.
-Lost-worker self-stop releases admitted producers before stopping and signals
-turn-done afterward; live cleanup never awaits turn-done. Both parallel cleanup
-`join_all` paths still await child stops, but each already-taken child's task
-survives parent abort. Abort/join the executor, not inline child-stop futures or
-child-result transport.
-
-Parallel scheduling assigns a unique key to every launch, even when child IDs
-are reused. Track running entries and retire completions by launch key, not
-ID, so stale completion cannot remove a successor's `ChildStop`. Cancellation
-and both cleanup paths use the retained launch-bound capabilities, never ID-only
-stop lookups.
-
-`LaunchResult` is observation-only and keeps its watch and result transport private. `current_status()`
-returns a cloned live observation; consuming `wait()` joins terminal status and
-optional `ChildResult` delivery. The result is not a writable worker: it exposes
-stored-exit assessment, terminal cursor observation, a single-child join operation
-and consuming guarded cleanup, never a workspace path or backing state.
-Parallel scheduling combines supervisor status with assessment; stored exit zero
-alone does not establish supervisor success. `into_child_result()` binds the
-worker's teardown into the opaque child result; top-level runs produce no child
-result. Parent-owned
-`Gremlin::publish_child_outputs` keeps publication behind the worker boundary.
-
-Parallel retains group policy, eligibility and iteration order. Configured joins
-are best-effort for all retained nonempty workspaces, including failed children,
-and still run on group failure. Only successful durable `finalize_parallel_group`
-permits consuming cleanup. Group or finalization failure never starts cleanup.
-Neither join nor cleanup takes the child's ID lock (see
-[Run-ID exclusion](#run-id-exclusion)). Temporary workspace and saved-script
-owners remain alive through use and drop normally on skipped or cancelled
-results; persistent cleanup is never a Drop effect. `ChildStop` authorizes
-stopping its exact launch, never joining or deleting its terminal workspace.
-
-Gremlin's resume owner validates each recorded child ID and selects its backing
-once through private required discovery, with state owning physical observations,
-registration resolution and exact consuming handoff.
-It reads checked planning state and bindings once each from that backing, then
-passes only owned images to structural rewind for recursion and retention. Only
-the completed cursor, retained keys and source snapshot leave this operation;
-planning failures propagate without recovery, writes, retries or fallback.
-Historical source snapshots contain only captured bindings and array history,
-with unique selected keys exactly matching the bindings and no source location.
-Gremlin's resume owner parses opaque validated rewind seeds before scheduling;
-parallel carries them without interpreting source bindings or history. Dispatch
-imports saved values alone and never resolves the historical source again. Child
-seeding forks the new child's attempt, never the pinned historical source. Setup failure returns
-exactly one worker: the predecessor before successful successor selection,
-the successor afterward (including import failures). Parallel publishes exit 1
-on that worker and awaits cleanup before returning the combined diagnostics;
-it records parent branch admission only after successful seeding. The child's ID
-lock remains held through preparation and registration, including successor handoff.
-Nonhistorical child seeding retains an executor-private checkout across promotion.
-Gremlin iterates its registered keys and asks `Checkout::localized_file` for each
-actual local binding before any edits; the path carries no workspace ownership.
-It refuses an already-bound successor key before writing that key, then awaits
-Gremlin's file publication operation on the same successor's borrowed backing,
-with the localized file unchanged. Gremlin's resume owner
-owns retained-input copies and historical key publication order. The checkout
-stays alive through the last copy, preserving binary bytes and permissions without
-store-to-store access, aliases or prefixes. Import stops at the first error with
-no rollback or retry. For each historical key, Gremlin parses the URI and passes
-its captured binding unchanged to Gremlin's captured publication operation on
-the same promoted successor. Storage's placement helper alone interprets the value:
-absolute files use direct copy with permissions preserved; exact binary inline
-bindings are strictly decoded before byte placement. Gremlin then performs one
-protected registration. Other forms fail without a destination
-write. Neither owner reopens the source or follows payload contents as a binding;
-an import failure returns the promoted successor.
-Join commands include failed children with workspaces; cleanup follows the
-durable group-finalized cursor commit, never a failed group.
-
-The lock protocol serializes daemon startup: parent CLI acquires
-`executor.lock`, dups the fd, and spawns `gremlins serve <fd>`; the child
-reconstructs the lock from the inherited fd (`crate::executor::socket`).
-
-### Live-only watch and operational logs
-
-- Passive `watch` displays only live bus events. Delivery is lag-tolerant with
-  explicit `lagged` records and never backpressures producers.
-- Operational `log` follow reads only through `GremlinView::open_log()` and stops
-  through `GremlinView::is_finished()`. Its byte follower has no bus subscription.
-  The run-owned `RunLog` consumes nonusage bus display events; session sockets
-  explicitly exclude `LogLine` without changing bus classification. Watch does
-  not load prior output or fall back to persisted tails.
-
-`RunLog` lazily opens the run log stream on the first nonempty batch and is its
-sole owner. It batches queued appends and nonusage display records. Display-only
-batches flush for readers; batches with durable appends sync once before all
-append callers receive the batch result. Usage bus events are skipped to avoid
-duplicate persistence.
-
-Batch errors are nonsticky: drop the writer and retry opening on the next
-nonempty batch, without replaying failed bytes. Warn once until a successful
-nonempty batch resets warning suppression. Failed durable callers receive their
-batch error; close reports final stream close errors, not prior batch failures.
-
-`AccountingCollector` owns the lazy `NativeJournal`, not `RunLog`. It validates
-and prepares usage, durably appends accepted records, projects usage, and emits
-committed totals. Flush drains queued usage and checkpoints the journal. Only
-collector accounting failures are sticky at later barriers: every failed barrier shares the same first `Arc<AccountingError>`, even after repair. A failure discards
-the cached journal so later work reloads persisted state. Accounting's journal and
-projection modules own validation, request deduplication, complete-line replay,
-revision and counter/path rules. Accounting reads a fresh checkpoint on the blocking pool, preserves unrelated fields, edits only token usage and revision, and submits opaque checkpoint/rows companions in that order before state. Only explicit version conflicts retry with original raw id, attempt, token usage and revision guards and the same prepared projection. Errors never retry. Storage compares under its writer lock before any cleanup, then durably replaces each companion and state last; errors may leave a completed prefix without rollback. Omitted journal checkpoint companions retain their bytes while owned orphan temps are still cleaned after version acceptance. Immutable ledger reads and writable startup
-recovery share that journal implementation; only startup recovery repairs
-projections, after stale invocation cleanup and before runtime initialization.
-
-Close is clone-safe: it stops new append admission, processes admitted appends,
-unsubscribes, drains queued display events, closes the stream, and joins worker
-completion. All close callers await the same result. Shutdown and finished-marker
-ordering are unchanged; never detach this worker from terminal cleanup.
-
-An unterminated existing tail is preserved. Before appending new records,
-`RunLog` writes `!\n` to invalidate that tail. The seal shares the batch's
-flush or sync, with no separate sync. Appending only a newline could commit
-valid but previously unterminated JSON and incorrectly charge recovered usage.
+- Passive `watch` shows only live bus events, tolerates lag with explicit
+  `lagged` records, and never backpressures producers.
+- `log` follow reads only `GremlinView::open_log()` and stops on
+  `GremlinView::is_finished()`. It has no bus subscription and no fallback to
+  persisted tails.
 
 ## Key invariants
 
@@ -1482,20 +498,10 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
   bindings for file exchange and the worktree for disposable installs.
 - **Bootstrap/exec failures must not crash the daemon.** They surface as
   `RunError::BootstrapFailed` / `RunError::StageFailed`, recorded via
-  Gremlin's private stage-error record policy; terminal-state publication is attempted and its failures
-  must surface too.
-- **Worker and terminal cuts are distinct.** Preparation failures and failures to
-  mark the root cursor complete bypass the common worker cut in both drivers.
-  Direct cleanup drains and closes started resources and returns the original
-  error, chaining any close failure, without publishing. Registered lifecycle
-  records the error, maps it to exit 1, runs its final accounting barrier, and
-  hands completion back for the registry winner to attempt terminal publication.
-  Otherwise the private execution body cuts accounting, emits the finished event,
-  reaps clients and emits final usage only if accounting succeeded. Registered
-  runs leave the terminal tail to their transferred owner; direct runs consume
-  the worker into the same owner and retain only read resources in their result.
-  Stop joins producers before its extra accounting cut. Terminal publication is
-  checked and fallible; cleanup alone is not proof of persisted completion.
+  Gremlin's stage-error record policy; terminal-state publication is attempted
+  and its failures must surface too.
+- **Terminal publication is checked and fallible.** Cleanup alone is not proof
+  of persisted completion.
 
 ## Where to look for…
 
@@ -1521,10 +527,10 @@ valid but previously unterminated JSON and incorrectly charge recovered usage.
 | Change the `Landscape` tool | `gremlins-landscape/src/lib.rs` (`format_landscape_block_tool`) and `clients/tools/handlers/landscape.rs` |
 | Change `{var}` substitution | `vars.rs::substitute_vars`, `substitute_vars_to_env` |
 
+
 ## Error taxonomy
 
-`RunError` (in `mod.rs`) is deliberately coarse and mirrors the outcomes
-the Python executor distinguished:
+`RunError` (in `mod.rs`) is deliberately coarse:
 
 - `Bail` — the definition asked to bail; operator-facing reason.
 - `BootstrapFailed` — a bootstrap command exited non-zero.
