@@ -54,18 +54,19 @@ impl<'a> Seeded<'a> {
         fs::write(self.0.directory.join(MarkerSlot::SLOT_1.blob_name()), b"").unwrap();
     }
 
-    pub(crate) fn install_committed_definition(self, bytes: &[u8]) {
+    pub(crate) fn install_committed_definition(
+        self,
+        archive_key: &str,
+        bytes: &[u8],
+        alias: &[u8],
+    ) {
         let archive = self
             .0
             .directory
-            .join(definition_archive_name("committed").unwrap());
+            .join(definition_archive_name(archive_key).unwrap());
         fs::create_dir(archive.parent().unwrap()).unwrap();
         fs::write(archive, bytes).unwrap();
-        fs::write(
-            self.0.directory.join("definition.json"),
-            b"stale invalid alias",
-        )
-        .unwrap();
+        fs::write(self.0.directory.join("definition.json"), alias).unwrap();
     }
 }
 

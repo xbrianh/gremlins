@@ -1,8 +1,8 @@
-//! Query-only saved Watch scenarios; no definition publication or recovery.
+//! Physical Watch fixture installation and checked byte replacement.
 use super::{
     attempt_dir_path, blob_names::definition_archive_name, durable::read_json_map, write_state,
 };
-use serde_json::json;
+use serde_json::{Map, Value};
 use std::{
     fs,
     io::Write,
@@ -44,10 +44,10 @@ pub(crate) fn overwrite_worker_history(id: &str, status_directory: &Path, bytes:
     fs::write(target.join(RUN_LOG_BLOB), bytes).expect("replace Watch worker history");
 }
 
-pub(crate) fn corrupt_worker_companion(id: &str, status_directory: &Path) {
+pub(crate) fn corrupt_worker_companion(id: &str, status_directory: &Path, bytes: &[u8]) {
     let target = worker_entry(id, status_directory);
     let companion = replacement_blob_name(ReservedBlob::SLOT_0).expect("accounting companion slot");
-    fs::write(target.join(companion), b"corrupt").expect("corrupt Watch accounting companion");
+    fs::write(target.join(companion), bytes).expect("corrupt Watch accounting companion");
 }
 
 pub(crate) struct CheckpointReplacement {
@@ -87,44 +87,39 @@ pub(crate) fn seed_active_invocation(id: &str, checkpoint: &[u8]) {
     fs::write(target.join("state.json"), checkpoint).expect("seed Watch invocation snapshot");
 }
 
-const REVISION: &str = "0123456789abcdef0123456789abcdef";
-
-pub(crate) fn persist_watch_history(definition: &[u8], lines: &[String]) {
-    persist("watch-abcd", definition, Some(lines));
-}
-
-pub(crate) fn persist_saved_watch_tree(definition: &[u8]) {
-    persist("gr-tree", definition, None);
-}
-
-fn persist(id: &str, definition: &[u8], lines: Option<&[String]>) {
+/// Exclusively create a fixed attempt, writing its locked checkpoint last.
+pub(crate) fn install_fresh(
+    id: &str,
+    archive_key: &str,
+    definition: &[u8],
+    log: Option<&[u8]>,
+    checkpoint: &Map<String, Value>,
+) {
+    assert!(matches!(
+        (id, log.is_some()),
+        ("watch-abcd", true) | ("gr-tree", false)
+    ));
     let dir = attempt_dir_path(id, 1);
     fs::create_dir_all(dir.parent().expect("attempt parent")).expect("create fixture root");
     fs::create_dir(&dir).expect("create fresh Watch attempt");
-    let archive = dir.join(definition_archive_name(REVISION).expect("valid fixture revision"));
+    let archive = dir.join(definition_archive_name(archive_key).expect("valid fixture revision"));
     fs::create_dir_all(archive.parent().expect("archive parent"))
         .expect("create definition archive directory");
     fs::write(archive, definition).expect("write Watch definition archive");
     fs::write(dir.join("definition.json"), definition).expect("write editable Watch alias");
-    if let Some(lines) = lines {
-        fs::write(dir.join("log"), format!("{}\n", lines.join("\n")))
-            .expect("write ordered Watch history");
+    if let Some(bytes) = log {
+        fs::write(dir.join(RUN_LOG_BLOB), bytes).expect("write Watch log");
     }
-    let checkpoint = json!({"id": id, "definition_revision": REVISION});
-    write_state(
-        &dir,
-        checkpoint.as_object().expect("fixture checkpoint object"),
-    )
-    .expect("write complete Watch checkpoint last");
+    write_state(&dir, checkpoint).expect("write complete Watch checkpoint last");
 }
 
-pub(crate) fn corrupt_saved_watch_tree() {
+/// Read strict checkpoint evidence before overwriting only the validated archive.
+pub(crate) fn corrupt_saved_watch_tree(
+    check: impl FnOnce(&Map<String, Value>) -> (&'static str, &'static [u8]),
+) {
     let dir = attempt_dir_path("gr-tree", 1);
     let checkpoint = read_json_map(&dir.join("state.json")).expect("read saved tree checkpoint");
-    assert_eq!(
-        checkpoint.get("definition_revision"),
-        Some(&json!(REVISION))
-    );
-    let archive = definition_archive_name(REVISION).expect("valid fixture revision");
-    fs::write(dir.join(archive), b"corrupt definition").expect("corrupt committed tree archive");
+    let (archive_key, bytes) = check(&checkpoint);
+    let archive = definition_archive_name(archive_key).expect("valid fixture revision");
+    fs::write(dir.join(archive), bytes).expect("corrupt committed tree archive");
 }

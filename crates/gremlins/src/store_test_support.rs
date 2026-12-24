@@ -36,7 +36,7 @@ pub fn replace_watch_usage_summary(gremlin: &Gremlin, token_usage: Value, revisi
 /// Damage only the accounting companion after a successful usage read.
 pub fn corrupt_watch_usage_companion(gremlin: &Gremlin) {
     let status = gremlin.status_view();
-    watch_fixture::corrupt_worker_companion(&status.id, &status.state_dir);
+    watch_fixture::corrupt_worker_companion(&status.id, &status.state_dir, b"corrupt");
 }
 
 /// Replace one of the fixed active-invocation discovery snapshots.
@@ -157,23 +157,52 @@ fn seed_replay_checkpoint(id: &str, checkpoint: Value) -> ReplayLog {
     crate::executor::state::seed_replay(id, &bytes)
 }
 
+const WATCH_REVISION: &str = "0123456789abcdef0123456789abcdef";
+
 /// Persist saved Watch history for `watch-abcd` in the configured sandbox.
 pub fn persist_watch_history(definition: &StaticDefinition, lines: &[String]) {
     let bytes = serde_json::to_vec(&definition.to_expanded_json())
         .expect("encode Watch history definition");
-    crate::executor::state::watch_fixture::persist_watch_history(&bytes, lines);
+    let id = "watch-abcd";
+    let checkpoint = json!({"id": id, "definition_revision": WATCH_REVISION});
+    let history = format!("{}\n", lines.join("\n"));
+    watch_fixture::install_fresh(
+        id,
+        WATCH_REVISION,
+        &bytes,
+        Some(history.as_bytes()),
+        checkpoint
+            .as_object()
+            .expect("Watch history checkpoint object"),
+    );
 }
 
 /// Persist the saved Watch tree for `gr-tree` in the configured sandbox.
 pub fn persist_saved_watch_tree(definition: &StaticDefinition) {
     let bytes = serde_json::to_vec(&definition.to_expanded_json())
         .expect("encode saved Watch tree definition");
-    crate::executor::state::watch_fixture::persist_saved_watch_tree(&bytes);
+    let id = "gr-tree";
+    let checkpoint = json!({"id": id, "definition_revision": WATCH_REVISION});
+    watch_fixture::install_fresh(
+        id,
+        WATCH_REVISION,
+        &bytes,
+        None,
+        checkpoint
+            .as_object()
+            .expect("saved Watch tree checkpoint object"),
+    );
 }
 
 /// Corrupt only the saved Watch tree's committed definition archive.
 pub fn corrupt_saved_watch_tree() {
-    crate::executor::state::watch_fixture::corrupt_saved_watch_tree();
+    watch_fixture::corrupt_saved_watch_tree(|checkpoint| {
+        assert_eq!(
+            checkpoint.get("definition_revision"),
+            Some(&json!(WATCH_REVISION))
+        );
+        (WATCH_REVISION, b"corrupt definition")
+    });
 }
 
 /// Seed the fixed completed Chat prefetch observation with a numeric attempt.
@@ -408,13 +437,18 @@ pub fn seed_cli_land_numeric(root: &TempDir) {
 
 /// Seed the committed Land definition and its stale invalid alias.
 pub fn seed_cli_land_committed(root: &TempDir) {
+    let committed = "committed";
     let location = seed_cli_checkpoint(
         root,
         "gr-land-fixture",
-        json!({"definition_revision": "committed"}),
+        json!({"definition_revision": committed}),
     );
     let definition = json!({"default_model": "openai/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
-    location.install_committed_definition(definition.to_string().as_bytes());
+    location.install_committed_definition(
+        committed,
+        definition.to_string().as_bytes(),
+        b"stale invalid alias",
+    );
 }
 
 fn seed_cli_checkpoint<'a>(root: &'a TempDir, id: &str, extra: Value) -> cli_fixture::Seeded<'a> {
