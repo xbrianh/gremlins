@@ -606,21 +606,27 @@ fn collect(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, TreeEn
     }
 }
 
-pub(in crate::executor) struct PurgeFamilyEvidence {
-    removed: Vec<PathBuf>,
-    retained: Vec<PathBuf>,
-    outside: Vec<PathBuf>,
+pub(in crate::executor::ownership) struct PurgeFamilyEvidence {
+    checkpoint_copies: Vec<PathBuf>,
+    damaged_foreign_missing: Vec<PathBuf>,
+    prefix_decoy: PathBuf,
+    links_and_targets: Vec<(PathBuf, PathBuf)>,
     _targets: tempfile::TempDir,
 }
 
 impl AttemptPin {
-    pub(in crate::executor) fn mixed_purge_family(&self, id: &str) -> PurgeFamilyEvidence {
+    pub(in crate::executor::ownership) fn mixed_purge_family(
+        &self,
+        id: &str,
+        checkpoint_inputs: [&[u8]; 5],
+    ) -> PurgeFamilyEvidence {
         use std::os::unix::fs::symlink;
+        super::validate_namespace_key(id).expect("valid physical family key");
         let parent = self.directory.parent().unwrap();
         let targets = tempfile::tempdir().unwrap();
         let checkpoint = fs::read(self.directory.join("state.json")).unwrap();
-        let mut removed = vec![self.directory.clone()];
-        let mut retained = Vec::new();
+        let mut checkpoint_copies = vec![self.directory.clone()];
+        let mut damaged_foreign_missing = Vec::new();
         let names = vec![
             std::ffi::OsString::from(format!("{id}-0002")),
             format!("{id}-0003").into(),
@@ -640,35 +646,29 @@ impl AttemptPin {
             let path = parent.join(name);
             fs::create_dir(&path).unwrap();
             fs::write(path.join("state.json"), &checkpoint).unwrap();
-            removed.push(path);
+            checkpoint_copies.push(path);
         }
-        for (suffix, bytes) in [
-            ("0004", b"{malformed".as_slice()),
-            ("0005", b"{}".as_slice()),
-            ("0006", b"{\"id\":\"another-run\"}".as_slice()),
-            (
-                "0007",
-                b"{\"id\":\"foreign\",\"id\":\"foreign\"}".as_slice(),
-            ),
-        ] {
+        for (suffix, bytes) in ["0004", "0005", "0006", "0007"]
+            .into_iter()
+            .zip(checkpoint_inputs[..4].iter())
+        {
             let path = parent.join(format!("{id}-{suffix}"));
             fs::create_dir(&path).unwrap();
             fs::write(path.join("state.json"), bytes).unwrap();
-            retained.push(path);
+            damaged_foreign_missing.push(path);
         }
         fs::write(
             parent.join(format!("{id}-0007")).join("state.json"),
-            format!(r#"{{"id":"foreign","id":"{id}"}}"#),
+            checkpoint_inputs[4],
         )
         .unwrap();
         let missing = parent.join(format!("{id}-0008"));
         fs::create_dir(&missing).unwrap();
-        retained.push(missing);
+        damaged_foreign_missing.push(missing);
         let prefix = parent.join(format!("{id}-prefix-0001"));
         fs::create_dir(&prefix).unwrap();
         fs::write(prefix.join("state.json"), &checkpoint).unwrap();
-        retained.push(prefix);
-        let mut outside = Vec::new();
+        let mut links_and_targets = Vec::new();
         for suffix in ["9998", "9999"] {
             let target = targets.path().join(suffix);
             fs::create_dir(&target).unwrap();
@@ -680,39 +680,61 @@ impl AttemptPin {
                 fs::create_dir(&entry).unwrap();
                 symlink(target.join("state.json"), entry.join("state.json")).unwrap();
             }
-            retained.push(entry);
-            outside.push(target);
+            links_and_targets.push((entry, target));
         }
         PurgeFamilyEvidence {
-            removed,
-            retained,
-            outside,
+            checkpoint_copies,
+            damaged_foreign_missing,
+            prefix_decoy: prefix,
+            links_and_targets,
             _targets: targets,
         }
     }
 }
 
 impl PurgeFamilyEvidence {
-    pub(in crate::executor) fn assert_confirmed_only_removed(&self) {
-        for path in &self.removed {
-            assert!(
-                !path.exists(),
-                "confirmed namespace survived: {}",
-                path.display()
+    pub(in crate::executor::ownership) fn assert_checkpoint_copies_absent(&self) {
+        for path in &self.checkpoint_copies {
+            assert_eq!(
+                fs::symlink_metadata(path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound,
+                "checkpoint copy remains: {}",
+                path.display(),
             );
         }
-        for path in &self.retained {
-            assert!(
-                fs::symlink_metadata(path).is_ok(),
-                "unsafe entry removed: {}",
-                path.display()
-            );
-            assert!(!path.join("closed").exists());
+    }
+
+    pub(in crate::executor::ownership) fn assert_damaged_foreign_missing_entries_present(&self) {
+        for path in &self.damaged_foreign_missing {
+            Self::assert_present_without_closed_marker(path);
         }
-        for path in &self.outside {
-            assert!(path.join("state.json").is_file());
-            assert!(!path.join("closed").exists());
+    }
+
+    pub(in crate::executor::ownership) fn assert_prefix_decoy_present(&self) {
+        Self::assert_present_without_closed_marker(&self.prefix_decoy);
+        assert!(self.prefix_decoy.join("state.json").is_file());
+    }
+
+    pub(in crate::executor::ownership) fn assert_links_and_targets_present(&self) {
+        for (entry, target) in &self.links_and_targets {
+            Self::assert_present_without_closed_marker(entry);
+            Self::assert_present_without_closed_marker(target);
+            assert!(target.join("state.json").is_file());
         }
+    }
+
+    fn assert_present_without_closed_marker(path: &Path) {
+        assert!(
+            fs::symlink_metadata(path).is_ok(),
+            "missing entry: {}",
+            path.display()
+        );
+        assert_eq!(
+            fs::symlink_metadata(path.join("closed"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound,
+        );
     }
 }
 

@@ -262,7 +262,7 @@ impl FileSystemStateStore {
 
     /// Open an explicit backing for internal storage tests.
     #[cfg(test)]
-    pub(crate) fn from_path(state_dir: PathBuf) -> Self {
+    pub(super) fn from_path(state_dir: PathBuf) -> Self {
         Self::selected(state_dir, None)
     }
 
@@ -1704,414 +1704,311 @@ pub(super) fn open_candidates(
 }
 
 #[cfg(test)]
-mod namespace_deletion_tests {
+pub(in crate::executor::ownership) mod handoff_fixture {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
-    #[tokio::test]
-    async fn handed_off_namespace_never_reads_substitute_bytes() {
-        #[cfg(target_os = "macos")]
-        let parent = tempfile::tempdir_in("/private/tmp").unwrap();
-        #[cfg(not(target_os = "macos"))]
-        let parent = tempfile::tempdir().unwrap();
-        let id = format!("fixture{}", super::super::secure_token_hex(8).unwrap());
-        std::fs::create_dir(parent.path().join("subdir")).unwrap();
-        let cwd = std::env::current_dir().unwrap();
-        let mut relative = PathBuf::new();
-        for _ in cwd
-            .components()
-            .filter(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            relative.push("..");
+    pub(in crate::executor::ownership) struct HandoffFixture {
+        parent: tempfile::TempDir,
+        id: String,
+        original: PathBuf,
+        outside: PathBuf,
+        mixed: PathBuf,
+        detour: PathBuf,
+        mixed_is_local: bool,
+        spellings: std::collections::HashMap<&'static str, String>,
+        registration: Option<super::super::backend::Registration>,
+    }
+
+    impl HandoffFixture {
+        pub(in crate::executor::ownership) fn new() -> Self {
+            #[cfg(target_os = "macos")]
+            let parent = tempfile::tempdir_in("/private/tmp").unwrap();
+            #[cfg(not(target_os = "macos"))]
+            let parent = tempfile::tempdir().unwrap();
+            let id = format!("fixture{}", super::super::secure_token_hex(8).unwrap());
+            std::fs::create_dir(parent.path().join("subdir")).unwrap();
+            let cwd = std::env::current_dir().unwrap();
+            let mut relative = PathBuf::new();
+            for _ in cwd
+                .components()
+                .filter(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                relative.push("..");
+            }
+            relative.push(parent.path().strip_prefix("/").unwrap());
+            relative.push("subdir/../Runs/k-0001");
+            let original = cwd.join(&relative);
+            let outside = parent.path().join("outside");
+            let mixed = parent.path().join("runs/K-0001");
+            let neighbor = parent.path().join("neighbor");
+            let detour = parent
+                .path()
+                .join("..")
+                .join(parent.path().file_name().unwrap())
+                .join("Runs/k-0001/artifacts/input");
+            Self::prepare_roots(&original, &outside);
+            let mixed_is_local = Self::prepare_neighbors(&original, &outside, &mixed, &neighbor);
+            let spellings = Self::bindings(
+                &parent, &original, &outside, &mixed, &neighbor, &relative, &detour,
+            );
+            Self {
+                parent,
+                id,
+                original,
+                outside,
+                mixed,
+                detour,
+                mixed_is_local,
+                spellings,
+                registration: None,
+            }
         }
-        relative.push(parent.path().strip_prefix("/").unwrap());
-        relative.push("subdir/../Runs/k-0001");
-        let original = cwd.join(&relative);
-        let outside = parent.path().join("outside");
-        let mixed = parent.path().join("runs/K-0001");
-        let neighbor = parent.path().join("neighbor");
-        let detour = parent
-            .path()
-            .join("..")
-            .join(parent.path().file_name().unwrap())
-            .join("Runs/k-0001/artifacts/input");
-        for root in [&original, &outside] {
-            std::fs::create_dir_all(root.join("definition-revisions")).unwrap();
-            std::fs::create_dir_all(root.join("bin")).unwrap();
+        fn prepare_roots(original: &Path, outside: &Path) {
+            for root in [original, outside] {
+                std::fs::create_dir_all(root.join("definition-revisions")).unwrap();
+                std::fs::create_dir_all(root.join("bin")).unwrap();
+            }
             std::fs::write(
-                root.join("state.json"),
-                serde_json::to_vec(&serde_json::json!({
-                    "id": id,
-                    "definition_revision": "same"
-                }))
-                .unwrap(),
+                original.join("definition-revisions/same.json"),
+                b"original archive",
             )
             .unwrap();
-        }
-        std::fs::write(
-            original.join("definition-revisions/same.json"),
-            b"original archive",
-        )
-        .unwrap();
-        std::fs::write(original.join("bin/script"), b"original script").unwrap();
-        std::fs::write(
-            outside.join("definition-revisions/same.json"),
-            b"outside archive",
-        )
-        .unwrap();
-        std::fs::write(outside.join("bin/script"), b"outside script").unwrap();
-        for root in [&original, &outside] {
-            std::fs::create_dir(root.join("artifacts")).unwrap();
+            std::fs::write(original.join("bin/script"), b"original script").unwrap();
             std::fs::write(
-                root.join("artifacts/input"),
-                if root == &original {
-                    b"original"
-                } else {
-                    b"outside!"
-                },
+                outside.join("definition-revisions/same.json"),
+                b"outside archive",
             )
             .unwrap();
+            std::fs::write(outside.join("bin/script"), b"outside script").unwrap();
+            for root in [original, outside] {
+                std::fs::create_dir(root.join("artifacts")).unwrap();
+                std::fs::write(
+                    root.join("artifacts/input"),
+                    if root == original {
+                        b"original"
+                    } else {
+                        b"outside!"
+                    },
+                )
+                .unwrap();
+                std::fs::set_permissions(
+                    root.join("artifacts/input"),
+                    std::fs::Permissions::from_mode(if root == original { 0o751 } else { 0o600 }),
+                )
+                .unwrap();
+                symlink("input", root.join("artifacts/link")).unwrap();
+            }
+            std::fs::write(original.join("artifacts/unreadable"), b"metadata only").unwrap();
             std::fs::set_permissions(
-                root.join("artifacts/input"),
-                std::fs::Permissions::from_mode(if root == &original { 0o751 } else { 0o600 }),
+                original.join("artifacts/unreadable"),
+                std::fs::Permissions::from_mode(0o000),
             )
             .unwrap();
-            symlink("input", root.join("artifacts/link")).unwrap();
+            std::fs::create_dir(outside.join("artifacts/unreadable")).unwrap();
+        }
+
+        fn prepare_neighbors(
+            original: &Path,
+            outside: &Path,
+            mixed: &Path,
+            neighbor: &Path,
+        ) -> bool {
+            std::fs::create_dir_all(mixed).unwrap();
+            let identity = |path: &Path| {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = std::fs::metadata(path).unwrap();
+                (metadata.dev(), metadata.ino())
+            };
+            let mixed_is_local = identity(mixed) == identity(original);
+            std::fs::create_dir_all(neighbor.join("artifacts")).unwrap();
+            if !mixed_is_local {
+                std::fs::create_dir(mixed.join("artifacts")).unwrap();
+                std::fs::write(mixed.join("artifacts/input"), b"case sibling").unwrap();
+                std::fs::set_permissions(
+                    mixed.join("artifacts/input"),
+                    std::fs::Permissions::from_mode(0o640),
+                )
+                .unwrap();
+                std::fs::create_dir(mixed.join("artifacts/marker")).unwrap();
+            }
+            std::fs::write(original.join("artifacts/marker"), b"original metadata").unwrap();
+            std::fs::create_dir(outside.join("artifacts/marker")).unwrap();
+            std::fs::write(neighbor.join("artifacts/input"), b"neighbor bytes").unwrap();
+            std::fs::set_permissions(
+                neighbor.join("artifacts/input"),
+                std::fs::Permissions::from_mode(0o604),
+            )
+            .unwrap();
+            std::fs::write(neighbor.join("artifacts/marker"), b"neighbor metadata").unwrap();
+            mixed_is_local
+        }
+
+        fn bindings(
+            parent: &tempfile::TempDir,
+            original: &Path,
+            outside: &Path,
+            mixed: &Path,
+            neighbor: &Path,
+            relative: &Path,
+            detour: &Path,
+        ) -> std::collections::HashMap<&'static str, String> {
             let binding = parent.path().join("Runs/k-0001/artifacts/input");
             #[cfg(target_os = "macos")]
             let binding = Path::new("/tmp").join(binding.strip_prefix("/private/tmp").unwrap());
-            let registry = serde_json::json!({
-                "artifact://input": binding.to_str().unwrap(),
-                "artifact://detour": detour,
-                "artifact://missing": original.join("artifacts/missing"),
-                "artifact://unreadable": original.join("artifacts/unreadable"),
-                "artifact://link": original.join("artifacts/link"),
-                "artifact://relative": relative.join("artifacts/input"),
-                "artifact://dot": Path::new(".").join(&relative).join("artifacts/input"),
-            });
-            std::fs::write(
-                root.join("registry.json"),
-                serde_json::to_vec(&registry).unwrap(),
-            )
-            .unwrap();
+
+            [
+                ("input", binding),
+                ("detour", detour.to_owned()),
+                ("missing", original.join("artifacts/missing")),
+                ("unreadable", original.join("artifacts/unreadable")),
+                ("link", original.join("artifacts/link")),
+                ("relative", relative.join("artifacts/input")),
+                ("dot", Path::new(".").join(relative).join("artifacts/input")),
+                ("outside", outside.join("artifacts/input")),
+                ("mixed", mixed.join("artifacts/input")),
+                ("mixed-marker", mixed.join("artifacts/marker")),
+                ("neighbor", neighbor.join("artifacts/input")),
+                ("neighbor-marker", neighbor.join("artifacts/marker")),
+                ("changed", mixed.join("artifacts/changed")),
+            ]
+            .into_iter()
+            .map(|(key, path)| (key, path.to_str().unwrap().to_owned()))
+            .collect()
         }
-        std::fs::write(original.join("artifacts/unreadable"), b"metadata only").unwrap();
-        std::fs::set_permissions(
-            original.join("artifacts/unreadable"),
-            std::fs::Permissions::from_mode(0o000),
-        )
-        .unwrap();
-        std::fs::create_dir(outside.join("artifacts/unreadable")).unwrap();
-        std::fs::create_dir_all(&mixed).unwrap();
-        let identity = |path: &Path| {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = std::fs::metadata(path).unwrap();
-            (metadata.dev(), metadata.ino())
-        };
-        let mixed_is_local = identity(&mixed) == identity(&original);
-        std::fs::create_dir_all(neighbor.join("artifacts")).unwrap();
-        if !mixed_is_local {
-            std::fs::create_dir(mixed.join("artifacts")).unwrap();
-            std::fs::write(mixed.join("artifacts/input"), b"case sibling").unwrap();
-            std::fs::set_permissions(
-                mixed.join("artifacts/input"),
-                std::fs::Permissions::from_mode(0o640),
-            )
-            .unwrap();
-            std::fs::create_dir(mixed.join("artifacts/marker")).unwrap();
+
+        pub(in crate::executor::ownership) fn id(&self) -> &str {
+            &self.id
         }
-        std::fs::write(original.join("artifacts/marker"), b"original metadata").unwrap();
-        std::fs::create_dir(outside.join("artifacts/marker")).unwrap();
-        std::fs::write(neighbor.join("artifacts/input"), b"neighbor bytes").unwrap();
-        std::fs::set_permissions(
-            neighbor.join("artifacts/input"),
-            std::fs::Permissions::from_mode(0o604),
-        )
-        .unwrap();
-        std::fs::write(neighbor.join("artifacts/marker"), b"neighbor metadata").unwrap();
-        let mut registry: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(original.join("registry.json")).unwrap())
-                .unwrap();
-        registry["artifact://mixed"] = serde_json::json!(outside.join("artifacts/input"));
-        registry["artifact://mixed-marker"] = serde_json::json!(mixed.join("artifacts/marker"));
-        registry["artifact://neighbor"] = serde_json::json!(neighbor.join("artifacts/input"));
-        registry["artifact://neighbor-marker"] =
-            serde_json::json!(neighbor.join("artifacts/marker"));
-        std::fs::write(
-            original.join("registry.json"),
-            serde_json::to_vec(&registry).unwrap(),
-        )
-        .unwrap();
-        let mut checkpoint = serde_json::json!({
-            "id": id,
-            "definition_revision": "same",
-            "published_outputs": {"artifact://mixed": mixed.join("artifacts/input")}
-        });
-        std::fs::write(
-            original.join("state.json"),
-            serde_json::to_vec(&checkpoint).unwrap(),
-        )
-        .unwrap();
-        let slot = std::sync::Mutex::new(Some(FileSystemStateStore::from_path(original.clone())));
-        let registered_id = id.clone();
-        let _registration = super::super::backend::register(&id, move |candidate| {
-            if candidate != registered_id {
-                return None;
+        pub(in crate::executor::ownership) fn spelling(&self, name: &str) -> &str {
+            &self.spellings[name]
+        }
+        pub(in crate::executor::ownership) fn mixed_is_local(&self) -> bool {
+            self.mixed_is_local
+        }
+        pub(in crate::executor::ownership) fn install(
+            &mut self,
+            base_checkpoint: &[u8],
+            base_registry: &[u8],
+            original_registry: &[u8],
+            original_checkpoint: &[u8],
+        ) {
+            for root in [&self.original, &self.outside] {
+                std::fs::write(root.join("state.json"), base_checkpoint).unwrap();
+                std::fs::write(root.join("registry.json"), base_registry).unwrap();
             }
-            Some(slot.lock().unwrap().take().map_or_else(
-                || Err(StateError::Other("fixture backing already opened".into())),
-                |store| {
-                    Ok(Some(super::super::backend::RegisteredStore::Filesystem(
-                        store,
-                    )))
+            std::fs::write(self.original.join("registry.json"), original_registry).unwrap();
+            std::fs::write(self.original.join("state.json"), original_checkpoint).unwrap();
+            let slot =
+                std::sync::Mutex::new(Some(FileSystemStateStore::from_path(self.original.clone())));
+            let id = self.id.clone();
+            self.registration = Some(super::super::backend::register(
+                &self.id,
+                move |candidate| {
+                    if candidate != id {
+                        return None;
+                    }
+                    Some(slot.lock().unwrap().take().map_or_else(
+                        || Err(StateError::Other("fixture backing already opened".into())),
+                        |store| {
+                            Ok(Some(super::super::backend::RegisteredStore::Filesystem(
+                                store,
+                            )))
+                        },
+                    ))
                 },
-            ))
-        });
-        let store = crate::executor::gremlin::confirmed_store_for_fixture(&id).unwrap();
-        assert_eq!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .read_bound_bytes("artifact://input")
-                .await
-                .unwrap(),
-            b"original"
-        );
-        assert_eq!(store.read_blob("bin/script").unwrap(), b"original script");
-        assert_eq!(
-            super::super::blob_names::read_definition_archive(store.as_ref(), "same").unwrap(),
-            b"original archive"
-        );
-        let mixed_bytes: &[u8] = if mixed_is_local {
-            b"original"
-        } else {
-            b"case sibling"
-        };
-        std::fs::rename(&original, parent.path().join("moved")).unwrap();
-        symlink(&outside, &original).unwrap();
-        assert_eq!(std::fs::read(&detour).unwrap(), b"outside!");
-        assert!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .read_bound_bytes("artifact://detour")
-                .await
-                .is_err()
-        );
-        for (name, expected, mode) in [
-            (
-                "mixed",
-                mixed_bytes,
-                if mixed_is_local { 0o751 } else { 0o640 },
-            ),
-            ("neighbor", b"neighbor bytes".as_slice(), 0o604),
-        ] {
-            let key = format!("artifact://{name}");
+            ));
+        }
+        pub(in crate::executor::ownership) fn assert_initial_blobs(
+            &self,
+            store: &dyn StateStore,
+            revision: &str,
+        ) {
+            assert_eq!(store.read_blob("bin/script").unwrap(), b"original script");
             assert_eq!(
-                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                    .read_bound_bytes(&key)
-                    .await
-                    .unwrap(),
-                expected
+                super::super::blob_names::read_definition_archive(store, revision).unwrap(),
+                b"original archive"
             );
-            let destination = parent.path().join(format!("exported-{name}"));
+        }
+        pub(in crate::executor::ownership) fn substitute(&self) {
+            std::fs::rename(&self.original, self.parent.path().join("moved")).unwrap();
+            symlink(&self.outside, &self.original).unwrap();
+            assert_eq!(std::fs::read(&self.detour).unwrap(), b"outside!");
+        }
+        pub(in crate::executor::ownership) fn change(&self, checkpoint: &[u8]) {
+            let live_root = if self.mixed_is_local {
+                self.parent.path().join("moved")
+            } else {
+                self.mixed.clone()
+            };
+            std::fs::write(live_root.join("artifacts/changed"), b"live suffix").unwrap();
+            std::fs::set_permissions(
+                live_root.join("artifacts/changed"),
+                std::fs::Permissions::from_mode(0o710),
+            )
+            .unwrap();
+            std::fs::write(self.parent.path().join("moved/state.json"), checkpoint).unwrap();
+        }
+        pub(in crate::executor::ownership) fn assert_retained_blobs(&self, store: &dyn StateStore) {
+            assert_eq!(
+                store.read_blob("definition-revisions/same.json").unwrap(),
+                b"original archive"
+            );
+            assert_eq!(store.read_blob("bin/script").unwrap(), b"original script");
+            assert_eq!(store.list_blobs("bin/").unwrap(), vec!["bin/script"]);
+        }
+        pub(in crate::executor::ownership) async fn probe_writes(&self, store: &dyn StateStore) {
+            let outside = &self.outside;
+            let parent = &self.parent;
+            let mut writer = store.append_stream("command_logs/clean.log").await.unwrap();
+            writer.write(b"original log").await.unwrap();
+            writer.sync().await.unwrap();
+            writer.close().await.unwrap();
+            assert_eq!(
+                std::fs::read(parent.path().join("moved/command_logs/clean.log")).unwrap(),
+                b"original log"
+            );
+            assert!(!outside.join("command_logs").exists());
+            assert!(store.try_exists("artifacts").unwrap());
+            assert!(store.try_exists("artifacts/unreadable").unwrap());
+            assert!(!store.try_exists("absent/child").unwrap());
+            let blob = "definition-revisions/nested/complete.json";
+            let moved = parent.path().join("moved");
+            let containing = moved.join("definition-revisions/nested");
             assert!(
-                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                    .copy_bound_to(&key, &destination)
-                    .await
-                    .unwrap()
-            );
-            assert_eq!(std::fs::read(&destination).unwrap(), expected);
-            assert_eq!(
-                std::fs::metadata(&destination)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                mode
-            );
-        }
-        let metadata_keys = [
-            "artifact://mixed-marker".to_owned(),
-            "artifact://neighbor-marker".to_owned(),
-        ];
-        let mut expected_metadata = std::collections::HashSet::from([metadata_keys[1].clone()]);
-        if mixed_is_local {
-            expected_metadata.insert(metadata_keys[0].clone());
-        }
-        assert_eq!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .bound_regular_files(&metadata_keys)
-                .await
-                .unwrap(),
-            expected_metadata
-        );
-        let live_root = if mixed_is_local {
-            parent.path().join("moved")
-        } else {
-            mixed.clone()
-        };
-        std::fs::write(live_root.join("artifacts/changed"), b"live suffix").unwrap();
-        std::fs::set_permissions(
-            live_root.join("artifacts/changed"),
-            std::fs::Permissions::from_mode(0o710),
-        )
-        .unwrap();
-        checkpoint["published_outputs"]["artifact://mixed"] =
-            serde_json::json!(mixed.join("artifacts/changed"));
-        std::fs::write(
-            parent.path().join("moved/state.json"),
-            serde_json::to_vec(&checkpoint).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .read_bound_bytes("artifact://mixed")
-                .await
-                .unwrap(),
-            b"live suffix"
-        );
-        let destination = parent.path().join("exported-changed");
-        assert!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .copy_bound_to("artifact://mixed", &destination)
-                .await
-                .unwrap()
-        );
-        assert_eq!(std::fs::read(&destination).unwrap(), b"live suffix");
-        assert_eq!(
-            std::fs::metadata(&destination)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o710
-        );
-        let changed_keys = ["artifact://mixed".to_owned()];
-        assert_eq!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .bound_regular_files(&changed_keys)
-                .await
-                .unwrap(),
-            changed_keys.into_iter().collect()
-        );
-        assert_eq!(
-            store.read_blob("definition-revisions/same.json").unwrap(),
-            b"original archive"
-        );
-        assert_eq!(store.read_blob("bin/script").unwrap(), b"original script");
-        assert_eq!(store.list_blobs("bin/").unwrap(), vec!["bin/script"]);
-        assert_eq!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .read_bound_bytes("artifact://input")
-                .await
-                .unwrap(),
-            b"original"
-        );
-        for name in ["relative", "dot"] {
-            let key = format!("artifact://{name}");
-            assert_eq!(
-                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                    .read_bound_bytes(&key)
-                    .await
-                    .unwrap(),
-                b"original"
-            );
-            let destination = parent.path().join(format!("exported-{name}"));
-            assert!(
-                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                    .copy_bound_to(&key, &destination)
-                    .await
-                    .unwrap()
-            );
-            assert_eq!(std::fs::read(&destination).unwrap(), b"original");
-            assert_eq!(
-                std::fs::metadata(&destination)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o751
-            );
-        }
-        let destination = parent.path().join("exported");
-        assert!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .copy_bound_to("artifact://input", &destination)
-                .await
-                .unwrap()
-        );
-        assert_eq!(std::fs::read(&destination).unwrap(), b"original");
-        assert_eq!(
-            std::fs::metadata(&destination)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o751
-        );
-        let missing = crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-            .read_bound_bytes("artifact://missing")
-            .await
-            .unwrap_err();
-        assert!(missing.is::<MissingArtifact>());
-        assert_eq!(
-            missing.to_string(),
-            MissingArtifact {
-                key: "artifact://missing".to_owned()
-            }
-            .to_string()
-        );
-        let keys =
-            ["unreadable", "link", "relative", "dot"].map(|name| format!("artifact://{name}"));
-        assert_eq!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .bound_regular_files(&keys)
-                .await
-                .unwrap(),
-            keys.into_iter().collect()
-        );
-        assert!(
-            crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                .read_bound_bytes("artifact://link")
-                .await
+                super::super::durable::with_blob_fault(BlobFault::BeforeLink, || {
+                    store.publish_blob_if_absent(blob, b"complete winner")
+                })
                 .is_err()
-        );
-        let mut writer = store.append_stream("command_logs/clean.log").await.unwrap();
-        writer.write(b"original log").await.unwrap();
-        writer.sync().await.unwrap();
-        writer.close().await.unwrap();
-        assert!(!outside.join("command_logs").exists());
-        assert!(store.try_exists("artifacts").unwrap());
-        assert!(store.try_exists("artifacts/unreadable").unwrap());
-        assert!(!store.try_exists("absent/child").unwrap());
-        let blob = "definition-revisions/nested/complete.json";
-        let moved = parent.path().join("moved");
-        let containing = moved.join("definition-revisions/nested");
-        assert!(
-            super::super::durable::with_blob_fault(BlobFault::BeforeLink, || {
-                store.publish_blob_if_absent(blob, b"complete winner")
-            })
-            .is_err()
-        );
-        assert!(!moved.join(blob).exists());
-        assert_eq!(std::fs::read_dir(&containing).unwrap().count(), 0);
-        assert!(store
-            .publish_blob_if_absent(blob, b"complete winner")
-            .unwrap());
-        assert!(!store.publish_blob_if_absent(blob, b"loser").unwrap());
-        assert_eq!(std::fs::read(moved.join(blob)).unwrap(), b"complete winner");
-        assert_eq!(store.read_blob(blob).unwrap(), b"complete winner");
-        assert_eq!(std::fs::read_dir(&containing).unwrap().count(), 1);
-        assert!(!outside.join("definition-revisions/nested").exists());
-        store.publish_blob_if_absent("closed", b"").unwrap();
-        assert_eq!(std::fs::read(moved.join("closed")).unwrap(), b"");
-        assert!(!outside.join("closed").exists());
-        assert!(store.deletion_candidates().next().unwrap().is_err());
+            );
+            assert!(!moved.join(blob).exists());
+            assert_eq!(std::fs::read_dir(&containing).unwrap().count(), 0);
+            assert!(store
+                .publish_blob_if_absent(blob, b"complete winner")
+                .unwrap());
+            assert!(!store.publish_blob_if_absent(blob, b"loser").unwrap());
+            assert_eq!(std::fs::read(moved.join(blob)).unwrap(), b"complete winner");
+            assert_eq!(store.read_blob(blob).unwrap(), b"complete winner");
+            assert_eq!(std::fs::read_dir(&containing).unwrap().count(), 1);
+            assert!(!outside.join("definition-revisions/nested").exists());
+            store.publish_blob_if_absent("closed", b"").unwrap();
+            assert_eq!(std::fs::read(moved.join("closed")).unwrap(), b"");
+            assert!(!outside.join("closed").exists());
+            assert!(store.deletion_candidates().next().unwrap().is_err());
+        }
     }
+}
+
+#[cfg(test)]
+mod namespace_deletion_tests {
+    use super::*;
 
     #[test]
     fn exact_root_deletion_spares_siblings_and_replacements() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("selected-0001");
         let sibling = parent.path().join("selected-0002");
-        let checkpoint = br#"{"id":"selected"}"#;
+        let checkpoint = br#"{"content":"stored"}"#;
         for directory in [&root, &sibling] {
             std::fs::create_dir(directory).unwrap();
             std::fs::write(directory.join("state.json"), checkpoint).unwrap();
@@ -2138,7 +2035,7 @@ mod namespace_deletion_tests {
 
     #[test]
     fn temporary_state_last_owner_removes_only_original() {
-        let initial = serde_json::json!({"id": "temporary"});
+        let initial = serde_json::json!({"content": "stored"});
         let owner = Arc::new(
             FileSystemStateStore::create("temporary", initial.as_object().unwrap(), true).unwrap(),
         );

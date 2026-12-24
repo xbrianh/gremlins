@@ -142,6 +142,11 @@ impl PromotionEvidence {
 }
 
 impl PendingMemoryOpening {
+    pub(in crate::executor::ownership) fn assert_empty_and_consumable(self) {
+        assert_eq!(self.opening.checkpoint().bytes(), b"{}");
+        assert!(self.opening.into_store().is_ok());
+    }
+
     pub(in crate::executor::ownership) fn assert_successor_rejected(self) {
         assert!(
             self.opening.into_store().is_err(),

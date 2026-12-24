@@ -1192,19 +1192,3 @@ impl FileMetadataAccess for MemoryStore {
         super::artifacts::bound_regular_files(keys, &files).await
     }
 }
-
-#[cfg(test)]
-mod deletion_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn opening_observes_without_acquiring_the_publication_gate() {
-        let memory = MemoryStore::default();
-        let _busy = crate::executor::gremlin::Gremlin::acquire_namespace(&memory)
-            .await
-            .unwrap();
-        let candidate = memory.opening_candidate().unwrap();
-        assert_eq!(candidate.checkpoint().bytes(), b"{}");
-        assert!(candidate.into_store().is_ok());
-    }
-}

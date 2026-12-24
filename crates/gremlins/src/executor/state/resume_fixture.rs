@@ -13,16 +13,16 @@ use serde_json::{Map, Value};
 use super::blob_names::definition_archive_name;
 use super::contracts::{PreparedNamespace, StateStore};
 use super::filesystem::FileSystemStateStore;
-use super::{durable, marker_fixture, open_fixture_at, resume};
+use super::{durable, marker_fixture, resume};
 
 pub(in crate::executor) struct ResumeFixture {
     directory: PathBuf,
 }
 
 impl ResumeFixture {
-    pub(in crate::executor) fn new(root: &Path, id: &str) -> Self {
-        let directory = root.join(format!("state/{id}-0001"));
-        fs::create_dir_all(directory.join("artifacts")).unwrap();
+    pub(in crate::executor) fn new(owner: &crate::test_support::Sandbox, id: &str) -> Self {
+        let directory = super::harness_fixture::fresh_first_attempt(owner, id);
+        fs::create_dir(directory.join("artifacts")).unwrap();
         Self { directory }
     }
 
@@ -67,14 +67,14 @@ impl ResumeFixture {
         fs::write(self.directory.join("state.json"), bytes)
     }
 
-    pub(in crate::executor) fn take_initial_publication(
+    pub(in crate::executor::ownership) fn take_initial_publication(
         &self,
     ) -> (Vec<u8>, Box<dyn StateStore + Send + Sync>) {
         let bytes = self.read_alias().unwrap();
         (bytes, self.remove_alias_and_open())
     }
 
-    pub(in crate::executor) fn take_optional_initial_publication(
+    pub(in crate::executor::ownership) fn take_optional_initial_publication(
         &self,
     ) -> Option<(Vec<u8>, Box<dyn StateStore + Send + Sync>)> {
         let bytes = self.read_alias().ok()?;
@@ -83,11 +83,11 @@ impl ResumeFixture {
 
     fn remove_alias_and_open(&self) -> Box<dyn StateStore + Send + Sync> {
         fs::remove_file(self.directory.join("definition.json")).unwrap();
-        open_fixture_at(self.directory.clone())
+        Box::new(FileSystemStateStore::from_path(self.directory.clone()))
     }
 
-    pub(in crate::executor) fn open_history(&self) -> Box<dyn StateStore + Send + Sync> {
-        open_fixture_at(self.directory.clone())
+    pub(in crate::executor::ownership) fn open_history(&self) -> Box<dyn StateStore + Send + Sync> {
+        Box::new(FileSystemStateStore::from_path(self.directory.clone()))
     }
 
     pub(in crate::executor) fn write_archive(
@@ -166,9 +166,9 @@ impl fmt::Debug for ResumeEntries {
 }
 
 pub(in crate::executor) fn prepare_snapshot_fixture(
-    root: &Path,
+    owner: &tempfile::TempDir,
 ) -> Box<dyn PreparedNamespace + Send + Sync> {
-    Box::new(FileSystemStateStore::from_path(root.to_path_buf()))
+    Box::new(FileSystemStateStore::from_path(owner.path().to_path_buf()))
 }
 
 pub(in crate::executor) fn snapshot_alias(root: &Path) -> io::Result<Vec<u8>> {
@@ -199,4 +199,12 @@ pub(in crate::executor) fn snapshot_files(root: &Path) -> SnapshotFiles {
             .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
             .collect(),
     )
+}
+
+pub(in crate::executor::ownership) fn corrupt_snapshot_diagnostic(owner: &tempfile::TempDir) {
+    marker_fixture::write_diagnostic_bytes(owner.path(), "1", b"broken json").unwrap();
+}
+
+pub(in crate::executor::ownership) fn obstruct_snapshot_diagnostic(owner: &tempfile::TempDir) {
+    marker_fixture::replace_diagnostic_with_directory(owner.path(), "1").unwrap();
 }

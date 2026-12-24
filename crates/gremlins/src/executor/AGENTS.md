@@ -810,9 +810,10 @@ publication, including recovery and predecessor-aware revision append, is not in
 checkpoint installation. Disk checkpoint mutations are atomic replacements; successful
 durable operations sync both file and containing directory, while an error after rename
 can leave new bytes visible. Ordinary disk checkpoint reads are lock-free snapshots.
-The free `write_state` exists only for path fixtures under test or store-test-support;
-it is not a production writer or trait method. `StateStore` unifies conditional state
-I/O and the artifact registry so tests can substitute an independent memory backend.
+The state-private `durable::write_state` exists only for physical fixtures under test
+or store-test-support; it is not an external writer or trait method. `StateStore`
+unifies conditional state I/O and the artifact registry so tests can substitute an
+independent memory backend.
 Checkout is executor policy, not a storage backend or forwarding store.
 
 Memory's sole live checkpoint is the `state.json` blob entry, addressed by the
@@ -871,10 +872,14 @@ its own deferred work and fixed test arrangements or assertions. Supervisor test
 use those named Gremlin operations and independently proven `state::AttemptPin`
 physical checks, never a worker storage handle. The sole shared `executor::test_harness`
 module is re-exported from a test-only Gremlin child, so worker construction and
-JSONL usage observations remain inside that privacy boundary. Exact-path fixture
-storage setup belongs to `state`: it returns erased boxes, seeds only fresh builds,
-and leaves `at` paths untouched. Reconstruction selects once through the resolver
-and installs that same box. Storage assertions accept borrowed stores, not workers.
+JSONL usage observations remain inside that privacy boundary. Named fixture storage
+preparation belongs to `state`: original Sandbox or TempDir owners bind layout,
+writes and direct opens. Gremlin supplies logical checkpoints and assembles workers
+privately; no worker constructor accepts an arbitrary storage path. Fresh managed
+builds create an unused first attempt before seeding and opening it; log-reader
+preparation opens before its one-use bound seed is installed. Reconstruction selects
+once through the resolver and installs that same box. Storage assertions accept
+borrowed stores, not workers.
 The ChatGPT test observer retains
 only a weak backing reference between callbacks, with an opaque per-response
 isolation guard. `gremlin/conversations.rs`

@@ -14,34 +14,41 @@ fn write_completion(directory: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn write_finished_bytes(directory: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(in crate::executor::ownership::state) fn write_finished_bytes(
+    directory: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
     write_completion(directory, bytes)
 }
 
 #[cfg(feature = "store-test-support")]
-pub(crate) fn write_finished_marker(directory: &Path) -> io::Result<()> {
+pub(in crate::executor::ownership::state) fn write_finished_marker(
+    directory: &Path,
+) -> io::Result<()> {
     write_completion(directory, b"")
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn read_finished_bytes(directory: &Path) -> io::Result<Vec<u8>> {
+pub(in crate::executor::ownership::state) fn read_finished_bytes(
+    directory: &Path,
+) -> io::Result<Vec<u8>> {
     fs::read(directory.join(FINISHED_MARKER))
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn finished_exists(directory: &Path) -> bool {
+pub(in crate::executor::ownership::state) fn finished_exists(directory: &Path) -> bool {
     directory.join(FINISHED_MARKER).exists()
 }
 
 #[cfg(all(test, unix))]
-pub(in crate::executor) fn self_referential_finished_symlink(directory: &Path) {
+pub(in crate::executor::ownership::state) fn self_referential_finished_symlink(directory: &Path) {
     let marker = directory.join(FINISHED_MARKER);
     std::os::unix::fs::symlink(FINISHED_MARKER, &marker).unwrap();
     assert!(marker.try_exists().is_err());
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn write_closed(directory: &Path) -> io::Result<()> {
+pub(in crate::executor::ownership::state) fn write_closed(directory: &Path) -> io::Result<()> {
     fs::write(directory.join(MarkerSlot::SLOT_1.blob_name()), b"")
 }
 
@@ -51,7 +58,7 @@ pub(in crate::executor::ownership::state) fn closed_is_file(directory: &Path) ->
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn write_diagnostic_bytes(
+pub(in crate::executor::ownership::state) fn write_diagnostic_bytes(
     directory: &Path,
     suffix: &str,
     bytes: &[u8],
@@ -63,7 +70,7 @@ pub(in crate::executor) fn write_diagnostic_bytes(
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn replace_diagnostic_with_directory(
+pub(in crate::executor::ownership::state) fn replace_diagnostic_with_directory(
     directory: &Path,
     suffix: &str,
 ) -> io::Result<()> {

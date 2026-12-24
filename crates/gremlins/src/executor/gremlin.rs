@@ -72,6 +72,8 @@ pub(in crate::executor) mod log_policy_fixture;
 pub(crate) use chatgpt_fixture::ChatGptOutputObserver;
 mod compaction;
 mod definition_read;
+#[cfg(test)]
+mod handoff_tests;
 mod history;
 #[cfg(test)]
 mod history_contract_tests;
@@ -292,14 +294,6 @@ fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
         "no state directory for {:?}",
         id.as_str()
     )))
-}
-
-#[cfg(test)]
-pub(in crate::executor::ownership) fn confirmed_store_for_fixture(
-    id: &str,
-) -> Result<Box<dyn StateStore + Send + Sync>, RunError> {
-    let id = validate_gremlin_id(id).map_err(RunError::Message)?;
-    confirmed_store(&id).map(|(store, _)| store)
 }
 
 fn scalar_string(value: Option<&Value>) -> String {
@@ -2050,8 +2044,8 @@ mod tests {
         use crate::executor::state::contracts::AppendSlot;
         use std::io::{Read, Seek, SeekFrom};
 
-        let _sandbox = Sandbox::new();
-        let mut gremlin = crate::executor::test_harness::log_reader();
+        let sandbox = Sandbox::new();
+        let mut gremlin = super::test_harness::log_reader(&sandbox);
         let view = GremlinView::from("gr-log-reader").unwrap();
         assert_eq!(view.id().as_str(), "gr-log-reader");
         assert!(matches!(view.open_log(), Err(StateError::Io(error))
@@ -2079,10 +2073,7 @@ mod tests {
         Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 17).unwrap();
         assert!(view.is_finished());
         assert_eq!(view.exit_code(), Some(17));
-        let other = GremlinBuilder::new([]).stub().id("gr-other-reader").at(
-            config::state_root().join("gr-other-reader-0001"),
-            config::project_root(),
-        );
+        let other = super::test_harness::other_log_reader(&sandbox);
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         let other_claim = registry
@@ -2757,7 +2748,17 @@ mod tests {
         let scratchpad = created.ensure_scratchpad().unwrap();
         let attempt = state::AttemptPin::select(&id);
         attempt.assert_worker_backing(created.state.as_ref());
-        let family = attempt.mixed_purge_family(&id);
+        let repeated_requested = format!(r#"{{"id":"foreign","id":"{id}"}}"#);
+        let family = attempt.mixed_purge_family(
+            &id,
+            [
+                b"{malformed",
+                b"{}",
+                br#"{"id":"another-run"}"#,
+                br#"{"id":"foreign","id":"foreign"}"#,
+                repeated_requested.as_bytes(),
+            ],
+        );
         assert!(created.definition.is_stub());
         drop(created);
 
@@ -2767,7 +2768,10 @@ mod tests {
         registry.remove_run(&id, true).await.unwrap();
 
         attempt.assert_removed();
-        family.assert_confirmed_only_removed();
+        family.assert_checkpoint_copies_absent();
+        family.assert_damaged_foreign_missing_entries_present();
+        family.assert_prefix_decoy_present();
+        family.assert_links_and_targets_present();
         assert!(WARNINGS.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert!(!workdir.exists(), "workspace should be gone");
         assert!(!scratchpad.exists(), "scratchpad should be gone");
@@ -2978,7 +2982,8 @@ mod tests {
     impl CleanupFixture {
         fn new(id: &str, workspace: Option<&str>) -> Self {
             let sandbox = tempfile::tempdir().unwrap();
-            let state = state::CleanupFixture::new(sandbox.path(), id);
+            let initial = serde_json::json!({"id": id});
+            let state = state::CleanupFixture::new(&sandbox, id, initial.as_object().unwrap());
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
             if workspace.is_some() {
                 std::fs::create_dir_all(&workdir).unwrap();
@@ -3052,7 +3057,7 @@ mod tests {
     impl ResumeFixture {
         fn new(id: &str) -> Self {
             let sandbox = Sandbox::new();
-            let state = state::ResumeFixture::new(sandbox.path(), id);
+            let state = state::ResumeFixture::new(&sandbox, id);
             let project_root = sandbox.join("project");
             let workdir = sandbox.join("workspace");
             for path in [project_root.clone(), workdir.clone()] {

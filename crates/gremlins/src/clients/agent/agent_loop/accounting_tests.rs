@@ -234,7 +234,7 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
     tokio::time::timeout(Duration::from_secs(5), waiting.notified())
         .await
         .unwrap();
-    wait_for_projection(case, dir.path(), 2, 2).await;
+    wait_for_projection(case, &dir, 2, 2).await;
     assert_live_totals(case, dir.path());
     assert!(!handle.is_finished(), "{case}: model must remain blocked");
     // In the outstanding case the parent has not resumed from Task dispatch.
@@ -259,7 +259,7 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
         result.is_err(),
         "{case}: cancelled loop must return an error"
     );
-    wait_for_projection(case, dir.path(), 3, 2).await;
+    wait_for_projection(case, &dir, 3, 2).await;
     assert_live_totals(case, dir.path());
     let records = assert_request_records(dir.path(), case, 3, 50_030, "cancel-execution");
     let incomplete: Vec<_> = records

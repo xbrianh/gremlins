@@ -20,7 +20,7 @@ fn seed(sandbox: &Sandbox) -> ResumeFixture {
     fs::create_dir_all(project.join(".gremlins")).unwrap();
     let source = project.join(".gremlins/demo.json");
     fs::write(&source, "not a definition").unwrap();
-    let dir = ResumeFixture::new(sandbox.path(), ID);
+    let dir = ResumeFixture::new(sandbox, ID);
     dir.write_alias(
         &serde_json::to_vec(&json!({
             "default_task_models": { "Scout": "openai/original-scout" },

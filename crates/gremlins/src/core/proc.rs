@@ -1783,7 +1783,7 @@ mod tests {
     async fn test_run_shell_async_stream_to_file() {
         use crate::executor::state::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
-        let store = ProcessStreamFixture::new(dir.path());
+        let store = ProcessStreamFixture::new(&dir);
         let mut writer = store.append().await.unwrap();
         let handle = tokio::spawn(async move {
             let result = run_shell_async(
@@ -1822,7 +1822,7 @@ mod tests {
     async fn test_dropped_logged_command_drain_and_reopen() {
         use crate::executor::state::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
-        let store = ProcessStreamFixture::new(dir.path());
+        let store = ProcessStreamFixture::new(&dir);
         let writer = store.append().await.unwrap();
         let cwd = dir.path().to_path_buf();
         let handle = tokio::spawn(async move {
@@ -1866,7 +1866,7 @@ mod tests {
     async fn test_child_holding_stdout_drain_partial_and_reopen() {
         use crate::executor::state::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
-        let store = ProcessStreamFixture::new(dir.path());
+        let store = ProcessStreamFixture::new(&dir);
         let writer = store.append().await.unwrap();
         // The background child inherits both pipes after its parent exits.
         // Record its late attempt independently of the now-closed stdout pipe.

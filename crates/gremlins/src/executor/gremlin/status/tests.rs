@@ -148,7 +148,14 @@ fn active_invocations_filter_terminal_and_orphan_status() {
     }
 
     const ID: &str = "gr-active-directoryless";
-    let fixture = state::directoryless_status_fixture(dead_pid);
+    let fixture = state::directoryless_status_fixture(
+        json!({
+            "id": ID, "status": "running", "pid": dead_pid,
+            "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
+        })
+        .as_object()
+        .unwrap(),
+    );
     let view = GremlinView::from(ID).unwrap();
     assert!(view.active_invocations().is_empty());
     fixture.publish_finished();

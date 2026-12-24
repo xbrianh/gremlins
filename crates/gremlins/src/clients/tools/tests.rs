@@ -24,7 +24,7 @@ use crate::events::{
     ToolStatus,
 };
 use crate::executor::state::{
-    assert_disk_tool_stream, disk_tool_streams, memory_tool_streams, open_fixture_at,
+    assert_disk_tool_stream, disk_conversation_fixture, disk_tool_streams, memory_tool_streams,
 };
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -509,7 +509,7 @@ async fn bash_interleaved_stdout_stderr_preserves_observed_order() {
     let _env = EnvGuard::lock();
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let stores = [disk_tool_streams(state.path()), memory_tool_streams()];
+    let stores = [disk_tool_streams(&state), memory_tool_streams()];
     for store in stores {
         let mut c = ctx(dir.path());
         c.command_context.command_streams = Some(CommandStreams::new(store));
@@ -526,7 +526,7 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
     let _env = EnvGuard::lock();
     let worktree = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let stores = [disk_tool_streams(state.path()), memory_tool_streams()];
+    let stores = [disk_tool_streams(&state), memory_tool_streams()];
     let mut body = "HEAD sentinel\n".to_string();
     for line in 1..=4000 {
         body.push_str(&format!("payload line {line:04}\n"));
@@ -575,7 +575,7 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
             body.as_bytes()
         );
         if index == 0 {
-            assert_disk_tool_stream(state.path(), &id, body.as_bytes());
+            assert_disk_tool_stream(&state, &id, body.as_bytes());
         }
         let mut reader = ctx(worktree.path());
         reader.command_context.command_streams = Some(CommandStreams::new(store));
@@ -1537,8 +1537,7 @@ async fn compacted_skills_remain_recallable_after_restore() {
         Err(CompactionFailure::NothingToCompact)
     ));
 
-    let state = tempfile::tempdir().unwrap();
-    let store = open_fixture_at(state.path().to_owned());
+    let (_state, store) = disk_conversation_fixture();
     persist_chat_conversation_turn_with_context(
         store.as_ref(),
         1,

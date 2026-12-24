@@ -67,7 +67,10 @@ impl GremlinBuilder {
     }
     pub(crate) fn build(self) -> (Sandbox, Gremlin) {
         let sandbox = Sandbox::new();
-        let state = state::seeded_worker_store(&self.id, &self.model);
+        let initial = serde_json::json!({
+            "id": self.id, "attempt": "test-0001", "stage": "starting", "model": self.model
+        });
+        let state = state::seeded_worker_store(&sandbox, &self.id, initial.as_object().unwrap());
         let workdir = self.worktree.then(|| {
             let path = sandbox.path().join("worktree");
             std::fs::create_dir_all(&path).unwrap();
@@ -79,10 +82,32 @@ impl GremlinBuilder {
         let gremlin = self.assemble(state, workdir, sandbox.path().to_path_buf(), config);
         (sandbox, gremlin)
     }
-    /// Use an existing store without replacing its contents.
-    pub(crate) fn at(self, dir: PathBuf, project_root: PathBuf) -> Gremlin {
-        let state = state::open_fixture_at(dir);
-        self.assemble(state, None, project_root, RuntimeConfig::default())
+    pub(crate) fn task_correlation(self, owner: &tempfile::TempDir) -> Gremlin {
+        let state = state::unseeded_task_worker(owner);
+        self.assemble(
+            state,
+            None,
+            owner.path().to_path_buf(),
+            RuntimeConfig::default(),
+        )
+    }
+
+    pub(in crate::executor) fn failed_boundary<'a>(
+        self,
+        owner: &'a tempfile::TempDir,
+    ) -> (Gremlin, String, BoundaryEvidence<'a>) {
+        let initial = format!(
+            r#"{{"id":"{}","attempt":"test-0001","stage":"pipeline"}}"#,
+            self.id
+        );
+        let (state, evidence) = state::prepare_failed_boundary(owner, &initial);
+        let worker = self.assemble(
+            state,
+            None,
+            owner.path().to_path_buf(),
+            RuntimeConfig::default(),
+        );
+        (worker, initial, BoundaryEvidence(evidence))
     }
 
     pub(super) fn cleanup(
@@ -173,15 +198,61 @@ impl GremlinBuilder {
     }
 }
 
-pub(in crate::executor) fn log_reader() -> Gremlin {
-    let id = "gr-log-reader";
-    let dir = state::log_reader_directory(id);
-    let gremlin = GremlinBuilder::new([])
-        .stub()
-        .id(id)
-        .at(dir.clone(), crate::config::project_root());
-    state::seed_identity_checkpoint(&dir, id);
+pub(super) fn log_reader(sandbox: &Sandbox) -> Gremlin {
+    let (state, seed) = state::prepare_log_reader(sandbox);
+    let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
+        state,
+        None,
+        crate::config::project_root(),
+        RuntimeConfig::default(),
+    );
+    seed.install(
+        serde_json::json!({"id": "gr-log-reader"})
+            .as_object()
+            .unwrap(),
+    );
     gremlin
+}
+
+pub(super) fn other_log_reader(sandbox: &Sandbox) -> Gremlin {
+    GremlinBuilder::new([])
+        .stub()
+        .id("gr-other-reader")
+        .assemble(
+            state::unseeded_other_reader(sandbox),
+            None,
+            crate::config::project_root(),
+            RuntimeConfig::default(),
+        )
+}
+
+pub(in crate::executor) struct LargeLimits<'a> {
+    sandbox: &'a Sandbox,
+    prepared: state::PreparedLimits<'a>,
+}
+pub(in crate::executor) fn prepare_large_limits(sandbox: &Sandbox) -> LargeLimits<'_> {
+    let initial = serde_json::json!({"id": "gr-large-limits", "attempt": "test-0001"});
+    LargeLimits {
+        sandbox,
+        prepared: state::prepare_large_limits(sandbox, initial.as_object().unwrap()),
+    }
+}
+impl LargeLimits<'_> {
+    pub(in crate::executor) fn finish(self) -> Gremlin {
+        GremlinBuilder::new([]).id("gr-large-limits").assemble(
+            self.prepared.open(),
+            None,
+            self.sandbox.path().to_path_buf(),
+            RuntimeConfig::default(),
+        )
+    }
+}
+
+pub(in crate::executor) struct BoundaryEvidence<'a>(state::BoundaryEvidence<'a>);
+impl BoundaryEvidence<'_> {
+    pub(in crate::executor) fn checkpoint_text(&self) -> String {
+        self.0.checkpoint_text()
+    }
 }
 
 pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
@@ -199,4 +270,17 @@ pub(crate) fn exec(name: &str, command: &str) -> StageSpec {
         .cmd(command)
         .build()
         .unwrap()
+}
+
+pub(in crate::executor) fn initialize_resume_fixture(fixture: &state::ResumeFixture) {
+    let (bytes, store) = fixture.take_initial_publication();
+    super::publication::initialize(store.as_ref(), &bytes).unwrap();
+    drop(store);
+}
+
+pub(in crate::executor) fn selected_resume_revision(fixture: &state::ResumeFixture) -> String {
+    let store = fixture.open_history();
+    let selected = super::materialize_history(store.as_ref());
+    drop(store);
+    selected["definition_revision"].as_str().unwrap().to_owned()
 }

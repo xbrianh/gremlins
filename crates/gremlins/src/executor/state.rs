@@ -108,12 +108,13 @@ pub(in crate::executor) use blob_names::{
 pub(crate) use command_storage::ToolStreams;
 #[cfg(test)]
 pub(crate) use command_storage::{
-    assert_disk_tool_stream, disk_tool_streams, memory_tool_streams, ProcessStreamFixture,
+    assert_disk_tool_stream, disk_tool_streams, handler_tool_streams, memory_tool_streams,
+    running_bash_tool_streams, ProcessStreamFixture,
 };
 pub(in crate::executor) use command_storage::{SavedEntry, WorkspaceAppend};
 pub mod contracts;
 #[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor) mod marker_fixture;
+mod marker_fixture;
 #[cfg(test)]
 use contracts::StateStore;
 
@@ -135,15 +136,17 @@ mod filesystem;
 #[cfg(test)]
 mod resume_fixture;
 #[cfg(test)]
+pub(in crate::executor::ownership) use resume_fixture::{
+    corrupt_snapshot_diagnostic, obstruct_snapshot_diagnostic,
+};
+#[cfg(test)]
 pub(in crate::executor) use resume_fixture::{
     prepare_snapshot_fixture, snapshot_alias, snapshot_files, snapshot_store_alias, ResumeFixture,
 };
 #[cfg(any(test, feature = "store-test-support"))]
 mod query_fixture;
 #[cfg(test)]
-pub(in crate::executor) use durable::{
-    boundary_checkpoint_text, obstruct_boundary_checkpoint, prepare_accounting_checkpoint_lock,
-};
+pub(in crate::executor) use durable::prepare_accounting_checkpoint_lock;
 #[cfg(feature = "store-test-support")]
 pub(crate) use query_fixture::persist_compact_usage_listing;
 #[cfg(test)]
@@ -177,7 +180,7 @@ use durable::read_state_json;
 #[cfg(test)]
 pub(crate) use durable::set_resume_write_failure;
 #[cfg(any(test, feature = "store-test-support"))]
-pub(crate) use durable::write_state;
+use durable::write_state;
 pub(in crate::executor) use durable::{create_first_entry, occupied_families};
 #[cfg(test)]
 use durable::{durable_replace, resume_write_failure};
@@ -206,18 +209,18 @@ mod artifact_fixture;
 #[cfg(test)]
 pub(in crate::executor) use artifact_fixture::ephemeral_conversation_fixture;
 #[cfg(test)]
-pub(crate) use artifact_fixture::seed_artifact_fixture;
+pub(crate) use artifact_fixture::{disk_conversation_fixture, seed_artifact_fixture};
 #[cfg(test)]
 mod harness_fixture;
 mod history;
 #[cfg(test)]
 pub(in crate::executor::ownership) mod history_contract_fixture;
 #[cfg(test)]
-pub(crate) use harness_fixture::open_fixture_at;
+pub(in crate::executor) use harness_fixture::{first_child_checkpoint_text, persistent_fixture};
 #[cfg(test)]
-pub(in crate::executor) use harness_fixture::{
-    first_child_checkpoint_text, log_reader_directory, persistent_fixture,
-    seed_identity_checkpoint, seeded_worker_store, CleanupFixture,
+pub(in crate::executor::ownership) use harness_fixture::{
+    prepare_failed_boundary, prepare_large_limits, prepare_log_reader, seeded_worker_store,
+    unseeded_other_reader, unseeded_task_worker, BoundaryEvidence, CleanupFixture, PreparedLimits,
 };
 #[cfg(test)]
 pub(in crate::executor::ownership) mod deletion_contract_fixture;
@@ -336,9 +339,9 @@ pub(in crate::executor::ownership) mod publication_boundary_fixture;
 pub(in crate::executor) use publication_boundary_fixture::scoped_resume_write_failure;
 
 #[cfg(test)]
-pub(in crate::executor) use view_fixtures::{
-    directoryless_status_fixture, invalid_state_fixture, InvalidStateCase,
-};
+pub(in crate::executor::ownership) use view_fixtures::directoryless_status_fixture;
+#[cfg(test)]
+pub(in crate::executor) use view_fixtures::{invalid_state_fixture, InvalidStateCase};
 
 #[cfg(test)]
 mod view_fixtures {
@@ -369,27 +372,18 @@ mod view_fixtures {
         })
     }
 
-    pub(in crate::executor) struct DirectorylessStatusFixture {
+    pub(in crate::executor::ownership) struct DirectorylessStatusFixture {
         _registration: backend::Registration,
         memory: memory_store::MemoryStore,
     }
 
-    pub(in crate::executor) fn directoryless_status_fixture(
-        dead_pid: u32,
+    pub(in crate::executor::ownership) fn directoryless_status_fixture(
+        checkpoint: &Map<String, Value>,
     ) -> DirectorylessStatusFixture {
         const ID: &str = "gr-active-directoryless";
         let memory = memory_store::MemoryStore::default();
         let predecessor = memory.read_checkpoint().unwrap().version().clone();
-        assert_checkpoint_replaced(
-            &memory,
-            &predecessor,
-            serde_json::json!({
-                "id": ID, "status": "running", "pid": dead_pid,
-                "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
-            })
-            .as_object()
-            .unwrap(),
-        );
+        assert_checkpoint_replaced(&memory, &predecessor, checkpoint);
         let pinned = memory.clone();
         let registration = backend::register("active-invocations-directoryless", move |id| {
             (id == ID).then(|| Ok(Some(backend::RegisteredStore::Memory(pinned.clone()))))
@@ -401,13 +395,13 @@ mod view_fixtures {
     }
 
     impl DirectorylessStatusFixture {
-        pub(in crate::executor) fn publish_finished(&self) {
+        pub(in crate::executor::ownership) fn publish_finished(&self) {
             assert!(contracts::MarkerSlot::SLOT_0
                 .publish_if_absent(&self.memory, b"")
                 .unwrap());
         }
 
-        pub(in crate::executor) fn displays(&self) -> [String; 3] {
+        pub(in crate::executor::ownership) fn displays(&self) -> [String; 3] {
             [
                 self.memory.state_uri_display(),
                 self.memory.artifact_uri_display(),
@@ -509,11 +503,12 @@ mod tests {
     fn write_and_read_state_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let mut data = Map::new();
-        data.insert("id".into(), Value::String("g1".into()));
-        data.insert("stage".into(), Value::String("running".into()));
+        data.insert("label".into(), Value::String("sample".into()));
+        data.insert("content".into(), Value::String("stored".into()));
         write_state(dir.path(), &data).unwrap();
         let read = read_state_json(Some(&dir.path().join("state.json")));
-        assert_eq!(read.get("stage").unwrap(), "running");
+        assert_eq!(read.get("content").unwrap(), "stored");
+        assert_eq!(read, data);
         assert!(read_state_json(None).is_empty());
         assert!(read_state_json(Some(dir.path())).is_empty());
     }
@@ -708,9 +703,9 @@ mod tests {
     fn create_preserves_initial_checkpoint_and_creates_artifacts() {
         with_sandbox(None, |sandbox| {
             let mut payload = Map::new();
-            payload.insert("id".into(), Value::String("child".into()));
-            payload.insert("definition_path".into(), Value::String("/p.yaml".into()));
-            payload.insert("progress_history_complete".into(), Value::Bool(false));
+            payload.insert("label".into(), Value::String("sample".into()));
+            payload.insert("content".into(), Value::String("stored".into()));
+            payload.insert("enabled".into(), Value::Bool(false));
             let store = create("child", &payload, false).unwrap();
             let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
             assert_eq!(raw, payload);
@@ -934,36 +929,6 @@ mod native_storage_tests {
         }
     }
 
-    #[tokio::test]
-    async fn recovery_cleans_orphan_temps_and_establishes_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state.json");
-        std::fs::write(&state, b"{\"cmd\":\"keep\"}").unwrap();
-        for prefix in ["state", "usage_checkpoint", "token_usage"] {
-            std::fs::write(
-                dir.path()
-                    .join(format!("{prefix}.0123456789abcdef01234567.tmp")),
-                b"interrupted",
-            )
-            .unwrap();
-        }
-        let unrelated = dir.path().join("state.manual.tmp");
-        std::fs::write(&unrelated, b"keep").unwrap();
-        crate::executor::accounting::journal::recover(std::sync::Arc::new(
-            FileSystemStateStore::from_path(dir.path().to_path_buf()),
-        ))
-        .await
-        .unwrap();
-        assert!(unrelated.exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
-        let checkpoint: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(checkpoint["log_offset"], 0);
-        assert_eq!(checkpoint["records"], serde_json::json!([]));
-    }
-
     #[test]
     fn failed_replace_removes_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -973,3 +938,6 @@ mod native_storage_tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
+
+#[cfg(test)]
+pub(in crate::executor::ownership) use filesystem::handoff_fixture;

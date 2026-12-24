@@ -215,7 +215,7 @@ mod tests {
 
     fn setup_registry() -> (TempDir, Box<dyn StateStore + Send + Sync>) {
         let tmp = TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         (tmp, store)
     }
 

@@ -50,7 +50,7 @@ fn seed(sandbox: &Sandbox, stage: Value) -> ResumeFixture {
     let source = project.join(".gremlins/dispatch.json");
     // Resume must use the persisted program, never this source.
     fs::write(&source, "not a definition").unwrap();
-    let dir = ResumeFixture::new(sandbox.path(), ID);
+    let dir = ResumeFixture::new(sandbox, ID);
     dir.write_alias(
         &serde_json::to_vec(&json!({
             "default_model": "openai/old-default",

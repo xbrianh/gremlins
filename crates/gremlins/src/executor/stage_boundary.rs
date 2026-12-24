@@ -345,11 +345,7 @@ mod tests {
     async fn failed_persistence_still_emits_matching_active_and_inactive_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let run = format!("failed-persistence-{}", super::super::state::token_hex(16));
-        let initial = format!(r#"{{"id":"{run}","attempt":"test-0001","stage":"pipeline"}}"#);
-        super::super::state::obstruct_boundary_checkpoint(dir.path(), &initial);
-        let worker = GremlinBuilder::new([])
-            .id(&run)
-            .at(dir.path().to_path_buf(), dir.path().to_path_buf());
+        let (worker, initial, evidence) = GremlinBuilder::new([]).id(&run).failed_boundary(&dir);
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
         let guard = StageInvocation::new(&worker, "pipeline/worker", "agent", Some("turn-token"));
         let identity = guard.input_identity();
@@ -386,10 +382,7 @@ mod tests {
             assert_eq!(event.corr_id().stage_type(), Some("agent"));
             assert_eq!(event.corr_id().turn_token(), Some("turn-token"));
         }
-        assert_eq!(
-            super::super::state::boundary_checkpoint_text(dir.path()),
-            initial
-        );
+        assert_eq!(evidence.checkpoint_text(), initial);
     }
 
     #[test]

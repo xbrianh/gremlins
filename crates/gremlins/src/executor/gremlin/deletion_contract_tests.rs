@@ -122,3 +122,12 @@ async fn memory_deletion_cannot_unlink_a_promoted_successor() {
     reopened_evidence.assert_opening_rejected();
     assert_eq!(reopened.read_checkpoint().unwrap().bytes(), successor_bytes);
 }
+
+#[tokio::test]
+async fn opening_observes_without_acquiring_the_publication_gate() {
+    let (memory, evidence) = physical::promotion_source();
+    let busy = Gremlin::acquire_namespace(memory.as_ref()).await.unwrap();
+    let opening = evidence.capture_opening();
+    opening.assert_empty_and_consumable();
+    drop(busy);
+}

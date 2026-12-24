@@ -117,7 +117,7 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
     ctx.command_context.command_streams = Some(CommandStreams::new(
-        crate::executor::state::disk_tool_streams(&dir.path().join("store")),
+        crate::executor::state::running_bash_tool_streams(&dir),
     ));
     let outcome = bash_invoke(
         &ctx,

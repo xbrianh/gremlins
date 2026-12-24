@@ -75,7 +75,7 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
     use crate::executor::state::contracts::StateStore;
 
     let dir = tempfile::tempdir().unwrap();
-    let store = state::prepare_snapshot_fixture(dir.path());
+    let store = state::prepare_snapshot_fixture(&dir);
     store
         .begin_initialization()
         .unwrap()

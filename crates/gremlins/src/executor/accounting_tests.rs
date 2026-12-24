@@ -29,8 +29,8 @@ fn memory_seed(
 
 fn seed(initial: Value) -> (tempfile::TempDir, Arc<dyn StateStore + Send + Sync>) {
     let dir = tempfile::tempdir().unwrap();
-    physical::overwrite_summary(dir.path(), initial.to_string().as_bytes()).unwrap();
-    let store = physical::open_disk(dir.path());
+    physical::overwrite_summary(&dir, initial.to_string().as_bytes()).unwrap();
+    let store = physical::open_disk(&dir);
     (dir, store)
 }
 
@@ -422,8 +422,8 @@ fn shared_execution_projects_each_corr_path_independently_of_record_order() {
         if let Some(expected) = &expected {
             assert_eq!(&before, expected);
         }
-        physical::remove_checkpoint(dir.path()).unwrap();
-        physical::open_disk(dir.path()).recover_usage().unwrap();
+        physical::remove_checkpoint(&dir).unwrap();
+        physical::open_disk(&dir).recover_usage().unwrap();
         assert_eq!(physical::disk_rows_bytes(dir.path()).unwrap(), before);
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
         expected = Some(before);
@@ -563,8 +563,8 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     let log = physical::disk_log_bytes(dir.path()).unwrap();
     let resumed = AccountingCollector::start(
         run,
-        physical::open_disk(dir.path()).clone(),
-        RunLog::start(physical::open_disk(dir.path()), run.to_string(), None),
+        physical::open_disk(&dir).clone(),
+        RunLog::start(physical::open_disk(&dir), run.to_string(), None),
     )
     .unwrap();
     emit_corr_event(
@@ -639,9 +639,9 @@ fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
     let mut pending = record("mixed-parent.child", "execution", "pending", 7);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
-    physical::overwrite_log(dir.path(), &log).unwrap();
+    physical::overwrite_log(&dir, &log).unwrap();
 
-    let reopened = physical::open_disk(dir.path());
+    let reopened = physical::open_disk(&dir);
     reopened.recover_usage().unwrap();
     assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
     assert_eq!(read_summary(dir.path())["cmd"], "keep");
@@ -658,8 +658,8 @@ fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
     let logged: Value = serde_json::from_slice(&log).unwrap();
     assert!(logged.get("accounting_stage_path").is_none());
     let before = physical::projection_bytes(dir.path());
-    physical::remove_checkpoint(dir.path()).unwrap();
-    let recovered = physical::open_disk(dir.path());
+    physical::remove_checkpoint(&dir).unwrap();
+    let recovered = physical::open_disk(&dir);
     recovered.recover_usage().unwrap();
     assert_eq!(physical::projection_bytes(dir.path()), before);
     assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
@@ -670,7 +670,7 @@ fn recovery_replays_complete_log_ahead_of_both_projections() {
     for partial_tail in [false, true] {
         let (dir, store) = seed(json!({"cmd": "keep"}));
         physical::overwrite_checkpoint(
-            dir.path(),
+            &dir,
             json!({
                 "records": [], "log_offset": 0
             })
@@ -684,7 +684,7 @@ fn recovery_replays_complete_log_ahead_of_both_projections() {
         if partial_tail {
             interrupted.extend_from_slice(b"{\"usage\":");
         }
-        physical::overwrite_log(dir.path(), &interrupted).unwrap();
+        physical::overwrite_log(&dir, &interrupted).unwrap();
         store.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
         assert_eq!(read_summary(dir.path())["cmd"], "keep");
@@ -706,7 +706,7 @@ fn recovery_replays_complete_log_ahead_of_both_projections() {
 fn recovery_ignores_torn_log_tail_without_truncation() {
     let (dir, store) = seed(json!({}));
     physical::overwrite_checkpoint(
-        dir.path(),
+        &dir,
         json!({
             "records": [], "log_offset": 0
         })
@@ -717,7 +717,7 @@ fn recovery_ignores_torn_log_tail_without_truncation() {
     let pending = record("partial", "execution", "pending", 9);
     let mut partial = log_line(&pending);
     partial.pop();
-    physical::overwrite_log(dir.path(), &partial).unwrap();
+    physical::overwrite_log(&dir, &partial).unwrap();
     store.recover_usage().unwrap();
     assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), partial);
     store.account_event(&pending).unwrap();
@@ -736,7 +736,7 @@ fn different_append_does_not_charge_valid_unterminated_usage_tail() {
     let mut tail = log_line(&record("tail", "execution", "uncommitted", 90));
     assert_eq!(tail.pop(), Some(b'\n'));
     assert!(serde_json::from_slice::<Value>(&tail).is_ok());
-    physical::overwrite_log(dir.path(), &tail).unwrap();
+    physical::overwrite_log(&dir, &tail).unwrap();
     store.recover_usage().unwrap();
     assert_eq!(checkpoint_records(dir.path()), 0);
     assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), tail);
@@ -747,7 +747,7 @@ fn different_append_does_not_charge_valid_unterminated_usage_tail() {
     let appended = physical::disk_log_bytes(dir.path()).unwrap();
     assert!(appended.starts_with(&tail));
     for _ in 0..2 {
-        let reopened = physical::open_disk(dir.path());
+        let reopened = physical::open_disk(&dir);
         reopened.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 3, "turns": 1}));
         assert_eq!(rows(dir.path()).len(), 1);
@@ -780,7 +780,7 @@ fn mismatched_record_and_log_event_rejected_without_disk_changes() {
                 "stage" => other.corr_id = other.corr_id.with_stage("other.agent"),
                 _ => unreachable!(),
             }
-            super::super::state::prepare_accounting_checkpoint_lock(dir.path());
+            super::super::state::prepare_accounting_checkpoint_lock(&dir);
             let snapshot = || physical::directory_bytes(dir.path());
             let before = snapshot();
             assert!(
@@ -803,7 +803,7 @@ fn malformed_usage_log_record_does_not_rewrite_projections() {
     let mut malformed = record("malformed", "execution", "invalid", 9);
     malformed.usage.request_id.clear();
     log.extend_from_slice(&log_line(&malformed));
-    physical::overwrite_log(dir.path(), &log).unwrap();
+    physical::overwrite_log(&dir, &log).unwrap();
     assert!(store.recover_usage().is_err());
     assert_eq!(physical::projection_bytes(dir.path()), before);
     assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
@@ -828,14 +828,14 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
         stream.close().await.unwrap();
     });
     // Model a crash losing only the unsynced display tail.
-    physical::overwrite_log(dir.path(), &prefix).unwrap();
+    physical::overwrite_log(&dir, &prefix).unwrap();
     let second = record("offset", "execution", "next", 9);
     let mut log = prefix;
     log.extend_from_slice(&log_line(&second));
-    physical::overwrite_log(dir.path(), &log).unwrap();
+    physical::overwrite_log(&dir, &log).unwrap();
     drop(store);
     for _ in 0..2 {
-        let reopened = physical::open_disk(dir.path());
+        let reopened = physical::open_disk(&dir);
         reopened.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
         assert_eq!(checkpoint_records(dir.path()), 2);
@@ -873,7 +873,7 @@ fn recovery_skips_checkpointed_log_prefix_and_invalid_json_without_rewriting_log
     prefix.extend_from_slice(&log_line(&record("offset", "execution", "next", 9)));
     prefix.extend_from_slice(b"{\"torn\":");
     log = prefix;
-    physical::overwrite_log(dir.path(), &log).unwrap();
+    physical::overwrite_log(&dir, &log).unwrap();
     for _ in 0..2 {
         store.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
@@ -890,12 +890,12 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
     let mut pending = record("parent.group.1.child", "execution", "pending", 9);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
-    physical::append_synced_log(dir.path(), &log);
+    physical::append_synced_log(&dir, &log);
     let checkpoint = physical::disk_checkpoint_bytes(dir.path()).unwrap();
     for _ in 0..2 {
         // Simulate a crash after projections but before advancing the checkpoint.
-        physical::overwrite_checkpoint(dir.path(), &checkpoint).unwrap();
-        let reopened = physical::open_disk(dir.path());
+        physical::overwrite_checkpoint(&dir, &checkpoint).unwrap();
+        let reopened = physical::open_disk(&dir);
         reopened.recover_usage().unwrap();
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
         let projected = rows(dir.path());
@@ -970,7 +970,7 @@ fn durable_dedup_survives_store_reopen() {
     store.account_event(&first).unwrap();
     let before = physical::disk_rows_bytes(dir.path()).unwrap();
     drop(store);
-    let reopened = physical::open_disk(dir.path());
+    let reopened = physical::open_disk(&dir);
     reopened.account_event(&first).unwrap();
     reopened.recover_usage().unwrap();
     assert_eq!(totals(dir.path())["prompt_tokens"], 11);
@@ -989,7 +989,7 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
     let first = record("run", "execution", "unique-request", 11);
     store.account_event(&first).unwrap();
     drop(store);
-    let store = physical::open_disk(dir.path());
+    let store = physical::open_disk(&dir);
     let before = physical::ledger_bytes(dir.path());
     let mut changed_path = first.clone();
     changed_path.corr_id = changed_path.corr_id.with_stage("other.agent");
@@ -1030,7 +1030,7 @@ fn completed_unreported_request_counts_turn_without_inventing_tokens() {
     unreported_failure.usage.usage.turns = 99;
     store.account_event(&unreported_failure).unwrap();
     drop(store);
-    let store = physical::open_disk(dir.path());
+    let store = physical::open_disk(&dir);
     store.account_event(&entry).unwrap();
     assert_eq!(totals(dir.path()), json!({"prompt_tokens": 3, "turns": 1}));
     let rows = rows(dir.path());
@@ -1044,7 +1044,7 @@ fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
     let (dir, store) = seed(json!({}));
     let first = record("interrupted", "execution", "first", 9);
     physical::overwrite_checkpoint(
-        dir.path(),
+        &dir,
         json!({
             "records": [first.clone()], "log_offset": 0
         })
@@ -1240,14 +1240,14 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
 
     collector.flush().await.unwrap();
     let (_subscriber, mut receiver) = crate::events::subscribe_run("accounting-write-failure");
-    physical::obstruct_rows(dir.path());
+    physical::obstruct_rows(&dir);
     let event = record("accounting-write-failure", "execution", "request", 5);
     emit_corr_event(
         &event.corr_id,
         EventKind::ModelCallUsage { usage: event.usage },
     );
     let first = collector.flush().await.unwrap_err();
-    physical::restore_rows(dir.path());
+    physical::restore_rows(&dir);
     let second = collector.flush().await.unwrap_err();
     let (AccountingError::Shared(first), AccountingError::Shared(second)) = (first, second) else {
         panic!("failed barriers must retain a shared accounting cause");
@@ -1262,7 +1262,7 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
 #[tokio::test]
 async fn corrupt_journal_failure_is_visible_at_barrier() {
     let (dir, store) = seed(json!({"cmd": "unchanged"}));
-    physical::overwrite_checkpoint(dir.path(), b"not-json").unwrap();
+    physical::overwrite_checkpoint(&dir, b"not-json").unwrap();
     let collector = AccountingCollector::start(
         "accounting-corrupt-start",
         store.clone(),
@@ -1527,7 +1527,7 @@ fn usage_revision_tracks_unique_requests_and_duplicates_return_current_snapshot(
 
     let projected_bytes = physical::read_summary_bytes(dir.path()).unwrap();
     drop(store);
-    let reopened = physical::open_disk(dir.path());
+    let reopened = physical::open_disk(&dir);
     reopened.recover_usage().unwrap();
     assert_eq!(store_snapshot(dir.path()), current);
     assert_eq!(
@@ -1549,16 +1549,16 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
         store.account_event(&first).unwrap();
         store.recover_usage().unwrap();
         let second = record("revision-recovery", "execution", "second", 3);
-        physical::append_existing_log(dir.path(), &log_line(&second));
+        physical::append_existing_log(&dir, &log_line(&second));
         drop(store);
 
         // Neither summary nor stage projection survived, but the checkpoint and log did.
-        physical::overwrite_summary(dir.path(), b"{}").unwrap();
-        physical::remove_rows(dir.path()).unwrap();
+        physical::overwrite_summary(&dir, b"{}").unwrap();
+        physical::remove_rows(&dir).unwrap();
         // Interrupt publication after its optional checkpoint, before rows and state.
-        physical::obstruct_rows(dir.path());
-        physical::seed_orphans(dir.path());
-        let reopened = physical::open_disk(dir.path());
+        physical::obstruct_rows(&dir);
+        physical::seed_orphans(&dir, b"orphan");
+        let reopened = physical::open_disk(&dir);
         let log_before = physical::disk_log_bytes(dir.path()).unwrap();
         let checkpoint_before = physical::disk_checkpoint_bytes(dir.path()).unwrap();
         fixture_block_on(async {
@@ -1591,7 +1591,7 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
         }
         physical::assert_orphans_absent(dir.path());
 
-        physical::restore_rows(dir.path());
+        physical::restore_rows(&dir);
         reopened.recover_usage().unwrap();
         assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log_before);
         physical::assert_no_temps(dir.path());
@@ -1662,4 +1662,16 @@ async fn committed_payload_tracks_each_projection_and_duplicate() {
     }
     collector.flush().await.unwrap();
     assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn recovery_cleans_orphan_temps_and_establishes_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    physical::prepare_recovery(&dir, br#"{"cmd":"keep"}"#);
+    journal::recover(physical::open_disk(&dir)).await.unwrap();
+    physical::assert_recovery_files(&dir);
+    let checkpoint: Value =
+        serde_json::from_slice(&physical::disk_checkpoint_bytes(dir.path()).unwrap()).unwrap();
+    assert_eq!(checkpoint["log_offset"], 0);
+    assert_eq!(checkpoint["records"], json!([]));
 }

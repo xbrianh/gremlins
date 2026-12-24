@@ -40,10 +40,7 @@ model-profiles:
 "#;
 
 fn selected_revision(fixture: &ResumeFixture) -> String {
-    let store = fixture.open_history();
-    let state = crate::executor::gremlin::materialize_history(store.as_ref());
-    drop(store);
-    state["definition_revision"].as_str().unwrap().to_owned()
+    crate::executor::test_harness::selected_resume_revision(fixture)
 }
 
 fn seed(sandbox: &Sandbox) -> ResumeFixture {
@@ -54,7 +51,7 @@ fn seed(sandbox: &Sandbox) -> ResumeFixture {
     let definition =
         StaticDefinition::from_source_file(&source, None, &crate::config::Config::default())
             .unwrap();
-    let dir = ResumeFixture::new(sandbox.path(), ID);
+    let dir = ResumeFixture::new(sandbox, ID);
     dir.write_alias(&definition.serialize().unwrap()).unwrap();
     dir.write_checkpoint(
         json!({

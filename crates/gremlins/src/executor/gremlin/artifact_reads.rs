@@ -55,23 +55,10 @@ impl<'a> ArtifactReader<'a> {
         Ok(base)
     }
 
-    #[cfg(not(test))]
     pub(super) async fn read_bound_bytes(
         &self,
         key: &str,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        self.selected_bytes(key).await
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) async fn read_bound_bytes(
-        &self,
-        key: &str,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        self.selected_bytes(key).await
-    }
-
-    async fn selected_bytes(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let ((mut base, checkpoint), access) = self.store.observe_payload().await?.into_parts();
         merge_outputs(&checkpoint, &mut base);
         let binding = base.get(key).ok_or_else(|| MissingArtifact {
@@ -94,23 +81,7 @@ impl<'a> ArtifactReader<'a> {
         Ok(true)
     }
 
-    #[cfg(not(test))]
     pub(super) async fn bound_regular_files(
-        &self,
-        keys: &[String],
-    ) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
-        self.selected_regular_files(keys).await
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) async fn bound_regular_files(
-        &self,
-        keys: &[String],
-    ) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
-        self.selected_regular_files(keys).await
-    }
-
-    async fn selected_regular_files(
         &self,
         keys: &[String],
     ) -> Result<HashSet<String>, Box<dyn std::error::Error>> {

@@ -1,4 +1,4 @@
-use super::{confirmed_store_for_fixture, discovery};
+use super::{confirmed_store, discovery, validate_gremlin_id};
 use crate::executor::state::selected_root_fixture::SelectedRootFixture;
 
 #[test]
@@ -6,7 +6,8 @@ fn retained_family_rejects_substitution_and_unsafe_configured_root() {
     let id = "worker1234";
     let initial = serde_json::json!({"id": id});
     let fixture = SelectedRootFixture::new(initial.as_object().unwrap());
-    let selected = confirmed_store_for_fixture(id).unwrap();
+    let validated = validate_gremlin_id(id).unwrap();
+    let (selected, _) = confirmed_store(&validated).unwrap();
     assert_eq!(selected.deletion_candidates().count(), 1);
     let observed = selected.deletion_candidates().next().unwrap().unwrap();
 

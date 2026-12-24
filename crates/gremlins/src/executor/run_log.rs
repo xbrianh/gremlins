@@ -416,7 +416,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bus_events_and_concurrent_durable_lines_are_readable_and_complete_once() {
         let dir = tempfile::tempdir().unwrap();
-        let store = physical::open_disk(dir.path());
+        let store = physical::open_disk(&dir);
         let bus = Arc::new(Bus::new());
         let subscription = bus
             .subscribe(SubscriberRegistration::lossless(
@@ -511,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn lazy_worker_drains_and_finishes_when_last_handle_drops_with_active_bus() {
         let dir = tempfile::tempdir().unwrap();
-        let store = physical::open_disk(dir.path());
+        let store = physical::open_disk(&dir);
         let bus = Bus::new();
         let subscription = bus
             .subscribe(SubscriberRegistration::lossless(
@@ -558,7 +558,7 @@ mod tests {
     #[tokio::test]
     async fn complete_unterminated_usage_tail_is_sealed_and_only_new_usage_is_counted() {
         let dir = tempfile::tempdir().unwrap();
-        let store = physical::open_disk(dir.path());
+        let store = physical::open_disk(&dir);
         let mut tail = encode_usage_line(&usage(0, 999)).unwrap().into_bytes();
         assert_eq!(tail.pop(), Some(b'\n'));
         let mut seed = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();

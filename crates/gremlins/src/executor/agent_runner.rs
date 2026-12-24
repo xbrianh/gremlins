@@ -404,7 +404,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_basic_prompt_substitution() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         register_file(store.as_ref(), "world", "world-value").await;
         let agent = Agent {
             name: "test".to_string(),
@@ -438,7 +438,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_bind_shadows_interpolation() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         register_file(store.as_ref(), "interp-val", "interp-val").await;
         let agent = Agent {
             name: "test".to_string(),
@@ -477,7 +477,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_missing_interpolation_key_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{missing}".to_string()],
@@ -507,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_shared_loop_references_in_bind_uri() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let mut agent = Agent {
             name: "loop-output".to_string(),
             prompts: vec!["{out}".to_string()],
@@ -546,7 +546,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_loop_iter_in_bind_uri() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{out}".to_string()],
@@ -579,7 +579,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_loop_iter_in_interpolation_value() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         // Pre-register the artifact that content() will look up
         let plan_uri = Uri::parse("artifact://1~my-agent~2/plan.md").unwrap();
         crate::executor::gremlin::publish_bytes(store.as_ref(), &plan_uri, b"# Plan")
@@ -618,7 +618,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_optional_bind_key() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{result}".to_string()],
@@ -649,7 +649,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_rejects_colliding_required_and_optional_output_keys() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let mut agent = agent_with_bind("report", "artifact://required.md");
         agent
             .outputs_map
@@ -675,7 +675,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_model_substituted() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         register_file(store.as_ref(), "openai", "openai").await;
         let agent = Agent {
             name: "test".to_string(),
@@ -712,7 +712,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_model_none_when_absent() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -742,7 +742,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_name_substitution_in_bind_key() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["{my-agent}".to_string()],
@@ -776,7 +776,7 @@ mod tests {
     #[tokio::test]
     async fn test_prepare_prompts_joined() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec![
@@ -834,7 +834,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_agent_accepts_empty_file() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = agent_with_bind("out", "artifact://out.md");
         let mut checkout = checkout_for_agent(&agent, store.as_ref(), "", &HashMap::new()).await;
         let prepared = prepare_agent(
@@ -854,7 +854,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_agent_multi_output_missing_non_optional_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -893,7 +893,7 @@ mod tests {
     #[tokio::test]
     async fn test_commit_agent_multi_output_missing_optional_ok() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -934,7 +934,7 @@ mod tests {
     #[tokio::test]
     async fn test_system_prompt_override_wins() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -967,7 +967,7 @@ mod tests {
     #[tokio::test]
     async fn test_system_prompt_falls_back_to_harness_default() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let agent = Agent {
             name: "test".to_string(),
             prompts: vec!["hi".to_string()],
@@ -1004,7 +1004,7 @@ mod tests {
         use crate::stage_spec::done_check::{DoneContext, DoneVerdict};
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(tmp.path());
+        let store = seed_artifact_fixture(&tmp);
         let value = "a b; touch pwned $(id) 'q' \"d\"";
         let command =
             "set -- \"{value}\"; printf '%s\\n%s\\n%s' \"$#\" \"$1\" \"{sentinel}\" > out; \

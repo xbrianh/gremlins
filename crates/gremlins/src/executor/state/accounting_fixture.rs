@@ -7,7 +7,10 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::Arc;
 
-pub(in crate::executor) fn open_disk(root: &Path) -> Arc<dyn StateStore + Send + Sync> {
+pub(in crate::executor) fn open_disk(
+    owner: &tempfile::TempDir,
+) -> Arc<dyn StateStore + Send + Sync> {
+    let root = owner.path();
     Arc::new(FileSystemStateStore::from_path(root.to_owned()))
 }
 
@@ -25,7 +28,11 @@ pub(in crate::executor) fn read_summary_bytes(root: &Path) -> std::io::Result<Ve
     std::fs::read(root.join("state.json"))
 }
 
-pub(in crate::executor) fn overwrite_summary(root: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(in crate::executor) fn overwrite_summary(
+    owner: &tempfile::TempDir,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let root = owner.path();
     std::fs::write(root.join("state.json"), bytes)
 }
 
@@ -100,26 +107,37 @@ pub(in crate::executor) fn disk_rows_bytes(root: &Path) -> std::io::Result<Vec<u
     std::fs::read(root.join(TOKEN_USAGE_JSONL))
 }
 
-pub(in crate::executor) fn overwrite_log(root: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(in crate::executor) fn overwrite_log(
+    owner: &tempfile::TempDir,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let root = owner.path();
     std::fs::write(root.join(RUN_LOG_BLOB), bytes)
 }
 
-pub(in crate::executor) fn overwrite_checkpoint(root: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(in crate::executor) fn overwrite_checkpoint(
+    owner: &tempfile::TempDir,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let root = owner.path();
     std::fs::write(
         root.join(replacement_blob_name(ReservedBlob::SLOT_0).unwrap()),
         bytes,
     )
 }
 
-pub(in crate::executor) fn remove_checkpoint(root: &Path) -> std::io::Result<()> {
+pub(in crate::executor) fn remove_checkpoint(owner: &tempfile::TempDir) -> std::io::Result<()> {
+    let root = owner.path();
     std::fs::remove_file(root.join(replacement_blob_name(ReservedBlob::SLOT_0).unwrap()))
 }
 
-pub(in crate::executor) fn remove_rows(root: &Path) -> std::io::Result<()> {
+pub(in crate::executor) fn remove_rows(owner: &tempfile::TempDir) -> std::io::Result<()> {
+    let root = owner.path();
     std::fs::remove_file(root.join(TOKEN_USAGE_JSONL))
 }
 
-pub(in crate::executor) fn obstruct_rows(root: &Path) {
+pub(in crate::executor) fn obstruct_rows(owner: &tempfile::TempDir) {
+    let root = owner.path();
     let rows = root.join(TOKEN_USAGE_JSONL);
     if rows.exists() {
         std::fs::remove_file(&rows).unwrap();
@@ -127,7 +145,8 @@ pub(in crate::executor) fn obstruct_rows(root: &Path) {
     std::fs::create_dir(rows).unwrap();
 }
 
-pub(in crate::executor) fn restore_rows(root: &Path) {
+pub(in crate::executor) fn restore_rows(owner: &tempfile::TempDir) {
+    let root = owner.path();
     std::fs::remove_dir(root.join(TOKEN_USAGE_JSONL)).unwrap();
 }
 
@@ -148,7 +167,8 @@ pub(in crate::executor) fn assert_log_display(root: &Path, actual: &Path) {
     assert_eq!(actual, root.join("log"));
 }
 
-pub(in crate::executor) fn append_synced_log(root: &Path, bytes: &[u8]) {
+pub(in crate::executor) fn append_synced_log(owner: &tempfile::TempDir, bytes: &[u8]) {
+    let root = owner.path();
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -159,7 +179,8 @@ pub(in crate::executor) fn append_synced_log(root: &Path, bytes: &[u8]) {
     file.sync_all().unwrap();
 }
 
-pub(in crate::executor) fn append_existing_log(root: &Path, bytes: &[u8]) {
+pub(in crate::executor) fn append_existing_log(owner: &tempfile::TempDir, bytes: &[u8]) {
+    let root = owner.path();
     use std::io::Write;
     std::fs::OpenOptions::new()
         .append(true)
@@ -201,11 +222,12 @@ pub(in crate::executor) fn directory_bytes(root: &Path) -> DirectoryBytes {
     DirectoryBytes(files)
 }
 
-pub(in crate::executor) fn seed_orphans(root: &Path) {
+pub(in crate::executor) fn seed_orphans(owner: &tempfile::TempDir, contents: &[u8]) {
+    let root = owner.path();
     for stem in ["state", "usage_checkpoint", "token_usage"] {
         std::fs::write(
             root.join(format!("{stem}.0123456789abcdef01234567.tmp")),
-            b"orphan",
+            contents,
         )
         .unwrap();
     }
@@ -239,4 +261,19 @@ pub(in crate::executor) fn obstruct_bail_checkpoint() {
 
 pub(in crate::executor) fn bail_rows_bytes() -> std::io::Result<Vec<u8>> {
     disk_rows_bytes(&crate::config::state_root().join("gr-test-0001"))
+}
+
+pub(in crate::executor) fn prepare_recovery(owner: &tempfile::TempDir, checkpoint: &[u8]) {
+    overwrite_summary(owner, checkpoint).unwrap();
+    seed_orphans(owner, b"interrupted");
+    std::fs::write(owner.path().join("state.manual.tmp"), b"keep").unwrap();
+}
+
+pub(in crate::executor) fn assert_recovery_files(owner: &tempfile::TempDir) {
+    assert_orphans_absent(owner.path());
+    assert_eq!(
+        std::fs::read(owner.path().join("state.manual.tmp")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(std::fs::read_dir(owner.path()).unwrap().count(), 5);
 }

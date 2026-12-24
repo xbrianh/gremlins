@@ -71,19 +71,9 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     };
     small.runtime_config = RuntimeConfig::snapshot(reload(256), None);
 
-    let large_dir = sandbox.join("large-state");
-    std::fs::create_dir_all(large_dir.join("artifacts")).unwrap();
-    crate::executor::state::write_state(
-        &large_dir,
-        serde_json::json!({"id": "gr-large-limits", "attempt": "test-0001"})
-            .as_object()
-            .unwrap(),
-    )
-    .unwrap();
+    let prepared = crate::executor::test_harness::prepare_large_limits(&sandbox);
     let large_settings = reload(4096);
-    let mut large = GremlinBuilder::new([])
-        .id("gr-large-limits")
-        .at(large_dir, sandbox.path().to_path_buf());
+    let mut large = prepared.finish();
     large.runtime_config = RuntimeConfig::snapshot(large_settings, None);
 
     let payload = format!("cap-probe-{}", "x".repeat(1024));

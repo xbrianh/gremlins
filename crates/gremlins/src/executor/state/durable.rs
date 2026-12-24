@@ -468,7 +468,7 @@ pub(super) fn read_state_json(sf: Option<&Path>) -> Map<String, Value> {
 }
 
 #[cfg(any(test, feature = "store-test-support"))]
-pub(crate) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
+pub(super) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
     let sf = state_dir.join("state.json");
     let _lock = acquire_lock(&sf)?;
     let tmp = state_dir.join(format!(
@@ -482,7 +482,7 @@ pub(crate) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn obstruct_boundary_checkpoint(directory: &Path, initial: &str) {
+pub(super) fn obstruct_boundary_checkpoint(directory: &Path, initial: &str) {
     let checkpoint = directory.join("state.json");
     std::fs::write(&checkpoint, initial).unwrap();
     std::fs::create_dir(lock_path(&checkpoint)).unwrap();
@@ -490,12 +490,8 @@ pub(in crate::executor) fn obstruct_boundary_checkpoint(directory: &Path, initia
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn boundary_checkpoint_text(directory: &Path) -> String {
-    std::fs::read_to_string(directory.join("state.json")).unwrap()
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn prepare_accounting_checkpoint_lock(directory: &Path) {
+pub(in crate::executor) fn prepare_accounting_checkpoint_lock(owner: &tempfile::TempDir) {
+    let directory = owner.path();
     drop(acquire_lock(&directory.join("state.json")).unwrap());
 }
 

@@ -348,12 +348,12 @@ mod tests {
 
     use std::io::Read;
 
-    use crate::executor::state::disk_tool_streams;
+    use crate::executor::state::handler_tool_streams;
 
     #[tokio::test]
     async fn command_pages_match_file_pages_across_buffer_boundaries() {
         let dir = tempfile::tempdir().unwrap();
-        let streams = CommandStreams::new(disk_tool_streams(&dir.path().join("state")));
+        let streams = CommandStreams::new(handler_tool_streams(&dir));
         // Split a multibyte character across the first snapshot refill.
         let mut body = "x".repeat(65535);
         body.push_str("é\r\nhit one\r\ncontext\nhit two\nlast unterminated");

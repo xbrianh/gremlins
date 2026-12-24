@@ -36,9 +36,9 @@ fn parse_records(input: &str) -> Vec<UsageRecord> {
 
 pub(crate) fn accounting_run() -> (tempfile::TempDir, String, Arc<AccountingCollector>) {
     let dir = tempfile::tempdir().unwrap();
-    physical::overwrite_summary(dir.path(), b"{}").unwrap();
+    physical::overwrite_summary(&dir, b"{}").unwrap();
     let run = uuid::Uuid::new_v4().to_string();
-    let store = physical::open_disk(dir.path());
+    let store = physical::open_disk(&dir);
     let collector = AccountingCollector::start(
         &run,
         store.clone(),
@@ -192,7 +192,12 @@ impl PinnedAccounting {
     }
 }
 
-pub(crate) async fn wait_for_projection(case: &str, dir: &Path, count: usize, turns: u64) {
+pub(crate) async fn wait_for_projection(
+    case: &str,
+    dir: &tempfile::TempDir,
+    count: usize,
+    turns: u64,
+) {
     let store = physical::open_disk(dir);
     poll_projection(case, store.as_ref(), count, turns).await;
 }

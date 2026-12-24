@@ -56,9 +56,7 @@ async fn resume(registry: &TestRegistry, id: &str, model: Option<&str>) {
 }
 
 pub(super) fn initialize_fixture(fixture: &ResumeFixture) {
-    let (bytes, store) = fixture.take_initial_publication();
-    crate::executor::gremlin::publication::initialize(store.as_ref(), &bytes).unwrap();
-    drop(store);
+    crate::executor::test_harness::initialize_resume_fixture(fixture);
 }
 
 pub(super) fn initial_cursor(fixture: &ResumeFixture, name: &str) -> Value {

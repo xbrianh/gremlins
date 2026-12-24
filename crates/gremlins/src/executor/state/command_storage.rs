@@ -139,19 +139,20 @@ pub(crate) fn memory_tool_streams() -> ToolStreams {
 }
 
 #[cfg(test)]
-pub(crate) fn disk_tool_streams(directory: &Path) -> ToolStreams {
+pub(crate) fn disk_tool_streams(owner: &tempfile::TempDir) -> ToolStreams {
     ToolStreams::new(Arc::new(
-        super::filesystem::FileSystemStateStore::from_path(directory.to_path_buf()),
+        super::filesystem::FileSystemStateStore::from_path(owner.path().to_path_buf()),
     ))
 }
 
 #[cfg(test)]
-pub(crate) fn assert_disk_tool_stream(directory: &Path, id: &str, expected: &[u8]) {
+pub(crate) fn assert_disk_tool_stream(owner: &tempfile::TempDir, id: &str, expected: &[u8]) {
     assert_eq!(id.len(), 32);
     assert!(id
         .bytes()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
-    let path = directory
+    let path = owner
+        .path()
         .join("command_logs")
         .join(format!("bash-{id}.log"));
     assert_eq!(
@@ -167,10 +168,11 @@ pub(crate) struct ProcessStreamFixture {
 
 #[cfg(test)]
 impl ProcessStreamFixture {
-    pub(crate) fn new(directory: &Path) -> Self {
+    pub(crate) fn new(owner: &tempfile::TempDir) -> Self {
+        let directory = owner.path();
         std::fs::write(directory.join("state.json"), "{}").expect("seed stream fixture checkpoint");
         Self {
-            store: super::filesystem::FileSystemStateStore::from_path(directory.to_path_buf()),
+            store: super::filesystem::FileSystemStateStore::from_path(owner.path().to_path_buf()),
         }
     }
 
@@ -191,4 +193,21 @@ impl ProcessStreamFixture {
     pub(crate) async fn drain_writers(&self) {
         self.store.drain_writers().await;
     }
+}
+
+#[cfg(test)]
+pub(crate) fn handler_tool_streams(owner: &tempfile::TempDir) -> ToolStreams {
+    nested_tool_streams(owner, "state")
+}
+
+#[cfg(test)]
+pub(crate) fn running_bash_tool_streams(owner: &tempfile::TempDir) -> ToolStreams {
+    nested_tool_streams(owner, "store")
+}
+
+#[cfg(test)]
+fn nested_tool_streams(owner: &tempfile::TempDir, name: &str) -> ToolStreams {
+    ToolStreams::new(Arc::new(
+        super::filesystem::FileSystemStateStore::from_path(owner.path().join(name)),
+    ))
 }

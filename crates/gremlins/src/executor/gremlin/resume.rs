@@ -742,7 +742,7 @@ mod snapshot_tests {
     #[test]
     fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
         let dir = tempfile::tempdir().unwrap();
-        let store = state::prepare_snapshot_fixture(dir.path());
+        let store = state::prepare_snapshot_fixture(&dir);
         let snapshot = serde_json::json!({"attempt": 1})
             .as_object()
             .unwrap()
@@ -754,16 +754,16 @@ mod snapshot_tests {
             .unwrap();
         let store: Box<dyn StateStore + Send + Sync> = store;
         assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
-        state::marker_fixture::write_diagnostic_bytes(dir.path(), "1", b"broken json").unwrap();
+        state::corrupt_snapshot_diagnostic(&dir);
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
-        state::marker_fixture::replace_diagnostic_with_directory(dir.path(), "1").unwrap();
+        state::obstruct_snapshot_diagnostic(&dir);
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
     }
 
     #[test]
     fn snapshot_bail_lookup_keeps_the_snapshot_attempt() {
         let dir = tempfile::tempdir().unwrap();
-        let store = state::prepare_snapshot_fixture(dir.path());
+        let store = state::prepare_snapshot_fixture(&dir);
         let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
         store
             .begin_initialization()
@@ -809,7 +809,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn stale_resume_snapshot_is_rejected_at_publication_boundary() {
         let dir = tempfile::tempdir().unwrap();
-        let store = state::prepare_snapshot_fixture(dir.path());
+        let store = state::prepare_snapshot_fixture(&dir);
         let original = serde_json::json!({
             "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline"
         })
