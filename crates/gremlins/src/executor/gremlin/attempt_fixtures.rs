@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use super::{Gremlin, ACTIVE_INVOCATIONS, CLOSED_SLOT, FINISHED_SLOT};
 use crate::executor::state::{
     self,
-    contracts::{AppendSlot, ArtifactRead, CheckpointWrite, StateStore},
+    contracts::{AppendSlot, CheckpointWrite, StateStore},
     TerminalObservation,
 };
 
@@ -551,43 +551,5 @@ impl Attempt {
 impl Gremlin {
     pub(in crate::executor) fn assert_attempt(&self, attempt: &Attempt) {
         attempt.assert_worker_backing(self.state.as_ref());
-    }
-
-    pub(in crate::executor) fn bind_aborted_branch_publication(
-        &self,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let store = self.state.clone();
-        async move {
-            super::publish_outputs(
-                store.as_ref(),
-                super::PublicationBatch::Branch(vec![(
-                    "artifact://branch/out".into(),
-                    "artifact://out".into(),
-                    "https://output".into(),
-                )]),
-                &[],
-                None,
-            )
-            .await
-            .unwrap();
-        }
-    }
-
-    pub(in crate::executor) fn bind_aborted_branch_assertion(
-        &self,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let store = self.state.clone();
-        async move {
-            assert_eq!(
-                super::history::materialize(store.as_ref())["cursor"]["done"],
-                false
-            );
-            assert!(
-                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                    .data_uri("artifact://branch/out")
-                    .await
-                    .is_err()
-            );
-        }
     }
 }

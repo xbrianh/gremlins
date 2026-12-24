@@ -6,7 +6,7 @@ use super::discovery;
 use crate::artifacts::uri::Uri;
 use crate::executor::state;
 use crate::executor::state::contracts::{
-    ArtifactRead, CheckpointVersion, CheckpointWrite, StateError, StateStore,
+    ArtifactRead, CheckpointVersion, CheckpointWrite, StateStore,
 };
 use crate::test_support::with_sandbox;
 use serde_json::{Map, Value};
@@ -203,35 +203,6 @@ fn prepared_binding_namespace_owns_bindings_and_accepts_caller_checkpoint() {
                         ("artifact://ignored".into(), "opaque:base".into()),
                     ])
                 );
-                let checkpoint = serde_json::json!({"id": "caller-chosen", "custom": [1, 2, 3]});
-                let initialization = destination.begin_initialization().unwrap();
-                assert!(matches!(
-                    initialization.read_checkpoint(),
-                    Err(StateError::Io(error))
-                        if error.kind() == std::io::ErrorKind::NotFound
-                ));
-                initialization
-                    .install(&serde_json::to_vec(&checkpoint).unwrap())
-                    .unwrap();
-                let initialization = destination.begin_initialization().unwrap();
-                let first = initialization.read_checkpoint().unwrap();
-                let mut expected = first.decode_object().unwrap();
-                assert_eq!(expected, checkpoint.as_object().unwrap().clone());
-                expected.insert("protected".into(), serde_json::json!({"next": true}));
-                let mut bytes = serde_json::to_vec_pretty(&expected).unwrap();
-                bytes.push(b'\n');
-                initialization.install(&bytes).unwrap();
-                let destination: Box<dyn StateStore + Send + Sync> = destination;
-                let installed = destination.read_checkpoint().unwrap();
-                assert_eq!(installed.bytes(), bytes);
-                assert_eq!(installed.decode_object().unwrap(), expected);
-                assert_eq!(
-                    destination
-                        .replace_checkpoint(first.version(), first.bytes())
-                        .unwrap(),
-                    CheckpointWrite::Conflict
-                );
-                assert_eq!(destination.read_checkpoint().unwrap().bytes(), bytes);
             }
         });
     });

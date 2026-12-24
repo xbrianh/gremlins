@@ -19,7 +19,6 @@ use std::sync::{Arc, OnceLock, RwLock};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-use super::contracts::EditableCheckpoint;
 use super::contracts::{StateError, StateStore};
 use super::filesystem::FileSystemStateStore;
 
@@ -62,12 +61,6 @@ pub(in crate::executor::ownership) enum StoreResolution<'a> {
     Default(DefaultStoreFamily<'a>),
 }
 
-pub(in crate::executor::ownership) enum EditResolution<'a> {
-    #[cfg(test)]
-    Resolved(Option<Box<dyn EditableCheckpoint>>),
-    Default(DefaultEditFamily<'a>),
-}
-
 pub(in crate::executor::ownership) fn resolve_store(
     id: &str,
 ) -> Result<StoreResolution<'_>, StateError> {
@@ -80,18 +73,6 @@ pub(in crate::executor::ownership) fn resolve_store(
     Ok(StoreResolution::Default(DefaultStoreFamily(id)))
 }
 
-pub(in crate::executor::ownership) fn resolve_edit(
-    id: &str,
-) -> Result<EditResolution<'_>, StateError> {
-    #[cfg(test)]
-    if let Some(owned) = open_registered(id) {
-        return Ok(EditResolution::Resolved(
-            owned?.and_then(FileSystemStateStore::into_checkpoint_edit),
-        ));
-    }
-    Ok(EditResolution::Default(DefaultEditFamily(id)))
-}
-
 /// A single-use default request bound to the resolver's borrowed storage key.
 pub(in crate::executor::ownership) struct DefaultStoreFamily<'a>(&'a str);
 
@@ -100,19 +81,6 @@ impl DefaultStoreFamily<'_> {
         self,
     ) -> Result<Box<dyn Iterator<Item = FamilyObservation>>, StateError> {
         family_observations(self.0)
-    }
-}
-
-/// Editable requests cannot be upgraded to a store capability.
-pub(in crate::executor::ownership) struct DefaultEditFamily<'a>(&'a str);
-
-impl DefaultEditFamily<'_> {
-    pub(in crate::executor::ownership) fn candidates(
-        self,
-    ) -> Result<Box<dyn Iterator<Item = EditObservation>>, StateError> {
-        Ok(Box::new(family_observations(self.0)?.map(
-            |(key, raw, location)| (key, raw, EditLocation(location.path)),
-        )))
     }
 }
 
@@ -191,18 +159,6 @@ impl FamilyLocation {
     #[cfg(test)]
     pub(super) fn into_path(self) -> PathBuf {
         self.path
-    }
-}
-
-pub(in crate::executor::ownership) type EditObservation =
-    (String, Map<String, Value>, EditLocation);
-
-pub(in crate::executor::ownership) struct EditLocation(PathBuf);
-impl EditLocation {
-    pub(in crate::executor::ownership) fn into_edit(
-        self,
-    ) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
-        Ok(FileSystemStateStore::checkpoint_edit(self.0))
     }
 }
 

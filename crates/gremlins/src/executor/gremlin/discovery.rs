@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::executor::state::{
     self,
-    contracts::{EditableCheckpoint, StateError, StateStore},
+    contracts::{StateError, StateStore},
 };
 
 type Store = Box<dyn StateStore + Send + Sync>;
@@ -109,20 +109,6 @@ pub(super) fn optional(id: &str) -> Result<Option<Store>, StateError> {
             winner(id, request.candidates()?)
                 .map(|location| location.into_store())
                 .transpose()
-        }
-    }
-}
-
-pub(super) fn editable(id: &str) -> Result<Option<Box<dyn EditableCheckpoint>>, StateError> {
-    match state::resolve_edit(id)? {
-        #[cfg(test)]
-        state::EditResolution::Resolved(edit) => Ok(edit),
-        state::EditResolution::Default(request) => {
-            super::check_gremlin_id(id)?;
-            match winner(id, request.candidates()?) {
-                Some(location) => location.into_edit(),
-                None => Ok(None),
-            }
         }
     }
 }

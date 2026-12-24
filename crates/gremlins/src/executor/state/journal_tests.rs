@@ -83,13 +83,8 @@ fn append_lands_only_with_its_checkpoint() {
             .unwrap(),
         CheckpointWrite::Applied
     );
-    let observation = sibling.observe_checkpoint().unwrap();
-    assert_eq!(observation.checkpoint().bytes(), br#"{"n":2}"#);
-    assert_eq!(
-        observation.read_prefix(JOURNAL_SLOT, 7).unwrap(),
-        b"winner\n"
-    );
-    drop(observation);
+    assert_eq!(sibling.read_checkpoint().unwrap().bytes(), br#"{"n":2}"#);
+    assert_eq!(JOURNAL_SLOT.read_prefix(&sibling, 7).unwrap(), b"winner\n");
     let stream = store
         .read_stream(journal_name(JOURNAL_SLOT).unwrap(), 0..u64::MAX)
         .unwrap();

@@ -82,30 +82,6 @@ pub(in crate::executor) fn block_checkpoint_writes(id: &str) -> impl Drop {
 }
 
 /// Hold run `id`'s artifact registry so publications block before commit.
-pub(in crate::executor) fn hold_registry(id: &str) -> impl Drop {
-    struct Held(#[allow(dead_code)] std::fs::File);
-    impl Drop for Held {
-        fn drop(&mut self) {}
-    }
-    Held(super::durable::acquire_lock(&selected(id).registry_path()).unwrap())
-}
-
-/// Whether run `id` holds a prepared but uncommitted artifact publication.
-pub(in crate::executor) fn publication_staged(id: &str) -> bool {
-    let artifacts = selected(id).artifact_dir();
-    match std::fs::read_dir(artifacts) {
-        Ok(entries) => entries.into_iter().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("publication-")
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => panic!("read artifact staging: {error}"),
-    }
-}
-
 fn name(object: StoredObject) -> Result<String, StateError> {
     Ok(match object {
         StoredObject::Diagnostic(suffix) => {

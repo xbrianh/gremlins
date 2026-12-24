@@ -1,10 +1,11 @@
-//! Explicit binding publication policy over one protected destination observation.
+//! Binding publication policy over conditional registry and checkpoint writes.
 use super::artifact_reads::{merge_outputs, OUTPUTS};
 use crate::artifacts::uri::Uri;
 use crate::executor::state;
 use serde_json::{Map, Value};
 use state::contracts::{
-    place_captured_binding, DuplicateArtifact, LockedRegistry, StateError, StateStore,
+    place_captured_binding, CheckpointSnapshot, CheckpointWrite, DuplicateArtifact, StateError,
+    StateStore,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -44,22 +45,49 @@ async fn register_placed(
     key: String,
     placed: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    store
-        .reserve_checkpoint_writer()
-        .await?
-        .submit(move |destination, lease| {
-            let (mut base, checkpoint, guard) = destination.lock_registry(lease)?;
-            merge_outputs(&checkpoint, &mut base);
-            if let Some(existing) = base.get(&key) {
-                if existing != &placed && guard.same_payload_slot(existing, &placed) {
-                    base.remove(&key);
-                }
-            }
-            insert(&mut base, &key, placed)?;
-            install(base, checkpoint, guard)
-        })
-        .await?;
-    Ok(())
+    Ok(edit_bindings(store, &key, &placed).await?)
+}
+
+/// Insert one binding, then bring the checkpoint's published outputs in line.
+async fn edit_bindings(store: &dyn StateStore, key: &str, binding: &str) -> Result<(), StateError> {
+    let base = loop {
+        let (observed, checkpoint) = store.checked_binding_inputs().await?;
+        let mut base = observed.clone();
+        merge_outputs(&checkpoint, &mut base);
+        insert(&mut base, key, binding.to_owned())?;
+        if store.replace_registry(&observed, &base).await? == CheckpointWrite::Applied {
+            break base;
+        }
+    };
+    align_checkpoint(store, &base)
+}
+
+/// Point the checkpoint's published outputs at `base`, retrying on a concurrent change.
+fn align_checkpoint(
+    store: &dyn StateStore,
+    base: &HashMap<String, String>,
+) -> Result<(), StateError> {
+    loop {
+        let Some(snapshot) = optional_checkpoint(store)? else {
+            return Ok(());
+        };
+        let mut checkpoint = snapshot.decode_object()?;
+        if !align_outputs(&mut checkpoint, base) {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&checkpoint)?;
+        if store.replace_checkpoint(snapshot.version(), &bytes)? == CheckpointWrite::Applied {
+            return Ok(());
+        }
+    }
+}
+
+fn optional_checkpoint(store: &dyn StateStore) -> Result<Option<CheckpointSnapshot>, StateError> {
+    match store.read_checkpoint() {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(in crate::executor) async fn prepare_binding_namespace(
@@ -72,12 +100,9 @@ pub(in crate::executor) async fn prepare_binding_namespace(
     let staged = super::FINISHED_SLOT
         .stage_binding_namespace(source, name, bindings)
         .await?;
-    Ok(staged
-        .submit(move |bindings, destination, lease| {
-            let (_base, checkpoint, guard) = destination.lock_registry(lease)?;
-            install(bindings, checkpoint, guard)
-        })
-        .await?)
+    let (base, _) = staged.checked_binding_inputs().await?;
+    align_checkpoint(staged.as_ref(), &base)?;
+    Ok(staged)
 }
 
 #[cfg(test)]
@@ -86,19 +111,7 @@ pub(in crate::executor) async fn bind(
     key: &str,
     binding: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let key = key.to_owned();
-    let binding = binding.to_owned();
-    store
-        .reserve_checkpoint_writer()
-        .await?
-        .submit(move |destination, lease| {
-            let (mut base, checkpoint, guard) = destination.lock_registry(lease)?;
-            merge_outputs(&checkpoint, &mut base);
-            insert(&mut base, &key, binding)?;
-            install(base, checkpoint, guard)
-        })
-        .await?;
-    Ok(())
+    Ok(edit_bindings(store, key, binding).await?)
 }
 
 fn insert(
@@ -125,23 +138,20 @@ fn insert(
     Ok(())
 }
 
-fn install(
-    base: HashMap<String, String>,
-    mut checkpoint: Map<String, Value>,
-    guard: Box<dyn LockedRegistry + '_>,
-) -> Result<(), StateError> {
-    let checkpoint =
-        if let Some(outputs) = checkpoint.get_mut(OUTPUTS).and_then(Value::as_object_mut) {
-            for (key, value) in outputs {
-                *value = base
-                    .get(key)
-                    .cloned()
-                    .map(Value::String)
-                    .unwrap_or(Value::Null);
-            }
-            Some(checkpoint)
-        } else {
-            None
-        };
-    guard.install(base, checkpoint)
+/// Point each published output at its registry binding; report whether any changed.
+fn align_outputs(checkpoint: &mut Map<String, Value>, base: &HashMap<String, String>) -> bool {
+    let Some(outputs) = checkpoint.get_mut(OUTPUTS).and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for (key, value) in outputs {
+        let aligned = base
+            .get(key)
+            .cloned()
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        changed |= *value != aligned;
+        *value = aligned;
+    }
+    changed
 }

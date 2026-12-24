@@ -7,8 +7,8 @@ use crate::executor::state::{
     self,
     contracts::{
         CheckpointRecovery, CheckpointWrite, DurableCheckpointReplacement, DurableWrite,
-        ImmutableEntry, LockedNamespace, PendingRecovery, RecoverySettlement, ReservedDeletion,
-        StateError, StateStore,
+        ImmutableEntry, PendingRecovery, RecoverySettlement, ReservedDeletion, StateError,
+        StateStore,
     },
 };
 
@@ -127,14 +127,6 @@ impl super::Gremlin {
         };
         store.settle_recovery(settlement(pending)?)?;
         Ok(CheckpointRecovery::Recovered)
-    }
-
-    /// Recover, then capture the backing as a successor source.
-    pub(in crate::executor) async fn acquire_namespace(
-        store: &dyn StateStore,
-    ) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
-        Self::recover_checkpoint(store)?;
-        store.lock_namespace().await
     }
 }
 

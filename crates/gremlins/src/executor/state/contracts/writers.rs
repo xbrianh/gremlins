@@ -1,5 +1,5 @@
 //! Shared registration and cancellation admission for blocking state writers.
-use super::{CancellationToken, CheckpointDestination, StateError};
+use super::StateError;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -75,20 +75,6 @@ pub struct BlockingWriters {
 /// Opaque cancellation admission for one registered blocking job.
 pub struct WriterLease(tokio::sync::oneshot::Sender<()>);
 
-impl WriterLease {
-    /// Check calling-future abandonment first, then optional execution cancellation.
-    pub fn check(&self, cancellation: &Option<CancellationToken>) -> Result<(), StateError> {
-        check_writer(self)?;
-        if cancellation
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            return Err(StateError::Other("stage publication cancelled".into()));
-        }
-        Ok(())
-    }
-}
-
 pub(in crate::executor::ownership::state) fn check_writer(
     lease: &WriterLease,
 ) -> Result<(), StateError> {
@@ -103,28 +89,6 @@ pub(in crate::executor::ownership::state) fn live_test_lease(
 ) -> (WriterLease, tokio::sync::oneshot::Receiver<()>) {
     let (lease, owner) = tokio::sync::oneshot::channel();
     (WriterLease(lease), owner)
-}
-
-/// Single-use authority on an exact backing, already included in its drain group.
-/// Dropping without submission abandons the destination and releases registration.
-pub struct RegisteredCheckpointWriter {
-    destination: Box<dyn CheckpointDestination>,
-    permit: tokio::sync::OwnedRwLockReadGuard<()>,
-}
-
-impl RegisteredCheckpointWriter {
-    pub(in crate::executor) async fn submit(
-        self,
-        job: impl FnOnce(&dyn CheckpointDestination, &WriterLease) -> Result<(), StateError>
-            + Send
-            + 'static,
-    ) -> Result<(), StateError> {
-        let Self {
-            destination,
-            permit,
-        } = self;
-        spawn(permit, move |lease| job(destination.as_ref(), lease)).await
-    }
 }
 
 struct BlockingJob<W> {
@@ -163,18 +127,6 @@ async fn spawn<R: Send + 'static>(
 }
 
 impl BlockingWriters {
-    /// Register the owned exact destination before any blocking-pool queueing.
-    pub async fn reserve(
-        &self,
-        destination: Box<dyn CheckpointDestination>,
-    ) -> RegisteredCheckpointWriter {
-        let permit = self.register().await;
-        RegisteredCheckpointWriter {
-            destination,
-            permit,
-        }
-    }
-
     pub(in crate::executor::ownership::state) async fn run<R: Send + 'static>(
         &self,
         write: impl FnOnce(&WriterLease) -> Result<R, StateError> + Send + 'static,

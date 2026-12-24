@@ -1,22 +1,21 @@
 //! Filesystem-backed state storage and attempt lifecycle.
 use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
+use super::contracts::DeletionCandidate;
 use super::contracts::{
     check_writer, BindingInputs, BlockingWriters, FileMetadataAccess, MetadataObservation,
     PayloadAccess, PayloadObservation, WriterLease,
 };
 use super::contracts::{
-    validate_replacements, BindingSelection, CheckpointAppend, CheckpointInitialization,
-    CheckpointObservation, CheckpointReplacement, CheckpointSnapshot, CheckpointVersion,
-    CheckpointWrite, DurableCheckpointReplacement, DurableWrite, LockedNamespace,
-    NamespaceCompanions, PendingRecovery, RecoverySettlement, RegisteredCheckpointWriter,
-    ReservedStream, StateError, StateStore, StreamChunk, StreamWriter,
+    validate_replacements, BindingSelection, CheckpointAppend, CheckpointReplacement,
+    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
+    DurableWrite, NamespaceCompanions, PendingRecovery, RecoverySettlement, StateError, StateStore,
+    StreamChunk, StreamWriter,
 };
-use super::contracts::{DeletionCandidate, EditableCheckpoint, ProtectedCheckpointEdit};
+use super::durable::resume_write_failure;
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
     strip_attempt_suffix, RemoveOnDrop,
 };
-use super::durable::{acquire_lock_async, resume_write_failure};
 #[cfg(test)]
 use super::durable::{blob_fault, BlobFault, BlobOperation};
 use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
@@ -200,24 +199,8 @@ impl FileSystemStateStore {
             family: (!ephemeral).then(|| gremlin_id.to_owned()),
             root,
         };
-        let initialization = store.begin_initialization()?;
-        initialization.install(&serde_json::to_vec(initial)?)?;
+        durable_replace(&store.state_file(), &serde_json::to_vec(initial)?)?;
         Ok(store)
-    }
-
-    pub(super) fn checkpoint_edit(path: PathBuf) -> Option<Box<dyn EditableCheckpoint>> {
-        let store = Self {
-            writers: Default::default(),
-            root: StateRoot::Path(path),
-            family: None,
-        };
-        store.into_checkpoint_edit()
-    }
-
-    pub(super) fn into_checkpoint_edit(self) -> Option<Box<dyn EditableCheckpoint>> {
-        self.state_file()
-            .is_file()
-            .then(|| Box::new(self) as Box<dyn EditableCheckpoint>)
     }
 
     /// A private temporary backing seeded with `{}`, removed with its last clone.
@@ -273,11 +256,15 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
-    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError> {
-        Ok(Box::new(FileSystemInitialization {
-            store: self,
-            _lock: acquire_lock(&self.state_file())?,
-        }))
+    fn create_checkpoint(&self, bytes: &[u8]) -> Result<CheckpointWrite, StateError> {
+        let _: Map<String, Value> = serde_json::from_slice(bytes)?;
+        let path = self.state_file();
+        let _lock = acquire_lock(&path)?;
+        if path.try_exists()? {
+            return Ok(CheckpointWrite::Conflict);
+        }
+        durable_replace(&path, bytes)?;
+        Ok(CheckpointWrite::Applied)
     }
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         validate_blob_write_name(name)?;
@@ -312,15 +299,6 @@ impl StateStore for FileSystemStateStore {
         #[cfg(test)]
         super::terminal_fixture::observe_drain(self.root.path());
         self.writers.drain().await;
-    }
-
-    async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError> {
-        let destination = Self {
-            root: self.root.clone(),
-            family: self.family.clone(),
-            writers: self.writers.clone(),
-        };
-        Ok(self.writers.reserve(Box::new(destination)).await)
     }
 
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
@@ -361,13 +339,6 @@ impl StateStore for FileSystemStateStore {
         self.append_checkpoint_locked(append)?;
         durable_replace(&path, replacement)?;
         Ok(CheckpointWrite::Applied)
-    }
-
-    fn observe_checkpoint(&self) -> Result<Box<dyn CheckpointObservation + '_>, StateError> {
-        Ok(Box::new(FileSystemObservation {
-            source: self,
-            checkpoint: self.read_checkpoint()?,
-        }))
     }
 
     fn replace_checkpoint_durably(
@@ -553,7 +524,7 @@ impl StateStore for FileSystemStateStore {
         name: &str,
         remove_blob: &str,
         bindings: HashMap<String, String>,
-    ) -> Result<super::contracts::StagedBindingNamespace, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
         super::validate_namespace_key(name)?;
         validate_blob_write_name(remove_blob)?;
         let source = Self {
@@ -597,141 +568,46 @@ impl StateStore for FileSystemStateStore {
             })
             .await?;
         let bindings = source.seed_binding_registry(&child, bindings)?;
-        let writer = child.reserve_checkpoint_writer().await?;
+        durable_replace(&child.registry_path(), &super::encode_registry(bindings)?)?;
         child.writers = Default::default();
-        Ok(super::contracts::StagedBindingNamespace::new(
-            bindings,
-            writer,
-            Box::new(child),
-        ))
+        Ok(Box::new(child))
     }
 
-    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError> {
-        let lock = acquire_lock_async(&self.state_file(), Arc::new(self.root.clone())).await?;
-        let checkpoint = self.read_checkpoint()?;
-        Ok(Box::new(FileSystemNamespace {
-            source: self,
-            _lock: lock,
-            checkpoint,
-        }))
-    }
-
-    fn deletion_candidates(
+    async fn replace_registry(
         &self,
-    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_> {
-        self.deletions()
+        expected: &HashMap<String, String>,
+        registry: &HashMap<String, String>,
+    ) -> Result<CheckpointWrite, StateError> {
+        let path = self.registry_path();
+        let expected = expected.clone();
+        let bytes = super::encode_registry(registry.clone())?;
+        let root = self.root.clone();
+        self.writers
+            .run(move |lease| {
+                let _root = root;
+                let _lock = acquire_lock(&path)?;
+                if super::artifacts::read_base_registry(&path)? != expected {
+                    return Ok(CheckpointWrite::Conflict);
+                }
+                check_writer(lease)?;
+                durable_replace(&path, &bytes)?;
+                Ok(CheckpointWrite::Applied)
+            })
+            .await
     }
 
-    fn state_uri_display(&self) -> String {
-        self.root.path().display().to_string()
-    }
-
-    fn artifact_uri_display(&self) -> String {
-        self.artifact_dir().display().to_string()
-    }
-
-    fn blob_uri_display(&self, name: &str) -> String {
-        self.root.path().join(name).display().to_string()
-    }
-}
-
-impl EditableCheckpoint for FileSystemStateStore {
-    fn read_snapshot(&self) -> Result<CheckpointSnapshot, StateError> {
-        self.read_checkpoint()
-    }
-
-    fn begin_edit(&self) -> Result<Box<dyn ProtectedCheckpointEdit + '_>, StateError> {
-        let path = self.state_file();
-        let lock = acquire_lock(&path)?;
-        let bytes = std::fs::read_to_string(&path)?.into_bytes();
-        Ok(Box::new(FileSystemCheckpointEdit {
-            path,
-            _lock: lock,
-            checkpoint: CheckpointSnapshot::from_bytes(bytes),
-        }))
-    }
-}
-
-struct FileSystemCheckpointEdit {
-    path: PathBuf,
-    _lock: std::fs::File,
-    checkpoint: CheckpointSnapshot,
-}
-
-impl ProtectedCheckpointEdit for FileSystemCheckpointEdit {
-    fn snapshot(&self) -> &CheckpointSnapshot {
-        &self.checkpoint
-    }
-
-    fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
-        let _: Map<String, Value> = serde_json::from_slice(bytes)?;
-        super::durable::atomic_write_bytes(&self.path, bytes)
-    }
-}
-
-struct FileSystemInitialization<'a> {
-    store: &'a FileSystemStateStore,
-    _lock: std::fs::File,
-}
-
-impl CheckpointInitialization for FileSystemInitialization<'_> {
-    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
-        self.store.read_checkpoint()
-    }
-
-    fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError> {
-        let _: Map<String, Value> = serde_json::from_slice(bytes)?;
-        durable_replace(&self.store.state_file(), bytes)
-    }
-}
-
-struct FileSystemObservation<'a> {
-    source: &'a FileSystemStateStore,
-    checkpoint: CheckpointSnapshot,
-}
-
-impl CheckpointObservation for FileSystemObservation<'_> {
-    fn checkpoint(&self) -> &CheckpointSnapshot {
-        &self.checkpoint
-    }
-
-    fn read_prefix(&self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError> {
-        let name = history::journal_name(slot)?;
-        if end == 0 {
-            return Ok(Vec::new());
-        }
-        Ok(self.source.read_stream(name, 0..end)?.bytes)
-    }
-}
-
-/// One source's physical exclusion, retained through staging and final selection.
-struct FileSystemNamespace<'a> {
-    source: &'a FileSystemStateStore,
-    _lock: std::fs::File,
-    checkpoint: CheckpointSnapshot,
-}
-
-#[async_trait::async_trait]
-impl LockedNamespace for FileSystemNamespace<'_> {
-    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
-        Ok(self.checkpoint.clone())
-    }
-
-    fn read_prefix(&mut self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError> {
-        let name = history::journal_name(slot)?;
-        if end == 0 {
-            return Ok(Vec::new());
-        }
-        Ok(self.source.read_stream(name, 0..end)?.bytes)
+    async fn stage_payloads(&self, sources: &[String]) -> Result<Vec<String>, StateError> {
+        self.copy_payloads(sources).await
     }
 
     async fn publish_successor(
-        self: Box<Self>,
+        &self,
+        expected: &CheckpointVersion,
         selections: &[BindingSelection],
         checkpoint: &[u8],
         companions: &NamespaceCompanions,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let source = self.source;
+        let source = self;
         serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
         if source.root.is_temp() {
             return Err(Box::new(std::io::Error::new(
@@ -841,12 +717,33 @@ impl LockedNamespace for FileSystemNamespace<'_> {
             durable_replace(&tmp_dir.join("state.json"), checkpoint)?;
         }
 
+        if !source.read_checkpoint()?.version().eq(expected) {
+            return Err("resume conflict: state changed since planning".into());
+        }
         std::fs::rename(&tmp_dir, &child_dir)?;
         Ok(Box::new(FileSystemStateStore {
             writers: Default::default(),
             root: StateRoot::Path(child_dir),
             family: Some(gremlin_id),
         }))
+    }
+
+    fn deletion_candidates(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_> {
+        self.deletions()
+    }
+
+    fn state_uri_display(&self) -> String {
+        self.root.path().display().to_string()
+    }
+
+    fn artifact_uri_display(&self) -> String {
+        self.artifact_dir().display().to_string()
+    }
+
+    fn blob_uri_display(&self, name: &str) -> String {
+        self.root.path().join(name).display().to_string()
     }
 }
 
@@ -1051,36 +948,6 @@ mod replacement_durability_tests {
         })
         .await
         .unwrap()
-    }
-
-    #[tokio::test]
-    async fn cancelled_hidden_registry_write_keeps_storage_until_drained() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = FileSystemStateStore::from_path(directory.path().join("source-0001"));
-        let hidden = source
-            .hidden_fork(&directory.path().join("source-0002"))
-            .unwrap();
-        let path = hidden.root_dir().to_owned();
-        let writers = source.writers.clone();
-        drop(source);
-        let lock = acquire_lock(&hidden.registry_path()).unwrap();
-        let started = super::super::durable::signal_lock_attempt(&hidden.registry_path());
-        let mut write = Box::pin(
-            hidden.install_hidden_registry(std::collections::HashMap::from([(
-                "artifact:///result".into(),
-                "unused".into(),
-            )])),
-        );
-        assert!(futures::poll!(write.as_mut()).is_pending());
-        started.await.unwrap();
-        drop(write);
-        drop(hidden);
-        assert!(path.is_dir());
-        let mut drain = Box::pin(writers.drain());
-        assert!(futures::poll!(drain.as_mut()).is_pending());
-        drop(lock);
-        drain.await;
-        assert!(!path.exists());
     }
 
     #[tokio::test]
@@ -1349,8 +1216,10 @@ mod namespace_deletion_tests {
         copies: Vec<NamespaceCopySlot>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         let companions = NamespaceCompanions::new(None, None, copies);
-        let locked = store.lock_namespace().await.unwrap();
-        locked.publish_successor(&[], b"{}", &companions).await
+        let expected = store.read_checkpoint().unwrap();
+        store
+            .publish_successor(expected.version(), &[], b"{}", &companions)
+            .await
     }
 
     #[test]
@@ -1448,9 +1317,9 @@ mod namespace_deletion_tests {
                     b"definition".to_vec(),
                 );
                 let companions = NamespaceCompanions::new(None, Some(assigned), Vec::new());
-                let locked = store.lock_namespace().await.unwrap();
-                let successor = locked
-                    .publish_successor(&[], b"{}", &companions)
+                let expected = store.read_checkpoint().unwrap();
+                let successor = store
+                    .publish_successor(expected.version(), &[], b"{}", &companions)
                     .await
                     .unwrap();
                 assert_eq!(successor.read_checkpoint().unwrap().bytes(), b"{}");
@@ -1489,9 +1358,9 @@ mod namespace_deletion_tests {
                 let selections = ["payload", "alias", "external"]
                     .map(|key| BindingSelection::Base { key: key.into() });
                 let companions = NamespaceCompanions::new(None, None, Vec::new());
-                let locked = store.lock_namespace().await.unwrap();
-                locked
-                    .publish_successor(&selections, b"{}", &companions)
+                let expected = store.read_checkpoint().unwrap();
+                store
+                    .publish_successor(expected.version(), &selections, b"{}", &companions)
                     .await
                     .unwrap();
                 std::fs::write(&payload, b"changed").unwrap();
@@ -1534,17 +1403,8 @@ mod namespace_deletion_tests {
                     .stage_binding_namespace("gr-aliased-child", "finished", bindings)
                     .await
                     .unwrap();
-                let relocated = Arc::new(std::sync::Mutex::new(HashMap::new()));
-                let captured = relocated.clone();
-                staged
-                    .submit(move |bindings, _, _| {
-                        *captured.lock().unwrap() = bindings;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
                 std::fs::write(&payload, b"changed").unwrap();
-                let relocated = relocated.lock().unwrap().clone();
+                let relocated = staged.checked_binding_inputs().await.unwrap().0;
                 assert_eq!(relocated["alias"], relocated["payload"]);
                 assert_eq!(std::fs::read(&relocated["payload"]).unwrap(), b"inherited");
                 assert_eq!(relocated["external"], binding(&external));

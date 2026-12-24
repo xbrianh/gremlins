@@ -1,18 +1,14 @@
 //! Artifact file probes and filesystem registry, localization, and fork seeding.
 use super::contracts::check_writer;
 use super::contracts::{is_file_artifact, storage_work_scope, submit_blocking};
-use super::contracts::{
-    BindingSelection, LockedRegistry, MissingArtifact, RegistryObservation, StateError, StateStore,
-    WriterLease,
-};
-use super::durable::{acquire_lock, durable_replace, read_optional_bytes};
+use super::contracts::{BindingSelection, MissingArtifact, StateError};
+use super::durable::{durable_replace, read_optional_bytes};
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-/// Decode the base bindings under the destination's registry writer lock.
 pub(super) fn read_base_registry(path: &Path) -> Result<HashMap<String, String>, StateError> {
     decode_base_registry(read_optional_bytes(path)?.as_deref())
 }
@@ -24,13 +20,6 @@ pub(super) fn decode_base_registry(
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_default())
-}
-
-fn read_optional_checkpoint(path: &Path) -> Result<Map<String, Value>, StateError> {
-    match read_optional_bytes(path)? {
-        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        None => Ok(Map::new()),
-    }
 }
 
 pub(super) async fn read_bound_path_bytes(
@@ -120,63 +109,6 @@ impl ArtifactSource {
             }
         }
         Ok(Some(checked))
-    }
-}
-
-struct RegistryGuard<'a> {
-    store: &'a FileSystemStateStore,
-    lease: &'a WriterLease,
-    _registry_lock: std::fs::File,
-    _checkpoint_lock: std::fs::File,
-}
-
-/// Acquire both metadata locks once, then transfer their checked raw inputs.
-pub(super) fn lock_registry<'a>(
-    store: &'a FileSystemStateStore,
-    lease: &'a WriterLease,
-) -> Result<RegistryObservation<'a>, StateError> {
-    check_writer(lease)?;
-    let registry = store.registry_path();
-    if let Some(parent) = registry.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let registry_lock = acquire_lock(&registry)?;
-    let checkpoint_lock = acquire_lock(&store.state_file())?;
-    check_writer(lease)?;
-    let base = read_base_registry(&registry)?;
-    let checkpoint = read_optional_checkpoint(&store.state_file())?;
-    Ok((
-        base,
-        checkpoint,
-        Box::new(RegistryGuard {
-            store,
-            lease,
-            _registry_lock: registry_lock,
-            _checkpoint_lock: checkpoint_lock,
-        }),
-    ))
-}
-
-impl LockedRegistry for RegistryGuard<'_> {
-    fn same_payload_slot(&self, existing: &str, placed: &str) -> bool {
-        existing == placed
-    }
-
-    fn install(
-        self: Box<Self>,
-        base: HashMap<String, String>,
-        checkpoint: Option<Map<String, Value>>,
-    ) -> Result<(), StateError> {
-        let registry = super::encode_registry(base)?;
-        let checkpoint = checkpoint
-            .map(|image| serde_json::to_vec(&image))
-            .transpose()?;
-        check_writer(self.lease)?;
-        durable_replace(&self.store.registry_path(), &registry)?;
-        if let Some(checkpoint) = checkpoint {
-            durable_replace(&self.store.state_file(), &checkpoint)?;
-        }
-        Ok(())
     }
 }
 
@@ -345,21 +277,6 @@ impl FileSystemStateStore {
         Ok(data)
     }
 
-    /// Publish only the selected registry into a fresh hidden destination.
-    pub(super) async fn install_hidden_registry(
-        &self,
-        selected: HashMap<String, String>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let writer = self.reserve_checkpoint_writer().await?;
-        writer
-            .submit(move |destination, lease| {
-                let (_, _, guard) = destination.lock_registry(lease)?;
-                guard.install(selected, None)
-            })
-            .await?;
-        Ok(())
-    }
-
     /// Resolve ordered physical selections and relocate local payloads into the
     /// hidden child, with bindings pointing at its final artifact directory.
     pub(super) async fn seed_fork_registry_selections(
@@ -417,6 +334,10 @@ impl FileSystemStateStore {
                 Ok(selected_registry)
             })
             .await?;
-        child.install_hidden_registry(selected_registry).await
+        durable_replace(
+            &child.registry_path(),
+            &super::encode_registry(selected_registry)?,
+        )?;
+        Ok(())
     }
 }

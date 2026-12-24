@@ -371,25 +371,28 @@ impl Gremlin {
                 .map_err(|e| RunError::Message(e.to_string()))?,
         );
 
+        let failed = |e: &dyn std::fmt::Display| {
+            RunError::Message(format!("failed to write child state: {e}"))
+        };
+        let existing = forked_store.read_checkpoint().ok();
+        if let Some(destination) = existing
+            .as_ref()
+            .and_then(|snapshot| snapshot.decode_object().ok())
         {
-            let initialization = forked_store
-                .begin_initialization()
-                .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
-            if let Ok(destination) = initialization
-                .read_checkpoint()
-                .and_then(|snapshot| snapshot.decode_object())
-            {
-                for field in ["definition_revision", "definition_history"] {
-                    if let Some(value) = destination.get(field).filter(|value| !value.is_null()) {
-                        child.insert(field.into(), value.clone());
-                    }
+            for field in ["definition_revision", "definition_history"] {
+                if let Some(value) = destination.get(field).filter(|value| !value.is_null()) {
+                    child.insert(field.into(), value.clone());
                 }
             }
-            let bytes = serde_json::to_vec(&child)
-                .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
-            initialization
-                .install(&bytes)
-                .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
+        }
+        let bytes = serde_json::to_vec(&child).map_err(|e| failed(&e))?;
+        let written = match &existing {
+            Some(snapshot) => forked_store.replace_checkpoint(snapshot.version(), &bytes),
+            None => forked_store.create_checkpoint(&bytes),
+        }
+        .map_err(|e| failed(&e))?;
+        if written != CheckpointWrite::Applied {
+            return Err(failed(&"checkpoint changed during fork"));
         }
         let forked_store: Box<dyn StateStore + Send + Sync> = forked_store;
         Ok(Arc::from(forked_store))

@@ -76,9 +76,7 @@ mod backend;
 #[cfg(test)]
 use backend::FamilyObservation;
 pub(in crate::executor) use backend::{catalogue_observations, SummaryRoot};
-pub(super) use backend::{
-    create, open_candidates, resolve_edit, resolve_store, EditResolution, StoreResolution,
-};
+pub(super) use backend::{create, open_candidates, resolve_store, StoreResolution};
 mod blob_names;
 mod command_storage;
 #[cfg(test)]
@@ -168,7 +166,7 @@ mod faults;
 mod history;
 #[cfg(test)]
 pub(in crate::executor) use faults::{
-    block_checkpoint_writes, hold_registry, obstruct, publication_staged, Obstruction, StoredObject,
+    block_checkpoint_writes, obstruct, Obstruction, StoredObject,
 };
 #[cfg(test)]
 mod journal_tests;

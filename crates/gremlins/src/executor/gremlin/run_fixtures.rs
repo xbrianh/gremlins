@@ -99,35 +99,23 @@ impl Gremlin {
         self.edit_fixture_checkpoint(&[("attempt", serde_json::json!(""))], &[]);
     }
 
-    pub(in crate::executor) async fn arrange_cancelled_checkpoint_writer(
+    /// Abandon a binding-namespace copy paused inside the store's writer group.
+    pub(in crate::executor) async fn arrange_abandoned_storage_write(
         &self,
-    ) -> (
-        std::sync::mpsc::Sender<()>,
-        std::sync::Arc<std::sync::atomic::AtomicU8>,
-    ) {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        use std::sync::Arc;
-        let writer = self
-            .state
-            .as_ref()
-            .reserve_checkpoint_writer()
-            .await
-            .unwrap();
-        let probe = Arc::new(AtomicU8::new(0));
-        let job_probe = probe.clone();
-        let (entered, started) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let mut write = Box::pin(writer.submit(move |_, _| {
-            job_probe.store(1, Ordering::SeqCst);
-            let _ = entered.send(());
-            wait.recv().unwrap();
-            job_probe.store(2, Ordering::SeqCst);
-            Ok(())
-        }));
-        assert!(futures::poll!(write.as_mut()).is_pending());
-        started.await.unwrap();
+    ) -> crate::executor::state::PreparationCopyBarrier {
+        let child = format!("{}.drain", self.id());
+        let barrier = crate::executor::state::PreparationCopyBarrier::arm_staging(&child);
+        let mut write = Box::pin(super::prepare_binding_namespace(
+            self.state.as_ref(),
+            &child,
+        ));
+        tokio::select! {
+            biased;
+            _ = barrier.entered() => {},
+            _ = &mut write => panic!("namespace copy finished before the barrier"),
+        }
         drop(write);
-        (release, probe)
+        barrier
     }
 
     pub(in crate::executor) fn initialize_run_definition(&self) {

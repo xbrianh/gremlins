@@ -1,5 +1,5 @@
 //! Filesystem discovery, locking, and atomic persistence primitives.
-use super::contracts::{storage_work_scope, submit_blocking, StateError};
+use super::contracts::StateError;
 use crate::config;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -518,18 +518,7 @@ pub(super) fn acquire_lock(sf: &Path) -> Result<File, StateError> {
     Ok(f)
 }
 
-/// Capture the caller's lifetimes before queueing flock, including the backing
-/// owner. An abandoned completion closes its file before releasing those owners.
-pub(super) async fn acquire_lock_async(
-    sf: &Path,
-    owner: std::sync::Arc<dyn Send + Sync>,
-) -> Result<File, StateError> {
-    let sf = sf.to_path_buf();
-    storage_work_scope(owner, submit_blocking(move || acquire_lock(&sf)))
-        .await
-        .map_err(|e| StateError::Io(std::io::Error::other(e.to_string())))?
-}
-
+#[cfg(feature = "store-test-support")]
 pub(super) fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
     Ok(serde_json::from_str(&std::fs::read_to_string(sf)?)?)
 }
@@ -560,17 +549,6 @@ pub(crate) fn resume_write_failure(point: &str) -> std::io::Result<()> {
         )));
     }
     let _ = point;
-    Ok(())
-}
-
-pub(super) fn atomic_write_bytes(sf: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    let name = sf
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state.json");
-    let tmp = sf.with_file_name(format!("{name}.{}.{}.tmp", std::process::id(), rand_hex(8)));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, sf)?;
     Ok(())
 }
 

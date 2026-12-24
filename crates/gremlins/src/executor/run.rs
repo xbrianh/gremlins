@@ -764,22 +764,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_finish_joins_cancelled_output_before_publishing_finished() {
-        use std::sync::atomic::Ordering;
-
+    async fn standalone_finish_joins_abandoned_write_before_publishing_finished() {
         let (_sandbox, mut gremlin) = stage_fixture([]);
         assert!(gremlin.run_log.is_none());
         let view = GremlinView::from(gremlin.id().as_str()).unwrap();
-        let (release, probe) = gremlin.arrange_cancelled_checkpoint_writer().await;
+        let barrier = gremlin.arrange_abandoned_storage_write().await;
         let (exit, accounting) = gremlin.worker_cut(0).await;
         let mut finish = Box::pin(gremlin.finish(Ok(RunCompletion::Exit(0)), exit, accounting));
         assert!(futures::poll!(finish.as_mut()).is_pending());
         assert!(!view.is_finished());
-        assert_eq!(probe.load(Ordering::SeqCst), 1);
-        release.send(()).unwrap();
+        barrier.release();
         finish.await.into_outcome().unwrap();
         assert!(view.is_finished());
-        assert_eq!(probe.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

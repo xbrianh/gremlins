@@ -1551,66 +1551,6 @@ mod accounting_barrier_tests {
     }
 
     #[tokio::test]
-    async fn stop_drains_aborted_branch_publication_before_finished_marker() {
-        let sandbox = crate::test_support::Sandbox::new();
-        let (shutdown, _) = watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
-        let chat_id = registry.reserve_chat_id().await.unwrap();
-        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            &chat_id,
-            &crate::model_uri::ModelURI::parse("openai/true").unwrap(),
-            "helpful",
-            sandbox.path(),
-            &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
-        let id = gremlin.id().to_string();
-        let pin = crate::executor::gremlin::Attempt::select(&id);
-        gremlin.assert_attempt(&pin);
-        let publication = gremlin.bind_aborted_branch_publication();
-        let assert_unpublished = gremlin.bind_aborted_branch_assertion();
-        gremlin
-            .enter_cursor(&[], serde_json::json!({"type":"branch","done":false}))
-            .unwrap();
-        let lock = crate::executor::state::hold_registry(&id);
-        let cancel = crate::clients::CancelToken::new();
-        let _gremlin = registry
-            .register_chat_for_test(gremlin, cancel.clone())
-            .await;
-        let task = tokio::spawn(publication);
-        registry.runs.write().await.get_mut(&id).unwrap().task = Some(task);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !crate::executor::state::publication_staged(&id) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let stopping = registry.stop_run(&id);
-        tokio::pin!(stopping);
-        assert!(futures::poll!(&mut stopping).is_pending());
-        assert!(cancel.is_cancelled());
-        // Cancellation during staging can finish immediately. If the worker
-        // already reached flock, stop must wait until it can unwind.
-        let stopped =
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut stopping).await;
-        if stopped.is_err() {
-            assert!(!pin.has_finished_marker());
-        }
-        // Check cleanup while the lock is still held if stop finished early.
-        if stopped.is_ok() {
-            assert!(!crate::executor::state::publication_staged(&id));
-        }
-        drop(lock);
-        if stopped.is_err() {
-            stopping.await.unwrap();
-        }
-        assert!(pin.has_finished_marker());
-        assert_unpublished.await;
-        assert!(!crate::executor::state::publication_staged(&id));
-    }
-    #[tokio::test]
     async fn stop_joins_producer_before_publishing_terminal() {
         let _sandbox = crate::test_support::Sandbox::new();
         struct OnDrop(Arc<AtomicBool>);

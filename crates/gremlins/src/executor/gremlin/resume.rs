@@ -137,8 +137,8 @@ pub(in crate::executor) async fn publish_rewind(
     checkpoint: &[u8],
     companions: &state::contracts::NamespaceCompanions,
 ) -> Result<Box<dyn state::contracts::StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-    let mut namespace = Gremlin::acquire_namespace(source).await?;
-    let observed = history::locked_planning_projection(namespace.as_mut())?;
+    Gremlin::recover_checkpoint(source)?;
+    let (snapshot, observed) = history::read_planning_pair(source)?;
     if &observed != expected {
         return Err("resume conflict: state changed since planning".into());
     }
@@ -156,8 +156,8 @@ pub(in crate::executor) async fn publish_rewind(
             _ => Some(BindingSelection::Base { key: key.clone() }),
         })
         .collect();
-    namespace
-        .publish_successor(&selections, checkpoint, companions)
+    source
+        .publish_successor(snapshot.version(), &selections, checkpoint, companions)
         .await
 }
 

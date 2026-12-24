@@ -128,11 +128,11 @@ mod projection;
 mod supervisor_fixtures;
 #[cfg(test)]
 pub(crate) mod test_harness;
+#[cfg(test)]
+use progress::commit_entry;
 pub(in crate::executor) use progress::{
     branch_cursor_frame, branch_cursor_path, cursor_frame, sequence_cursor_path,
 };
-#[cfg(test)]
-use progress::{commit_entry, publish_outputs, PublicationBatch};
 #[cfg(test)]
 mod progress_tests;
 #[cfg(not(test))]

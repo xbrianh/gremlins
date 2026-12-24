@@ -4,8 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use super::artifact_reads::{merge_outputs, OUTPUTS};
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{
-    ArtifactRead, CancellationToken, CheckpointAppend, CheckpointDestination, CheckpointSnapshot,
-    DuplicateArtifact, WriterLease,
+    ArtifactRead, CancellationToken, CheckpointAppend, CheckpointSnapshot, DuplicateArtifact,
 };
 use crate::executor::state::now_stamp;
 use futures::future::Either;
@@ -17,19 +16,70 @@ pub(in crate::executor) enum PublicationBatch {
     Branch(Vec<(String, String, String)>),
 }
 
+/// Copy payloads once, then commit their bindings and completion against a fresh
+/// checkpoint, replanning after a concurrent change.
 pub(in crate::executor) async fn publish_outputs(
     store: &dyn StateStore,
-    outputs: PublicationBatch,
+    mut batch: PublicationBatch,
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
 ) -> Result<(), StateError> {
-    let writer = store.reserve_checkpoint_writer().await?;
-    let path = cursor_path.to_vec();
-    writer
-        .submit(move |destination, lease| {
-            publish_sync(lease, destination, outputs, &path, cancellation)
-        })
-        .await
+    let branch = matches!(&batch, PublicationBatch::Branch(_));
+    let outputs = publication_outputs(&mut batch);
+    let sources: Vec<_> = outputs
+        .iter()
+        .map(|(_, _, source)| source.clone())
+        .collect();
+    check_cancelled(&cancellation)?;
+    let destinations = store.stage_payloads(&sources).await?;
+    let targets: Vec<_> = outputs
+        .into_iter()
+        .zip(destinations)
+        .map(|((primary, alias, source), destination)| (primary, alias, source, destination))
+        .collect();
+    loop {
+        let snapshot = store.read_checkpoint()?;
+        let state = snapshot.decode_object()?;
+        if branch && cursor_done(&state, cursor_path) {
+            return Ok(());
+        }
+        let (registry, _) = store.checked_binding_inputs().await?;
+        let (append, bytes) = plan_publication(state, registry, targets.clone(), cursor_path)?;
+        check_cancelled(&cancellation)?;
+        if store.replace_checkpoint_with_append(snapshot.version(), &bytes, &append)?
+            == CheckpointWrite::Applied
+        {
+            return Ok(());
+        }
+    }
+}
+
+fn publication_outputs(batch: &mut PublicationBatch) -> Vec<(String, Option<String>, String)> {
+    let normalize_pairs = |pairs: &mut Vec<(String, String)>| {
+        std::mem::take(pairs)
+            .into_iter()
+            .map(|(key, source)| (key, None, source))
+            .collect::<Vec<_>>()
+    };
+    match batch {
+        PublicationBatch::Primitive(outputs, _checkout) => normalize_pairs(outputs),
+        #[cfg(test)]
+        PublicationBatch::ResolvedPrimitive(outputs) => normalize_pairs(outputs),
+        PublicationBatch::Branch(outputs) => std::mem::take(outputs)
+            .into_iter()
+            .map(|(primary, alias, source)| (primary, Some(alias), source))
+            .collect(),
+    }
+}
+
+fn check_cancelled(cancellation: &Option<CancellationToken>) -> Result<(), StateError> {
+    if cancellation
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
+    {
+        return Err(StateError::Other("stage publication cancelled".into()));
+    }
+    Ok(())
 }
 
 pub(super) fn cursor_done(state: &Map<String, Value>, path: &[String]) -> bool {
@@ -40,53 +90,6 @@ pub(super) fn cursor_done(state: &Map<String, Value>, path: &[String]) -> bool {
         .and_then(|frame| frame.get("done"))
         .and_then(Value::as_bool)
         == Some(true)
-}
-
-pub(in crate::executor) fn publish_sync(
-    lease: &WriterLease,
-    destination: &dyn CheckpointDestination,
-    mut batch: PublicationBatch,
-    cursor_path: &[String],
-    cancellation: Option<CancellationToken>,
-) -> Result<(), StateError> {
-    let branch = matches!(&batch, PublicationBatch::Branch(_));
-    let normalize_pairs = |pairs: &mut Vec<(String, String)>| {
-        std::mem::take(pairs)
-            .into_iter()
-            .map(|(key, source)| (key, None, source))
-            .collect::<Vec<_>>()
-    };
-    let outputs = match &mut batch {
-        PublicationBatch::Primitive(outputs, _checkout) => normalize_pairs(outputs),
-        #[cfg(test)]
-        PublicationBatch::ResolvedPrimitive(outputs) => normalize_pairs(outputs),
-        PublicationBatch::Branch(outputs) => std::mem::take(outputs)
-            .into_iter()
-            .map(|(primary, alias, source)| (primary, Some(alias), source))
-            .collect(),
-    };
-    let sources: Vec<_> = outputs
-        .iter()
-        .map(|(_, _, source)| source.clone())
-        .collect();
-    let (destinations, locked) = destination.prepare(&sources, lease, &cancellation)?;
-    if destinations.len() != outputs.len() {
-        return Err(StateError::Other(
-            "checkpoint destination count mismatch".into(),
-        ));
-    }
-    let targets = outputs
-        .into_iter()
-        .zip(destinations)
-        .map(|((primary, alias, source), destination)| (primary, alias, source, destination))
-        .collect();
-    let state = locked.read_checkpoint()?;
-    if branch && cursor_done(&state, cursor_path) {
-        return Ok(());
-    }
-    let registry = locked.read_base_registry()?;
-    let (append, bytes) = plan_publication(state, registry, targets, cursor_path)?;
-    locked.install(&append, &bytes)
 }
 
 impl Gremlin {

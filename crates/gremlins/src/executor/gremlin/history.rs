@@ -2,8 +2,7 @@
 use serde_json::{Map, Value};
 
 use crate::executor::state::contracts::{
-    CheckpointAppend, CheckpointObservation, CheckpointSnapshot, LockedNamespace, ReservedStream,
-    StateError, StateStore,
+    CheckpointAppend, CheckpointSnapshot, ReservedStream, StateError, StateStore,
 };
 
 const CHECKPOINT: &str = "progress_history_bytes";
@@ -40,15 +39,11 @@ fn boundary(state: &Map<String, Value>) -> Result<Option<u64>, StateError> {
 pub(in crate::executor) fn read_planning_pair(
     store: &dyn StateStore,
 ) -> Result<(CheckpointSnapshot, Map<String, Value>), StateError> {
-    let (snapshot, mut state, bytes) = {
-        let observation = store.observe_checkpoint()?;
-        let snapshot = observation.checkpoint().clone();
-        let state = snapshot.decode_object()?;
-        let bytes = match replay_boundary(&state)? {
-            Some(end) if end > 0 => observation.read_prefix(ReservedStream::SLOT_0, end)?,
-            _ => Vec::new(),
-        };
-        (snapshot, state, bytes)
+    let snapshot = store.read_checkpoint()?;
+    let mut state = snapshot.decode_object()?;
+    let bytes = match replay_boundary(&state)? {
+        Some(end) => ReservedStream::SLOT_0.read_prefix(store, end)?,
+        None => Vec::new(),
     };
     materialize_bytes(&mut state, &bytes)?;
     Ok((snapshot, state))
@@ -62,25 +57,16 @@ pub(in crate::executor) fn read_planning_state(
 
 /// Observe the same backing without allowing failed provenance to escape.
 pub(in crate::executor) fn materialize(store: &dyn StateStore) -> Map<String, Value> {
-    materialize_observation(store.observe_checkpoint())
-}
-
-pub(super) fn materialize_observation(
-    observation: Result<Box<dyn CheckpointObservation + '_>, StateError>,
-) -> Map<String, Value> {
-    let (mut state, bytes) = {
-        let Ok(observation) = observation else {
-            return Map::new();
-        };
-        let Ok(state) = observation.checkpoint().decode_object() else {
-            return Map::new();
-        };
-        let bytes = replay_boundary(&state).and_then(|boundary| match boundary {
-            Some(end) if end > 0 => observation.read_prefix(ReservedStream::SLOT_0, end),
-            _ => Ok(Vec::new()),
-        });
-        (state, bytes)
+    let Ok(mut state) = store
+        .read_checkpoint()
+        .and_then(|snapshot| snapshot.decode_object())
+    else {
+        return Map::new();
     };
+    let bytes = replay_boundary(&state).and_then(|boundary| match boundary {
+        Some(end) => ReservedStream::SLOT_0.read_prefix(store, end),
+        None => Ok(Vec::new()),
+    });
     if bytes
         .and_then(|bytes| materialize_bytes(&mut state, &bytes))
         .is_err()
@@ -88,20 +74,6 @@ pub(super) fn materialize_observation(
         suppress_failed_replay(&mut state);
     }
     state
-}
-
-/// Protected planning retains the namespace authority for comparison and publication.
-pub(in crate::executor) fn locked_planning_projection(
-    namespace: &mut dyn LockedNamespace,
-) -> Result<Map<String, Value>, StateError> {
-    let snapshot = namespace.read_checkpoint()?;
-    let mut state = snapshot.decode_object()?;
-    let bytes = match replay_boundary(&state)? {
-        Some(end) if end > 0 => namespace.read_prefix(ReservedStream::SLOT_0, end)?,
-        _ => Vec::new(),
-    };
-    materialize_bytes(&mut state, &bytes)?;
-    Ok(state)
 }
 
 #[cfg(test)]

@@ -1,10 +1,10 @@
 use super::{
     discovery, materialize_history, prepare_history_append, prepare_rewind_destination,
-    publication, publish_rewind, read_planning_state, Gremlin,
+    publication, publish_rewind, read_planning_state,
 };
 use crate::executor::state;
 use crate::executor::state::contracts::{
-    CheckpointAppend, CheckpointWrite, LockedNamespace, ReservedStream, StateStore,
+    CheckpointAppend, CheckpointWrite, ReservedStream, StateStore,
 };
 use serde_json::{Map, Value};
 
@@ -96,39 +96,7 @@ impl CommittedHistory {
             expected,
             padded,
         };
-        fixture.verify_original(store).await;
         fixture
-    }
-
-    fn assert_observation(&self, locked: &mut dyn LockedNamespace, prefix: &[u8]) {
-        assert_eq!(locked.read_checkpoint().unwrap().bytes(), self.raw);
-        assert_eq!(
-            locked
-                .read_prefix(ReservedStream::SLOT_0, self.end)
-                .unwrap(),
-            prefix
-        );
-    }
-
-    async fn verify_original(&self, store: &dyn StateStore) {
-        let mut locked = Gremlin::acquire_namespace(store).await.unwrap();
-        self.assert_observation(locked.as_mut(), &self.original);
-        let mut full = self.original.clone();
-        full.extend_from_slice(Self::IGNORED);
-        assert_eq!(
-            locked
-                .read_prefix(
-                    ReservedStream::SLOT_0,
-                    self.end + Self::IGNORED.len() as u64
-                )
-                .unwrap(),
-            full
-        );
-    }
-
-    async fn verify_changed(&self, store: &dyn StateStore) {
-        let mut locked = Gremlin::acquire_namespace(store).await.unwrap();
-        self.assert_observation(locked.as_mut(), &self.changed);
     }
 
     async fn reject_stale_plan(&self, store: &dyn StateStore) {
@@ -144,7 +112,6 @@ impl CommittedHistory {
     async fn restore_and_publish(&self, store: &dyn StateStore) {
         install_history_bytes(store, &self.raw, 0, &self.original);
         install_history_bytes(store, &self.raw, self.end, Self::IGNORED);
-        self.verify_original(store).await;
         let (_, companions) =
             prepare_rewind_destination(&self.expected, &self.expected, None).unwrap();
         let successor = publish_rewind(store, &self.expected, &[], &self.padded, &companions)
@@ -172,13 +139,7 @@ fn committed_history_publication_rejects_stale_observations() {
                 state::create(id, filesystem_initial.as_object().unwrap(), false).unwrap();
             let clean = initialize_readable_history(filesystem.as_ref()).await;
             let fixture = CommittedHistory::setup(filesystem.as_ref(), clean).await;
-            let mut locked = Gremlin::acquire_namespace(filesystem.as_ref())
-                .await
-                .unwrap();
-            fixture.assert_observation(locked.as_mut(), &fixture.original);
-            drop(locked);
             install_history_bytes(filesystem.as_ref(), &fixture.raw, 0, &fixture.changed);
-            fixture.verify_changed(filesystem.as_ref()).await;
             fixture.reject_stale_plan(filesystem.as_ref()).await;
             assert_eq!(selected_checkpoint(id), fixture.raw);
             fixture.restore_and_publish(filesystem.as_ref()).await;

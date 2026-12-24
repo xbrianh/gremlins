@@ -50,7 +50,7 @@ take no lock.
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | Storage creation, physical observation and consuming handoff boundary. State resolves scoped test registrations once and otherwise supplies opaque family/catalogue observations; private Gremlin discovery owns identity and winner selection. Effective binding selection and the output checkpoint key belong to Gremlin, which privately retains the selected backing. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (registration resolution, physical observation composition and exact handoff), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration, lease admission and drain), `durable` (locking and atomic writes), `artifacts` (registry I/O), private `history` (opaque reserved stream slot/name mapping), private `staging` (payload preparation, locked physical reads, append and checkpoint installation with cleanup and retention). Provides exact-version conditional checkpoint replacement with bounded opaque companions, ordered durability, post-lock lease admission and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (registration resolution, physical observation composition and exact handoff), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration and drain), `durable` (atomic writes and the filesystem's internal write locks), `artifacts` (registry I/O), private `history` (opaque reserved stream slot/name mapping), private `staging` (durable payload copies for output publication). Provides exact-version conditional checkpoint and registry replacement with bounded opaque companions, ordered durability and registered writer drain. |
 | `gremlin/artifact_reads.rs` | Private retained-backing reader, effective selection and shared output merge; implements narrow `ArtifactRead` without write authority. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and actual local bindings; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
@@ -151,9 +151,10 @@ committed history:
 
 Ordinary resume publishes on the same worker and backing. An explicit-stage
 rewind instead publishes a successor attempt through `publish_rewind`: Gremlin
-locks the source namespace once, checks it still matches the planned snapshot,
-selects which bindings to carry, and storage promotes a fully staged successor
-atomically. A mismatch fails; nothing replans or retries. The successor starts
+rereads the source, checks it still matches the planned snapshot and selects
+which bindings to carry. `publish_successor` stages the successor fully and
+promotes it atomically only if the source checkpoint still has the version
+Gremlin read. A mismatch fails; nothing replans or retries. The successor starts
 with empty accounting, no log and no completion marker.
 
 Definition publication is journaled. `replace_checkpoint_durably` installs a
@@ -248,7 +249,7 @@ eligibility and reinsertion.
 
 ### Storage seam
 
-`StateStore` (with `EditableCheckpoint` and the types in `state::contracts`) is
+`StateStore` (with the types in `state::contracts`) is
 the only way to reach run storage. The filesystem store is its only
 implementation, and there is no second backend to catch leaks, so the contract
 has to be kept honest by review. Write every rule here as if an object store
@@ -281,10 +282,12 @@ such as S3 were the backing:
 - `read_checkpoint()` returns bytes and an exact-content version.
   `replace_checkpoint(&version, bytes)` replaces only if the contents still
   match, and is durable when it returns.
-- Every checkpoint edit outside initialization is read, edit, conditional
-  replace. Only explicit version conflicts retry, with a fresh read; the
-  guarded fields of the first observation must still match.
-- `begin_initialization` installs a fork's first checkpoint exactly once.
+- Every checkpoint edit is read, edit, conditional replace. Only explicit
+  version conflicts retry, with a fresh read; the guarded fields of the first
+  observation must still match. `create_checkpoint` is the conditional write
+  for a backing with no checkpoint yet.
+- No contract type holds a lock or lease across calls. Concurrent writers
+  within a run meet only at conditional writes.
 - Storage never interprets checkpoint fields.
 
 ### Progress and cursor
@@ -297,9 +300,10 @@ history entry and replaces the checkpoint together through
 boundary. Writers never replay history.
 
 Output publication (`Gremlin::publish_primitive_outputs` for agent and exec
-stages, branch publication for parallel children) stages payloads, then under
-the registry and checkpoint locks merges outputs, applies collision policy,
-appends history and replaces the checkpoint in one installation.
+stages, branch publication for parallel children) copies payloads once with
+`stage_payloads`, then merges outputs, applies collision policy and appends
+history in one conditional checkpoint replacement, replanning from a fresh read
+on conflict.
 Primitive outputs reject a key that is already bound. Branch outputs skip keys
 already bound. A branch whose cursor already says `done` is not published again.
 
@@ -317,10 +321,11 @@ The registry maps `artifact://scope/key` URIs to opaque bindings. Successful
   checkpoint's output overrides over the base registry) live there and are
   shared by every reader and publisher.
 - `gremlin/binding_edits.rs` owns explicit binds, child seeding and conflict
-  policy. A different binding for an occupied key is `DuplicateArtifact`, unless
-  it is the same placed payload slot.
+  policy. A different binding for an occupied key is `DuplicateArtifact`.
 - `StateStore::place_bytes`/`place_file` place payloads and return an opaque
-  binding; registration is a separate, guarded registry edit.
+  binding. Registration is a separate edit: a conditional `replace_registry`,
+  then a conditional checkpoint replacement that points published outputs at
+  the new bindings.
 - The registry blob and the history stream are reserved: generic blob and
   stream writes reject them.
 - `Checkout` (`checkout.rs`) is a private temporary workspace of exported

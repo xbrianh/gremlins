@@ -5,7 +5,7 @@ mod writers;
 pub(in crate::executor::ownership::state) use writers::live_test_lease;
 pub(in crate::executor) use writers::storage_work_scope;
 pub(in crate::executor::ownership::state) use writers::{check_writer, submit_blocking};
-pub use writers::{BlockingWriters, RegisteredCheckpointWriter, WriterLease};
+pub use writers::{BlockingWriters, WriterLease};
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -77,7 +77,7 @@ impl MarkerSlot {
         store: &dyn StateStore,
         name: &str,
         bindings: HashMap<String, String>,
-    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
         store
             .stage_binding_namespace(name, self.blob_name(), bindings)
             .await
@@ -151,22 +151,6 @@ impl CheckpointSnapshot {
     pub(in crate::executor) fn decode_object(&self) -> Result<Map<String, Value>, StateError> {
         Ok(serde_json::from_slice(self.bytes())?)
     }
-}
-
-/// Raw observation and exclusive editing of one selected existing checkpoint.
-/// This narrow capability performs no recovery or backing reselection.
-pub(in crate::executor) trait EditableCheckpoint: Send + Sync {
-    fn read_snapshot(&self) -> Result<CheckpointSnapshot, StateError>;
-    fn begin_edit(&self) -> Result<Box<dyn ProtectedCheckpointEdit + '_>, StateError>;
-}
-
-/// A successful strict read paired with continuous writer protection.
-/// Never await or call the backing while held. Dropping publishes nothing;
-/// consuming installation validates an object and atomically installs its exact
-/// bytes, without a durability promise or a subsequent fallible operation.
-pub(in crate::executor) trait ProtectedCheckpointEdit {
-    fn snapshot(&self) -> &CheckpointSnapshot;
-    fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError>;
 }
 
 /// Opaque exact-content precondition, not authority or a backing locator.
@@ -340,6 +324,19 @@ pub struct ReservedStream(u8);
 impl ReservedStream {
     /// Opaque allocated slot, identifiable by equality rather than its value.
     pub const SLOT_0: Self = Self(0);
+
+    /// Read at most `[0, end)`; a committed prefix is stable under the append protocol.
+    pub(in crate::executor) fn read_prefix(
+        self,
+        store: &dyn StateStore,
+        end: u64,
+    ) -> Result<Vec<u8>, StateError> {
+        let name = super::history::journal_name(self)?;
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(store.read_stream(name, 0..end)?.bytes)
+    }
 }
 
 /// Opaque identity for an executor-reserved replacement blob, not a path.
@@ -517,159 +514,6 @@ pub enum RecoverySettlement {
     Committed { revision: Option<String> },
 }
 
-/// A staged child namespace. Storage retains the relocated source bindings,
-/// reserved destination edit and destination store privately until the owner's
-/// job succeeds. Dropping without submission releases the reservation
-/// and destination. Disk's reservation retains the source drain group and exact root;
-/// the prepared child's future writers are independent.
-pub struct StagedBindingNamespace {
-    bindings: HashMap<String, String>,
-    writer: RegisteredCheckpointWriter,
-    prepared: Box<dyn StateStore>,
-}
-
-impl StagedBindingNamespace {
-    pub(super) fn new(
-        bindings: HashMap<String, String>,
-        writer: RegisteredCheckpointWriter,
-        prepared: Box<dyn StateStore>,
-    ) -> Self {
-        Self {
-            bindings,
-            writer,
-            prepared,
-        }
-    }
-
-    /// Schedule the owner's synchronous edit once on the retained reservation.
-    /// The job receives owned relocated source bindings and the writer's exact
-    /// destination and original lease; Gremlin owns protected replacement policy.
-    /// Keep the prepared box in this future and release it only after success.
-    /// Errors or abandonment drop it without retry or rollback. Abandonment signals
-    /// cancellation while queued or running captures and backing remain registered
-    /// through release; an already admitted disk write may still complete.
-    pub(in crate::executor) async fn submit(
-        self,
-        job: impl FnOnce(
-                HashMap<String, String>,
-                &dyn CheckpointDestination,
-                &WriterLease,
-            ) -> Result<(), StateError>
-            + Send
-            + 'static,
-    ) -> Result<Box<dyn StateStore>, StateError> {
-        let Self {
-            bindings,
-            writer,
-            prepared,
-        } = self;
-        writer
-            .submit(move |destination, lease| job(bindings, destination, lease))
-            .await?;
-        Ok(prepared)
-    }
-}
-
-/// One synchronous exclusive writer interval on the exact destination backing.
-/// Acquire before any continuity read and retain through consuming installation or
-/// drop. Separate backing operations while held can deadlock; never await while held.
-/// Reads return actual raw snapshots or real errors, including absence and malformed
-/// bytes. A failed read does not invalidate this authority; an independent complete
-/// image requires no predecessor read. Dropping without installation publishes nothing.
-/// Installation validates a complete JSON object before mutation and installs exactly
-/// the supplied bytes atomically. Disk success syncs the file and containing directory;
-/// an error after rename may leave the new checkpoint visible. Never retry or roll back.
-/// This capability performs no recovery, successor selection or versioned replacement.
-pub trait CheckpointInitialization {
-    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
-    fn install(self: Box<Self>, bytes: &[u8]) -> Result<(), StateError>;
-}
-
-/// Physical operations on one exact owned backing, without executor publication
-/// policy. The registered blocking job retains this destination through completion.
-pub trait CheckpointDestination: Send + 'static {
-    /// Acquire physical protection, check the original lease, then obtain one
-    /// strict base registry followed by one raw checkpoint object, without history.
-    /// Real absence is empty; malformed data, dangling entries and I/O failures
-    /// propagate. Keep protection through installation or drop, without awaits or
-    /// separate backing calls. This operation stages no payloads.
-    fn lock_registry<'a>(
-        &'a self,
-        lease: &'a WriterLease,
-    ) -> Result<RegistryObservation<'a>, StateError>;
-
-    /// Stage immutable owned payloads before acquiring physical locks, including
-    /// for an empty source list. Return one destination per source in order,
-    /// preserving duplicates. Source strings are borrowed only for this call.
-    /// The returned owner retains every lock and payload through consuming install;
-    /// abandoning it removes uninstalled payloads without changing the checkpoint.
-    /// Check the lease and optional token before staging, for each source and after
-    /// staging; the locked base read checks them again. Never await while locked.
-    fn prepare<'a>(
-        &'a self,
-        sources: &[String],
-        lease: &'a WriterLease,
-        cancellation: &'a Option<CancellationToken>,
-    ) -> Result<(Vec<String>, Box<dyn LockedCheckpoint + 'a>), StateError>;
-}
-
-/// One transfer of owned physical inputs and the guard that protects them.
-/// There are no subsequent getters or fresh observations during this interval.
-pub type RegistryObservation<'a> = (
-    HashMap<String, String>,
-    Map<String, Value>,
-    Box<dyn LockedRegistry + 'a>,
-);
-
-/// Physical registry protection, with no publication or reconciliation policy.
-/// Dropping without installation publishes nothing. Never await while held.
-pub trait LockedRegistry {
-    /// Pure physical identity, without lookups or decoding: exact string equality.
-    fn same_payload_slot(&self, existing: &str, placed: &str) -> bool;
-
-    /// Encode the complete registry and optional checkpoint before final admission
-    /// against the original lease. Preparation or admission failure installs neither.
-    /// `None` leaves the checkpoint, including its exact encoding, completely alone.
-    /// Disk replaces registry then checkpoint while retaining both locks and without
-    /// another cancellation point; partial persistence returns the original error,
-    /// without rollback.
-    fn install(
-        self: Box<Self>,
-        base: HashMap<String, String>,
-        checkpoint: Option<Map<String, Value>>,
-    ) -> Result<(), StateError>;
-}
-
-/// Synchronous physical capability retaining one locked snapshot through install.
-/// Raw checkpoint reads are mandatory and fallible; base reads are separately
-/// checked, never a lossy registry projection. Installation validates an object
-/// before appending, preserves the committed prefix, discards only uncommitted
-/// suffix bytes and appends durably before a final lease/token admission check.
-/// Persistent installation syncs and atomically replaces the complete checkpoint,
-/// retaining immutable payloads after rename even if later durability fails.
-/// Errors may leave an uncommitted suffix or visible checkpoint; no rollback is
-/// promised.
-/// The owner need not be Send and is consumed without reacquiring its locks.
-pub trait LockedCheckpoint {
-    fn read_checkpoint(&self) -> Result<Map<String, Value>, StateError>;
-    fn read_base_registry(&self) -> Result<HashMap<String, String>, StateError>;
-    fn install(self: Box<Self>, append: &CheckpointAppend, bytes: &[u8]) -> Result<(), StateError>;
-}
-
-/// Read-only access to one immutable checkpoint captured at acquisition and bounded
-/// stream reads on that same backing. This is not an atomic snapshot of arbitrary
-/// mutable files. Published prefixes are stable under the append protocol; an
-/// uncommitted tail has no stability guarantee. Dropping the observation releases
-/// any backing read guard. It carries no publication authority.
-pub trait CheckpointObservation {
-    fn checkpoint(&self) -> &CheckpointSnapshot;
-
-    /// Read at most `[0, end)` without loading and discarding a stream suffix.
-    /// Reject unknown slots; zero on a known slot performs no stream I/O.
-    /// Preserve short reads and propagate missing-stream and other I/O errors.
-    fn read_prefix(&self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError>;
-}
-
 /// One ordered physical binding instruction for successor publication.
 #[derive(Debug, Clone)]
 pub enum BindingSelection {
@@ -689,34 +533,6 @@ impl BindingSelection {
             Self::Supplied { key, binding } => Some((key, binding)),
         }
     }
-}
-
-/// An immutable source observation for publishing a successor namespace.
-/// Dropping it or cancelling before selection publishes nothing.
-#[async_trait::async_trait]
-pub trait LockedNamespace: Send {
-    /// Synchronously return the exact immutable checkpoint observed after recovery.
-    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
-
-    /// Synchronously read at most `[0, end)` of a known reserved stream from this observation,
-    /// never its tail. Reject unknown slots; zero on a known slot performs no I/O.
-    /// Propagate failures and preserve short reads for the caller to detect.
-    fn read_prefix(&mut self, slot: ReservedStream, end: u64) -> Result<Vec<u8>, StateError>;
-
-    /// Publish the complete, independent successor backing.
-    /// Read the strict physical base once, even for empty or supplied-only
-    /// instructions: absence is empty; malformed data and read failures are errors.
-    /// Never merge checkpoint overrides into this base. Process instructions in order,
-    /// preserving repetitions and final map insertion semantics. Base skips missing keys;
-    /// Supplied uses only its opaque string, regardless of the base entry.
-    /// Check the companions' predecessor, then select once as the final step.
-    /// Failure before selection leaves the source unchanged.
-    async fn publish_successor(
-        self: Box<Self>,
-        selections: &[BindingSelection],
-        checkpoint: &[u8],
-        companions: &NamespaceCompanions,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
 }
 
 /// Whether `data_uri` points to a filesystem path that can be copied.
@@ -1024,11 +840,6 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- versioned object checkpoint ---
 
-    /// Capture one immutable checkpoint and read bounded prefixes on this backing.
-    /// The read-only observation need not be Send and must be dropped before
-    /// separate backing operations or asynchronous suspension.
-    fn observe_checkpoint(&self) -> Result<Box<dyn CheckpointObservation + '_>, StateError>;
-
     /// Read owned, unprojected checkpoint bytes and their version in one observation.
     /// Reads this exact backing without reselection, journal replay or field interpretation.
     /// Missing or unreadable checkpoints are errors.
@@ -1061,12 +872,9 @@ pub trait StateStore: Send + Sync + Debug {
         append: &CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError>;
 
-    /// Reserve a single-use writer on this exact backing and its drain group.
-    /// Wrappers forward unchanged; reservation carries no path or publication policy.
-    async fn reserve_checkpoint_writer(&self) -> Result<RegisteredCheckpointWriter, StateError>;
-
-    /// Begin writing this backing's first checkpoint; see [`CheckpointInitialization`].
-    fn begin_initialization(&self) -> Result<Box<dyn CheckpointInitialization + '_>, StateError>;
+    /// Create the checkpoint if this backing has none; `Conflict` if one exists.
+    /// The bytes must encode a JSON object. Success is durable.
+    fn create_checkpoint(&self, bytes: &[u8]) -> Result<CheckpointWrite, StateError>;
 
     /// Durably publish a complete checkpoint and optional definition payload.
     /// Under the writer lock: a pending recovery journal or a stale version is a
@@ -1159,6 +967,20 @@ pub trait StateStore: Send + Sync + Debug {
 
     // --- artifact registry ---
 
+    /// Replace the base registry if it still decodes to `expected`, where absence
+    /// is empty; `Conflict` otherwise. The registry and checkpoint are separate
+    /// objects: callers that change both write the registry first.
+    async fn replace_registry(
+        &self,
+        expected: &HashMap<String, String>,
+        registry: &HashMap<String, String>,
+    ) -> Result<CheckpointWrite, StateError>;
+
+    /// Durably copy each file source into fresh payload storage on this backing and
+    /// return its binding; other sources pass through. One result per source, in
+    /// order. A failed call leaves no copies; copies nothing binds are harmless.
+    async fn stage_payloads(&self, sources: &[String]) -> Result<Vec<String>, StateError>;
+
     /// Observe physical base bindings followed by the raw checkpoint on this exact
     /// backing, without reselection, journal replay, recovery, field interpretation
     /// or payload probes. Read/decode failures independently contribute empty inputs.
@@ -1203,23 +1025,32 @@ pub trait StateStore: Send + Sync + Debug {
         self.place_bytes(uri, &bytes).await
     }
 
-    /// Stage a child namespace holding `bindings` copied from this backing.
-    /// Validate destination `name` as a literal physical key, then `remove_blob` as
-    /// a writable blob name, before effects. Keys are nonempty ASCII alphanumerics,
-    /// `_`, `-` and `.`, with no leading dot; adjacent and trailing dots are allowed,
-    /// without hierarchy interpretation. Source locks never span awaits.
-    /// Staging neither initializes a checkpoint nor installs the bindings; the
-    /// caller submits that edit on the returned namespace.
+    /// Create a child namespace whose registry holds `bindings`, with payloads
+    /// stored on this backing copied into the child. Validate destination `name`
+    /// as a literal physical key, then `remove_blob` as a writable blob name,
+    /// before effects. Keys are nonempty ASCII alphanumerics, `_`, `-` and `.`,
+    /// with no leading dot; adjacent and trailing dots are allowed, without
+    /// hierarchy interpretation. The child has no checkpoint.
     async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
         bindings: HashMap<String, String>,
-    ) -> Result<StagedBindingNamespace, Box<dyn std::error::Error>>;
+    ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>>;
 
-    /// Capture this backing's checkpoint as a successor source, without
-    /// reselection. The caller settles recovery first.
-    async fn lock_namespace(&self) -> Result<Box<dyn LockedNamespace + '_>, StateError>;
+    /// Publish the complete, independent successor attempt of this backing.
+    /// Fails without effect if this backing's checkpoint no longer matches
+    /// `expected` when the successor is ready. Read the base registry once:
+    /// absence is empty; malformed data and read failures are errors. Process
+    /// selections in order; Base skips missing keys, Supplied uses only its
+    /// opaque string. Check the companions' predecessor before publishing.
+    async fn publish_successor(
+        &self,
+        expected: &CheckpointVersion,
+        selections: &[BindingSelection],
+        checkpoint: &[u8],
+        companions: &NamespaceCompanions,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
 
     /// Observe removable physical namespaces retained by this backing.
     /// Each entry is independent; observing or dropping it never mutates storage.

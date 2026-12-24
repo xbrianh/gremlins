@@ -270,11 +270,6 @@ async fn routine_reads_skip_history_replay() {
     .as_object()
     .unwrap()
     .clone();
-    store
-        .begin_initialization()
-        .unwrap()
-        .install(&serde_json::to_vec(&Map::new()).unwrap())
-        .unwrap();
     let snapshot = store.read_checkpoint().unwrap();
     let append = history::prepare(&mut state, &entry).unwrap();
     assert_eq!(
