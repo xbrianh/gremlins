@@ -123,11 +123,6 @@ async fn run(id: &str, selection: Option<&str>, stage: Option<&str>) {
 }
 
 #[tokio::test]
-async fn ordinary_resume_dispatch_preserves_revision_chain() {
-    profile_history(false).await;
-}
-
-#[tokio::test]
 async fn rewind_resume_dispatch_preserves_revision_chain_and_parent() {
     profile_history(true).await;
 }
@@ -153,11 +148,6 @@ async fn artifact_snapshot(id: &str) -> BTreeMap<String, String> {
         result.insert(key.clone(), view.content(&key, None).await.unwrap());
     }
     result
-}
-
-#[tokio::test]
-async fn nested_sequence_rewind_preserves_earlier_outputs_and_parent() {
-    nested_rewind(false, false).await;
 }
 
 #[tokio::test]

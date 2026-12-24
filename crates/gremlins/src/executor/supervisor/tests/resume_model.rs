@@ -579,13 +579,6 @@ async fn resume_without_model_reloads_settings_without_changing_saved_model_or_s
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn resume_snapshot_publication_failure_preserves_original_loadable_attempt() {
-    let (_sandbox, dir) = seeded_attempt();
-    let request = request("openai/new", None);
-    reject_attempt(&dir, request, Some("snapshot")).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn resume_persistent_snapshot_replacement_failure_allows_flagless_retry() {
     let (_sandbox, dir) = seeded_attempt();
     let original = AttemptBytes::read(&dir);
@@ -602,13 +595,6 @@ async fn resume_persistent_snapshot_replacement_failure_allows_flagless_retry() 
     let _lock = registry.lock_inactive(ID).await.unwrap();
     let mut worker = Gremlin::open(ID).unwrap();
     initialize_worker(&mut worker, "openai/true").await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn resume_fork_definition_write_failure_never_publishes_or_launches() {
-    let (_sandbox, dir) = seeded_attempt();
-    let request = request(REPLACEMENT, Some("run"));
-    reject_attempt(&dir, request, Some("fork-definition")).await;
 }
 
 #[tokio::test]

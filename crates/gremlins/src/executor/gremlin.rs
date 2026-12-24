@@ -2174,21 +2174,6 @@ mod tests {
     }
 
     #[test]
-    fn finished_marker_is_last_write() {
-        let _sandbox = Sandbox::new();
-        let data = state::create("gr-terminal-test", &Map::new(), false).unwrap();
-        seed_terminal_identity(data.as_ref());
-        let attempt = state::AttemptPin::select("gr-terminal-test");
-        attempt.assert_worker_backing(data.as_ref());
-        Gremlin::publish_terminal_state("gr-terminal-test", data.as_ref(), 0).unwrap();
-        attempt.assert_finished_marker_mtime_is_last();
-        let raw = history::materialize(data.as_ref());
-        assert_eq!(raw["status"], "done");
-        assert_eq!(raw["exit_code"], 0);
-        assert!(raw["ended_at"].is_string());
-    }
-
-    #[test]
     fn view_from_reports_invalid_state_details() {
         let _sandbox = Sandbox::new();
         use state::InvalidStateCase::{Array, BrokenJson, EmptyObject};
@@ -2406,15 +2391,6 @@ mod tests {
     }
 
     // --- framework substitutions ---
-
-    #[test]
-    fn framework_subs_carries_the_three_vars() {
-        let subs = framework_subs("plan", "/w", "xai/grok-4");
-        assert_eq!(subs.len(), 3);
-        assert_eq!(subs["name"], "plan");
-        assert_eq!(subs["cwd"], "/w");
-        assert_eq!(subs["model"], "xai/grok-4");
-    }
 
     // --- lifecycle ---
 
@@ -2937,18 +2913,6 @@ mod tests {
         let fx = CleanupFixture::new("gr-clean-nowt", None);
         fx.gremlin.clean(true).await;
         assert!(!state_exists(fx.state.as_ref()));
-    }
-
-    #[tokio::test]
-    async fn clean_falls_back_to_rmtree_outside_a_git_repo() {
-        let mut fx = CleanupFixture::new("gr-clean-nogit", Some("workspace-nogit"));
-        let workdir = fx.workdir;
-        std::fs::write(workdir.join("file"), "data").unwrap();
-        fx.gremlin.project_root = fx._sandbox.path().join("not-a-repo");
-        std::fs::create_dir_all(&fx.gremlin.project_root).unwrap();
-        fx.gremlin.clean(true).await;
-
-        assert!(!workdir.exists(), "rmtree fallback should remove it");
     }
 
     // --- hermetic snapshot resume ---

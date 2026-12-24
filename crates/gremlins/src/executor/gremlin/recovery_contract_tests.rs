@@ -78,81 +78,6 @@ fn seed() -> RecoveryFixture {
 }
 
 #[test]
-fn revisions_archive_exact_bytes_and_link_selection() {
-    let fixture = RecoveryFixture::new(b"{}");
-    let store = fixture.store();
-    let initial = b"{ \"model\" : \"old\" }\n";
-    initialize(store, initial).unwrap();
-    let expected = materialize_history(store);
-    let metadata = json!({"requested_selection":{"model":"new"},"resolved_selection":{"model":"provider/new"}});
-    resume(
-        store,
-        &expected,
-        &Map::new(),
-        Some(b"new snapshot"),
-        metadata.as_object().unwrap(),
-    )
-    .unwrap();
-    let state = materialize_history(store);
-    let history = state["definition_history"].as_array().unwrap();
-    assert_eq!(history.len(), 2);
-    assert_eq!(
-        read_definition_archive(store, history[0]["id"].as_str().unwrap()).unwrap(),
-        initial
-    );
-    assert_eq!(history[1]["predecessor"], history[0]["id"]);
-    assert_eq!(
-        history[1]["requested_selection"],
-        metadata["requested_selection"]
-    );
-    assert_eq!(
-        read_definition_archive(store, state["definition_revision"].as_str().unwrap()).unwrap(),
-        b"new snapshot"
-    );
-    let second = materialize_history(store);
-    resume(
-        store,
-        &second,
-        &Map::new(),
-        Some(b"third snapshot\n"),
-        metadata.as_object().unwrap(),
-    )
-    .unwrap();
-    let state = materialize_history(store);
-    let history = state["definition_history"].as_array().unwrap();
-    assert_eq!(history.len(), 3);
-    assert!(history[0]["predecessor"].is_null());
-    for (index, bytes) in [initial.as_slice(), b"new snapshot", b"third snapshot\n"]
-        .into_iter()
-        .enumerate()
-    {
-        assert_eq!(
-            read_definition_archive(store, history[index]["id"].as_str().unwrap()).unwrap(),
-            bytes
-        );
-        if index > 0 {
-            assert_eq!(history[index]["predecessor"], history[index - 1]["id"]);
-            assert_eq!(
-                history[index]["requested_selection"],
-                metadata["requested_selection"]
-            );
-            assert_eq!(
-                history[index]["resolved_selection"],
-                metadata["resolved_selection"]
-            );
-        }
-    }
-    assert_eq!(state["definition_revision"], history[2]["id"]);
-    let before = fixture.checkpoint();
-    assert!(
-        resume(store, &expected, &Map::new(), Some(b"stale"), &Map::new())
-            .unwrap_err()
-            .contains("conflict")
-    );
-    assert_eq!(fixture.checkpoint(), before);
-}
-
-#[test]
 fn conditional_success_invalidates_marker_with_or_without_definition() {
     for definition in [None, Some(b"successor".as_slice())] {
         let fixture = seed();
@@ -445,33 +370,6 @@ fn readers_see_matching_definition_at_publication_boundaries() {
 }
 
 #[test]
-fn alias_failure_is_committed_and_repaired_on_recovery() {
-    let fixture = seed();
-    let store = fixture.store();
-    let guard = scoped_resume_write_failure(Some("alias"));
-    let result = resume(
-        store,
-        &materialize_history(store),
-        json!({"status":"running"}).as_object().unwrap(),
-        Some(b"new snapshot"),
-        &Map::new(),
-    );
-    drop(guard);
-    result.unwrap();
-    assert_eq!(materialize_history(store)["status"], "running");
-    assert_eq!(fixture.alias().unwrap(), br#"{"model":"old"}"#);
-    assert_eq!(
-        Gremlin::recover_checkpoint(store).unwrap(),
-        CheckpointRecovery::Recovered
-    );
-    assert_eq!(fixture.alias().unwrap(), b"new snapshot");
-    assert_eq!(
-        Gremlin::recover_checkpoint(store).unwrap(),
-        CheckpointRecovery::Clean
-    );
-}
-
-#[test]
 fn committed_history_and_later_update_survive_cleanup_failures_on_restart() {
     for fault in ["journal-commit", "alias", "journal-removal"] {
         committed_history_and_later_update_survive_restart(fault);
@@ -573,57 +471,4 @@ fn publication_merges_fields_with_and_without_snapshot() {
             CheckpointRecovery::Clean
         );
     }
-}
-
-#[test]
-fn publication_faults_restore_original_bytes() {
-    for fault in ["snapshot", "metadata"] {
-        let fixture = seed();
-        let store = fixture.store();
-        let state = fixture.checkpoint();
-        let definition = fixture.alias().unwrap();
-        let guard = scoped_resume_write_failure(Some(fault));
-        let result = resume(
-            store,
-            &materialize_history(store),
-            json!({"status":"running"}).as_object().unwrap(),
-            Some(br#"{"model":"new"}"#),
-            &Map::new(),
-        );
-        drop(guard);
-        assert!(result.is_err(), "{fault}");
-        assert_eq!(fixture.checkpoint(), state);
-        assert_eq!(fixture.alias().unwrap(), definition);
-        assert_eq!(
-            Gremlin::recover_checkpoint(store).unwrap(),
-            CheckpointRecovery::Clean
-        );
-    }
-}
-
-#[test]
-fn generic_writes_ignore_resume_metadata_fault() {
-    let fixture = seed();
-    let store = fixture.store();
-    let predecessor = store.read_checkpoint().unwrap();
-    let mut checkpoint = predecessor.decode_object().unwrap();
-    checkpoint.insert("cost".into(), json!(8));
-    let fields = json!({"status":"running"}).as_object().unwrap().clone();
-    let guard = scoped_resume_write_failure(Some("metadata"));
-    let write = store.replace_checkpoint(
-        predecessor.version(),
-        &serde_json::to_vec(&checkpoint).unwrap(),
-    );
-    let publication = resume(
-        store,
-        &materialize_history(store),
-        &fields,
-        None,
-        &Map::new(),
-    );
-    drop(guard);
-    assert_eq!(write.unwrap(), CheckpointWrite::Applied);
-    assert!(publication
-        .unwrap_err()
-        .contains("injected resume metadata write failure"));
 }

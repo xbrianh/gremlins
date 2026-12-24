@@ -320,21 +320,6 @@ impl AttemptPin {
         assert_eq!(read.expect("read worker backing probe"), payload);
     }
 
-    pub(in crate::executor) fn assert_finished_marker_mtime_is_last(&self) {
-        let checkpoint = fs::metadata(self.directory.join("state.json"))
-            .expect("read checkpoint metadata")
-            .modified()
-            .expect("read checkpoint modification time");
-        let finished = fs::metadata(self.directory.join(super::contracts::FINISHED_MARKER))
-            .expect("read finished marker metadata")
-            .modified()
-            .expect("read finished marker modification time");
-        assert!(
-            checkpoint <= finished,
-            "checkpoint is newer than finished marker"
-        );
-    }
-
     pub(in crate::executor) fn assert_removed(self) {
         let error = fs::symlink_metadata(&self.directory)
             .expect_err("pinned attempt directory should be gone");

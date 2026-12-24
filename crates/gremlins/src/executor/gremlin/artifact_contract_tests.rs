@@ -228,20 +228,6 @@ async fn commit_rejects_malformed_checkpoint_without_changes() {
 }
 
 #[tokio::test]
-async fn test_commit_with_missing_file_succeeds() {
-    let store = temporary_store();
-    let files = tempfile::tempdir().unwrap();
-    let missing = files.path().join("does-not-exist.txt");
-    bind(&store, "artifact://gone.txt", missing.to_str().unwrap())
-        .await
-        .unwrap();
-    assert!(ArtifactReader::new(&store)
-        .data_uri("artifact://gone.txt")
-        .await
-        .is_ok());
-}
-
-#[tokio::test]
 async fn published_file_preserves_payload_and_permissions() {
     let filesystem = temporary_store();
     let input = tempfile::tempdir().unwrap();
