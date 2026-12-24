@@ -283,7 +283,7 @@ fn successor_replaces_definition_without_changing_parent() {
             )
             .await
             .unwrap();
-            let bytes = state::snapshot_store_alias(forked.as_ref()).unwrap();
+            let bytes = forked.as_ref().read_blob("definition.json").unwrap();
             assert_eq!(bytes, replacement);
             let replaced = materialize_history(forked.as_ref());
             assert_eq!(
@@ -307,7 +307,7 @@ fn successor_replaces_definition_without_changing_parent() {
                 replaced["definition_revision"]
             );
             assert_eq!(
-                state::snapshot_store_alias(store.as_ref()).unwrap(),
+                store.as_ref().read_blob("definition.json").unwrap(),
                 original
             );
             assert_eq!(
@@ -348,7 +348,7 @@ fn successor_replaces_definition_without_changing_parent() {
             )
             .await
             .unwrap();
-            let bytes = state::snapshot_store_alias(copied.as_ref()).unwrap();
+            let bytes = copied.as_ref().read_blob("definition.json").unwrap();
             assert_eq!(bytes, replacement);
             let inherited = materialize_history(copied.as_ref());
             assert_eq!(
@@ -419,7 +419,7 @@ fn successor_definition_write_failure_preserves_loadable_parent() {
                 let reopened = selected_attempt(id);
                 assert_eq!(checkpoint_and_registry(reopened.as_ref()), bytes_before);
                 assert_eq!(
-                    state::snapshot_store_alias(reopened.as_ref()).unwrap(),
+                    reopened.as_ref().read_blob("definition.json").unwrap(),
                     original
                 );
                 assert_eq!(

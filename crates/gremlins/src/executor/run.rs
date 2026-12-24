@@ -817,7 +817,7 @@ mod tests {
         // Make checkpoint persistence fail even though the journal is cached.
         let accounting =
             crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str());
-        accounting.obstruct_journal_checkpoint();
+        let _blocked = accounting.obstruct_journal_checkpoint();
         let mut subscription = Subscription::for_run(&gremlin);
         let id = gremlin.id().to_string();
         let (exit, accounting) = gremlin.worker_cut(0).await;

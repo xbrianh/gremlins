@@ -6,8 +6,9 @@ use crate::clients::agent::scripted::{named_mock, reply_turn, ScriptedBackend};
 use crate::clients::client::install_test_backend;
 use crate::definition::ExecutorStage;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::{self, AttemptPin, ResumeFixture};
+use crate::executor::state::{self, AttemptPin};
 use crate::executor::supervisor::{handle_launch, handle_resume};
+use crate::executor::test_harness::ResumeFixture;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::fs;
@@ -56,7 +57,7 @@ async fn resume(registry: &TestRegistry, id: &str, model: Option<&str>) {
 }
 
 pub(super) fn initialize_fixture(fixture: &ResumeFixture) {
-    crate::executor::test_harness::initialize_resume_fixture(fixture);
+    fixture.initialize();
 }
 
 pub(super) fn initial_cursor(fixture: &ResumeFixture, name: &str) -> Value {

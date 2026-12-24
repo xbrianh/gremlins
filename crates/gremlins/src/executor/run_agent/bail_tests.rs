@@ -10,7 +10,8 @@ use crate::clients::protocol::{CompletedRun, UsageStats};
 use crate::clients::InteractiveSession;
 use crate::events::Recv;
 use crate::executor::stage_boundary::StageInvocation;
-use crate::executor::test_harness::{usage_rows, GremlinBuilder};
+
+use crate::executor::test_harness::{state_store, usage_rows, GremlinBuilder};
 use crate::test_support::drain_events;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -18,7 +19,8 @@ use tokio::sync::Notify;
 struct BailBackend {
     handle: InteractiveHandle,
     registry: Option<InputRegistry>,
-    fail_accounting: bool,
+    fail_accounting: Option<String>,
+    blocked: std::sync::Mutex<Option<crate::executor::state::Obstruction>>,
     bailed: Notify,
     release: Notify,
 }
@@ -35,9 +37,12 @@ impl Backend for BailBackend {
 
         assert!(params.defer_done);
         let corr = &params.output_corr_id;
-        if self.fail_accounting {
+        if let Some(id) = &self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
-            crate::executor::state::accounting_fixture::obstruct_bail_checkpoint();
+            *self.blocked.lock().unwrap() = Some(crate::executor::state::obstruct(
+                id,
+                crate::executor::state::StoredObject::UsageCheckpoint,
+            ));
         }
         emit_corr_event(
             corr,
@@ -141,7 +146,8 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     let backend = Arc::new(BailBackend {
         handle,
         registry: (chat && !fail_accounting).then(|| gremlin.execution_inputs.clone()),
-        fail_accounting,
+        fail_accounting: fail_accounting.then(|| gremlin.id().to_string()),
+        blocked: Default::default(),
         bailed: Notify::new(),
         release: Notify::new(),
     });
@@ -155,6 +161,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     *model = Some(ModelURI::parse(spec).unwrap());
     let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent");
     let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id().as_str());
+    let state = state_store(&gremlin);
     let observe = async {
         backend.bailed.notified().await;
         // The real interactive function has returned Bail, but the executor
@@ -177,13 +184,9 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
                 if let EventKind::Ended { reason } = event.kind() {
                     assert_eq!(reason, "bailed");
                     assert_eq!(event.corr_id(), &invocation.corr_id());
-                    let rows = String::from_utf8(
-                        crate::executor::state::accounting_fixture::bail_rows_bytes()
-                            .expect("charge must be durable when terminal is received"),
-                    )
-                    .unwrap();
-                    let row: serde_json::Value =
-                        serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+                    // The charge must be durable when the terminal is received.
+                    let row = crate::executor::accounting_test_support::usage_rows(state.as_ref())
+                        .remove(0);
                     assert_eq!(row["prompt_tokens"], 17);
                     assert_eq!(row["completion_tokens"], 3);
                     break;

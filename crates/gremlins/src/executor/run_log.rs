@@ -312,7 +312,6 @@ mod tests {
     use super::*;
     use crate::events::{Bus, CorrId, DispatchEvent, SubscriberRegistration};
     use crate::executor::accounting::journal::NativeJournal;
-    use crate::executor::state::accounting_fixture as physical;
     use crate::executor::state::contracts::AppendSlot;
     use crate::log_record::{encode_usage_line, LogRecord};
 
@@ -336,8 +335,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bus_events_and_concurrent_durable_lines_are_readable_and_complete_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = physical::open_disk(&dir);
+        let store: Arc<dyn StateStore + Send + Sync> =
+            Arc::new(crate::executor::state::temporary_store());
         let bus = Arc::new(Bus::new());
         let subscription = bus
             .subscribe(SubscriberRegistration::lossless(
@@ -431,8 +430,8 @@ mod tests {
 
     #[tokio::test]
     async fn lazy_worker_drains_and_finishes_when_last_handle_drops_with_active_bus() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = physical::open_disk(&dir);
+        let store: Arc<dyn StateStore + Send + Sync> =
+            Arc::new(crate::executor::state::temporary_store());
         let bus = Bus::new();
         let subscription = bus
             .subscribe(SubscriberRegistration::lossless(
@@ -440,9 +439,9 @@ mod tests {
             ))
             .unwrap();
         let log = RunLog::start(store.clone(), "batch".into(), Some(subscription));
-        assert!(!crate::executor::state::accounting_fixture::log_exists(
-            dir.path()
-        ));
+        assert!(AppendSlot::SLOT_0
+            .read(store.as_ref(), 0..u64::MAX)
+            .is_err());
         let seed = encode_usage_line(&usage(0, 7)).unwrap().into_bytes();
         log.durable_append(seed.clone()).await.unwrap();
         let event =
@@ -478,8 +477,8 @@ mod tests {
 
     #[tokio::test]
     async fn complete_unterminated_usage_tail_is_sealed_and_only_new_usage_is_counted() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = physical::open_disk(&dir);
+        let store: Arc<dyn StateStore + Send + Sync> =
+            Arc::new(crate::executor::state::temporary_store());
         let mut tail = encode_usage_line(&usage(0, 999)).unwrap().into_bytes();
         assert_eq!(tail.pop(), Some(b'\n'));
         let mut seed = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();

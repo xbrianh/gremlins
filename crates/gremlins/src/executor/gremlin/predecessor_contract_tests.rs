@@ -37,7 +37,7 @@ fn rewind_publishes_a_private_child_with_its_definition_history() {
                 .unwrap(),
                 b"B"
             );
-            assert_eq!(state::snapshot_store_alias(child.as_ref()).unwrap(), b"B");
+            assert_eq!(child.as_ref().read_blob("definition.json").unwrap(), b"B");
             assert_eq!(
                 child_state["definition_history"].as_array().unwrap().len(),
                 2
@@ -83,7 +83,7 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 let selected: &dyn StateStore = store.as_ref();
                 let expected = materialize_history(selected);
                 let state_before = selected.read_checkpoint().unwrap().bytes().to_vec();
-                let alias_before = state::snapshot_store_alias(selected).unwrap();
+                let alias_before = selected.read_blob("definition.json").unwrap();
                 for replacement in [None, Some(b"replacement".as_slice())] {
                     for fork in [false, true] {
                         if fork {
@@ -110,7 +110,7 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                             assert_eq!(error, "saved definition has no committed revision");
                         }
                         assert_eq!(selected.read_checkpoint().unwrap().bytes(), state_before);
-                        assert_eq!(state::snapshot_store_alias(selected).unwrap(), alias_before);
+                        assert_eq!(selected.read_blob("definition.json").unwrap(), alias_before);
                         assert_eq!(selected_checkpoint("gr-uncommitted"), state_before);
                     }
                 }
@@ -158,7 +158,7 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 assert_eq!(selected_checkpoint("gr-uncommitted"), state_before);
                 assert_eq!(store.read_checkpoint().unwrap().bytes(), state_before);
                 assert_eq!(
-                    state::snapshot_store_alias(store.as_ref()).unwrap(),
+                    store.as_ref().read_blob("definition.json").unwrap(),
                     b"committed"
                 );
             }

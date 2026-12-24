@@ -66,7 +66,7 @@ impl QueryDiskEvidence {
     }
 
     pub(in crate::executor) fn assert_log_display(&self, actual: &Path) {
-        super::accounting_fixture::assert_log_display(&self.directory, actual);
+        assert_eq!(actual, self.directory.join("log"));
     }
 
     pub(in crate::executor) fn checkpoint_bytes(&self) -> Vec<u8> {

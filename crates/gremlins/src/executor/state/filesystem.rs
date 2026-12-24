@@ -1114,6 +1114,33 @@ mod replacement_durability_tests {
     }
 
     #[tokio::test]
+    async fn replacement_removes_interrupted_temps_and_keeps_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), OLD).unwrap();
+        let orphans: Vec<_> = ["state", "usage_checkpoint", "token_usage"]
+            .map(|stem| {
+                dir.path()
+                    .join(format!("{stem}.0123456789abcdef01234567.tmp"))
+            })
+            .into();
+        for orphan in &orphans {
+            std::fs::write(orphan, b"interrupted").unwrap();
+        }
+        let manual = dir.path().join("state.manual.tmp");
+        std::fs::write(&manual, b"keep").unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_owned());
+        let expected = store.read_checkpoint().unwrap().version().clone();
+        let write = store
+            .replace_checkpoint_with_replacements(expected, NEW.to_vec(), companions(false))
+            .await;
+        assert!(matches!(write, Ok(CheckpointWrite::Applied)));
+        for orphan in orphans {
+            assert!(!orphan.exists(), "orphan not cleaned: {orphan:?}");
+        }
+        assert_eq!(std::fs::read(manual).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
     async fn ordered_file_and_directory_barriers_in_both_orders() {
         for reverse in [false, true] {
             let case = probe_case(reverse, None).await;

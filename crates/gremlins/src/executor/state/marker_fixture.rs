@@ -28,18 +28,6 @@ pub(in crate::executor::ownership::state) fn write_finished_marker(
     write_completion(directory, b"")
 }
 
-#[cfg(test)]
-pub(in crate::executor::ownership::state) fn read_finished_bytes(
-    directory: &Path,
-) -> io::Result<Vec<u8>> {
-    fs::read(directory.join(FINISHED_MARKER))
-}
-
-#[cfg(test)]
-pub(in crate::executor::ownership::state) fn finished_exists(directory: &Path) -> bool {
-    directory.join(FINISHED_MARKER).exists()
-}
-
 #[cfg(all(test, unix))]
 pub(in crate::executor::ownership::state) fn self_referential_finished_symlink(directory: &Path) {
     let marker = directory.join(FINISHED_MARKER);
@@ -53,11 +41,6 @@ pub(in crate::executor::ownership::state) fn write_closed(directory: &Path) -> i
 }
 
 #[cfg(test)]
-pub(in crate::executor::ownership::state) fn closed_is_file(directory: &Path) -> bool {
-    directory.join(MarkerSlot::SLOT_1.blob_name()).is_file()
-}
-
-#[cfg(test)]
 pub(in crate::executor::ownership::state) fn write_diagnostic_bytes(
     directory: &Path,
     suffix: &str,
@@ -67,14 +50,4 @@ pub(in crate::executor::ownership::state) fn write_diagnostic_bytes(
         directory.join(DiagnosticSlot::new(suffix).blob_name()),
         bytes,
     )
-}
-
-#[cfg(test)]
-pub(in crate::executor::ownership::state) fn replace_diagnostic_with_directory(
-    directory: &Path,
-    suffix: &str,
-) -> io::Result<()> {
-    let diagnostic = directory.join(DiagnosticSlot::new(suffix).blob_name());
-    fs::remove_file(&diagnostic)?;
-    fs::create_dir(diagnostic)
 }

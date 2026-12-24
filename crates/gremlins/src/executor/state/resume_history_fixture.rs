@@ -695,44 +695,7 @@ impl PurgeFamilyEvidence {
     }
 }
 
-impl AttemptPin {
-    pub(in crate::executor) fn overwrite_accounting_log(&self, bytes: &[u8]) {
-        FileSystemStateStore::from_path(self.directory.clone()).overwrite_accounting_log(bytes);
-    }
-
-    pub(in crate::executor) fn remove_accounting_log(&self) {
-        FileSystemStateStore::from_path(self.directory.clone()).remove_accounting_log();
-    }
-
-    pub(in crate::executor) fn accounting_checkpoint_bytes(&self) -> Vec<u8> {
-        FileSystemStateStore::from_path(self.directory.clone()).accounting_checkpoint_bytes()
-    }
-
-    pub(in crate::executor) fn overwrite_accounting_checkpoint(&self, bytes: &[u8]) {
-        FileSystemStateStore::from_path(self.directory.clone())
-            .overwrite_accounting_checkpoint(bytes);
-    }
-
-    pub(in crate::executor) fn remove_accounting_checkpoint(&self) {
-        FileSystemStateStore::from_path(self.directory.clone()).remove_accounting_checkpoint();
-    }
-
-    pub(in crate::executor) fn overwrite_accounting_rows(&self, bytes: &[u8]) {
-        FileSystemStateStore::from_path(self.directory.clone()).overwrite_accounting_rows(bytes);
-    }
-
-    pub(in crate::executor) fn corrupt_accounting_checkpoint(&self) {
-        FileSystemStateStore::from_path(self.directory.clone()).corrupt_accounting_checkpoint();
-    }
-
-    pub(in crate::executor) fn obstruct_accounting_checkpoint(&self) {
-        FileSystemStateStore::from_path(self.directory.clone()).obstruct_accounting_checkpoint();
-    }
-
-    pub(in crate::executor) fn obstruct_accounting_log(&self) {
-        FileSystemStateStore::from_path(self.directory.clone()).obstruct_accounting_log();
-    }
-}
+impl AttemptPin {}
 
 impl super::FamilyLocation {
     pub(in crate::executor::ownership) fn into_attempt_pin(self) -> AttemptPin {

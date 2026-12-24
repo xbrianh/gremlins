@@ -70,14 +70,14 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
     use crate::executor::state;
     use crate::executor::state::contracts::StateStore;
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = state::prepare_snapshot_fixture(&dir);
+    let store: Box<dyn StateStore + Send + Sync> = Box::new(state::temporary_store());
+    let empty = store.read_checkpoint().unwrap();
     store
-        .begin_initialization()
-        .unwrap()
-        .install(&serde_json::to_vec(&json!({"status": "stopped", "attempt": 1})).unwrap())
+        .replace_checkpoint(
+            empty.version(),
+            &serde_json::to_vec(&json!({"status": "stopped", "attempt": 1})).unwrap(),
+        )
         .unwrap();
-    let store: Box<dyn StateStore + Send + Sync> = store;
     crate::executor::gremlin::publication::initialize(store.as_ref(), b"original").unwrap();
     let expected = crate::executor::gremlin::materialize_history(store.as_ref());
     {
@@ -106,7 +106,7 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
         crate::executor::gremlin::materialize_history(store.as_ref()),
         changed
     );
-    assert_eq!(state::snapshot_alias(dir.path()).unwrap(), b"original");
+    assert_eq!(store.read_blob("definition.json").unwrap(), b"original");
     assert_eq!(
         crate::executor::state::read_definition_archive(
             store.as_ref(),
@@ -122,15 +122,13 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
     result.unwrap();
     let expected = crate::executor::gremlin::materialize_history(store.as_ref());
     let checkpoint = store.read_checkpoint().unwrap();
-    let before = state::snapshot_files(dir.path());
     let error =
         crate::executor::gremlin::publication::refresh(store.as_ref(), &expected, b"replacement")
             .unwrap_err();
     assert!(error.contains("conflict"), "{error}");
-    assert_eq!(state::snapshot_files(dir.path()), before);
     assert_eq!(store.read_checkpoint().unwrap().bytes(), checkpoint.bytes());
     assert_eq!(
-        state::snapshot_store_alias(store.as_ref()).unwrap(),
+        store.as_ref().read_blob("definition.json").unwrap(),
         b"original"
     );
 }

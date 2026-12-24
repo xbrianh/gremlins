@@ -709,36 +709,35 @@ mod snapshot_tests {
 
     #[test]
     fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = state::prepare_snapshot_fixture(&dir);
+        let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
+        let (store, _registration) = state::registered_temporary_store(&id);
         let snapshot = serde_json::json!({"attempt": 1})
             .as_object()
             .unwrap()
             .clone();
+        let empty = store.read_checkpoint().unwrap();
         store
-            .begin_initialization()
-            .unwrap()
-            .install(&serde_json::to_vec(&snapshot).unwrap())
+            .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
-        let store: Box<dyn StateStore + Send + Sync> = store;
         assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
-        state::corrupt_snapshot_diagnostic(&dir);
+        let diagnostic = state::DiagnosticSlot::new("1");
+        assert!(diagnostic
+            .publish_if_absent(store.as_ref(), b"broken json")
+            .unwrap());
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
-        state::obstruct_snapshot_diagnostic(&dir);
+        diagnostic.delete(store.as_ref()).unwrap();
+        let _obstruction = state::obstruct(&id, state::StoredObject::Diagnostic("1"));
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
     }
 
     #[test]
     fn snapshot_bail_lookup_keeps_the_snapshot_attempt() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = state::prepare_snapshot_fixture(&dir);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(state::temporary_store());
         let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
+        let empty = store.read_checkpoint().unwrap();
         store
-            .begin_initialization()
-            .unwrap()
-            .install(&serde_json::to_vec(&snapshot).unwrap())
+            .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
-        let store: Box<dyn StateStore + Send + Sync> = store;
         stage_errors::record(store.as_ref(), "other", "A detail");
         let predecessor = store.read_checkpoint().unwrap();
         assert_eq!(
@@ -776,20 +775,17 @@ mod snapshot_tests {
 
     #[tokio::test]
     async fn stale_resume_snapshot_is_rejected_at_publication_boundary() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = state::prepare_snapshot_fixture(&dir);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(state::temporary_store());
         let original = serde_json::json!({
             "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline"
         })
         .as_object()
         .unwrap()
         .clone();
+        let empty = store.read_checkpoint().unwrap();
         store
-            .begin_initialization()
-            .unwrap()
-            .install(&serde_json::to_vec(&original).unwrap())
+            .replace_checkpoint(empty.version(), &serde_json::to_vec(&original).unwrap())
             .unwrap();
-        let store: Box<dyn StateStore + Send + Sync> = store;
         let expected = history::materialize(store.as_ref());
         assert_eq!(expected["status"], "stopped");
         assert_eq!(expected["stage"], "review");

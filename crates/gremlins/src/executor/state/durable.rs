@@ -468,20 +468,6 @@ pub(super) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn obstruct_boundary_checkpoint(directory: &Path, initial: &str) {
-    let checkpoint = directory.join("state.json");
-    std::fs::write(&checkpoint, initial).unwrap();
-    std::fs::create_dir(lock_path(&checkpoint)).unwrap();
-    assert!(acquire_lock(&checkpoint).is_err());
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn prepare_accounting_checkpoint_lock(owner: &tempfile::TempDir) {
-    let directory = owner.path();
-    drop(acquire_lock(&directory.join("state.json")).unwrap());
-}
-
 fn lock_path(sf: &Path) -> PathBuf {
     let name = sf
         .file_name()

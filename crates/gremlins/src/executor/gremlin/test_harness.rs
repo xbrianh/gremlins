@@ -1,7 +1,10 @@
 //! Shared seeded executor fixtures.
 use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir};
 use crate::executor::{
-    state::{self, contracts::StateStore},
+    state::{
+        self,
+        contracts::{CheckpointWrite, StateError, StateStore},
+    },
     supervisor::run_registry::RunRegistry,
 };
 use crate::{
@@ -70,7 +73,7 @@ impl GremlinBuilder {
         let initial = serde_json::json!({
             "id": self.id, "attempt": "test-0001", "stage": "starting", "model": self.model
         });
-        let state = state::seeded_worker_store(&sandbox, &self.id, initial.as_object().unwrap());
+        let state = state::create(&self.id, initial.as_object().unwrap(), false).unwrap();
         let workdir = self.worktree.then(|| {
             let path = sandbox.path().join("worktree");
             std::fs::create_dir_all(&path).unwrap();
@@ -82,40 +85,53 @@ impl GremlinBuilder {
         let gremlin = self.assemble(state, workdir, sandbox.path().to_path_buf(), config);
         (sandbox, gremlin)
     }
-    pub(crate) fn task_correlation(self, owner: &tempfile::TempDir) -> Gremlin {
-        let state = state::unseeded_task_worker(owner);
-        self.assemble(
-            state,
+    pub(crate) fn task_correlation(
+        self,
+        workdir: &tempfile::TempDir,
+    ) -> (Gremlin, Arc<dyn StateStore + Send + Sync>) {
+        let store = state::temporary_store();
+        let gremlin = self.assemble(
+            Box::new(store.clone()),
             None,
-            owner.path().to_path_buf(),
+            workdir.path().to_path_buf(),
             RuntimeConfig::default(),
-        )
+        );
+        (gremlin, Arc::new(store))
     }
 
-    pub(in crate::executor) fn failed_boundary<'a>(
+    pub(in crate::executor) fn failed_boundary(
         self,
-        owner: &'a tempfile::TempDir,
-    ) -> (Gremlin, String, BoundaryEvidence<'a>) {
+        workdir: &tempfile::TempDir,
+    ) -> (Gremlin, String, BoundaryEvidence) {
         let initial = format!(
             r#"{{"id":"{}","attempt":"test-0001","stage":"pipeline"}}"#,
             self.id
         );
-        let (state, evidence) = state::prepare_failed_boundary(owner, &initial);
+        let (store, registration) = state::registered_temporary_store(&self.id);
+        let empty = store.read_checkpoint().unwrap();
+        store
+            .replace_checkpoint(empty.version(), initial.as_bytes())
+            .unwrap();
+        let selected = super::discovery::required(&self.id).unwrap();
+        let evidence = BoundaryEvidence {
+            obstruction: state::obstruct(&self.id, state::StoredObject::Checkpoint),
+            store,
+            _registration: registration,
+        };
         let worker = self.assemble(
-            state,
+            selected,
             None,
-            owner.path().to_path_buf(),
+            workdir.path().to_path_buf(),
             RuntimeConfig::default(),
         );
-        (worker, initial, BoundaryEvidence(evidence))
+        (worker, initial, evidence)
     }
 
     pub(super) fn cleanup(
         self,
-        fixture: &state::CleanupFixture,
+        state: Box<dyn StateStore + Send + Sync>,
         workdir: Option<WorkDir>,
     ) -> Gremlin {
-        let state = fixture.open();
         self.assemble(state, workdir, PathBuf::new(), RuntimeConfig::default())
     }
 
@@ -198,37 +214,37 @@ impl GremlinBuilder {
     }
 }
 
-pub(super) fn log_reader(sandbox: &Sandbox) -> Gremlin {
-    let (state, seed) = state::prepare_log_reader(sandbox);
-    let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
+pub(super) fn log_reader(_sandbox: &Sandbox) -> Gremlin {
+    let initial = serde_json::json!({"id": "gr-log-reader"});
+    let state = state::create("gr-log-reader", initial.as_object().unwrap(), false).unwrap();
+    GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
         state,
         None,
         crate::config::project_root(),
         RuntimeConfig::default(),
-    );
-    seed.install(
-        serde_json::json!({"id": "gr-log-reader"})
-            .as_object()
-            .unwrap(),
-    );
-    gremlin
+    )
 }
 
 pub(in crate::executor) struct LargeLimits<'a> {
     sandbox: &'a Sandbox,
-    prepared: state::PreparedLimits<'a>,
+    store: Box<dyn StateStore + Send + Sync>,
 }
 pub(in crate::executor) fn prepare_large_limits(sandbox: &Sandbox) -> LargeLimits<'_> {
     let initial = serde_json::json!({"id": "gr-large-limits", "attempt": "test-0001"});
+    let store = state::temporary_store();
+    let empty = store.read_checkpoint().unwrap();
+    store
+        .replace_checkpoint(empty.version(), &serde_json::to_vec(&initial).unwrap())
+        .unwrap();
     LargeLimits {
         sandbox,
-        prepared: state::prepare_large_limits(sandbox, initial.as_object().unwrap()),
+        store: Box::new(store),
     }
 }
 impl LargeLimits<'_> {
     pub(in crate::executor) fn finish(self) -> Gremlin {
         GremlinBuilder::new([]).id("gr-large-limits").assemble(
-            self.prepared.open(),
+            self.store,
             None,
             self.sandbox.path().to_path_buf(),
             RuntimeConfig::default(),
@@ -236,11 +252,20 @@ impl LargeLimits<'_> {
     }
 }
 
-pub(in crate::executor) struct BoundaryEvidence<'a>(state::BoundaryEvidence<'a>);
-impl BoundaryEvidence<'_> {
-    pub(in crate::executor) fn checkpoint_text(&self) -> String {
-        self.0.checkpoint_text()
+pub(in crate::executor) struct BoundaryEvidence {
+    store: Arc<dyn StateStore>,
+    obstruction: state::Obstruction,
+    _registration: state::TestRegistration,
+}
+impl BoundaryEvidence {
+    pub(in crate::executor) fn checkpoint_text(self) -> String {
+        drop(self.obstruction);
+        String::from_utf8(self.store.read_checkpoint().unwrap().bytes().to_vec()).unwrap()
     }
+}
+
+pub(crate) fn state_store(gremlin: &Gremlin) -> Arc<dyn StateStore + Send + Sync> {
+    gremlin.state.clone()
 }
 
 pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
@@ -260,15 +285,116 @@ pub(crate) fn exec(name: &str, command: &str) -> StageSpec {
         .unwrap()
 }
 
-pub(in crate::executor) fn initialize_resume_fixture(fixture: &state::ResumeFixture) {
-    let (bytes, store) = fixture.take_initial_publication();
-    super::publication::initialize(store.as_ref(), &bytes).unwrap();
-    drop(store);
+/// A stopped run's first attempt, prepared and observed through the storage seam.
+pub(in crate::executor) struct ResumeFixture {
+    id: String,
+    store: Box<dyn StateStore + Send + Sync>,
 }
 
-pub(in crate::executor) fn selected_resume_revision(fixture: &state::ResumeFixture) -> String {
-    let store = fixture.open_history();
-    let selected = super::materialize_history(store.as_ref());
-    drop(store);
-    selected["definition_revision"].as_str().unwrap().to_owned()
+const DEFINITION_ALIAS: &str = "definition.json";
+
+impl ResumeFixture {
+    pub(in crate::executor) fn new(_owner: &Sandbox, id: &str) -> Self {
+        Self {
+            id: id.into(),
+            store: state::persistent_fixture(id, &serde_json::Map::new()),
+        }
+    }
+
+    pub(in crate::executor) fn write_alias(&self, bytes: &[u8]) -> Result<(), StateError> {
+        self.store.delete_blob(DEFINITION_ALIAS)?;
+        self.store
+            .publish_blob_if_absent(DEFINITION_ALIAS, bytes)
+            .map(drop)
+    }
+
+    pub(in crate::executor) fn read_alias(&self) -> Result<Vec<u8>, StateError> {
+        self.store.read_blob(DEFINITION_ALIAS)
+    }
+
+    /// Whether the run can still be found by its ID.
+    pub(in crate::executor) fn exists(&self) -> bool {
+        super::discovery::required(&self.id).is_ok()
+    }
+
+    pub(in crate::executor) fn read_checkpoint(&self) -> Vec<u8> {
+        self.store.read_checkpoint().unwrap().bytes().to_vec()
+    }
+
+    pub(in crate::executor) fn write_checkpoint(
+        &self,
+        object: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), StateError> {
+        self.overwrite_checkpoint(&serde_json::to_vec(object).unwrap())
+    }
+
+    pub(in crate::executor) fn overwrite_checkpoint(&self, bytes: &[u8]) -> Result<(), StateError> {
+        let current = self.store.read_checkpoint()?;
+        match self.store.replace_checkpoint(current.version(), bytes)? {
+            CheckpointWrite::Applied => Ok(()),
+            CheckpointWrite::Conflict => Err(StateError::Other("checkpoint conflict".into())),
+        }
+    }
+
+    /// Publish the alias written so far as the run's first definition revision.
+    pub(in crate::executor) fn initialize(&self) {
+        let bytes = self.read_alias().unwrap();
+        self.store.delete_blob(DEFINITION_ALIAS).unwrap();
+        super::publication::initialize(self.store.as_ref(), &bytes).unwrap();
+    }
+
+    pub(in crate::executor) fn selected_revision(&self) -> String {
+        let selected = super::materialize_history(self.store.as_ref());
+        selected["definition_revision"].as_str().unwrap().to_owned()
+    }
+
+    pub(in crate::executor) fn write_archive(
+        &self,
+        revision: &str,
+        bytes: &[u8],
+    ) -> Result<(), StateError> {
+        state::overwrite_definition_archive(self.store.as_ref(), revision, Some(bytes))
+    }
+
+    pub(in crate::executor) fn remove_archive(&self, revision: &str) -> Result<(), StateError> {
+        state::overwrite_definition_archive(self.store.as_ref(), revision, None)
+    }
+
+    pub(in crate::executor) fn write_finished(&self, bytes: &[u8]) -> Result<(), StateError> {
+        super::FINISHED_SLOT.delete(self.store.as_ref())?;
+        super::FINISHED_SLOT
+            .publish_if_absent(self.store.as_ref(), bytes)
+            .map(drop)
+    }
+
+    pub(in crate::executor) fn read_finished(&self) -> Result<Vec<u8>, StateError> {
+        super::FINISHED_SLOT.read(self.store.as_ref())
+    }
+
+    pub(in crate::executor) fn finished_exists(&self) -> bool {
+        super::FINISHED_SLOT.exists(self.store.as_ref())
+    }
+
+    pub(in crate::executor) fn write_diagnostic(
+        &self,
+        suffix: &str,
+        bytes: &[u8],
+    ) -> Result<(), StateError> {
+        let slot = state::DiagnosticSlot::new(suffix);
+        slot.delete(self.store.as_ref())?;
+        slot.publish_if_absent(self.store.as_ref(), bytes).map(drop)
+    }
+
+    pub(in crate::executor) fn recovery_pending(&self) -> bool {
+        self.store.read_recovery().unwrap().is_some()
+    }
+
+    /// The run's attempts, oldest first.
+    pub(in crate::executor) fn attempts(&self) -> Vec<String> {
+        let mut keys: Vec<_> = state::fixture_family_observations(&self.id)
+            .map(|(key, _, _)| key)
+            .collect();
+        keys.sort();
+        keys
+    }
 }

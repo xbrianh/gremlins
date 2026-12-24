@@ -158,7 +158,7 @@ fn publication_contract() {
             baseline.bytes()
         );
         assert_eq!(
-            state::snapshot_store_alias(restarted.as_ref()).unwrap(),
+            restarted.as_ref().read_blob("definition.json").unwrap(),
             b"stale alias"
         );
         assert_eq!(

@@ -4,19 +4,25 @@ use super::ACTIVE_INVOCATIONS;
 use crate::executor::accounting::event_fixture::AccountingEventFixture;
 use crate::executor::accounting::{AccountingCollector, UsageRecord};
 use crate::executor::run_log::RunLog;
-use crate::executor::state::accounting_fixture as physical;
 use crate::executor::state::contracts::{
     AppendSlot, CheckpointWrite, MarkerSlot, ReservedBlob, StateStore,
 };
+use crate::executor::state::{obstruct, Obstruction, StoredObject};
 use crate::executor::test_harness::GremlinBuilder;
 use serde_json::{json, Value};
-use std::path::Path;
 use std::sync::Arc;
 
-pub(crate) fn records(dir: &Path) -> Vec<UsageRecord> {
+fn log_bytes(
+    store: &dyn StateStore,
+) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+    Ok(AppendSlot::SLOT_0.read(store, 0..u64::MAX)?.bytes)
+}
+
+pub(crate) fn records(store: &dyn StateStore) -> Vec<UsageRecord> {
     parse_records(
-        &physical::disk_log_bytes(dir)
-            .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+        &log_bytes(store)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or_default(),
     )
 }
@@ -34,26 +40,29 @@ fn parse_records(input: &str) -> Vec<UsageRecord> {
         .collect()
 }
 
-pub(crate) fn accounting_run() -> (tempfile::TempDir, String, Arc<AccountingCollector>) {
-    let dir = tempfile::tempdir().unwrap();
-    physical::overwrite_summary(&dir, b"{}").unwrap();
+pub(crate) fn accounting_run() -> (
+    Arc<dyn StateStore + Send + Sync>,
+    String,
+    Arc<AccountingCollector>,
+) {
     let run = uuid::Uuid::new_v4().to_string();
-    let store = physical::open_disk(&dir);
+    let store: Arc<dyn StateStore + Send + Sync> =
+        Arc::new(crate::executor::state::temporary_store());
     let collector = AccountingCollector::start(
         &run,
         store.clone(),
         RunLog::start(store.clone(), run.clone(), None),
     )
     .unwrap();
-    (dir, run, collector)
+    (store, run, collector)
 }
 
-pub(crate) fn read_summary(dir: &Path) -> Value {
-    serde_json::from_slice(&physical::read_summary_bytes(dir).unwrap()).unwrap()
+pub(crate) fn read_summary(store: &dyn StateStore) -> Value {
+    serde_json::from_slice(store.read_checkpoint().unwrap().bytes()).unwrap()
 }
 
-pub(crate) fn usage_rows(dir: &Path) -> Vec<Value> {
-    parse_usage_rows(&String::from_utf8(physical::disk_rows_bytes(dir).unwrap()).unwrap())
+pub(crate) fn usage_rows(store: &dyn StateStore) -> Vec<Value> {
+    parse_usage_rows(&String::from_utf8(ReservedBlob::SLOT_1.read(store).unwrap()).unwrap())
 }
 
 fn parse_usage_rows(input: &str) -> Vec<Value> {
@@ -67,20 +76,23 @@ pub(in crate::executor) async fn finished_accounting(id: &str) -> (Vec<UsageReco
     let (store, _) = checked_writer(id);
     let writer = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();
     writer.close().await.unwrap();
-    let log = String::from_utf8(physical::log_bytes(store.as_ref()).unwrap()).unwrap();
+    let log = String::from_utf8(log_bytes(store.as_ref()).unwrap()).unwrap();
     let rows = String::from_utf8(ReservedBlob::SLOT_1.read(store.as_ref()).unwrap()).unwrap();
     (parse_records(&log), parse_usage_rows(&rows))
 }
 
 pub(in crate::executor) struct PinnedAccounting {
     store: Arc<dyn StateStore + Send + Sync>,
-    pin: crate::executor::state::AttemptPin,
+    id: String,
 }
 
 impl PinnedAccounting {
     pub(in crate::executor) fn open(id: &str) -> Self {
-        let (store, pin) = checked_writer(id);
-        let fixture = Self { store, pin };
+        let (store, _) = checked_writer(id);
+        let fixture = Self {
+            store,
+            id: id.to_owned(),
+        };
         assert_eq!(fixture.checkpoint()["id"].as_str(), Some(id));
         fixture
     }
@@ -96,7 +108,7 @@ impl PinnedAccounting {
     }
 
     fn log_text(&self) -> String {
-        String::from_utf8(physical::log_bytes(self.store.as_ref()).expect("read accounting log"))
+        String::from_utf8(log_bytes(self.store.as_ref()).expect("read accounting log"))
             .expect("UTF-8 accounting log")
     }
 
@@ -129,12 +141,10 @@ impl PinnedAccounting {
                 "accounting checkpoint restoration must apply"
             );
             assert!(
-                physical::rows_present(self.store.as_ref())
-                    .expect("look up accounting rows before interruption"),
+                ReservedBlob::SLOT_1.read(self.store.as_ref()).is_ok(),
                 "accounting rows must exist before interruption"
             );
-            physical::delete_rows(self.store.as_ref())
-                .expect("delete interrupted accounting rows projection");
+            ReservedBlob::SLOT_1.delete(self.store.as_ref()).unwrap();
         }
     }
 
@@ -169,11 +179,14 @@ impl PinnedAccounting {
     }
 
     pub(in crate::executor) fn corrupt_journal(&self) {
-        self.pin.corrupt_accounting_checkpoint();
+        ReservedBlob::SLOT_0
+            .overwrite(self.store.as_ref(), b"invalid journal")
+            .unwrap();
     }
 
-    pub(in crate::executor) fn obstruct_journal_checkpoint(&self) {
-        self.pin.obstruct_accounting_checkpoint();
+    #[must_use]
+    pub(in crate::executor) fn obstruct_journal_checkpoint(&self) -> Obstruction {
+        obstruct(&self.id, StoredObject::UsageCheckpoint)
     }
 
     pub(in crate::executor) fn assert_startup_failure_cleanup(&self) {
@@ -187,19 +200,19 @@ impl PinnedAccounting {
             .expect("look up finished marker after startup failure"));
     }
 
-    pub(in crate::executor) fn obstruct_log(&self) {
-        self.pin.obstruct_accounting_log();
+    #[must_use]
+    pub(in crate::executor) fn obstruct_log(&self) -> Obstruction {
+        obstruct(&self.id, StoredObject::Log)
     }
 }
 
 pub(crate) async fn wait_for_projection(
     case: &str,
-    dir: &tempfile::TempDir,
+    store: &dyn StateStore,
     count: usize,
     turns: u64,
 ) {
-    let store = physical::open_disk(dir);
-    poll_projection(case, store.as_ref(), count, turns).await;
+    poll_projection(case, store, count, turns).await;
 }
 
 async fn poll_projection(case: &str, store: &dyn StateStore, count: usize, turns: u64) {
@@ -211,7 +224,7 @@ async fn poll_projection(case: &str, store: &dyn StateStore, count: usize, turns
                 .ok()
                 .and_then(|snapshot| snapshot.decode_object().ok())
                 .map(Value::Object);
-            let log = physical::log_bytes(store)
+            let log = log_bytes(store)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok());
             let records = log.as_deref().map(parse_records);
@@ -261,8 +274,8 @@ pub(crate) fn assert_totals(case: &str, totals: &Value, expected: [u64; 4]) {
     }
 }
 
-pub(crate) fn log_text(dir: &Path) -> String {
-    String::from_utf8(physical::disk_log_bytes(dir).expect("read complete persisted log"))
+pub(crate) fn log_text(store: &dyn StateStore) -> String {
+    String::from_utf8(log_bytes(store).expect("read complete persisted log"))
         .expect("UTF-8 persisted log")
 }
 
@@ -341,31 +354,37 @@ impl LedgerFixture {
     }
 
     pub(in crate::executor) fn log_bytes(&self) -> Vec<u8> {
-        physical::log_bytes(self.writer.as_ref()).unwrap()
+        log_bytes(self.writer.as_ref()).unwrap()
     }
 
     pub(in crate::executor) fn overwrite_log(&self, bytes: &[u8]) {
-        self.pin.overwrite_accounting_log(bytes);
+        AppendSlot::SLOT_0
+            .overwrite(self.writer.as_ref(), bytes)
+            .unwrap();
     }
 
     pub(in crate::executor) fn remove_log(&self) {
-        self.pin.remove_accounting_log();
+        AppendSlot::SLOT_0.delete(self.writer.as_ref()).unwrap();
     }
 
     pub(in crate::executor) fn journal_checkpoint(&self) -> Value {
-        serde_json::from_slice(&self.pin.accounting_checkpoint_bytes()).unwrap()
+        serde_json::from_slice(&ReservedBlob::SLOT_0.read(self.writer.as_ref()).unwrap()).unwrap()
     }
 
     pub(in crate::executor) fn overwrite_journal_checkpoint(&self, bytes: &[u8]) {
-        self.pin.overwrite_accounting_checkpoint(bytes);
+        ReservedBlob::SLOT_0
+            .overwrite(self.writer.as_ref(), bytes)
+            .unwrap();
     }
 
     pub(in crate::executor) fn remove_journal_checkpoint(&self) {
-        self.pin.remove_accounting_checkpoint();
+        ReservedBlob::SLOT_0.delete(self.writer.as_ref()).unwrap();
     }
 
     pub(in crate::executor) fn overwrite_rows(&self, bytes: &[u8]) {
-        self.pin.overwrite_accounting_rows(bytes);
+        ReservedBlob::SLOT_1
+            .overwrite(self.writer.as_ref(), bytes)
+            .unwrap();
     }
 }
 
@@ -378,4 +397,111 @@ pub(in crate::executor) fn with_ledger_seed(initial: Value, body: impl FnOnce(Le
     let fixture = LedgerFixture { writer, id, pin };
     fixture.replace_summary(initial);
     body(fixture);
+}
+
+/// A run's ledger reached only through the storage seam, reopenable by run ID.
+pub(crate) struct SeededLedger {
+    id: String,
+    store: Arc<dyn StateStore>,
+    _registration: crate::executor::state::TestRegistration,
+}
+
+pub(crate) fn seeded_ledger(initial: Value) -> (SeededLedger, Arc<dyn StateStore + Send + Sync>) {
+    let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
+    let (store, registration) = crate::executor::state::registered_temporary_store(&id);
+    let ledger = SeededLedger {
+        id,
+        store,
+        _registration: registration,
+    };
+    ledger.overwrite_summary(initial.to_string().as_bytes());
+    let opened = ledger.reopen();
+    (ledger, opened)
+}
+
+impl SeededLedger {
+    pub(crate) fn store(&self) -> &dyn StateStore {
+        self.store.as_ref()
+    }
+
+    pub(crate) fn reopen(&self) -> Arc<dyn StateStore + Send + Sync> {
+        Arc::from(super::discovery::required(&self.id).unwrap())
+    }
+
+    pub(crate) fn overwrite_summary(&self, bytes: &[u8]) {
+        let current = self.store.read_checkpoint().unwrap();
+        let write = self.store.replace_checkpoint(current.version(), bytes);
+        assert!(matches!(write, Ok(CheckpointWrite::Applied)));
+    }
+
+    pub(crate) fn summary_bytes(&self) -> Vec<u8> {
+        self.store.read_checkpoint().unwrap().bytes().to_vec()
+    }
+
+    pub(crate) fn log(&self) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+        log_bytes(self.store())
+    }
+
+    pub(crate) fn journal(&self) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+        ReservedBlob::SLOT_0.read(self.store())
+    }
+
+    pub(crate) fn rows_bytes(
+        &self,
+    ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+        ReservedBlob::SLOT_1.read(self.store())
+    }
+
+    pub(crate) fn overwrite_log(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(), crate::executor::state::contracts::StateError> {
+        AppendSlot::SLOT_0.overwrite(self.store(), bytes)
+    }
+
+    /// Bytes a writer appended and synced before the process died.
+    pub(crate) fn append_log(&self, bytes: &[u8]) {
+        let mut log = self.log().unwrap_or_default();
+        log.extend_from_slice(bytes);
+        self.overwrite_log(&log).unwrap();
+    }
+
+    pub(crate) fn overwrite_journal(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(), crate::executor::state::contracts::StateError> {
+        ReservedBlob::SLOT_0.overwrite(self.store(), bytes)
+    }
+
+    pub(crate) fn remove_journal(&self) {
+        ReservedBlob::SLOT_0.delete(self.store()).unwrap();
+    }
+
+    pub(crate) fn remove_rows(&self) {
+        ReservedBlob::SLOT_1.delete(self.store()).unwrap();
+    }
+
+    #[must_use]
+    pub(in crate::executor) fn block_rows(&self) -> Obstruction {
+        obstruct(&self.id, StoredObject::UsageRows)
+    }
+
+    /// Summary, journal and rows: everything accounting projects.
+    pub(crate) fn projections(&self) -> [Vec<u8>; 3] {
+        [
+            self.summary_bytes(),
+            self.journal().unwrap(),
+            self.rows_bytes().unwrap(),
+        ]
+    }
+
+    /// The projections plus the log they derive from.
+    pub(crate) fn ledger(&self) -> [Option<Vec<u8>>; 4] {
+        [
+            Some(self.summary_bytes()),
+            self.journal().ok(),
+            self.rows_bytes().ok(),
+            self.log().ok(),
+        ]
+    }
 }

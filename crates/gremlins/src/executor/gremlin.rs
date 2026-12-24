@@ -2520,9 +2520,9 @@ mod tests {
         ));
     }
 
-    fn first_child_checkpoint(root: &Path, child_id: &str) -> Value {
-        let text = state::first_child_checkpoint_text(root, child_id);
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{child_id}: {e}"))
+    fn first_child_checkpoint(_root: &Path, child_id: &str) -> Value {
+        let store = discovery::required(child_id).unwrap_or_else(|e| panic!("{child_id}: {e}"));
+        Value::Object(store.read_checkpoint().unwrap().decode_object().unwrap())
     }
 
     #[tokio::test]
@@ -2877,23 +2877,23 @@ mod tests {
     // --- cleanup ---
 
     struct CleanupFixture {
-        _sandbox: tempfile::TempDir,
-        state: state::CleanupFixture,
+        _sandbox: Sandbox,
+        state: Box<dyn StateStore + Send + Sync>,
         workdir: PathBuf,
         gremlin: Gremlin,
     }
 
     impl CleanupFixture {
         fn new(id: &str, workspace: Option<&str>) -> Self {
-            let sandbox = tempfile::tempdir().unwrap();
+            let sandbox = Sandbox::new();
             let initial = serde_json::json!({"id": id});
-            let state = state::CleanupFixture::new(&sandbox, id, initial.as_object().unwrap());
+            let state = state::create(id, initial.as_object().unwrap(), false).unwrap();
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
             if workspace.is_some() {
                 std::fs::create_dir_all(&workdir).unwrap();
             }
             let gremlin = GremlinBuilder::new([]).stub().id(id).cleanup(
-                &state,
+                discovery::required(id).unwrap(),
                 workspace.map(|_| WorkDir::Persistent(workdir.clone())),
             );
             Self {
@@ -2905,13 +2905,17 @@ mod tests {
         }
     }
 
+    fn state_exists(state: &dyn StateStore) -> bool {
+        state.read_checkpoint().is_ok()
+    }
+
     #[tokio::test]
     async fn clean_true_removes_everything() {
         let fx = CleanupFixture::new("gr-clean", Some("workspace"));
         std::fs::write(fx.workdir.join("file"), "data").unwrap();
         fx.gremlin.clean(true).await;
 
-        assert!(!fx.state.exists(), "state dir should be gone");
+        assert!(!state_exists(fx.state.as_ref()), "state dir should be gone");
         assert!(!fx.workdir.exists(), "workspace should be gone");
     }
 
@@ -2921,15 +2925,18 @@ mod tests {
         fx.gremlin.clean(false).await;
 
         assert!(!fx.workdir.exists(), "workspace should be gone");
-        assert!(fx.state.is_dir(), "state dir should remain");
-        assert!(fx.state.closed_is_file(), "closed marker should be present");
+        assert!(state_exists(fx.state.as_ref()), "state should remain");
+        assert!(
+            MarkerSlot::SLOT_1.exists(fx.state.as_ref()),
+            "closed marker should be present"
+        );
     }
 
     #[tokio::test]
     async fn clean_succeeds_without_a_workspace() {
         let fx = CleanupFixture::new("gr-clean-nowt", None);
         fx.gremlin.clean(true).await;
-        assert!(!fx.state.exists());
+        assert!(!state_exists(fx.state.as_ref()));
     }
 
     #[tokio::test]
@@ -2953,7 +2960,7 @@ mod tests {
     struct ResumeFixture {
         sandbox: Sandbox,
         id: String,
-        state: state::ResumeFixture,
+        state: super::test_harness::ResumeFixture,
         project_root: PathBuf,
         workdir: PathBuf,
     }
@@ -2961,7 +2968,7 @@ mod tests {
     impl ResumeFixture {
         fn new(id: &str) -> Self {
             let sandbox = Sandbox::new();
-            let state = state::ResumeFixture::new(&sandbox, id);
+            let state = super::test_harness::ResumeFixture::new(&sandbox, id);
             let project_root = sandbox.join("project");
             let workdir = sandbox.join("workspace");
             for path in [project_root.clone(), workdir.clone()] {
@@ -2986,8 +2993,8 @@ mod tests {
             self.state
                 .overwrite_checkpoint(serde_json::to_string_pretty(&state).unwrap().as_bytes())
                 .unwrap();
-            if let Some((bytes, store)) = self.state.take_optional_initial_publication() {
-                publication::initialize(store.as_ref(), &bytes).unwrap();
+            if self.state.read_alias().is_ok() {
+                self.state.initialize();
             }
         }
 
@@ -2995,7 +3002,7 @@ mod tests {
             let mut fx = Self::new(id);
             fx.workdir = PathBuf::new();
             fx.state.write_alias(body.as_bytes()).unwrap();
-            fx.write_state(fx.state.alias_source(), false);
+            fx.write_state(fx.project_root.join("since-deleted.json"), false);
             fx
         }
     }
@@ -3004,7 +3011,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn reopen_with_hermetic_snapshot_loads_saved_definition() {
         let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
-        assert!(fx.state.alias_is_file());
+        assert!(fx.state.read_alias().is_ok());
 
         let mut gremlin = Gremlin::open(&fx.id).unwrap();
         assert_eq!(gremlin.project_root, fx.project_root);
@@ -3032,7 +3039,7 @@ mod tests {
         );
         fx.state.write_alias(definition_json.as_bytes()).unwrap();
 
-        fx.write_state(fx.state.alias_source(), true);
+        fx.write_state(fx.project_root.join("since-deleted.json"), true);
 
         let mut gremlin = Gremlin::open(&fx.id).unwrap();
         init_stub(&mut gremlin).await;
@@ -3157,7 +3164,7 @@ mod tests {
         assert!(fx.gremlin.definition.is_stub());
         fx.gremlin.clean(true).await;
 
-        assert!(!fx.state.exists(), "state dir should be gone");
+        assert!(!state_exists(fx.state.as_ref()), "state dir should be gone");
     }
     #[tokio::test]
     async fn ephemeral_init_uses_temp_dirs() {

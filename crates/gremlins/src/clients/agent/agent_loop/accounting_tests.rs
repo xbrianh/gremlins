@@ -31,6 +31,7 @@ use super::tests::run_test_loop;
 use super::*;
 use crate::clients::agent::scripted::usage_events;
 use crate::clients::agent::task_models::{sync_factory, TaskModel, TaskModelSelector};
+use crate::executor::state::contracts::StateStore;
 use crate::task_kind::TaskKind;
 use rig_core::test_utils::MockStreamEvent as Event;
 use serde_json::json;
@@ -72,17 +73,18 @@ fn selected(model: DynModel<Completion>) -> TaskModel {
 
 #[tokio::test]
 async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
-    let (dir, run, collector) = accounting_run();
+    let (store, run, collector) = accounting_run();
+    let workdir = tempfile::tempdir().unwrap();
     let (_events_guard, mut events) = crate::events::subscribe_run(&run);
-    let (result, parent_probe) = delegated_run(dir.path(), &run).await;
+    let (result, parent_probe) = delegated_run(workdir.path(), &run).await;
     collector.flush().await.unwrap();
-    let records = assert_request_records(dir.path(), "nested tasks", 5, 110_060, "execution");
+    let records = assert_request_records(store.as_ref(), "nested tasks", 5, 110_060, "execution");
     assert!(records
         .iter()
         .all(|r| r.usage.completed && r.usage.reported));
     assert_projected_totals(
         "headless_parallel_and_nested_tasks_persist_each_request_once",
-        dir.path(),
+        store.as_ref(),
         "execution",
         [110_060, 11_006, 65_030, 5],
     );
@@ -173,13 +175,18 @@ async fn cancellation_usage_cases() {
     }
 }
 
-fn assert_live_totals(case: &str, dir: &Path) {
-    assert_projected_totals(case, dir, "cancel-execution", [50_030, 5_003, 25_015, 2]);
+fn assert_live_totals(case: &str, store: &dyn StateStore) {
+    assert_projected_totals(case, store, "cancel-execution", [50_030, 5_003, 25_015, 2]);
 }
 
-fn assert_projected_totals(case: &str, dir: &Path, execution: &str, expected: [u64; 4]) {
-    let state = read_summary(dir);
-    let rows = usage_rows(dir);
+fn assert_projected_totals(
+    case: &str,
+    store: &dyn StateStore,
+    execution: &str,
+    expected: [u64; 4],
+) {
+    let state = read_summary(store);
+    let rows = usage_rows(store);
     assert_eq!(rows.len(), 1, "{case}: usage row count");
     assert_eq!(rows[0]["stage"], "plan", "{case}: stage");
     assert_eq!(rows[0]["stage_run_id"], execution, "{case}: stage run");
@@ -189,7 +196,8 @@ fn assert_projected_totals(case: &str, dir: &Path, execution: &str, expected: [u
 }
 
 async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before_open: bool) {
-    let (dir, run, _collector) = accounting_run();
+    let (store, run, _collector) = accounting_run();
+    let workdir = tempfile::tempdir().unwrap();
     let waiting = Arc::new(tokio::sync::Notify::new());
     let (model, parent_calls) = held_model(
         "cancel-parent",
@@ -218,7 +226,7 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
     let child_model = child.id().unwrap().to_owned();
     assert_eq!(child_model, "cancel-child", "{case}: child model");
     assert_ne!(model.id().unwrap(), child_model, "{case}: distinct models");
-    let mut ctx = accounting_context(Some(dir.path().to_owned()), &run, "cancel-execution");
+    let mut ctx = accounting_context(Some(workdir.path().to_owned()), &run, "cancel-execution");
     ctx.idle_timeout = 30.0;
     ctx.prepopulated_conversation = crate::conversation::new_blank_conversation("hi", false, None);
     ctx.params.task_models = child_selector("child", child);
@@ -234,8 +242,8 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
     tokio::time::timeout(Duration::from_secs(5), waiting.notified())
         .await
         .unwrap();
-    wait_for_projection(case, &dir, 2, 2).await;
-    assert_live_totals(case, dir.path());
+    wait_for_projection(case, store.as_ref(), 2, 2).await;
+    assert_live_totals(case, store.as_ref());
     assert!(!handle.is_finished(), "{case}: model must remain blocked");
     // In the outstanding case the parent has not resumed from Task dispatch.
     assert_eq!(
@@ -244,13 +252,13 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
         "{case}: parent call count"
     );
     assert!(
-        records(dir.path())
+        records(store.as_ref())
             .iter()
             .any(|r| !r.usage.agent_id.is_empty() && r.usage.usage.prompt_tokens == Some(30)),
         "{case}: child usage must be persisted"
     );
     cancel.cancel();
-    assert_live_totals(case, dir.path());
+    assert_live_totals(case, store.as_ref());
     let result = tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .unwrap()
@@ -259,9 +267,9 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
         result.is_err(),
         "{case}: cancelled loop must return an error"
     );
-    wait_for_projection(case, &dir, 3, 2).await;
-    assert_live_totals(case, dir.path());
-    let records = assert_request_records(dir.path(), case, 3, 50_030, "cancel-execution");
+    wait_for_projection(case, store.as_ref(), 3, 2).await;
+    assert_live_totals(case, store.as_ref());
+    let records = assert_request_records(store.as_ref(), case, 3, 50_030, "cancel-execution");
     let incomplete: Vec<_> = records
         .iter()
         .filter(|r| !r.usage.completed)
@@ -294,13 +302,13 @@ fn accounting_context(cwd: Option<std::path::PathBuf>, run: &str, execution: &st
 }
 
 fn assert_request_records(
-    dir: &Path,
+    store: &dyn StateStore,
     case: &str,
     count: usize,
     tokens: u64,
     execution: &str,
 ) -> Vec<crate::executor::accounting::UsageRecord> {
-    let records = records(dir);
+    let records = records(store);
     assert_eq!(records.len(), count, "{case}: persisted request count");
     let request_ids: HashSet<_> = records.iter().map(|r| &r.usage.request_id).collect();
     assert_eq!(request_ids.len(), count, "{case}: unique request count");
@@ -447,7 +455,8 @@ fn assert_execution(corr: &CorrId, run: &str, execution: &str) {
 
 #[tokio::test]
 async fn native_request_identity() {
-    let (dir, run, collector) = accounting_run();
+    let (_store, run, collector) = accounting_run();
+    let workdir = tempfile::tempdir().unwrap();
     let (_guard, mut events) = crate::events::subscribe_run(&run);
     let child = named_mock("native-loop-child", [done(30)]).erase();
     let parent = named_mock(
@@ -455,7 +464,7 @@ async fn native_request_identity() {
         [vec![task("task", "Scout"), usage(100)], done(50)],
     )
     .erase();
-    let mut ctx = accounting_context(Some(dir.path().to_owned()), &run, "execution");
+    let mut ctx = accounting_context(Some(workdir.path().to_owned()), &run, "execution");
     ctx.params.task_models = child_selector("test/child", child);
     ctx.idle_timeout = 5.0;
     run_test_loop(parent, "finish", ctx).await.unwrap();

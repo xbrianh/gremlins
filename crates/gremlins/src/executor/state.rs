@@ -81,6 +81,8 @@ pub(super) use backend::{
 pub(super) use backend::{FamilyLocation, FamilyObservation};
 mod blob_names;
 mod command_storage;
+#[cfg(test)]
+pub(in crate::executor) use blob_names::overwrite_definition_archive;
 pub(in crate::executor) use blob_names::{
     checkpoint_entry_present, definition_alias_present, read_checkpoint_bytes,
     read_definition_archive, DiagnosticSlot,
@@ -98,9 +100,6 @@ mod marker_fixture;
 #[cfg(test)]
 use contracts::StateStore;
 
-#[cfg(test)]
-pub(in crate::executor) mod accounting_fixture;
-
 mod artifacts;
 mod durable;
 #[cfg(test)]
@@ -111,20 +110,8 @@ pub(in crate::executor) use durable::log_fixture::{FailedLaunchObservation, Leve
 pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod fields;
 mod filesystem;
-#[cfg(test)]
-mod resume_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) use resume_fixture::{
-    corrupt_snapshot_diagnostic, obstruct_snapshot_diagnostic,
-};
-#[cfg(test)]
-pub(in crate::executor) use resume_fixture::{
-    prepare_snapshot_fixture, snapshot_alias, snapshot_files, snapshot_store_alias, ResumeFixture,
-};
 #[cfg(any(test, feature = "store-test-support"))]
 mod query_fixture;
-#[cfg(test)]
-pub(in crate::executor) use durable::prepare_accounting_checkpoint_lock;
 #[cfg(feature = "store-test-support")]
 pub(crate) use query_fixture::persist_compact_usage_listing;
 #[cfg(test)]
@@ -181,15 +168,10 @@ pub(in crate::executor) fn assert_definition_mirror_present(
 }
 
 #[cfg(test)]
-mod harness_fixture;
+mod faults;
 mod history;
 #[cfg(test)]
-pub(in crate::executor) use harness_fixture::{first_child_checkpoint_text, persistent_fixture};
-#[cfg(test)]
-pub(in crate::executor::ownership) use harness_fixture::{
-    prepare_failed_boundary, prepare_large_limits, prepare_log_reader, seeded_worker_store,
-    unseeded_task_worker, BoundaryEvidence, CleanupFixture, PreparedLimits,
-};
+pub(in crate::executor) use faults::{obstruct, Obstruction, StoredObject};
 #[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
@@ -200,7 +182,7 @@ mod stream_tests;
 pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
 mod resume;
 #[cfg(test)]
-pub(in crate::executor::ownership) use resume::recovery_contract_fixture;
+pub(in crate::executor) use resume::{observe_publication, PublicationBoundary};
 #[cfg(test)]
 mod resume_history_fixture;
 #[cfg(test)]
@@ -278,6 +260,15 @@ pub(crate) fn temporary_store() -> impl StateStore + Clone + 'static {
 #[cfg(test)]
 pub(in crate::executor) struct TestRegistration {
     _registration: backend::Registration,
+}
+
+/// A persisted first attempt for `id`, selected by ID like a real run's.
+#[cfg(test)]
+pub(in crate::executor) fn persistent_fixture(
+    id: &str,
+    initial: &Map<String, Value>,
+) -> Box<dyn StateStore + Send + Sync> {
+    create(id, initial, false).unwrap()
 }
 
 /// A temporary backing that run discovery opens under `id` while the

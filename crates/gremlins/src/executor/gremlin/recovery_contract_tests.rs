@@ -1,11 +1,75 @@
-//! Gremlin's publication and recovery contracts against an owned disk creator.
-use super::publication::PUBLICATION_ID;
-use super::publication::{initialize, resume};
+//! Gremlin's publication and recovery contracts through the storage seam.
+use super::publication::{initialize, resume, settlement, PUBLICATION_ID};
 use super::{definition_bytes_from_store, materialize_history, Gremlin, FINISHED_SLOT};
-use crate::executor::state::contracts::{CheckpointRecovery, CheckpointWrite};
-use crate::executor::state::recovery_contract_fixture::{Boundary, RecoveryFixture};
-use crate::executor::state::{read_definition_archive, scoped_resume_write_failure};
-use serde_json::{json, Map, Value};
+use crate::executor::state::contracts::{
+    CheckpointRecovery, CheckpointWrite, PendingRecovery, RecoverySettlement, StateStore,
+};
+use crate::executor::state::{
+    self, observe_publication, read_definition_archive, scoped_resume_write_failure,
+    PublicationBoundary, StoredObject,
+};
+use serde_json::{json, Map};
+use std::sync::Arc;
+
+const ALIAS: &str = "definition.json";
+const CHECKPOINT: &str = "state.json";
+
+struct RecoveryFixture {
+    id: String,
+    store: Arc<dyn StateStore>,
+    _registration: state::TestRegistration,
+}
+
+impl RecoveryFixture {
+    fn new(initial: &[u8]) -> Self {
+        let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
+        let (store, registration) = state::registered_temporary_store(&id);
+        let empty = store.read_checkpoint().unwrap();
+        assert_eq!(
+            store.replace_checkpoint(empty.version(), initial).unwrap(),
+            CheckpointWrite::Applied
+        );
+        Self {
+            id,
+            store,
+            _registration: registration,
+        }
+    }
+
+    fn store(&self) -> &dyn StateStore {
+        self.store.as_ref()
+    }
+
+    /// A fresh store for the same run, as a restarted process would open it.
+    fn restart(self) -> Self {
+        let store: Arc<dyn StateStore + Send + Sync> =
+            Arc::from(super::discovery::required(&self.id).unwrap());
+        Self { store, ..self }
+    }
+
+    fn obstruct(&self, object: StoredObject) -> state::Obstruction {
+        state::obstruct(&self.id, object)
+    }
+
+    fn checkpoint(&self) -> Vec<u8> {
+        self.store.read_checkpoint().unwrap().bytes().to_vec()
+    }
+
+    fn alias(&self) -> Option<Vec<u8>> {
+        self.store.read_blob(ALIAS).ok()
+    }
+
+    fn marker(&self) -> Vec<u8> {
+        FINISHED_SLOT.read(self.store()).unwrap()
+    }
+
+    fn write_marker(&self, bytes: &[u8]) {
+        FINISHED_SLOT.delete(self.store()).unwrap();
+        assert!(FINISHED_SLOT
+            .publish_if_absent(self.store(), bytes)
+            .unwrap());
+    }
+}
 
 fn seed() -> RecoveryFixture {
     let fixture = RecoveryFixture::new(br#"{"status":"paused","cost":7}"#);
@@ -79,13 +143,13 @@ fn revisions_archive_exact_bytes_and_link_selection() {
         }
     }
     assert_eq!(state["definition_revision"], history[2]["id"]);
-    let before = fixture.direct_checkpoint();
+    let before = fixture.checkpoint();
     assert!(
         resume(store, &expected, &Map::new(), Some(b"stale"), &Map::new())
             .unwrap_err()
             .contains("conflict")
     );
-    assert_eq!(fixture.direct_checkpoint(), before);
+    assert_eq!(fixture.checkpoint(), before);
 }
 
 #[test]
@@ -139,7 +203,6 @@ fn conditional_marker_failure_is_committed_and_recovery_retries_invalidation() {
             let error = result.unwrap_err();
             assert!(error.contains("committed"), "{error}");
             assert!(error.contains("terminal marker"), "{error}");
-            assert!(fixture.journal_exists());
             assert_eq!(materialize_history(store)["status"], "running");
             assert_eq!(FINISHED_SLOT.exists(store), fault == "terminal-marker");
             let snapshot = store.read_checkpoint().unwrap();
@@ -156,7 +219,6 @@ fn conditional_marker_failure_is_committed_and_recovery_retries_invalidation() {
             let recovery = Gremlin::recover_checkpoint(store);
             drop(guard);
             assert!(recovery.unwrap_err().to_string().contains("committed"));
-            assert!(fixture.journal_exists());
             let fixture = fixture.restart();
             let reopened = fixture.store();
             assert_eq!(
@@ -175,9 +237,9 @@ fn conditional_marker_failure_is_committed_and_recovery_retries_invalidation() {
 
 #[test]
 fn recovery_only_invalidates_markers_for_conditional_publications() {
-    enum Obstruction<'a> {
+    enum Damage<'a> {
         Missing,
-        Directory,
+        Unreadable,
         Bytes(&'a [u8]),
     }
     for conditional in [false, true] {
@@ -203,46 +265,41 @@ fn recovery_only_invalidates_markers_for_conditional_publications() {
         };
         drop(guard);
         assert!(result.unwrap_err().contains("indeterminate"));
-        let successor = fixture.direct_checkpoint();
-        let journal = fixture.direct_journal();
-        assert!(!fixture.journal_committed());
-        let marker = fixture.direct_marker();
-        let alias = fixture.optional_alias();
-        fixture.save_checkpoint();
-        for fault in [
-            Obstruction::Missing,
-            Obstruction::Directory,
-            Obstruction::Bytes(b"{malformed"),
-            Obstruction::Bytes(br#"{"resume_publication_id":42}"#),
+        let successor = fixture.checkpoint();
+        let marker = fixture.marker();
+        let alias = fixture.alias();
+        for damage in [
+            Damage::Missing,
+            Damage::Unreadable,
+            Damage::Bytes(b"{malformed"),
+            Damage::Bytes(br#"{"resume_publication_id":42}"#),
         ] {
-            match fault {
-                Obstruction::Missing => (),
-                Obstruction::Directory => fixture.create_checkpoint_directory(),
-                Obstruction::Bytes(bytes) => fixture.write_bad_checkpoint(bytes),
+            let obstruction = match damage {
+                Damage::Unreadable => Some(fixture.obstruct(StoredObject::Checkpoint)),
+                Damage::Missing | Damage::Bytes(_) => {
+                    store.delete_blob(CHECKPOINT).unwrap();
+                    None
+                }
+            };
+            if let Damage::Bytes(bytes) = damage {
+                assert!(store.publish_blob_if_absent(CHECKPOINT, bytes).unwrap());
             }
             let error = Gremlin::recover_checkpoint(store).unwrap_err();
             assert!(
                 error.to_string().contains("resume recovery indeterminate"),
                 "{error}"
             );
-            assert_eq!(fixture.direct_journal(), journal);
-            assert_eq!(fixture.direct_marker(), marker);
-            assert_eq!(fixture.optional_alias(), alias);
-            assert_eq!(fixture.saved_checkpoint(), successor);
-            match fault {
-                Obstruction::Missing => assert!(!fixture.checkpoint_exists()),
-                Obstruction::Directory => {
-                    assert!(fixture.checkpoint_is_directory());
-                    assert_eq!(fixture.checkpoint_entries(), 0);
-                    fixture.remove_checkpoint_directory();
-                }
-                Obstruction::Bytes(bytes) => {
-                    assert_eq!(fixture.direct_checkpoint(), bytes);
-                    fixture.remove_bad_checkpoint();
-                }
+            drop(obstruction);
+            assert_eq!(fixture.marker(), marker);
+            assert_eq!(fixture.alias(), alias);
+            if let Damage::Bytes(bytes) = damage {
+                assert_eq!(fixture.checkpoint(), bytes);
             }
+            store.delete_blob(CHECKPOINT).unwrap();
+            assert!(store
+                .publish_blob_if_absent(CHECKPOINT, &successor)
+                .unwrap());
         }
-        fixture.restore_checkpoint();
         let fixture = fixture.restart();
         let reopened = fixture.store();
         assert_eq!(
@@ -252,13 +309,12 @@ fn recovery_only_invalidates_markers_for_conditional_publications() {
         if conditional {
             assert_eq!(materialize_history(reopened)["status"], "running");
         }
-        assert_eq!(fixture.direct_checkpoint(), successor);
-        assert_eq!(fixture.direct_alias(), b"successor");
+        assert_eq!(fixture.checkpoint(), successor);
+        assert_eq!(fixture.alias().unwrap(), b"successor");
         assert_eq!(FINISHED_SLOT.exists(reopened), !conditional);
         if !conditional {
-            assert_eq!(fixture.direct_marker(), marker);
+            assert_eq!(fixture.marker(), marker);
         }
-        assert!(!fixture.journal_exists());
         assert_eq!(
             Gremlin::recover_checkpoint(reopened).unwrap(),
             CheckpointRecovery::Clean
@@ -270,7 +326,7 @@ fn recovery_only_invalidates_markers_for_conditional_publications() {
 fn marker_removal_io_error_retains_committed_recovery_journal() {
     let fixture = seed();
     let store = fixture.store();
-    fixture.create_marker_directory();
+    let obstruction = fixture.obstruct(StoredObject::FinishedMarker);
     let error = resume(
         store,
         &materialize_history(store),
@@ -280,8 +336,7 @@ fn marker_removal_io_error_retains_committed_recovery_journal() {
     )
     .unwrap_err();
     assert!(error.contains("committed"));
-    assert!(fixture.journal_exists());
-    fixture.remove_marker_directory();
+    drop(obstruction);
     assert_eq!(
         Gremlin::recover_checkpoint(store).unwrap(),
         CheckpointRecovery::Recovered
@@ -293,8 +348,8 @@ fn marker_removal_io_error_retains_committed_recovery_journal() {
 fn predecessor_read_error_aborts_without_publication() {
     let fixture = seed();
     let store = fixture.store();
-    let original = fixture.direct_checkpoint();
-    fixture.obstruct_alias_with_directory();
+    let original = fixture.checkpoint();
+    let obstruction = fixture.obstruct(StoredObject::DefinitionAlias);
     let error = resume(
         store,
         &materialize_history(store),
@@ -303,25 +358,45 @@ fn predecessor_read_error_aborts_without_publication() {
         &Map::new(),
     )
     .unwrap_err();
+    drop(obstruction);
     assert!(error.contains("predecessor definition"));
-    assert_eq!(fixture.direct_checkpoint(), original);
-    assert!(!fixture.journal_exists());
-    assert_eq!(fixture.revision_entries(), 1);
+    assert_eq!(fixture.checkpoint(), original);
+    assert_eq!(
+        materialize_history(store)["definition_history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        Gremlin::recover_checkpoint(store).unwrap(),
+        CheckpointRecovery::Clean
+    );
 }
 
 #[test]
-fn uncommitted_new_journal_preserves_unrelated_definition_and_state() {
+fn uncommitted_target_of_another_publication_is_unmatched() {
     let fixture = seed();
-    let store = fixture.store();
-    let current = fixture.direct_checkpoint();
-    fixture.write_alias(b"unrelated snapshot");
-    fixture.install_uncommitted_journal("{\"resume_publication_id\":\"unpublished\"}");
-    assert_eq!(
-        Gremlin::recover_checkpoint(store).unwrap(),
-        CheckpointRecovery::Recovered
-    );
-    assert_eq!(fixture.direct_checkpoint(), current);
-    assert_eq!(fixture.direct_alias(), b"unrelated snapshot");
+    let mut current = fixture
+        .store()
+        .read_checkpoint()
+        .unwrap()
+        .decode_object()
+        .unwrap();
+    current.insert("cost".into(), json!(99));
+    for target in [
+        json!({PUBLICATION_ID: "unpublished"}),
+        json!({PUBLICATION_ID: "uncommitted-publication", "cost": 7}),
+    ] {
+        let pending = PendingRecovery {
+            target: target.to_string(),
+            current: Some(serde_json::to_vec(&current).unwrap()),
+        };
+        assert!(matches!(
+            settlement(pending).unwrap(),
+            RecoverySettlement::Unmatched
+        ));
+    }
 }
 
 #[test]
@@ -343,11 +418,11 @@ fn launch_initial_revision_and_invalid_revision_id() {
 fn readers_see_matching_definition_at_publication_boundaries() {
     let fixture = seed();
     let store = fixture.store();
-    let guard = fixture.observe(|boundary, reader, alias| {
+    let guard = observe_publication(|boundary, reader| {
         let state = materialize_history(reader);
         let bytes = definition_bytes_from_store(reader).unwrap();
-        assert_eq!(alias.direct_alias(), br#"{"model":"old"}"#);
-        if boundary == Boundary::BeforeCommit {
+        assert_eq!(reader.read_blob(ALIAS).unwrap(), br#"{"model":"old"}"#);
+        if boundary == PublicationBoundary::BeforeCommit {
             assert_eq!(state["status"], "paused");
             assert!(state["definition_revision"].is_string());
             assert_eq!(bytes, br#"{"model":"old"}"#);
@@ -366,7 +441,7 @@ fn readers_see_matching_definition_at_publication_boundaries() {
     );
     drop(guard);
     result.unwrap();
-    assert_eq!(fixture.direct_alias(), b"new snapshot");
+    assert_eq!(fixture.alias().unwrap(), b"new snapshot");
 }
 
 #[test]
@@ -384,12 +459,12 @@ fn alias_failure_is_committed_and_repaired_on_recovery() {
     drop(guard);
     result.unwrap();
     assert_eq!(materialize_history(store)["status"], "running");
-    assert_eq!(fixture.direct_alias(), br#"{"model":"old"}"#);
+    assert_eq!(fixture.alias().unwrap(), br#"{"model":"old"}"#);
     assert_eq!(
         Gremlin::recover_checkpoint(store).unwrap(),
         CheckpointRecovery::Recovered
     );
-    assert_eq!(fixture.direct_alias(), b"new snapshot");
+    assert_eq!(fixture.alias().unwrap(), b"new snapshot");
     assert_eq!(
         Gremlin::recover_checkpoint(store).unwrap(),
         CheckpointRecovery::Clean
@@ -429,9 +504,8 @@ fn committed_history_and_later_update_survive_restart(fault: &'static str) {
     }
     let committed = materialize_history(store);
     assert_ne!(committed["definition_revision"], predecessor);
-    assert_eq!(fixture.journal_committed_value(), fault != "journal-commit");
     assert_eq!(
-        fixture.direct_alias(),
+        fixture.alias().unwrap(),
         if fault == "journal-removal" {
             b"revision B"
         } else {
@@ -448,16 +522,16 @@ fn committed_history_and_later_update_survive_restart(fault: &'static str) {
             .unwrap(),
         CheckpointWrite::Applied
     );
-    let updated = fixture.direct_checkpoint();
+    let updated = fixture.checkpoint();
     let fixture = fixture.restart();
     let reopened = fixture.store();
     assert_eq!(
         Gremlin::recover_checkpoint(reopened).unwrap(),
         CheckpointRecovery::Recovered
     );
-    assert_eq!(fixture.direct_checkpoint(), updated);
+    assert_eq!(fixture.checkpoint(), updated);
     if fault != "journal-commit" {
-        assert_eq!(fixture.direct_marker(), b"fresh worker completion\n");
+        assert_eq!(fixture.marker(), b"fresh worker completion\n");
     }
     let recovered = materialize_history(reopened);
     assert_eq!(
@@ -472,42 +546,9 @@ fn committed_history_and_later_update_survive_restart(fault: &'static str) {
     assert_eq!(history.last().unwrap()["predecessor"], predecessor);
     assert_eq!(recovered["cost"], 99);
     assert_eq!(recovered["stage"], "worker-progress");
-    assert_eq!(fixture.direct_alias(), b"revision B");
+    assert_eq!(fixture.alias().unwrap(), b"revision B");
     assert_eq!(
         Gremlin::recover_checkpoint(reopened).unwrap(),
-        CheckpointRecovery::Clean
-    );
-}
-
-#[test]
-fn uncommitted_publication_id_does_not_match_worker_update() {
-    let fixture = seed();
-    let store = fixture.store();
-    initialize(store, b"revision A").unwrap();
-    let original = fixture.checkpoint_text();
-    let mut target: Value = serde_json::from_str(&original).unwrap();
-    target[PUBLICATION_ID] = json!("uncommitted-publication");
-    fixture.install_uncommitted_journal(&target.to_string());
-    let snapshot = store.read_checkpoint().unwrap();
-    let mut state = snapshot.decode_object().unwrap();
-    state.insert("cost".into(), json!(99));
-    assert_eq!(
-        store
-            .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
-            .unwrap(),
-        CheckpointWrite::Applied
-    );
-    assert_eq!(
-        Gremlin::recover_checkpoint(store).unwrap(),
-        CheckpointRecovery::Recovered
-    );
-    assert_eq!(materialize_history(store)["cost"], 99);
-    assert_eq!(
-        materialize_history(store)[PUBLICATION_ID],
-        serde_json::from_str::<Value>(&original).unwrap()[PUBLICATION_ID]
-    );
-    assert_eq!(
-        Gremlin::recover_checkpoint(store).unwrap(),
         CheckpointRecovery::Clean
     );
 }
@@ -539,8 +580,8 @@ fn publication_faults_restore_original_bytes() {
     for fault in ["snapshot", "metadata"] {
         let fixture = seed();
         let store = fixture.store();
-        let state = fixture.direct_checkpoint();
-        let definition = fixture.direct_alias();
+        let state = fixture.checkpoint();
+        let definition = fixture.alias().unwrap();
         let guard = scoped_resume_write_failure(Some(fault));
         let result = resume(
             store,
@@ -551,8 +592,8 @@ fn publication_faults_restore_original_bytes() {
         );
         drop(guard);
         assert!(result.is_err(), "{fault}");
-        assert_eq!(fixture.direct_checkpoint(), state);
-        assert_eq!(fixture.direct_alias(), definition);
+        assert_eq!(fixture.checkpoint(), state);
+        assert_eq!(fixture.alias().unwrap(), definition);
         assert_eq!(
             Gremlin::recover_checkpoint(store).unwrap(),
             CheckpointRecovery::Clean
@@ -573,7 +614,6 @@ fn generic_writes_ignore_resume_metadata_fault() {
         predecessor.version(),
         &serde_json::to_vec(&checkpoint).unwrap(),
     );
-    let atomic = fixture.atomic_checkpoint(&serde_json::to_vec(&checkpoint).unwrap());
     let publication = resume(
         store,
         &materialize_history(store),
@@ -583,7 +623,6 @@ fn generic_writes_ignore_resume_metadata_fault() {
     );
     drop(guard);
     assert_eq!(write.unwrap(), CheckpointWrite::Applied);
-    atomic.unwrap();
     assert!(publication
         .unwrap_err()
         .contains("injected resume metadata write failure"));

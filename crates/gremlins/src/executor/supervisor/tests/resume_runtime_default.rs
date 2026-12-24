@@ -4,8 +4,9 @@
 use super::{spawn_test_actor, TestRegistry};
 use crate::config;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::{AttemptPin, ResumeFixture};
+use crate::executor::state::AttemptPin;
 use crate::executor::supervisor::handle_resume;
+use crate::executor::test_harness::ResumeFixture;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::fs;
@@ -163,7 +164,7 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
         REPLACEMENT
     );
 
-    let attempts = parent.entry_count();
+    let attempts = parent.attempts().len();
     if stage.is_some() {
         assert_ne!(pin, parent_pin);
         assert_eq!(attempts, 2);

@@ -71,6 +71,22 @@ pub(in crate::executor) fn read_definition_archive(
         .map_err(|error| error.to_string())
 }
 
+/// Test-only damage or loss of a revision's archive through ordinary blob
+/// operations: `None` deletes it.
+#[cfg(test)]
+pub(in crate::executor) fn overwrite_definition_archive(
+    store: &dyn StateStore,
+    id: &str,
+    bytes: Option<&[u8]>,
+) -> Result<(), StateError> {
+    let name = definition_archive_name(id).map_err(StateError::Other)?;
+    store.delete_blob(&name)?;
+    match bytes {
+        Some(bytes) => store.publish_blob_if_absent(&name, bytes).map(drop),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn replacement_blob_name(blob: ReservedBlob) -> Result<&'static str, StateError> {
     if blob == ReservedBlob::SLOT_0 {
         Ok("usage_checkpoint.json")

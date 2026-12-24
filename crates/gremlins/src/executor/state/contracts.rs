@@ -355,6 +355,43 @@ impl ReservedBlob {
     }
 }
 
+/// Test-only whole-object edits through ordinary blob operations, for damage and
+/// loss scenarios. Callers see only the slot, never its name or representation.
+#[cfg(test)]
+impl ReservedBlob {
+    pub(in crate::executor) fn overwrite(
+        self,
+        store: &dyn StateStore,
+        bytes: &[u8],
+    ) -> Result<(), StateError> {
+        self.delete(store)?;
+        let name = super::blob_names::replacement_blob_name(self)?;
+        store.publish_blob_if_absent(name, bytes).map(drop)
+    }
+
+    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
+        store.delete_blob(super::blob_names::replacement_blob_name(self)?)
+    }
+}
+
+#[cfg(test)]
+impl AppendSlot {
+    pub(in crate::executor) fn overwrite(
+        self,
+        store: &dyn StateStore,
+        bytes: &[u8],
+    ) -> Result<(), StateError> {
+        self.delete(store)?;
+        store
+            .publish_blob_if_absent(self.blob_name(), bytes)
+            .map(drop)
+    }
+
+    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
+        store.delete_blob(self.blob_name())
+    }
+}
+
 /// Executor-prepared complete bytes for one reserved companion blob.
 #[derive(Debug, Clone)]
 pub struct CheckpointReplacement {

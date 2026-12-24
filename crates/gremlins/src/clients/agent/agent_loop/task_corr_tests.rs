@@ -18,7 +18,7 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
     ] {
         let dir = tempfile::tempdir().unwrap();
         let run = format!("gr-test-{}", uuid::Uuid::new_v4());
-        let mut gremlin = crate::executor::test_harness::GremlinBuilder::new([])
+        let (mut gremlin, store) = crate::executor::test_harness::GremlinBuilder::new([])
             .id(&run)
             .task_correlation(&dir);
         let (_interactive, writer) =
@@ -94,7 +94,7 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
             .await
             .expect("run log writer must drain and terminate")
             .expect("run log must close successfully");
-        let records: Vec<_> = crate::executor::accounting_test_support::log_text(dir.path())
+        let records: Vec<_> = crate::executor::accounting_test_support::log_text(store.as_ref())
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
             .collect();

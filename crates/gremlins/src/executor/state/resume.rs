@@ -15,11 +15,6 @@ use super::durable::{acquire_lock, resume_write_failure, stage, sync_dir};
 
 const JOURNAL: &str = ".resume-model-recovery.json";
 
-#[cfg(test)]
-pub(super) fn journal_exists(directory: &Path) -> bool {
-    directory.join(JOURNAL).exists()
-}
-
 #[derive(Serialize, Deserialize)]
 struct Journal {
     committed_state: String,
@@ -115,7 +110,7 @@ fn install_checked(
             // The recovery journal must be durable before state is replaced.
             sync_dir(dir)?;
             #[cfg(test)]
-            publication_boundary(dir, "before-commit");
+            publication_boundary(dir, PublicationBoundary::BeforeCommit);
             resume_write_failure("metadata").map_err(|e| e.to_string())?;
             metadata
                 .persist(dir.join("state.json"))
@@ -151,7 +146,7 @@ fn install_checked(
         journal.committed = true;
         let retirement = (|| {
             #[cfg(test)]
-            publication_boundary(dir, "after-commit");
+            publication_boundary(dir, PublicationBoundary::AfterCommit);
             resume_write_failure("journal-commit").map_err(|e| e.to_string())?;
             replace(
                 dir,
@@ -251,21 +246,84 @@ fn remove_recovery_journal(dir: &Path) -> Result<(), StateError> {
     sync_dir(dir).map_err(StateError::Other)
 }
 
+/// Where a resume publication can be observed by readers.
 #[cfg(test)]
-pub(in crate::executor::ownership) mod recovery_contract_fixture;
-
-#[cfg(test)]
-type PublicationBoundary = std::rc::Rc<dyn Fn(&Path, &str)>;
-
-#[cfg(test)]
-thread_local! {
-    static PUBLICATION_BOUNDARY: std::cell::RefCell<Option<PublicationBoundary>> = const { std::cell::RefCell::new(None) };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::executor) enum PublicationBoundary {
+    BeforeCommit,
+    AfterCommit,
 }
 
 #[cfg(test)]
-fn publication_boundary(directory: &Path, boundary: &str) {
-    let callback = PUBLICATION_BOUNDARY.with(|slot| slot.borrow().clone());
+type BoundaryHook = std::rc::Rc<dyn Fn(&Path, PublicationBoundary)>;
+
+#[cfg(test)]
+thread_local! {
+    static BOUNDARY_HOOK: std::cell::RefCell<Option<BoundaryHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn publication_boundary(directory: &Path, boundary: PublicationBoundary) {
+    let callback = BOUNDARY_HOOK.with(|slot| slot.borrow().clone());
     if let Some(callback) = callback {
         callback(directory, boundary);
+    }
+}
+
+/// Show `observer` what a fresh reader of the publishing backing sees at each
+/// boundary of resume publications on this thread, until the guard drops.
+#[cfg(test)]
+pub(in crate::executor) fn observe_publication(
+    observer: fn(PublicationBoundary, &dyn super::contracts::StateStore),
+) -> impl Drop {
+    struct Reset(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BOUNDARY_HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    BOUNDARY_HOOK.with(|hook| {
+        let mut hook = hook.borrow_mut();
+        assert!(hook.is_none());
+        *hook = Some(std::rc::Rc::new(move |directory: &Path, boundary| {
+            let reader = super::FileSystemStateStore::from_path(directory.to_path_buf());
+            observer(boundary, &reader);
+        }));
+    });
+    Reset(std::marker::PhantomData)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::state::contracts::MarkerSlot;
+
+    #[test]
+    fn unmatched_settlement_discards_only_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = MarkerSlot::SLOT_0.blob_name();
+        let files: [(&str, &[u8]); 3] = [
+            ("state.json", br#"{"cost":99}"#),
+            ("definition.json", b"unrelated snapshot"),
+            (marker, b"done"),
+        ];
+        for (name, bytes) in files {
+            fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let journal = Journal {
+            committed_state: r#"{"resume_publication_id":"unpublished"}"#.into(),
+            committed: false,
+            invalidate_finished: true,
+        };
+        fs::write(
+            dir.path().join(JOURNAL),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        settle_recovery(dir.path(), RecoverySettlement::Unmatched).unwrap();
+        assert!(!dir.path().join(JOURNAL).exists());
+        for (name, bytes) in files {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), bytes, "{name}");
+        }
     }
 }

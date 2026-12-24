@@ -46,7 +46,9 @@ pub(in crate::executor::ownership) fn create(
 }
 
 #[cfg(test)]
-fn open_registered(gremlin_id: &str) -> Option<Result<Option<FileSystemStateStore>, StateError>> {
+pub(super) fn open_registered(
+    gremlin_id: &str,
+) -> Option<Result<Option<FileSystemStateStore>, StateError>> {
     let snapshot: Vec<_> = resolvers().read().unwrap().values().cloned().collect();
     snapshot
         .into_iter()

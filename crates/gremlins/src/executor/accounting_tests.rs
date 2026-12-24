@@ -3,34 +3,26 @@ use super::*;
 use crate::events::emit_corr_event;
 use crate::executor::accounting::journal::NativeJournal;
 use crate::executor::accounting::projection::projection_path;
-use crate::executor::accounting_test_support::{read_summary, with_ledger_seed};
+use crate::executor::accounting_test_support::{
+    read_summary, seeded_ledger as seed, with_ledger_seed, SeededLedger,
+};
 use crate::executor::run_log::RunLog;
-use crate::executor::state::accounting_fixture as physical;
-use crate::executor::state::contracts::{AppendSlot, ReservedBlob, StateStore};
+use crate::executor::state::contracts::{AppendSlot, ReservedBlob};
 use serde_json::{json, Value};
-use std::path::Path;
 
-fn seed(initial: Value) -> (tempfile::TempDir, Arc<dyn StateStore + Send + Sync>) {
-    let dir = tempfile::tempdir().unwrap();
-    physical::overwrite_summary(&dir, initial.to_string().as_bytes()).unwrap();
-    let store = physical::open_disk(&dir);
-    (dir, store)
+fn totals(dir: &SeededLedger) -> Value {
+    read_summary(dir.store())["token_usage"].clone()
 }
 
-fn totals(dir: &Path) -> Value {
-    read_summary(dir)["token_usage"].clone()
-}
-
-fn checkpoint_records(dir: &Path) -> usize {
-    serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir).unwrap()).unwrap()
-        ["records"]
+fn checkpoint_records(dir: &SeededLedger) -> usize {
+    serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap()["records"]
         .as_array()
         .unwrap()
         .len()
 }
 
-fn rows(dir: &Path) -> Vec<Value> {
-    String::from_utf8(physical::disk_rows_bytes(dir).unwrap())
+fn rows(dir: &SeededLedger) -> Vec<Value> {
+    String::from_utf8(dir.rows_bytes().unwrap())
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -389,7 +381,7 @@ fn shared_execution_projects_each_corr_path_independently_of_record_order() {
         for entry in entries {
             store.account_event(&entry).unwrap();
         }
-        let projected = rows(dir.path());
+        let projected = rows(&dir);
         assert_eq!(projected.len(), 2);
         for (row, stage, tokens) in [
             (&projected[0], "inspect.left", 7),
@@ -400,15 +392,15 @@ fn shared_execution_projects_each_corr_path_independently_of_record_order() {
             assert_eq!(row["stage_run_id"], "shared");
             assert_eq!(row["prompt_tokens"], tokens);
         }
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
-        let before = physical::disk_rows_bytes(dir.path()).unwrap();
+        assert_eq!(totals(&dir), json!({"prompt_tokens": 18, "turns": 2}));
+        let before = dir.rows_bytes().unwrap();
         if let Some(expected) = &expected {
             assert_eq!(&before, expected);
         }
-        physical::remove_checkpoint(&dir).unwrap();
-        physical::open_disk(&dir).recover_usage().unwrap();
-        assert_eq!(physical::disk_rows_bytes(dir.path()).unwrap(), before);
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
+        dir.remove_journal();
+        dir.reopen().recover_usage().unwrap();
+        assert_eq!(dir.rows_bytes().unwrap(), before);
+        assert_eq!(totals(&dir), json!({"prompt_tokens": 18, "turns": 2}));
         expected = Some(before);
     }
 }
@@ -436,21 +428,18 @@ async fn descendant_usage_is_journaled_and_committed_without_setup() {
     let source = receiver.try_recv().unwrap();
     let committed = receiver.try_recv().unwrap();
     assert!(matches!(source.kind(), EventKind::ModelCallUsage { .. }));
-    assert_committed_snapshot(committed.kind(), dir.path());
+    assert_committed_snapshot(committed.kind(), &dir);
     assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
     assert!(committed.seq() > source.seq());
-    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 10, "turns": 1}));
-    let projected = rows(dir.path());
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 10, "turns": 1}));
+    let projected = rows(&dir);
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0]["run_id"], nested);
     assert_eq!(projected[0]["stage"], "pipeline.agent");
-    let journal =
-        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
-            .unwrap();
-    assert_eq!(checkpoint_records(dir.path()), 1);
+    let journal = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
+    assert_eq!(checkpoint_records(&dir), 1);
     assert!(journal["records"][0].get("stage_path").is_none());
-    let log =
-        serde_json::from_slice::<Value>(&physical::disk_log_bytes(dir.path()).unwrap()).unwrap();
+    let log = serde_json::from_slice::<Value>(&dir.log().unwrap()).unwrap();
     assert!(log.get("accounting_stage_path").is_none());
 }
 
@@ -488,7 +477,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
                 if event.corr_id().run() == Some(run)
                     && matches!(event.kind(), EventKind::UsageCommitted { .. })
                 {
-                    assert_committed_snapshot(event.kind(), dir.path());
+                    assert_committed_snapshot(event.kind(), &dir);
                     break;
                 }
             }
@@ -496,9 +485,9 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     })
     .await
     .unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 10);
+    assert_eq!(totals(&dir)["prompt_tokens"], 10);
     own.flush().await.unwrap();
-    assert_eq!(totals(child_dir.path())["prompt_tokens"], 10);
+    assert_eq!(totals(&child_dir)["prompt_tokens"], 10);
     let unrelated = record("gr-ab", "unrelated", "unrelated-request", 99);
     emit_corr_event(
         &unrelated.corr_id,
@@ -515,8 +504,8 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     );
     collector.flush().await.unwrap();
     own.flush().await.unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 30);
-    let projected = rows(dir.path());
+    assert_eq!(totals(&dir)["prompt_tokens"], 30);
+    let projected = rows(&dir);
     assert_eq!(projected.len(), 2);
     let child_row = projected.iter().find(|row| row["run_id"] == child).unwrap();
     assert_eq!(child_row["stage"], "pipeline.agent");
@@ -527,8 +516,8 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         .unwrap();
     assert_eq!(nested_row["stage"], "pipeline.agent");
     assert_eq!(nested_row["stage_run_id"], "grandchild-execution");
-    assert_eq!(checkpoint_records(dir.path()), 2);
-    let logged: Vec<Value> = String::from_utf8(physical::disk_log_bytes(dir.path()).unwrap())
+    assert_eq!(checkpoint_records(&dir), 2);
+    let logged: Vec<Value> = String::from_utf8(dir.log().unwrap())
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -543,11 +532,11 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         assert!(entry["seq"].as_u64().is_some());
     }
     drop(collector);
-    let log = physical::disk_log_bytes(dir.path()).unwrap();
+    let log = dir.log().unwrap();
     let resumed = AccountingCollector::start(
         run,
-        physical::open_disk(&dir).clone(),
-        RunLog::start(physical::open_disk(&dir), run.to_string(), None),
+        dir.reopen().clone(),
+        RunLog::start(dir.reopen(), run.to_string(), None),
     )
     .unwrap();
     emit_corr_event(
@@ -563,10 +552,10 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         },
     );
     resumed.flush().await.unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 30);
-    assert_eq!(checkpoint_records(dir.path()), 2);
-    assert_eq!(rows(dir.path()), projected);
-    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
+    assert_eq!(totals(&dir)["prompt_tokens"], 30);
+    assert_eq!(checkpoint_records(&dir), 2);
+    assert_eq!(rows(&dir), projected);
+    assert_eq!(dir.log().unwrap(), log);
 }
 
 #[test]
@@ -622,38 +611,35 @@ fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
     let mut pending = record("mixed-parent.child", "execution", "pending", 7);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
-    physical::overwrite_log(&dir, &log).unwrap();
+    dir.overwrite_log(&log).unwrap();
 
-    let reopened = physical::open_disk(&dir);
+    let reopened = dir.reopen();
     reopened.recover_usage().unwrap();
-    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
-    assert_eq!(read_summary(dir.path())["cmd"], "keep");
-    let projected = rows(dir.path());
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 7, "turns": 1}));
+    assert_eq!(read_summary(dir.store())["cmd"], "keep");
+    let projected = rows(&dir);
     assert_eq!(projected.len(), 1);
-    let journal =
-        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
-            .unwrap();
-    assert_eq!(checkpoint_records(dir.path()), 1);
+    let journal = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
+    assert_eq!(checkpoint_records(&dir), 1);
     assert_eq!(projected[0]["stage"], "inspect.plan");
     assert_eq!(projected[0]["run_id"], "mixed-parent.child");
     assert_eq!(projection_path(&pending.corr_id).unwrap(), "inspect/plan");
     assert!(journal["records"][0].get("stage_path").is_none());
     let logged: Value = serde_json::from_slice(&log).unwrap();
     assert!(logged.get("accounting_stage_path").is_none());
-    let before = physical::projection_bytes(dir.path());
-    physical::remove_checkpoint(&dir).unwrap();
-    let recovered = physical::open_disk(&dir);
+    let before = dir.projections();
+    dir.remove_journal();
+    let recovered = dir.reopen();
     recovered.recover_usage().unwrap();
-    assert_eq!(physical::projection_bytes(dir.path()), before);
-    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
+    assert_eq!(dir.projections(), before);
+    assert_eq!(dir.log().unwrap(), log);
 }
 
 #[test]
 fn recovery_replays_complete_log_ahead_of_both_projections() {
     for partial_tail in [false, true] {
         let (dir, store) = seed(json!({"cmd": "keep"}));
-        physical::overwrite_checkpoint(
-            &dir,
+        dir.overwrite_journal(
             json!({
                 "records": [], "log_offset": 0
             })
@@ -667,29 +653,28 @@ fn recovery_replays_complete_log_ahead_of_both_projections() {
         if partial_tail {
             interrupted.extend_from_slice(b"{\"usage\":");
         }
-        physical::overwrite_log(&dir, &interrupted).unwrap();
+        dir.overwrite_log(&interrupted).unwrap();
         store.recover_usage().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
-        assert_eq!(read_summary(dir.path())["cmd"], "keep");
-        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), interrupted);
-        assert_eq!(rows(dir.path()).len(), 1);
-        assert_eq!(rows(dir.path())[0]["prompt_tokens"], 9);
+        assert_eq!(totals(&dir), json!({"prompt_tokens": 9, "turns": 1}));
+        assert_eq!(read_summary(dir.store())["cmd"], "keep");
+        assert_eq!(dir.log().unwrap(), interrupted);
+        assert_eq!(rows(&dir).len(), 1);
+        assert_eq!(rows(&dir)[0]["prompt_tokens"], 9);
         store.account_event(&pending).unwrap();
         store
             .account_event(&record("log-recovery", "execution", "next", 3))
             .unwrap();
         store.recover_usage().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
-        assert_eq!(rows(dir.path()).len(), 1);
-        assert_eq!(checkpoint_records(dir.path()), 2);
+        assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
+        assert_eq!(rows(&dir).len(), 1);
+        assert_eq!(checkpoint_records(&dir), 2);
     }
 }
 
 #[test]
 fn recovery_ignores_torn_log_tail_without_truncation() {
     let (dir, store) = seed(json!({}));
-    physical::overwrite_checkpoint(
-        &dir,
+    dir.overwrite_journal(
         json!({
             "records": [], "log_offset": 0
         })
@@ -700,16 +685,14 @@ fn recovery_ignores_torn_log_tail_without_truncation() {
     let pending = record("partial", "execution", "pending", 9);
     let mut partial = log_line(&pending);
     partial.pop();
-    physical::overwrite_log(&dir, &partial).unwrap();
+    dir.overwrite_log(&partial).unwrap();
     store.recover_usage().unwrap();
-    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), partial);
+    assert_eq!(dir.log().unwrap(), partial);
     store.account_event(&pending).unwrap();
-    assert!(physical::disk_log_bytes(dir.path())
-        .unwrap()
-        .starts_with(&partial));
+    assert!(dir.log().unwrap().starts_with(&partial));
     store.recover_usage().unwrap();
-    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
-    assert_eq!(rows(dir.path())[0]["prompt_tokens"], 9);
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 9, "turns": 1}));
+    assert_eq!(rows(&dir)[0]["prompt_tokens"], 9);
 }
 
 #[test]
@@ -719,29 +702,29 @@ fn different_append_does_not_charge_valid_unterminated_usage_tail() {
     let mut tail = log_line(&record("tail", "execution", "uncommitted", 90));
     assert_eq!(tail.pop(), Some(b'\n'));
     assert!(serde_json::from_slice::<Value>(&tail).is_ok());
-    physical::overwrite_log(&dir, &tail).unwrap();
+    dir.overwrite_log(&tail).unwrap();
     store.recover_usage().unwrap();
-    assert_eq!(checkpoint_records(dir.path()), 0);
-    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), tail);
+    assert_eq!(checkpoint_records(&dir), 0);
+    assert_eq!(dir.log().unwrap(), tail);
 
     store
         .account_event(&record("tail", "execution", "new", 3))
         .unwrap();
-    let appended = physical::disk_log_bytes(dir.path()).unwrap();
+    let appended = dir.log().unwrap();
     assert!(appended.starts_with(&tail));
     for _ in 0..2 {
-        let reopened = physical::open_disk(&dir);
+        let reopened = dir.reopen();
         reopened.recover_usage().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 3, "turns": 1}));
-        assert_eq!(rows(dir.path()).len(), 1);
-        assert_eq!(rows(dir.path())[0]["prompt_tokens"], 3);
-        assert_eq!(checkpoint_records(dir.path()), 1);
+        assert_eq!(totals(&dir), json!({"prompt_tokens": 3, "turns": 1}));
+        assert_eq!(rows(&dir).len(), 1);
+        assert_eq!(rows(&dir)[0]["prompt_tokens"], 3);
+        assert_eq!(checkpoint_records(&dir), 1);
         assert_eq!(
-            serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
-                .unwrap()["records"][0]["usage"]["request_id"],
+            serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap()["records"][0]
+                ["usage"]["request_id"],
             "new"
         );
-        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), appended);
+        assert_eq!(dir.log().unwrap(), appended);
     }
 }
 
@@ -763,8 +746,7 @@ fn mismatched_record_and_log_event_rejected_without_disk_changes() {
                 "stage" => other.corr_id = other.corr_id.with_stage("other.agent"),
                 _ => unreachable!(),
             }
-            super::super::state::prepare_accounting_checkpoint_lock(&dir);
-            let snapshot = || physical::directory_bytes(dir.path());
+            let snapshot = || dir.ledger();
             let before = snapshot();
             assert!(
                 store.account_line(&entry, &log_line(&other)).is_err(),
@@ -781,15 +763,15 @@ fn malformed_usage_log_record_does_not_rewrite_projections() {
     store
         .account_event(&record("malformed", "execution", "first", 3))
         .unwrap();
-    let before = physical::projection_bytes(dir.path());
-    let mut log = physical::disk_log_bytes(dir.path()).unwrap();
+    let before = dir.projections();
+    let mut log = dir.log().unwrap();
     let mut malformed = record("malformed", "execution", "invalid", 9);
     malformed.usage.request_id.clear();
     log.extend_from_slice(&log_line(&malformed));
-    physical::overwrite_log(&dir, &log).unwrap();
+    dir.overwrite_log(&log).unwrap();
     assert!(store.recover_usage().is_err());
-    assert_eq!(physical::projection_bytes(dir.path()), before);
-    assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
+    assert_eq!(dir.projections(), before);
+    assert_eq!(dir.log().unwrap(), log);
 }
 
 #[test]
@@ -797,7 +779,7 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     let (dir, store) = seed(json!({}));
     let first = record("offset", "execution", "first", 3);
     store.account_event(&first).unwrap();
-    let prefix = physical::disk_log_bytes(dir.path()).unwrap();
+    let prefix = dir.log().unwrap();
     fixture_block_on(async {
         let mut stream = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();
         // This display-only tail is visible, but has not crossed a sync barrier.
@@ -811,20 +793,18 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
         stream.close().await.unwrap();
     });
     // Model a crash losing only the unsynced display tail.
-    physical::overwrite_log(&dir, &prefix).unwrap();
+    dir.overwrite_log(&prefix).unwrap();
     let second = record("offset", "execution", "next", 9);
     let mut log = prefix;
     log.extend_from_slice(&log_line(&second));
-    physical::overwrite_log(&dir, &log).unwrap();
+    dir.overwrite_log(&log).unwrap();
     drop(store);
     for _ in 0..2 {
-        let reopened = physical::open_disk(&dir);
+        let reopened = dir.reopen();
         reopened.recover_usage().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
-        assert_eq!(checkpoint_records(dir.path()), 2);
-        let checkpoint =
-            serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
-                .unwrap();
+        assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
+        assert_eq!(checkpoint_records(&dir), 2);
+        let checkpoint = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
         let requests: Vec<_> = checkpoint["records"]
             .as_array()
             .unwrap()
@@ -840,10 +820,8 @@ fn recovery_skips_checkpointed_log_prefix_and_invalid_json_without_rewriting_log
     let (dir, store) = seed(json!({}));
     let first = record("offset", "execution", "first", 3);
     store.account_event(&first).unwrap();
-    let checkpoint =
-        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
-            .unwrap();
-    let mut log = physical::disk_log_bytes(dir.path()).unwrap();
+    let checkpoint = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
+    let mut log = dir.log().unwrap();
     assert_eq!(checkpoint["log_offset"], log.len() as u64);
     // A conflicting record before the offset must not be replayed.
     let text = String::from_utf8(log.clone()).unwrap();
@@ -856,13 +834,13 @@ fn recovery_skips_checkpointed_log_prefix_and_invalid_json_without_rewriting_log
     prefix.extend_from_slice(&log_line(&record("offset", "execution", "next", 9)));
     prefix.extend_from_slice(b"{\"torn\":");
     log = prefix;
-    physical::overwrite_log(&dir, &log).unwrap();
+    dir.overwrite_log(&log).unwrap();
     for _ in 0..2 {
         store.recover_usage().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
-        assert_eq!(rows(dir.path())[0]["prompt_tokens"], 12);
-        assert_eq!(checkpoint_records(dir.path()), 2);
-        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
+        assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
+        assert_eq!(rows(&dir)[0]["prompt_tokens"], 12);
+        assert_eq!(checkpoint_records(&dir), 2);
+        assert_eq!(dir.log().unwrap(), log);
     }
 }
 
@@ -873,32 +851,31 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
     let mut pending = record("parent.group.1.child", "execution", "pending", 9);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
-    physical::append_synced_log(&dir, &log);
-    let checkpoint = physical::disk_checkpoint_bytes(dir.path()).unwrap();
+    dir.append_log(&log);
+    let checkpoint = dir.journal().unwrap();
     for _ in 0..2 {
         // Simulate a crash after projections but before advancing the checkpoint.
-        physical::overwrite_checkpoint(&dir, &checkpoint).unwrap();
-        let reopened = physical::open_disk(&dir);
+        dir.overwrite_journal(&checkpoint).unwrap();
+        let reopened = dir.reopen();
         reopened.recover_usage().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
-        let projected = rows(dir.path());
+        assert_eq!(totals(&dir), json!({"prompt_tokens": 9, "turns": 1}));
+        let projected = rows(&dir);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0]["stage"], "inspect.plan");
         assert_eq!(projected[0]["run_id"], "parent.group.1.child");
         assert_eq!(projected[0]["prompt_tokens"], 9);
-        assert_eq!(checkpoint_records(dir.path()), 1);
-        assert!(serde_json::from_slice::<Value>(
-            &physical::disk_checkpoint_bytes(dir.path()).unwrap()
-        )
-        .unwrap()["records"][0]
-            .get("stage_path")
-            .is_none());
+        assert_eq!(checkpoint_records(&dir), 1);
+        assert!(
+            serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap()["records"][0]
+                .get("stage_path")
+                .is_none()
+        );
         assert_eq!(projection_path(&pending.corr_id).unwrap(), "inspect/plan");
-        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log);
-        let before = physical::ledger_bytes(dir.path());
+        assert_eq!(dir.log().unwrap(), log);
+        let before = dir.ledger();
         reopened.account_event(&pending).unwrap();
         reopened.recover_usage().unwrap();
-        assert_eq!(physical::ledger_bytes(dir.path()), before);
+        assert_eq!(dir.ledger(), before);
     }
 }
 
@@ -951,19 +928,19 @@ fn durable_dedup_survives_store_reopen() {
     let (dir, store) = seed(json!({}));
     let first = record("dedup", "execution", "request-1", 11);
     store.account_event(&first).unwrap();
-    let before = physical::disk_rows_bytes(dir.path()).unwrap();
+    let before = dir.rows_bytes().unwrap();
     drop(store);
-    let reopened = physical::open_disk(&dir);
+    let reopened = dir.reopen();
     reopened.account_event(&first).unwrap();
     reopened.recover_usage().unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 11);
-    assert_eq!(physical::disk_rows_bytes(dir.path()).unwrap(), before);
-    assert_eq!(checkpoint_records(dir.path()), 1);
+    assert_eq!(totals(&dir)["prompt_tokens"], 11);
+    assert_eq!(dir.rows_bytes().unwrap(), before);
+    assert_eq!(checkpoint_records(&dir), 1);
     // Another request in the same model turn is not a duplicate.
     let second = record("dedup", "execution", "request-2", 3);
     reopened.account_event(&second).unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 14);
-    assert_eq!(rows(dir.path()).len(), 1);
+    assert_eq!(totals(&dir)["prompt_tokens"], 14);
+    assert_eq!(rows(&dir).len(), 1);
 }
 
 #[test]
@@ -972,8 +949,8 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
     let first = record("run", "execution", "unique-request", 11);
     store.account_event(&first).unwrap();
     drop(store);
-    let store = physical::open_disk(&dir);
-    let before = physical::ledger_bytes(dir.path());
+    let store = dir.reopen();
+    let before = dir.ledger();
     let mut changed_path = first.clone();
     changed_path.corr_id = changed_path.corr_id.with_stage("other.agent");
     for conflict in [
@@ -988,10 +965,10 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
             error.accounting_conflict_request_id(),
             Some("unique-request")
         );
-        assert_eq!(physical::ledger_bytes(dir.path()), before);
+        assert_eq!(dir.ledger(), before);
     }
     store.account_event(&first).unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 11);
+    assert_eq!(totals(&dir)["prompt_tokens"], 11);
 }
 
 #[test]
@@ -1001,8 +978,8 @@ fn completed_unreported_request_counts_turn_without_inventing_tokens() {
     entry.usage.reported = false;
     entry.usage.usage.turns = 42;
     store.account_event(&entry).unwrap();
-    assert_eq!(totals(dir.path()), json!({"turns": 1}));
-    assert!(rows(dir.path())[0].get("prompt_tokens").is_none());
+    assert_eq!(totals(&dir), json!({"turns": 1}));
+    assert!(rows(&dir)[0].get("prompt_tokens").is_none());
     let mut failed = record("unreported", "execution", "failed", 3);
     failed.usage.completed = false;
     failed.usage.usage.turns = 99;
@@ -1013,10 +990,10 @@ fn completed_unreported_request_counts_turn_without_inventing_tokens() {
     unreported_failure.usage.usage.turns = 99;
     store.account_event(&unreported_failure).unwrap();
     drop(store);
-    let store = physical::open_disk(&dir);
+    let store = dir.reopen();
     store.account_event(&entry).unwrap();
-    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 3, "turns": 1}));
-    let rows = rows(dir.path());
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 3, "turns": 1}));
+    let rows = rows(&dir);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["turns"], 1);
     assert_eq!(rows[0]["prompt_tokens"], 3);
@@ -1026,8 +1003,7 @@ fn completed_unreported_request_counts_turn_without_inventing_tokens() {
 fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
     let (dir, store) = seed(json!({}));
     let first = record("interrupted", "execution", "first", 9);
-    physical::overwrite_checkpoint(
-        &dir,
+    dir.overwrite_journal(
         json!({
             "records": [first.clone()], "log_offset": 0
         })
@@ -1041,12 +1017,12 @@ fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
         .account_event(&record("interrupted", "execution", "next", 3))
         .unwrap();
     store.recover_usage().unwrap();
-    let summary = read_summary(dir.path());
+    let summary = read_summary(dir.store());
     assert_eq!(
         summary["token_usage"],
         json!({"prompt_tokens": 12, "turns": 2})
     );
-    let projected = rows(dir.path());
+    let projected = rows(&dir);
     assert_eq!(projected.len(), 1);
     let native = projected
         .iter()
@@ -1075,19 +1051,17 @@ async fn corr_id_alone_attributes_nested_usage() {
     emit_corr_event(&corr, EventKind::ModelCallUsage { usage });
     collector.flush().await.unwrap();
 
-    let projected = rows(dir.path());
+    let projected = rows(&dir);
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0]["stage"], "outer.inner");
-    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
-    let journal =
-        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
-            .unwrap();
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 7, "turns": 1}));
+    let journal = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
     assert!(journal["records"][0].get("stage_path").is_none());
     assert_eq!(projection_path(&corr).unwrap(), "outer/inner");
     let source = receiver.try_recv().unwrap();
     let committed = receiver.try_recv().unwrap();
     assert!(matches!(source.kind(), EventKind::ModelCallUsage { .. }));
-    assert_committed_snapshot(committed.kind(), dir.path());
+    assert_committed_snapshot(committed.kind(), &dir);
     assert!(committed.seq() > source.seq());
     assert!(receiver.try_recv().is_err());
 }
@@ -1115,7 +1089,7 @@ async fn missing_corr_segments_fail_stickily_without_committing() {
             let error = collector.flush().await.unwrap_err().to_string();
             assert!(error.contains(missing), "{error}");
         }
-        physical::assert_rows_absent_or_empty(dir.path());
+        assert!(dir.rows_bytes().map_or(true, |rows| rows.is_empty()));
         while let Ok(event) = receiver.try_recv() {
             assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
         }
@@ -1154,10 +1128,10 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
     let Recv::Event(committed) = committed else {
         panic!("missing commit event")
     };
-    assert_committed_snapshot(committed.kind(), dir.path());
+    assert_committed_snapshot(committed.kind(), &dir);
     assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
     assert!(committed.seq() > source.seq());
-    let log = String::from_utf8(physical::disk_log_bytes(dir.path()).unwrap()).unwrap();
+    let log = String::from_utf8(dir.log().unwrap()).unwrap();
     let persisted = crate::log_record::LogRecord::decode(log.trim_end()).unwrap();
     assert_eq!(persisted.corr_id, *source.corr_id());
     assert_eq!(persisted.seq, source.seq());
@@ -1166,7 +1140,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
         serde_json::to_value(&persisted.event).unwrap(),
         serde_json::to_value(source.kind()).unwrap()
     );
-    assert_eq!(totals(dir.path())["prompt_tokens"], 5);
+    assert_eq!(totals(&dir)["prompt_tokens"], 5);
     collector.flush().await.unwrap();
     collector.flush().await.unwrap();
     assert!(receiver.try_recv().is_err());
@@ -1197,7 +1171,7 @@ async fn task_usage_commits_while_parent_is_waiting_without_flush() {
             if let Recv::Event(event) = receiver.recv().await {
                 if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
                     assert_eq!(event.corr_id(), &CorrId::new().with_run(run));
-                    assert_committed_snapshot(event.kind(), dir.path());
+                    assert_committed_snapshot(event.kind(), &dir);
                     break;
                 }
             }
@@ -1206,7 +1180,7 @@ async fn task_usage_commits_while_parent_is_waiting_without_flush() {
     .await
     .unwrap();
     assert!(!parent.is_finished());
-    assert_eq!(totals(dir.path())["prompt_tokens"], 11);
+    assert_eq!(totals(&dir)["prompt_tokens"], 11);
     release.send(()).unwrap();
     parent.await.unwrap();
 }
@@ -1223,14 +1197,14 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
 
     collector.flush().await.unwrap();
     let (_subscriber, mut receiver) = crate::events::subscribe_run("accounting-write-failure");
-    physical::obstruct_rows(&dir);
+    let blocked = dir.block_rows();
     let event = record("accounting-write-failure", "execution", "request", 5);
     emit_corr_event(
         &event.corr_id,
         EventKind::ModelCallUsage { usage: event.usage },
     );
     let first = collector.flush().await.unwrap_err();
-    physical::restore_rows(&dir);
+    drop(blocked);
     let second = collector.flush().await.unwrap_err();
     let (AccountingError::Shared(first), AccountingError::Shared(second)) = (first, second) else {
         panic!("failed barriers must retain a shared accounting cause");
@@ -1245,7 +1219,7 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
 #[tokio::test]
 async fn corrupt_journal_failure_is_visible_at_barrier() {
     let (dir, store) = seed(json!({"cmd": "unchanged"}));
-    physical::overwrite_checkpoint(&dir, b"not-json").unwrap();
+    dir.overwrite_journal(b"not-json").unwrap();
     let collector = AccountingCollector::start(
         "accounting-corrupt-start",
         store.clone(),
@@ -1253,7 +1227,7 @@ async fn corrupt_journal_failure_is_visible_at_barrier() {
     )
     .unwrap();
     assert!(collector.flush().await.is_err());
-    assert_eq!(read_summary(dir.path()), json!({"cmd": "unchanged"}));
+    assert_eq!(read_summary(dir.store()), json!({"cmd": "unchanged"}));
 }
 
 #[tokio::test]
@@ -1313,7 +1287,13 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
         .count();
     assert_eq!(notifications, 4);
-    let log = String::from_utf8(physical::log_bytes(store.as_ref()).unwrap()).unwrap();
+    let log = String::from_utf8(
+        AppendSlot::SLOT_0
+            .read(store.as_ref(), 0..u64::MAX)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     assert_eq!(log.lines().count(), 4);
     let journal: Value =
         serde_json::from_slice(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap()).unwrap();
@@ -1357,7 +1337,7 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     use crate::executor::accounting_test_support::{accounting_run, read_summary, usage_rows};
     use rig_core::completion::Usage;
 
-    let (dir, run, collector) = accounting_run();
+    let (store, run, collector) = accounting_run();
     let corr = CorrId::new()
         .with_run(run)
         .with_stage("pipeline.agent")
@@ -1384,8 +1364,8 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     drop(agent);
     collector.flush().await.unwrap();
 
-    let run = read_summary(dir.path());
-    let execution = usage_rows(dir.path()).remove(0);
+    let run = read_summary(store.as_ref());
+    let execution = usage_rows(store.as_ref()).remove(0);
     for summary in [&run["token_usage"], &execution] {
         assert_eq!(summary["turns"], 1);
         assert_eq!(summary["prompt_tokens"], 180);
@@ -1394,7 +1374,7 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
         assert_eq!(summary["cache_creation_input_tokens"], 10);
     }
     let journal =
-        serde_json::from_slice::<Value>(&physical::disk_checkpoint_bytes(dir.path()).unwrap())
+        serde_json::from_slice::<Value>(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap())
             .unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 2);
@@ -1433,27 +1413,24 @@ fn usage_revision_tracks_unique_requests_and_duplicates_return_current_snapshot(
     assert_eq!(current.prompt_tokens, Some(14));
     assert_eq!(current.turns, Some(2));
     assert_eq!(store.account_event(&first).unwrap(), current);
-    assert_eq!(read_summary(dir.path())["usage_revision"], 2);
+    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
 
     let conflict = record("revision", "execution", "first", 99);
     assert!(store.account_event(&conflict).is_err());
-    assert_eq!(read_summary(dir.path())["usage_revision"], 2);
+    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
     assert_eq!(store.account_event(&first).unwrap(), current);
 
-    let projected_bytes = physical::read_summary_bytes(dir.path()).unwrap();
+    let projected_bytes = dir.summary_bytes();
     drop(store);
-    let reopened = physical::open_disk(&dir);
+    let reopened = dir.reopen();
     reopened.recover_usage().unwrap();
-    assert_eq!(store_snapshot(dir.path()), current);
-    assert_eq!(
-        physical::read_summary_bytes(dir.path()).unwrap(),
-        projected_bytes
-    );
+    assert_eq!(store_snapshot(&dir), current);
+    assert_eq!(dir.summary_bytes(), projected_bytes);
     assert_eq!(reopened.account_event(&first).unwrap(), current);
 }
 
-fn store_snapshot(dir: &Path) -> super::super::gremlin::RunUsage {
-    super::super::gremlin::RunUsage::from_tree(read_summary(dir).as_object().unwrap())
+fn store_snapshot(dir: &SeededLedger) -> super::super::gremlin::RunUsage {
+    super::super::gremlin::RunUsage::from_tree(read_summary(dir.store()).as_object().unwrap())
 }
 
 #[test]
@@ -1464,18 +1441,17 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
         store.account_event(&first).unwrap();
         store.recover_usage().unwrap();
         let second = record("revision-recovery", "execution", "second", 3);
-        physical::append_existing_log(&dir, &log_line(&second));
+        dir.append_log(&log_line(&second));
         drop(store);
 
         // Neither summary nor stage projection survived, but the checkpoint and log did.
-        physical::overwrite_summary(&dir, b"{}").unwrap();
-        physical::remove_rows(&dir).unwrap();
+        dir.overwrite_summary(b"{}");
+        dir.remove_rows();
         // Interrupt publication after its optional checkpoint, before rows and state.
-        physical::obstruct_rows(&dir);
-        physical::seed_orphans(&dir, b"orphan");
-        let reopened = physical::open_disk(&dir);
-        let log_before = physical::disk_log_bytes(dir.path()).unwrap();
-        let checkpoint_before = physical::disk_checkpoint_bytes(dir.path()).unwrap();
+        let blocked = dir.block_rows();
+        let reopened = dir.reopen();
+        let log_before = dir.log().unwrap();
+        let checkpoint_before = dir.journal().unwrap();
         fixture_block_on(async {
             assert!(NativeJournal::load(reopened.clone())
                 .await
@@ -1484,52 +1460,40 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
                 .await
                 .is_err());
         });
-        assert_eq!(read_summary(dir.path()), json!({}));
-        physical::assert_rows_obstructed(dir.path());
-        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log_before);
+        assert_eq!(read_summary(dir.store()), json!({}));
+        assert_eq!(dir.log().unwrap(), log_before);
         if checkpoint {
-            let published = serde_json::from_slice::<Value>(
-                &physical::disk_checkpoint_bytes(dir.path()).unwrap(),
-            )
-            .unwrap();
+            let published = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
             assert_eq!(published["records"], json!([first.clone(), second.clone()]));
-            assert_ne!(
-                physical::disk_checkpoint_bytes(dir.path()).unwrap(),
-                checkpoint_before
-            );
+            assert_ne!(dir.journal().unwrap(), checkpoint_before);
         } else {
             // Omitted replacement must not reformat or advance the checkpoint blob.
-            assert_eq!(
-                physical::disk_checkpoint_bytes(dir.path()).unwrap(),
-                checkpoint_before
-            );
+            assert_eq!(dir.journal().unwrap(), checkpoint_before);
         }
-        physical::assert_orphans_absent(dir.path());
 
-        physical::restore_rows(&dir);
+        drop(blocked);
         reopened.recover_usage().unwrap();
-        assert_eq!(physical::disk_log_bytes(dir.path()).unwrap(), log_before);
-        physical::assert_no_temps(dir.path());
-        let recovered = store_snapshot(dir.path());
+        assert_eq!(dir.log().unwrap(), log_before);
+        let recovered = store_snapshot(&dir);
         assert_eq!(recovered.revision, 2);
         assert_eq!(recovered.prompt_tokens, Some(12));
         assert_eq!(recovered.turns, Some(2));
-        let projected = rows(dir.path());
+        let projected = rows(&dir);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0]["prompt_tokens"], 12);
         assert_eq!(projected[0]["turns"], 2);
 
-        let recovered_files = physical::directory_bytes(dir.path());
+        let recovered_files = dir.ledger();
         reopened.recover_usage().unwrap();
         assert_eq!(reopened.account_event(&first).unwrap(), recovered);
         assert_eq!(reopened.account_event(&second).unwrap(), recovered);
-        assert_eq!(physical::directory_bytes(dir.path()), recovered_files);
+        assert_eq!(dir.ledger(), recovered_files);
         let third = record("revision-recovery", "execution", "third", 1);
         assert_eq!(reopened.account_event(&third).unwrap().revision, 3);
     }
 }
 
-fn assert_committed_snapshot(event: &EventKind, dir: &Path) {
+fn assert_committed_snapshot(event: &EventKind, dir: &SeededLedger) {
     let EventKind::UsageCommitted { revision, usage } = event else {
         panic!("expected usage commit, got {event:?}");
     };
@@ -1563,8 +1527,8 @@ async fn committed_payload_tracks_each_projection_and_duplicate() {
             loop {
                 if let Recv::Event(event) = receiver.recv().await {
                     if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
-                        assert_committed_snapshot(event.kind(), dir.path());
-                        let projected = store_snapshot(dir.path());
+                        assert_committed_snapshot(event.kind(), &dir);
+                        let projected = store_snapshot(&dir);
                         assert_eq!(projected.revision, revision);
                         assert_eq!(projected.prompt_tokens, Some(total));
                         break;
@@ -1580,13 +1544,11 @@ async fn committed_payload_tracks_each_projection_and_duplicate() {
 }
 
 #[tokio::test]
-async fn recovery_cleans_orphan_temps_and_establishes_checkpoint() {
-    let dir = tempfile::tempdir().unwrap();
-    physical::prepare_recovery(&dir, br#"{"cmd":"keep"}"#);
-    journal::recover(physical::open_disk(&dir)).await.unwrap();
-    physical::assert_recovery_files(&dir);
-    let checkpoint: Value =
-        serde_json::from_slice(&physical::disk_checkpoint_bytes(dir.path()).unwrap()).unwrap();
+async fn recovery_establishes_checkpoint() {
+    let (dir, store) = seed(json!({"cmd": "keep"}));
+    journal::recover(store).await.unwrap();
+    assert_eq!(read_summary(dir.store())["cmd"], "keep");
+    let checkpoint: Value = serde_json::from_slice(&dir.journal().unwrap()).unwrap();
     assert_eq!(checkpoint["log_offset"], 0);
     assert_eq!(checkpoint["records"], json!([]));
 }

@@ -473,10 +473,11 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
     let sabotage = async {
         gate.reached.notified().await;
         // Only the parent's WAL is unwritable; the child can still persist normally.
-        accounting.obstruct_log();
+        let blocked = accounting.obstruct_log();
         gate.release.notify_one();
+        blocked
     };
-    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    let (result, _blocked) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         tokio::join!(run(&stage, &mut gremlin), sabotage)
     })
     .await

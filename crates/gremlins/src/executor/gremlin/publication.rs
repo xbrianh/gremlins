@@ -138,7 +138,7 @@ impl super::Gremlin {
     }
 }
 
-fn settlement(pending: PendingRecovery) -> Result<RecoverySettlement, StateError> {
+pub(super) fn settlement(pending: PendingRecovery) -> Result<RecoverySettlement, StateError> {
     let target = match pending.current {
         None => serde_json::from_str(&pending.target)
             .map_err(|error| StateError::Other(error.to_string()))?,

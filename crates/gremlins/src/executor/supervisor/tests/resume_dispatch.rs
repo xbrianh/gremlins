@@ -3,8 +3,8 @@
 
 use super::{spawn_test_actor, TestRegistry};
 use crate::executor::gremlin::{list_runs, GremlinView};
-use crate::executor::state::ResumeFixture;
 use crate::executor::supervisor::{handle_resume, test_provider::pending_request};
+use crate::executor::test_harness::ResumeFixture;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::fs;
