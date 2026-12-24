@@ -78,6 +78,8 @@ mod history_contract_tests;
 #[cfg(test)]
 mod parallel_run_fixtures;
 #[cfg(test)]
+mod recovery_contract_tests;
+#[cfg(test)]
 mod selected_history_tests;
 #[cfg(test)]
 mod selected_reopen_tests;

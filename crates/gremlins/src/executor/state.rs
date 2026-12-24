@@ -249,6 +249,8 @@ mod stream_tests;
 pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
 mod resume;
 #[cfg(test)]
+pub(in crate::executor::ownership) use resume::recovery_contract_fixture;
+#[cfg(test)]
 mod resume_history_fixture;
 #[cfg(test)]
 pub(in crate::executor) use resume_history_fixture::AttemptPin;
