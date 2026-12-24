@@ -211,10 +211,3 @@ impl super::Gremlin {
 pub(in crate::executor::ownership) fn required_for_fixture(id: &str) -> Result<Store, StateError> {
     required(id)
 }
-
-#[cfg(test)]
-pub(in crate::executor::ownership) fn optional_for_fixture(
-    id: &str,
-) -> Result<Option<Store>, StateError> {
-    optional(id)
-}

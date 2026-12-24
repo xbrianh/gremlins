@@ -224,13 +224,23 @@ pub(in crate::executor) use harness_fixture::{
     seed_identity_checkpoint, seeded_worker_store, CleanupFixture,
 };
 #[cfg(test)]
+pub(in crate::executor::ownership) mod deletion_contract_fixture;
+#[cfg(test)]
 mod memory_store;
+#[cfg(test)]
+pub(in crate::executor::ownership) mod orphan_stop_fixture;
 #[cfg(test)]
 mod parallel_fixture;
 #[cfg(test)]
+pub(in crate::executor::ownership) mod predecessor_contract_fixture;
+#[cfg(test)]
 mod progress_tests;
 #[cfg(test)]
-mod publication_tests;
+pub(in crate::executor::ownership) mod publication_contract_fixture;
+#[cfg(test)]
+pub(in crate::executor::ownership) mod rewind_contract_fixture;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
 mod resume;

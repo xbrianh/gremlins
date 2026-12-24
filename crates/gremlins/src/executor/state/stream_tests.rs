@@ -1,5 +1,6 @@
-use super::contracts::STREAM_PART_SIZE;
-use super::{FileSystemStateStore, MemoryStore, StateStore};
+use super::contracts::{StateStore, STREAM_PART_SIZE};
+use super::filesystem::FileSystemStateStore;
+use super::memory_store::MemoryStore;
 
 #[test]
 fn blob_listing_for_filesystem_and_memory() {

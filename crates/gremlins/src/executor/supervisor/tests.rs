@@ -2,6 +2,7 @@
 
 mod idle_shutdown;
 mod markdown_launch;
+mod orphan_stop_contract_tests;
 mod resume_boundary;
 mod resume_context;
 mod resume_dispatch;

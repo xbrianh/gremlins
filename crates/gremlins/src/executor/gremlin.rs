@@ -86,11 +86,23 @@ pub(in crate::executor) use parallel_run_fixtures::{
     write_invalid_definition_archive_json,
 };
 #[cfg(test)]
+mod orphan_stop_contract_fixture;
+#[cfg(test)]
 mod pin_fixtures;
 #[cfg(test)]
 mod publication_boundary_fixture;
 #[cfg(test)]
 mod publication_boundary_tests;
+#[cfg(test)]
+pub(in crate::executor) use orphan_stop_contract_fixture::OrphanStopScenario;
+#[cfg(test)]
+mod deletion_contract_tests;
+#[cfg(test)]
+mod predecessor_contract_tests;
+#[cfg(test)]
+mod publication_contract_tests;
+#[cfg(test)]
+mod rewind_contract_tests;
 #[cfg(test)]
 pub(in crate::executor) use publication_boundary_fixture::{
     prepare_cursor_memory_boundary, prepare_disk_boundary, prepare_live_memory_boundary,
