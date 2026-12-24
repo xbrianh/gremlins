@@ -38,8 +38,10 @@ pub(in crate::executor) use artifact_reads::ArtifactReader;
 #[cfg(test)]
 pub(crate) use artifact_reads::ArtifactReader;
 #[cfg(test)]
-pub(in crate::executor) use artifact_reads::{merge_outputs, OUTPUTS};
+pub(in crate::executor) use artifact_reads::OUTPUTS;
 mod binding_edits;
+#[cfg(test)]
+use binding_edits::prepare_binding_namespace;
 #[cfg(not(test))]
 pub(in crate::executor) use binding_edits::publish_bytes;
 #[cfg(test)]
@@ -47,7 +49,7 @@ pub(crate) use binding_edits::publish_bytes;
 #[cfg(test)]
 use binding_edits::publish_captured_binding;
 #[cfg(test)]
-pub(in crate::executor) use binding_edits::{bind, prepare_binding_namespace, publish_file};
+pub(in crate::executor) use binding_edits::{bind, publish_file};
 #[cfg(not(test))]
 use binding_edits::{prepare_binding_namespace, publish_captured_binding, publish_file};
 mod bootstrap_outputs;
@@ -114,7 +116,6 @@ mod run_fixtures;
 #[cfg(test)]
 pub(in crate::executor) use history::{
     materialize as materialize_history, prepare as prepare_history_append, read_planning_state,
-    REPLAYS as history_replays,
 };
 mod invocations;
 pub(in crate::executor) use invocations::InvocationRegistration;
@@ -144,6 +145,11 @@ pub(in crate::executor) mod publication;
 mod resume;
 #[cfg(test)]
 pub(in crate::executor) use resume::{prepare_rewind_destination, publish_rewind};
+mod discovery;
+#[cfg(test)]
+mod required_binding_tests;
+#[cfg(test)]
+mod required_store_tests;
 mod runtime;
 mod scratchpad;
 #[cfg(test)]
@@ -151,15 +157,6 @@ mod scratchpad;
 mod script_tests;
 mod scripts;
 mod stage_errors;
-#[cfg(test)]
-pub(in crate::executor) use stage_errors::{
-    clear as stage_error_clear, current as stage_error_current, read as stage_error_read,
-    record as stage_error_record,
-};
-#[cfg(not(any(test, feature = "store-test-support")))]
-mod discovery;
-#[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor::ownership) mod discovery;
 pub(in crate::executor) use discovery::{protected_source_id, protected_winner};
 pub use discovery::{ChatAttemptSummary, ChatPrefetchReader};
 mod status;
@@ -306,14 +303,6 @@ fn scalar_string(value: Option<&Value>) -> String {
 
 fn recorded_parent_id(store: &dyn StateStore) -> String {
     scalar_string(raw_checkpoint(store).get("parent_id"))
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn assert_current_projection(store: &dyn StateStore) {
-    let root = store.read_checkpoint().unwrap().decode_object().unwrap();
-    assert_eq!(projection::root_stage(&root), Some("current"));
-    let path = store.read_checkpoint().unwrap().decode_object().unwrap();
-    assert_eq!(projection::model_path(&path).as_deref(), Some("current"));
 }
 
 fn definition_snapshot_from_store(

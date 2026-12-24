@@ -206,8 +206,3 @@ impl super::Gremlin {
         assert_eq!(record.get(super::ACTIVE_INVOCATIONS), Some(expected));
     }
 }
-
-#[cfg(test)]
-pub(in crate::executor::ownership) fn required_for_fixture(id: &str) -> Result<Store, StateError> {
-    required(id)
-}

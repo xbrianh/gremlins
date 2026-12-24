@@ -124,7 +124,7 @@ mod artifacts;
 #[cfg(test)]
 use crate::executor::gremlin::ArtifactReader;
 #[cfg(test)]
-use crate::executor::gremlin::{merge_outputs, OUTPUTS};
+use crate::executor::gremlin::OUTPUTS;
 #[cfg(test)]
 use contracts::ArtifactRead;
 mod durable;
@@ -237,6 +237,10 @@ pub(in crate::executor::ownership) mod predecessor_contract_fixture;
 mod progress_tests;
 #[cfg(test)]
 pub(in crate::executor::ownership) mod publication_contract_fixture;
+#[cfg(test)]
+pub(in crate::executor::ownership) mod required_binding_fixture;
+#[cfg(test)]
+pub(in crate::executor::ownership) mod required_store_fixture;
 #[cfg(test)]
 pub(in crate::executor::ownership) mod rewind_contract_fixture;
 #[cfg(test)]
@@ -499,83 +503,9 @@ mod tests {
     use super::*;
     use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::{
-        history_replays, materialize_history, prepare_history_append, read_planning_state,
-        stage_error_clear, stage_error_current, stage_error_read, stage_error_record,
+        materialize_history, prepare_history_append, read_planning_state,
     };
     use crate::test_support::with_sandbox;
-
-    fn seeded_attempt(
-        sandbox: &crate::test_support::Sandbox,
-    ) -> (PathBuf, Box<dyn StateStore + Send + Sync>) {
-        let path = seed(sandbox, "gr-test");
-        let store = crate::executor::gremlin::discovery::required_for_fixture("gr-test").unwrap();
-        let snapshot = store.read_checkpoint().expect("read attempt checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode attempt checkpoint");
-        candidate.insert("attempt".into(), Value::String("a1".into()));
-        let bytes = serde_json::to_vec(&candidate).expect("encode attempt checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("seed attempt checkpoint"),
-            CheckpointWrite::Applied
-        );
-        (path, store)
-    }
-
-    fn seed(sandbox: &crate::test_support::Sandbox, gremlin_id: &str) -> PathBuf {
-        let state_dir = sandbox
-            .path()
-            .join("state")
-            .join(format!("{gremlin_id}-0001"));
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(state_dir.join("artifacts")).unwrap();
-        let sf = state_dir.join("state.json");
-        std::fs::write(
-            &sf,
-            format!(
-                r#"{{"id": "{gremlin_id}", "cursor": {{"name": "implement", "type": "agent", "done": false}}}}"#
-            ),
-        )
-        .unwrap();
-        sf
-    }
-
-    // -----------------------------------------------------------------------
-    // State tests (existing)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn opened_store_reads_replaced_cursor() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let store =
-                crate::executor::gremlin::discovery::required_for_fixture("gr-test").unwrap();
-            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-            assert_eq!(
-                candidate.get("cursor"),
-                Some(&serde_json::json!({"name": "implement", "type": "agent", "done": false}))
-            );
-            candidate.insert(
-                "cursor".into(),
-                serde_json::json!({"name": "review", "type": "agent", "done": false}),
-            );
-            let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(snapshot.version(), &bytes)
-                    .expect("seed fixture checkpoint"),
-                CheckpointWrite::Applied
-            );
-            let fresh = store.read_checkpoint().expect("read updated checkpoint");
-            let updated = fresh.decode_object().expect("decode updated checkpoint");
-            assert_eq!(
-                updated.get("cursor"),
-                Some(&serde_json::json!({"name": "review", "type": "agent", "done": false}))
-            );
-            let _ = sf;
-        });
-    }
 
     #[test]
     fn write_and_read_state_round_trip() {
@@ -588,92 +518,6 @@ mod tests {
         assert_eq!(read.get("stage").unwrap(), "running");
         assert!(read_state_json(None).is_empty());
         assert!(read_state_json(Some(dir.path())).is_empty());
-    }
-
-    #[test]
-    fn record_stage_error_requires_attempt() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let store =
-                crate::executor::gremlin::discovery::required_for_fixture("gr-test").unwrap();
-            stage_error_record(store.as_ref(), "other", "no attempt yet");
-            let state_dir = sf.parent().unwrap();
-            assert!(std::fs::read_dir(state_dir).unwrap().all(|e| {
-                !e.unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("bail_")
-            }));
-
-            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-            candidate.insert("attempt".into(), Value::String("a1".into()));
-            let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(snapshot.version(), &bytes)
-                    .expect("seed fixture checkpoint"),
-                CheckpointWrite::Applied
-            );
-            stage_error_record(store.as_ref(), "other", "boom");
-            let bail = state_dir.join("bail_a1.json");
-            assert!(bail.exists());
-            let info = stage_error_current(store.as_ref()).unwrap();
-            assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
-            assert_eq!(info.get("detail").unwrap().as_str(), Some("boom"));
-            assert!(info.get("ts").unwrap().as_str().unwrap().len() > 20);
-
-            // Second write must not clobber the existing bail file.
-            stage_error_record(store.as_ref(), "security", "second");
-            assert_eq!(
-                stage_error_current(store.as_ref()).unwrap().get("class"),
-                Some(&Value::String("other".into()))
-            );
-        });
-    }
-
-    #[test]
-    fn record_stage_error_is_first_writer_wins_under_concurrency() {
-        // Many threads race to write the same bail file; exactly one payload
-        // must win and no temporary files may be left behind.
-        with_sandbox(None, |sandbox| {
-            let (sf, store) = seeded_attempt(sandbox);
-
-            let handles: Vec<_> = (0..16)
-                .map(|i| {
-                    std::thread::spawn(move || {
-                        let store =
-                            crate::executor::gremlin::discovery::required_for_fixture("gr-test")
-                                .unwrap();
-                        stage_error_record(store.as_ref(), "other", &format!("writer-{i}"));
-                    })
-                })
-                .collect();
-            for h in handles {
-                h.join().unwrap();
-            }
-
-            let state_dir = sf.parent().unwrap();
-            let bail = state_dir.join("bail_a1.json");
-            assert!(bail.exists());
-            // The file is valid JSON with a single winner's detail.
-            let info = stage_error_current(store.as_ref()).unwrap();
-            assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
-            let detail = info.get("detail").unwrap().as_str().unwrap();
-            assert!(
-                detail.starts_with("writer-"),
-                "unexpected detail {detail:?}"
-            );
-
-            // No leftover temp files.
-            let leftovers: Vec<String> = std::fs::read_dir(state_dir)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| n.starts_with(".blob_"))
-                .collect();
-            assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
-        });
     }
 
     fn blob_mutation_scenario(store: &dyn StateStore) {
@@ -863,84 +707,6 @@ mod tests {
     }
 
     #[test]
-    fn stage_error_selection_and_strict_read_contracts() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        store
-            .begin_initialization()
-            .unwrap()
-            .install(b"{}")
-            .unwrap();
-        let select = |attempt: &str| {
-            let predecessor = store.read_checkpoint().unwrap().version().clone();
-            assert_checkpoint_replaced(
-                &store,
-                &predecessor,
-                &Map::from_iter([("attempt".into(), Value::from(attempt))]),
-            );
-        };
-        select("A");
-        stage_error_record(&store, "other", "A detail");
-        select("B");
-        assert!(stage_error_current(&store).is_none());
-        stage_error_record(&store, "other", "B detail");
-        assert_eq!(stage_error_current(&store).unwrap()["detail"], "B detail");
-        assert_eq!(
-            stage_error_read(&store, "A").unwrap().unwrap()["detail"],
-            "A detail"
-        );
-        stage_error_clear(&store, "A").unwrap();
-        stage_error_clear(&store, "A").unwrap();
-        assert!(stage_error_read(&store, "A").unwrap().is_none());
-        assert!(stage_error_current(&store).is_some());
-        for corrupt in ["not json", "[]", "null", "42"] {
-            marker_fixture::write_diagnostic_bytes(dir.path(), "B", corrupt.as_bytes()).unwrap();
-            assert!(stage_error_read(&store, "B").is_err());
-            assert!(stage_error_current(&store).is_none());
-        }
-        marker_fixture::replace_diagnostic_with_directory(dir.path(), "B").unwrap();
-        assert!(stage_error_read(&store, "B").is_err());
-        assert!(stage_error_read(&store, "../invalid").is_err());
-        DiagnosticSlot::new("old")
-            .publish_if_absent(&store, br#"{"detail":"historical"}"#)
-            .unwrap();
-        store.delete_blob("state.json").unwrap();
-        assert_eq!(
-            stage_error_read(&store, "old").unwrap().unwrap()["detail"],
-            "historical"
-        );
-        let entries_before = directory_entries(dir.path());
-        stage_error_record(&store, "other", "no state");
-        assert_eq!(directory_entries(dir.path()), entries_before);
-        assert!(stage_error_current(&store).is_none());
-        assert!(stage_error_read(&store, "B").is_err());
-        assert!(stage_error_read(&store, "missing").unwrap().is_none());
-    }
-
-    #[test]
-    fn stage_error_keeps_non_string_values() {
-        with_sandbox(None, |sandbox| {
-            let (sf, store) = seeded_attempt(sandbox);
-            let state_dir = sf.parent().unwrap();
-            marker_fixture::write_diagnostic_bytes(
-                state_dir,
-                "a1",
-                br#"{"class": "other", "detail": "boom", "count": 3, "nested": {"k": [1, null]}}"#,
-            )
-            .unwrap();
-            let info = stage_error_current(store.as_ref()).unwrap();
-            assert_eq!(info.get("count"), Some(&Value::from(3)));
-            assert_eq!(
-                info.get("nested"),
-                Some(&serde_json::json!({"k": [1, null]}))
-            );
-
-            marker_fixture::write_diagnostic_bytes(state_dir, "a1", b"[1, 2]").unwrap();
-            assert!(stage_error_current(store.as_ref()).is_none());
-        });
-    }
-
-    #[test]
     fn create_preserves_initial_checkpoint_and_creates_artifacts() {
         with_sandbox(None, |sandbox| {
             let mut payload = Map::new();
@@ -958,56 +724,14 @@ mod tests {
         });
     }
 
-    #[test]
-    fn open_reads_existing_attempt() {
-        with_sandbox(None, |sandbox| {
-            let state_dir = sandbox.path().join("state").join("existing-0001");
-            std::fs::create_dir_all(&state_dir).unwrap();
-            std::fs::write(
-                state_dir.join("state.json"),
-                r#"{"id": "existing", "cursor": {"name": "done", "type": "done", "done": true}}"#,
-            )
-            .unwrap();
-            let store =
-                crate::executor::gremlin::discovery::required_for_fixture("existing").unwrap();
-            let checkpoint = store
-                .read_checkpoint()
-                .expect("read existing checkpoint")
-                .decode_object()
-                .expect("decode existing checkpoint");
-            assert_eq!(
-                checkpoint.get("cursor"),
-                Some(&serde_json::json!({"name": "done", "type": "done", "done": true}))
-            );
-            assert_eq!(store.state_uri_display(), state_dir.display().to_string());
-            let _ = sandbox;
-        });
-    }
-
-    #[test]
-    fn clear_stage_error_removes_bail_file() {
-        with_sandbox(None, |sandbox| {
-            let (sf, store) = seeded_attempt(sandbox);
-            stage_error_record(store.as_ref(), "other", "boom");
-            let state_dir = sf.parent().unwrap();
-            assert!(state_dir.join("bail_a1.json").exists());
-            stage_error_clear(store.as_ref(), "a1").unwrap();
-            assert!(!state_dir.join("bail_a1.json").exists());
-        });
-    }
-
-    // -----------------------------------------------------------------------
-    // Registry tests (adapted from registry.rs)
-    // -----------------------------------------------------------------------
-
-    fn setup_registry() -> (tempfile::TempDir, PathBuf) {
+    pub(super) fn setup_registry() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::TempDir::new().unwrap();
         let artifact_dir = tmp.path().join("artifacts");
         std::fs::create_dir_all(&artifact_dir).unwrap();
         (tmp, artifact_dir)
     }
 
-    fn directory_entries(parent: &Path) -> Vec<PathBuf> {
+    pub(super) fn directory_entries(parent: &Path) -> Vec<PathBuf> {
         let mut paths: Vec<_> = std::fs::read_dir(parent)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -1021,64 +745,6 @@ mod tests {
         crate::executor::gremlin::publish_bytes(store, &uri, content.as_bytes())
             .await
             .unwrap()
-    }
-
-    #[tokio::test]
-    async fn routine_reads_skip_history_replay() {
-        let (tmp, _) = setup_registry();
-        let store = FileSystemStateStore::from_path(tmp.path().to_owned());
-        let output = tmp.path().join("override.bin");
-        std::fs::write(&output, b"published override").unwrap();
-        let binding = output.to_str().unwrap();
-        let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":{}});
-        let mut state = serde_json::json!({
-            "attempt":"current",
-            "cursor":{"name":"current"},
-            "published_outputs":{"artifact://out":binding}
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        store
-            .begin_initialization()
-            .unwrap()
-            .install(&serde_json::to_vec(&Map::new()).unwrap())
-            .unwrap();
-        let snapshot = store.read_checkpoint().unwrap();
-        let append = prepare_history_append(&mut state, &entry).unwrap();
-        assert_eq!(
-            store
-                .replace_checkpoint_with_append(
-                    snapshot.version(),
-                    &serde_json::to_vec(&state).unwrap(),
-                    &append,
-                )
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-
-        let before = history_replays.get();
-        let reader = ArtifactReader::new(&store);
-        assert_eq!(reader.data_uri("artifact://out").await.unwrap(), binding);
-        assert_eq!(
-            reader
-                .bound_regular_files(&["artifact://out".into()])
-                .await
-                .unwrap(),
-            std::collections::HashSet::from(["artifact://out".into()])
-        );
-        crate::executor::gremlin::assert_current_projection(&store);
-        stage_error_record(&store, "other", "measured bail");
-        assert_eq!(
-            stage_error_current(&store).unwrap()["detail"],
-            "measured bail"
-        );
-        assert_eq!(history_replays.get(), before);
-        assert_eq!(
-            materialize_history(&store)["progress_history"],
-            serde_json::json!([entry])
-        );
-        assert_eq!(history_replays.get(), before + 1);
     }
 
     #[tokio::test]
@@ -1389,77 +1055,6 @@ mod tests {
             .is_ok());
     }
 
-    #[test]
-    fn reused_child_reconciles_complete_binding_replacement() {
-        with_sandbox(None, |sandbox| {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                use crate::executor::gremlin::{bind, prepare_binding_namespace};
-                seed(sandbox, "gr-seed-parent");
-                seed(sandbox, "gr-seed-child");
-                let parent =
-                    crate::executor::gremlin::discovery::required_for_fixture("gr-seed-parent")
-                        .unwrap();
-                let child =
-                    crate::executor::gremlin::discovery::required_for_fixture("gr-seed-child")
-                        .unwrap();
-                for (key, value) in [
-                    ("changed", "old"),
-                    ("retained", "keep"),
-                    ("omitted", "gone"),
-                ] {
-                    bind(child.as_ref(), key, value).await.unwrap();
-                }
-                let stale: HashMap<String, String> =
-                    serde_json::from_slice(&child.read_blob(blob_names::REGISTRY).unwrap())
-                        .unwrap();
-                let snapshot = child.read_checkpoint().unwrap();
-                let mut checkpoint = snapshot.decode_object().unwrap();
-                checkpoint.insert("unrelated".into(), serde_json::json!([1, 2]));
-                checkpoint.insert(
-                    OUTPUTS.into(),
-                    serde_json::json!({
-                        "changed": "old override", "retained": "keep", "omitted": "gone"
-                    }),
-                );
-                assert_checkpoint_replaced(child.as_ref(), snapshot.version(), &checkpoint);
-                for (key, value) in [("changed", "new"), ("retained", "keep"), ("added", "fresh")] {
-                    bind(parent.as_ref(), key, value).await.unwrap();
-                }
-                let prepared = prepare_binding_namespace(parent.as_ref(), "gr-seed-child")
-                    .await
-                    .unwrap();
-                let reopened =
-                    crate::executor::gremlin::discovery::required_for_fixture("gr-seed-child")
-                        .unwrap();
-                let base: HashMap<String, String> =
-                    serde_json::from_slice(&reopened.read_blob(blob_names::REGISTRY).unwrap())
-                        .unwrap();
-                assert_eq!(
-                    base,
-                    HashMap::from([
-                        ("changed".into(), "new".into()),
-                        ("retained".into(), "keep".into()),
-                        ("added".into(), "fresh".into())
-                    ])
-                );
-                let raw = reopened.read_checkpoint().unwrap().decode_object().unwrap();
-                assert_eq!(raw["unrelated"], checkpoint["unrelated"]);
-                assert_eq!(raw[OUTPUTS]["changed"], "new");
-                assert_eq!(raw[OUTPUTS]["retained"], "keep");
-                assert!(raw[OUTPUTS]["omitted"].is_null());
-                assert!(!raw[OUTPUTS].as_object().unwrap().contains_key("added"));
-                let mut stale = stale;
-                merge_outputs(&raw, &mut stale);
-                assert_eq!(stale["changed"], "new");
-                assert!(!stale.contains_key("omitted"));
-                bind(reopened.as_ref(), "added", "fresh").await.unwrap();
-                let after = reopened.read_checkpoint().unwrap().decode_object().unwrap();
-                assert!(after[OUTPUTS]["omitted"].is_null());
-                drop(prepared);
-            });
-        });
-    }
-
     #[tokio::test]
     async fn published_file_preserves_payload_and_permissions() {
         let (tmp, _) = setup_registry();
@@ -1717,245 +1312,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn prepared_binding_namespace_owns_bindings_and_accepts_caller_checkpoint() {
-        with_sandbox(None, |sandbox| {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let parent_state = seed(sandbox, "gr-binding-parent");
-                let filesystem =
-                    FileSystemStateStore::from_path(parent_state.parent().unwrap().to_path_buf());
-                let memory = memory_store::MemoryStore::default();
-                for source in [&filesystem as &dyn StateStore, &memory as &dyn StateStore] {
-                    let uri = Uri::parse("artifact://payload.bin").unwrap();
-                    let original = b"\0\xfforiginal\x80";
-                    let binary = crate::executor::gremlin::publish_bytes(source, &uri, original)
-                        .await
-                        .unwrap();
-                    for key in [
-                        "artifact://removed",
-                        "artifact://override",
-                        "artifact://ignored",
-                    ] {
-                        crate::executor::gremlin::bind(source, key, "opaque:base")
-                            .await
-                            .unwrap();
-                    }
-                    crate::executor::gremlin::bind(source, "artifact://opaque", "opaque:value")
-                        .await
-                        .unwrap();
-                    let reader = ArtifactReader::new(source);
-                    let mut expected = HashMap::from([
-                        (uri.to_string(), binary),
-                        ("artifact://removed".into(), "opaque:base".into()),
-                        ("artifact://override".into(), "opaque:base".into()),
-                        ("artifact://ignored".into(), "opaque:base".into()),
-                        ("artifact://opaque".into(), "opaque:value".into()),
-                    ]);
-                    assert_eq!(reader.read_bindings().await.unwrap(), expected);
-                    assert_eq!(
-                        reader
-                            .keys()
-                            .await
-                            .into_iter()
-                            .collect::<std::collections::HashSet<_>>(),
-                        expected.keys().cloned().collect()
-                    );
-                    assert_eq!(
-                        reader.data_uri("artifact://override").await.unwrap(),
-                        expected["artifact://override"]
-                    );
-                    let predecessor = source.read_checkpoint().unwrap().version().clone();
-                    assert_checkpoint_replaced(
-                        source,
-                        &predecessor,
-                        serde_json::json!({"published_outputs": {
-                            "artifact://removed": null,
-                            "artifact://override": "opaque:override",
-                            "artifact://ignored": 42
-                        }})
-                        .as_object()
-                        .unwrap(),
-                    );
-                    expected.remove("artifact://removed");
-                    expected.insert("artifact://override".into(), "opaque:override".into());
-                    assert_eq!(reader.read_bindings().await.unwrap(), expected);
-                    assert_eq!(
-                        reader
-                            .keys()
-                            .await
-                            .into_iter()
-                            .collect::<std::collections::HashSet<_>>(),
-                        expected.keys().cloned().collect()
-                    );
-                    assert_eq!(
-                        reader.data_uri("artifact://override").await.unwrap(),
-                        expected["artifact://override"]
-                    );
-                    for name in ["a..b", "a."] {
-                        drop(
-                            source
-                                .observe_binding_source(name, "discard-me")
-                                .await
-                                .unwrap(),
-                        );
-                    }
-                    let destination = crate::executor::gremlin::prepare_binding_namespace(
-                        source,
-                        "gr-binding-child",
-                    )
-                    .await
-                    .unwrap();
-                    crate::executor::gremlin::publish_bytes(source, &uri, b"changed source")
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        ArtifactReader::new(destination.as_ref())
-                            .read_bound_bytes(&uri.to_string())
-                            .await
-                            .unwrap(),
-                        original
-                    );
-                    assert_eq!(
-                        ArtifactReader::new(destination.as_ref())
-                            .data_uri("artifact://opaque")
-                            .await
-                            .unwrap(),
-                        "opaque:value"
-                    );
-                    assert_eq!(
-                        ArtifactReader::new(destination.as_ref())
-                            .read_bindings()
-                            .await
-                            .unwrap(),
-                        HashMap::from([
-                            (
-                                uri.to_string(),
-                                ArtifactReader::new(destination.as_ref())
-                                    .data_uri(&uri.to_string())
-                                    .await
-                                    .unwrap(),
-                            ),
-                            ("artifact://opaque".into(), "opaque:value".into()),
-                            ("artifact://override".into(), "opaque:override".into()),
-                            ("artifact://ignored".into(), "opaque:base".into()),
-                        ])
-                    );
-                    let checkpoint =
-                        serde_json::json!({"id": "caller-chosen", "custom": [1, 2, 3]});
-                    let initialization = destination.begin_initialization().unwrap();
-                    assert!(matches!(
-                        initialization.read_checkpoint(),
-                        Err(StateError::Io(error))
-                            if error.kind() == std::io::ErrorKind::NotFound
-                    ));
-                    initialization
-                        .install(&serde_json::to_vec(&checkpoint).unwrap())
-                        .unwrap();
-                    let initialization = destination.begin_initialization().unwrap();
-                    let first = initialization.read_checkpoint().unwrap();
-                    let mut expected = first.decode_object().unwrap();
-                    assert_eq!(expected, checkpoint.as_object().unwrap().clone());
-                    expected.insert("protected".into(), serde_json::json!({"next": true}));
-                    let mut bytes = serde_json::to_vec_pretty(&expected).unwrap();
-                    bytes.push(b'\n');
-                    initialization.install(&bytes).unwrap();
-                    let destination: Box<dyn StateStore + Send + Sync> = destination;
-                    let installed = destination.read_checkpoint().unwrap();
-                    assert_eq!(installed.bytes(), bytes);
-                    assert_eq!(installed.decode_object().unwrap(), expected);
-                    assert_eq!(
-                        destination
-                            .replace_checkpoint(first.version(), first.bytes())
-                            .unwrap(),
-                        CheckpointWrite::Conflict
-                    );
-                    assert_eq!(destination.read_checkpoint().unwrap().bytes(), bytes);
-                }
-            });
-        });
-    }
-
-    // --- artifact_dir tests ---
-
-    #[test]
-    fn prepared_namespace_keeps_aliased_bindings_with_copied_payloads() {
-        with_sandbox(None, |sandbox| {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let parent_state = seed(sandbox, "gr-aliased-parent");
-                let alias = sandbox.path().join("parent-alias");
-                std::os::unix::fs::symlink(parent_state.parent().unwrap(), &alias).unwrap();
-                let parent = FileSystemStateStore::from_path(alias.clone());
-                let uri = Uri::parse("artifact://nested/payload.bin").unwrap();
-                let original = b"\0\xffinherited\x80bytes";
-                crate::executor::gremlin::publish_bytes(&parent, &uri, original)
-                    .await
-                    .unwrap();
-                let configured = alias.join("artifacts/nested/.//payload.bin");
-                crate::executor::gremlin::bind(
-                    &parent,
-                    "artifact://alias",
-                    configured.to_str().unwrap(),
-                )
-                .await
-                .unwrap();
-                let external = alias.join("artifacts-sibling/external.bin");
-                std::fs::create_dir_all(external.parent().unwrap()).unwrap();
-                let external_bytes = b"external\0\xfe";
-                std::fs::write(&external, external_bytes).unwrap();
-                crate::executor::gremlin::bind(
-                    &parent,
-                    "artifact://external",
-                    external.to_str().unwrap(),
-                )
-                .await
-                .unwrap();
-
-                let child = crate::executor::gremlin::prepare_binding_namespace(
-                    &parent,
-                    "gr-aliased-child",
-                )
-                .await
-                .unwrap();
-                crate::executor::gremlin::publish_bytes(&parent, &uri, b"changed parent")
-                    .await
-                    .unwrap();
-                for key in [uri.to_string(), "artifact://alias".into()] {
-                    assert_eq!(
-                        ArtifactReader::new(child.as_ref())
-                            .read_bound_bytes(&key)
-                            .await
-                            .unwrap(),
-                        original
-                    );
-                }
-                assert_eq!(
-                    ArtifactReader::new(child.as_ref())
-                        .data_uri(&uri.to_string())
-                        .await
-                        .unwrap(),
-                    ArtifactReader::new(child.as_ref())
-                        .data_uri("artifact://alias")
-                        .await
-                        .unwrap()
-                );
-                assert_eq!(
-                    ArtifactReader::new(child.as_ref())
-                        .read_bound_bytes("artifact://external")
-                        .await
-                        .unwrap(),
-                    external_bytes
-                );
-                assert_eq!(
-                    ArtifactReader::new(child.as_ref())
-                        .data_uri("artifact://external")
-                        .await
-                        .unwrap(),
-                    external.to_str().unwrap()
-                );
-            });
-        });
     }
 
     fn checkpoint_replace_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {
@@ -2310,48 +1666,6 @@ mod tests {
                 CheckpointWrite::Applied
             );
         }
-    }
-
-    #[tokio::test]
-    async fn memory_store_bail_and_virtual_open() {
-        let store = memory_store::MemoryStore::default();
-        let snapshot = store.read_checkpoint().expect("read bail checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode bail checkpoint");
-        candidate.insert("attempt".into(), Value::from("current"));
-        let bytes = serde_json::to_vec(&candidate).expect("encode bail checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("seed bail checkpoint"),
-            CheckpointWrite::Applied
-        );
-        stage_error_record(&store, "other", "structured bail");
-        assert_eq!(
-            stage_error_current(&store).unwrap()["detail"],
-            "structured bail"
-        );
-        assert_eq!(
-            stage_error_read(&store, "current").unwrap().unwrap()["detail"],
-            "structured bail"
-        );
-        assert!(stage_error_read(&store, "historical").unwrap().is_none());
-        DiagnosticSlot::new("historical")
-            .publish_if_absent(&store, br#"{"detail":"old"}"#)
-            .unwrap();
-        assert_eq!(
-            stage_error_read(&store, "historical").unwrap().unwrap()["detail"],
-            "old"
-        );
-        stage_error_clear(&store, "historical").unwrap();
-        stage_error_clear(&store, "historical").unwrap();
-        assert!(stage_error_read(&store, "historical").unwrap().is_none());
-        let _registration = backend::register_memory("virtual:only", &store);
-        let opened =
-            crate::executor::gremlin::discovery::required_for_fixture("virtual:only").unwrap();
-        assert_eq!(
-            stage_error_current(opened.as_ref()).unwrap()["detail"],
-            "structured bail"
-        );
     }
 }
 
