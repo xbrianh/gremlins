@@ -315,11 +315,9 @@ pub(in crate::executor) fn directoryless_store() -> impl StateStore + Clone + 's
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn publish_successor_probe(store: &dyn StateStore) {
-    assert!(store
-        .publish_blob_if_absent("successor-only", b"selected backing")
-        .unwrap());
-}
+pub(in crate::executor::ownership) mod publication_boundary_fixture;
+#[cfg(test)]
+pub(in crate::executor) use publication_boundary_fixture::scoped_resume_write_failure;
 
 #[cfg(test)]
 pub(in crate::executor) use view_fixtures::{

@@ -1,4 +1,4 @@
-use super::backend::{register_memory, Registration};
+use super::backend::register_memory;
 use super::contracts::ArtifactRead;
 use super::memory_store::MemoryStore;
 use super::*;
@@ -10,8 +10,6 @@ use crate::executor::state::contracts::{
     BindingSelection, CheckpointRecovery, StateStore, FINISHED_MARKER,
 };
 
-#[path = "publication_boundary_tests.rs"]
-mod boundary;
 #[path = "stream_tests.rs"]
 mod stream_tests;
 use std::sync::Barrier;

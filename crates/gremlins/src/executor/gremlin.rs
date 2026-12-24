@@ -87,6 +87,15 @@ pub(in crate::executor) use parallel_run_fixtures::{
 };
 #[cfg(test)]
 mod pin_fixtures;
+#[cfg(test)]
+mod publication_boundary_fixture;
+#[cfg(test)]
+mod publication_boundary_tests;
+#[cfg(test)]
+pub(in crate::executor) use publication_boundary_fixture::{
+    prepare_cursor_memory_boundary, prepare_disk_boundary, prepare_live_memory_boundary,
+    BoundaryCursorCase,
+};
 mod primitives;
 #[cfg(test)]
 mod run_fixtures;
@@ -736,7 +745,7 @@ impl Gremlin {
         assertion(&messages, context.as_ref(), &retained);
     }
 
-    pub(in crate::executor) fn assert_selected_successor(&self, expected_definition: &[u8]) {
+    fn assert_selected_successor(&self, expected_definition: &[u8]) {
         use futures::FutureExt;
 
         let store = self.state.as_ref();
@@ -745,7 +754,7 @@ impl Gremlin {
             expected_definition
         );
         assert!(store.drain_writers().now_or_never().is_some());
-        state::publish_successor_probe(store);
+        state::publication_boundary_fixture::publish_successor_probe(store, b"selected backing");
     }
 
     pub(in crate::executor) fn assert_materialized_unchanged(&self) -> impl Fn(&Self) + 'static {
