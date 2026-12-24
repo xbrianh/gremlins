@@ -101,9 +101,9 @@ async fn rejected_response(registry: &TestRegistry, request: &Value) -> Value {
 }
 
 async fn rejected(registry: &TestRegistry, request: &Value, failure: WriteFailure) {
-    state::set_resume_write_failure(failure);
+    let failure_guard = state::scoped_resume_write_failure(failure);
     rejected_response(registry, request).await;
-    state::set_resume_write_failure(None);
+    drop(failure_guard);
 }
 
 fn settings(sandbox: &Sandbox, source: &str) {
@@ -533,9 +533,9 @@ async fn resume_model_state_write_failure_does_not_replace_snapshot_or_start_wor
     reject_models(&dir, "openai/new", Some("metadata")).await;
     // Ordinary resume journal cleanup happens after durable checkpoint publication.
     let (registry, _shutdown) = spawn_test_actor().await;
-    state::set_resume_write_failure(Some("journal-removal"));
+    let failure_guard = state::scoped_resume_write_failure(Some("journal-removal"));
     resume_with(&registry, request("openai/new", None)).await;
-    state::set_resume_write_failure(None);
+    drop(failure_guard);
     let committed = dir.read_alias().unwrap();
     assert_state_field(&dir, "model_override", "openai/new");
     let selection = &definition(&dir)["resolved_model_selection"];
@@ -610,12 +610,12 @@ async fn resume_persistent_snapshot_replacement_failure_allows_flagless_retry() 
     let (registry, _shutdown) = spawn_test_actor().await;
     // This restriction applies to publication and recovery, and stays in force
     // through the flagless retry. Metadata writes remain available.
-    state::set_resume_write_failure(Some("snapshot"));
+    let failure_guard = state::scoped_resume_write_failure(Some("snapshot"));
     rejected_response(&registry, &request(REPLACEMENT, None)).await;
     original.assert_unchanged(&dir);
     assert!(!dir.journal_exists());
     resume_with(&registry, json!({"id": ID})).await;
-    state::set_resume_write_failure(None);
+    drop(failure_guard);
     assert_eq!(dir.read_alias().unwrap(), original.definition);
     let _lock = registry.lock_inactive(ID).await.unwrap();
     let mut worker = Gremlin::open(ID).unwrap();

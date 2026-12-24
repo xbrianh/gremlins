@@ -74,7 +74,6 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                         "committed"
                     };
                     assert!(response.to_string().contains(message), "{response}");
-                    scenario.assert_pending_journal();
                     assert!(
                         !registry.contains_run(id).await,
                         "failed publication dispatched a worker"

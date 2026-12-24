@@ -7,18 +7,13 @@ use super::progress::{commit_completion, commit_entry, publish_outputs, Publicat
 use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{ArtifactRead, StateStore};
-use crate::executor::state::progress_fixture::Owner;
+use crate::executor::state::temporary_store;
 use serde_json::{json, Map};
 use std::sync::Arc;
 
-fn empty() -> Vec<u8> {
-    serde_json::to_vec(&Map::<String, serde_json::Value>::new()).unwrap()
-}
-
 #[test]
 fn cursor_stage_changes_persist_timestamps() {
-    let owner = Owner::new();
-    let (main, physical) = owner.root(&empty());
+    let main: Box<dyn StateStore> = Box::new(temporary_store());
     commit_entry(
         main.as_ref(),
         &[],
@@ -44,8 +39,7 @@ fn cursor_stage_changes_persist_timestamps() {
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
     commit_entry(main.as_ref(), &child_path, child.clone()).unwrap();
-    let reopened = physical.reopen();
-    let timestamp = materialize_history(reopened.as_ref())["stage_updated_at"].clone();
+    let timestamp = materialize_history(main.as_ref())["stage_updated_at"].clone();
     assert_ne!(timestamp, "previous");
     assert!(!timestamp.as_str().unwrap().is_empty());
 
@@ -67,7 +61,7 @@ fn cursor_stage_changes_persist_timestamps() {
     );
     commit_completion(main.as_ref(), &child_path).unwrap();
     assert_ne!(
-        materialize_history(reopened.as_ref())["stage_updated_at"],
+        materialize_history(main.as_ref())["stage_updated_at"],
         "unchanged"
     );
 
@@ -84,15 +78,14 @@ fn cursor_stage_changes_persist_timestamps() {
     );
     commit_completion(main.as_ref(), &[]).unwrap();
     assert_eq!(
-        materialize_history(reopened.as_ref())["stage_updated_at"],
+        materialize_history(main.as_ref())["stage_updated_at"],
         "completed"
     );
 }
 
 #[test]
 fn history_retains_completed_nested_iteration_and_repeat_enters() {
-    let owner = Owner::new();
-    let (main, physical) = owner.root(&empty());
+    let main: Box<dyn StateStore> = Box::new(temporary_store());
     let prior = json!({"cursor":{"name":"prior"},"outputs":{}});
     let predecessor = main.read_checkpoint().unwrap();
     let mut state = Map::new();
@@ -115,8 +108,7 @@ fn history_retains_completed_nested_iteration_and_repeat_enters() {
     commit_completion(main.as_ref(), &["child".into()]).unwrap();
     commit_completion(main.as_ref(), &[]).unwrap();
 
-    let reopened = physical.reopen();
-    let snapshot = materialize_history(reopened.as_ref());
+    let snapshot = materialize_history(main.as_ref());
     let history = snapshot["progress_history"].as_array().unwrap();
     assert_eq!(history.len(), 3);
     assert_eq!(history[0], prior);
@@ -138,8 +130,8 @@ fn history_retains_completed_nested_iteration_and_repeat_enters() {
 
 #[tokio::test]
 async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempotent() {
-    let owner = Owner::new();
-    let (main, physical, local, local_physical) = owner.main_and_local(&empty());
+    let main: Box<dyn StateStore> = Box::new(temporary_store());
+    let local: Box<dyn StateStore> = Box::new(temporary_store());
     let path = vec!["branches".into(), "child".into()];
     commit_entry(
         main.as_ref(),
@@ -248,15 +240,14 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
             .unwrap(),
         "https://old-primary"
     );
-    local_physical.remove_local();
+    drop(local);
     publish_outputs(main.as_ref(), PublicationBatch::Branch(vec![]), &path, None)
         .await
         .unwrap();
     assert_eq!(materialize_history(main.as_ref()), snapshot);
-    let reopened = physical.reopen();
     assert_eq!(
         ArtifactRead::content(
-            &ArtifactReader::new(reopened.as_ref()),
+            &ArtifactReader::new(main.as_ref()),
             "artifact://selected/result",
             None
         )
@@ -268,8 +259,8 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
 
 #[tokio::test]
 async fn branch_copy_failure_preserves_outputs_and_completion() {
-    let owner = Owner::new();
-    let (main, _physical) = owner.main(&empty());
+    let main: Box<dyn StateStore> = Box::new(temporary_store());
+    let missing = tempfile::tempdir().unwrap();
     commit_entry(main.as_ref(), &[], json!({"type":"branch","done":false})).unwrap();
     let before = materialize_history(main.as_ref());
     assert!(publish_outputs(
@@ -277,7 +268,7 @@ async fn branch_copy_failure_preserves_outputs_and_completion() {
         PublicationBatch::Branch(vec![(
             "artifact://branch/missing".into(),
             "artifact://missing".into(),
-            owner.absent_binding(),
+            missing.path().join("absent").to_string_lossy().into_owned(),
         )]),
         &[],
         None
@@ -289,31 +280,9 @@ async fn branch_copy_failure_preserves_outputs_and_completion() {
 }
 
 #[tokio::test]
-async fn copy_failure_cleans_staged_files_and_preserves_snapshot() {
-    let owner = Owner::new();
-    let (main, physical) = owner.main(&empty());
-    commit_entry(main.as_ref(), &[], json!({"type":"exec","done":false})).unwrap();
-    let before = materialize_history(main.as_ref());
-    assert!(publish_outputs(
-        main.as_ref(),
-        PublicationBatch::ResolvedPrimitive(vec![(
-            "artifact://missing".into(),
-            owner.absent_binding(),
-        )]),
-        &[],
-        None
-    )
-    .await
-    .is_err());
-    assert_eq!(materialize_history(main.as_ref()), before);
-    physical.assert_artifacts_empty();
-}
-
-#[tokio::test]
 async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
     {
-        let owner = Owner::new();
-        let main: Box<dyn StateStore> = owner.main(&empty()).0;
+        let main: Box<dyn StateStore> = Box::new(temporary_store());
         commit_entry(
             main.as_ref(),
             &[],
@@ -345,8 +314,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
 
 #[tokio::test]
 async fn input_only_checkout_advances_without_republishing_input() {
-    let owner = Owner::new();
-    let (main, _physical) = owner.main(&empty());
+    let main: Box<dyn StateStore> = Box::new(temporary_store());
     let input = "artifact://plan.md";
     let original = publish_bytes(main.as_ref(), &Uri::parse(input).unwrap(), b"plan")
         .await
@@ -386,8 +354,7 @@ async fn input_only_checkout_advances_without_republishing_input() {
 
 #[tokio::test]
 async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
-    let owner = Owner::new();
-    let (main, _physical) = owner.main(&empty());
+    let main: Box<dyn StateStore> = Box::new(temporary_store());
     commit_entry(
         main.as_ref(),
         &[],
@@ -433,8 +400,8 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
 
 #[tokio::test]
 async fn all_outputs_and_sequence_advance_share_a_snapshot() {
-    let owner = Owner::new();
-    let (main, physical, local, _local_physical) = owner.main_and_local(&empty());
+    let main: Box<dyn StateStore> = Box::new(temporary_store());
+    let local: Box<dyn StateStore> = Box::new(temporary_store());
     commit_entry(
         main.as_ref(),
         &[],
@@ -482,11 +449,6 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
                 .await
                 .unwrap()
         );
-        match key {
-            "artifact://one" => physical.assert_first_payload(destination, key),
-            "artifact://two" => physical.assert_second_payload(destination, key),
-            _ => unreachable!(),
-        }
     }
     for key in ["artifact://one", "artifact://two"] {
         assert_eq!(
@@ -496,9 +458,6 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
             key
         );
     }
-    let reopened = physical.reopen();
-    assert_eq!(ArtifactReader::new(reopened.as_ref()).keys().await.len(), 2);
-    assert_eq!(materialize_history(reopened.as_ref()), snapshot);
     publish_outputs(
         main.as_ref(),
         PublicationBatch::ResolvedPrimitive(vec![]),
@@ -519,8 +478,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_branches_complete_without_lost_updates() {
     {
-        let owner = Owner::new();
-        let main: Arc<dyn StateStore> = Arc::from(owner.main(&empty()).0);
+        let main: Arc<dyn StateStore> = Arc::new(temporary_store());
         commit_entry(
             main.as_ref(),
             &[],

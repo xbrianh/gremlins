@@ -100,8 +100,6 @@ use contracts::StateStore;
 
 #[cfg(test)]
 pub(in crate::executor) mod accounting_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod artifact_contract_fixture;
 
 mod artifacts;
 mod durable;
@@ -153,14 +151,12 @@ mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]
 pub(crate) mod watch_fixture;
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(feature = "store-test-support")]
 use durable::attempt_dir_path;
 #[cfg(test)]
 use durable::durable_replace;
 #[cfg(test)]
 use durable::read_state_json;
-#[cfg(test)]
-pub(crate) use durable::set_resume_write_failure;
 #[cfg(any(test, feature = "store-test-support"))]
 use durable::write_state;
 pub(in crate::executor) use durable::{create_first_entry, occupied_families};
@@ -185,16 +181,8 @@ pub(in crate::executor) fn assert_definition_mirror_present(
 }
 
 #[cfg(test)]
-mod artifact_fixture;
-#[cfg(test)]
-pub(in crate::executor) use artifact_fixture::ephemeral_conversation_fixture;
-#[cfg(test)]
-pub(crate) use artifact_fixture::{disk_conversation_fixture, seed_artifact_fixture};
-#[cfg(test)]
 mod harness_fixture;
 mod history;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod history_contract_fixture;
 #[cfg(test)]
 pub(in crate::executor) use harness_fixture::{first_child_checkpoint_text, persistent_fixture};
 #[cfg(test)]
@@ -203,25 +191,9 @@ pub(in crate::executor::ownership) use harness_fixture::{
     unseeded_task_worker, BoundaryEvidence, CleanupFixture, PreparedLimits,
 };
 #[cfg(test)]
-pub(in crate::executor::ownership) mod orphan_stop_fixture;
+mod journal_tests;
 #[cfg(test)]
 mod parallel_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod predecessor_contract_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod progress_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod progress_lock_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod progress_queue_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod publication_contract_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod required_binding_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod required_store_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod rewind_contract_fixture;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
@@ -267,11 +239,6 @@ pub(in crate::executor::ownership) fn fixture_family_observations(
 }
 
 #[cfg(test)]
-pub(in crate::executor::ownership) mod selected_history_fixture;
-#[cfg(test)]
-pub(in crate::executor::ownership) mod selected_reopen_fixture;
-
-#[cfg(test)]
 impl FamilyLocation {
     pub(in crate::executor::ownership) fn corrupt_registry(self) {
         let store = self.into_managed_store();
@@ -301,16 +268,33 @@ fn assert_checkpoint_replaced(
     );
 }
 
-/// Private temporary backing for executor tests, without exposing its concrete type.
+/// Private temporary backing for tests, without exposing its concrete type.
 #[cfg(test)]
-pub(in crate::executor) fn temporary_store() -> impl StateStore + Clone + 'static {
+pub(crate) fn temporary_store() -> impl StateStore + Clone + 'static {
     FileSystemStateStore::temporary()
 }
 
+/// Keeps a registered test store discoverable by its run ID until dropped.
 #[cfg(test)]
-pub(in crate::executor::ownership) mod publication_boundary_fixture;
+pub(in crate::executor) struct TestRegistration {
+    _registration: backend::Registration,
+}
+
+/// A temporary backing that run discovery opens under `id` while the
+/// registration lives, as if a run with that ID existed.
 #[cfg(test)]
-pub(in crate::executor) use publication_boundary_fixture::scoped_resume_write_failure;
+pub(in crate::executor) fn registered_temporary_store(
+    id: &str,
+) -> (std::sync::Arc<dyn StateStore>, TestRegistration) {
+    let store = FileSystemStateStore::temporary();
+    let registration = TestRegistration {
+        _registration: backend::register_store(id, &store),
+    };
+    (std::sync::Arc::new(store), registration)
+}
+
+#[cfg(test)]
+pub(in crate::executor) use durable::scoped_resume_write_failure;
 
 #[cfg(test)]
 pub(in crate::executor::ownership) use view_fixtures::registered_status_fixture;
@@ -685,22 +669,6 @@ mod tests {
                 .expect("look up artifacts entry"));
             let _ = sandbox;
         });
-    }
-
-    pub(super) fn setup_registry() -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-        (tmp, artifact_dir)
-    }
-
-    pub(super) fn directory_entries(parent: &Path) -> Vec<PathBuf> {
-        let mut paths: Vec<_> = std::fs::read_dir(parent)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        paths.sort();
-        paths
     }
 
     fn checkpoint_replace_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {

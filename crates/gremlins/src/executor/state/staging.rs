@@ -107,3 +107,45 @@ impl LockedCheckpoint for StagedPublication<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::contracts::{live_test_lease, ReservedStream};
+    use super::super::durable::{with_replace_fault, ReplaceFault};
+    use super::*;
+
+    #[test]
+    fn payload_is_kept_when_installation_fails_after_rename() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("state.json"), b"{}").unwrap();
+        let store = FileSystemStateStore::from_path(root.path().to_owned());
+        let input = tempfile::tempdir().unwrap();
+        let source = input.path().join("source");
+        std::fs::write(&source, b"published bytes").unwrap();
+        let (lease, _owner) = live_test_lease();
+        let (destinations, locked) = store
+            .prepare(&[source.to_string_lossy().into_owned()], &lease, &None)
+            .unwrap();
+        let append = CheckpointAppend::new(ReservedStream::SLOT_0, 0, b"{}\n".to_vec());
+        let result = with_replace_fault(ReplaceFault::BeforeDirectorySync, || {
+            locked.install(&append, br#"{"installed":true}"#)
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&destinations[0]).unwrap(), b"published bytes");
+    }
+
+    #[test]
+    fn failed_preparation_leaves_no_staged_payloads() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("state.json"), b"{}").unwrap();
+        let store = FileSystemStateStore::from_path(root.path().to_owned());
+        let input = tempfile::tempdir().unwrap();
+        let present = input.path().join("present");
+        std::fs::write(&present, b"bytes").unwrap();
+        let sources =
+            [present, input.path().join("absent")].map(|path| path.to_string_lossy().into_owned());
+        let (lease, _owner) = live_test_lease();
+        assert!(store.prepare(&sources, &lease, &None).is_err());
+        assert_eq!(std::fs::read_dir(store.artifact_dir()).unwrap().count(), 0);
+    }
+}

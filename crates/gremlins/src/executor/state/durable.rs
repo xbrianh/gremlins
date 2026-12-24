@@ -638,9 +638,17 @@ thread_local! {
     static RESUME_WRITE_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
+/// Fail resume publication at `point` until the returned guard drops.
 #[cfg(test)]
-pub(crate) fn set_resume_write_failure(point: Option<&'static str>) {
+pub(in crate::executor) fn scoped_resume_write_failure(point: Option<&'static str>) -> impl Drop {
+    struct ResetFailure(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for ResetFailure {
+        fn drop(&mut self) {
+            RESUME_WRITE_FAILURE.with(|failure| failure.set(None));
+        }
+    }
     RESUME_WRITE_FAILURE.with(|failure| failure.set(point));
+    ResetFailure(std::marker::PhantomData)
 }
 
 pub(crate) fn resume_write_failure(point: &str) -> std::io::Result<()> {

@@ -5,7 +5,6 @@ use super::{
 use crate::executor::state::{
     self,
     contracts::{self, CheckpointRecovery, CheckpointWrite, StateStore},
-    publication_contract_fixture as physical,
 };
 use serde_json::{Map, Value};
 use std::sync::{Arc, Barrier};
@@ -17,9 +16,15 @@ fn read_definition(store: &dyn StateStore) -> Vec<u8> {
 #[test]
 fn publication_contract() {
     {
-        let (id, evidence) = physical::publication_disk(b"{}");
+        let id = format!(
+            "publication-contract-{}",
+            crate::core::entropy::secure_token_hex(8).unwrap()
+        );
+        let (_, _registration) = state::registered_temporary_store(&id);
         let state: Arc<dyn StateStore + Send + Sync> = Arc::from(discovery::required(&id).unwrap());
-        evidence.seed_marker(b"original");
+        assert!(FINISHED_SLOT
+            .publish_if_absent(state.as_ref(), b"original")
+            .unwrap());
         let snapshot = state.read_checkpoint().unwrap();
         let predecessor = publication::predecessor(&snapshot.decode_object().unwrap()).unwrap();
         let checkpoint = b" \n{ }\n";
@@ -110,7 +115,10 @@ fn publication_contract() {
         let committed = history::materialize(state.as_ref());
         let revision = committed["definition_revision"].as_str().unwrap();
         let bytes = state::read_definition_archive(state.as_ref(), revision).unwrap();
-        evidence.stale_alias(b"stale alias");
+        state.delete_blob("definition.json").unwrap();
+        assert!(state
+            .publish_blob_if_absent("definition.json", b"stale alias")
+            .unwrap());
         drop(state);
         let restarted = discovery::required(&id).unwrap();
         assert_eq!(history::materialize(restarted.as_ref()), committed);
@@ -171,14 +179,20 @@ fn snapshot_metadata_contract() {
     }))
     .unwrap();
     {
-        let directory = physical::metadata_directory();
         let initial = serde_json::json!({
             "attempt": 1, "model_override": "profile/parent"
         })
         .as_object()
         .unwrap()
         .clone();
-        let store = directory.open_disk(&serde_json::to_vec(&initial).unwrap());
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(state::temporary_store());
+        let empty = store.read_checkpoint().unwrap();
+        assert_eq!(
+            store
+                .replace_checkpoint(empty.version(), &serde_json::to_vec(&initial).unwrap())
+                .unwrap(),
+            CheckpointWrite::Applied
+        );
         publication::initialize(store.as_ref(), legacy).unwrap();
         let initial = history::materialize(store.as_ref());
         let fields = serde_json::json!({

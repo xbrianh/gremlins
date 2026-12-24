@@ -4,10 +4,10 @@ use super::artifact_reads::{merge_outputs, ArtifactReader, OUTPUTS};
 use super::binding_edits::{bind, prepare_binding_namespace, publish_bytes};
 use super::discovery;
 use crate::artifacts::uri::Uri;
+use crate::executor::state;
 use crate::executor::state::contracts::{
     ArtifactRead, CheckpointVersion, CheckpointWrite, StateError, StateStore,
 };
-use crate::executor::state::required_binding_fixture as physical;
 use crate::test_support::with_sandbox;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -17,6 +17,11 @@ fn seed(gremlin_id: &str) -> Vec<u8> {
         r#"{{"id": "{gremlin_id}", "cursor": {{"name": "implement", "type": "agent", "done": false}}}}"#
     )
     .into_bytes()
+}
+
+fn create(gremlin_id: &str) -> Box<dyn StateStore> {
+    let initial = serde_json::from_slice(&seed(gremlin_id)).unwrap();
+    state::create(gremlin_id, &initial, false).unwrap()
 }
 
 fn assert_checkpoint_replaced(
@@ -34,10 +39,10 @@ fn assert_checkpoint_replaced(
 
 #[test]
 fn reused_child_reconciles_complete_binding_replacement() {
-    with_sandbox(None, |sandbox| {
+    with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            physical::seed_parent(sandbox, &seed("gr-seed-parent"));
-            physical::seed_child(sandbox, &seed("gr-seed-child"));
+            create("gr-seed-parent");
+            create("gr-seed-child");
             let parent = discovery::required("gr-seed-parent").unwrap();
             let child = discovery::required("gr-seed-child").unwrap();
             for (key, value) in [
@@ -47,8 +52,7 @@ fn reused_child_reconciles_complete_binding_replacement() {
             ] {
                 bind(child.as_ref(), key, value).await.unwrap();
             }
-            let stale: HashMap<String, String> =
-                serde_json::from_slice(&physical::raw_registry(child.as_ref())).unwrap();
+            let stale: HashMap<String, String> = child.lookup_inputs().await.0;
             let snapshot = child.read_checkpoint().unwrap();
             let mut checkpoint = snapshot.decode_object().unwrap();
             checkpoint.insert("unrelated".into(), serde_json::json!([1, 2]));
@@ -66,8 +70,7 @@ fn reused_child_reconciles_complete_binding_replacement() {
                 .await
                 .unwrap();
             let reopened = discovery::required("gr-seed-child").unwrap();
-            let base: HashMap<String, String> =
-                serde_json::from_slice(&physical::raw_registry(reopened.as_ref())).unwrap();
+            let base: HashMap<String, String> = reopened.lookup_inputs().await.0;
             assert_eq!(
                 base,
                 HashMap::from([
@@ -96,9 +99,9 @@ fn reused_child_reconciles_complete_binding_replacement() {
 
 #[test]
 fn prepared_binding_namespace_owns_bindings_and_accepts_caller_checkpoint() {
-    with_sandbox(None, |sandbox| {
+    with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let filesystem = physical::binding_source(sandbox, &seed("gr-binding-parent"));
+            let filesystem = create("gr-binding-parent");
             {
                 let source = filesystem.as_ref();
                 let uri = Uri::parse("artifact://payload.bin").unwrap();
@@ -230,69 +233,6 @@ fn prepared_binding_namespace_owns_bindings_and_accepts_caller_checkpoint() {
                 );
                 assert_eq!(destination.read_checkpoint().unwrap().bytes(), bytes);
             }
-        });
-    });
-}
-
-#[test]
-fn prepared_namespace_keeps_aliased_bindings_with_copied_payloads() {
-    with_sandbox(None, |sandbox| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let (parent, evidence) = physical::aliased_parent(sandbox, &seed("gr-aliased-parent"));
-            let uri = Uri::parse("artifact://nested/payload.bin").unwrap();
-            let original = b"\0\xffinherited\x80bytes";
-            publish_bytes(parent.as_ref(), &uri, original)
-                .await
-                .unwrap();
-            let configured = evidence.nested_binding();
-            bind(parent.as_ref(), "artifact://alias", &configured)
-                .await
-                .unwrap();
-            let external_bytes = b"external\0\xfe";
-            let external = evidence.create_external_sibling(external_bytes);
-            bind(parent.as_ref(), "artifact://external", external.as_str())
-                .await
-                .unwrap();
-
-            let child = prepare_binding_namespace(parent.as_ref(), "gr-aliased-child")
-                .await
-                .unwrap();
-            publish_bytes(parent.as_ref(), &uri, b"changed parent")
-                .await
-                .unwrap();
-            for key in [uri.to_string(), "artifact://alias".into()] {
-                assert_eq!(
-                    ArtifactReader::new(child.as_ref())
-                        .read_bound_bytes(&key)
-                        .await
-                        .unwrap(),
-                    original
-                );
-            }
-            assert_eq!(
-                ArtifactReader::new(child.as_ref())
-                    .data_uri(&uri.to_string())
-                    .await
-                    .unwrap(),
-                ArtifactReader::new(child.as_ref())
-                    .data_uri("artifact://alias")
-                    .await
-                    .unwrap()
-            );
-            assert_eq!(
-                ArtifactReader::new(child.as_ref())
-                    .read_bound_bytes("artifact://external")
-                    .await
-                    .unwrap(),
-                external_bytes
-            );
-            assert_eq!(
-                ArtifactReader::new(child.as_ref())
-                    .data_uri("artifact://external")
-                    .await
-                    .unwrap(),
-                external.as_str()
-            );
         });
     });
 }

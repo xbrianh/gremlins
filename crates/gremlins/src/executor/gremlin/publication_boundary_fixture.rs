@@ -3,7 +3,7 @@ use crate::core::entropy::secure_token_hex;
 use crate::executor::state::{
     self,
     contracts::{CheckpointRecovery, CheckpointWrite, StateStore},
-    publication_boundary_fixture as physical,
+    TestRegistration,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -34,23 +34,23 @@ fn initialize_resume_definition(store: &dyn StateStore, source: &Path) {
     );
 }
 
-pub(super) fn registered_store(
-    source: &Path,
-) -> (String, Arc<dyn StateStore>, physical::StoreRegistration) {
-    let (id, creator, registration) = physical::registered_store(|id| {
-        serde_json::to_vec(
-            json!({
-                "id": id, "kind": "boundary", "status": "stopped",
-                "stage": "work", "attempt": "original", "stage_inputs": {},
-                "ended_at": "original-end", "exit_code": 17,
-                "model": "openai/true", "model_override": "openai/true",
-                "model_selection_profile": ""
-            })
-            .as_object()
-            .unwrap(),
-        )
-        .unwrap()
+pub(super) fn registered_store(source: &Path) -> (String, Arc<dyn StateStore>, TestRegistration) {
+    let id = format!("gr-boundary-{}", secure_token_hex(8).unwrap());
+    let (creator, registration) = state::registered_temporary_store(&id);
+    let initial = json!({
+        "id": id, "kind": "boundary", "status": "stopped",
+        "stage": "work", "attempt": "original", "stage_inputs": {},
+        "ended_at": "original-end", "exit_code": 17,
+        "model": "openai/true", "model_override": "openai/true",
+        "model_selection_profile": ""
     });
+    let empty = creator.read_checkpoint().unwrap();
+    assert_eq!(
+        creator
+            .replace_checkpoint(empty.version(), &serde_json::to_vec(&initial).unwrap())
+            .unwrap(),
+        CheckpointWrite::Applied
+    );
     let selected = discovery::required(&id).unwrap();
     initialize_resume_definition(selected.as_ref(), source);
     assert!(FINISHED_SLOT
@@ -72,7 +72,7 @@ pub(in crate::executor) enum BoundaryCursorCase {
 pub(in crate::executor) struct RegisteredBoundaryScenario {
     id: String,
     creator: Arc<dyn StateStore>,
-    _registration: physical::StoreRegistration,
+    _registration: TestRegistration,
     original: Map<String, Value>,
     definition: Vec<u8>,
 }
@@ -101,7 +101,7 @@ impl RegisteredBoundaryScenario {
 fn registered_baseline(
     id: String,
     creator: Arc<dyn StateStore>,
-    registration: physical::StoreRegistration,
+    registration: TestRegistration,
     selected: &dyn StateStore,
 ) -> RegisteredBoundaryScenario {
     let original = history::materialize(selected);
@@ -155,8 +155,7 @@ pub(in crate::executor) fn prepare_cursor_registered_boundary(
 
 pub(in crate::executor) struct DiskBoundaryScenario {
     id: String,
-    _creator: Arc<dyn StateStore>,
-    evidence: physical::DiskEvidence,
+    _creator: Box<dyn StateStore + Send + Sync>,
     original: Map<String, Value>,
     _definition: Vec<u8>,
 }
@@ -171,16 +170,17 @@ pub(in crate::executor) fn prepare_disk_boundary(source: &Path) -> DiskBoundaryS
         "model_selection_profile": "",
         "progress_history_complete": true, "progress_history": []
     });
-    let (creator, evidence) = physical::disk(&id, initial.as_object().unwrap());
+    let creator = state::persistent_fixture(&id, initial.as_object().unwrap());
     initialize_resume_definition(creator.as_ref(), source);
-    evidence.seed_original_marker();
+    assert!(FINISHED_SLOT
+        .publish_if_absent(creator.as_ref(), b"original")
+        .unwrap());
     let original = history::materialize(creator.as_ref());
     let definition = read_definition(creator.as_ref());
     original["definition_revision"].as_str().unwrap();
     DiskBoundaryScenario {
         id,
         _creator: creator,
-        evidence,
         original,
         _definition: definition,
     }
@@ -189,9 +189,6 @@ pub(in crate::executor) fn prepare_disk_boundary(source: &Path) -> DiskBoundaryS
 impl DiskBoundaryScenario {
     pub(in crate::executor) fn id(&self) -> &str {
         &self.id
-    }
-    pub(in crate::executor) fn assert_pending_journal(&self) {
-        self.evidence.assert_pending_journal();
     }
     pub(in crate::executor) fn recover_and_assert_committed(&self) {
         let selected = discovery::required(&self.id).unwrap();

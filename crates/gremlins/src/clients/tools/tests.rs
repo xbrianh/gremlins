@@ -23,9 +23,7 @@ use crate::events::{
     subscribe_run, CorrId, DispatchEvent, EventContext, EventKind, EventRoute, ReceiverHalf, Recv,
     ToolStatus,
 };
-use crate::executor::state::{
-    assert_disk_tool_stream, disk_conversation_fixture, disk_tool_streams, temporary_tool_streams,
-};
+use crate::executor::state::{assert_disk_tool_stream, disk_tool_streams, temporary_tool_streams};
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -1537,7 +1535,8 @@ async fn compacted_skills_remain_recallable_after_restore() {
         Err(CompactionFailure::NothingToCompact)
     ));
 
-    let (_state, store) = disk_conversation_fixture();
+    let store: Box<dyn crate::executor::state::contracts::StateStore + Send + Sync> =
+        Box::new(crate::executor::state::temporary_store());
     persist_chat_conversation_turn_with_context(
         store.as_ref(),
         1,

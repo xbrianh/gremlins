@@ -1,25 +1,28 @@
 use super::{materialize_history, prepare_rewind_destination, publication, publish_rewind};
+use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointWrite, StateStore};
-use crate::executor::state::{self, predecessor_contract_fixture as physical};
 use serde_json::{Map, Value};
+
+fn selected_checkpoint(id: &str) -> Vec<u8> {
+    let selected = super::discovery::fixture_attempt_location(id)
+        .into_store()
+        .unwrap();
+    selected.read_checkpoint().unwrap().bytes().to_vec()
+}
 
 #[test]
 fn rewind_publishes_a_private_child_with_its_definition_history() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let (store, evidence) = physical::rewind_source(|id| {
-                serde_json::json!({"id": id, "attempt": 1})
-                    .as_object()
-                    .unwrap()
-                    .clone()
-            });
+            let id = "publication-rewind";
+            let fields = serde_json::json!({"id": id, "attempt": 1});
+            let store = state::create(id, fields.as_object().unwrap(), false).unwrap();
             publication::initialize(store.as_ref(), b"A").unwrap();
             let expected = materialize_history(store.as_ref());
             let mut child_fields = expected.clone();
             child_fields.insert("attempt".into(), Value::from(2));
             let (destination, companions) =
                 prepare_rewind_destination(&expected, &child_fields, Some(b"B")).unwrap();
-            evidence.remove_original_alias();
             let child = publish_rewind(store.as_ref(), &expected, &[], &destination, &companions)
                 .await
                 .unwrap();
@@ -35,7 +38,6 @@ fn rewind_publishes_a_private_child_with_its_definition_history() {
                 b"B"
             );
             assert_eq!(state::snapshot_store_alias(child.as_ref()).unwrap(), b"B");
-            evidence.assert_second_private();
             assert_eq!(
                 child_state["definition_history"].as_array().unwrap().len(),
                 2
@@ -73,8 +75,10 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                 .as_object()
                 .unwrap()
                 .clone();
-            let (store, evidence) = physical::alias_only(&fields, b"uncommitted");
-            let before = evidence.parent_entries();
+            let store = state::create("gr-uncommitted", &fields, false).unwrap();
+            assert!(store
+                .publish_blob_if_absent("definition.json", b"uncommitted")
+                .unwrap());
             {
                 let selected: &dyn StateStore = store.as_ref();
                 let expected = materialize_history(selected);
@@ -107,12 +111,11 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                         }
                         assert_eq!(selected.read_checkpoint().unwrap().bytes(), state_before);
                         assert_eq!(state::snapshot_store_alias(selected).unwrap(), alias_before);
-                        assert_eq!(evidence.parent_entries(), before);
-                        evidence.assert_disk_bytes(&state_before, &alias_before);
+                        assert_eq!(selected_checkpoint("gr-uncommitted"), state_before);
                     }
                 }
             }
-            evidence.remove_alias();
+            store.delete_blob("definition.json").unwrap();
             publication::initialize(store.as_ref(), b"committed").unwrap();
             let committed = materialize_history(store.as_ref());
             for revision in [
@@ -133,7 +136,7 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                         .unwrap(),
                     CheckpointWrite::Applied
                 );
-                let state_before = evidence.checkpoint_bytes();
+                let state_before = store.read_checkpoint().unwrap().bytes().to_vec();
                 let prepared = prepare_rewind_destination(&invalid, &invalid, Some(b"replacement"));
                 if invalid["definition_revision"].is_string() {
                     let (destination, companions) = prepared.unwrap();
@@ -152,8 +155,12 @@ fn alias_only_resume_and_fork_require_a_committed_predecessor() {
                         "invalid definition_revision: expected a string"
                     );
                 }
-                assert_eq!(evidence.parent_entries(), before);
-                evidence.assert_disk_bytes(&state_before, b"committed");
+                assert_eq!(selected_checkpoint("gr-uncommitted"), state_before);
+                assert_eq!(store.read_checkpoint().unwrap().bytes(), state_before);
+                assert_eq!(
+                    state::snapshot_store_alias(store.as_ref()).unwrap(),
+                    b"committed"
+                );
             }
         });
     });

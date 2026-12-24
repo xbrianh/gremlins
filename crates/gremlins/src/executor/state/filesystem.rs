@@ -1282,6 +1282,8 @@ pub(super) fn open_candidates(
 
 #[cfg(test)]
 mod namespace_deletion_tests {
+    use super::super::contracts::{NamespaceCopySlot, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
+    use super::super::durable::{with_replace_probe, ReplaceFault};
     use super::*;
 
     #[test]
@@ -1303,6 +1305,224 @@ mod namespace_deletion_tests {
             std::fs::read(sibling.join("state.json")).unwrap(),
             checkpoint
         );
+    }
+
+    fn attempt_entries(id: &str) -> Vec<std::path::PathBuf> {
+        let parent = attempt_dir_path(id, 1).parent().unwrap().to_owned();
+        let mut entries: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    async fn publish_next(
+        store: &FileSystemStateStore,
+        copies: Vec<NamespaceCopySlot>,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        let companions = NamespaceCompanions::new(None, None, copies);
+        let locked = store.lock_namespace().await.unwrap();
+        locked.publish_successor(&[], b"{}", &companions).await
+    }
+
+    #[test]
+    fn successor_carries_copy_slots() {
+        crate::test_support::with_sandbox(None, |_| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let store = FileSystemStateStore::create("gr-copies", &Map::new(), false).unwrap();
+                for (name, bytes) in [
+                    (RUN_LOG_BLOB, b"\0log\x80".as_slice()),
+                    (TOKEN_USAGE_JSONL, b"usage\n\x81"),
+                ] {
+                    assert!(store.publish_blob_if_absent(name, bytes).unwrap());
+                }
+                let copies = vec![NamespaceCopySlot::SLOT_0, NamespaceCopySlot::SLOT_1];
+                let successor = publish_next(&store, copies).await.unwrap();
+                assert_eq!(successor.read_blob(RUN_LOG_BLOB).unwrap(), b"\0log\x80");
+                assert_eq!(
+                    successor.read_blob(TOKEN_USAGE_JSONL).unwrap(),
+                    b"usage\n\x81"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn failed_successor_leaves_no_attempt_or_staging_entry() {
+        crate::test_support::with_sandbox(None, |_| {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let store = FileSystemStateStore::create("gr-failure", &Map::new(), false).unwrap();
+            std::fs::create_dir(store.root_dir().join(RUN_LOG_BLOB)).unwrap();
+            let before = attempt_entries("gr-failure");
+            let obstructed =
+                runtime.block_on(publish_next(&store, vec![NamespaceCopySlot::SLOT_0]));
+            assert!(obstructed.is_err());
+            assert_eq!(attempt_entries("gr-failure"), before);
+            let failed_sync = with_replace_probe(
+                Box::new(|path, point| {
+                    let staged = path.parent().unwrap().file_name().unwrap();
+                    if staged.to_string_lossy().starts_with(".fork-to-stage-")
+                        && point == ReplaceFault::BeforeDirectorySync
+                    {
+                        return Err(StateError::Other("injected hidden sync failure".into()));
+                    }
+                    Ok(())
+                }),
+                || runtime.block_on(publish_next(&store, Vec::new())).is_err(),
+            );
+            assert!(failed_sync);
+            assert_eq!(attempt_entries("gr-failure"), before);
+        });
+    }
+
+    #[test]
+    fn successor_numbering_stops_at_9999() {
+        crate::test_support::with_sandbox(None, |_| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let root = attempt_dir_path("gr-exhausted", 9999);
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join("state.json"), b"{}").unwrap();
+                let store = FileSystemStateStore::from_path(root);
+                let error = publish_next(&store, Vec::new()).await.unwrap_err();
+                let error = error.downcast_ref::<std::io::Error>().unwrap();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(error.to_string().contains("exhausted at 9999"));
+                assert!(!attempt_dir_path("gr-exhausted", 10000).exists());
+            });
+        });
+    }
+
+    #[test]
+    fn family_observations_skip_populated_staging() {
+        crate::test_support::with_sandbox(None, |_| {
+            let store = FileSystemStateStore::create("-demo", &Map::new(), false).unwrap();
+            let staging = tempfile::Builder::new()
+                .prefix(".fork-to-stage-")
+                .tempdir_in(store.root_dir().parent().unwrap())
+                .unwrap();
+            std::fs::write(staging.path().join("state.json"), b"{}").unwrap();
+            let observed: Vec<_> = super::super::backend::family_observations("-demo")
+                .unwrap()
+                .map(|(_, _, location)| location.into_path())
+                .collect();
+            assert_eq!(observed, [store.root_dir().to_owned()]);
+        });
+    }
+
+    #[test]
+    fn published_successor_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::with_sandbox(None, |_| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let store = FileSystemStateStore::create("gr-private", &Map::new(), false).unwrap();
+                let assigned = super::super::contracts::ImmutableEntry::new(
+                    "rev-1".into(),
+                    b"definition".to_vec(),
+                );
+                let companions = NamespaceCompanions::new(None, Some(assigned), Vec::new());
+                let locked = store.lock_namespace().await.unwrap();
+                let successor = locked
+                    .publish_successor(&[], b"{}", &companions)
+                    .await
+                    .unwrap();
+                assert_eq!(successor.read_checkpoint().unwrap().bytes(), b"{}");
+                let root = attempt_dir_path("gr-private", 2);
+                for name in ["definition.json", "state.json"] {
+                    let mode = std::fs::metadata(root.join(name))
+                        .unwrap()
+                        .permissions()
+                        .mode();
+                    assert_eq!(mode & 0o077, 0, "{name}");
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn successor_copies_local_aliases_but_keeps_external_bindings() {
+        use super::super::artifacts::read_base_registry;
+        use super::super::contracts::BindingSelection;
+        crate::test_support::with_sandbox(None, |_| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let store = FileSystemStateStore::create("gr-fork", &Map::new(), false).unwrap();
+                let root = std::fs::canonicalize(store.root_dir()).unwrap();
+                let payload = root.join("artifacts/nested/payload.bin");
+                std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+                std::fs::write(&payload, b"inherited").unwrap();
+                let external = root.join("artifacts-sibling/external.bin");
+                std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+                std::fs::write(&external, b"external").unwrap();
+                let alias = format!("{}/./artifacts/nested/payload.bin", root.display());
+                let external = external.to_string_lossy().into_owned();
+                let registry = serde_json::json!({
+                    "payload": payload.to_string_lossy(), "alias": alias, "external": external,
+                });
+                std::fs::write(store.registry_path(), registry.to_string()).unwrap();
+                let selections = ["payload", "alias", "external"]
+                    .map(|key| BindingSelection::Base { key: key.into() });
+                let companions = NamespaceCompanions::new(None, None, Vec::new());
+                let locked = store.lock_namespace().await.unwrap();
+                locked
+                    .publish_successor(&selections, b"{}", &companions)
+                    .await
+                    .unwrap();
+                std::fs::write(&payload, b"changed").unwrap();
+                let child = read_base_registry(
+                    &attempt_dir_path("gr-fork", 2).join(super::super::blob_names::REGISTRY),
+                )
+                .unwrap();
+                assert_eq!(child["alias"], child["payload"]);
+                assert_eq!(std::fs::read(&child["payload"]).unwrap(), b"inherited");
+                assert_eq!(child["external"], external);
+            });
+        });
+    }
+
+    #[test]
+    fn staged_namespace_copies_payloads_reached_through_a_root_alias() {
+        crate::test_support::with_sandbox(None, |sandbox| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let created =
+                    FileSystemStateStore::create("gr-aliased-parent", &Map::new(), false).unwrap();
+                let alias = sandbox.path().join("parent-alias");
+                std::os::unix::fs::symlink(created.root_dir(), &alias).unwrap();
+                let parent = FileSystemStateStore::from_path(alias.clone());
+                let payload = alias.join("artifacts/nested/payload.bin");
+                std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+                std::fs::write(&payload, b"inherited").unwrap();
+                let external = alias.join("artifacts-sibling/external.bin");
+                std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+                std::fs::write(&external, b"external").unwrap();
+                let binding = |path: &Path| path.to_string_lossy().into_owned();
+                let bindings = HashMap::from([
+                    ("payload".to_owned(), binding(&payload)),
+                    (
+                        "alias".to_owned(),
+                        binding(&alias.join("artifacts/nested/.//payload.bin")),
+                    ),
+                    ("external".to_owned(), binding(&external)),
+                ]);
+                let staged = parent
+                    .stage_binding_namespace("gr-aliased-child", "finished", bindings)
+                    .await
+                    .unwrap();
+                let relocated = Arc::new(std::sync::Mutex::new(HashMap::new()));
+                let captured = relocated.clone();
+                staged
+                    .submit(move |bindings, _, _| {
+                        *captured.lock().unwrap() = bindings;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                std::fs::write(&payload, b"changed").unwrap();
+                let relocated = relocated.lock().unwrap().clone();
+                assert_eq!(relocated["alias"], relocated["payload"]);
+                assert_eq!(std::fs::read(&relocated["payload"]).unwrap(), b"inherited");
+                assert_eq!(relocated["external"], binding(&external));
+            });
+        });
     }
 
     #[test]

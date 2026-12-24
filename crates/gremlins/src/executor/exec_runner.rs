@@ -410,7 +410,7 @@ mod tests {
     use super::*;
     use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::seed_artifact_fixture;
+    use crate::executor::state::temporary_store;
     use std::fs;
     use std::path::Path;
 
@@ -437,8 +437,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_prepare_shared_loop_references_in_bind_uri() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(&tmp);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
         let mut exec = Exec {
             name: "loop-output".to_string(),
             options: HashMap::from([("cmds".to_string(), serde_json::json!(["cat {out}"]))]),
@@ -472,8 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_exec_optional_bind_ignores_duplicate_registration() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(&tmp);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         // A sibling already committed this URI.
         let uri = Uri::parse("artifact://out.txt").unwrap();
@@ -526,8 +524,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_exec_missing_non_optional_errors() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(&tmp);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         let exec = Exec {
             name: "test".to_string(),
@@ -553,8 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_exec_allows_missing_optional() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(&tmp);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         let exec = Exec {
             name: "test".to_string(),
@@ -579,8 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_exec_registers_produced_file() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = seed_artifact_fixture(&tmp);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         let exec = Exec {
             name: "test".to_string(),

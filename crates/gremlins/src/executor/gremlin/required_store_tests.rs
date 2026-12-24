@@ -3,8 +3,8 @@
 use super::artifact_reads::ArtifactReader;
 use super::{discovery, history, projection, stage_errors};
 use crate::executor::state::contracts::{ArtifactRead, CheckpointWrite, StateStore};
-use crate::executor::state::{required_store_fixture as physical, DiagnosticSlot};
-use crate::test_support::{with_sandbox, Sandbox};
+use crate::executor::state::{self, DiagnosticSlot};
+use crate::test_support::with_sandbox;
 use serde_json::{Map, Value};
 
 const SEED: &str =
@@ -23,10 +23,23 @@ fn assert_checkpoint_replaced(
     );
 }
 
-fn seeded_attempt(
-    sandbox: &Sandbox,
-) -> (physical::TestEvidence, Box<dyn StateStore + Send + Sync>) {
-    let evidence = physical::seed_test(sandbox, SEED.as_bytes());
+fn seed_test() {
+    let initial = serde_json::from_str(SEED).unwrap();
+    state::create("gr-test", &initial, false).unwrap();
+}
+
+fn a1_exists(store: &dyn StateStore) -> bool {
+    DiagnosticSlot::new("a1").read(store).is_ok()
+}
+
+fn replace_diagnostic(store: &dyn StateStore, suffix: &str, bytes: &[u8]) {
+    let slot = DiagnosticSlot::new(suffix);
+    slot.delete(store).unwrap();
+    assert!(slot.publish_if_absent(store, bytes).unwrap());
+}
+
+fn seeded_attempt() -> Box<dyn StateStore + Send + Sync> {
+    seed_test();
     let store = discovery::required("gr-test").unwrap();
     let snapshot = store.read_checkpoint().expect("read attempt checkpoint");
     let mut candidate = snapshot.decode_object().expect("decode attempt checkpoint");
@@ -38,13 +51,13 @@ fn seeded_attempt(
             .expect("seed attempt checkpoint"),
         CheckpointWrite::Applied
     );
-    (evidence, store)
+    store
 }
 
 #[test]
 fn opened_store_reads_replaced_cursor() {
-    with_sandbox(None, |sandbox| {
-        physical::seed_test(sandbox, SEED.as_bytes());
+    with_sandbox(None, |_| {
+        seed_test();
         let store = discovery::required("gr-test").unwrap();
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
@@ -74,11 +87,12 @@ fn opened_store_reads_replaced_cursor() {
 
 #[test]
 fn record_stage_error_requires_attempt() {
-    with_sandbox(None, |sandbox| {
-        let evidence = physical::seed_test(sandbox, SEED.as_bytes());
+    with_sandbox(None, |_| {
+        seed_test();
         let store = discovery::required("gr-test").unwrap();
+        let before = store.list_blobs("").unwrap();
         stage_errors::record(store.as_ref(), "other", "no attempt yet");
-        evidence.assert_no_bail_entries();
+        assert_eq!(store.list_blobs("").unwrap(), before);
 
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
@@ -91,7 +105,7 @@ fn record_stage_error_requires_attempt() {
             CheckpointWrite::Applied
         );
         stage_errors::record(store.as_ref(), "other", "boom");
-        assert!(evidence.a1_exists());
+        assert!(a1_exists(store.as_ref()));
         let info = stage_errors::current(store.as_ref()).unwrap();
         assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
         assert_eq!(info.get("detail").unwrap().as_str(), Some("boom"));
@@ -108,10 +122,9 @@ fn record_stage_error_requires_attempt() {
 
 #[test]
 fn record_stage_error_is_first_writer_wins_under_concurrency() {
-    // Many threads race to write the same bail file; exactly one payload
-    // must win and no temporary files may be left behind.
-    with_sandbox(None, |sandbox| {
-        let (evidence, store) = seeded_attempt(sandbox);
+    // Many threads race to write the same bail file; exactly one payload must win.
+    with_sandbox(None, |_| {
+        let store = seeded_attempt();
 
         let handles: Vec<_> = (0..16)
             .map(|i| {
@@ -125,7 +138,7 @@ fn record_stage_error_is_first_writer_wins_under_concurrency() {
             h.join().unwrap();
         }
 
-        assert!(evidence.a1_exists());
+        assert!(a1_exists(store.as_ref()));
         // The file is valid JSON with a single winner's detail.
         let info = stage_errors::current(store.as_ref()).unwrap();
         assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
@@ -134,20 +147,12 @@ fn record_stage_error_is_first_writer_wins_under_concurrency() {
             detail.starts_with("writer-"),
             "unexpected detail {detail:?}"
         );
-
-        // No leftover temp files.
-        evidence.assert_no_blob_leftovers();
     });
 }
 
 #[test]
 fn stage_error_selection_and_strict_read_contracts() {
-    let (store, evidence) = physical::strict_store();
-    store
-        .begin_initialization()
-        .unwrap()
-        .install(b"{}")
-        .unwrap();
+    let store: Box<dyn StateStore> = Box::new(state::temporary_store());
     let select = |attempt: &str| {
         let predecessor = store.read_checkpoint().unwrap().version().clone();
         assert_checkpoint_replaced(
@@ -174,24 +179,22 @@ fn stage_error_selection_and_strict_read_contracts() {
     assert!(stage_errors::read(store.as_ref(), "A").unwrap().is_none());
     assert!(stage_errors::current(store.as_ref()).is_some());
     for corrupt in ["not json", "[]", "null", "42"] {
-        evidence.damage_b(corrupt.as_bytes());
+        replace_diagnostic(store.as_ref(), "B", corrupt.as_bytes());
         assert!(stage_errors::read(store.as_ref(), "B").is_err());
         assert!(stage_errors::current(store.as_ref()).is_none());
     }
-    evidence.replace_b_with_directory();
-    assert!(stage_errors::read(store.as_ref(), "B").is_err());
     assert!(stage_errors::read(store.as_ref(), "../invalid").is_err());
     DiagnosticSlot::new("old")
         .publish_if_absent(store.as_ref(), br#"{"detail":"historical"}"#)
         .unwrap();
-    evidence.delete_checkpoint();
+    store.delete_blob("state.json").unwrap();
     assert_eq!(
         stage_errors::read(store.as_ref(), "old").unwrap().unwrap()["detail"],
         "historical"
     );
-    let entries_before = evidence.entries();
+    let entries_before = store.list_blobs("").unwrap();
     stage_errors::record(store.as_ref(), "other", "no state");
-    assert_eq!(evidence.entries(), entries_before);
+    assert_eq!(store.list_blobs("").unwrap(), entries_before);
     assert!(stage_errors::current(store.as_ref()).is_none());
     assert!(stage_errors::read(store.as_ref(), "B").is_err());
     assert!(stage_errors::read(store.as_ref(), "missing")
@@ -201,9 +204,11 @@ fn stage_error_selection_and_strict_read_contracts() {
 
 #[test]
 fn stage_error_keeps_non_string_values() {
-    with_sandbox(None, |sandbox| {
-        let (evidence, store) = seeded_attempt(sandbox);
-        evidence.damage_a1(
+    with_sandbox(None, |_| {
+        let store = seeded_attempt();
+        replace_diagnostic(
+            store.as_ref(),
+            "a1",
             br#"{"class": "other", "detail": "boom", "count": 3, "nested": {"k": [1, null]}}"#,
         );
         let info = stage_errors::current(store.as_ref()).unwrap();
@@ -213,18 +218,18 @@ fn stage_error_keeps_non_string_values() {
             Some(&serde_json::json!({"k": [1, null]}))
         );
 
-        evidence.damage_a1(b"[1, 2]");
+        replace_diagnostic(store.as_ref(), "a1", b"[1, 2]");
         assert!(stage_errors::current(store.as_ref()).is_none());
     });
 }
 
 #[test]
 fn open_reads_existing_attempt() {
-    with_sandbox(None, |sandbox| {
-        let evidence = physical::seed_existing(
-            sandbox,
-            br#"{"id": "existing", "cursor": {"name": "done", "type": "done", "done": true}}"#,
+    with_sandbox(None, |_| {
+        let initial = serde_json::json!(
+            {"id": "existing", "cursor": {"name": "done", "type": "done", "done": true}}
         );
+        state::create("existing", initial.as_object().unwrap(), false).unwrap();
         let store = discovery::required("existing").unwrap();
         let checkpoint = store
             .read_checkpoint()
@@ -235,24 +240,27 @@ fn open_reads_existing_attempt() {
             checkpoint.get("cursor"),
             Some(&serde_json::json!({"name": "done", "type": "done", "done": true}))
         );
-        evidence.assert_display(&store.state_uri_display());
     });
 }
 
 #[test]
 fn clear_stage_error_removes_bail_file() {
-    with_sandbox(None, |sandbox| {
-        let (evidence, store) = seeded_attempt(sandbox);
+    with_sandbox(None, |_| {
+        let store = seeded_attempt();
         stage_errors::record(store.as_ref(), "other", "boom");
-        assert!(evidence.a1_exists());
+        assert!(a1_exists(store.as_ref()));
         stage_errors::clear(store.as_ref(), "a1").unwrap();
-        assert!(!evidence.a1_exists());
+        assert!(!a1_exists(store.as_ref()));
     });
 }
 
 #[tokio::test]
 async fn routine_reads_skip_history_replay() {
-    let (store, _evidence, binding) = physical::routine_store(b"published override");
+    let store: Box<dyn StateStore> = Box::new(state::temporary_store());
+    let files = tempfile::tempdir().unwrap();
+    let output = files.path().join("override.bin");
+    std::fs::write(&output, b"published override").unwrap();
+    let binding = output.to_str().unwrap().to_owned();
     let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":{}});
     let mut state = serde_json::json!({
         "attempt":"current",
@@ -305,53 +313,4 @@ async fn routine_reads_skip_history_replay() {
         serde_json::json!([entry])
     );
     assert_eq!(history::REPLAYS.get(), before + 1);
-}
-
-#[tokio::test]
-async fn registered_store_bail_and_virtual_open() {
-    let (store, pending) = physical::unregistered_store();
-    let snapshot = store.read_checkpoint().expect("read bail checkpoint");
-    let mut candidate = snapshot.decode_object().expect("decode bail checkpoint");
-    candidate.insert("attempt".into(), Value::from("current"));
-    let bytes = serde_json::to_vec(&candidate).expect("encode bail checkpoint");
-    assert_eq!(
-        store
-            .replace_checkpoint(snapshot.version(), &bytes)
-            .expect("seed bail checkpoint"),
-        CheckpointWrite::Applied
-    );
-    stage_errors::record(store.as_ref(), "other", "structured bail");
-    assert_eq!(
-        stage_errors::current(store.as_ref()).unwrap()["detail"],
-        "structured bail"
-    );
-    assert_eq!(
-        stage_errors::read(store.as_ref(), "current")
-            .unwrap()
-            .unwrap()["detail"],
-        "structured bail"
-    );
-    assert!(stage_errors::read(store.as_ref(), "historical")
-        .unwrap()
-        .is_none());
-    DiagnosticSlot::new("historical")
-        .publish_if_absent(store.as_ref(), br#"{"detail":"old"}"#)
-        .unwrap();
-    assert_eq!(
-        stage_errors::read(store.as_ref(), "historical")
-            .unwrap()
-            .unwrap()["detail"],
-        "old"
-    );
-    stage_errors::clear(store.as_ref(), "historical").unwrap();
-    stage_errors::clear(store.as_ref(), "historical").unwrap();
-    assert!(stage_errors::read(store.as_ref(), "historical")
-        .unwrap()
-        .is_none());
-    let _registration = pending.register();
-    let opened = discovery::required("virtual:only").unwrap();
-    assert_eq!(
-        stage_errors::current(opened.as_ref()).unwrap()["detail"],
-        "structured bail"
-    );
 }

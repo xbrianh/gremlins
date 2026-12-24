@@ -115,10 +115,10 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
         .unwrap(),
         b"original"
     );
-    crate::executor::state::set_resume_write_failure(Some("alias"));
+    let failure_guard = crate::executor::state::scoped_resume_write_failure(Some("alias"));
     let result =
         crate::executor::gremlin::publication::refresh(store.as_ref(), &changed, b"committed");
-    crate::executor::state::set_resume_write_failure(None);
+    drop(failure_guard);
     result.unwrap();
     let expected = crate::executor::gremlin::materialize_history(store.as_ref());
     let checkpoint = store.read_checkpoint().unwrap();

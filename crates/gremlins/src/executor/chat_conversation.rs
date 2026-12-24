@@ -321,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_round_trip_and_compaction_clear_sparse_turns() {
-        let store = crate::executor::state::ephemeral_conversation_fixture("conversation-storage");
+        let store = Box::new(crate::executor::state::temporary_store());
         assert!(
             restore_chat_snapshot(&ArtifactReader::new(store.as_ref()), 1)
                 .await
@@ -406,7 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_replacement_can_be_discarded_or_kept() {
-        let store = crate::executor::state::ephemeral_conversation_fixture("reversible-compaction");
+        let store = Box::new(crate::executor::state::temporary_store());
         let original = vec![
             Message::user("original task"),
             Message::assistant("original answer"),

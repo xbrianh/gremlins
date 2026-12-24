@@ -90,17 +90,13 @@ pub(in crate::executor) use parallel_run_fixtures::{
     write_invalid_definition_archive_json,
 };
 #[cfg(test)]
-mod orphan_stop_contract_fixture;
-#[cfg(test)]
 mod pin_fixtures;
+#[cfg(test)]
+mod predecessor_contract_tests;
 #[cfg(test)]
 mod publication_boundary_fixture;
 #[cfg(test)]
 mod publication_boundary_tests;
-#[cfg(test)]
-pub(in crate::executor) use orphan_stop_contract_fixture::OrphanStopScenario;
-#[cfg(test)]
-mod predecessor_contract_tests;
 #[cfg(test)]
 mod publication_contract_tests;
 #[cfg(test)]
@@ -135,10 +131,6 @@ pub(in crate::executor) use progress::{
 };
 #[cfg(test)]
 use progress::{commit_entry, publish_outputs, PublicationBatch};
-#[cfg(test)]
-mod progress_lock_tests;
-#[cfg(test)]
-mod progress_queue_tests;
 #[cfg(test)]
 mod progress_tests;
 #[cfg(not(test))]

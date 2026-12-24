@@ -2,10 +2,10 @@ use super::{
     discovery, materialize_history, prepare_history_append, prepare_rewind_destination,
     publication, publish_rewind, read_planning_state, Gremlin,
 };
+use crate::executor::state;
 use crate::executor::state::contracts::{
     CheckpointAppend, CheckpointWrite, LockedNamespace, ReservedStream, StateStore,
 };
-use crate::executor::state::selected_history_fixture;
 use serde_json::{Map, Value};
 
 fn install_history_bytes(store: &dyn StateStore, checkpoint: &[u8], offset: u64, bytes: &[u8]) {
@@ -155,6 +155,13 @@ impl CommittedHistory {
     }
 }
 
+fn selected_checkpoint(id: &str) -> Vec<u8> {
+    let selected = discovery::fixture_attempt_location(id)
+        .into_store()
+        .unwrap();
+    selected.read_checkpoint().unwrap().bytes().to_vec()
+}
+
 #[test]
 fn committed_history_publication_rejects_stale_observations() {
     crate::test_support::with_sandbox(None, |_| {
@@ -163,11 +170,9 @@ fn committed_history_publication_rejects_stale_observations() {
             let filesystem_initial = serde_json::json!({
                 "id": id, "progress_history_complete": true, "progress_history": []
             });
-            let (filesystem, disk) =
-                selected_history_fixture::disk(id, filesystem_initial.as_object().unwrap());
+            let filesystem =
+                state::create(id, filesystem_initial.as_object().unwrap(), false).unwrap();
             let clean = initialize_readable_history(filesystem.as_ref()).await;
-            disk.assert_selected_original(discovery::fixture_attempt_location(id));
-            disk.assert_successor_absent();
             let fixture = CommittedHistory::setup(filesystem.as_ref(), clean).await;
             let mut locked = Gremlin::acquire_namespace(filesystem.as_ref())
                 .await
@@ -177,9 +182,9 @@ fn committed_history_publication_rejects_stale_observations() {
             install_history_bytes(filesystem.as_ref(), &fixture.raw, 0, &fixture.changed);
             fixture.verify_changed(filesystem.as_ref()).await;
             fixture.reject_stale_plan(filesystem.as_ref()).await;
-            disk.assert_successor_absent();
+            assert_eq!(selected_checkpoint(id), fixture.raw);
             fixture.restore_and_publish(filesystem.as_ref()).await;
-            disk.assert_selected_successor(discovery::fixture_attempt_location(id));
+            assert_eq!(selected_checkpoint(id), fixture.padded);
         });
     });
 }

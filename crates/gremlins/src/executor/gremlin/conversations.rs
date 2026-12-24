@@ -232,11 +232,10 @@ mod tests {
     use super::*;
 
     use crate::artifacts::uri::Uri;
-    use crate::executor::state::ephemeral_conversation_fixture;
 
     #[tokio::test]
     async fn saved_agent_history_is_isolated_by_stage_and_structural_iteration() {
-        let store = ephemeral_conversation_fixture("gr-agent-resume");
+        let store = Box::new(crate::executor::state::temporary_store());
         let saved = pipeline_conversation_uri("1~outer~2~inner~3", "outer/inner/check");
         crate::executor::gremlin::publish_bytes(
             store.as_ref(),
@@ -279,7 +278,7 @@ mod tests {
 
     #[tokio::test]
     async fn long_structural_paths_can_save_and_reload_checkpoints() {
-        let store = ephemeral_conversation_fixture("gr-agent-long");
+        let store = Box::new(crate::executor::state::temporary_store());
         let name = "a".repeat(40);
         let path = format!("{name}/{name}/{name}");
         let uri = pipeline_conversation_uri("1", &path);
@@ -305,7 +304,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsaved_agent_execution_starts_without_history() {
-        let store = ephemeral_conversation_fixture("gr-agent-unsaved");
+        let store = Box::new(crate::executor::state::temporary_store());
         let uri = pipeline_conversation_uri("1~loop~2", "loop/build");
         assert!(pipeline_history(
             &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),

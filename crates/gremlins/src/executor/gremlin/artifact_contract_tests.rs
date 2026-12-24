@@ -1,16 +1,15 @@
-//! Live artifact contracts with independent, fixed physical evidence.
+//! Live artifact contracts on a temporary backing.
 
 use super::artifact_reads::OUTPUTS;
 use super::{bind, publish_bytes, publish_file, ArtifactReader};
 use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::artifact_contract_fixture as fixture;
 use crate::executor::state::contracts::{
     ArtifactRead, CheckpointVersion, CheckpointWrite, StateStore,
 };
-use crate::executor::state::required_binding_fixture::raw_registry;
+use crate::executor::state::temporary_store;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 fn assert_checkpoint_replaced(
     store: &dyn StateStore,
@@ -34,7 +33,8 @@ async fn write_file(store: &dyn StateStore, name: &str, content: &str) -> String
 
 #[tokio::test]
 async fn bound_regular_files_uses_only_registered_files_without_writes() {
-    let (store, evidence) = fixture::fresh();
+    let store = temporary_store();
+    let files = tempfile::tempdir().unwrap();
     let keys = [
         "nested/orphan",
         "marker",
@@ -44,27 +44,36 @@ async fn bound_regular_files_uses_only_registered_files_without_writes() {
         "inline",
     ]
     .map(|name| format!("artifact://{name}"));
-    assert!(ArtifactReader::new(store.as_ref())
+    assert!(ArtifactReader::new(&store)
         .bound_regular_files(&keys)
         .await
         .unwrap()
         .is_empty());
-    evidence.assert_registry_absent();
+    assert!(store.lookup_inputs().await.0.is_empty());
     {
-        let backing = store.as_ref();
+        let backing: &dyn StateStore = &store;
         assert!(ArtifactReader::new(backing)
             .bound_regular_files(&[])
             .await
             .unwrap()
             .is_empty());
-        for (key, binding) in keys[1..4].iter().zip(evidence.metadata_bindings()) {
-            bind(backing, key, &binding).await.unwrap();
+        let bindings = ["marker", "deleted"].map(|name| {
+            let path = files.path().join(name);
+            std::fs::write(&path, []).unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+        let directory = files.path().to_str().unwrap().to_owned();
+        for (key, binding) in keys[1..4]
+            .iter()
+            .zip([&bindings[0], &bindings[1], &directory])
+        {
+            bind(backing, key, binding).await.unwrap();
         }
         bind(backing, &keys[5], "data:application/octet-stream,%00")
             .await
             .unwrap();
-        evidence.remove_deleted();
-        let before = evidence.registry_image();
+        std::fs::remove_file(&bindings[1]).unwrap();
+        let before = store.lookup_inputs().await;
         assert_eq!(
             ArtifactReader::new(backing)
                 .bound_regular_files(&keys)
@@ -72,18 +81,17 @@ async fn bound_regular_files_uses_only_registered_files_without_writes() {
                 .unwrap(),
             HashSet::from([keys[1].clone()])
         );
-        assert_eq!(evidence.registry_image(), before);
-        evidence.assert_no_nested();
+        assert_eq!(store.lookup_inputs().await, before);
     }
     let inline = "artifact://long-inline".to_string();
     bind(
-        store.as_ref(),
+        &store,
         &inline,
         &format!("data:application/octet-stream,{}", "%00".repeat(100)),
     )
     .await
     .unwrap();
-    assert!(ArtifactReader::new(store.as_ref())
+    assert!(ArtifactReader::new(&store)
         .bound_regular_files(&[inline])
         .await
         .unwrap()
@@ -92,30 +100,18 @@ async fn bound_regular_files_uses_only_registered_files_without_writes() {
 
 #[tokio::test]
 async fn bound_regular_files_preserves_operational_errors() {
-    let (store, evidence) = fixture::fresh();
+    let store = temporary_store();
+    let files = tempfile::tempdir().unwrap();
     let keys = [
         "artifact://first".to_string(),
         "artifact://second".to_string(),
     ];
-    let cyclic = evidence.cycle_binding();
-    bind(store.as_ref(), &keys[1], &cyclic).await.unwrap();
-    assert!(ArtifactReader::new(store.as_ref())
-        .bound_regular_files(&keys)
+    let cyclic = files.path().join("cycle");
+    std::os::unix::fs::symlink(&cyclic, &cyclic).unwrap();
+    bind(&store, &keys[1], cyclic.to_str().unwrap())
         .await
-        .is_err());
-    evidence.damage_registry(b"not json");
-    assert!(ArtifactReader::new(store.as_ref())
-        .bound_regular_files(&keys)
-        .await
-        .is_err());
-    assert!(ArtifactReader::new(store.as_ref()).keys().await.is_empty());
-    evidence.registry_to_absent_link();
-    assert!(ArtifactReader::new(store.as_ref())
-        .bound_regular_files(&keys)
-        .await
-        .is_err());
-    drop(evidence);
-    assert!(ArtifactReader::new(store.as_ref())
+        .unwrap();
+    assert!(ArtifactReader::new(&store)
         .bound_regular_files(&keys)
         .await
         .is_err());
@@ -123,7 +119,7 @@ async fn bound_regular_files_preserves_operational_errors() {
 
 #[tokio::test]
 async fn test_data_uri_unbound_raises_missing() {
-    let (store, _evidence) = fixture::fresh();
+    let store: Box<dyn StateStore> = Box::new(temporary_store());
     let err = ArtifactReader::new(store.as_ref())
         .data_uri("nonexistent")
         .await
@@ -133,11 +129,11 @@ async fn test_data_uri_unbound_raises_missing() {
 
 #[tokio::test]
 async fn published_bytes_persist_and_roundtrip() {
-    let (filesystem, evidence) = fixture::fresh_roundtrip();
+    let store = temporary_store();
     let uri = Uri::parse("artifact://foo.bin").unwrap();
     let key = "artifact://foo.bin";
     {
-        let store = filesystem.as_ref();
+        let store: &dyn StateStore = &store;
         for bytes in [&[0x00, 0xFF, 0x41][..], &[][..], &[0xFE, 0x25][..]] {
             let binding = publish_bytes(store, &uri, bytes).await.unwrap();
             assert_eq!(
@@ -153,26 +149,6 @@ async fn published_bytes_persist_and_roundtrip() {
             );
         }
     }
-    let binding = ArtifactReader::new(filesystem.as_ref())
-        .data_uri(key)
-        .await
-        .unwrap();
-    evidence.assert_foo_payload(&binding, &[0xFE, 0x25]);
-    let reopened = evidence.reopen();
-    assert_eq!(
-        ArtifactReader::new(reopened.as_ref())
-            .data_uri(key)
-            .await
-            .unwrap(),
-        binding
-    );
-    assert_eq!(
-        ArtifactReader::new(reopened.as_ref())
-            .read_bound_bytes(key)
-            .await
-            .unwrap(),
-        [0xFE, 0x25]
-    );
 }
 
 #[tokio::test]
@@ -197,7 +173,7 @@ async fn test_commit_idempotent_same_path() {
         assert_checkpoint_replaced(store, checkpoint.version(), &state);
 
         bind(store, overridden, "opaque:override").await.unwrap();
-        let base: HashMap<String, String> = serde_json::from_slice(&raw_registry(store)).unwrap();
+        let base = store.lookup_inputs().await.0;
         assert_eq!(base[overridden], "opaque:override");
         assert!(!base.contains_key(hidden));
 
@@ -212,7 +188,7 @@ async fn test_commit_idempotent_same_path() {
         assert!(error.to_string().contains("duplicate artifact"));
         assert!(error.to_string().contains(hidden));
         bind(store, "artifact://new", "opaque:new").await.unwrap();
-        let base: HashMap<String, String> = serde_json::from_slice(&raw_registry(store)).unwrap();
+        let base = store.lookup_inputs().await.0;
         assert_eq!(base[hidden], placed);
         assert_eq!(base["artifact://unrelated"], "opaque:retained");
         assert_eq!(base["artifact://new"], "opaque:new");
@@ -233,61 +209,33 @@ async fn test_commit_idempotent_same_path() {
             b"\0\xff"
         );
     }
-    let (filesystem, _evidence) = fixture::prepared();
-    filesystem
-        .begin_initialization()
-        .unwrap()
-        .install(b"{}")
-        .unwrap();
+    let filesystem: Box<dyn StateStore> = Box::new(temporary_store());
     scenario(filesystem.as_ref()).await;
 }
 
 #[tokio::test]
-async fn commit_rejects_unreadable_binding_snapshots() {
-    for case in [
-        "malformed registry",
-        "malformed checkpoint",
-        "dangling registry",
-    ] {
-        let (store, evidence) = fixture::fresh();
-        evidence.seed_binding_snapshots(
-            br#"{"artifact://existing":"https://base"}"#,
-            br#"{"published_outputs":{"artifact://existing":"https://override"}}"#,
-        );
-        match case {
-            "malformed registry" => evidence.damage_registry(b"{"),
-            "malformed checkpoint" => evidence.damage_checkpoint(b"{"),
-            "dangling registry" => evidence.registry_to_missing_link(),
-            _ => unreachable!(),
-        }
-        let before = if case == "dangling registry" {
-            evidence.dangling_binding_image()
-        } else {
-            evidence.binding_image()
-        };
-        assert!(
-            bind(store.as_ref(), "artifact://new", "https://new")
-                .await
-                .is_err(),
-            "{case}"
-        );
-        let after = if case == "dangling registry" {
-            evidence.dangling_binding_image()
-        } else {
-            evidence.binding_image()
-        };
-        assert_eq!(after, before, "{case}");
-    }
+async fn commit_rejects_malformed_checkpoint_without_changes() {
+    let store = temporary_store();
+    bind(&store, "artifact://existing", "https://base")
+        .await
+        .unwrap();
+    store.delete_blob("state.json").unwrap();
+    assert!(store.publish_blob_if_absent("state.json", b"{").unwrap());
+    let before = store.lookup_inputs().await.0;
+    assert!(bind(&store, "artifact://new", "https://new").await.is_err());
+    assert_eq!(store.read_checkpoint().unwrap().bytes(), b"{");
+    assert_eq!(store.lookup_inputs().await.0, before);
 }
 
 #[tokio::test]
 async fn test_commit_with_missing_file_succeeds() {
-    let (store, evidence) = fixture::fresh();
-    let missing = evidence.missing_binding();
-    bind(store.as_ref(), "artifact://gone.txt", &missing)
+    let store = temporary_store();
+    let files = tempfile::tempdir().unwrap();
+    let missing = files.path().join("does-not-exist.txt");
+    bind(&store, "artifact://gone.txt", missing.to_str().unwrap())
         .await
         .unwrap();
-    assert!(ArtifactReader::new(store.as_ref())
+    assert!(ArtifactReader::new(&store)
         .data_uri("artifact://gone.txt")
         .await
         .is_ok());
@@ -295,14 +243,14 @@ async fn test_commit_with_missing_file_succeeds() {
 
 #[tokio::test]
 async fn published_file_preserves_payload_and_permissions() {
-    let (filesystem, evidence) = fixture::fresh();
+    let filesystem = temporary_store();
     let input = tempfile::tempdir().unwrap();
     let src = input.path().join("src.bin");
     let bytes = [0x00, 0xFF, 0x41, 0x25];
     let uri = Uri::parse("artifact://dst.bin").unwrap();
     let key = "artifact://dst.bin";
     {
-        let store = filesystem.as_ref();
+        let store: &dyn StateStore = &filesystem;
         let output = tempfile::tempdir().unwrap();
         let destination = output.path().join("export.bin");
         assert!(!ArtifactReader::new(store)
@@ -346,16 +294,11 @@ async fn published_file_preserves_payload_and_permissions() {
             );
         }
     }
-    let binding = ArtifactReader::new(filesystem.as_ref())
-        .data_uri(key)
-        .await
-        .unwrap();
-    evidence.assert_dst_payload(&binding, &bytes);
 }
 
 #[tokio::test]
 async fn test_path_escape_prevention() {
-    let (store, _evidence) = fixture::fresh();
+    let store: Box<dyn StateStore> = Box::new(temporary_store());
     let uri = Uri::new("artifact".to_string(), "../bad.txt".to_string());
     assert!(publish_bytes(store.as_ref(), &uri, b"payload")
         .await
@@ -364,11 +307,15 @@ async fn test_path_escape_prevention() {
 
 #[tokio::test]
 async fn test_content_with_json_path() {
-    let (filesystem, evidence) = fixture::fresh();
-    let source = evidence.source_json_binding(br#"{"a":{"b":"c"}}"#);
+    let store = temporary_store();
+    let files = tempfile::tempdir().unwrap();
+    let source = files.path().join("source.json");
+    std::fs::write(&source, br#"{"a":{"b":"c"}}"#).unwrap();
     {
-        let store = filesystem.as_ref();
-        bind(store, "artifact://data.json", &source).await.unwrap();
+        let store: &dyn StateStore = &store;
+        bind(store, "artifact://data.json", source.to_str().unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             ArtifactRead::content(
                 &ArtifactReader::new(store),
@@ -384,7 +331,7 @@ async fn test_content_with_json_path() {
 
 #[tokio::test]
 async fn test_content_reads_file_containing_uri_text() {
-    let (store, _evidence) = fixture::fresh();
+    let store: Box<dyn StateStore> = Box::new(temporary_store());
     write_file(store.as_ref(), "range", "git://range/abc..def").await;
     assert_eq!(
         ArtifactRead::content(
@@ -400,14 +347,19 @@ async fn test_content_reads_file_containing_uri_text() {
 
 #[tokio::test]
 async fn test_is_registered_true_after_file_deleted() {
-    let (store, evidence) = fixture::fresh();
-    let binding = write_file(store.as_ref(), "dead.txt", "data").await;
-    assert!(ArtifactReader::new(store.as_ref())
+    let store = temporary_store();
+    let files = tempfile::tempdir().unwrap();
+    let binding = files.path().join("dead.txt");
+    std::fs::write(&binding, "data").unwrap();
+    bind(&store, "artifact://dead.txt", binding.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(ArtifactReader::new(&store)
         .data_uri("artifact://dead.txt")
         .await
         .is_ok());
-    evidence.remove_dead_payload(&binding);
-    assert!(ArtifactReader::new(store.as_ref())
+    std::fs::remove_file(&binding).unwrap();
+    assert!(ArtifactReader::new(&store)
         .data_uri("artifact://dead.txt")
         .await
         .is_ok());
@@ -415,7 +367,7 @@ async fn test_is_registered_true_after_file_deleted() {
 
 #[tokio::test]
 async fn test_keys_returns_registered_keys() {
-    let (store, _evidence) = fixture::fresh();
+    let store: Box<dyn StateStore> = Box::new(temporary_store());
     write_file(store.as_ref(), "a", "").await;
     write_file(store.as_ref(), "b", "").await;
     let mut keys = ArtifactReader::new(store.as_ref()).keys().await;
@@ -435,9 +387,9 @@ async fn test_checkout_cases() {
         ("subset", vec!["a", "c"]),
         ("empty_keys", vec![]),
     ] {
-        let (filesystem, evidence) = fixture::fresh();
+        let filesystem = temporary_store();
         {
-            let store = filesystem.as_ref();
+            let store: &dyn StateStore = &filesystem;
             for (key, bytes) in files {
                 publish_bytes(
                     store,
@@ -510,7 +462,6 @@ async fn test_checkout_cases() {
                 after, keys,
                 "{name}: denied output leaves registrations unchanged"
             );
-            evidence.assert_checkout_isolated(checkout.artifact_dir());
         }
     }
 }

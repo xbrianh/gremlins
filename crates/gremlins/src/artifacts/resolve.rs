@@ -210,13 +210,11 @@ mod tests {
     use super::*;
     use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::seed_artifact_fixture;
+    use crate::executor::state::temporary_store;
     use tempfile::TempDir;
 
     fn setup_registry() -> (TempDir, Box<dyn StateStore + Send + Sync>) {
-        let tmp = TempDir::new().unwrap();
-        let store = seed_artifact_fixture(&tmp);
-        (tmp, store)
+        (TempDir::new().unwrap(), Box::new(temporary_store()))
     }
 
     async fn register_file(store: &dyn StateStore, name: &str, content: &str) -> String {

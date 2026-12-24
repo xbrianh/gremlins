@@ -141,7 +141,7 @@ async fn replacement_contract() {
 }
 
 #[tokio::test]
-async fn missing_checkpoint_is_not_an_empty_object_for() {
+async fn missing_checkpoint_is_not_an_empty_object() {
     let dir = tempfile::tempdir().unwrap();
     let filesystem = FileSystemStateStore::from_path(dir.path().to_owned());
     let empty = super::contracts::CheckpointSnapshot::from_bytes(b"{}".to_vec());
@@ -235,4 +235,49 @@ async fn missing_checkpoint_is_not_an_empty_object_for() {
         assert_eq!(store.read_blob("state.json").unwrap(), republished);
         assert_eq!(snapshot.decode_object().unwrap()["new"], true);
     }
+}
+
+#[tokio::test]
+async fn strict_binding_inputs_reject_damaged_registry() {
+    for damage in ["malformed", "dangling"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_owned());
+        let registry = store.registry_path();
+        match damage {
+            "malformed" => std::fs::write(&registry, b"{").unwrap(),
+            _ => std::os::unix::fs::symlink("missing-registry", &registry).unwrap(),
+        }
+        assert!(store.checked_binding_inputs().await.is_err(), "{damage}");
+        assert!(store.lookup_inputs().await.0.is_empty(), "{damage}");
+    }
+}
+
+#[test]
+fn concurrent_blob_publication_has_one_winner_and_no_leftovers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
+    let winners: usize = (0..16)
+        .map(|index| {
+            let root = dir.path().to_owned();
+            std::thread::spawn(move || {
+                let store = FileSystemStateStore::from_path(root);
+                store
+                    .publish_blob_if_absent("bail_a1.json", format!("writer-{index}").as_bytes())
+                    .unwrap()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|writer| usize::from(writer.join().unwrap()))
+        .sum();
+    assert_eq!(winners, 1);
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|name| !name.starts_with(".blob_")),
+        "{names:?}"
+    );
 }

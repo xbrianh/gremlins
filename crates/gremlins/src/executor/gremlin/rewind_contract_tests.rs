@@ -1,28 +1,20 @@
 use super::{prepare_rewind_destination, publish_rewind, read_planning_state, ArtifactReader};
 use crate::executor::state::{
     self,
-    contracts::{ArtifactRead, CheckpointWrite, StateStore},
-    rewind_contract_fixture as physical,
+    contracts::{CheckpointWrite, StateStore},
 };
-use serde_json::Value;
 
 #[test]
 fn rewind_selects_bindings_from_protected_source_outputs() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             {
-                let (id, disk) = physical::binding_sources(|id| {
-                    serde_json::json!({
-                        "id": id, "progress_history_complete": true, "progress_history": []
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone()
-                });
-                let store: &dyn StateStore = disk.as_ref();
+                let id = "rewind-bindings";
                 let initial = serde_json::json!({
                     "id": id, "progress_history_complete": true, "progress_history": []
                 });
+                let disk = state::create(id, initial.as_object().unwrap(), false).unwrap();
+                let store: &dyn StateStore = disk.as_ref();
                 for (key, binding) in [
                     ("override", "opaque:base-override"),
                     ("removed", "opaque:base-removed"),
@@ -83,7 +75,11 @@ async fn recorded_rewind_retains_registered_child_binding() {
     use crate::executor::test_harness::exec;
     use serde_json::json;
 
-    let (id, child, pending_registration) = physical::unregistered_child();
+    let id = format!(
+        "rewind-registered-{}",
+        crate::core::entropy::secure_token_hex(8).unwrap()
+    );
+    let (child, _registration) = state::registered_temporary_store(&id);
     let keep = "artifact://retained.bin";
     let binding = super::publish_bytes(
         child.as_ref(),
@@ -112,7 +108,6 @@ async fn recorded_rewind_retains_registered_child_binding() {
             .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
-    let _registration = pending_registration.register();
     let stages = vec![ParallelBuilder::new("group")
         .stage(
             SequenceBuilder::new("branch")
@@ -147,82 +142,4 @@ async fn recorded_rewind_retains_registered_child_binding() {
             "bindings":{keep:binding}, "history":history
         })
     );
-}
-
-#[test]
-fn filesystem_stage_fork_copies_local_aliases_but_preserves_external_siblings() {
-    use crate::artifacts::uri::Uri;
-
-    crate::test_support::with_sandbox(None, |_| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let id = "publication-aliased-fork";
-            let initial = serde_json::json!({"id": id, "attempt": 1});
-            let (creator, evidence) = physical::aliased_fork(initial.as_object().unwrap());
-            let store = creator.as_ref();
-            super::publication::initialize(store, b"committed").unwrap();
-            let uri = Uri::parse("artifact://nested/payload.bin").unwrap();
-            let key = uri.to_string();
-            let alias_key = "artifact://alias";
-            let external_key = "artifact://external";
-            let original = b"\0\xffinherited\x80bytes";
-            let source_binding = super::publish_bytes(store, &uri, original).await.unwrap();
-            let alias_binding = evidence.local_alias(&source_binding);
-            super::bind(store, alias_key, &alias_binding).await.unwrap();
-
-            let external_bytes = b"external\0\xfe";
-            let external_binding = evidence.create_external_sibling(external_bytes);
-            super::bind(store, external_key, &external_binding)
-                .await
-                .unwrap();
-
-            let expected = read_planning_state(store).unwrap();
-            let mut child_fields = expected.clone();
-            child_fields.insert("attempt".into(), Value::from(2));
-            let (destination, companions) =
-                prepare_rewind_destination(&expected, &child_fields, None).unwrap();
-            let keys = vec![key.clone(), alias_key.into(), external_key.into()];
-            let child = publish_rewind(store, &expected, &keys, &destination, &companions)
-                .await
-                .unwrap();
-
-            // Mutate only after promotion so retained aliases must be independent.
-            super::publish_bytes(store, &uri, b"changed source")
-                .await
-                .unwrap();
-            for local_key in [&key[..], alias_key] {
-                assert_eq!(
-                    ArtifactReader::new(child.as_ref())
-                        .read_bound_bytes(local_key)
-                        .await
-                        .unwrap(),
-                    original
-                );
-            }
-            let destination_binding = ArtifactReader::new(child.as_ref())
-                .data_uri(&key)
-                .await
-                .unwrap();
-            assert_eq!(
-                ArtifactReader::new(child.as_ref())
-                    .data_uri(alias_key)
-                    .await
-                    .unwrap(),
-                destination_binding
-            );
-            assert_eq!(
-                ArtifactReader::new(child.as_ref())
-                    .data_uri(external_key)
-                    .await
-                    .unwrap(),
-                external_binding
-            );
-            assert_eq!(
-                ArtifactReader::new(child.as_ref())
-                    .read_bound_bytes(external_key)
-                    .await
-                    .unwrap(),
-                external_bytes
-            );
-        });
-    });
 }

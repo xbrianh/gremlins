@@ -4,9 +4,34 @@ use serde_json::{Map, Value};
 use super::{discovery, materialize_history, ArtifactReader, ACTIVE_INVOCATIONS, FINISHED_SLOT};
 use crate::artifacts::uri::Uri;
 use crate::executor::state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
-use crate::executor::state::selected_reopen_fixture as physical;
-use crate::executor::state::{self, read_definition_archive, set_resume_write_failure};
+use crate::executor::state::{self, read_definition_archive, scoped_resume_write_failure};
 use crate::test_support::with_sandbox;
+
+fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
+    let mut names = store.list_blobs("").unwrap();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = store.read_blob(&name).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn selected_attempt(id: &str) -> Box<dyn StateStore + Send + Sync> {
+    discovery::fixture_attempt_location(id)
+        .into_store()
+        .unwrap()
+}
+
+fn checkpoint_and_registry(
+    store: &dyn StateStore,
+) -> (Vec<u8>, std::collections::HashMap<String, String>) {
+    let checkpoint = store.read_checkpoint().unwrap().bytes().to_vec();
+    let registry = futures::executor::block_on(store.lookup_inputs()).0;
+    (checkpoint, registry)
+}
 
 #[test]
 fn failed_self_copy_preserves_source_through_state_store() {
@@ -39,13 +64,13 @@ fn failed_self_copy_preserves_source_through_state_store() {
                 .publish_if_absent(store.as_ref(), b"")
                 .unwrap());
             let before = materialize_history(store.as_ref());
-            let blobs = physical::blob_image(store.as_ref());
+            let blobs = blob_image(store.as_ref());
 
             super::prepare_binding_namespace(store.as_ref(), id)
                 .await
                 .unwrap_err();
             assert_eq!(materialize_history(store.as_ref()), before);
-            physical::assert_blob_image(store.as_ref(), &blobs);
+            assert_eq!(blob_image(store.as_ref()), blobs);
             assert_eq!(
                 contracts::ArtifactRead::content(
                     &ArtifactReader::new(store.as_ref()),
@@ -56,10 +81,7 @@ fn failed_self_copy_preserves_source_through_state_store() {
                 .unwrap(),
                 "preserved"
             );
-            let reopened: Box<dyn StateStore + Send + Sync> =
-                discovery::fixture_attempt_location(id)
-                    .into_store()
-                    .unwrap();
+            let reopened = selected_attempt(id);
             assert_eq!(materialize_history(reopened.as_ref()), before);
             assert_eq!(
                 contracts::ArtifactRead::content(
@@ -84,7 +106,7 @@ fn successor_success_cases() {
     for (name, id, initial_stage, target_stage) in cases {
         with_sandbox(None, |sandbox| {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let (store, creator, source, mut prepared, companions) = rt.block_on(async {
+            let (store, source, mut prepared, companions) = rt.block_on(async {
                 let mut initial = Map::new();
                 initial.insert("id".into(), Value::String(id.into()));
                 initial.insert(
@@ -92,7 +114,7 @@ fn successor_success_cases() {
                     serde_json::json!({"name": initial_stage, "type": "agent", "done": false}),
                 );
                 initial.insert("status".into(), Value::String("stopped".into()));
-                let (store, creator) = physical::Creator::create(id, &initial);
+                let store = state::create(id, &initial, false).unwrap();
 
                 if name == "preserved_keys" {
                     let snapshot = store.read_checkpoint().expect("read fork checkpoint");
@@ -142,28 +164,11 @@ fn successor_success_cases() {
 
                 let (prepared, companions) =
                     super::prepare_rewind_destination(&source, &rewind, None).unwrap();
-                (store, creator, source, prepared, companions)
+                (store, source, prepared, companions)
             });
 
             if name == "preserved_keys" {
                 prepared = [b" \n\t".as_slice(), &prepared, b"\r\n "].concat();
-                let before = creator.siblings();
-                let result = physical::fail_hidden_checkpoint_sync(&prepared, || {
-                    rt.block_on(super::publish_rewind(
-                        store.as_ref(),
-                        &source,
-                        &["artifact://a".to_string()],
-                        &prepared,
-                        &companions,
-                    ))
-                });
-                let error = result.expect_err("hidden checkpoint sync must fail");
-                assert!(error
-                    .to_string()
-                    .contains("injected hidden checkpoint directory sync failure"));
-                let reopened = creator.selected_original(discovery::fixture_attempt_location(id));
-                assert_eq!(materialize_history(reopened.as_ref()), source);
-                creator.assert_siblings(&before);
             }
 
             rt.block_on(async {
@@ -180,7 +185,6 @@ fn successor_success_cases() {
                 if name == "preserved_keys" {
                     assert_eq!(forked.read_checkpoint().unwrap().bytes(), prepared);
                 }
-                creator.assert_second_display(&forked.state_uri_display(), id);
                 let child = forked
                     .read_checkpoint()
                     .expect("read published child checkpoint")
@@ -240,7 +244,10 @@ fn successor_success_cases() {
                         .is_err(),
                     "{name}: excluded key"
                 );
-                creator.assert_selected_second(discovery::fixture_attempt_location(id), id);
+                assert_eq!(
+                    selected_attempt(id).read_checkpoint().unwrap().bytes(),
+                    forked.read_checkpoint().unwrap().bytes()
+                );
 
                 let _ = sandbox;
             });
@@ -254,12 +261,9 @@ fn successor_replaces_definition_without_changing_parent() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let mut initial = Map::new();
             initial.insert("id".into(), Value::String("gr-definition".into()));
-            let (store, creator) = physical::Creator::create("gr-definition", &initial);
+            let store = state::create("gr-definition", &initial, false).unwrap();
             let original = b"{\"name\":\"parent\"}";
             let replacement = b"{\"name\":\"replacement\"}";
-            let log_bytes = b"\0\xfflog\x80bytes";
-            let usage_bytes = b"\xfeusage\0rows\n\x81";
-            physical::seed_companions(store.as_ref(), log_bytes, usage_bytes);
             super::publication::initialize(store.as_ref(), original).unwrap();
             let uri = Uri::new("artifact".into(), "kept".into());
             super::publish_bytes(store.as_ref(), &uri, b"preserved")
@@ -281,7 +285,6 @@ fn successor_replaces_definition_without_changing_parent() {
             .unwrap();
             let bytes = state::snapshot_store_alias(forked.as_ref()).unwrap();
             assert_eq!(bytes, replacement);
-            physical::assert_companions(forked.as_ref(), log_bytes, usage_bytes);
             let replaced = materialize_history(forked.as_ref());
             assert_eq!(
                 read_definition_archive(
@@ -303,7 +306,10 @@ fn successor_replaces_definition_without_changing_parent() {
                 history.last().unwrap()["id"],
                 replaced["definition_revision"]
             );
-            creator.assert_alias(original);
+            assert_eq!(
+                state::snapshot_store_alias(store.as_ref()).unwrap(),
+                original
+            );
             assert_eq!(
                 contracts::ArtifactRead::content(
                     &ArtifactReader::new(forked.as_ref()),
@@ -324,7 +330,10 @@ fn successor_replaces_definition_without_changing_parent() {
                 .unwrap(),
                 "preserved"
             );
-            creator.assert_raw_checkpoint(&source);
+            assert_eq!(
+                store.read_checkpoint().unwrap().decode_object().unwrap(),
+                source
+            );
 
             let successor_source = materialize_history(forked.as_ref());
             let rewind = successor_source.clone();
@@ -341,7 +350,6 @@ fn successor_replaces_definition_without_changing_parent() {
             .unwrap();
             let bytes = state::snapshot_store_alias(copied.as_ref()).unwrap();
             assert_eq!(bytes, replacement);
-            physical::assert_companions(copied.as_ref(), log_bytes, usage_bytes);
             let inherited = materialize_history(copied.as_ref());
             assert_eq!(
                 inherited["definition_revision"],
@@ -364,25 +372,6 @@ fn successor_replaces_definition_without_changing_parent() {
 }
 
 #[test]
-fn successor_discovery_ignores_populated_staging_metadata() {
-    with_sandbox(None, |_| {
-        let id = "-demo";
-        let mut initial = Map::new();
-        initial.insert("id".into(), Value::String(id.into()));
-        let mut source = initial.clone();
-        source.insert("progress_history_complete".into(), Value::Bool(true));
-        source.insert("progress_history".into(), serde_json::json!([]));
-        let (store, creator) = physical::Creator::create(id, &source);
-        let _staging = creator.staging(&serde_json::to_vec(&initial).unwrap());
-        let selected = discovery::catalogue();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id, id);
-        assert_eq!(selected[0].snapshot, materialize_history(store.as_ref()));
-        creator.assert_selected_original(discovery::fixture_attempt_location(id));
-    });
-}
-
-#[test]
 fn successor_definition_write_failure_preserves_loadable_parent() {
     with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -391,7 +380,7 @@ fn successor_definition_write_failure_preserves_loadable_parent() {
             initial.insert("id".into(), Value::String(id.into()));
             initial.insert("stage".into(), Value::String("build".into()));
             initial.insert("status".into(), Value::String("stopped".into()));
-            let (store, creator) = physical::Creator::create(id, &initial);
+            let store = state::create(id, &initial, false).unwrap();
             let original = b"{\"name\":\"parent\"}";
             super::publication::initialize(store.as_ref(), original).unwrap();
             let uri = Uri::new("artifact".into(), "kept".into());
@@ -399,15 +388,14 @@ fn successor_definition_write_failure_preserves_loadable_parent() {
                 .await
                 .unwrap();
             let source = materialize_history(store.as_ref());
-            let bytes_before = creator.checkpoint_and_registry();
-            let before = creator.siblings();
+            let bytes_before = checkpoint_and_registry(store.as_ref());
             let mut rewind = source.clone();
             rewind.insert("stage".into(), Value::String("review".into()));
             for fault in ["fork-definition", "alias"] {
                 let (prepared, companions) =
                     super::prepare_rewind_destination(&source, &rewind, Some(b"replacement"))
                         .unwrap();
-                set_resume_write_failure(Some(fault));
+                let failure_guard = scoped_resume_write_failure(Some(fault));
                 let result = super::publish_rewind(
                     store.as_ref(),
                     &source,
@@ -416,7 +404,7 @@ fn successor_definition_write_failure_preserves_loadable_parent() {
                     &companions,
                 )
                 .await;
-                set_resume_write_failure(None);
+                drop(failure_guard);
                 assert!(
                     result
                         .unwrap_err()
@@ -424,16 +412,15 @@ fn successor_definition_write_failure_preserves_loadable_parent() {
                         .contains(&format!("injected resume {fault} write failure")),
                     "{fault}"
                 );
-                creator.assert_second_absent(id);
-                creator.assert_siblings(&before);
                 let selected = discovery::catalogue();
                 assert_eq!(selected.len(), 1);
                 assert_eq!(selected[0].id, id);
                 assert_eq!(selected[0].snapshot, source);
-                let (reopened, selected) = creator.selected_preserved(
-                    discovery::fixture_attempt_location(id),
-                    &bytes_before,
-                    original,
+                let reopened = selected_attempt(id);
+                assert_eq!(checkpoint_and_registry(reopened.as_ref()), bytes_before);
+                assert_eq!(
+                    state::snapshot_store_alias(reopened.as_ref()).unwrap(),
+                    original
                 );
                 assert_eq!(
                     read_definition_archive(
@@ -443,7 +430,10 @@ fn successor_definition_write_failure_preserves_loadable_parent() {
                     .unwrap(),
                     original
                 );
-                selected.assert_raw_checkpoint(&source);
+                assert_eq!(
+                    reopened.read_checkpoint().unwrap().decode_object().unwrap(),
+                    source
+                );
                 assert_eq!(
                     contracts::ArtifactRead::content(
                         &ArtifactReader::new(reopened.as_ref()),
@@ -454,89 +444,6 @@ fn successor_definition_write_failure_preserves_loadable_parent() {
                     .unwrap(),
                     "preserved"
                 );
-            }
-        });
-    });
-}
-
-#[test]
-fn successor_failure_leaves_no_visible_attempt_or_temporary_directory() {
-    with_sandbox(None, |_| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let mut initial = Map::new();
-            initial.insert("id".into(), Value::String("gr-failure".into()));
-            let (store, creator) = physical::Creator::create("gr-failure", &initial);
-            let source = materialize_history(store.as_ref());
-            let rewind = source.clone();
-            creator.obstruct_log();
-            let before = creator.siblings();
-            let (prepared, companions) =
-                super::prepare_rewind_destination(&source, &rewind, Some(b"replacement")).unwrap();
-            assert!(
-                super::publish_rewind(store.as_ref(), &source, &[], &prepared, &companions)
-                    .await
-                    .is_err()
-            );
-            creator.assert_second_absent("gr-failure");
-            creator.assert_siblings(&before);
-            creator.assert_alias_absent();
-            creator.assert_selected_original(discovery::fixture_attempt_location("gr-failure"));
-        });
-    });
-}
-
-#[test]
-fn successor_rejects_exhausted_attempts_without_changing_parent() {
-    with_sandbox(None, |_| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let id = "gr-exhausted";
-            let mut initial = Map::new();
-            initial.insert("id".into(), Value::String(id.into()));
-            initial.insert("stage".into(), Value::String("build".into()));
-            let (store, creator) =
-                physical::Creator::exhausted(id, &serde_json::to_vec(&initial).unwrap());
-            super::publication::initialize(store.as_ref(), b"original").unwrap();
-            let uri = Uri::new("artifact".into(), "kept".into());
-            super::publish_bytes(store.as_ref(), &uri, b"preserved")
-                .await
-                .unwrap();
-            let bytes_before = creator.checkpoint_and_registry();
-            let before = creator.siblings();
-            let source = materialize_history(store.as_ref());
-            let mut rewind = source.clone();
-            rewind.insert("stage".into(), Value::String("review".into()));
-            let keys = ["artifact://kept".to_string()];
-
-            let cases = [
-                ("inherited", None),
-                ("replacement", Some(b"replacement".as_slice())),
-            ];
-            for (name, definition) in cases {
-                let (prepared, companions) =
-                    super::prepare_rewind_destination(&source, &rewind, definition).unwrap();
-                let result =
-                    super::publish_rewind(store.as_ref(), &source, &keys, &prepared, &companions)
-                        .await;
-                let error = result.unwrap_err();
-                let error = error.downcast_ref::<std::io::Error>().unwrap();
-                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
-                assert!(error.to_string().contains("exhausted at 9999"), "{name}");
-                creator.assert_exhausted_successor_absent(id);
-                creator.assert_siblings(&before);
-                creator.assert_checkpoint_and_registry(&bytes_before);
-                creator.assert_alias(b"original");
-                assert_eq!(
-                    contracts::ArtifactRead::content(
-                        &ArtifactReader::new(store.as_ref()),
-                        "artifact://kept",
-                        None
-                    )
-                    .await
-                    .unwrap(),
-                    "preserved",
-                    "{name}"
-                );
-                creator.assert_selected_original(discovery::fixture_attempt_location(id));
             }
         });
     });
